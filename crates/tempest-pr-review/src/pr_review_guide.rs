@@ -499,6 +499,146 @@ fn choice_pill(
         .child(text.into())
 }
 
+const UNGROUNDED_ANCHOR_NOTE: &str = "This anchor could not be found in the diff";
+
+/// Parts of a file-location chip tooltip: the full `path:line` (with line
+/// breaks flattened so a malformed path cannot push the line suffix or
+/// ungrounded warning offscreen) and an optional warning note when the anchor
+/// is ungrounded. Kept separate so a path cannot spoof the ungrounded warning.
+pub fn file_chip_tooltip_parts(
+    path: &str,
+    line: usize,
+    grounded: bool,
+) -> (String, Option<&'static str>) {
+    let location = location_label(path, line).replace(['\r', '\n'], " ");
+    (location, (!grounded).then_some(UNGROUNDED_ANCHOR_NOTE))
+}
+
+/// Display-width units for conservative tooltip budgeting (ASCII = 1, wider
+/// Unicode scalars = 2).
+fn char_display_units(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+/// Fits a flattened `path:line` string into `max_units` display cells. Returns
+/// it unchanged when it fits; otherwise middle-truncates with `…`, favouring
+/// the tail so the filename and `:line` suffix stay visible.
+fn fit_tooltip_location(location: &str, max_units: usize) -> String {
+    let total_units: usize = location.chars().map(char_display_units).sum();
+    if total_units <= max_units || max_units == 0 {
+        return location.to_owned();
+    }
+    let ellipsis_units = char_display_units('…');
+    if max_units <= ellipsis_units {
+        return "…".to_owned();
+    }
+    let available = max_units - ellipsis_units;
+    let head_budget = available / 3;
+    let tail_budget = available - head_budget;
+
+    let mut head = String::new();
+    let mut used_head = 0;
+    for ch in location.chars() {
+        let w = char_display_units(ch);
+        if used_head + w > head_budget {
+            break;
+        }
+        head.push(ch);
+        used_head += w;
+    }
+
+    let mut tail_rev = Vec::new();
+    let mut used_tail = 0;
+    for ch in location.chars().rev() {
+        let w = char_display_units(ch);
+        if used_tail + w > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        used_tail += w;
+    }
+    tail_rev.reverse();
+    let tail: String = tail_rev.into_iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Maximum tooltip size and display-unit budget for a file chip, clamped to
+/// fit inside the viewport both horizontally and vertically.
+fn file_chip_tooltip_limits(
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
+    grounded: bool,
+) -> (gpui_kit::Pixels, gpui_kit::Pixels, usize) {
+    let max_w = (viewport.width - px(48.)).max(px(0.)).min(px(560.));
+    let max_h = (viewport.height - px(48.)).max(px(0.));
+    let inner_w = (f32::from(max_w) - 24.).max(0.);
+    let warning_h = if grounded { 0. } else { 24. };
+    let inner_h = (f32::from(max_h) - 16. - warning_h).max(0.);
+    let units_per_line = (inner_w / 10.).floor().max(1.) as usize;
+    let max_lines = (inner_h / 20.).floor().max(1.) as usize;
+    (max_w, max_h, units_per_line.saturating_mul(max_lines))
+}
+
+fn file_chip_tooltip(
+    selector: String,
+    path: String,
+    line: usize,
+    grounded: bool,
+) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
+    move |window, cx| {
+        let (max_w, max_h, max_units) = file_chip_tooltip_limits(window.viewport_size(), grounded);
+        let (location, note) = file_chip_tooltip_parts(&path, line, grounded);
+        let location = fit_tooltip_location(&location, max_units);
+        let tooltip_selector = format!("{selector}-tooltip");
+        let warning_selector = format!("{selector}-tooltip-warning");
+        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+            let location = location.clone();
+            let tooltip_selector = tooltip_selector.clone();
+            let warning_selector = warning_selector.clone();
+            div()
+                .debug_selector(move || tooltip_selector)
+                .min_w_0()
+                .w_full()
+                .max_h_full()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .font_family(tempest_ui::theme::mono_font())
+                        .text_size(px(11.5))
+                        .child(location),
+                )
+                .when_some(note, |col, note| {
+                    col.child(
+                        div()
+                            .debug_selector(move || warning_selector)
+                            .flex_none()
+                            .min_w_0()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.))
+                            .text_color(theme::yellow())
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .with_size(px(11.))
+                                    .text_color(theme::yellow()),
+                            )
+                            .child(div().min_w_0().flex_1().child(note)),
+                    )
+                })
+        })
+        .max_w(max_w)
+        .max_h(max_h)
+        .build(window, cx)
+    }
+}
+
 /// A file (at a line) that opens when clicked.
 fn file_chip(
     id: impl Into<SharedString>,
@@ -511,10 +651,13 @@ fn file_chip(
     let target = path.to_owned();
     let id: SharedString = id.into();
     let selector = id.to_string();
+    let line_selector = format!("{id}-line");
+    let tooltip_selector = selector.clone();
     div()
         .id(id)
         .debug_selector(move || selector)
         .flex_none()
+        .min_w_0()
         .max_w(px(320.))
         .h(px(20.))
         .px(px(6.))
@@ -523,15 +666,30 @@ fn file_chip(
         .gap_1()
         .rounded_sm()
         .bg(theme::surface0())
+        .overflow_hidden()
         .cursor_pointer()
         .font_family(tempest_ui::theme::mono_font())
         .text_size(px(11.))
         .text_color(theme::link())
         .hover(|style| style.bg(theme::surface1()))
-        .child(div().truncate().child(location_label(path, line)))
+        .tooltip(file_chip_tooltip(tooltip_selector, path.to_owned(), line, grounded))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .child(div().min_w_0().truncate().child(path.to_owned()))
+                .when(line > 0, |el| {
+                    el.child(
+                        div()
+                            .debug_selector(move || line_selector)
+                            .flex_none()
+                            .child(format!(":{line}")),
+                    )
+                }),
+        )
         .when(!grounded, |chip| {
-            chip.child(div().text_color(theme::yellow()).child("?"))
-                .tooltip(text_tooltip("This anchor could not be found in the diff"))
+            chip.child(div().flex_none().text_color(theme::yellow()).child("?"))
         })
         .on_click(move |_, window, cx| on_jump(target.clone(), jump_line(line), window, cx))
 }
@@ -563,6 +721,7 @@ fn accent_card(accent: Hsla) -> gpui_kit::Div {
         .flex()
         .flex_col()
         .gap_1()
+        .min_w_0()
         .px_3()
         .py_2()
         .rounded_md()
@@ -581,7 +740,7 @@ fn heading(text: impl Into<SharedString>) -> gpui_kit::Div {
 }
 
 fn body_text(text: impl Into<SharedString>) -> gpui_kit::Div {
-    div().text_size(px(12.5)).text_color(theme::subtext1()).child(text.into())
+    div().min_w_0().text_size(px(12.5)).text_color(theme::subtext1()).child(text.into())
 }
 
 fn bullets(items: &[String], color: Hsla) -> gpui_kit::Div {
@@ -1616,6 +1775,7 @@ pub fn render_post_pass_drawer(
                 .id("guide-post-pass-body")
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .overflow_y_scroll()
                 .p_3()
                 .flex()
@@ -1645,42 +1805,58 @@ fn critique_tab(
         }
         return div().text_size(px(12.)).text_color(theme::overlay()).child("No issues flagged");
     }
-    div().flex().flex_col().gap_2().children(findings.into_iter().enumerate().map(
-        |(i, finding)| {
+    div().w_full().min_w_0().flex().flex_col().gap_2().children(
+        findings.into_iter().enumerate().map(|(i, finding)| {
             let (severity, color) = severity_style(finding.severity);
             accent_card(color)
+                .debug_selector(move || format!("guide-critique-card-{i}"))
+                .w_full()
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
                         .items_center()
+                        .justify_between()
                         .gap_2()
-                        .child(pill(severity, color))
+                        .min_w_0()
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(finding.title.clone()),
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(pill(severity, color))
+                                .when(!finding.grounded, |row| {
+                                    row.child(pill("ungrounded", theme::overlay()))
+                                }),
                         )
-                        .when(!finding.grounded, |row| {
-                            row.child(pill("ungrounded", theme::overlay()))
-                        })
-                        .child(div().flex_1())
                         .when(!finding.path.is_empty(), |row| {
-                            row.child(file_chip(
-                                format!("guide-critique-{i}"),
-                                &finding.path,
-                                finding.line,
-                                finding.grounded,
-                                &callbacks.on_jump_file,
-                            ))
+                            row.child(
+                                file_chip(
+                                    format!("guide-critique-{i}"),
+                                    &finding.path,
+                                    finding.line,
+                                    finding.grounded,
+                                    &callbacks.on_jump_file,
+                                )
+                                .flex_shrink(1.)
+                                .max_w_full(),
+                            )
                         }),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("guide-critique-title-{i}"))
+                        .min_w_0()
+                        .w_full()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(finding.title.clone()),
                 )
                 .child(body_text(finding.explanation.clone()))
                 .child(critique_actions(i, finding, callbacks))
-        },
-    ))
+        }),
+    )
 }
 
 /// What can be done with one finding: leave it on the pull request, or
@@ -2070,6 +2246,27 @@ mod tests {
         assert_eq!(option_letter(26), '?');
         assert_eq!(location_label("src/a.rs", 12), "src/a.rs:12");
         assert_eq!(location_label("src/a.rs", 0), "src/a.rs");
+        assert_eq!(file_chip_tooltip_parts("src/a.rs", 12, true), ("src/a.rs:12".into(), None));
+        assert_eq!(file_chip_tooltip_parts("src/a.rs", 0, true), ("src/a.rs".into(), None));
+        assert_eq!(
+            file_chip_tooltip_parts("src/a.rs", 12, false),
+            ("src/a.rs:12".into(), Some(UNGROUNDED_ANCHOR_NOTE))
+        );
+        assert_eq!(
+            file_chip_tooltip_parts("missing.rs\n\ntail.rs", 17, false),
+            ("missing.rs  tail.rs:17".into(), Some(UNGROUNDED_ANCHOR_NOTE))
+        );
+        assert_eq!(fit_tooltip_location("src/a.rs:12", 50), "src/a.rs:12");
+        let giant = format!("src/{}target.rs:2109", "nested/".repeat(500));
+        let fitted = fit_tooltip_location(&giant, 60);
+        assert!(fitted.starts_with("src/"), "{fitted}");
+        assert!(fitted.contains('…'), "{fitted}");
+        assert!(fitted.ends_with("target.rs:2109"), "{fitted}");
+        assert!(fitted.chars().map(char_display_units).sum::<usize>() <= 60, "{fitted}");
+        let cjk = format!("src/{}/end.rs:9", "漢".repeat(100));
+        let fitted_cjk = fit_tooltip_location(&cjk, 40);
+        assert!(fitted_cjk.ends_with("/end.rs:9"), "{fitted_cjk}");
+        assert!(fitted_cjk.chars().map(char_display_units).sum::<usize>() <= 40, "{fitted_cjk}");
         assert_eq!(jump_line(0), None);
         assert_eq!(jump_line(4), Some(4));
     }

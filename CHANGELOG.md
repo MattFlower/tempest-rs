@@ -13,6 +13,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.42.1] - 2026-12-08
+
+### Fixed
+
+- Connecting Linear through Claude now finds the Linear connector or plugin you set up in Claude Code. Before, the connection failed with "No Linear connector/MCP tools are available in this session" even though your Claude sessions could reach Linear.
+- Fixed long titles and file locations being cut off in the PR Review Finish Pass AI Critique panel. Critique titles now wrap onto multiple lines, truncated file chips keep the line number visible, and hovering a file chip shows the full path and line number.
+
 ## [0.42.0] - 2026-12-08
 
 ### Added

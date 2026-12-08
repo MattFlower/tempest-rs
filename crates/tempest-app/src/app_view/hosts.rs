@@ -1758,11 +1758,14 @@ impl AppView {
         };
         let machine_tag = tagged.then(|| folder.machine.clone());
         let selected = self.selected.as_deref() == Some(path.as_str());
-        let activity = self
-            .core
-            .read(cx)
-            .worktree_activity(&path)
-            .filter(|activity| *activity != tempest_core::attention::Activity::Idle);
+        let (activity, open_prs) = {
+            let core = self.core.read(cx);
+            (
+                core.worktree_activity(&path)
+                    .filter(|activity| *activity != tempest_core::attention::Activity::Idle),
+                core.sidebar_open_prs(&path),
+            )
+        };
         let group = SharedString::from(format!("host-folder-{path}"));
         let (select, remove) = (path.clone(), path.clone());
         div()
@@ -1847,6 +1850,7 @@ impl AppView {
                             .gap_2()
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
                             .child(div().flex_1().truncate().child(folder.name.clone()))
+                            .children(self.render_sidebar_pr_badge(&path, &path, &open_prs, cx))
                             .children(machine_tag.map(|machine| {
                                 // Which machine it is on, among the local ones.
                                 div()
@@ -1874,7 +1878,8 @@ impl AppView {
                             .text_color(theme::overlay())
                             .child(Icon::new(under.0).with_size(px(10.)))
                             .child(div().truncate().child(under.1)),
-                    ),
+                    )
+                    .children(self.render_sidebar_expanded_prs(&path, &path, &open_prs, cx)),
             )
             .child(
                 div()

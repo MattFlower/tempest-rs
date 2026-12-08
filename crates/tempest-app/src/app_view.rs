@@ -546,6 +546,8 @@ pub struct AppView {
     show_ignored: bool,
     /// The repositories whose hidden worktrees are being shown.
     hidden_shown: std::collections::HashSet<String>,
+    /// Worktrees whose multi-PR indicator is expanded in the left sidebar.
+    expanded_pr_worktrees: HashSet<String>,
     /// The settings are showing in this window (singleton across process).
     settings_open: bool,
     /// Which page and search query Settings shows.
@@ -786,6 +788,7 @@ impl AppView {
             tree_cursor: None,
             show_ignored: false,
             hidden_shown: Default::default(),
+            expanded_pr_worktrees: HashSet::new(),
             settings_open: false,
             settings_state: None,
             env_inputs: None,
@@ -4692,6 +4695,265 @@ impl AppView {
             }))
     }
 
+    /// Open a pull request clicked in the left sidebar: plain click opens it
+    /// in a Tempest browser tab (switching to or activating that worktree's
+    /// window); Command-click (Ctrl-click on Linux) opens it in the OS default
+    /// browser without disturbing the current worktree.
+    pub(super) fn open_sidebar_pr(
+        &mut self,
+        worktree_path: &str,
+        url: &str,
+        event: &gpui_kit::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(safe) = tempest_core::pr::checks::safe_http_url(url) else {
+            return;
+        };
+        if tempest_ui::keys::command_held(&event.modifiers()) {
+            cx.open_url(safe);
+            return;
+        }
+        let owner = self
+            .core
+            .read(cx)
+            .primary_window_for(worktree_path)
+            .filter(|w| w.id != self.window_id)
+            .map(|w| (w.handle, w.view.clone()));
+        if let Some((handle, view)) = owner {
+            let path = worktree_path.to_owned();
+            let url = safe.to_owned();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, other_window, cx| {
+                    other_window.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.open_sidebar_pr_in_browser_here(&path, &url, other_window, cx);
+                    });
+                });
+            });
+            return;
+        }
+        self.open_sidebar_pr_in_browser_here(worktree_path, safe, window, cx);
+    }
+
+    fn open_sidebar_pr_in_browser_here(
+        &mut self,
+        worktree_path: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_deref() != Some(worktree_path) {
+            self.select_worktree(worktree_path, window, cx);
+        } else {
+            self.managing = None;
+            self.fan_out_view = None;
+            self.scheduled_work = None;
+            self.claude_cloud = None;
+            self.change_reviews = None;
+        }
+        if self.pr_review_open {
+            self.set_pr_review_open(false, window, cx);
+        }
+        self.vcs_mode.remove(worktree_path);
+        self.open_in_browser_tab(url, window, cx);
+    }
+
+    fn sidebar_pr_tooltip(pr: &pr_watch::SidebarPr) -> String {
+        let cmd = if cfg!(target_os = "macos") { "⌘-click" } else { "Ctrl-click" };
+        let draft = if pr.is_draft { " (Draft)" } else { "" };
+        if pr.title.is_empty() {
+            format!("PR #{}{draft} — Click to open, {cmd} for default browser", pr.number)
+        } else {
+            format!(
+                "PR #{}{draft}: {} — Click to open, {cmd} for default browser",
+                pr.number, pr.title
+            )
+        }
+    }
+
+    /// Compact pull request badge for a worktree row in the left sidebar:
+    /// shows `#N` for a single open PR (click to open in Tempest, Command-click
+    /// for OS default browser) or `N PRs` when multiple open PRs exist (click
+    /// to reveal/hide them below the row).
+    fn render_sidebar_pr_badge(
+        &self,
+        worktree_id: &str,
+        worktree_path: &str,
+        open_prs: &[pr_watch::SidebarPr],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if open_prs.is_empty() {
+            return None;
+        }
+        if open_prs.len() == 1 {
+            let pr = &open_prs[0];
+            let color = if pr.is_draft { theme::overlay() } else { theme::green() };
+            let badge_id = format!("worktree-pr-{worktree_id}");
+            let sel_id = badge_id.clone();
+            let tip = Self::sidebar_pr_tooltip(pr);
+            let wt_path = worktree_path.to_owned();
+            let pr_url = pr.url.clone();
+            return Some(
+                div()
+                    .id(SharedString::from(badge_id))
+                    .debug_selector(move || sel_id.clone())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme::surface1())
+                    .text_size(px(10.))
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface1()))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_sidebar_pr(&wt_path, &pr_url, event, window, cx);
+                    }))
+                    .child(Icon::new(IconName::GitPullRequest).with_size(px(10.)).text_color(color))
+                    .child(format!("#{}", pr.number))
+                    .into_any_element(),
+            );
+        }
+        let expanded = self.expanded_pr_worktrees.contains(worktree_path);
+        let color =
+            if open_prs.iter().all(|pr| pr.is_draft) { theme::overlay() } else { theme::green() };
+        let badge_id = format!("worktree-prs-{worktree_id}");
+        let sel_id = badge_id.clone();
+        let tip = format!(
+            "{} open PRs — Click to {}",
+            open_prs.len(),
+            if expanded { "hide" } else { "reveal all" }
+        );
+        let wt_path = worktree_path.to_owned();
+        Some(
+            div()
+                .id(SharedString::from(badge_id))
+                .debug_selector(move || sel_id.clone())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme::surface1())
+                .when(expanded, |el| el.bg(theme::surface1()))
+                .text_size(px(10.))
+                .text_color(color)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::surface1()))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.expanded_pr_worktrees.remove(&wt_path) {
+                        this.expanded_pr_worktrees.insert(wt_path.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(Icon::new(IconName::GitPullRequest).with_size(px(10.)).text_color(color))
+                .child(format!("{} PRs", open_prs.len()))
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .with_size(px(9.))
+                    .text_color(theme::overlay()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Expanded list of all open pull requests under a worktree row when it has
+    /// multiple open PRs and the user clicked the multi-PR indicator.
+    fn render_sidebar_expanded_prs(
+        &self,
+        worktree_id: &str,
+        worktree_path: &str,
+        open_prs: &[pr_watch::SidebarPr],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if open_prs.len() <= 1 || !self.expanded_pr_worktrees.contains(worktree_path) {
+            return None;
+        }
+        let container_sel = format!("worktree-prs-list-{worktree_id}");
+        let mut list = div()
+            .debug_selector(move || container_sel.clone())
+            .mt_0p5()
+            .pl_1p5()
+            .border_l_2()
+            .border_color(theme::surface1())
+            .flex()
+            .flex_col()
+            .gap_0p5();
+        for (index, pr) in open_prs.iter().enumerate() {
+            let color = if pr.is_draft { theme::overlay() } else { theme::green() };
+            let item_id = format!("worktree-pr-item-{worktree_id}-{index}-{}", pr.number);
+            let sel_id = format!("worktree-pr-item-{worktree_id}-{}", pr.number);
+            let tip = Self::sidebar_pr_tooltip(pr);
+            let wt_path = worktree_path.to_owned();
+            let pr_url = pr.url.clone();
+            let row = div()
+                .id(SharedString::from(item_id))
+                .debug_selector(move || sel_id.clone())
+                .h(px(18.))
+                .px_1()
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::surface1()))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_sidebar_pr(&wt_path, &pr_url, event, window, cx);
+                }))
+                .child(
+                    Icon::new(IconName::GitPullRequest)
+                        .with_size(px(10.))
+                        .flex_none()
+                        .text_color(color),
+                )
+                .child(div().flex_none().text_color(color).child(format!("#{}", pr.number)))
+                .when(!pr.title.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::subtext1())
+                            .child(pr.title.clone()),
+                    )
+                })
+                .when(pr.title.is_empty() && pr.is_draft, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(theme::overlay())
+                            .child("draft"),
+                    )
+                });
+            list = list.child(row);
+        }
+        Some(list.into_any_element())
+    }
+
     /// A worktree under its repository: a dot for how its agents are
     /// doing, its title (or failing one its name) and what has changed, and
     /// under them its branch.
@@ -4703,7 +4965,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.selected.as_deref() == Some(worktree.path.as_str());
-        let (info, activity, linked_issue, open_in_other_window, moved_to_host) = {
+        let (info, activity, linked_issue, open_in_other_window, moved_to_host, open_prs) = {
             let core = self.core.read(cx);
             (
                 core.sidebar_info.get(&worktree.path).cloned(),
@@ -4711,6 +4973,7 @@ impl AppView {
                 core.issue_links.get(&worktree.path).cloned(),
                 core.primary_window_for(&worktree.path).is_some_and(|w| w.id != self.window_id),
                 core.moved_worktrees.get(&worktree.path).cloned(),
+                core.sidebar_open_prs(&worktree.path),
             )
         };
         let path = worktree.path.clone();
@@ -4833,28 +5096,42 @@ impl AppView {
                                         .text_color(theme::overlay()),
                                 )
                             })
-                            .children(stats.map(|stats| {
-                                // In a box of their own, apart from the name.
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .gap_1()
-                                    .px_1p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(theme::surface1())
-                                    .text_size(px(10.))
-                                    .child(
-                                        div()
-                                            .text_color(theme::green())
-                                            .child(format!("+{}", stats.additions)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme::red())
-                                            .child(format!("−{}", stats.deletions)),
-                                    )
-                            })),
+                            .when(!open_prs.is_empty(), |row| {
+                                row.children(self.render_sidebar_pr_badge(
+                                    &worktree.id,
+                                    &worktree.path,
+                                    &open_prs,
+                                    cx,
+                                ))
+                            })
+                            .when(open_prs.is_empty(), |row| {
+                                let stats_id = worktree.id.clone();
+                                row.children(stats.map(|stats| {
+                                    // In a box of their own, apart from the name.
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("worktree-diff-stats-{stats_id}")
+                                        })
+                                        .flex_none()
+                                        .flex()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(theme::surface1())
+                                        .text_size(px(10.))
+                                        .child(
+                                            div()
+                                                .text_color(theme::green())
+                                                .child(format!("+{}", stats.additions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(theme::red())
+                                                .child(format!("−{}", stats.deletions)),
+                                        )
+                                }))
+                            }),
                     )
                     .when(branch.is_some() || linked_issue.is_some(), |col| {
                         let worktree_id = worktree.id.clone();
@@ -4891,6 +5168,12 @@ impl AppView {
                                 })),
                         )
                     })
+                    .children(self.render_sidebar_expanded_prs(
+                        &worktree.id,
+                        &worktree.path,
+                        &open_prs,
+                        cx,
+                    ))
                     .children(self.render_sidebar_run_badge(&worktree.path, cx))
                     .children(moved_to_host.map(|moved| {
                         let jump_path = worktree.path.clone();
@@ -6898,6 +7181,329 @@ mod tests {
                 == [remote_two.clone(), default_wt.clone(), alpha.clone(), remote_one.clone()]
                 && store.worktree_order(&unlinked_group)
                     == [unlinked_feat.clone(), unlinked_main.clone()]
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_pr_badge_replaces_diff_stats_and_opens_browser_or_default_browser(
+        cx: &mut TestAppContext,
+    ) {
+        use super::test_support::{add_second_worktree, app_on_repo};
+        use tempest_core::pr::detail::{BranchPr, PrState};
+        use tempest_core::pr::review;
+        use tempest_core::vcs::DiffStats;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        let (default_id, alpha_id) = core.read_with(cx, |core, _| {
+            let id_of = |p: &str| {
+                core.worktrees.values().flatten().find(|w| w.path == p).unwrap().id.clone()
+            };
+            (id_of(&default_wt), id_of(&alpha))
+        });
+
+        let stats = DiffStats { additions: 12, deletions: 4, files_changed: 2 };
+        core.update(cx, |core, cx| {
+            for wt in [&default_wt, &alpha] {
+                core.sidebar_info.entry(wt.clone()).or_default().diff_stats = Some(stats);
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let default_stats_sel: &'static str = format!("worktree-diff-stats-{default_id}").leak();
+        let alpha_stats_sel: &'static str = format!("worktree-diff-stats-{alpha_id}").leak();
+        let alpha_pr_sel: &'static str = format!("worktree-pr-{alpha_id}").leak();
+
+        // With no open PRs, both worktrees show line diff stats.
+        assert!(cx.debug_bounds(default_stats_sel).is_some(), "default worktree shows diff stats");
+        assert!(cx.debug_bounds(alpha_stats_sel).is_some(), "alpha shows diff stats initially");
+        assert!(cx.debug_bounds(alpha_pr_sel).is_none(), "no PR badge before open PR");
+
+        // Once alpha has an open PR, the PR badge replaces its diff stats.
+        let pr_url = "https://github.com/acme/demo/pull/42";
+        core.update(cx, |core, cx| {
+            core.sidebar_info.entry(alpha.clone()).or_default().bookmark_name =
+                Some("alpha".into());
+            core.discovered_branch_prs.insert(
+                alpha.clone(),
+                pr_watch::DiscoveredBranchPrs {
+                    head: Some("alpha".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: vec![BranchPr {
+                        number: 42,
+                        url: pr_url.into(),
+                        title: "Fix sidebar PR indicator".into(),
+                        state: PrState::Open,
+                    }],
+                },
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds(default_stats_sel).is_some(),
+            "worktree without PR keeps diff stats"
+        );
+        assert!(cx.debug_bounds(alpha_stats_sel).is_none(), "open PR replaces diff stats on alpha");
+        let badge = cx.debug_bounds(alpha_pr_sel).expect("single open PR badge rendered");
+
+        // Command-click opens in the OS default browser without switching worktrees.
+        let cmd_mod = if cfg!(target_os = "macos") {
+            gpui_kit::Modifiers { platform: true, ..gpui_kit::Modifiers::default() }
+        } else {
+            gpui_kit::Modifiers { control: true, ..gpui_kit::Modifiers::default() }
+        };
+        cx.simulate_click(badge.center(), cmd_mod);
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(pr_url));
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.selected.as_deref(),
+                Some(default_wt.as_str()),
+                "Command-click leaves selected worktree unchanged"
+            );
+        });
+
+        // Plain click selects alpha and opens the PR in a Tempest browser tab.
+        cx.simulate_click(badge.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.selected.as_deref(), Some(alpha.as_str()));
+            let tab = app.current_pane(cx).and_then(|p| p.selected_tab()).expect("selected tab");
+            assert_eq!(tab.kind, PaneTabKind::Browser);
+            assert_eq!(tab.browser_url.as_deref(), Some(pr_url));
+        });
+
+        // Once the PR is merged, the PR badge disappears and diff stats return.
+        let merged = review::parse_detail(
+            &serde_json::json!({
+                "number": 42,
+                "title": "Fix sidebar PR indicator",
+                "state": "MERGED",
+                "isDraft": false,
+                "url": pr_url,
+                "headRefName": "alpha",
+                "baseRefName": "main",
+                "isCrossRepository": false,
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        core.update(cx, |core, cx| {
+            core.pr_statuses.insert(pr_url.into(), (std::time::Instant::now(), Some(merged)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds(alpha_pr_sel).is_none(), "merged PR badge hidden");
+        assert!(cx.debug_bounds(alpha_stats_sel).is_some(), "diff stats restored after merge");
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_multiple_prs_expand_reveal_click_and_cmd_click(cx: &mut TestAppContext) {
+        use super::test_support::app_on_repo;
+        use tempest_core::pr::detail::{BranchPr, PrState};
+        use tempest_core::pr::review;
+        use tempest_core::vcs::DiffStats;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let wt = scratch.worktree.clone();
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let wt_id = core.read_with(cx, |core, _| {
+            core.worktrees.values().flatten().find(|w| w.path == wt).unwrap().id.clone()
+        });
+
+        let url_101 = "https://github.com/acme/demo/pull/101";
+        let url_102 = "https://github.com/acme/demo/pull/102";
+        let url_99 = "https://github.com/acme/demo/pull/99";
+        let detail_102 = review::parse_detail(
+            &serde_json::json!({
+                "number": 102,
+                "title": "Draft follow-up",
+                "state": "OPEN",
+                "isDraft": true,
+                "url": url_102,
+                "headRefName": "main",
+                "baseRefName": "main",
+                "isCrossRepository": false,
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        let detail_99 = review::parse_detail(
+            &serde_json::json!({
+                "number": 99,
+                "title": "Already merged",
+                "state": "MERGED",
+                "isDraft": false,
+                "url": url_99,
+                "headRefName": "main",
+                "baseRefName": "main",
+                "isCrossRepository": false,
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+
+        core.update(cx, |core, cx| {
+            let info = core.sidebar_info.entry(wt.clone()).or_default();
+            info.diff_stats = Some(DiffStats { additions: 5, deletions: 1, files_changed: 1 });
+            info.bookmark_name = Some("main".into());
+            core.discovered_branch_prs.insert(
+                wt.clone(),
+                pr_watch::DiscoveredBranchPrs {
+                    head: Some("main".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: vec![BranchPr {
+                        number: 101,
+                        url: url_101.into(),
+                        title: "Main open PR".into(),
+                        state: PrState::Open,
+                    }],
+                },
+            );
+            core.panel_prs.insert(wt.clone(), vec![url_102.into(), url_99.into()]);
+            core.pr_statuses.insert(url_102.into(), (std::time::Instant::now(), Some(detail_102)));
+            core.pr_statuses.insert(url_99.into(), (std::time::Instant::now(), Some(detail_99)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let stats_sel: &'static str = format!("worktree-diff-stats-{wt_id}").leak();
+        let single_sel: &'static str = format!("worktree-pr-{wt_id}").leak();
+        let multi_sel: &'static str = format!("worktree-prs-{wt_id}").leak();
+        let list_sel: &'static str = format!("worktree-prs-list-{wt_id}").leak();
+        let item_101_sel: &'static str = format!("worktree-pr-item-{wt_id}-101").leak();
+        let item_102_sel: &'static str = format!("worktree-pr-item-{wt_id}-102").leak();
+        let item_99_sel: &'static str = format!("worktree-pr-item-{wt_id}-99").leak();
+
+        assert!(cx.debug_bounds(stats_sel).is_none(), "diff stats replaced by multi-PR badge");
+        assert!(cx.debug_bounds(single_sel).is_none(), "multi-PR badge used instead of single");
+        let multi = cx.debug_bounds(multi_sel).expect("multi-PR badge rendered");
+        assert!(cx.debug_bounds(list_sel).is_none(), "PR list collapsed initially");
+
+        // Click the multi-PR indicator to reveal all open PRs (and omit merged #99).
+        cx.simulate_click(multi.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(list_sel).is_some(), "PR list expanded");
+        let item_101 = cx.debug_bounds(item_101_sel).expect("#101 revealed");
+        let item_102 = cx.debug_bounds(item_102_sel).expect("#102 revealed");
+        assert!(cx.debug_bounds(item_99_sel).is_none(), "merged #99 not shown");
+
+        // Plain-click #101 -> opens in Tempest browser tab.
+        cx.simulate_click(item_101.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let tab = app.current_pane(cx).and_then(|p| p.selected_tab()).expect("selected tab");
+            assert_eq!(tab.kind, PaneTabKind::Browser);
+            assert_eq!(tab.browser_url.as_deref(), Some(url_101));
+        });
+
+        // Command-click #102 -> opens in OS default browser.
+        let cmd_mod = if cfg!(target_os = "macos") {
+            gpui_kit::Modifiers { platform: true, ..gpui_kit::Modifiers::default() }
+        } else {
+            gpui_kit::Modifiers { control: true, ..gpui_kit::Modifiers::default() }
+        };
+        cx.simulate_click(item_102.center(), cmd_mod);
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(url_102));
+
+        // Clicking the multi-PR badge again collapses the list.
+        let multi = cx.debug_bounds(multi_sel).expect("multi-PR badge still rendered");
+        cx.simulate_click(multi.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(list_sel).is_none(), "PR list collapsed again");
+
+        // Expand again, then dismiss #101 -> collapses to single #102 badge.
+        cx.simulate_click(multi.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(list_sel).is_some());
+        view.update(cx, |app, cx| app.dismiss_pr(url_101, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(multi_sel).is_none(), "single PR left no longer shows multi badge");
+        assert!(cx.debug_bounds(list_sel).is_none(), "expanded list disappears for single PR");
+        assert!(cx.debug_bounds(single_sel).is_some(), "single PR badge shown for #102");
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_pr_click_routes_to_owning_window_in_multi_window(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo, eventually};
+        use tempest_core::pr::detail::{BranchPr, PrState};
+
+        let (scratch, win1, cx1) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let alpha = add_second_worktree(&scratch, "alpha", &win1, cx1);
+        let core = win1.read_with(cx1, |app, _| app.core.clone());
+
+        win1.update_in(cx1, |app, window, cx| app.run_command("window.new", window, cx));
+        eventually(cx1, "second window opens", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        let (handle2, win2) = core.read_with(cx1, |core, _| {
+            let w = &core.windows[1];
+            (w.handle, w.view.upgrade().expect("second window view"))
+        });
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            win2.update_in(&mut cx2, |app, window, cx| app.select_worktree(&alpha, window, cx));
+            cx2.run_until_parked();
+        }
+        let cx1 = &mut gpui_kit::VisualTestContext::from_window(
+            core.read_with(cx, |core, _| core.windows[0].handle),
+            cx,
+        );
+
+        let alpha_id = core.read_with(cx1, |core, _| {
+            core.worktrees.values().flatten().find(|w| w.path == alpha).unwrap().id.clone()
+        });
+        let pr_url = "https://github.com/acme/demo/pull/77";
+        core.update(cx1, |core, cx| {
+            core.sidebar_info.entry(alpha.clone()).or_default().bookmark_name =
+                Some("alpha".into());
+            core.discovered_branch_prs.insert(
+                alpha.clone(),
+                pr_watch::DiscoveredBranchPrs {
+                    head: Some("alpha".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: vec![BranchPr {
+                        number: 77,
+                        url: pr_url.into(),
+                        title: "Multi-window PR".into(),
+                        state: PrState::Open,
+                    }],
+                },
+            );
+            cx.notify();
+        });
+        cx1.run_until_parked();
+
+        let alpha_pr_sel: &'static str = format!("worktree-pr-{alpha_id}").leak();
+        let badge = cx1.debug_bounds(alpha_pr_sel).expect("alpha PR badge drawn in window 1");
+
+        // Plain-click in window 1 keeps window 1 on default_wt and opens the PR tab in window 2.
+        cx1.simulate_click(badge.center(), gpui_kit::Modifiers::default());
+        cx1.run_until_parked();
+
+        win1.read_with(cx1, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(default_wt.as_str()));
+        });
+        win2.read_with(cx1, |app, cx| {
+            assert_eq!(app.selected.as_deref(), Some(alpha.as_str()));
+            let tab = app.current_pane(cx).and_then(|p| p.selected_tab()).expect("window 2 tab");
+            assert_eq!(tab.kind, PaneTabKind::Browser);
+            assert_eq!(tab.browser_url.as_deref(), Some(pr_url));
         });
     }
 }

@@ -641,6 +641,550 @@ fn claude_updates_states_claims_with_verification_and_moves_to_done_safely() {
 }
 
 #[test]
+fn claude_claims_without_attachments_when_connector_does_not_support_them() {
+    let upsert_calls = Arc::new(AtomicUsize::new(0));
+    let upsert_calls_clone = upsert_calls.clone();
+    let read_att_calls = Arc::new(AtomicUsize::new(0));
+    let read_att_calls_clone = read_att_calls.clone();
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_clone = delete_calls.clone();
+    let rollback_called = Arc::new(AtomicBool::new(false));
+    let rollback_flag = rollback_called.clone();
+    let fail_update = Arc::new(AtomicBool::new(false));
+    let fail_update_flag = fail_update.clone();
+    let fail_upsert = Arc::new(AtomicBool::new(false));
+    let fail_upsert_flag = fail_upsert.clone();
+    let upsert_supported = Arc::new(AtomicBool::new(false));
+    let upsert_supported_flag = upsert_supported.clone();
+    let read_supported = Arc::new(AtomicBool::new(false));
+    let read_supported_flag = read_supported.clone();
+
+    let runner = Arc::new(ScriptedClaudeRunner::new(move |inv| {
+        let prompt = &inv.stdin;
+        if prompt.contains("Read-only lookup: fetch the Linear issue") {
+            let id = if prompt.contains("TEM-42") { "TEM-42" } else { "TEM-41" };
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null,
+                "found": true,
+                "issue": wire_issue_core(id, "No attachment support", "Todo", "unstarted"),
+                "teamStates": team_states_json(),
+                "attachments": []
+            })))
+        } else if prompt.contains("Create or replace a Linear attachment") {
+            upsert_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if fail_upsert_flag.load(Ordering::SeqCst) {
+                return Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": false,
+                    "error": "rate limit exceeded",
+                    "supported": true,
+                    "attachmentId": null
+                })));
+            }
+            if upsert_supported_flag.load(Ordering::SeqCst) {
+                Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": true,
+                    "attachmentId": "att-temp-1"
+                })))
+            } else {
+                Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "attachmentId": null
+                })))
+            }
+        } else if prompt.contains("Read-only lookup: list the attachments") {
+            read_att_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if read_supported_flag.load(Ordering::SeqCst) {
+                Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": true,
+                    "found": true,
+                    "attachments": []
+                })))
+            } else {
+                Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "found": true,
+                    "attachments": []
+                })))
+            }
+        } else if prompt.contains("Delete the Linear attachment") {
+            delete_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null
+            })))
+        } else if prompt.contains("Update the Linear issue identified by `issueId`") {
+            let id = if prompt.contains("TEM-42") { "TEM-42" } else { "TEM-41" };
+            if prompt.contains("\"st-unstarted\"") {
+                rollback_flag.store(true, Ordering::SeqCst);
+                return Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "issue": wire_issue_core(id, "No attachment support", "Todo", "unstarted")
+                })));
+            }
+            if fail_update_flag.load(Ordering::SeqCst) {
+                return Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": false,
+                    "error": "transient update error",
+                    "issue": null
+                })));
+            }
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null,
+                "issue": wire_issue_core(id, "No attachment support", "In Progress", "started")
+            })))
+        } else if prompt.contains("Fetch the comments on the Linear issue") {
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null,
+                "comments": [],
+                "truncated": false
+            })))
+        } else {
+            panic!("unexpected prompt: {prompt}");
+        }
+    }));
+
+    let (auth, client) = claude_client(None, Some(matt_account()), runner);
+
+    // 1. A real error during upsert still fails and is NOT cached as unsupported.
+    fail_upsert.store(true, Ordering::SeqCst);
+    let err = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-0",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("rate limit exceeded"), "{err}");
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 1);
+    fail_upsert.store(false, Ordering::SeqCst);
+
+    // 2. When the connector reports `supported: false`, claiming proceeds without
+    //    creating or reading a claim attachment.
+    let first = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-1",
+            Duration::ZERO,
+        )
+        .unwrap();
+    match first {
+        ClaimOutcome::Claimed { issue, previous_state_id, claim_attachment_id, .. } => {
+            assert_eq!(issue.summary.identifier, "TEM-41");
+            assert_eq!(issue.summary.state.name, "In Progress");
+            assert_eq!(previous_state_id.as_deref(), Some("st-unstarted"));
+            assert_eq!(claim_attachment_id, None);
+        }
+        other => panic!("expected Claimed, got {other:?}"),
+    }
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(read_att_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Subsequent claims on a cloned client skip `upsert_claim_attachment` entirely.
+    let cloned = client.clone();
+    let second = cloned
+        .claim_issue_for_worktree(
+            "TEM-42",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-2",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(matches!(second, ClaimOutcome::Claimed { claim_attachment_id: None, .. }));
+    assert_eq!(
+        upsert_calls.load(Ordering::SeqCst),
+        2,
+        "cached unsupported connector must skip upsert_claim_attachment on subsequent claims"
+    );
+    assert_eq!(read_att_calls.load(Ordering::SeqCst), 0);
+
+    // 4. State update failure when no claim attachment was written rolls back
+    //    the state without attempting `delete_attachment`.
+    fail_update.store(true, Ordering::SeqCst);
+    rollback_called.store(false, Ordering::SeqCst);
+    assert!(
+        cloned
+            .claim_issue_for_worktree(
+                "TEM-42",
+                "Todo",
+                Some("In Progress"),
+                "inst-1",
+                "claim-3",
+                Duration::ZERO,
+            )
+            .is_err()
+    );
+    assert!(rollback_called.load(Ordering::SeqCst));
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+    fail_update.store(false, Ordering::SeqCst);
+
+    // 5. Reconnecting invalidates the cached capability; if upsert succeeds but
+    //    reading attachment metadata reports `supported: false`, the claim still
+    //    succeeds (does not falsely yield ClaimedByAnother) and caches unsupported.
+    auth.save(Credentials::Claude { mcp_server: None }, Some(matt_account())).unwrap();
+    upsert_supported.store(true, Ordering::SeqCst);
+    read_supported.store(false, Ordering::SeqCst);
+    let third = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-4",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(
+        matches!(third, ClaimOutcome::Claimed { claim_attachment_id: Some(ref id), .. } if id == "att-temp-1"),
+        "{third:?}"
+    );
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(read_att_calls.load(Ordering::SeqCst), 1);
+
+    // Cached from the unsupported read: the next claim skips upsert & read.
+    let fourth = client
+        .claim_issue_for_worktree(
+            "TEM-42",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-5",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(matches!(fourth, ClaimOutcome::Claimed { claim_attachment_id: None, .. }));
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(read_att_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn claude_capability_cache_resists_late_replies_cross_auth_reconnects_and_contradictory_ids() {
+    // Shared store backing two distinct Auth handles (simulating two processes or
+    // separate Auth instances sharing the channel's credential store).
+    let store = Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Claude { mcp_server: None },
+        account: Some(matt_account()),
+    }));
+    let auth_a = Auth::new(store.clone(), Endpoints::at("http://127.0.0.1:9"));
+    let auth_b = Auth::new(store, Endpoints::at("http://127.0.0.1:9"));
+
+    let upsert_calls = Arc::new(AtomicUsize::new(0));
+    let upsert_calls_clone = upsert_calls.clone();
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_clone = delete_calls.clone();
+    let update_calls = Arc::new(AtomicUsize::new(0));
+    let update_calls_clone = update_calls.clone();
+    let reconnect_during_upsert = Arc::new(AtomicBool::new(false));
+    let reconnect_flag = reconnect_during_upsert.clone();
+    let return_contradictory_id = Arc::new(std::sync::Mutex::new(None::<String>));
+    let contradictory_id_clone = return_contradictory_id.clone();
+    let verified_stray_on_read = Arc::new(AtomicBool::new(false));
+    let verified_stray_flag = verified_stray_on_read.clone();
+    let upsert_supported = Arc::new(AtomicBool::new(false));
+    let upsert_supported_flag = upsert_supported.clone();
+    let competing_on_unsupported_read = Arc::new(AtomicBool::new(false));
+    let competing_read_flag = competing_on_unsupported_read.clone();
+    let auth_for_race = auth_a.clone();
+
+    let runner = Arc::new(ScriptedClaudeRunner::new(move |inv| {
+        let prompt = &inv.stdin;
+        if prompt.contains("Read-only lookup: fetch the Linear issue") {
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null,
+                "found": true,
+                "issue": wire_issue_core("TEM-41", "Race and rollback", "Todo", "unstarted"),
+                "teamStates": team_states_json(),
+                "attachments": []
+            })))
+        } else if prompt.contains("Create or replace a Linear attachment") {
+            upsert_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if reconnect_flag.swap(false, Ordering::SeqCst) {
+                // Simulate Settings saving a replacement Claude connection with
+                // the same `mcp_server = None` while the old upsert is in flight.
+                auth_for_race
+                    .save(Credentials::Claude { mcp_server: None }, Some(matt_account()))
+                    .unwrap();
+            }
+            if let Some(bad_id) = contradictory_id_clone.lock().unwrap().clone() {
+                return Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "attachmentId": bad_id
+                })));
+            }
+            if upsert_supported_flag.load(Ordering::SeqCst) {
+                Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": true,
+                    "attachmentId": "att-live"
+                })))
+            } else {
+                Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "attachmentId": null
+                })))
+            }
+        } else if prompt.contains("Read-only lookup: list the attachments") {
+            if verified_stray_flag.load(Ordering::SeqCst) {
+                return Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": true,
+                    "found": true,
+                    "attachments": [{
+                        "id": "att-stray",
+                        "url": CLAIM_ATTACHMENT_URL,
+                        "claimId": null,
+                        "instanceId": null
+                    }]
+                })));
+            }
+            if competing_read_flag.load(Ordering::SeqCst) {
+                return Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "found": true,
+                    "attachments": [{
+                        "id": "att-live",
+                        "url": CLAIM_ATTACHMENT_URL,
+                        "claimId": "claim-other",
+                        "instanceId": "inst-other"
+                    }]
+                })));
+            }
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null,
+                "supported": true,
+                "found": true,
+                "attachments": [{
+                    "id": "att-live",
+                    "url": CLAIM_ATTACHMENT_URL,
+                    "claimId": "claim-live",
+                    "instanceId": "inst-1"
+                }]
+            })))
+        } else if prompt.contains("Delete the Linear attachment") {
+            assert!(prompt.contains("att-stray"), "{prompt}");
+            delete_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null
+            })))
+        } else if prompt.contains("Update the Linear issue identified by `issueId`") {
+            update_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null,
+                "issue": wire_issue_core("TEM-41", "Race and rollback", "In Progress", "started")
+            })))
+        } else if prompt.contains("Fetch the comments on the Linear issue") {
+            Ok(ScriptedClaudeRunner::structured_ok(json!({
+                "ok": true,
+                "error": null,
+                "comments": [],
+                "truncated": false
+            })))
+        } else {
+            panic!("unexpected prompt: {prompt}");
+        }
+    }));
+
+    let client = LinearClient::with_claude_runner(auth_a.clone(), runner);
+
+    // 1. Late reply race (F1): while connection A's upsert is running, Settings
+    //    saves connection B (also mcp_server=None). A's late `supported: false`
+    //    must fail this in-flight claim without mutating state through B, and
+    //    must NOT poison B's cache.
+    reconnect_during_upsert.store(true, Ordering::SeqCst);
+    let raced_err = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-old",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(raced_err.to_string().contains("connection changed"), "{raced_err}");
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(update_calls.load(Ordering::SeqCst), 0);
+
+    upsert_supported.store(true, Ordering::SeqCst);
+    let live = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-live",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(
+        matches!(live, ClaimOutcome::Claimed { claim_attachment_id: Some(ref id), .. } if id == "att-live"),
+        "{live:?}"
+    );
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 2);
+
+    // 2a. Contradictory reply (F3/F4) with an UNVERIFIED/unrelated attachment ID:
+    //     must NOT delete it, must return an error without transitioning state,
+    //     and must NOT cache unsupported.
+    *return_contradictory_id.lock().unwrap() = Some("att-unrelated-design-doc".into());
+    verified_stray_on_read.store(false, Ordering::SeqCst);
+    update_calls.store(0, Ordering::SeqCst);
+    let unverified_err = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-bad-unrelated",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(unverified_err.to_string().contains("att-unrelated-design-doc"), "{unverified_err}");
+    assert_eq!(
+        delete_calls.load(Ordering::SeqCst),
+        0,
+        "must never delete an unverified attachment"
+    );
+    assert_eq!(update_calls.load(Ordering::SeqCst), 0);
+
+    // 2b. Contradictory reply whose attachment ID IS verified as Tempest's claim
+    //     attachment on this issue: cleans up the stray attachment, returns an
+    //     error without transitioning state, and does NOT cache unsupported.
+    *return_contradictory_id.lock().unwrap() = Some("att-stray".into());
+    verified_stray_on_read.store(true, Ordering::SeqCst);
+    let err = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-bad",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("att-stray"), "{err}");
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(update_calls.load(Ordering::SeqCst), 0);
+    *return_contradictory_id.lock().unwrap() = None;
+    verified_stray_on_read.store(false, Ordering::SeqCst);
+
+    // Because contradictory replies were not cached, the next claim still runs upsert.
+    let after_contradiction = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-live",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(
+        matches!(after_contradiction, ClaimOutcome::Claimed { claim_attachment_id: Some(ref id), .. } if id == "att-live")
+    );
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 5);
+
+    // 3. Separate Auth handle reconnect (F4): client caches unsupported, then
+    //    `auth_b` (another Auth sharing the same store) saves new credentials
+    //    with the same `mcp_server=None`. Client must invalidate its cache.
+    upsert_supported.store(false, Ordering::SeqCst);
+    let _ = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-u1",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 6);
+
+    // Reconnect via the second Auth handle (same mcp_server=None, same account).
+    auth_b.save(Credentials::Claude { mcp_server: None }, Some(matt_account())).unwrap();
+    upsert_supported.store(true, Ordering::SeqCst);
+    let after_external_reconnect = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-live",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(
+        matches!(after_external_reconnect, ClaimOutcome::Claimed { claim_attachment_id: Some(ref id), .. } if id == "att-live"),
+        "{after_external_reconnect:?}"
+    );
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 7);
+
+    // 4. Unsupported read carrying an explicit competing claim (F2): must yield
+    //    ClaimedByAnother instead of discarding the competing claim or caching unsupported.
+    competing_on_unsupported_read.store(true, Ordering::SeqCst);
+    let competing = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-live",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(
+        matches!(competing, ClaimOutcome::ClaimedByAnother { winner_instance: Some(ref w) } if w == "inst-other"),
+        "{competing:?}"
+    );
+    competing_on_unsupported_read.store(false, Ordering::SeqCst);
+    let after_competing = client
+        .claim_issue_for_worktree(
+            "TEM-41",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "claim-live",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(
+        matches!(after_competing, ClaimOutcome::Claimed { claim_attachment_id: Some(ref id), .. } if id == "att-live"),
+        "{after_competing:?}"
+    );
+    assert_eq!(upsert_calls.load(Ordering::SeqCst), 9);
+}
+
+#[test]
 fn claude_enforces_local_filters_strict_fields_no_mutation_replay_and_secret_redaction() {
     // 1. Flag fallback happens ONLY on non-JSON stderr naming an optional flag.
     let calls = Arc::new(AtomicUsize::new(0));

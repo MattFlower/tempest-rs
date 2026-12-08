@@ -19,11 +19,13 @@ use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tempest_core::config::Paths;
+use tempest_core::config::{Paths, write_atomic_private_under};
 use tempest_core::secrets::{MacKeychain, SecretError, SecretStore};
 
 use crate::http::Endpoints;
@@ -159,12 +161,37 @@ pub trait CredentialStore: Send + Sync {
     fn clear(&self) -> Result<()>;
     /// Hold this while reading, refreshing and saving.
     fn lock(&self) -> Result<Box<dyn Send>>;
+    /// An opaque revision token that changes whenever credentials in this store
+    /// are saved or cleared, even from another `Auth` instance or process.
+    /// Returns `None` when revision tracking is unavailable and callers must
+    /// not cache connection capabilities across calls.
+    fn revision(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The Keychain item, and `linear-auth.lock` in the data folder.
 pub struct KeychainStore {
     keychain: MacKeychain,
+    root_dir: PathBuf,
     lock_file: PathBuf,
+    rev_file: PathBuf,
+}
+
+const REVISION_FILE: &str = "linear-auth.rev";
+
+fn random_revision_token() -> String {
+    let mut bytes = [0u8; 16];
+    if SystemRandom::new().fill(&mut bytes).is_ok() {
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    } else {
+        now_secs().to_string()
+    }
 }
 
 impl KeychainStore {
@@ -175,10 +202,22 @@ impl KeychainStore {
             Some(service) => format!("{service}-linear"),
             None => format!("{}-linear", tempest_core::config::default_dir_name()),
         };
+        let root_dir = paths.root().to_path_buf();
         Self {
             keychain: MacKeychain::new(service),
-            lock_file: paths.root().join("linear-auth.lock"),
+            lock_file: root_dir.join("linear-auth.lock"),
+            rev_file: root_dir.join(REVISION_FILE),
+            root_dir,
         }
+    }
+
+    fn bump_revision(&self) -> Result<()> {
+        let token = random_revision_token();
+        write_atomic_private_under(&self.root_dir, &[], REVISION_FILE, token.as_bytes())
+            .map(|_| ())
+            .map_err(|error| {
+                Error::Store(format!("could not update {}: {error}", self.rev_file.display()))
+            })
     }
 }
 
@@ -198,17 +237,27 @@ impl CredentialStore for KeychainStore {
     }
 
     fn save(&self, saved: &Saved) -> Result<()> {
-        self.keychain.set(KEYCHAIN_ACCOUNT, &ascii_json(saved)?).map_err(store_error)
+        self.keychain.set(KEYCHAIN_ACCOUNT, &ascii_json(saved)?).map_err(store_error)?;
+        self.bump_revision()
     }
 
     fn clear(&self) -> Result<()> {
-        self.keychain.delete(KEYCHAIN_ACCOUNT).map_err(store_error)
+        self.keychain.delete(KEYCHAIN_ACCOUNT).map_err(store_error)?;
+        self.bump_revision()
     }
 
     fn lock(&self) -> Result<Box<dyn Send>> {
         FileLock::acquire(&self.lock_file).map(|lock| Box::new(lock) as Box<dyn Send>).map_err(
             |error| Error::Store(format!("could not lock {}: {error}", self.lock_file.display())),
         )
+    }
+
+    fn revision(&self) -> Option<String> {
+        match fs::read_to_string(&self.rev_file) {
+            Ok(token) => Some(token),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(String::new()),
+            Err(_) => None,
+        }
     }
 }
 
@@ -274,11 +323,14 @@ pub struct MemoryStore {
     saved: Mutex<Option<Saved>>,
     /// Whether the lock is held, and a wake-up for those waiting on it.
     held: Arc<(Mutex<bool>, Condvar)>,
+    /// Bumped on every save/clear so multiple `Auth` handles sharing this
+    /// store observe credential changes.
+    revision: AtomicU64,
 }
 
 impl MemoryStore {
     pub fn with(saved: Saved) -> Self {
-        Self { saved: Mutex::new(Some(saved)), held: Arc::default() }
+        Self { saved: Mutex::new(Some(saved)), held: Arc::default(), revision: AtomicU64::new(0) }
     }
 }
 
@@ -300,11 +352,13 @@ impl CredentialStore for MemoryStore {
 
     fn save(&self, saved: &Saved) -> Result<()> {
         *self.saved.lock().unwrap() = Some(saved.clone());
+        self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn clear(&self) -> Result<()> {
         *self.saved.lock().unwrap() = None;
+        self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -317,6 +371,20 @@ impl CredentialStore for MemoryStore {
         *is_held = true;
         Ok(Box::new(MemoryLock(self.held.clone())))
     }
+
+    fn revision(&self) -> Option<String> {
+        Some(self.revision.load(Ordering::Acquire).to_string())
+    }
+}
+
+/// Snapshot of the active Claude Linear connection used to scope cached
+/// connector capability findings across reconnects and separate processes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeConnectionSnapshot {
+    pub(crate) auth_generation: u64,
+    pub(crate) store_revision: Option<String>,
+    pub(crate) mcp_server: Option<String>,
+    pub(crate) account: Option<Account>,
 }
 
 /// The sign-in in use: where it is kept, and Linear's addresses for
@@ -328,6 +396,9 @@ pub struct Auth {
     client_id: String,
     /// Whether `LINEAR_API_KEY` in the environment counts.
     use_environment: bool,
+    /// Monotonic counter bumped whenever credentials are saved or disconnected,
+    /// used by `LinearClient` to invalidate per-connection capability caches.
+    generation: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Auth {
@@ -354,7 +425,43 @@ impl Auth {
     /// A sign-in kept in `store`, against `endpoints`. `LINEAR_API_KEY` in
     /// the environment is used only by [`Auth::from_env`].
     pub fn new(store: Arc<dyn CredentialStore>, endpoints: Endpoints) -> Self {
-        Self { store, endpoints, client_id: oauth::CLIENT_ID.to_owned(), use_environment: false }
+        Self {
+            store,
+            endpoints,
+            client_id: oauth::CLIENT_ID.to_owned(),
+            use_environment: false,
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Returns `Ok(Some(snapshot))` when connected through Claude Code,
+    /// `Ok(None)` when connected directly via OAuth/API key, or `Err` when
+    /// not connected or stored settings are invalid.
+    ///
+    /// Reads in reverse order of `save`/`disconnect` (`generation` → `revision`
+    /// → `load`) so a concurrent reconnect cannot pair an old call with the
+    /// new connection's cache key.
+    pub(crate) fn claude_connection_snapshot(&self) -> Result<Option<ClaudeConnectionSnapshot>> {
+        let auth_generation = self.generation();
+        let store_revision = self.store.revision();
+        match self.store.load()? {
+            Some(Saved { credentials: Credentials::Claude { mcp_server }, account }) => {
+                let validated = crate::claude::validate_stored_mcp_server(mcp_server.as_deref())?;
+                Ok(Some(ClaudeConnectionSnapshot {
+                    auth_generation,
+                    store_revision,
+                    mcp_server: validated,
+                    account,
+                }))
+            }
+            Some(_) => Ok(None),
+            None if self.environment_key().is_some() => Ok(None),
+            None => Err(Error::NotConnected),
+        }
     }
 
     pub fn endpoints(&self) -> &Endpoints {
@@ -482,7 +589,9 @@ impl Auth {
             }
             return Err(Error::NotReplaced(error.to_string()));
         }
-        self.store.save(&Saved { credentials, account })
+        self.store.save(&Saved { credentials, account })?;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Revoke an OAuth sign-in at Linear, then forget it. If Linear cannot
@@ -498,7 +607,9 @@ impl Auth {
             oauth::revoke(&self.endpoints, &refresh_token, "refresh_token")
                 .map_err(|error| Error::NotRevoked(error.to_string()))?;
         }
-        self.store.clear()
+        self.store.clear()?;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 }
 
@@ -550,5 +661,37 @@ mod tests {
         let auth = Auth::new(Arc::new(MemoryStore::default()), Endpoints::at("http://127.0.0.1:1"));
         assert_eq!(auth.connection().unwrap(), Connection::NotConnected);
         assert_eq!(auth.current().unwrap_err(), Error::NotConnected);
+    }
+
+    #[test]
+    fn keychain_store_revision_reports_unreadable_path_and_errors_on_write_failure() {
+        let unique = format!(
+            "tempest-linear-rev-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        let store = KeychainStore::new(&Paths::new(dir.clone()));
+
+        // Missing file before first save is a known empty revision.
+        assert_eq!(store.revision().as_deref(), Some(""));
+
+        // Bumping writes a non-empty token that changes on every bump.
+        store.bump_revision().unwrap();
+        let first = store.revision().expect("readable revision after bump");
+        assert!(!first.is_empty());
+        store.bump_revision().unwrap();
+        let second = store.revision().expect("readable revision after second bump");
+        assert_ne!(first, second);
+
+        // If `linear-auth.rev` is a directory, reading returns None (disabling caching)
+        // and bumping returns an error instead of silently succeeding.
+        fs::remove_file(&store.rev_file).unwrap();
+        fs::create_dir(&store.rev_file).unwrap();
+        assert_eq!(store.revision(), None);
+        assert!(store.bump_revision().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

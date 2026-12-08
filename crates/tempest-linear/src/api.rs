@@ -7,7 +7,7 @@
 //! `IssueFilter`; [`LinearClient::search_issues`] pages through the result.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -22,8 +22,10 @@ pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
 /// confirm no competing Tempest instance overwrote it.
 pub const DEFAULT_CLAIM_VERIFY_DELAY: Duration = Duration::from_secs(2);
 
-use crate::claude::{self, ClaudeRunner, ProcessClaudeRunner};
-use crate::credentials::{Account, Auth, Credentials};
+use crate::claude::{
+    self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
+};
+use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
 use crate::http;
 use crate::{Error, Result};
 
@@ -32,6 +34,11 @@ use crate::{Error, Result};
 pub struct LinearClient {
     auth: Auth,
     claude: Arc<dyn ClaudeRunner>,
+    /// Remembers the active Claude connection snapshot when Claude reported
+    /// that the Linear connector cannot create or read URL+metadata claim
+    /// attachments, avoiding an extra headless Claude call on every subsequent
+    /// ticket pickup until credentials change.
+    claude_claim_attachments_unsupported: Arc<Mutex<Option<ClaudeConnectionSnapshot>>>,
 }
 
 /// The signed-in person.
@@ -625,7 +632,38 @@ impl LinearClient {
     /// A client with a custom [`ClaudeRunner`] (used by tests to avoid running
     /// the real `claude` CLI).
     pub fn with_claude_runner(auth: Auth, claude: Arc<dyn ClaudeRunner>) -> Self {
-        Self { auth, claude }
+        Self { auth, claude, claude_claim_attachments_unsupported: Arc::new(Mutex::new(None)) }
+    }
+
+    fn is_claude_claim_attachments_unsupported(&self, snapshot: &ClaudeConnectionSnapshot) -> bool {
+        if snapshot.store_revision.is_none() {
+            return false;
+        }
+        let guard = self
+            .claude_claim_attachments_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref() == Some(snapshot)
+    }
+
+    /// Record `snapshot` as lacking claim-attachment support if the active
+    /// connection still matches `snapshot`. Returns `false` when the active
+    /// connection changed while the Claude call was in flight.
+    fn mark_claude_claim_attachments_unsupported(
+        &self,
+        snapshot: ClaudeConnectionSnapshot,
+    ) -> bool {
+        if self.auth.claude_connection_snapshot().ok().flatten().as_ref() != Some(&snapshot) {
+            return false;
+        }
+        if snapshot.store_revision.is_some() {
+            let mut guard = self
+                .claude_claim_attachments_unsupported
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(snapshot);
+        }
+        true
     }
 
     /// The signed-in person's kept sign-in, against Linear itself.
@@ -1017,20 +1055,68 @@ impl LinearClient {
     }
 
     /// Create or replace Tempest's idempotent per-issue claim attachment.
+    ///
+    /// Returns `Ok(None)` when connected via Claude and the active Linear
+    /// connector does not expose a URL+metadata attachment-creation tool.
     pub fn upsert_claim_attachment(
         &self,
         issue_id: &str,
         instance_id: &str,
         claim_id: &str,
-    ) -> Result<String> {
-        if let Some(mcp_server) = self.claude_mode()? {
-            return claude::upsert_claim_attachment(
+    ) -> Result<Option<String>> {
+        if let Some(snapshot) = self.auth.claude_connection_snapshot()? {
+            if self.is_claude_claim_attachments_unsupported(&snapshot) {
+                return Ok(None);
+            }
+            return match claude::upsert_claim_attachment(
                 &*self.claude,
-                mcp_server.as_deref(),
+                snapshot.mcp_server.as_deref(),
                 issue_id,
                 instance_id,
                 claim_id,
-            );
+            )? {
+                ClaimAttachmentUpsert::Created(id) => Ok(Some(id)),
+                ClaimAttachmentUpsert::Unsupported => {
+                    if !self.mark_claude_claim_attachments_unsupported(snapshot) {
+                        return Err(Error::Api(
+                            "Linear connection changed while claiming the issue; retry with the current connection."
+                                .into(),
+                        ));
+                    }
+                    Ok(None)
+                }
+                ClaimAttachmentUpsert::UnsupportedWithId(id) => {
+                    // Contradictory reply: never cache unsupported, and only
+                    // delete `id` after confirming it is actually Tempest's
+                    // claim attachment (`CLAIM_ATTACHMENT_URL`) on this issue so
+                    // an unrelated attachment can never be deleted by mistake.
+                    let is_verified_claim = matches!(
+                        claude::read_claim_attachment(
+                            &*self.claude,
+                            snapshot.mcp_server.as_deref(),
+                            issue_id,
+                        ),
+                        Ok(ClaimAttachmentRead::Supported(Some(att))) if att.id == id
+                    );
+                    if !is_verified_claim {
+                        return Err(Error::Api(format!(
+                            "Claude reported claim attachments are unsupported but returned unverified attachment ID {id}; left untouched."
+                        )));
+                    }
+                    if let Err(del_err) = claude::delete_attachment(
+                        &*self.claude,
+                        snapshot.mcp_server.as_deref(),
+                        &id,
+                    ) {
+                        return Err(Error::Api(format!(
+                            "Claude reported claim attachments are unsupported but returned attachment ID {id}; cleanup failed ({del_err})."
+                        )));
+                    }
+                    Err(Error::Api(format!(
+                        "Claude reported claim attachments are unsupported but returned attachment ID {id} (removed)."
+                    )))
+                }
+            };
         }
         let short_instance: String = instance_id.chars().take(8).collect();
         let input = json!({
@@ -1050,7 +1136,7 @@ impl LinearClient {
         }
         data.attachment_create
             .attachment
-            .map(|a| a.id)
+            .map(|a| Some(a.id))
             .ok_or_else(|| Error::Api("Linear saved the claim attachment without an ID.".into()))
     }
 
@@ -1068,15 +1154,23 @@ impl LinearClient {
     }
 
     /// Read Tempest's claim attachment on `issue_id`, if present.
-    fn read_claim_attachment(&self, issue_id: &str) -> Result<Option<AttachmentNode>> {
-        if let Some(mcp_server) = self.claude_mode()? {
-            return claude::read_claim_attachment(&*self.claude, mcp_server.as_deref(), issue_id);
+    fn read_claim_attachment(&self, issue_id: &str) -> Result<ClaimAttachmentRead> {
+        if let Some(snapshot) = self.auth.claude_connection_snapshot()? {
+            let result = claude::read_claim_attachment(
+                &*self.claude,
+                snapshot.mcp_server.as_deref(),
+                issue_id,
+            )?;
+            if matches!(result, ClaimAttachmentRead::Unsupported) {
+                self.mark_claude_claim_attachments_unsupported(snapshot);
+            }
+            return Ok(result);
         }
         let data: IssueAttachmentsData =
             self.query(ISSUE_ATTACHMENTS_QUERY, json!({ "id": issue_id }))?;
-        Ok(data.issue.and_then(|issue| {
+        Ok(ClaimAttachmentRead::Supported(data.issue.and_then(|issue| {
             issue.attachments.nodes.into_iter().find(|att| att.url == CLAIM_ATTACHMENT_URL)
-        }))
+        })))
     }
 
     /// Move an issue to the named workflow state on its team.
@@ -1164,9 +1258,10 @@ impl LinearClient {
 
     /// Verify that an issue is still in `expected_available_status` and, when
     /// `target_in_progress_status` is `Some`, write a unique per-instance claim
-    /// attachment (`CLAIM_ATTACHMENT_URL`), transition the issue, wait
-    /// `verify_delay`, and re-read the claim attachment to ensure no competing
-    /// Tempest instance overwrote it.
+    /// attachment (`CLAIM_ATTACHMENT_URL`) when supported by the connection,
+    /// transition the issue, and (when a claim attachment was written) wait
+    /// `verify_delay` and re-read it to ensure no competing Tempest instance
+    /// overwrote it.
     pub fn claim_issue_for_worktree(
         &self,
         issue_id_or_identifier: &str,
@@ -1224,7 +1319,9 @@ impl LinearClient {
                     {
                         rollback_notes.push(format!("could not restore previous status: {rb_err}"));
                     }
-                    if let Err(del_err) = self.delete_attachment(&attachment_id) {
+                    if let Some(att_id) = &attachment_id
+                        && let Err(del_err) = self.delete_attachment(att_id)
+                    {
                         rollback_notes
                             .push(format!("could not remove claim attachment: {del_err}"));
                     }
@@ -1239,45 +1336,51 @@ impl LinearClient {
             }
         };
 
-        if !verify_delay.is_zero() {
-            std::thread::sleep(verify_delay);
-        }
-
-        let current_claim = match self.read_claim_attachment(&updated.summary.id) {
-            Ok(claim) => claim,
-            Err(verify_err) => {
-                // Verification failed after we moved the ticket: roll back our
-                // state change and claim attachment so the ticket is not left
-                // stranded in In Progress without a worktree.
-                let mut rollback_notes = Vec::new();
-                if let Some(prev_id) = &previous_state_id
-                    && let Err(rb_err) = self.update_issue_state(&updated.summary.id, prev_id)
-                {
-                    rollback_notes.push(format!("could not restore previous status: {rb_err}"));
-                }
-                if let Err(del_err) = self.delete_attachment(&attachment_id) {
-                    rollback_notes.push(format!("could not remove claim attachment: {del_err}"));
-                }
-                if rollback_notes.is_empty() {
-                    return Err(verify_err);
-                }
-                return Err(Error::Api(format!(
-                    "{verify_err}; rollback incomplete ({})",
-                    rollback_notes.join("; ")
-                )));
+        if let Some(att_id) = &attachment_id {
+            if !verify_delay.is_zero() {
+                std::thread::sleep(verify_delay);
             }
-        };
-        let surviving_claim_id = current_claim
-            .as_ref()
-            .and_then(|att| att.metadata.get("claimId"))
-            .and_then(Value::as_str);
-        if surviving_claim_id != Some(claim_id) {
-            let winner_instance = current_claim
-                .as_ref()
-                .and_then(|att| att.metadata.get("instanceId"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return Ok(ClaimOutcome::ClaimedByAnother { winner_instance });
+
+            let current_claim = match self.read_claim_attachment(&updated.summary.id) {
+                Ok(ClaimAttachmentRead::Supported(claim)) => Some(claim),
+                Ok(ClaimAttachmentRead::Unsupported) => None,
+                Err(verify_err) => {
+                    // Verification failed after we moved the ticket: roll back our
+                    // state change and claim attachment so the ticket is not left
+                    // stranded in In Progress without a worktree.
+                    let mut rollback_notes = Vec::new();
+                    if let Some(prev_id) = &previous_state_id
+                        && let Err(rb_err) = self.update_issue_state(&updated.summary.id, prev_id)
+                    {
+                        rollback_notes.push(format!("could not restore previous status: {rb_err}"));
+                    }
+                    if let Err(del_err) = self.delete_attachment(att_id) {
+                        rollback_notes
+                            .push(format!("could not remove claim attachment: {del_err}"));
+                    }
+                    if rollback_notes.is_empty() {
+                        return Err(verify_err);
+                    }
+                    return Err(Error::Api(format!(
+                        "{verify_err}; rollback incomplete ({})",
+                        rollback_notes.join("; ")
+                    )));
+                }
+            };
+            if let Some(current_claim) = current_claim {
+                let surviving_claim_id = current_claim
+                    .as_ref()
+                    .and_then(|att| att.metadata.get("claimId"))
+                    .and_then(Value::as_str);
+                if surviving_claim_id != Some(claim_id) {
+                    let winner_instance = current_claim
+                        .as_ref()
+                        .and_then(|att| att.metadata.get("instanceId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    return Ok(ClaimOutcome::ClaimedByAnother { winner_instance });
+                }
+            }
         }
 
         let (comments, comments_truncated, comments_warning) =
@@ -1289,7 +1392,7 @@ impl LinearClient {
         Ok(ClaimOutcome::Claimed {
             issue: Box::new(updated),
             previous_state_id,
-            claim_attachment_id: Some(attachment_id),
+            claim_attachment_id: attachment_id,
             comments_warning,
         })
     }

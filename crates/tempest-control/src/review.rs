@@ -88,24 +88,67 @@ pub fn report_json(report: &ReviewReport, all: bool) -> Value {
 
 pub const START_TOOL: &str = "start_change_review";
 pub const WAIT_TOOL: &str = "wait_for_change_review";
-
-/// How to run a review and what to do with its report, whenever one is run.
-const HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, so tell the user the finding and the quotation and let them decide. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
+pub const PROMPT_NAME: &str = change_review::PROMPT_NAME;
 
 /// What agents are told about Change Review, if anything.
 pub fn instructions(mode: ChangeReviewMode) -> Option<String> {
     let when = match mode {
         ChangeReviewMode::Off => return None,
         ChangeReviewMode::WhenAsked => {
-            "Run it when the user asks for a change review, or asks you to review the change before opening a pull request. Do not run it unasked."
+            "Run it when the user asks for a change review, invokes `/tempest:change-review` (or writes `tempest:change-review`), or asks you to review the change before opening a pull request. Do not run it unasked."
         }
         ChangeReviewMode::Always => {
-            "Run it before you open a pull request (with `gh pr create` or any other way), and deal with what it reports before opening one. Skip it only when the user says to, or when the change has not been edited since its last review."
+            "Run it before you open a pull request (with `gh pr create` or any other way), or whenever the user invokes `/tempest:change-review` (or writes `tempest:change-review`), and deal with what it reports before opening one. Skip it only when the user says to, or when the change has not been edited since its last review."
         }
     };
     Some(format!(
-        "Change Review (start_change_review, wait_for_change_review): two independent reviewers check everything the worktree has changed since trunk, and Tempest works out from what they report which findings need your attention. {when}\n{HOW}"
+        "Change Review (start_change_review, wait_for_change_review): two independent reviewers check everything the worktree has changed since trunk, and Tempest works out from what they report which findings need your attention. {when}\n{}",
+        change_review::AGENT_HOW
     ))
+}
+
+/// The prompts `prompts/list` offers for Change Review (exposed as
+/// `/tempest:change-review` in MCP clients that mount server prompts as
+/// `/server:prompt`, such as Claude Code).
+pub fn prompts(mode: ChangeReviewMode) -> Vec<Value> {
+    if mode == ChangeReviewMode::Off {
+        return Vec::new();
+    }
+    vec![json!({
+        "name": PROMPT_NAME,
+        "description": change_review::COMMAND_DESCRIPTION,
+        "arguments": [
+            {
+                "name": "request",
+                "description": "Optional note about what the change is for (in the user's own words; otherwise inferred from the conversation).",
+                "required": false,
+            }
+        ],
+    })]
+}
+
+/// Resolve a `prompts/get` request for Change Review.
+pub fn get_prompt(
+    mode: ChangeReviewMode,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, ControlError> {
+    if mode == ChangeReviewMode::Off || name != PROMPT_NAME {
+        return Err(ControlError::not_found("unknown_prompt", format!("Unknown prompt: {name}")));
+    }
+    let extra = optional_text(args, "request")?;
+    Ok(json!({
+        "description": change_review::COMMAND_DESCRIPTION,
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": change_review::mcp_command_prompt(extra.as_deref()),
+                }
+            }
+        ],
+    }))
 }
 
 fn text(description: &str) -> Value {
@@ -491,5 +534,38 @@ mod tests {
         assert!(
             listed[0]["description"].as_str().unwrap().contains("before opening a pull request")
         );
+
+        // Prompt list & get follow the same setting.
+        assert!(prompts(ChangeReviewMode::Off).is_empty());
+        assert!(get_prompt(ChangeReviewMode::Off, PROMPT_NAME, &Map::new()).is_err());
+
+        for mode in [ChangeReviewMode::WhenAsked, ChangeReviewMode::Always] {
+            let prompt_list = prompts(mode);
+            assert_eq!(prompt_list.len(), 1);
+            assert_eq!(prompt_list[0]["name"], PROMPT_NAME);
+            assert_eq!(prompt_list[0]["arguments"][0]["name"], "request");
+            assert_eq!(prompt_list[0]["arguments"][0]["required"], false);
+
+            let plain = get_prompt(mode, PROMPT_NAME, &Map::new()).unwrap();
+            let text = plain["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(text.contains(START_TOOL) && text.contains(WAIT_TOOL), "{text}");
+            assert!(!text.contains("Additional context"), "{text}");
+
+            let with_note =
+                get_prompt(mode, PROMPT_NAME, &args(json!({ "request": "Focus on auth" })))
+                    .unwrap();
+            let text = with_note["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(text.contains("Focus on auth"), "{text}");
+
+            // Notes beyond MAX_COMMAND_REQUEST_CHARS are truncated to match reviewer prompt limits.
+            let long =
+                format!("{}TAIL_CANARY", "a".repeat(change_review::MAX_COMMAND_REQUEST_CHARS));
+            let capped = get_prompt(mode, PROMPT_NAME, &args(json!({ "request": long }))).unwrap();
+            let text = capped["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(!text.contains("TAIL_CANARY"), "note past cap must be truncated");
+
+            assert!(get_prompt(mode, "other", &Map::new()).is_err());
+            assert!(get_prompt(mode, PROMPT_NAME, &args(json!({ "request": 42 }))).is_err());
+        }
     }
 }

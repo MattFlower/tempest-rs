@@ -556,6 +556,8 @@ pub struct AppView {
     env_inputs: Option<settings::EnvInputs>,
     /// Where a personal Linear API key is pasted (Settings → Linear).
     linear_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
+    /// Optional custom Claude MCP server name (Settings → Linear).
+    linear_claude_server_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Global additional instructions for automatic Linear ticket pickup (Settings → Linear).
     linear_instructions_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
     /// Where an Anthropic Managed Agents API key is pasted (Settings → Claude Cloud).
@@ -793,6 +795,7 @@ impl AppView {
             settings_state: None,
             env_inputs: None,
             linear_key_input: None,
+            linear_claude_server_input: None,
             linear_instructions_input: None,
             claude_cloud_key_input: None,
             argument_inputs: None,
@@ -2101,6 +2104,8 @@ impl AppView {
                             Some(settings::ArgumentInputs::new(&config, window, cx));
                         self.env_inputs = Some(settings::EnvInputs::new(window, cx));
                         self.linear_key_input = Some(linear::key_input(window, cx));
+                        self.linear_claude_server_input =
+                            Some(linear::claude_server_input(window, cx));
                         self.linear_instructions_input =
                             Some(linear::instructions_input(&config, window, cx));
                         self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
@@ -2122,8 +2127,8 @@ impl AppView {
                     }
                     // Each time Settings opens: the sign-in may have changed
                     // (the command line, a Keychain unlocked since).
+                    self.load_linear_connection_for_settings(window, cx);
                     self.core.update(cx, |core, cx| {
-                        core.load_linear_connection(cx);
                         core.load_claude_cloud_status(cx);
                     });
                     cx.notify();

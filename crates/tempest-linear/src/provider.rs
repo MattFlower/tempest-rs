@@ -91,17 +91,27 @@ impl IssueProvider for LinearIssueProvider {
     /// Open issues assigned to or created by the signed-in person. Linear
     /// issues belong to teams, not repositories, so `repo_path` is not used.
     fn list_open_issues(&self, _repo_path: &Path) -> Result<Vec<IssueSummary>, String> {
+        const MAX_PAGES: usize = 100;
         let query = IssueQuery::open_mine();
         let mut issues = Vec::new();
         let mut after: Option<String> = None;
+        let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
             let page = self
                 .client
                 .search_issues(&query, PAGE_SIZE, after.as_deref())
                 .map_err(|error| error.to_string())?;
             issues.extend(page.nodes.iter().map(summary));
             match page.next {
-                Some(next) if issues.len() < LIST_LIMIT => after = Some(next),
+                Some(next)
+                    if pages < MAX_PAGES
+                        && issues.len() < LIST_LIMIT
+                        && seen_cursors.insert(next.clone()) =>
+                {
+                    after = Some(next);
+                }
                 _ => break,
             }
         }

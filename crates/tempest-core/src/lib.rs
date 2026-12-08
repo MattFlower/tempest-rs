@@ -23,6 +23,7 @@ pub mod fuzzy;
 pub mod host_helpers;
 pub mod host_worktrees;
 pub mod hosts;
+pub mod html_preview;
 pub mod import_links;
 pub mod issue;
 pub mod keystroke;

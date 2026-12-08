@@ -7,12 +7,13 @@
 //! `IssueFilter`; [`LinearClient::search_issues`] pages through the result.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tempest_core::config::{LinearRepoConfig, LinearTicketScope};
+use tempest_core::config::{LinearRepoConfig, LinearTicketScope, Paths};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
 pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
@@ -21,6 +22,7 @@ pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
 /// confirm no competing Tempest instance overwrote it.
 pub const DEFAULT_CLAIM_VERIFY_DELAY: Duration = Duration::from_secs(2);
 
+use crate::claude::{self, ClaudeRunner, ProcessClaudeRunner};
 use crate::credentials::{Account, Auth, Credentials};
 use crate::http;
 use crate::{Error, Result};
@@ -29,6 +31,7 @@ use crate::{Error, Result};
 #[derive(Clone, Debug)]
 pub struct LinearClient {
     auth: Auth,
+    claude: Arc<dyn ClaudeRunner>,
 }
 
 /// The signed-in person.
@@ -363,7 +366,7 @@ impl IssueQuery {
 
 /// Maximum number of comments fetched per issue (Linear returns newest first,
 /// so this keeps the most recent comments).
-const MAX_ISSUE_COMMENTS: usize = 200;
+pub(crate) const MAX_ISSUE_COMMENTS: usize = 200;
 /// Comments asked for per GraphQL page.
 const COMMENTS_PAGE_SIZE: u32 = 50;
 
@@ -463,11 +466,11 @@ struct IssueCommentsData {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct AttachmentNode {
-    id: String,
-    url: String,
+pub(crate) struct AttachmentNode {
+    pub(crate) id: String,
+    pub(crate) url: String,
     #[serde(default)]
-    metadata: Value,
+    pub(crate) metadata: Value,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -476,10 +479,10 @@ struct AttachmentsConnection {
     nodes: Vec<AttachmentNode>,
 }
 
-struct IssueWithTeamStates {
-    issue: Issue,
-    team: TeamWithStates,
-    attachments: Vec<AttachmentNode>,
+pub(crate) struct IssueWithTeamStates {
+    pub(crate) issue: Issue,
+    pub(crate) team: TeamWithStates,
+    pub(crate) attachments: Vec<AttachmentNode>,
 }
 
 #[derive(Deserialize)]
@@ -616,21 +619,55 @@ fn read_answer(reply: &http::Reply) -> Answer {
 
 impl LinearClient {
     pub fn new(auth: Auth) -> Self {
-        Self { auth }
+        Self::with_claude_runner(auth, Arc::new(ProcessClaudeRunner::from_env()))
+    }
+
+    /// A client with a custom [`ClaudeRunner`] (used by tests to avoid running
+    /// the real `claude` CLI).
+    pub fn with_claude_runner(auth: Auth, claude: Arc<dyn ClaudeRunner>) -> Self {
+        Self { auth, claude }
     }
 
     /// The signed-in person's kept sign-in, against Linear itself.
     pub fn from_env() -> Self {
-        Self::new(Auth::from_env())
+        Self::from_paths(&Paths::from_env())
+    }
+
+    /// The signed-in person's kept sign-in using `paths` for lock files and
+    /// `config.json`.
+    pub fn from_paths(paths: &Paths) -> Self {
+        Self::with_claude_runner(
+            Auth::from_paths(paths),
+            Arc::new(ProcessClaudeRunner::new(paths.clone())),
+        )
     }
 
     pub fn auth(&self) -> &Auth {
         &self.auth
     }
 
+    /// Returns `Ok(Some(mcp_server))` when connected through Claude Code,
+    /// `Ok(None)` when connected directly to Linear's GraphQL API, or `Err`
+    /// when not connected or credentials cannot be loaded.
+    fn claude_mode(&self) -> Result<Option<Option<String>>> {
+        match self.auth.current()? {
+            Credentials::Claude { mcp_server } => {
+                let validated = claude::validate_stored_mcp_server(mcp_server.as_deref())?;
+                Ok(Some(validated))
+            }
+            Credentials::OAuth { .. } | Credentials::ApiKey { .. } => Ok(None),
+        }
+    }
+
     /// Send a query with these credentials, refreshing once if Linear
     /// refuses them.
     fn send(&self, credentials: Credentials, body: &Value) -> Result<Value> {
+        if matches!(credentials, Credentials::Claude { .. }) {
+            return Err(Error::Api(
+                "Direct Linear GraphQL queries are not available while connected via Claude."
+                    .into(),
+            ));
+        }
         let mut credentials = credentials;
         for attempt in 0..2 {
             let authorization = credentials.authorization();
@@ -665,12 +702,18 @@ impl LinearClient {
 
     /// The signed-in person.
     pub fn viewer(&self) -> Result<Viewer> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::viewer(&*self.claude, mcp_server.as_deref());
+        }
         self.query::<ViewerData>(VIEWER_QUERY, json!({})).map(|data| data.viewer)
     }
 
     /// Who `credentials` belong to, before they are kept: checks a pasted
-    /// key or a new sign-in. A refusal is not refreshed.
+    /// key, a new sign-in, or Claude's Linear connector. A refusal is not refreshed.
     pub fn viewer_for(&self, credentials: &Credentials) -> Result<Viewer> {
+        if let Credentials::Claude { mcp_server } = credentials {
+            return claude::viewer(&*self.claude, mcp_server.as_deref());
+        }
         let body = json!({ "query": VIEWER_QUERY, "variables": {} });
         let reply =
             http::post_json(&self.auth.endpoints().api, Some(&credentials.authorization()), &body)?;
@@ -689,22 +732,27 @@ impl LinearClient {
     /// Comments are fetched in a separate query so a comment error or timeout
     /// never disguises an existing issue as missing or blocks worktree creation.
     pub fn issue(&self, id: &str) -> Result<Option<Issue>> {
-        match self.query::<IssueData>(&issue_query(), json!({ "id": id })) {
-            Ok(data) => match data.issue {
-                Some(mut issue) => {
-                    let (comments, comments_truncated, _warning) = self
-                        .load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
-                    issue.comments = comments;
-                    issue.comments_truncated = comments_truncated;
-                    Ok(Some(issue))
+        let fetched = if let Some(mcp_server) = self.claude_mode()? {
+            claude::issue_without_comments(&*self.claude, mcp_server.as_deref(), id)?
+        } else {
+            match self.query::<IssueData>(&issue_query(), json!({ "id": id })) {
+                Ok(data) => data.issue,
+                // Linear answers an unknown issue with an error, not null.
+                Err(Error::Api(message)) if message.to_ascii_lowercase().contains("not found") => {
+                    None
                 }
-                None => Ok(None),
-            },
-            // Linear answers an unknown issue with an error, not null.
-            Err(Error::Api(message)) if message.to_ascii_lowercase().contains("not found") => {
-                Ok(None)
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
+        };
+        match fetched {
+            Some(mut issue) => {
+                let (comments, comments_truncated, _warning) =
+                    self.load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
+                issue.comments = comments;
+                issue.comments_truncated = comments_truncated;
+                Ok(Some(issue))
+            }
+            None => Ok(None),
         }
     }
 
@@ -712,6 +760,9 @@ impl LinearClient {
     /// [`MAX_ISSUE_COMMENTS`], newest pages first as Linear orders them).
     /// Returns `(comments, truncated)`.
     pub fn issue_comments(&self, id: &str) -> Result<(Vec<Comment>, bool)> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::issue_comments(&*self.claude, mcp_server.as_deref(), id);
+        }
         let mut comments = Vec::new();
         let truncated = self.fetch_comments_from(id, None, &mut comments)?;
         Ok((comments, truncated))
@@ -786,6 +837,16 @@ impl LinearClient {
         issue_id: &str,
         identifier: &str,
     ) -> (Vec<Comment>, bool, Option<String>) {
+        if let Ok(Some(mcp_server)) = self.claude_mode() {
+            return match claude::issue_comments(&*self.claude, mcp_server.as_deref(), identifier) {
+                Ok((comments, truncated)) => (comments, truncated, None),
+                Err(err) => (
+                    Vec::new(),
+                    false,
+                    Some(format!("Could not fetch comments for Linear issue {identifier}: {err}")),
+                ),
+            };
+        }
         let mut comments = Vec::new();
         match self.fetch_comments_from(issue_id, None, &mut comments) {
             Ok(truncated) => (comments, truncated, None),
@@ -819,6 +880,15 @@ impl LinearClient {
         first: u32,
         after: Option<&str>,
     ) -> Result<Page<IssueSummary>> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::search_issues(
+                &*self.claude,
+                mcp_server.as_deref(),
+                query,
+                first,
+                after,
+            );
+        }
         let variables =
             json!({ "filter": query.filter(), "first": first.clamp(1, 250), "after": after });
         let data: IssuesData = self.query(&search_query(), variables)?;
@@ -832,6 +902,9 @@ impl LinearClient {
     /// paginated queries to stay well below Linear's 10,000-point per-query
     /// complexity limit.
     pub fn list_teams(&self) -> Result<Vec<TeamWithStates>> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::list_teams(&*self.claude, mcp_server.as_deref());
+        }
         let mut teams: Vec<TeamWithStates> = Vec::new();
         let mut after: Option<String> = None;
         loop {
@@ -882,6 +955,9 @@ impl LinearClient {
 
     /// Fetch one issue along with its team's workflow states.
     fn issue_with_team_states(&self, id: &str) -> Result<Option<IssueWithTeamStates>> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::issue_with_team_states(&*self.claude, mcp_server.as_deref(), id);
+        }
         match self.query::<IssueWithTeamStatesRaw>(&issue_with_states_query(), json!({ "id": id }))
         {
             Ok(data) => match data.issue {
@@ -910,6 +986,24 @@ impl LinearClient {
 
     /// Move an issue to a specific workflow state ID belonging to its team.
     pub fn update_issue_state(&self, issue_id: &str, state_id: &str) -> Result<Issue> {
+        self.update_issue_state_expecting(issue_id, state_id, None)
+    }
+
+    fn update_issue_state_expecting(
+        &self,
+        issue_id: &str,
+        state_id: &str,
+        expected_state_name: Option<&str>,
+    ) -> Result<Issue> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::update_issue_state(
+                &*self.claude,
+                mcp_server.as_deref(),
+                issue_id,
+                state_id,
+                expected_state_name,
+            );
+        }
         let data: IssueUpdateData = self.query(
             &update_issue_state_mutation(),
             json!({ "id": issue_id, "stateId": state_id }),
@@ -929,7 +1023,16 @@ impl LinearClient {
         instance_id: &str,
         claim_id: &str,
     ) -> Result<String> {
-        let short_instance = &instance_id[..instance_id.len().min(8)];
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::upsert_claim_attachment(
+                &*self.claude,
+                mcp_server.as_deref(),
+                issue_id,
+                instance_id,
+                claim_id,
+            );
+        }
+        let short_instance: String = instance_id.chars().take(8).collect();
         let input = json!({
             "issueId": issue_id,
             "url": CLAIM_ATTACHMENT_URL,
@@ -953,6 +1056,9 @@ impl LinearClient {
 
     /// Delete a Linear attachment by ID.
     pub fn delete_attachment(&self, attachment_id: &str) -> Result<()> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::delete_attachment(&*self.claude, mcp_server.as_deref(), attachment_id);
+        }
         let data: AttachmentDeleteData =
             self.query(ATTACHMENT_DELETE_MUTATION, json!({ "id": attachment_id }))?;
         if !data.attachment_delete.success {
@@ -963,6 +1069,9 @@ impl LinearClient {
 
     /// Read Tempest's claim attachment on `issue_id`, if present.
     fn read_claim_attachment(&self, issue_id: &str) -> Result<Option<AttachmentNode>> {
+        if let Some(mcp_server) = self.claude_mode()? {
+            return claude::read_claim_attachment(&*self.claude, mcp_server.as_deref(), issue_id);
+        }
         let data: IssueAttachmentsData =
             self.query(ISSUE_ATTACHMENTS_QUERY, json!({ "id": issue_id }))?;
         Ok(data.issue.and_then(|issue| {
@@ -986,7 +1095,11 @@ impl LinearClient {
             return Ok(StateTransition::Unchanged { issue: found.issue });
         }
         let previous_state = found.issue.summary.state.name.clone();
-        let updated = self.update_issue_state(&found.issue.summary.id, &target.id)?;
+        let updated = self.update_issue_state_expecting(
+            &found.issue.summary.id,
+            &target.id,
+            Some(&target.name),
+        )?;
         Ok(StateTransition::Moved { issue: updated, previous_state })
     }
 
@@ -1031,7 +1144,11 @@ impl LinearClient {
                 StateTransition::Unchanged { issue: found.issue }
             } else {
                 let previous_state = found.issue.summary.state.name.clone();
-                let updated = self.update_issue_state(&found.issue.summary.id, &target.id)?;
+                let updated = self.update_issue_state_expecting(
+                    &found.issue.summary.id,
+                    &target.id,
+                    Some(&target.name),
+                )?;
                 StateTransition::Moved { issue: updated, previous_state }
             }
         };
@@ -1093,15 +1210,31 @@ impl LinearClient {
         } else {
             let prev = (!found.issue.summary.state.id.is_empty())
                 .then(|| found.issue.summary.state.id.clone());
-            match self.update_issue_state(&found.issue.summary.id, &target.id) {
+            match self.update_issue_state_expecting(
+                &found.issue.summary.id,
+                &target.id,
+                Some(&target.name),
+            ) {
                 Ok(updated) => (updated, prev),
                 Err(error) => {
-                    if let Err(del_err) = self.delete_attachment(&attachment_id) {
-                        return Err(Error::Api(format!(
-                            "{error}; also could not remove claim attachment: {del_err}"
-                        )));
+                    let mut rollback_notes = Vec::new();
+                    if let Some(prev_id) = &prev
+                        && let Err(rb_err) =
+                            self.update_issue_state(&found.issue.summary.id, prev_id)
+                    {
+                        rollback_notes.push(format!("could not restore previous status: {rb_err}"));
                     }
-                    return Err(error);
+                    if let Err(del_err) = self.delete_attachment(&attachment_id) {
+                        rollback_notes
+                            .push(format!("could not remove claim attachment: {del_err}"));
+                    }
+                    if rollback_notes.is_empty() {
+                        return Err(error);
+                    }
+                    return Err(Error::Api(format!(
+                        "{error}; rollback incomplete ({})",
+                        rollback_notes.join("; ")
+                    )));
                 }
             }
         };
@@ -1167,14 +1300,24 @@ impl LinearClient {
     /// high-priority tickets beyond the first few pages are not starved.
     pub fn find_available_issues(&self, config: &LinearRepoConfig) -> Result<Vec<IssueSummary>> {
         const MAX_AVAILABLE_ISSUES: usize = 10_000;
+        const MAX_PAGES: usize = 200;
         let query = available_issues_query(config);
         let mut issues = Vec::new();
         let mut after: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
             let page = self.search_issues(&query, 100, after.as_deref())?;
             issues.extend(page.nodes);
             match page.next {
-                Some(next) if issues.len() < MAX_AVAILABLE_ISSUES => after = Some(next),
+                Some(next)
+                    if pages < MAX_PAGES
+                        && issues.len() < MAX_AVAILABLE_ISSUES
+                        && seen_cursors.insert(next.clone()) =>
+                {
+                    after = Some(next);
+                }
                 _ => break,
             }
         }

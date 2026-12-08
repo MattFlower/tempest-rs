@@ -895,6 +895,9 @@ pub struct Control {
 
 impl Control {
     pub fn new(hc: HcClient, paths: Paths, caller: Caller) -> Control {
+        let linear = tempest_linear::LinearIssueProvider::new(
+            tempest_linear::LinearClient::from_paths(&paths),
+        );
         Control {
             hc,
             paths,
@@ -913,7 +916,7 @@ impl Control {
             before_machine_id_lookup_hook: None,
             after_remote_ack_hook: None,
             before_helper_attach_hook: None,
-            linear: Default::default(),
+            linear,
         }
     }
 

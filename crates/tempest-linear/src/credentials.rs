@@ -60,6 +60,13 @@ pub enum Credentials {
     /// A personal API key.
     #[serde(rename = "apiKey", rename_all = "camelCase")]
     ApiKey { key: String },
+    /// Claude Code in JSON mode using its Linear connector / MCP server.
+    #[serde(rename = "claude", rename_all = "camelCase")]
+    Claude {
+        /// Optional custom MCP server name in Claude Code (e.g. `work-linear`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_server: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for Credentials {
@@ -71,17 +78,22 @@ impl std::fmt::Debug for Credentials {
                 .field("scope", scope)
                 .finish_non_exhaustive(),
             Credentials::ApiKey { .. } => f.debug_struct("ApiKey").finish_non_exhaustive(),
+            Credentials::Claude { mcp_server } => {
+                f.debug_struct("Claude").field("mcp_server", mcp_server).finish()
+            }
         }
     }
 }
 
 impl Credentials {
     /// The `Authorization` header: `Bearer <token>` for OAuth, the key as
-    /// it is for a personal API key.
+    /// it is for a personal API key. Empty for [`Credentials::Claude`], which
+    /// does not send HTTP requests to Linear directly.
     pub fn authorization(&self) -> String {
         match self {
             Credentials::OAuth { access_token, .. } => format!("Bearer {access_token}"),
             Credentials::ApiKey { key } => key.clone(),
+            Credentials::Claude { .. } => String::new(),
         }
     }
 
@@ -91,11 +103,12 @@ impl Credentials {
     }
 
     /// Whether these credentials include write permission for updating Linear
-    /// issue statuses. Personal API keys carry whatever permissions the user
-    /// created them with, so only read-only OAuth grants return `false`.
+    /// issue statuses. Personal API keys and Claude connectors carry whatever
+    /// permissions the user granted them, so only read-only OAuth grants
+    /// return `false`.
     pub fn has_write_scope(&self) -> bool {
         match self {
-            Credentials::ApiKey { .. } => true,
+            Credentials::ApiKey { .. } | Credentials::Claude { .. } => true,
             Credentials::OAuth { scope, .. } => {
                 scope.split(|c: char| c.is_whitespace() || c == ',').any(|s| s == "write")
             }
@@ -133,6 +146,8 @@ pub enum Connection {
     OAuth(Option<Account>),
     /// Through a key pasted into Settings.
     ApiKey(Option<Account>),
+    /// Through Claude Code's Linear connector (JSON mode).
+    Claude(Option<Account>),
     /// Through `LINEAR_API_KEY` in the environment.
     Environment,
 }
@@ -324,9 +339,15 @@ impl std::fmt::Debug for Auth {
 impl Auth {
     /// This channel's kept sign-in, against Linear itself.
     pub fn from_env() -> Self {
+        Self::from_paths(&Paths::from_env())
+    }
+
+    /// This channel's kept sign-in using `paths` for the refresh lock file,
+    /// against Linear itself.
+    pub fn from_paths(paths: &Paths) -> Self {
         Self {
             use_environment: true,
-            ..Self::new(Arc::new(KeychainStore::new(&Paths::from_env())), Endpoints::default())
+            ..Self::new(Arc::new(KeychainStore::new(paths)), Endpoints::default())
         }
     }
 
@@ -359,9 +380,28 @@ impl Auth {
             Some(Saved { credentials: Credentials::ApiKey { .. }, account }) => {
                 Connection::ApiKey(account)
             }
+            Some(Saved { credentials: Credentials::Claude { .. }, account }) => {
+                Connection::Claude(account)
+            }
             None if self.environment_key().is_some() => Connection::Environment,
             None => Connection::NotConnected,
         })
+    }
+
+    /// The configured custom Claude MCP server name when connected via Claude,
+    /// or `None` otherwise. Validates any stored value before returning it.
+    pub fn claude_mcp_server(&self) -> Result<Option<String>> {
+        match self.store.load()? {
+            Some(Saved { credentials: Credentials::Claude { mcp_server }, .. }) => {
+                crate::claude::validate_stored_mcp_server(mcp_server.as_deref())
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The signed-in person cached alongside the stored credentials, if any.
+    pub fn account(&self) -> Result<Option<Account>> {
+        Ok(self.store.load()?.and_then(|saved| saved.account))
     }
 
     /// Whether the current connection can write (update issue statuses).
@@ -394,6 +434,7 @@ impl Auth {
         match used {
             Credentials::OAuth { .. } => self.refresh(used),
             Credentials::ApiKey { .. } => Err(Error::SignInExpired(detail.to_owned())),
+            Credentials::Claude { .. } => Err(Error::Api(detail.to_owned())),
         }
     }
 
@@ -423,6 +464,12 @@ impl Auth {
     /// that could revoke it later; new OAuth tokens that were not kept are
     /// revoked in turn, if Linear can be told.
     pub fn save(&self, credentials: Credentials, account: Option<Account>) -> Result<()> {
+        let credentials = match credentials {
+            Credentials::Claude { mcp_server } => Credentials::Claude {
+                mcp_server: crate::claude::validate_stored_mcp_server(mcp_server.as_deref())?,
+            },
+            other => other,
+        };
         let _lock = self.store.lock()?;
         if let Some(Saved { credentials: old @ Credentials::OAuth { .. }, .. }) =
             self.store.load()?

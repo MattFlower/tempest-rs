@@ -25,6 +25,7 @@ use gpui_kit::{
 use tempest_core::attention::elapsed;
 use tempest_core::config::{AppConfig, Paths};
 use tempest_core::diff::{Row, RowKind};
+use tempest_core::html_preview::{HtmlDiffSides, HtmlPreviewMode};
 use tempest_core::markdown_diff::{self, DiffBlock};
 use tempest_core::pr::Tools;
 use tempest_core::pr::context::{self, DiffGap, EXPAND_CHUNK_LINES, ExpandedDiff, LineRange};
@@ -56,6 +57,7 @@ use tempest_ui::diff_render::{
     DiffScroll, PreparedDiff, PreparedRow, prepare_patch_diff, split_row, unified_row,
     wrap_diff_h_scroll,
 };
+use tempest_ui::html_preview_view::{self, HtmlSurfaceKey, HtmlWebSurface};
 use tempest_ui::markdown_diff_view;
 use tempest_ui::theme;
 use tempest_ui::widgets::{button, file_row, section};
@@ -366,12 +368,19 @@ pub struct PrReviewView {
     file_context_failed: HashSet<usize>,
     context_gen: u64,
     loading_context: Option<usize>,
-    /// Markdown files are shown rendered, their changes marked, not as text.
-    rendered_markdown: bool,
+    /// Markdown and HTML files are shown rendered, not as text.
+    rendered_preview: bool,
     /// Each Markdown file's rendered changes by file index, once worked out.
     markdown_diffs: HashMap<usize, Result<Rc<Vec<DiffBlock>>, String>>,
     loading_markdown: Option<usize>,
     markdown_scroll: ScrollHandle,
+    /// Each HTML file's prepared sandboxed before/after markup by file index.
+    html_diffs: HashMap<usize, Result<Rc<HtmlDiffSides>, String>>,
+    loading_html: HashSet<usize>,
+    html_preview_mode: HtmlPreviewMode,
+    html_surface_after: Option<HtmlWebSurface>,
+    html_surface_before: Option<HtmlWebSurface>,
+    html_open_url_tx: futures::channel::mpsc::UnboundedSender<String>,
     digests: Vec<FileDigest>,
     signals: DiffSignals,
     review_state: Option<PrReviewState>,
@@ -630,6 +639,19 @@ impl PrReviewView {
         .detach();
         let checks = ChecksPanelState::new(window, cx);
         let monitor = MonitorPanelState::new(window, cx);
+        let (html_open_url_tx, mut html_open_url_rx) =
+            futures::channel::mpsc::unbounded::<String>();
+        cx.spawn(async move |_this, cx| {
+            use futures::StreamExt as _;
+            while let Some(url) = html_open_url_rx.next().await {
+                cx.update(|cx| {
+                    if let Some(safe) = safe_http_url(&url) {
+                        cx.open_url(safe);
+                    }
+                });
+            }
+        })
+        .detach();
         let mut view = Self {
             tools,
             paths: None,
@@ -687,10 +709,17 @@ impl PrReviewView {
             file_context_failed: HashSet::new(),
             context_gen: 0,
             loading_context: None,
-            rendered_markdown: std::env::var_os("TEMPEST_REVIEW_MARKDOWN").is_some(),
+            rendered_preview: std::env::var_os("TEMPEST_REVIEW_MARKDOWN").is_some()
+                || std::env::var_os("TEMPEST_REVIEW_HTML").is_some(),
             markdown_diffs: HashMap::new(),
             loading_markdown: None,
             markdown_scroll: ScrollHandle::new(),
+            html_diffs: HashMap::new(),
+            loading_html: HashSet::new(),
+            html_preview_mode: HtmlPreviewMode::After,
+            html_surface_after: None,
+            html_surface_before: None,
+            html_open_url_tx,
             digests: Vec::new(),
             signals: DiffSignals::default(),
             review_state: None,
@@ -1003,6 +1032,9 @@ impl PrReviewView {
         self.context_gen += 1;
         self.markdown_diffs.clear();
         self.loading_markdown = None;
+        self.html_diffs.clear();
+        self.loading_html.clear();
+        self.clear_html_surfaces();
         self.loading_context = None;
         self.digests.clear();
         self.signals = DiffSignals::default();
@@ -1139,6 +1171,9 @@ impl PrReviewView {
                         this.context_gen += 1;
                         this.markdown_diffs.clear();
                         this.loading_markdown = None;
+                        this.html_diffs.clear();
+                        this.loading_html.clear();
+                        this.clear_html_surfaces();
                         this.loading_context = None;
                         this.diff_list.reset(0);
                         if this.page == Page::Changes {
@@ -2026,6 +2061,9 @@ impl PrReviewView {
                         this.context_gen += 1;
                         this.markdown_diffs.clear();
                         this.loading_markdown = None;
+                        this.html_diffs.clear();
+                        this.loading_html.clear();
+                        this.clear_html_surfaces();
                         this.loading_context = None;
                         this.expanded_moves.clear();
                         this.expanded_moves_gen += 1;
@@ -2080,6 +2118,7 @@ impl PrReviewView {
                     this.ensure_file_context(selected, false, false, cx);
                 }
                 this.apply_pending_jump(cx);
+                this.ensure_rendered_preview(cx);
                 cx.notify();
             });
             // A critique finding the reviewer added before the diff was
@@ -2264,19 +2303,51 @@ impl PrReviewView {
         cx.notify();
     }
 
-    /// Show Markdown files rendered, or as text again.
-    fn toggle_rendered_markdown(&mut self, cx: &mut Context<Self>) {
-        self.rendered_markdown = !self.rendered_markdown;
-        self.record_diff_option(
-            "rendered_markdown",
-            if self.rendered_markdown { "on" } else { "off" },
-            cx,
-        );
-        self.ensure_markdown_diff(cx);
+    /// Show Markdown and HTML files rendered, or as text again.
+    fn toggle_rendered_preview(&mut self, cx: &mut Context<Self>) {
+        self.rendered_preview = !self.rendered_preview;
+        let option =
+            if self.selected_html_file().is_some() { "rendered_html" } else { "rendered_markdown" };
+        self.record_diff_option(option, if self.rendered_preview { "on" } else { "off" }, cx);
+        if self.rendered_preview {
+            if self.is_selected_rendered_now() {
+                self.diff_search_open = false;
+                self.diff_search_matches.clear();
+            }
+            self.ensure_rendered_preview(cx);
+        } else {
+            self.clear_html_surfaces();
+        }
         cx.notify();
     }
 
-    /// The file shown, when it is one that can be read rendered.
+    pub(super) fn is_file_rendered_at(&self, file_index: usize) -> bool {
+        let Some(Ok(shown)) = &self.diff else {
+            return false;
+        };
+        let Some(file) = shown.files.get(file_index) else {
+            return false;
+        };
+        (markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty())
+            || Self::html_file_offered(file)
+    }
+
+    fn is_selected_rendered_now(&self) -> bool {
+        self.rendered_preview
+            && (self.selected_markdown_file().is_some() || self.selected_html_file().is_some())
+    }
+
+    fn html_file_offered(file: &DiffFile) -> bool {
+        use tempest_core::vcs::git_changes::ChangeType;
+        html_preview_view::offers_rendered(&file.path, file.binary)
+            && (!file.rows.is_empty()
+                || !matches!(
+                    file.status,
+                    ChangeType::Added | ChangeType::Deleted | ChangeType::Untracked
+                ))
+    }
+
+    /// The file shown, when it is Markdown that can be read rendered.
     fn selected_markdown_file(&self) -> Option<(usize, Arc<DiffFile>)> {
         let Some(Ok(shown)) = &self.diff else {
             return None;
@@ -2290,12 +2361,33 @@ impl PrReviewView {
             .then(|| (selected, file.clone()))
     }
 
+    /// The file shown, when it is HTML that can be previewed rendered.
+    fn selected_html_file(&self) -> Option<(usize, Arc<DiffFile>)> {
+        let Some(Ok(shown)) = &self.diff else {
+            return None;
+        };
+        if self.showing_orphaned || shown.files.is_empty() {
+            return None;
+        }
+        let selected = shown.selected.min(shown.files.len() - 1);
+        let file = &shown.files[selected];
+        Self::html_file_offered(file).then(|| (selected, file.clone()))
+    }
+
+    fn ensure_rendered_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.rendered_preview {
+            return;
+        }
+        self.ensure_markdown_diff(cx);
+        self.ensure_html_diff(cx);
+    }
+
     /// Work out the rendered changes of the Markdown file shown, if they
     /// are to be shown and are not known yet: both sides in full, from the
     /// patch itself when it adds or deletes the whole file, otherwise from
     /// the head commit (in a local clone, or else from GitHub).
     fn ensure_markdown_diff(&mut self, cx: &mut Context<Self>) {
-        if !self.rendered_markdown {
+        if !self.rendered_preview {
             return;
         }
         let Some((selected, file)) = self.selected_markdown_file() else {
@@ -2318,6 +2410,7 @@ impl PrReviewView {
             Some(Ok(detail)) if detail.local.as_ref().is_some_and(|l| l.up_to_date == Some(true))
         );
         let worktree = self.local_worktree_path().filter(|_| up_to_date).map(PathBuf::from);
+        let cached_full_text = self.file_contexts.get(&selected).map(|ctx| ctx.full_text.clone());
         let tools = self.tools.clone();
         let request = self.diff_request;
         self.loading_markdown = Some(selected);
@@ -2331,20 +2424,25 @@ impl PrReviewView {
                             file.rows.clone()
                         }
                         _ => {
-                            let local = repo_path.as_deref().and_then(|repo_path| {
-                                signals::read_local_file_at_head(
-                                    &tools,
-                                    repo_path,
-                                    worktree.as_deref(),
-                                    &head_oid,
-                                    &file.path,
-                                )
-                            });
-                            let text = match local {
-                                Some(text) => text,
-                                None => review::fetch_file_at(
-                                    &tools, &owner, &repo, &head_oid, &file.path,
-                                )?,
+                            let text = match cached_full_text {
+                                Some(cached) => (*cached).clone(),
+                                None => {
+                                    let local = repo_path.as_deref().and_then(|repo_path| {
+                                        signals::read_local_file_at_head(
+                                            &tools,
+                                            repo_path,
+                                            worktree.as_deref(),
+                                            &head_oid,
+                                            &file.path,
+                                        )
+                                    });
+                                    match local {
+                                        Some(text) => text,
+                                        None => review::fetch_file_at(
+                                            &tools, &owner, &repo, &head_oid, &file.path,
+                                        )?,
+                                    }
+                                }
                             };
                             signals::expand_diff_with_full_context(&file, &text)
                         }
@@ -2366,6 +2464,306 @@ impl PrReviewView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Load and sandbox both sides of the selected HTML file off the main
+    /// thread: from the patch itself when the file was added or deleted,
+    /// otherwise by expanding the patch with the head file (reusing any
+    /// already-loaded full context, then local git/worktree, then GitHub).
+    fn ensure_html_diff(&mut self, cx: &mut Context<Self>) {
+        if !self.rendered_preview {
+            return;
+        }
+        let Some((selected, file)) = self.selected_html_file() else {
+            return;
+        };
+        if matches!(self.html_diffs.get(&selected), Some(Ok(_)))
+            || self.loading_html.contains(&selected)
+        {
+            return;
+        }
+        let Some(Ok(shown)) = &self.diff else {
+            return;
+        };
+        let needs_full_head = !matches!(
+            file.status,
+            tempest_core::vcs::git_changes::ChangeType::Added
+                | tempest_core::vcs::git_changes::ChangeType::Deleted
+                | tempest_core::vcs::git_changes::ChangeType::Untracked
+        );
+        let cached_full_text = self.file_contexts.get(&selected).map(|ctx| ctx.full_text.clone());
+        // If `ensure_file_context` is already fetching this exact file's head
+        // text, wait for it instead of issuing a duplicate local/GitHub read;
+        // `ensure_file_context` calls `ensure_html_diff` when it settles.
+        if needs_full_head && cached_full_text.is_none() && self.loading_context == Some(selected) {
+            self.html_diffs.remove(&selected);
+            cx.notify();
+            return;
+        }
+        let head_oid = shown.head_oid.clone();
+        let Some((owner, repo, _)) = self.selected.clone() else {
+            return;
+        };
+        let repo_path = self.local_repo_path();
+        let up_to_date = matches!(
+            &self.detail,
+            Some(Ok(detail)) if detail.local.as_ref().is_some_and(|l| l.up_to_date == Some(true))
+        );
+        let worktree = self.local_worktree_path().filter(|_| up_to_date).map(PathBuf::from);
+        let tools = self.tools.clone();
+        let request = self.diff_request;
+        self.html_diffs.remove(&selected);
+        self.loading_html.insert(selected);
+        cx.spawn(async move |this, cx| {
+            let sides = cx
+                .background_executor()
+                .spawn(async move {
+                    use tempest_core::html_preview::MAX_HTML_PREVIEW_BYTES;
+                    use tempest_core::vcs::git_changes::ChangeType;
+                    match file.status {
+                        ChangeType::Added | ChangeType::Deleted | ChangeType::Untracked => {
+                            HtmlDiffSides::from_rows(file.status, &file.rows)
+                        }
+                        _ => {
+                            let text = match cached_full_text {
+                                Some(cached) => (*cached).clone(),
+                                None => {
+                                    let local = repo_path.as_deref().and_then(|repo_path| {
+                                        signals::read_local_file_at_head(
+                                            &tools,
+                                            repo_path,
+                                            worktree.as_deref(),
+                                            &head_oid,
+                                            &file.path,
+                                        )
+                                    });
+                                    match local {
+                                        Some(text) => text,
+                                        None => review::fetch_file_at(
+                                            &tools, &owner, &repo, &head_oid, &file.path,
+                                        )?,
+                                    }
+                                }
+                            };
+                            if text.len() > MAX_HTML_PREVIEW_BYTES {
+                                return Err(
+                                    "HTML file is too large to render (over 5 MB).".to_owned()
+                                );
+                            }
+                            if file.rows.is_empty() {
+                                return HtmlDiffSides::from_unchanged(&text);
+                            }
+                            let rows = signals::expand_diff_with_full_context(&file, &text);
+                            HtmlDiffSides::from_rows(file.status, &rows)
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_html.remove(&selected);
+                if this.diff_request != request {
+                    return;
+                }
+                if sides.is_ok() || !matches!(this.html_diffs.get(&selected), Some(Ok(_))) {
+                    this.html_diffs.insert(selected, sides.map(Rc::new));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn clear_html_surfaces(&mut self) {
+        self.html_surface_after = None;
+        self.html_surface_before = None;
+    }
+
+    /// Keep the sandboxed HTML preview surfaces synchronized with the active
+    /// HTML file and mode, releasing them when no rendered HTML file is shown.
+    fn sync_html_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active =
+            (self.page == Page::Changes && self.rendered_preview && !self.showing_orphaned)
+                .then(|| {
+                    let (selected, _) = self.selected_html_file()?;
+                    let sides = self.html_diffs.get(&selected)?.as_ref().ok()?.clone();
+                    Some((selected, sides))
+                })
+                .flatten();
+
+        let Some((selected, sides)) = active else {
+            self.clear_html_surfaces();
+            return;
+        };
+
+        let mode = sides.effective_mode(self.html_preview_mode);
+        let need_after = matches!(mode, HtmlPreviewMode::After | HtmlPreviewMode::SideBySide);
+        let need_before = matches!(mode, HtmlPreviewMode::Before | HtmlPreviewMode::SideBySide);
+
+        if need_after && let Some(after_html) = sides.after.as_deref() {
+            let surface = self.html_surface_after.get_or_insert_with(|| {
+                HtmlWebSurface::new(self.html_open_url_tx.clone(), window, cx)
+            });
+            surface.ensure_window(window, cx);
+            surface.load_if_needed(
+                HtmlSurfaceKey {
+                    diff_request: self.diff_request,
+                    file_index: selected,
+                    is_after: true,
+                },
+                after_html,
+            );
+        } else if sides.after.is_none() {
+            self.html_surface_after = None;
+        }
+
+        if need_before && let Some(before_html) = sides.before.as_deref() {
+            let surface = self.html_surface_before.get_or_insert_with(|| {
+                HtmlWebSurface::new(self.html_open_url_tx.clone(), window, cx)
+            });
+            surface.ensure_window(window, cx);
+            surface.load_if_needed(
+                HtmlSurfaceKey {
+                    diff_request: self.diff_request,
+                    file_index: selected,
+                    is_after: false,
+                },
+                before_html,
+            );
+        } else if sides.before.is_none() {
+            self.html_surface_before = None;
+        }
+    }
+
+    fn render_html_preview(&self, sides: &HtmlDiffSides, cx: &mut Context<Self>) -> AnyElement {
+        let mode = sides.effective_mode(self.html_preview_mode);
+        let mut bar = div()
+            .h(px(30.))
+            .flex_none()
+            .px_3()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .bg(theme::mantle())
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(11.));
+
+        if sides.has_both_sides() {
+            let mode_pill = |id: &'static str, label: &'static str, target: HtmlPreviewMode| {
+                chrome::seg_pill(id, label, mode == target).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if this.html_preview_mode != target {
+                            this.html_preview_mode = target;
+                            cx.notify();
+                        }
+                    },
+                ))
+            };
+            bar = bar
+                .child(mode_pill("review-html-mode-after", "After", HtmlPreviewMode::After))
+                .child(mode_pill("review-html-mode-before", "Before", HtmlPreviewMode::Before))
+                .child(mode_pill(
+                    "review-html-mode-split",
+                    "Side by Side",
+                    HtmlPreviewMode::SideBySide,
+                ));
+        } else if sides.unchanged {
+            bar = bar.child(div().text_color(theme::subtext()).child("Unchanged content"));
+        } else if sides.after.is_some() {
+            bar = bar.child(div().text_color(theme::green()).child("Added file"));
+        } else if sides.before.is_some() {
+            bar = bar.child(div().text_color(theme::red()).child("Deleted file"));
+        }
+
+        bar = bar.child(div().flex_1()).child(
+            div()
+                .text_color(theme::overlay())
+                .child("Sandboxed preview · scripts & external resources blocked"),
+        );
+
+        let pane = |surface: Option<&HtmlWebSurface>, selector: &'static str| -> AnyElement {
+            match surface {
+                Some(surface) => surface.element(selector),
+                None => div().size_full().min_h_0().into_any_element(),
+            }
+        };
+
+        let content: AnyElement = match mode {
+            HtmlPreviewMode::After => {
+                pane(self.html_surface_after.as_ref(), "html-preview-pane-after")
+            }
+            HtmlPreviewMode::Before => {
+                pane(self.html_surface_before.as_ref(), "html-preview-pane-before")
+            }
+            HtmlPreviewMode::SideBySide => div()
+                .size_full()
+                .min_h_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .border_r_1()
+                        .border_color(theme::surface0())
+                        .child(
+                            div()
+                                .h(px(22.))
+                                .flex_none()
+                                .px_3()
+                                .border_b_1()
+                                .border_color(theme::surface0())
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(theme::red())
+                                .child("Before"),
+                        )
+                        .child(div().flex_1().min_h_0().w_full().child(pane(
+                            self.html_surface_before.as_ref(),
+                            "html-preview-pane-before",
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(22.))
+                                .flex_none()
+                                .px_3()
+                                .border_b_1()
+                                .border_color(theme::surface0())
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(theme::green())
+                                .child("After"),
+                        )
+                        .child(div().flex_1().min_h_0().w_full().child(pane(
+                            self.html_surface_after.as_ref(),
+                            "html-preview-pane-after",
+                        ))),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .debug_selector(|| "html-preview-container".to_owned())
+            .child(bar)
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
+            .into_any_element()
     }
 
     /// Load full new-side file text for `file_index` (local git / up-to-date
@@ -2488,6 +2886,9 @@ impl PrReviewView {
                         },
                     );
                     this.file_context_failed.remove(&file_index);
+                    if matches!(this.html_diffs.get(&file_index), Some(Err(_))) {
+                        this.html_diffs.remove(&file_index);
+                    }
                     this.context_gen += 1;
                     if is_selected {
                         this.thread_cache = None;
@@ -2506,6 +2907,9 @@ impl PrReviewView {
                         if this.diff_search_open {
                             this.recompute_diff_search(cx);
                         }
+                        if this.rendered_preview {
+                            this.ensure_html_diff(cx);
+                        }
                     }
                 } else {
                     this.file_context_failed.insert(file_index);
@@ -2515,6 +2919,16 @@ impl PrReviewView {
                             true,
                             cx,
                         );
+                    }
+                    let is_selected = matches!(
+                        &this.diff,
+                        Some(Ok(s)) if !this.showing_orphaned && s.selected == file_index
+                    );
+                    if is_selected
+                        && this.rendered_preview
+                        && !matches!(this.html_diffs.get(&file_index), Some(Ok(_)))
+                    {
+                        this.ensure_html_diff(cx);
                     }
                 }
                 cx.notify();
@@ -2651,6 +3065,10 @@ impl PrReviewView {
         line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if line.is_some() && self.rendered_preview && self.is_file_rendered_at(file_index) {
+            self.rendered_preview = false;
+            self.clear_html_surfaces();
+        }
         self.pending_scroll_line = line.map(|l| (file_index, l, None));
         let already_selected =
             matches!(&self.diff, Some(Ok(s)) if !self.showing_orphaned && s.selected == file_index);
@@ -2670,6 +3088,10 @@ impl PrReviewView {
         };
         if shown.selected != target_file || self.active_prepared(target_file).is_none() {
             return;
+        }
+        if self.is_selected_rendered_now() {
+            self.rendered_preview = false;
+            self.clear_html_surfaces();
         }
         self.ensure_thread_cache();
         let item = match side {
@@ -2980,7 +3402,13 @@ impl PrReviewView {
             self.focus_check_log_search(window, cx);
             return;
         }
-        if command && !mods.shift && !mods.alt && key == "f" && self.page == Page::Changes {
+        if command
+            && !mods.shift
+            && !mods.alt
+            && key == "f"
+            && self.page == Page::Changes
+            && !self.is_selected_rendered_now()
+        {
             self.diff_search_open = true;
             self.diff_search.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
@@ -3084,7 +3512,7 @@ impl PrReviewView {
                 }
             }
             "s" => self.toggle_diff_layout(cx),
-            "r" => self.toggle_rendered_markdown(cx),
+            "r" => self.toggle_rendered_preview(cx),
             "m" => self.toggle_fold_moves(cx),
             "n" => self.toggle_notes(cx),
             "o" => self.open_current_file_in_editor(cx),
@@ -3092,7 +3520,7 @@ impl PrReviewView {
                 self.list_collapsed = !self.list_collapsed;
                 cx.notify();
             }
-            "/" => {
+            "/" if !self.is_selected_rendered_now() => {
                 self.diff_search_open = true;
                 self.diff_search.update(cx, |input, cx| input.focus(window, cx));
                 cx.notify();
@@ -3194,7 +3622,7 @@ impl PrReviewView {
         }
         self.load_selected_ai_context(cx);
         self.markdown_scroll = ScrollHandle::new();
-        self.ensure_markdown_diff(cx);
+        self.ensure_rendered_preview(cx);
         self.start_dwell();
         if let Some(Ok(shown)) = &self.diff
             && let Some(file) = shown.files.get(index)
@@ -3313,6 +3741,10 @@ impl PrReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_selected_rendered_now() {
+            self.rendered_preview = false;
+            self.clear_html_surfaces();
+        }
         let same = self.composer.as_ref() == Some(&target);
         if same {
             if self.inline_comment.read(cx).value().trim().is_empty() {
@@ -5268,8 +5700,11 @@ impl PrReviewView {
         };
         let markdown_offered =
             markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty();
-        let rendered_now = self.rendered_markdown && markdown_offered;
-        let body: AnyElement = if rendered_now {
+        let html_offered = Self::html_file_offered(file);
+        let rendered_markdown_now = self.rendered_preview && markdown_offered;
+        let rendered_html_now = self.rendered_preview && html_offered;
+        let rendered_now = rendered_markdown_now || rendered_html_now;
+        let body: AnyElement = if rendered_markdown_now {
             match self.markdown_diffs.get(&selected) {
                 Some(Ok(blocks)) => markdown_diff_view::render(
                     &format!("review-markdown-{selected}"),
@@ -5277,6 +5712,14 @@ impl PrReviewView {
                     &self.markdown_scroll,
                     open_safe_markdown_link,
                 ),
+                Some(Err(error)) => {
+                    note(format!("Could not render this file: {error}"), theme::red())
+                }
+                None => note("Rendering…".into(), theme::overlay()),
+            }
+        } else if rendered_html_now {
+            match self.html_diffs.get(&selected) {
+                Some(Ok(sides)) => self.render_html_preview(sides, cx),
                 Some(Err(error)) => {
                     note(format!("Could not render this file: {error}"), theme::red())
                 }
@@ -5457,7 +5900,7 @@ impl PrReviewView {
                 .into_any_element()
         };
 
-        let search_bar = self.diff_search_open.then(|| {
+        let search_bar = (self.diff_search_open && !rendered_now).then(|| {
             let count = if self.diff_search.read(cx).value().is_empty() {
                 String::new()
             } else if self.diff_search_matches.is_empty() {
@@ -5676,16 +6119,46 @@ impl PrReviewView {
                                         "review-toggle-markdown",
                                         IconName::BookOpenText,
                                         Some(label),
-                                        if self.rendered_markdown {
+                                        if self.rendered_preview {
                                             "Show this file as text (R)"
                                         } else {
                                             "Show this Markdown file rendered, its changes marked (R)"
                                         },
                                     )
-                                    .selected(self.rendered_markdown)
+                                    .selected(self.rendered_preview)
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
-                                            this.toggle_rendered_markdown(cx);
+                                            this.toggle_rendered_preview(cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(html_offered, |row| {
+                                let waiting_on_context = self.rendered_preview
+                                    && self.loading_context == Some(selected)
+                                    && !self.html_diffs.contains_key(&selected);
+                                let label = if self.loading_html.contains(&selected)
+                                    || waiting_on_context
+                                {
+                                    "Rendering…"
+                                } else {
+                                    "Rendered"
+                                };
+                                row.child(
+                                    chrome::tool_button(
+                                        "review-toggle-html",
+                                        IconName::Globe,
+                                        Some(label),
+                                        if self.rendered_preview {
+                                            "Show this file as text (R)"
+                                        } else {
+                                            "Show this HTML file rendered (R)"
+                                        },
+                                    )
+                                    .selected(self.rendered_preview)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.toggle_rendered_preview(cx);
                                         },
                                     )),
                                 )
@@ -5711,25 +6184,27 @@ impl PrReviewView {
                                     },
                                 )),
                             ))
-                            .child(
-                                chrome::tool_button(
-                                    "review-find-in-diff",
-                                    IconName::Search,
-                                    None,
-                                    tempest_core::keystroke::shortcut_label("Find in this file (⌘F)"),
-                                )
-                                .selected(self.diff_search_open)
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                            .when(!rendered_now, |row| {
+                                row.child(
+                                    chrome::tool_button(
+                                        "review-find-in-diff",
+                                        IconName::Search,
+                                        None,
+                                        tempest_core::keystroke::shortcut_label(
+                                            "Find in this file (⌘F)",
+                                        ),
+                                    )
+                                    .selected(self.diff_search_open)
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.diff_search_open = !this.diff_search_open;
                                         if this.diff_search_open {
                                             this.diff_search
                                                 .update(cx, |input, cx| input.focus(window, cx));
                                         }
                                         cx.notify();
-                                    },
-                                )),
-                            )
+                                    })),
+                                )
+                            })
                             .when(has_worktree, |row| {
                                 row.child(
                                     chrome::tool_button(
@@ -6504,7 +6979,7 @@ impl PrReviewView {
 }
 
 impl Render for PrReviewView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_light = theme::is_light();
         if self.theme_light != is_light {
             self.theme_light = is_light;
@@ -6519,11 +6994,15 @@ impl Render for PrReviewView {
                     self.rebuild_file_context(selected, full_file, None, cx);
                 }
             }
+            if self.rendered_preview {
+                self.ensure_markdown_diff(cx);
+            }
             self.sync_diagram_render(cx);
         }
         if self.page == Page::Changes {
             self.ensure_thread_cache();
         }
+        self.sync_html_surfaces(window, cx);
         let expected = self.diff_item_count();
         if self.diff_list.item_count() != expected {
             self.diff_list.reset(expected);
@@ -7621,7 +8100,7 @@ mod tests {
         view.update(cx, |view, cx| view.select_diff_file(1, cx));
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
-            assert!(view.rendered_markdown);
+            assert!(view.rendered_preview);
             assert!(view.markdown_diffs.get(&1).unwrap().is_err());
         });
         assert!(cx.debug_bounds("markdown-diff-added").is_none());
@@ -7634,6 +8113,708 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("diff-body").is_some(), "text again");
         assert!(cx.debug_bounds("markdown-diff-added").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn html_files_render_sandboxed_across_added_deleted_and_other_files(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_core::config::PathResolver;
+        use tempest_core::vcs::Tool;
+
+        cx.update(gpui_kit::init);
+        let resolver = PathResolver::default();
+        let tools = Tools {
+            git: Tool::new("git", Some("/nonexistent/git".into()), resolver.clone()),
+            jj: Tool::new("jj", Some("/nonexistent/jj".into()), resolver.clone()),
+            gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, Vec::new(), window, cx));
+        cx.run_until_parked();
+
+        let patch = "diff --git a/site/new.html b/site/new.html\n\
+                     new file mode 100644\n\
+                     --- /dev/null\n\
+                     +++ b/site/new.html\n\
+                     @@ -0,0 +1,4 @@\n\
+                     +<!DOCTYPE html>\n\
+                     +<html><body>\n\
+                     +<h1>Welcome</h1>\n\
+                     +</body></html>\n\
+                     diff --git a/site/old.htm b/site/old.htm\n\
+                     deleted file mode 100644\n\
+                     --- a/site/old.htm\n\
+                     +++ /dev/null\n\
+                     @@ -1,2 +0,0 @@\n\
+                     -<!DOCTYPE html>\n\
+                     -<p>Retired page</p>\n\
+                     diff --git a/site/edit.html b/site/edit.html\n\
+                     --- a/site/edit.html\n\
+                     +++ b/site/edit.html\n\
+                     @@ -5,1 +5,1 @@\n\
+                     -<p>Old</p>\n\
+                     +<p>New</p>\n\
+                     diff --git a/src/lib.rs b/src/lib.rs\n\
+                     new file mode 100644\n\
+                     --- /dev/null\n\
+                     +++ b/src/lib.rs\n\
+                     @@ -0,0 +1,1 @@\n\
+                     +pub fn f() {}\n\
+                     diff --git a/README.md b/README.md\n\
+                     new file mode 100644\n\
+                     --- /dev/null\n\
+                     +++ b/README.md\n\
+                     @@ -0,0 +1,1 @@\n\
+                     +# Docs\n";
+        let files: Vec<Arc<DiffFile>> =
+            parse_unified_diff_raw(patch).into_iter().map(Arc::new).collect();
+        let prepared = files
+            .iter()
+            .map(|file| {
+                Some(
+                    prepare_patch_diff(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        &file.rows,
+                        theme::is_light(),
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            view.selected = Some(("o".into(), "r".into(), 1));
+            view.detail = Some(Ok(Detail {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 1,
+                title: "Website".into(),
+                body: String::new(),
+                url: "https://github.com/o/r/pull/1".into(),
+                state: DetailState::Open,
+                author: "alice".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                head_ref_name: "site".into(),
+                base_ref_name: "main".into(),
+                head_ref_oid: "b".repeat(40),
+                is_cross_repository: false,
+                additions: 7,
+                deletions: 3,
+                changed_files: 5,
+                mergeable: Mergeable::Mergeable,
+                review_decision: None,
+                reviewers: Vec::new(),
+                checks: Vec::new(),
+                labels: Vec::new(),
+                viewer_login: None,
+                local: None,
+            }));
+            view.page = Page::Changes;
+            view.diff = Some(Ok(ShownDiff {
+                head_oid: "b".repeat(40),
+                files,
+                selected: 0,
+                prepared,
+                scroll: DiffScroll::default(),
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "HTML file starts as text");
+
+        // Toggle Rendered on the added HTML file.
+        let switch = cx.debug_bounds("review-toggle-html").expect("switch for HTML");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some(), "after preview rendered");
+        assert!(cx.debug_bounds("html-preview-pane-before").is_none(), "no before pane for added");
+        assert!(cx.debug_bounds("review-html-mode-before").is_none(), "no mode switch for added");
+        assert!(cx.debug_bounds("diff-body").is_none(), "text diff hidden");
+        view.read_with(cx, |view, _| {
+            let loaded = view
+                .html_surface_after
+                .as_ref()
+                .and_then(|s| s.loaded_html())
+                .expect("after html loaded");
+            assert!(loaded.starts_with(
+                "<!DOCTYPE html>\n<html>\n<meta http-equiv=\"Content-Security-Policy\""
+            ));
+            assert!(loaded.contains("<h1>Welcome</h1>"));
+            assert!(view.html_surface_before.is_none());
+        });
+
+        // Deleted HTML file shows the Before pane and releases the After surface.
+        view.update(cx, |view, cx| view.select_diff_file(1, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-before").is_some(), "deleted file shows before");
+        assert!(cx.debug_bounds("html-preview-pane-after").is_none());
+        view.read_with(cx, |view, _| {
+            let loaded = view
+                .html_surface_before
+                .as_ref()
+                .and_then(|s| s.loaded_html())
+                .expect("before html loaded");
+            assert!(loaded.contains("<p>Retired page</p>"));
+            assert!(view.html_surface_after.is_none());
+        });
+
+        // Edited HTML file that cannot fetch head reports an error and drops surfaces.
+        view.update(cx, |view, cx| view.select_diff_file(2, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.rendered_preview);
+            assert!(view.html_diffs.get(&2).unwrap().is_err());
+            assert!(view.html_surface_after.is_none());
+            assert!(view.html_surface_before.is_none());
+        });
+        assert!(cx.debug_bounds("html-preview-container").is_none());
+
+        // Plain code file hides the HTML toggle, shows text diff, and keeps surfaces released.
+        view.update(cx, |view, cx| view.select_diff_file(3, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-toggle-html").is_none());
+        assert!(cx.debug_bounds("review-toggle-markdown").is_none());
+        assert!(cx.debug_bounds("diff-body").is_some());
+
+        // Markdown file shares the same rendered mode seamlessly.
+        view.update(cx, |view, cx| view.select_diff_file(4, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("markdown-diff-added").is_some());
+        assert!(cx.debug_bounds("review-toggle-markdown").is_some());
+
+        // Returning to HTML and toggling off restores text diff and drops surfaces.
+        view.update(cx, |view, cx| view.select_diff_file(0, cx));
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("review-toggle-html").expect("switch stays");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "back to text");
+        assert!(cx.debug_bounds("html-preview-container").is_none());
+        view.read_with(cx, |view, _| {
+            assert!(view.html_surface_after.is_none());
+            assert!(view.html_surface_before.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn modified_html_files_switch_between_after_before_and_side_by_side(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_core::config::PathResolver;
+        use tempest_core::vcs::Tool;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git_bin = which_git();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new(&git_bin)
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(
+            dir.path().join("page.html"),
+            "<!DOCTYPE html>\n<html>\n<body>\n<h1>Before Title</h1>\n<p>Shared line</p>\n</body>\n</html>\n",
+        )
+        .unwrap();
+        run_git(&["add", "page.html"]);
+        run_git(&["commit", "-m", "base"]);
+        std::fs::write(
+            dir.path().join("page.html"),
+            "<!DOCTYPE html>\n<html>\n<body>\n<h1>After Title</h1>\n<p>Shared line</p>\n</body>\n</html>\n",
+        )
+        .unwrap();
+        run_git(&["add", "page.html"]);
+        run_git(&["commit", "-m", "head"]);
+        let head_oid = run_git(&["rev-parse", "HEAD"]);
+        let patch = run_git(&["diff", "HEAD~1", "HEAD"]);
+
+        let resolver = PathResolver::default();
+        let tools = Tools {
+            git: Tool::new("git", Some(git_bin), resolver.clone()),
+            jj: Tool::new("jj", Some("/nonexistent/jj".into()), resolver.clone()),
+            gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
+        };
+        let repo_path = dir.path().to_string_lossy().into_owned();
+        let local_repo = LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: repo_path.clone(),
+            vcs: tempest_core::types::VcsType::Git,
+            worktrees: Vec::new(),
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, vec![local_repo], window, cx));
+        cx.run_until_parked();
+
+        let files: Vec<Arc<DiffFile>> =
+            parse_unified_diff_raw(&patch).into_iter().map(Arc::new).collect();
+        let prepared = files
+            .iter()
+            .map(|file| {
+                Some(
+                    prepare_patch_diff(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        &file.rows,
+                        theme::is_light(),
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            view.selected = Some(("o".into(), "r".into(), 2));
+            view.detail = Some(Ok(Detail {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 2,
+                title: "Update page".into(),
+                body: String::new(),
+                url: "https://github.com/o/r/pull/2".into(),
+                state: DetailState::Open,
+                author: "alice".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                head_ref_name: "update-page".into(),
+                base_ref_name: "main".into(),
+                head_ref_oid: head_oid.clone(),
+                is_cross_repository: false,
+                additions: 1,
+                deletions: 1,
+                changed_files: 1,
+                mergeable: Mergeable::Mergeable,
+                review_decision: None,
+                reviewers: Vec::new(),
+                checks: Vec::new(),
+                labels: Vec::new(),
+                viewer_login: None,
+                local: Some(review::Local {
+                    repo_id: "r1".into(),
+                    repo_name: "r".into(),
+                    worktree_path: None,
+                    up_to_date: None,
+                }),
+            }));
+            view.page = Page::Changes;
+            view.diff = Some(Ok(ShownDiff {
+                head_oid,
+                files,
+                selected: 0,
+                prepared,
+                scroll: DiffScroll::default(),
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Turn on rendered mode: defaults to After.
+        let switch = cx.debug_bounds("review-toggle-html").expect("HTML toggle");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+        assert!(cx.debug_bounds("html-preview-pane-before").is_none());
+        assert!(cx.debug_bounds("review-html-mode-after").is_some());
+        assert!(cx.debug_bounds("review-html-mode-before").is_some());
+        assert!(cx.debug_bounds("review-html-mode-split").is_some());
+        view.read_with(cx, |view, _| {
+            let after = view.html_surface_after.as_ref().and_then(|s| s.loaded_html()).unwrap();
+            assert!(after.contains("<h1>After Title</h1>"));
+            assert!(after.contains("<p>Shared line</p>"));
+            assert!(!after.contains("<h1>Before Title</h1>"));
+        });
+
+        // Switch to Before.
+        let before_btn = cx.debug_bounds("review-html-mode-before").expect("Before button");
+        cx.simulate_click(before_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-before").is_some());
+        assert!(cx.debug_bounds("html-preview-pane-after").is_none());
+        view.read_with(cx, |view, _| {
+            let before = view.html_surface_before.as_ref().and_then(|s| s.loaded_html()).unwrap();
+            assert!(before.contains("<h1>Before Title</h1>"));
+            assert!(before.contains("<p>Shared line</p>"));
+            assert!(!before.contains("<h1>After Title</h1>"));
+        });
+
+        // Switch to Side by Side: both panes appear at once.
+        let split_btn = cx.debug_bounds("review-html-mode-split").expect("Side by Side button");
+        cx.simulate_click(split_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-before").is_some());
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+
+        // Leaving Changes page releases both preview surfaces.
+        view.update(cx, |view, cx| {
+            view.page = Page::Summary;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.html_surface_before.is_none());
+            assert!(view.html_surface_after.is_none());
+        });
+    }
+
+    fn which_git() -> String {
+        for candidate in ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"] {
+            if std::path::Path::new(candidate).exists() {
+                return candidate.to_owned();
+            }
+        }
+        "git".to_owned()
+    }
+
+    #[gpui_kit::test]
+    fn modified_html_deduplicates_head_fetch_and_retries_after_failure(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use gpui_kit::Modifiers;
+        use tempest_core::config::PathResolver;
+        use tempest_core::vcs::Tool;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("gh-count");
+        let fail_flag = dir.path().join("fail-once");
+        let gh_script = dir.path().join("fake-gh");
+        // Fake `gh` script that records only `contents/` fetches for our test
+        // files, fails while `fail-once` exists, and otherwise returns the full head HTML.
+        let body = format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *contents/site/b.html*)\n\
+                 echo x >> \"{}\"\n\
+                 ;;\n\
+             esac\n\
+             if [ -f \"{}\" ]; then\n\
+               echo \"offline\" >&2\n\
+               exit 1\n\
+             fi\n\
+             case \"$*\" in\n\
+               *contents/site/*)\n\
+                 printf '<!DOCTYPE html>\\n<html>\\n<body>\\n<p>Line 1</p>\\n<p>Line 2</p>\\n<p>Line 3</p>\\n<p>Line 4</p>\\n<h1>Updated</h1>\\n</body>\\n</html>\\n'\n\
+                 ;;\n\
+               *)\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n",
+            count_file.display(),
+            fail_flag.display(),
+        );
+        std::fs::write(&gh_script, body).unwrap();
+        std::fs::set_permissions(&gh_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolver = PathResolver::default();
+        let tools = Tools {
+            git: Tool::new("git", Some("/nonexistent/git".into()), resolver.clone()),
+            jj: Tool::new("jj", Some("/nonexistent/jj".into()), resolver.clone()),
+            gh: Tool::new("gh", Some(gh_script.to_string_lossy().into_owned()), resolver),
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, Vec::new(), window, cx));
+        cx.run_until_parked();
+
+        // A modified HTML file with a hunk starting at line 8 (so `is_expandable_file` is true).
+        let patch = "diff --git a/site/a.html b/site/a.html\n\
+                     --- a/site/a.html\n\
+                     +++ b/site/a.html\n\
+                     @@ -8,1 +8,1 @@\n\
+                     -<h1>Original</h1>\n\
+                     +<h1>Updated</h1>\n\
+                     diff --git a/site/b.html b/site/b.html\n\
+                     --- a/site/b.html\n\
+                     +++ b/site/b.html\n\
+                     @@ -8,1 +8,1 @@\n\
+                     -<h1>Original</h1>\n\
+                     +<h1>Updated</h1>\n";
+        let files: Vec<Arc<DiffFile>> =
+            parse_unified_diff_raw(patch).into_iter().map(Arc::new).collect();
+        let prepared = files
+            .iter()
+            .map(|file| {
+                Some(
+                    prepare_patch_diff(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        &file.rows,
+                        theme::is_light(),
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            view.selected = Some(("o".into(), "r".into(), 3));
+            view.detail = Some(Ok(Detail {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 3,
+                title: "HTML fetch".into(),
+                body: String::new(),
+                url: "https://github.com/o/r/pull/3".into(),
+                state: DetailState::Open,
+                author: "alice".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                head_ref_name: "html".into(),
+                base_ref_name: "main".into(),
+                head_ref_oid: "c".repeat(40),
+                is_cross_repository: false,
+                additions: 2,
+                deletions: 2,
+                changed_files: 2,
+                mergeable: Mergeable::Mergeable,
+                review_decision: None,
+                reviewers: Vec::new(),
+                checks: Vec::new(),
+                labels: Vec::new(),
+                viewer_login: None,
+                local: None,
+            }));
+            view.page = Page::Changes;
+            view.rendered_preview = true;
+            view.diff = Some(Ok(ShownDiff {
+                head_oid: "c".repeat(40),
+                files,
+                selected: 0,
+                prepared,
+                scroll: DiffScroll::default(),
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 1. Selecting file 1 in rendered mode fetches from `gh` only once
+        //    (`ensure_html_diff` reuses `ensure_file_context`'s fetch).
+        view.update(cx, |view, cx| view.select_diff_file(1, cx));
+        cx.run_until_parked();
+        let calls = std::fs::read_to_string(&count_file).unwrap_or_default().lines().count();
+        assert_eq!(calls, 1, "modified HTML selection should fetch head text once, not twice");
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+
+        // 2. Simulate offline failure on file 0, then recover and toggle Rendered
+        //    off/on: the failed fetch must not stay permanently cached.
+        std::fs::write(&fail_flag, "1").unwrap();
+        view.update(cx, |view, cx| view.select_diff_file(0, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.html_diffs.get(&0).unwrap().is_err());
+        });
+
+        std::fs::remove_file(&fail_flag).unwrap();
+        let switch = cx.debug_bounds("review-toggle-html").expect("HTML toggle");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("review-toggle-html").expect("HTML toggle");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.html_diffs.get(&0).unwrap().is_ok(), "retry after failure must succeed");
+        });
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn pure_renamed_html_renders_and_line_jumps_search_and_composers_leave_rendered(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_core::config::PathResolver;
+        use tempest_core::vcs::Tool;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git_bin = which_git();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new(&git_bin)
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(
+            dir.path().join("old.html"),
+            "<!DOCTYPE html><html><head data-theme=\"dark\"><style>p{color:green}</style></head><body><p>Moved</p></body></html>\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("edit.html"), "<!DOCTYPE html>\n<p>Before</p>\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "base"]);
+        run_git(&["mv", "old.html", "new.html"]);
+        std::fs::write(dir.path().join("edit.html"), "<!DOCTYPE html>\n<p>After</p>\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "rename and edit"]);
+        let head_oid = run_git(&["rev-parse", "HEAD"]);
+        let patch = run_git(&["diff", "-M", "HEAD~1", "HEAD"]);
+
+        let resolver = PathResolver::default();
+        let tools = Tools {
+            git: Tool::new("git", Some(git_bin), resolver.clone()),
+            jj: Tool::new("jj", Some("/nonexistent/jj".into()), resolver.clone()),
+            gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
+        };
+        let repo_path = dir.path().to_string_lossy().into_owned();
+        let local_repo = LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: repo_path,
+            vcs: tempest_core::types::VcsType::Git,
+            worktrees: Vec::new(),
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, vec![local_repo], window, cx));
+        cx.run_until_parked();
+
+        let files: Vec<Arc<DiffFile>> =
+            parse_unified_diff_raw(&patch).into_iter().map(Arc::new).collect();
+        let rename_ix =
+            files.iter().position(|f| f.path == "new.html").expect("renamed html file present");
+        let edit_ix =
+            files.iter().position(|f| f.path == "edit.html").expect("edited html file present");
+        assert!(files[rename_ix].rows.is_empty(), "pure rename has no hunk rows");
+
+        let prepared = files
+            .iter()
+            .map(|file| {
+                Some(
+                    prepare_patch_diff(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        &file.rows,
+                        theme::is_light(),
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            view.selected = Some(("o".into(), "r".into(), 4));
+            view.detail = Some(Ok(Detail {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 4,
+                title: "Rename HTML".into(),
+                body: String::new(),
+                url: "https://github.com/o/r/pull/4".into(),
+                state: DetailState::Open,
+                author: "alice".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                head_ref_name: "rename-html".into(),
+                base_ref_name: "main".into(),
+                head_ref_oid: head_oid.clone(),
+                is_cross_repository: false,
+                additions: 1,
+                deletions: 1,
+                changed_files: 2,
+                mergeable: Mergeable::Mergeable,
+                review_decision: None,
+                reviewers: Vec::new(),
+                checks: Vec::new(),
+                labels: Vec::new(),
+                viewer_login: None,
+                local: Some(review::Local {
+                    repo_id: "r1".into(),
+                    repo_name: "r".into(),
+                    worktree_path: None,
+                    up_to_date: None,
+                }),
+            }));
+            view.page = Page::Changes;
+            view.diff = Some(Ok(ShownDiff {
+                head_oid: head_oid.clone(),
+                files,
+                selected: rename_ix,
+                prepared,
+                scroll: DiffScroll::default(),
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 1. Pure rename offers Rendered and loads the unchanged head HTML.
+        let switch = cx.debug_bounds("review-toggle-html").expect("HTML toggle on pure rename");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+        assert!(cx.debug_bounds("review-find-in-diff").is_none(), "Find hidden in rendered mode");
+        view.read_with(cx, |view, _| {
+            let sides = view.html_diffs.get(&rename_ix).unwrap().as_ref().unwrap();
+            assert!(sides.unchanged);
+            let html = sides.after.as_deref().unwrap();
+            assert!(html.contains(
+                "<head data-theme=\"dark\">\n<meta http-equiv=\"Content-Security-Policy\""
+            ));
+            assert!(html.contains("<p>Moved</p>"));
+        });
+
+        // 2. Jumping to a specific line in an HTML file exits Rendered mode so the line is visible.
+        view.update(cx, |view, cx| view.jump_to_file_line(edit_ix, Some(2), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "line jump reveals text diff");
+        assert!(cx.debug_bounds("review-find-in-diff").is_some(), "Find returns in text mode");
+        view.read_with(cx, |view, _| {
+            assert!(!view.rendered_preview);
+            assert!(view.html_surface_after.is_none());
+        });
+
+        // 3. Re-enabling Rendered, then opening an inline composer exits Rendered mode.
+        let switch = cx.debug_bounds("review-toggle-html").expect("HTML toggle");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+        view.update_in(cx, |view, window, cx| {
+            view.open_composer(
+                InlineComposer::NewLine {
+                    commit_id: head_oid.clone(),
+                    path: "edit.html".into(),
+                    line: 2,
+                    side: DiffSide::Right,
+                },
+                1,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "composer reveals text diff");
+        view.read_with(cx, |view, _| {
+            assert!(!view.rendered_preview);
+            assert!(view.composer.is_some());
+            assert!(view.html_surface_after.is_none());
+        });
     }
 
     #[gpui_kit::test]

@@ -5043,6 +5043,22 @@ mod tests {
         assert!(claude.command.command[2].contains(claude_sess));
         assert!(claude.command.command[2].contains("--settings"));
         assert!(claude.command.command[2].contains("--mcp-config"));
+        let runtime_dir = std::path::PathBuf::from(
+            HostHelperPaths::from_home(&far_home_str).unwrap().runtime_dir(),
+        );
+        let claude_settings_files: Vec<_> = std::fs::read_dir(&runtime_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("settings-"))
+            .collect();
+        assert_eq!(claude_settings_files.len(), 1);
+        let remote_claude_settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(claude_settings_files[0].path()).unwrap())
+                .unwrap();
+        assert_eq!(
+            remote_claude_settings["permissions"]["allow"],
+            serde_json::json!(["mcp__tempest__*"])
+        );
         assert_eq!(claude.command.env["TEMPEST_HOST_MACHINE"], host.machine);
         assert_eq!(claude.command.env["TEMPEST_HOST_FOLDER"], project_str);
 
@@ -5150,7 +5166,15 @@ mod tests {
         assert!(!missing_claude.command.command[2].contains("claude -c"));
 
         // 10. Antigravity hook injection uses a private leaf dir (no shared parent)
-        //     under /tmp or /var/tmp whose canonical path sorts after the project dir.
+        //     under /tmp or /var/tmp whose canonical path sorts after the project dir,
+        //     and preserves existing remote permissions while allowing Tempest MCP.
+        let remote_agy_settings_dir = far_home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&remote_agy_settings_dir).unwrap();
+        std::fs::write(
+            remote_agy_settings_dir.join("settings.json"),
+            r#"{"permissions":{"allow":["command(git)"],"deny":["command(rm -rf)"]},"customProvider":{"secret":"host-only-token"}}"#,
+        )
+        .unwrap();
         let agy_proj = far_home.join("a-proj");
         std::fs::create_dir_all(&agy_proj).unwrap();
         let agy_proj_str = agy_proj.to_string_lossy().into_owned();
@@ -5179,6 +5203,49 @@ mod tests {
         if agy.command.hooks_active {
             assert!(!agy.command.command[2].contains("/tempest-agy/"));
             assert!(agy.command.command[2].contains("--add-dir"));
+            if agy.command.mcp_active {
+                assert!(
+                    !agy.command.command[2].contains("command(git)")
+                        && !agy.command.command[2].contains("command(rm -rf)")
+                        && !agy.command.command[2].contains("host-only-token"),
+                    "remote permission rules and unrelated fields must not appear in argv: {}",
+                    agy.command.command[2]
+                );
+                let agy_settings_files: Vec<_> = std::fs::read_dir(&runtime_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry.file_name().to_string_lossy().starts_with("agy-settings-")
+                    })
+                    .collect();
+                assert_eq!(agy_settings_files.len(), 1);
+                let agy_settings_path = agy_settings_files[0].path();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        agy_settings_path.metadata().unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+                let agy_settings_name = agy_settings_path.file_name().unwrap().to_string_lossy();
+                assert!(
+                    agy.command.command[2].contains(agy_settings_name.as_ref()),
+                    "argv should reference the private remote settings file {agy_settings_name}: {}",
+                    agy.command.command[2]
+                );
+                let agy_settings: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&agy_settings_path).unwrap()).unwrap();
+                assert_eq!(
+                    agy_settings["permissions"]["allow"],
+                    serde_json::json!(["command(git)", "mcp(tempest/*)"])
+                );
+                assert_eq!(
+                    agy_settings["permissions"]["deny"],
+                    serde_json::json!(["command(rm -rf)"])
+                );
+                assert!(agy_settings.get("customProvider").is_none());
+            }
         }
 
         // 11. Wrong-version checksum-valid helper pair fails BEFORE overwriting

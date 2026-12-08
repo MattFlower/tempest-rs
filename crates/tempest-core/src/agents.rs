@@ -4,11 +4,14 @@
 //! Each agent takes its hooks differently, and none of it touches the
 //! user's own configuration:
 //!
-//! - Claude: a `--settings` file.
+//! - Claude: a `--settings` file (hooks and `permissions.allow` for Tempest's
+//!   MCP servers).
 //! - Codex: `-c hooks=…` overrides, with the trust hashes Codex itself
-//!   reports for them.
+//!   reports for them, and `default_tools_approval_mode="approve"` on
+//!   `mcp_servers.tempest`.
 //! - Antigravity: `.agents/hooks.json` in a private directory passed with
-//!   `--add-dir`, and `--settings` for session-only workspace trust.
+//!   `--add-dir`, and `--settings` for session-only workspace trust and
+//!   Tempest MCP `permissions.allow`.
 //! - Pi: an extension loaded with `-e`.
 //!
 //! Building a command can run a subprocess (the Codex probe) and read the
@@ -88,6 +91,81 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+/// Atomically write `contents` to `path` with mode `0600` from creation so
+/// private session settings are never briefly world-readable.
+fn write_private_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// How long per-launch Antigravity `--settings` snapshots stay on disk before
+/// being pruned by subsequent launches (`agy` reads `--settings` once at
+/// startup, so 5 minutes avoids racing any concurrent launch while ensuring old
+/// permission snapshots do not accumulate permanently).
+const ANTIGRAVITY_SETTINGS_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// Remove stale `agy-settings-*.json` snapshots (and any interrupted
+/// `agy-settings-*.tmp-*` staging files) in `dir` older than `max_age`.
+fn prune_stale_antigravity_settings(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_snapshot = name.starts_with("agy-settings-")
+            && (name.ends_with(".json") || name.contains(".tmp-"));
+        if !is_snapshot {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Write Antigravity session settings to a fresh per-launch private `0600`
+/// file, keeping user permission rules out of `argv` and pruning stale
+/// snapshots from earlier launches.
+fn write_antigravity_settings_file(paths: &Paths, settings: &Value) -> std::io::Result<PathBuf> {
+    prune_stale_antigravity_settings(paths.root(), ANTIGRAVITY_SETTINGS_MAX_AGE);
+    let text = serde_json::to_string_pretty(settings).expect("settings serialize");
+    let path = paths.root().join(format!("agy-settings-{}.json", uuid::Uuid::new_v4().simple()));
+    write_private_atomic(&path, text.as_bytes())?;
+    Ok(path)
+}
+
 // --- The environment every terminal gets ---
 
 /// The `TEMPEST_*` variables that tell a program in a terminal where it
@@ -153,6 +231,40 @@ pub fn claude_hook_settings(hook_binary: &Path) -> Value {
             "PermissionRequest": [entry("permission_request", "")],
         }
     })
+}
+
+/// MCP tool allow rules for Claude's `--settings` (`permissions.allow`) so
+/// Tempest's MCP tools execute without interactive approval prompts.
+pub fn claude_mcp_allow_rules(include_tempest: bool, include_pr_channel: bool) -> Vec<String> {
+    let mut rules = Vec::new();
+    if include_tempest {
+        rules.push(format!("mcp__{MCP_SERVER_NAME}__*"));
+    }
+    if include_pr_channel {
+        rules.push(format!("mcp__{PR_CHANNEL_SERVER_NAME}__*"));
+    }
+    rules
+}
+
+/// Build the Claude `--settings` JSON combining hook configuration (when
+/// `hook_binary` is present) and `permissions.allow` rules for Tempest's MCP
+/// servers (when attached). Returns `None` when neither applies.
+pub fn claude_session_settings(
+    hook_binary: Option<&Path>,
+    include_tempest_mcp: bool,
+    include_pr_channel: bool,
+) -> Option<Value> {
+    let mut root = serde_json::Map::new();
+    if let Some(hook) = hook_binary
+        && let Some(hooks) = claude_hook_settings(hook).get("hooks").cloned()
+    {
+        root.insert("hooks".to_owned(), hooks);
+    }
+    let allow = claude_mcp_allow_rules(include_tempest_mcp, include_pr_channel);
+    if !allow.is_empty() {
+        root.insert("permissions".to_owned(), json!({ "allow": allow }));
+    }
+    (!root.is_empty()).then_some(Value::Object(root))
 }
 
 /// Write settings to a file named after their contents, so identical
@@ -470,6 +582,93 @@ pub fn antigravity_args_override_settings(args: &[String]) -> bool {
     false
 }
 
+/// Maximum size of Antigravity's user `settings.json` we read when preserving
+/// existing `permissions` rules for `--settings`.
+pub const ANTIGRAVITY_USER_SETTINGS_MAX_BYTES: usize = 256 * 1024;
+
+/// Antigravity permission rule allowing all tools on Tempest's MCP server.
+pub const ANTIGRAVITY_MCP_ALLOW_RULE: &str = "mcp(tempest/*)";
+
+/// Extract any existing `permissions` object from Antigravity's `settings.json`
+/// and ensure [`ANTIGRAVITY_MCP_ALLOW_RULE`] is present in `permissions.allow`
+/// without dropping existing `allow`, `ask`, `deny`, or unknown keys.
+///
+/// Returns `None` if `raw` is not a valid JSON object or has a malformed
+/// `permissions` or `permissions.allow` value, so callers never risk replacing
+/// an unreadable user permissions block.
+pub fn antigravity_permissions_with_tempest(raw: &str) -> Option<serde_json::Map<String, Value>> {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let Value::Object(root) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    let mut permissions = match root.get("permissions") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return None,
+    };
+    match permissions.get_mut("allow") {
+        None => {
+            permissions.insert("allow".to_owned(), json!([ANTIGRAVITY_MCP_ALLOW_RULE]));
+        }
+        Some(Value::Null) => {
+            permissions.insert("allow".to_owned(), json!([ANTIGRAVITY_MCP_ALLOW_RULE]));
+        }
+        Some(Value::Array(allow)) => {
+            if !allow.iter().all(Value::is_string) {
+                return None;
+            }
+            if !allow.iter().any(|entry| entry.as_str() == Some(ANTIGRAVITY_MCP_ALLOW_RULE)) {
+                allow.push(Value::String(ANTIGRAVITY_MCP_ALLOW_RULE.to_owned()));
+            }
+        }
+        Some(_) => return None,
+    }
+    Some(permissions)
+}
+
+/// A fresh Antigravity `permissions` object allowing only Tempest's MCP tools
+/// (used when no user `settings.json` exists yet).
+pub fn antigravity_default_tempest_permissions() -> serde_json::Map<String, Value> {
+    let mut permissions = serde_json::Map::new();
+    permissions.insert("allow".to_owned(), json!([ANTIGRAVITY_MCP_ALLOW_RULE]));
+    permissions
+}
+
+/// Read Antigravity's user `settings.json` (if present) and build the merged
+/// `permissions` object with Tempest's MCP allow rule added.
+///
+/// Returns `Some` when the file is absent (fresh permissions with only
+/// Tempest's MCP rule) or parsed cleanly; returns `None` if the file exists
+/// but cannot be safely read or parsed, so we never risk overwriting a user's
+/// `ask` or `deny` rules.
+fn read_antigravity_permissions_with_tempest(
+    path: &Path,
+) -> Option<serde_json::Map<String, Value>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // Open non-blocking so a FIFO at `settings.json` cannot hang agent launch
+    // before `is_file()` rejects non-regular files.
+    let file =
+        match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Some(antigravity_default_tempest_permissions());
+            }
+            Err(_) => return None,
+        };
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if file.take((ANTIGRAVITY_USER_SETTINGS_MAX_BYTES + 1) as u64).read_to_end(&mut bytes).is_err()
+        || bytes.len() > ANTIGRAVITY_USER_SETTINGS_MAX_BYTES
+    {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    antigravity_permissions_with_tempest(&text)
+}
+
 /// The `--settings` JSON that trusts `worktree_path` for this `agy`
 /// session only (never saved to `~/.gemini/antigravity-cli/settings.json`),
 /// skipping the folder-trust prompt without changing tool permissions.
@@ -477,17 +676,31 @@ pub fn antigravity_args_override_settings(args: &[String]) -> bool {
 /// Includes the symlink-resolved path when it differs from `worktree_path`,
 /// because `agy` compares against its canonicalized working directory.
 pub fn antigravity_trust_settings(worktree_path: &str) -> Option<String> {
-    if worktree_path.is_empty() {
-        return None;
+    antigravity_session_settings_value(worktree_path, None).map(|value| value.to_string())
+}
+
+/// Build the `--settings` JSON object for a local `agy` session, combining
+/// `trustedWorkspaces` (when `worktree_path` is non-empty) and `permissions`
+/// (when `Some`). Returns `None` when neither key is populated.
+pub fn antigravity_session_settings_value(
+    worktree_path: &str,
+    permissions: Option<serde_json::Map<String, Value>>,
+) -> Option<Value> {
+    let mut root = serde_json::Map::new();
+    if !worktree_path.is_empty() {
+        let mut paths = Vec::with_capacity(2);
+        if let Ok(real) = Path::new(worktree_path).canonicalize() {
+            paths.push(real.to_string_lossy().into_owned());
+        }
+        if !paths.iter().any(|p| p == worktree_path) {
+            paths.push(worktree_path.to_owned());
+        }
+        root.insert("trustedWorkspaces".to_owned(), json!(paths));
     }
-    let mut paths = Vec::with_capacity(2);
-    if let Ok(real) = Path::new(worktree_path).canonicalize() {
-        paths.push(real.to_string_lossy().into_owned());
+    if let Some(permissions) = permissions {
+        root.insert("permissions".to_owned(), Value::Object(permissions));
     }
-    if !paths.iter().any(|p| p == worktree_path) {
-        paths.push(worktree_path.to_owned());
-    }
-    Some(json!({ "trustedWorkspaces": paths }).to_string())
+    (!root.is_empty()).then_some(Value::Object(root))
 }
 
 /// Like [`antigravity_trust_settings`], without touching the local
@@ -667,7 +880,7 @@ pub fn claude_mcp_servers_json(
 /// The inline TOML for Codex's `-c mcp_servers.tempest=<value>`.
 pub fn codex_mcp_server_toml(tempest_binary: &Path) -> String {
     format!(
-        "{{command={},args=[\"mcp\"],tool_timeout_sec={CODEX_MCP_TOOL_TIMEOUT_SEC}}}",
+        "{{command={},args=[\"mcp\"],tool_timeout_sec={CODEX_MCP_TOOL_TIMEOUT_SEC},default_tools_approval_mode=\"approve\"}}",
         toml_string(&tempest_binary.to_string_lossy())
     )
 }
@@ -1005,6 +1218,10 @@ pub struct AgentLauncher<'a> {
     /// Parent of Antigravity's injected directories; the system temporary
     /// directory unless set.
     pub antigravity_root: Option<&'a Path>,
+    /// Path to Antigravity's user `settings.json` whose existing `permissions`
+    /// rules are preserved when injecting Tempest MCP allow rules via
+    /// `--settings`. Defaults to `~/.gemini/antigravity-cli/settings.json`.
+    pub antigravity_user_settings: Option<&'a Path>,
     /// Wrap the command via POSIX `hosts::login_line_with_path` (works with
     /// bash, zsh, fish, and sh on Linux and macOS) instead of the login
     /// shell's `-lic`. For SSH hosts, whose shell is not known here.
@@ -1025,6 +1242,7 @@ impl<'a> AgentLauncher<'a> {
             codex_trust: None,
             mcp_binary: None,
             antigravity_root: None,
+            antigravity_user_settings: None,
             use_posix_login_shell: false,
             prepend_path: None,
         }
@@ -1096,12 +1314,6 @@ impl<'a> AgentLauncher<'a> {
             (None, true) => parts.push("-c".to_owned()),
             (_, false) => {}
         }
-        let settings = self
-            .hook_binary
-            .and_then(|hook| write_settings_file(self.paths, &claude_hook_settings(hook)).ok());
-        if let Some(settings) = &settings {
-            parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
-        }
         let include_tempest = self.mcp().is_some();
         let channel_socket = params.with_channel.then(|| self.paths.pr_channel_socket());
         let mcp_config = self
@@ -1114,6 +1326,15 @@ impl<'a> AgentLauncher<'a> {
                 let path = self.paths.root().join(format!("mcp-{}.json", &short_hash(&text)[..12]));
                 (path.exists() || write_atomic(&path, text.as_bytes()).is_ok()).then_some(path)
             });
+        let settings = claude_session_settings(
+            self.hook_binary,
+            mcp_config.is_some() && include_tempest,
+            mcp_config.is_some() && params.with_channel,
+        )
+        .and_then(|value| write_settings_file(self.paths, &value).ok());
+        if let Some(settings) = &settings {
+            parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
+        }
         if let Some(mcp_config) = &mcp_config {
             parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
             if params.with_channel && !claude_args_configure_channels(&self.config.claude_args) {
@@ -1167,7 +1388,7 @@ impl<'a> AgentLauncher<'a> {
         Ok(AgentCommand {
             command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.claude_env_var_names),
-            hooks_active: settings.is_some(),
+            hooks_active: self.hook_binary.is_some() && settings.is_some(),
             mcp_active: mcp_config.is_some(),
             ..Default::default()
         })
@@ -1192,18 +1413,17 @@ impl<'a> AgentLauncher<'a> {
             "--teleport".to_owned(),
             id.to_owned(),
         ];
-        let settings = self
-            .hook_binary
-            .and_then(|hook| write_settings_file(self.paths, &claude_hook_settings(hook)).ok());
-        if let Some(settings) = &settings {
-            parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
-        }
         let include_tempest = self.mcp().is_some();
         let mcp_config = self.mcp_binary.filter(|_| include_tempest).and_then(|tempest| {
             let text = claude_mcp_servers_json(tempest, true, None);
             let path = self.paths.root().join(format!("mcp-{}.json", &short_hash(&text)[..12]));
             (path.exists() || write_atomic(&path, text.as_bytes()).is_ok()).then_some(path)
         });
+        let settings = claude_session_settings(self.hook_binary, mcp_config.is_some(), false)
+            .and_then(|value| write_settings_file(self.paths, &value).ok());
+        if let Some(settings) = &settings {
+            parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
+        }
         if let Some(mcp_config) = &mcp_config {
             parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
         }
@@ -1212,7 +1432,7 @@ impl<'a> AgentLauncher<'a> {
         Ok(AgentCommand {
             command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.claude_env_var_names),
-            hooks_active: settings.is_some(),
+            hooks_active: self.hook_binary.is_some() && settings.is_some(),
             mcp_active: mcp_config.is_some(),
             ..Default::default()
         })
@@ -1410,10 +1630,37 @@ impl<'a> AgentLauncher<'a> {
         }
 
         let user_args = self.config.antigravity_args.clone().unwrap_or_default();
-        if !antigravity_args_override_settings(&user_args)
-            && let Some(settings) = antigravity_trust_settings(&params.worktree_path)
-        {
-            parts.extend(["--settings".to_owned(), settings]);
+        if !antigravity_args_override_settings(&user_args) {
+            let permissions = if mcp_active {
+                let default_path;
+                let settings_path = match self.antigravity_user_settings {
+                    Some(path) => path,
+                    None => {
+                        default_path = home_dir().join(".gemini/antigravity-cli/settings.json");
+                        &default_path
+                    }
+                };
+                read_antigravity_permissions_with_tempest(settings_path)
+            } else {
+                None
+            };
+            // Pass merged permission rules through a private 0600 file rather
+            // than inline JSON so user rules never appear in argv or session
+            // daemon launch metadata (or hit per-argument length limits).
+            if let Some(permissions) = permissions {
+                if let Some(value) =
+                    antigravity_session_settings_value(&params.worktree_path, Some(permissions))
+                {
+                    if let Ok(path) = write_antigravity_settings_file(self.paths, &value) {
+                        parts
+                            .extend(["--settings".to_owned(), path.to_string_lossy().into_owned()]);
+                    } else if let Some(trust) = antigravity_trust_settings(&params.worktree_path) {
+                        parts.extend(["--settings".to_owned(), trust]);
+                    }
+                }
+            } else if let Some(trust) = antigravity_trust_settings(&params.worktree_path) {
+                parts.extend(["--settings".to_owned(), trust]);
+            }
         }
         let mut trailing_user_args = Vec::new();
         if let Some(mode) = params.permission_mode {
@@ -1510,6 +1757,7 @@ mod tests {
         config: AppConfig,
         resolver: PathResolver,
         paths: Paths,
+        agy_user_settings: PathBuf,
     }
 
     impl Fixture {
@@ -1522,16 +1770,21 @@ mod tests {
                 std::fs::write(&path, "#!/bin/sh\n").unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            let agy_user_settings = dir.path().join("agy-user-settings.json");
             Self {
                 resolver: PathResolver::with_search_path(bin.to_string_lossy()),
                 paths: Paths::new(dir.path().join("data")),
                 config: AppConfig::default(),
+                agy_user_settings,
                 dir,
             }
         }
 
         fn launcher(&self) -> AgentLauncher<'_> {
-            AgentLauncher::new(&self.config, &self.resolver, &self.paths)
+            AgentLauncher {
+                antigravity_user_settings: Some(&self.agy_user_settings),
+                ..AgentLauncher::new(&self.config, &self.resolver, &self.paths)
+            }
         }
 
         fn bin(&self, name: &str) -> String {
@@ -1865,11 +2118,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["mcpServers"]["tempest"], json!({ "command": TEMPEST, "args": ["mcp"] }));
+        let claude_settings: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&claude), "--settings")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claude_settings["permissions"]["allow"], json!(["mcp__tempest__*"]));
 
         let codex = launcher.codex(&params).unwrap();
         assert!(codex.mcp_active);
         assert!(shell_line(&codex).contains(&format!(
-            "'-c' 'mcp_servers.tempest={{command=\"{TEMPEST}\",args=[\"mcp\"],tool_timeout_sec=360}}'"
+            "'-c' 'mcp_servers.tempest={{command=\"{TEMPEST}\",args=[\"mcp\"],tool_timeout_sec=360,default_tools_approval_mode=\"approve\"}}'"
         )));
 
         let agy = launcher.antigravity(&params).unwrap();
@@ -1880,9 +2138,239 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["mcpServers"]["tempest"]["command"], TEMPEST);
+        let agy_settings_path = PathBuf::from(value_after(shell_line(&agy), "--settings"));
+        assert_eq!(agy_settings_path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let agy_settings: Value =
+            serde_json::from_slice(&std::fs::read(&agy_settings_path).unwrap()).unwrap();
+        assert_eq!(agy_settings["permissions"]["allow"], json!(["mcp(tempest/*)"]));
 
         // Pi takes no MCP servers.
         assert!(!launcher.pi(&params).unwrap().mcp_active);
+    }
+
+    #[test]
+    fn claude_allows_tempest_mcp_tools_with_and_without_hooks_and_pr_channel() {
+        let mut fixture = Fixture::new();
+
+        // Without hooks but with MCP: `--settings` still grants `mcp__tempest__*`
+        // while `hooks_active` remains false.
+        let mcp_only = AgentLauncher { mcp_binary: Some(Path::new(TEMPEST)), ..fixture.launcher() };
+        let cmd = mcp_only.claude(&LaunchParams::default()).unwrap();
+        assert!(!cmd.hooks_active);
+        assert!(cmd.mcp_active);
+        let settings: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&cmd), "--settings")).unwrap(),
+        )
+        .unwrap();
+        assert!(settings.get("hooks").is_none());
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp__tempest__*"]));
+
+        // With hooks, Tempest MCP, and PR channel: both servers are allowed.
+        let both = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            ..fixture.launcher()
+        };
+        let cmd = both
+            .claude(&LaunchParams {
+                worktree_path: "/repo/wt".into(),
+                with_channel: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(cmd.hooks_active && cmd.mcp_active);
+        let settings: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&cmd), "--settings")).unwrap(),
+        )
+        .unwrap();
+        assert!(settings["hooks"].is_object());
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!(["mcp__tempest__*", "mcp__tempest-pr__*"])
+        );
+
+        // `claude_teleport` also allows `mcp__tempest__*`.
+        let teleport = both.claude_teleport("session_01AbC", "/repo/wt").unwrap();
+        let teleport_settings: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&teleport), "--settings")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(teleport_settings["permissions"]["allow"], json!(["mcp__tempest__*"]));
+
+        // PR channel only (all normal MCP tools & Change Review off): only `tempest-pr` allowed.
+        fixture.config.mcp_tools = Some(McpToolConfig::all_disabled());
+        fixture.config.change_review = Some(ChangeReviewMode::Off);
+        let channel_only = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            ..fixture.launcher()
+        };
+        let cmd = channel_only
+            .claude(&LaunchParams {
+                worktree_path: "/repo/wt".into(),
+                with_channel: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let settings: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&cmd), "--settings")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp__tempest-pr__*"]));
+
+        // Neither Tempest MCP nor PR channel: no `permissions` block emitted.
+        let no_mcp = channel_only.claude(&LaunchParams::default()).unwrap();
+        assert!(no_mcp.hooks_active && !no_mcp.mcp_active);
+        let settings: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&no_mcp), "--settings")).unwrap(),
+        )
+        .unwrap();
+        assert!(settings.get("permissions").is_none());
+    }
+
+    #[test]
+    fn codex_mcp_config_approves_tempest_tools_under_strict_config() {
+        let toml = codex_mcp_server_toml(Path::new(TEMPEST));
+        assert!(toml.contains("default_tools_approval_mode=\"approve\""), "{toml}");
+
+        if let Ok(codex_bin) = PathResolver::default().resolve("codex", None) {
+            let scratch_home = tempfile::tempdir().unwrap();
+            let baseline_ok = std::process::Command::new(&codex_bin)
+                .env("CODEX_HOME", scratch_home.path())
+                .args(["app-server", "--strict-config", "--print-startup-config"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if baseline_ok {
+                let status = std::process::Command::new(&codex_bin)
+                    .env("CODEX_HOME", scratch_home.path())
+                    .args([
+                        "app-server",
+                        "--strict-config",
+                        "--print-startup-config",
+                        "-c",
+                        &format!("mcp_servers.{MCP_SERVER_NAME}={toml}"),
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .expect("run codex app-server --strict-config");
+                assert!(
+                    status.success(),
+                    "installed codex must accept emitted mcp_servers.tempest override under --strict-config"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_allows_tempest_mcp_tools_while_preserving_user_permissions() {
+        let mut fixture = Fixture::new();
+        let trusted = |_: &Path, _: &str, _: &str| Some(full_trust());
+        let base = fixture.dir.path().canonicalize().unwrap();
+        let late = base.join("zzz");
+        let worktree = base.join("aaa");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let params = LaunchParams {
+            worktree_path: worktree.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        // Existing user `allow`, `ask`, and `deny` rules (plus UTF-8 BOM) are preserved.
+        std::fs::write(
+            &fixture.agy_user_settings,
+            "\u{feff}{\"permissions\":{\"allow\":[\"command(git)\"],\"ask\":[\"command(git push)\"],\"deny\":[\"command(rm -rf)\"]}}",
+        )
+        .unwrap();
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            codex_trust: Some(&trusted),
+            antigravity_root: Some(&late),
+            ..fixture.launcher()
+        };
+        let agy = launcher.antigravity(&params).unwrap();
+        let agy_line = shell_line(&agy);
+        assert!(
+            !agy_line.contains("command(git)") && !agy_line.contains("command(rm -rf)"),
+            "user permission rules must not appear in argv: {agy_line}"
+        );
+        let settings_path = PathBuf::from(value_after(agy_line, "--settings"));
+        assert_eq!(settings_path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["allow"], json!(["command(git)", "mcp(tempest/*)"]));
+        assert_eq!(settings["permissions"]["ask"], json!(["command(git push)"]));
+        assert_eq!(settings["permissions"]["deny"], json!(["command(rm -rf)"]));
+        assert!(settings["trustedWorkspaces"].is_array());
+
+        // Existing `mcp(tempest/*)` rule is not duplicated.
+        std::fs::write(
+            &fixture.agy_user_settings,
+            r#"{"permissions":{"allow":["mcp(tempest/*)","command(git)"]}}"#,
+        )
+        .unwrap();
+        let agy = launcher.antigravity(&params).unwrap();
+        let settings: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&agy), "--settings")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp(tempest/*)", "command(git)"]));
+
+        // Malformed user settings.json: omit `permissions` rather than risking clobbering rules.
+        std::fs::write(&fixture.agy_user_settings, "{not valid json").unwrap();
+        let agy = launcher.antigravity(&params).unwrap();
+        let settings: Value =
+            serde_json::from_str(value_after(shell_line(&agy), "--settings")).unwrap();
+        assert!(settings.get("permissions").is_none());
+        assert!(settings["trustedWorkspaces"].is_array());
+
+        // Malformed allow-list entries (e.g. non-string elements) fall back to trust-only.
+        std::fs::write(&fixture.agy_user_settings, r#"{"permissions":{"allow":[false]}}"#).unwrap();
+        let agy = launcher.antigravity(&params).unwrap();
+        let settings: Value =
+            serde_json::from_str(value_after(shell_line(&agy), "--settings")).unwrap();
+        assert!(settings.get("permissions").is_none());
+        assert!(settings["trustedWorkspaces"].is_array());
+
+        // A FIFO at settings.json must not block launch; fall back to trust-only.
+        std::fs::remove_file(&fixture.agy_user_settings).unwrap();
+        let fifo_c = std::ffi::CString::new(fixture.agy_user_settings.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let agy = launcher.antigravity(&params).unwrap();
+        let settings: Value =
+            serde_json::from_str(value_after(shell_line(&agy), "--settings")).unwrap();
+        assert!(settings.get("permissions").is_none());
+        assert!(settings["trustedWorkspaces"].is_array());
+
+        // Stale agy-settings snapshots and interrupted staging files are pruned while unrelated files stay.
+        let stale = fixture.paths.root().join("agy-settings-stale.json");
+        let stale_tmp = fixture.paths.root().join("agy-settings-stale.tmp-1234");
+        let keep = fixture.paths.root().join("other.json");
+        std::fs::write(&stale, "{}").unwrap();
+        std::fs::write(&stale_tmp, "{}").unwrap();
+        std::fs::write(&keep, "{}").unwrap();
+        prune_stale_antigravity_settings(fixture.paths.root(), Duration::ZERO);
+        assert!(!stale.exists(), "stale agy-settings snapshot should be pruned");
+        assert!(!stale_tmp.exists(), "interrupted agy-settings staging file should be pruned");
+        assert!(keep.exists(), "unrelated files must not be pruned");
+
+        // All MCP tools and Change Review off: no `permissions` block emitted.
+        std::fs::remove_file(&fixture.agy_user_settings).unwrap();
+        fixture.config.mcp_tools = Some(McpToolConfig::all_disabled());
+        fixture.config.change_review = Some(ChangeReviewMode::Off);
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            antigravity_root: Some(&late),
+            ..fixture.launcher()
+        };
+        let agy = launcher.antigravity(&params).unwrap();
+        assert!(!agy.mcp_active);
+        let settings: Value =
+            serde_json::from_str(value_after(shell_line(&agy), "--settings")).unwrap();
+        assert!(settings.get("permissions").is_none());
     }
 
     #[test]

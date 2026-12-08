@@ -345,8 +345,9 @@ pub fn prepare_host_agent_launch_with(
 ) -> Result<PreparedHostAgent, String> {
     use std::path::Path;
     use tempest_core::agents::{
-        AgentCommand, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
-        HostAgentArgs, MCP_TOOLS_ENV, PI_EXTENSION, antigravity_hooks_json, claude_hook_settings,
+        ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV,
+        HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV, PI_EXTENSION,
+        antigravity_args_override_settings, antigravity_hooks_json, claude_session_settings,
         codex_args_override_hooks, codex_hooks_toml, codex_mcp_server_toml, mcp_servers_json,
         short_hash, terminal_context_env,
     };
@@ -481,27 +482,6 @@ pub fn prepare_host_agent_launch_with(
 
                 match req.kind {
                     "claude" => {
-                        let settings_val = claude_hook_settings(Path::new(&hook_bin));
-                        let settings_text =
-                            serde_json::to_string_pretty(&settings_val).unwrap_or_default();
-                        let settings_name =
-                            format!("settings-{}.json", &short_hash(&settings_text)[..12]);
-                        match write_remote_private_file(
-                            client,
-                            req.machine,
-                            &runtime_dir,
-                            &settings_name,
-                            &settings_text,
-                        ) {
-                            Ok(path) => {
-                                injection.claude_settings = Some(path);
-                                hooks_active = true;
-                            }
-                            Err(err) => {
-                                hooks_disabled_reason =
-                                    Some(format!("Failed to write Claude hooks on host: {err}"));
-                            }
-                        }
                         if mcp_enabled {
                             let mcp_text = mcp_servers_json(Path::new(&tempest_bin));
                             let mcp_name = format!("mcp-{}.json", &short_hash(&mcp_text)[..12]);
@@ -514,6 +494,31 @@ pub fn prepare_host_agent_launch_with(
                             ) {
                                 injection.claude_mcp_config = Some(path);
                                 mcp_active = true;
+                            }
+                        }
+                        if let Some(settings_val) =
+                            claude_session_settings(Some(Path::new(&hook_bin)), mcp_active, false)
+                        {
+                            let settings_text =
+                                serde_json::to_string_pretty(&settings_val).unwrap_or_default();
+                            let settings_name =
+                                format!("settings-{}.json", &short_hash(&settings_text)[..12]);
+                            match write_remote_private_file(
+                                client,
+                                req.machine,
+                                &runtime_dir,
+                                &settings_name,
+                                &settings_text,
+                            ) {
+                                Ok(path) => {
+                                    injection.claude_settings = Some(path);
+                                    hooks_active = true;
+                                }
+                                Err(err) => {
+                                    hooks_disabled_reason = Some(format!(
+                                        "Failed to write Claude hooks on host: {err}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -595,6 +600,43 @@ pub fn prepare_host_agent_launch_with(
                                     injection.antigravity_add_dir = Some(add_dir);
                                     hooks_active = true;
                                     mcp_active = mcp_enabled;
+                                    if mcp_active && !antigravity_args_override_settings(configured)
+                                    {
+                                        // Build the private 0600 session settings file directly on
+                                        // the host so remote settings never cross the network and
+                                        // permission rules never appear in argv.
+                                        let remote_settings_path =
+                                            format!("{home}/.gemini/antigravity-cli/settings.json");
+                                        let file_name = format!(
+                                            "agy-settings-{}.json",
+                                            uuid::Uuid::new_v4().simple()
+                                        );
+                                        let expected_path = format!(
+                                            "{}/{file_name}",
+                                            runtime_dir.trim_end_matches('/')
+                                        );
+                                        if let Ok(settings_out) = client.exec_argv(
+                                            Some(req.machine),
+                                            &[
+                                                "python3",
+                                                "-c",
+                                                hosts::REMOTE_AGY_SETTINGS_PY,
+                                                &remote_settings_path,
+                                                &runtime_dir,
+                                                &file_name,
+                                                req.remote_cwd,
+                                                ANTIGRAVITY_MCP_ALLOW_RULE,
+                                            ],
+                                            None,
+                                            &BTreeMap::new(),
+                                            None,
+                                            FS_TIMEOUT,
+                                        ) && settings_out.succeeded()
+                                            && settings_out.text() == expected_path
+                                        {
+                                            injection.antigravity_settings = Some(expected_path);
+                                        }
+                                    }
                                 } else {
                                     hooks_disabled_reason = Some(format!(
                                         "Unexpected Antigravity hook directory returned by {}",

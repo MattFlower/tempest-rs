@@ -44,6 +44,7 @@ gpui_kit::assets::icon_assets!(
         Clock,
         Pencil,
         // PR Review's toolbars.
+        BookOpenText,
         GitMerge,
         Users,
         Rows2,
@@ -54,6 +55,14 @@ gpui_kit::assets::icon_assets!(
         CircleDot,
         Timer,
         MessageSquare,
+        // Change Reviews.
+        FileSearch,
+        // Claude Cloud Sessions.
+        Cloud,
+        // Browser downloads.
+        Download,
+        // Port forwarding / server indicators.
+        Server,
         // Sidebar worktree ordering.
         ArrowUpDown,
     ]
@@ -76,5 +85,62 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource;
+    use gpui_kit::assets::IconName;
+
+    use super::{AppAssets, ExtraIcons};
+
+    #[test]
+    fn activity_bar_and_extra_icons_load_from_app_assets() {
+        for icon in [
+            // Activity bar icons (including Change Reviews and Claude Cloud Sessions).
+            IconName::Layers,
+            IconName::FolderTree,
+            IconName::GitBranch,
+            IconName::Bell,
+            IconName::GitPullRequest,
+            IconName::FileSearch,
+            IconName::HardDrive,
+            IconName::Columns2,
+            IconName::Cpu,
+            IconName::Clock,
+            IconName::Cloud,
+            IconName::Terminal,
+            IconName::Settings,
+            // Other app icons bundled in ExtraIcons.
+            IconName::BookOpenText,
+            IconName::Download,
+            IconName::Server,
+        ] {
+            let path = icon.path();
+            let loaded = AppAssets.load(path.as_ref()).ok().flatten();
+            assert!(
+                loaded.is_some_and(|bytes| !bytes.is_empty()),
+                "icon `{path}` is not bundled in AppAssets"
+            );
+        }
+    }
+
+    #[test]
+    fn app_assets_lists_and_loads_all_extra_icons() {
+        let extra_paths = ExtraIcons.list("icons").expect("ExtraIcons::list should succeed");
+        let all_paths = AppAssets.list("icons").expect("AppAssets::list should succeed");
+        assert!(extra_paths.iter().any(|p| p.as_ref() == "icons/file-search.svg"));
+        for path in extra_paths {
+            assert!(
+                all_paths.contains(&path),
+                "AppAssets::list should include extra icon `{path}`"
+            );
+            let loaded = AppAssets.load(path.as_ref()).ok().flatten();
+            assert!(
+                loaded.is_some_and(|bytes| !bytes.is_empty()),
+                "AppAssets::load should return non-empty bytes for `{path}`"
+            );
+        }
     }
 }

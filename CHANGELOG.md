@@ -13,6 +13,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.42.2] - 2026-12-08
+
+### Fixed
+
+- Automatic Linear ticket pickup now succeeds when Tempest reaches Linear through the Claude connector without attachment support. Before, claiming a ticket failed with an error about attachments being unsupported even when the ticket itself had no attachments, because Tempest required a claim attachment before moving the ticket to In Progress.
+- Repository Settings can list your Linear teams again when Tempest reaches Linear through the Claude connector. Before, picking a team key failed with "Could not load Linear teams: Linear connector does not expose workflow state position".
+
 ## [0.42.1] - 2026-12-08
 
 ### Fixed

@@ -245,7 +245,9 @@ fn claude_fetches_viewer_issues_comments_teams_and_handles_paging_and_comment_er
                         "key": "ZZZ",
                         "name": "Zebra",
                         "states": [
-                            { "id": "s-1", "name": "Todo", "type": "UNSTARTED", "position": 1.0 }
+                            { "id": "s-1", "name": "Todo", "type": "UNSTARTED", "position": null },
+                            { "id": "s-4", "name": "Backlog", "type": "backlog", "position": null },
+                            { "id": "s-5", "name": "Ready", "type": "unstarted", "position": null }
                         ]
                     },
                     {
@@ -325,6 +327,10 @@ fn claude_fetches_viewer_issues_comments_teams_and_handles_paging_and_comment_er
     assert_eq!(teams[0].key, "TEM");
     assert_eq!(teams[1].key, "ZZZ");
     assert_eq!(teams[1].states.nodes[0].kind, "unstarted");
+    // The Linear connector may not expose state positions (TEM-41): null
+    // positions fall back to the order Claude listed the states in.
+    let order: Vec<&str> = teams[1].sorted_states().iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(order, ["Backlog", "Todo", "Ready"]);
 
     // Verify every invocation carried the custom MCP server allow rule and safety flags
     for inv in runner.invocations() {

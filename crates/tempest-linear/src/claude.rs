@@ -878,7 +878,7 @@ fn workflow_state_schema() -> Value {
             "id": { "type": "string" },
             "name": { "type": "string" },
             "type": { "type": "string" },
-            "position": { "type": "number" }
+            "position": { "type": ["number", "null"] }
         },
         "required": ["id", "name", "type", "position"],
         "additionalProperties": false
@@ -1391,7 +1391,7 @@ struct GetIssueReply {
 struct IssueWithTeamStatesReply {
     found: bool,
     issue: Option<WireIssueCore>,
-    team_states: Vec<WorkflowState>,
+    team_states: Vec<WireWorkflowState>,
     attachments: Vec<WireAttachment>,
 }
 
@@ -1417,7 +1417,36 @@ struct WireTeamWithStates {
     id: String,
     key: String,
     name: String,
-    states: Vec<WorkflowState>,
+    states: Vec<WireWorkflowState>,
+}
+
+/// A workflow state as Claude reports it. The Linear connector may not expose
+/// `position`, so it can be null.
+#[derive(Deserialize)]
+struct WireWorkflowState {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    position: Option<f64>,
+}
+
+/// Normalizes states from Claude: lowercase `type`, and a missing position
+/// replaced by the state's place in the list, so ordering still follows the
+/// order Linear listed them in.
+fn into_workflow_states(states: Vec<WireWorkflowState>) -> Vec<WorkflowState> {
+    states
+        .into_iter()
+        .enumerate()
+        .map(|(index, s)| WorkflowState {
+            id: s.id,
+            name: s.name,
+            kind: s.kind.trim().to_ascii_lowercase(),
+            position: s.position.filter(|p| p.is_finite()).unwrap_or(index as f64),
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1559,7 +1588,8 @@ pub(crate) fn issue_with_team_states(
     let task = "\
 Read-only lookup: fetch the Linear issue identified by `issueId` (identifier like TEM-9 or UUID), all workflow states configured on that issue's team (`teamStates`), and any attachments on the issue (`attachments`, including `claimId` and `instanceId` from metadata if present, e.g. for `claimAttachmentUrl`). Do NOT modify the issue.
 If the issue does not exist or cannot be found, set `ok` to true, `found` to false, `issue` to null, and empty arrays.
-Use numeric priority (0 none, 1 urgent, 2 high, 3 medium, 4 low) and lowercase state `type` (`triage`, `backlog`, `unstarted`, `started`, `completed`, or `canceled`).";
+Use numeric priority (0 none, 1 urgent, 2 high, 3 medium, 4 low) and lowercase state `type` (`triage`, `backlog`, `unstarted`, `started`, `completed`, or `canceled`).
+If the Linear tools do not expose a workflow state's position, set its `position` to null and keep the order Linear returns; a missing position is not an error.";
     let (reply, _): (IssueWithTeamStatesReply, _) = call_claude(
         runner,
         mcp_server,
@@ -1577,14 +1607,7 @@ Use numeric priority (0 none, 1 urgent, 2 high, 3 medium, 4 low) and lowercase s
         })?
         .into_issue();
     verify_requested_issue(id, &issue)?;
-    let states: Vec<WorkflowState> = reply
-        .team_states
-        .into_iter()
-        .map(|mut s| {
-            s.kind = s.kind.trim().to_ascii_lowercase();
-            s
-        })
-        .collect();
+    let states = into_workflow_states(reply.team_states);
     let team = TeamWithStates {
         id: issue.summary.team.id.clone(),
         key: issue.summary.team.key.clone(),
@@ -1772,7 +1795,8 @@ pub(crate) fn list_teams(
 ) -> Result<Vec<TeamWithStates>> {
     let schema = list_teams_schema();
     let task = "\
-List all Linear teams visible to the current user along with each team's workflow states (`id`, `name`, lowercase `type` such as `triage`/`backlog`/`unstarted`/`started`/`completed`/`canceled`, and numeric `position`).";
+List all Linear teams visible to the current user along with each team's workflow states (`id`, `name`, lowercase `type` such as `triage`/`backlog`/`unstarted`/`started`/`completed`/`canceled`, and numeric `position`).
+If the Linear tools do not expose a state's position, set `position` to null and list that team's states in the order Linear returns them; a missing position is not an error.";
     let (reply, _): (ListTeamsReply, _) =
         call_claude(runner, mcp_server, task, &json!({}), &schema)?;
     let mut teams: Vec<TeamWithStates> = reply
@@ -1782,16 +1806,7 @@ List all Linear teams visible to the current user along with each team's workflo
             id: team.id,
             key: team.key,
             name: team.name,
-            states: WorkflowStates {
-                nodes: team
-                    .states
-                    .into_iter()
-                    .map(|mut s| {
-                        s.kind = s.kind.trim().to_ascii_lowercase();
-                        s
-                    })
-                    .collect(),
-            },
+            states: WorkflowStates { nodes: into_workflow_states(team.states) },
         })
         .collect();
     teams.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.name.cmp(&b.name)));

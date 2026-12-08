@@ -37,10 +37,11 @@ mod macos {
     use block2::RcBlock;
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyObject, Bool};
-    use objc2::{MainThreadMarker, class, msg_send};
+    use objc2::{MainThreadMarker, class, msg_send, sel};
     use tempest_core::browser::policy::{
         AllowedLoopbackEndpoint, WEBKIT_DENY_ALL_RULE_LIST_JSON, webkit_loopback_rule_list_json,
     };
+    use tempest_core::html_preview::{HTML_PREVIEW_BLOCK_RULES_JSON, prepare_sandboxed_html};
 
     #[link(name = "WebKit", kind = "framework")]
     unsafe extern "C" {}
@@ -477,11 +478,121 @@ mod macos {
             "formerly allowed port must receive ZERO requests after synchronous DENY_ALL revocation"
         );
 
+        // 4. Verify PR Review HTML preview sandboxing on real WebKit:
+        //    - `HTML_PREVIEW_BLOCK_RULES_JSON` compiles cleanly.
+        //    - `prepare_sandboxed_html` preserves standards mode (`CSS1Compat`),
+        //      `<html class="...">` attributes, inline `<style>`, and `data:` images.
+        //    - Page `<script>`, `<img>`, `<link>`, and `<iframe>` to loopback make
+        //      ZERO network requests and never execute JS.
+        let preview_id = format!("tempest-test-html-preview-{}", uuid::Uuid::new_v4().simple());
+        let preview_rules = compile_rule_list(&preview_id, HTML_PREVIEW_BLOCK_RULES_JSON)
+            .expect("HTML_PREVIEW_BLOCK_RULES_JSON must compile cleanly in real WebKit");
+        let preview_wv: Retained<AnyObject> = unsafe {
+            let config: Retained<AnyObject> = msg_send![class!(WKWebViewConfiguration), new];
+            let store: *mut AnyObject =
+                msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+            if !store.is_null() {
+                let _: () = msg_send![&*config, setWebsiteDataStore: store];
+            }
+            let prefs: *mut AnyObject = msg_send![&*config, defaultWebpagePreferences];
+            if !prefs.is_null() {
+                let has_sel: Bool =
+                    msg_send![prefs, respondsToSelector: sel!(setAllowsContentJavaScript:)];
+                if has_sel.as_bool() {
+                    let _: () = msg_send![prefs, setAllowsContentJavaScript: Bool::NO];
+                }
+            }
+            let content: *mut AnyObject = msg_send![&*config, userContentController];
+            let _: () = msg_send![content, addContentRuleList: &*preview_rules];
+            let alloc: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
+            msg_send![
+                alloc,
+                initWithFrame: CgRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
+                configuration: &*config
+            ]
+        };
+        let raw_html = format!(
+            "<!DOCTYPE html>\n\
+             <html lang=\"en\" class=\"dark-mode\">\n\
+             <head>\n\
+               <title>Safe Preview</title>\n\
+               <link rel=\"stylesheet\" href=\"http://127.0.0.1:{blocked_port}/preview-css\">\n\
+               <style>body {{ color: rgb(1, 2, 3); }}</style>\n\
+             </head>\n\
+             <body>\n\
+               <img src=\"http://127.0.0.1:{blocked_port}/preview-img\">\n\
+               <iframe src=\"http://127.0.0.1:{blocked_port}/preview-frame\"></iframe>\n\
+               <img id=\"inline-img\" src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7\">\n\
+               <script>document.title = 'PWNED'; fetch('http://127.0.0.1:{blocked_port}/preview-js');</script>\n\
+             </body>\n\
+             </html>"
+        );
+        let sandboxed = prepare_sandboxed_html(&raw_html);
+        unsafe {
+            let html_ns = ns_string(&sandboxed);
+            let nil: *const AnyObject = std::ptr::null();
+            let _: *mut AnyObject =
+                msg_send![&*preview_wv, loadHTMLString: &*html_ns, baseURL: nil];
+        }
+        pump_runloop(0.05);
+        let settled = pump_until(Duration::from_secs(10), || !is_loading(&preview_wv));
+        assert!(settled, "sandboxed HTML preview must finish loading");
+        pump_runloop(0.3);
+
+        assert_eq!(
+            blocked_hits.load(Ordering::Acquire),
+            0,
+            "sandboxed HTML preview must make ZERO network requests"
+        );
+
+        let eval_result: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let eval_slot = eval_result.clone();
+        let eval_cb = RcBlock::new(move |val: *mut AnyObject, _err: *mut AnyObject| {
+            let s = if val.is_null() { String::new() } else { text_of(val) };
+            *eval_slot.borrow_mut() = Some(s);
+        });
+        unsafe {
+            let world_name = ns_string("tempest-test-inspect");
+            let world: *mut AnyObject =
+                msg_send![class!(WKContentWorld), worldWithName: &*world_name];
+            let script = ns_string(
+                "JSON.stringify({\
+                   title: document.title,\
+                   compat: document.compatMode,\
+                   htmlClass: document.documentElement.className,\
+                   bodyColor: getComputedStyle(document.body).color,\
+                   inlineLoaded: document.getElementById('inline-img').complete && document.getElementById('inline-img').naturalWidth === 1\
+                 })",
+            );
+            let nil: *const AnyObject = std::ptr::null();
+            let _: () = msg_send![
+                &*preview_wv,
+                evaluateJavaScript: &*script,
+                inFrame: nil,
+                inContentWorld: world,
+                completionHandler: &*eval_cb
+            ];
+        }
+        let inspected = pump_until(Duration::from_secs(5), || eval_result.borrow().is_some());
+        assert!(inspected, "isolated content world inspection must complete");
+        let summary = eval_result.borrow().clone().unwrap();
+        let json: serde_json::Value = serde_json::from_str(&summary)
+            .unwrap_or_else(|e| panic!("invalid JSON from preview inspection ({summary:?}): {e}"));
+        assert_eq!(json["title"], "Safe Preview", "page <script> must not execute");
+        assert_eq!(
+            json["compat"], "CSS1Compat",
+            "<!DOCTYPE html> standards mode must be preserved"
+        );
+        assert_eq!(json["htmlClass"], "dark-mode", "<html class=...> attributes must be preserved");
+        assert_eq!(json["bodyColor"], "rgb(1, 2, 3)", "inline <style> must apply");
+        assert_eq!(json["inlineLoaded"], true, "data: image must load");
+
         stop.store(true, Ordering::Release);
         let _ = blocked_thread.join();
         let _ = allowed_thread.join();
         remove_rule_list(&deny_id);
         remove_rule_list(&allow_id);
+        remove_rule_list(&preview_id);
         println!("webkit_confinement: ok");
     }
 }

@@ -1275,14 +1275,41 @@ impl Server<'_> {
                     Some(told) => format!("{instructions}\n\n{told}"),
                     None => instructions,
                 };
+                let mut capabilities = json!({ "tools": {} });
+                if self.reviews().is_some() {
+                    capabilities["prompts"] = json!({});
+                }
                 reply(json!({
                     "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
-                    "capabilities": { "tools": {} },
+                    "capabilities": capabilities,
                     "serverInfo": { "name": "tempest", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": instructions,
                 }))
             }
             "ping" => reply(json!({})),
+            "prompts/list" => {
+                let prompts =
+                    self.reviews().map(|reviews| review::prompts(reviews.mode)).unwrap_or_default();
+                reply(json!({ "prompts": prompts }))
+            }
+            "prompts/get" => {
+                let name = message["params"]["name"].as_str().unwrap_or_default();
+                let none = Map::new();
+                let args = match message["params"].get("arguments") {
+                    None | Some(Value::Null) => &none,
+                    Some(Value::Object(map)) => map,
+                    Some(_) => {
+                        return fail(-32602, "Argument 'arguments' must be an object".into());
+                    }
+                };
+                let Some(mode) = self.reviews().map(|reviews| reviews.mode) else {
+                    return fail(-32602, format!("Unknown prompt: {name}"));
+                };
+                match review::get_prompt(mode, name, args) {
+                    Ok(prompt) => reply(prompt),
+                    Err(error) => fail(-32602, error.message),
+                }
+            }
             "tools/list" => reply(json!({ "tools": self.offered() })),
             "tools/call" => {
                 let name = message["params"]["name"].as_str().unwrap_or_default();
@@ -1589,6 +1616,60 @@ mod tests {
         assert!(!told(&host).contains("Change Review"));
         assert!(offered(&host).is_empty());
         assert_eq!(host[2]["error"]["message"], "Unknown tool: start_change_review");
+    }
+
+    #[test]
+    fn change_review_mcp_prompt_follows_setting_and_host_scope() {
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list" });
+        let get_plain = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "prompts/get",
+            "params": { "name": "change-review" }
+        });
+        let get_with_arg = json!({
+            "jsonrpc": "2.0", "id": 4, "method": "prompts/get",
+            "params": { "name": "change-review", "arguments": { "request": "Check edge cases" } }
+        });
+        let get_unknown = json!({
+            "jsonrpc": "2.0", "id": 5, "method": "prompts/get",
+            "params": { "name": "no-such-prompt" }
+        });
+        let get_bad_args = json!({
+            "jsonrpc": "2.0", "id": 6, "method": "prompts/get",
+            "params": { "name": "change-review", "arguments": [{ "request": "only parser" }] }
+        });
+        let lines = [init, list, get_plain, get_with_arg, get_unknown, get_bad_args];
+
+        // Off: no prompts capability, empty list, prompts/get fails.
+        let off = serve_reviews(ChangeReviewMode::Off, None, &lines);
+        assert!(off[0]["result"]["capabilities"].get("prompts").is_none());
+        assert_eq!(off[1]["result"]["prompts"], json!([]));
+        assert_eq!(off[2]["error"]["code"], -32602);
+        assert_eq!(off[2]["error"]["message"], "Unknown prompt: change-review");
+
+        // WhenAsked and Always locally: advertises prompts capability and returns change-review.
+        for mode in [ChangeReviewMode::WhenAsked, ChangeReviewMode::Always] {
+            let answers = serve_reviews(mode, None, &lines);
+            assert_eq!(answers[0]["result"]["capabilities"]["prompts"], json!({}));
+            let prompts = answers[1]["result"]["prompts"].as_array().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0]["name"], "change-review");
+            let plain = answers[2]["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(
+                plain.contains("start_change_review") && plain.contains("wait_for_change_review")
+            );
+            let with_arg = answers[3]["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(with_arg.contains("Check edge cases"));
+            assert_eq!(answers[4]["error"]["code"], -32602);
+            assert_eq!(answers[5]["error"]["code"], -32602);
+            assert!(answers[5]["error"]["message"].as_str().unwrap().contains("arguments"));
+        }
+
+        // SSH host: never advertised or callable.
+        let host = serve_reviews(ChangeReviewMode::Always, Some("buildbox"), &lines);
+        assert!(host[0]["result"]["capabilities"].get("prompts").is_none());
+        assert_eq!(host[1]["result"]["prompts"], json!([]));
+        assert_eq!(host[2]["error"]["code"], -32602);
     }
 
     #[test]

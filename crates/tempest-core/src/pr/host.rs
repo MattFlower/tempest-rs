@@ -80,16 +80,23 @@ fn check_push_urls(runner: &dyn HostRunner, folder: &str, owner_repo: &str) -> R
 /// The branch the host folder is on. `None` with a detached HEAD, or
 /// when the host could not be asked.
 pub fn current_branch(runner: &dyn HostRunner, folder: &str) -> Option<String> {
-    branch_for_pr(runner, folder).ok()
+    current_branch_checked(runner, folder).ok().flatten()
+}
+
+/// Like [`current_branch`], distinguishing a confirmed detached HEAD
+/// (`Ok(None)`) from a host/git error (`Err`).
+pub fn current_branch_checked(
+    runner: &dyn HostRunner,
+    folder: &str,
+) -> Result<Option<String>, String> {
+    let branch = git(runner, folder, &["rev-parse", "--abbrev-ref", "HEAD"], QUICK)?;
+    Ok((!branch.is_empty() && branch != "HEAD").then_some(branch))
 }
 
 /// The branch, or why a pull request cannot be opened from it.
 fn branch_for_pr(runner: &dyn HostRunner, folder: &str) -> Result<String, String> {
-    let branch = git(runner, folder, &["rev-parse", "--abbrev-ref", "HEAD"], QUICK)?;
-    if branch.is_empty() || branch == "HEAD" {
-        return Err("This worktree is not on a branch.".to_owned());
-    }
-    Ok(branch)
+    current_branch_checked(runner, folder)?
+        .ok_or_else(|| "This worktree is not on a branch.".to_owned())
 }
 
 /// The title and body a pull request for the host folder would start

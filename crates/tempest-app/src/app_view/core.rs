@@ -546,6 +546,12 @@ pub(crate) struct AppCore {
     /// saved pane layout in `session-state.json` (flushed into `session` as
     /// soon as `save_tree` persists that worktree's layout).
     pub(super) discovered_pr_states: HashMap<String, tempest_core::session_state::OpenPrState>,
+    /// Same-repository open (including draft) pull requests discovered for
+    /// each worktree's current branch by `discover_branch_prs`, newest first.
+    pub(super) discovered_branch_prs: HashMap<String, pr_watch::DiscoveredBranchPrs>,
+    /// Last confirmed head branch (`Some(branch)`) or detached/bookmarkless
+    /// state (`None`) observed for each worktree by `discover_branch_prs`.
+    pub(super) discovered_branch_heads: HashMap<String, Option<String>>,
     pub(super) pr_viewer: Option<String>,
     pub(super) file_trees: HashMap<String, files::FileTree>,
     /// Active Find & Replace (or Undo) operations across all windows so two
@@ -866,6 +872,8 @@ impl AppCore {
             pr_statuses: HashMap::new(),
             panel_prs: HashMap::new(),
             discovered_pr_states: HashMap::new(),
+            discovered_branch_prs: HashMap::new(),
+            discovered_branch_heads: HashMap::new(),
             pr_viewer: None,
             file_trees: HashMap::new(),
             active_replaces: HashMap::new(),

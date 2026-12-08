@@ -362,11 +362,23 @@ pub fn default_title_and_body(
 /// what its pull request is opened from. `None` with a detached HEAD or
 /// a change that has no bookmark.
 pub fn current_head(tools: &Tools, worktree: &Path, vcs: VcsType) -> Option<String> {
+    current_head_checked(tools, worktree, vcs).ok().flatten()
+}
+
+/// Like [`current_head`], but distinguishes a confirmed detached HEAD /
+/// bookmarkless change (`Ok(None)`) from a tool error (`Err`).
+pub fn current_head_checked(
+    tools: &Tools,
+    worktree: &Path,
+    vcs: VcsType,
+) -> Result<Option<String>, String> {
     match vcs {
-        VcsType::Jj => default_title_and_body(tools, worktree, vcs).ok()?.bookmark_name,
+        VcsType::Jj => {
+            default_title_and_body(tools, worktree, vcs).map(|d| d.bookmark_name).map_err(|e| e.0)
+        }
         VcsType::Git => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], worktree)
-            .ok()
-            .filter(|branch| !branch.is_empty() && branch != "HEAD"),
+            .map(|branch| (!branch.is_empty() && branch != "HEAD").then_some(branch))
+            .map_err(|e| e.0),
     }
 }
 

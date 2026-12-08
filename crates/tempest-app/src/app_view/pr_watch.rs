@@ -22,8 +22,8 @@ use tempest_control::types::SendMessageParams;
 use tempest_core::attention::Activity;
 use tempest_core::config::PrDefaultsConfig;
 use tempest_core::hosts;
-use tempest_core::pr::detail::{self, OpenBranchPrs};
-use tempest_core::pr::review::{self, Detail, DetailState};
+use tempest_core::pr::detail::{self, BranchPr, OpenBranchPrs, PrState};
+use tempest_core::pr::review::{self, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::{self, Action, Delivery, Feedback, Watch, WatchStore};
 use tempest_core::pr::{self, host as pr_host};
 use tempest_core::session_state::OpenPrState;
@@ -45,12 +45,23 @@ const TICK: Duration = Duration::from_secs(5);
 const SELECTED_EVERY: Duration = Duration::from_secs(20);
 /// Watched pull requests anywhere else (unfocused worktrees, closed panel, etc.).
 const WATCHED_EVERY: Duration = Duration::from_secs(30);
+/// Fast retry interval when an open pull request's mergeability is `Unknown`
+/// (right after our REST probe wakes GitHub's background calculation worker).
+const UNKNOWN_MERGEABLE_EVERY: Duration = Duration::from_secs(5);
+/// Maximum consecutive fast `Unknown` retries before falling back to normal cadence.
+const MAX_FAST_UNKNOWN_POLLS: u32 = 4;
 /// Backoff for pull requests `gh` could not read at the last ask.
 const UNREADABLE_EVERY: Duration = Duration::from_secs(120);
 /// How often background agent transcripts are scanned for newly opened PRs.
 const TRANSCRIPT_SCAN_EVERY: Duration = Duration::from_secs(15);
 /// How often repositories' open pull requests are matched against all worktree branches.
 const BRANCH_SCAN_EVERY: Duration = Duration::from_secs(60);
+/// Low-frequency refresh for unwatched background PRs currently cached as open
+/// (for example in truncated >500-PR repositories or linked fork PRs) so merged
+/// or closed PRs never stay stuck open in the sidebar indefinitely.
+const BACKGROUND_OPEN_EVERY: Duration = Duration::from_secs(180);
+/// Minimum gap between turn-completion nudged PR discovery scans.
+const MIN_DISCOVERY_NUDGE_GAP: Duration = Duration::from_secs(10);
 /// Merges tried at one head before giving up on it.
 const MERGE_TRIES: u32 = 3;
 
@@ -164,6 +175,18 @@ pub(super) struct PrWork {
     scanning_branches: usize,
     /// When the last background branch-based PR discovery scan started.
     last_branch_scan: Option<Instant>,
+    /// Consecutive polls that returned `Mergeable::Unknown` for an open/draft PR.
+    unknown_mergeable_polls: HashMap<String, u32>,
+    /// PR URLs for which `gh pr merge` succeeded (direct merge or merge-queue
+    /// enqueue) and whose transition to `DetailState::Merged` is awaited before
+    /// refreshing sibling open PRs in the same repository.
+    pending_merge_confirm: HashSet<String>,
+    /// PR URLs whose confirmed transition to `DetailState::Merged` has already
+    /// triggered a sibling open-PR refresh.
+    merged_siblings_polled: HashSet<String>,
+    /// Set when an agent finishes a turn in a worktree without a known open PR so
+    /// the next tick discovers any newly opened PR promptly.
+    nudge_discovery: bool,
 }
 
 impl PrWork {
@@ -245,6 +268,33 @@ impl PrWork {
     }
 }
 
+/// Open pull requests discovered for a worktree's branch, together with the
+/// branch name they were discovered on and when the scan completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiscoveredBranchPrs {
+    pub head: Option<String>,
+    pub scanned_at: Instant,
+    pub prs: Vec<BranchPr>,
+}
+
+/// An open pull request shown in the left sidebar for a worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SidebarPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub is_draft: bool,
+}
+
+struct DiscoveredBranchWorktree {
+    worktree_path: String,
+    vcs: VcsType,
+    /// `Some(branch)` when on a branch/bookmark, `None` when confirmed detached
+    /// HEAD or a jj change without a bookmark.
+    head: Option<String>,
+    prs: Vec<BranchPr>,
+}
+
 /// The address a pull request is kept under, however it was written.
 pub(super) fn pr_key(url: &str) -> String {
     review::canonical_pr_url(url).unwrap_or_else(|| url.to_owned())
@@ -300,9 +350,40 @@ impl AppCore {
     }
 
     fn tick_pr_watch(&mut self, cx: &mut Context<Self>) {
+        if self.pr_work.nudge_discovery {
+            if !self.pr_work.scanning_transcripts
+                && self
+                    .pr_work
+                    .last_transcript_scan
+                    .is_none_or(|at| at.elapsed() >= MIN_DISCOVERY_NUDGE_GAP)
+            {
+                self.discover_session_prs(cx);
+            }
+            if self.pr_work.scanning_branches == 0
+                && self
+                    .pr_work
+                    .last_branch_scan
+                    .is_none_or(|at| at.elapsed() >= MIN_DISCOVERY_NUDGE_GAP)
+            {
+                self.pr_work.nudge_discovery = false;
+                self.discover_branch_prs(cx);
+            }
+        }
         self.maybe_discover_session_prs(cx);
         self.maybe_discover_branch_prs(cx);
         self.poll_prs(cx);
+    }
+
+    /// Nudge background PR discovery when an agent finishes a turn in a worktree
+    /// that does not yet have a known open pull request.
+    pub(super) fn nudge_pr_discovery_for_worktree(&mut self, worktree: &str) {
+        if worktree.is_empty() || !self.is_known_worktree(worktree) {
+            return;
+        }
+        if self.worktree_pr_state(worktree).is_some_and(|known| !self.pr_is_done(&known.pr_url)) {
+            return;
+        }
+        self.pr_work.nudge_discovery = true;
     }
 
     /// Merge `pr-watch.json` loaded from disk by replaying any per-option
@@ -324,6 +405,7 @@ impl AppCore {
         for url in pending_polls {
             let watch = self.pr_watch.prs.get(&url);
             let should_poll = watch.is_some_and(Watch::is_active)
+                || self.pr_work.pending_merge_confirm.contains(&url)
                 || (defaults_on && watch.is_none_or(Watch::is_receipt_only));
             if should_poll {
                 self.poll_pr(url, cx);
@@ -350,6 +432,8 @@ impl AppCore {
     pub(super) fn forget_pr_worktree_state(&mut self, path: &str) {
         self.panel_prs.remove(path);
         self.discovered_pr_states.remove(path);
+        self.discovered_branch_prs.remove(path);
+        self.discovered_branch_heads.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
     }
@@ -364,6 +448,12 @@ impl AppCore {
     ) {
         if let Some(pr) = self.discovered_pr_states.remove(old_path) {
             self.discovered_pr_states.insert(new_path.to_owned(), pr);
+        }
+        if let Some(prs) = self.discovered_branch_prs.remove(old_path) {
+            self.discovered_branch_prs.insert(new_path.to_owned(), prs);
+        }
+        if let Some(head) = self.discovered_branch_heads.remove(old_path) {
+            self.discovered_branch_heads.insert(new_path.to_owned(), head);
         }
         if let Some(urls) = self.panel_prs.remove(old_path) {
             self.panel_prs.insert(new_path.to_owned(), urls);
@@ -740,56 +830,84 @@ impl AppCore {
             self.pr_work.scanning_branches += 1;
             let tools = tools.clone();
             cx.spawn(async move |this, cx| {
-                let discovered = cx
+                let (discovered, repo_snapshot) = cx
                     .background_executor()
                     .spawn(async move {
-                        let heads: Vec<(String, String)> = worktrees
-                            .into_iter()
-                            .filter_map(|wt| {
-                                let head = pr::current_head(&tools, &PathBuf::from(&wt), vcs)?;
-                                Some((wt, head))
-                            })
-                            .collect();
-                        if heads.is_empty() {
-                            return Vec::new();
-                        }
-                        let Ok(open) = detail::open_branch_prs(&tools, &repo_path) else {
-                            return Vec::new();
-                        };
-                        let mut matched: Vec<(String, VcsType, String, String)> = Vec::new();
-                        for (wt, head_before) in heads {
-                            let branch_pr = match open.prs.get(&head_before).cloned() {
-                                Some(pr) => Some(pr),
-                                None if open.truncated => detail::open_branch_pr_for_head(
-                                    &tools,
-                                    &open.owner_repo,
-                                    &head_before,
-                                    &repo_path,
-                                )
-                                .ok()
-                                .flatten(),
-                                None => None,
-                            };
-                            if let Some(branch_pr) = branch_pr {
-                                matched.push((wt, vcs, head_before, branch_pr.url));
+                        let mut heads: Vec<(String, String)> = Vec::new();
+                        let mut detached: Vec<String> = Vec::new();
+                        for wt in worktrees {
+                            match pr::current_head_checked(&tools, &PathBuf::from(&wt), vcs) {
+                                Ok(Some(head)) => heads.push((wt, head)),
+                                Ok(None) => detached.push(wt),
+                                Err(_) => {}
                             }
                         }
-                        // Re-verify every matched worktree's head right before
-                        // returning so a branch switch during `gh` (including
-                        // any truncated `--head` fallback) drops the match.
-                        matched
+                        let mut scanned: Vec<DiscoveredBranchWorktree> = detached
                             .into_iter()
-                            .filter(|(wt, vcs, head_before, _)| {
-                                pr::current_head(&tools, &PathBuf::from(wt), *vcs).as_deref()
-                                    == Some(head_before.as_str())
+                            .map(|wt| DiscoveredBranchWorktree {
+                                worktree_path: wt,
+                                vcs,
+                                head: None,
+                                prs: Vec::new(),
                             })
-                            .collect()
+                            .collect();
+                        let mut repo_snapshot = None;
+                        if !heads.is_empty()
+                            && let Ok(open) = detail::open_branch_prs(&tools, &repo_path)
+                        {
+                            repo_snapshot = (!open.truncated).then(|| {
+                                let numbers: HashSet<u64> =
+                                    open.prs.values().flatten().map(|pr| pr.number).collect();
+                                (open.owner_repo.clone(), numbers)
+                            });
+                            for (wt, head_before) in heads {
+                                let branch_prs = if open.truncated {
+                                    match detail::open_branch_prs_for_head(
+                                        &tools,
+                                        &open.owner_repo,
+                                        &head_before,
+                                        &repo_path,
+                                    ) {
+                                        Ok(prs) => prs,
+                                        Err(_) => match open.prs.get(&head_before).cloned() {
+                                            Some(prs) => prs,
+                                            None => continue,
+                                        },
+                                    }
+                                } else {
+                                    open.prs.get(&head_before).cloned().unwrap_or_default()
+                                };
+                                scanned.push(DiscoveredBranchWorktree {
+                                    worktree_path: wt,
+                                    vcs,
+                                    head: Some(head_before),
+                                    prs: branch_prs,
+                                });
+                            }
+                        }
+                        // Re-verify every scanned worktree's head right before
+                        // returning so a branch switch during `gh` (including
+                        // any truncated `--head` fallback) drops the entry.
+                        let verified = scanned
+                            .into_iter()
+                            .filter(|item| {
+                                pr::current_head_checked(
+                                    &tools,
+                                    &PathBuf::from(&item.worktree_path),
+                                    item.vcs,
+                                )
+                                .ok()
+                                    == Some(item.head.clone())
+                            })
+                            .collect();
+                        (verified, repo_snapshot)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.pr_work.scanning_branches =
                         this.pr_work.scanning_branches.saturating_sub(1);
-                    this.apply_discovered_branch_prs(discovered, cx);
+                    let snapshots: Vec<_> = repo_snapshot.into_iter().collect();
+                    this.apply_discovered_branch_prs(discovered, snapshots, cx);
                 });
             })
             .detach();
@@ -799,16 +917,33 @@ impl AppCore {
             self.pr_work.scanning_branches += 1;
             let tools = tools.clone();
             cx.spawn(async move |this, cx| {
-                let discovered = cx
+                let (discovered, repo_snapshots) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut host_open_cache: HashMap<String, Option<OpenBranchPrs>> =
                             HashMap::new();
-                        let mut matched: Vec<(String, HcRunner, String, String, String)> =
-                            Vec::new();
+                        struct ScannedHostWorktree {
+                            wt_path: String,
+                            runner: HcRunner,
+                            folder: String,
+                            head: Option<String>,
+                            prs: Vec<BranchPr>,
+                        }
+                        let mut scanned: Vec<ScannedHostWorktree> = Vec::new();
                         for (wt_path, runner, folder) in candidates {
-                            let Some(head_before) = pr_host::current_branch(&runner, &folder)
-                            else {
+                            let head_before =
+                                match pr_host::current_branch_checked(&runner, &folder) {
+                                    Ok(head) => head,
+                                    Err(_) => continue,
+                                };
+                            let Some(head_before) = head_before else {
+                                scanned.push(ScannedHostWorktree {
+                                    wt_path,
+                                    runner,
+                                    folder,
+                                    head: None,
+                                    prs: Vec::new(),
+                                });
                                 continue;
                             };
                             let Ok(slug) = pr_host::origin_slug(&runner, &folder) else {
@@ -820,38 +955,60 @@ impl AppCore {
                             let Some(open) = open.as_ref() else {
                                 continue;
                             };
-                            let branch_pr = match open.prs.get(&head_before).cloned() {
-                                Some(pr) => Some(pr),
-                                None if open.truncated => detail::open_branch_pr_for_head(
+                            let branch_prs = if open.truncated {
+                                match detail::open_branch_prs_for_head(
                                     &tools,
                                     &open.owner_repo,
                                     &head_before,
                                     &gh_cwd_here(),
-                                )
-                                .ok()
-                                .flatten(),
-                                None => None,
+                                ) {
+                                    Ok(prs) => prs,
+                                    Err(_) => match open.prs.get(&head_before).cloned() {
+                                        Some(prs) => prs,
+                                        None => continue,
+                                    },
+                                }
+                            } else {
+                                open.prs.get(&head_before).cloned().unwrap_or_default()
                             };
-                            if let Some(branch_pr) = branch_pr {
-                                matched.push((wt_path, runner, folder, head_before, branch_pr.url));
-                            }
+                            scanned.push(ScannedHostWorktree {
+                                wt_path,
+                                runner,
+                                folder,
+                                head: Some(head_before),
+                                prs: branch_prs,
+                            });
                         }
-                        matched
+                        let snapshots: Vec<(String, HashSet<u64>)> = host_open_cache
+                            .into_values()
+                            .flatten()
+                            .filter(|open| !open.truncated)
+                            .map(|open| {
+                                let numbers =
+                                    open.prs.values().flatten().map(|pr| pr.number).collect();
+                                (open.owner_repo, numbers)
+                            })
+                            .collect();
+                        let verified = scanned
                             .into_iter()
-                            .filter(|(_, runner, folder, head_before, _)| {
-                                pr_host::current_branch(runner, folder).as_deref()
-                                    == Some(head_before.as_str())
+                            .filter(|item| {
+                                pr_host::current_branch_checked(&item.runner, &item.folder).ok()
+                                    == Some(item.head.clone())
                             })
-                            .map(|(wt_path, _, _, head_before, url)| {
-                                (wt_path, VcsType::Git, head_before, url)
+                            .map(|item| DiscoveredBranchWorktree {
+                                worktree_path: item.wt_path,
+                                vcs: VcsType::Git,
+                                head: item.head,
+                                prs: item.prs,
                             })
-                            .collect()
+                            .collect();
+                        (verified, snapshots)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.pr_work.scanning_branches =
                         this.pr_work.scanning_branches.saturating_sub(1);
-                    this.apply_discovered_branch_prs(discovered, cx);
+                    this.apply_discovered_branch_prs(discovered, repo_snapshots, cx);
                 });
             })
             .detach();
@@ -860,35 +1017,319 @@ impl AppCore {
 
     fn apply_discovered_branch_prs(
         &mut self,
-        discovered: Vec<(String, VcsType, String, String)>,
+        discovered: Vec<DiscoveredBranchWorktree>,
+        repo_snapshots: Vec<(String, HashSet<u64>)>,
         cx: &mut Context<Self>,
     ) {
+        let scanned_at = Instant::now();
         let mut changed = false;
-        for (worktree_path, vcs, head, pr_url) in discovered {
-            if !self.is_known_worktree(&worktree_path) {
+        let mut stale_urls: Vec<String> = Vec::new();
+        for item in discovered {
+            if !self.is_known_worktree(&item.worktree_path) {
                 continue;
             }
-            let key = pr_key(&pr_url);
-            let known = self.worktree_pr_state(&worktree_path).map(|k| pr_key(&k.pr_url));
+            if self.discovered_branch_heads.get(&item.worktree_path) != Some(&item.head) {
+                self.discovered_branch_heads.insert(item.worktree_path.clone(), item.head.clone());
+                changed = true;
+            }
+            if item.prs.is_empty() {
+                if self.discovered_branch_prs.remove(&item.worktree_path).is_some() {
+                    changed = true;
+                }
+                // Drop stale non-fork `pr_details` when this branch/detached HEAD
+                // has no open branch PRs.
+                if self
+                    .pr_details
+                    .get(&item.worktree_path)
+                    .and_then(|(_, d)| d.as_ref())
+                    .is_some_and(|d| {
+                        !d.is_cross_repository && matches!(d.state, PrState::Open | PrState::Draft)
+                    })
+                {
+                    self.pr_details.remove(&item.worktree_path);
+                    changed = true;
+                }
+                // Even in truncated repositories, if the remembered PR for this
+                // worktree belongs to this exact scanned branch and is cached as
+                // open, re-poll it so merged/closed PRs clear promptly.
+                if let Some(head) = item.head.as_deref()
+                    && let Some(remembered) = self.worktree_pr_state(&item.worktree_path)
+                {
+                    let key = pr_key(&remembered.pr_url);
+                    if self.pr_statuses.get(&key).and_then(|(_, d)| d.as_ref()).is_some_and(|d| {
+                        !d.is_cross_repository
+                            && d.head_ref_name == head
+                            && matches!(d.state, DetailState::Open | DetailState::Draft)
+                    }) && !self.pr_watch.get(&key).dismissed
+                        && !self.pr_work.is_polling(&key)
+                        && !stale_urls.contains(&key)
+                    {
+                        stale_urls.push(key);
+                    }
+                }
+                continue;
+            }
+            let prev = self.discovered_branch_prs.get(&item.worktree_path);
+            let content_changed =
+                prev.is_none_or(|existing| existing.head != item.head || existing.prs != item.prs);
+            self.discovered_branch_prs.insert(
+                item.worktree_path.clone(),
+                DiscoveredBranchPrs { head: item.head.clone(), scanned_at, prs: item.prs.clone() },
+            );
+            if content_changed {
+                changed = true;
+            }
+            let primary = &item.prs[0];
+            let primary_key = pr_key(&primary.url);
+            let known = self.worktree_pr_state(&item.worktree_path).map(|k| pr_key(&k.pr_url));
             // This open PR belongs to the worktree's current branch; update
             // whenever no PR is remembered yet or the remembered PR differs
             // (for example after an earlier PR merged or after switching branches).
-            if known.as_deref() != Some(key.as_str()) {
-                let bookmark_name = (vcs == VcsType::Jj).then_some(head);
-                self.pr_details.remove(&worktree_path);
-                self.remember_pr(&worktree_path, OpenPrState { bookmark_name, pr_url }, cx);
+            if known.as_deref() != Some(primary_key.as_str()) {
+                let bookmark_name = (item.vcs == VcsType::Jj).then(|| item.head.clone()).flatten();
+                self.pr_details.remove(&item.worktree_path);
+                self.remember_pr(
+                    &item.worktree_path,
+                    OpenPrState { bookmark_name, pr_url: primary.url.clone() },
+                    cx,
+                );
                 changed = true;
             }
-            if !self.pr_watch.get(&key).dismissed
-                && (!self.pr_statuses.contains_key(&key) || self.pr_is_done(&key))
-                && !self.pr_work.is_polling(&key)
-            {
-                self.poll_pr_or_queue(key, cx);
+            for pr in &item.prs {
+                let key = pr_key(&pr.url);
+                if !self.pr_watch.get(&key).dismissed
+                    && (!self.pr_statuses.contains_key(&key) || self.pr_is_done(&key))
+                    && !self.pr_work.is_polling(&key)
+                {
+                    self.poll_pr_or_queue(key, cx);
+                }
             }
+        }
+        // When a repository's non-truncated open-PR list succeeded, re-poll any
+        // same-repository PR cached as open in `pr_statuses` that is no longer
+        // in the open list so merged/closed PRs leave the sidebar promptly.
+        if !repo_snapshots.is_empty() {
+            for (url, (_, detail)) in &self.pr_statuses {
+                let Some(detail) = detail.as_ref() else {
+                    continue;
+                };
+                if detail.is_cross_repository
+                    || !matches!(detail.state, DetailState::Open | DetailState::Draft)
+                {
+                    continue;
+                }
+                let Some((owner, repo, number)) = review::parse_pr_reference(url) else {
+                    continue;
+                };
+                let slug = format!("{owner}/{repo}");
+                let missing_from_open = repo_snapshots.iter().any(|(snap_slug, open_numbers)| {
+                    snap_slug.eq_ignore_ascii_case(&slug) && !open_numbers.contains(&number)
+                });
+                if missing_from_open
+                    && !self.pr_watch.get(url).dismissed
+                    && !self.pr_work.is_polling(url)
+                    && !stale_urls.contains(url)
+                {
+                    stale_urls.push(url.clone());
+                }
+            }
+            // Drop stale non-fork open entries from `pr_details` that are no longer open.
+            let stale_detail_worktrees: Vec<String> = self
+                .pr_details
+                .iter()
+                .filter_map(|(wt, (_, detail))| {
+                    let detail = detail.as_ref()?;
+                    if detail.is_cross_repository
+                        || !matches!(detail.state, PrState::Open | PrState::Draft)
+                    {
+                        return None;
+                    }
+                    let key = pr_key(&detail.url);
+                    if self
+                        .pr_statuses
+                        .get(&key)
+                        .and_then(|(_, d)| d.as_ref())
+                        .is_some_and(|d| d.is_cross_repository)
+                    {
+                        return None;
+                    }
+                    let (owner, repo, number) = review::parse_pr_reference(&detail.url)?;
+                    let slug = format!("{owner}/{repo}");
+                    let missing = repo_snapshots.iter().any(|(snap_slug, open_numbers)| {
+                        snap_slug.eq_ignore_ascii_case(&slug) && !open_numbers.contains(&number)
+                    });
+                    missing.then(|| wt.clone())
+                })
+                .collect();
+            for wt in stale_detail_worktrees {
+                self.pr_details.remove(&wt);
+                changed = true;
+            }
+        }
+        for url in stale_urls {
+            self.poll_pr_or_queue(url, cx);
         }
         if changed {
             cx.notify();
         }
+    }
+
+    /// Open (including draft) pull requests known for `worktree_path`, newest
+    /// / primary first, with dismissed and merged/closed pull requests excluded.
+    pub(super) fn sidebar_open_prs(&self, worktree_path: &str) -> Vec<SidebarPr> {
+        let mut out: Vec<SidebarPr> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // Determine the worktree's currently checked-out branch if known, so
+        // branch-scoped PRs from a previous branch (or before detaching HEAD)
+        // are not shown on the new branch.
+        let (has_branch_info, current_branch): (bool, Option<&str>) =
+            if let Some(folder) = self.host_folders.find(worktree_path) {
+                (folder.repo.is_some(), folder.branch.as_deref())
+            } else if let Some(info) = self.sidebar_info.get(worktree_path) {
+                (true, info.bookmark_name.as_deref())
+            } else if let Some(scanned_head) = self.discovered_branch_heads.get(worktree_path) {
+                (true, scanned_head.as_deref())
+            } else {
+                (false, None)
+            };
+
+        let mut push_pr = |raw_url: &str,
+                           fallback_number: u64,
+                           fallback_title: &str,
+                           fallback_state: Option<PrState>,
+                           fallback_at: Option<Instant>,
+                           check_branch: bool| {
+            let key = pr_key(raw_url);
+            if key.is_empty()
+                || tempest_core::pr::checks::safe_http_url(&key).is_none()
+                || self.pr_watch.get(&key).dismissed
+                || !seen.insert(key.clone())
+            {
+                return;
+            }
+            if let Some((polled_at, Some(detail))) = self.pr_statuses.get(&key) {
+                if check_branch
+                    && has_branch_info
+                    && !detail.is_cross_repository
+                    && !detail.head_ref_name.is_empty()
+                    && current_branch != Some(detail.head_ref_name.as_str())
+                {
+                    return;
+                }
+                let fallback_is_fresher = fallback_at.is_some_and(|at| at > *polled_at);
+                if !matches!(detail.state, DetailState::Open | DetailState::Draft) {
+                    if !(fallback_is_fresher
+                        && fallback_state
+                            .is_some_and(|s| matches!(s, PrState::Open | PrState::Draft)))
+                    {
+                        return;
+                    }
+                } else {
+                    let number = if detail.number > 0 {
+                        detail.number
+                    } else if fallback_number > 0 {
+                        fallback_number
+                    } else {
+                        review::parse_pr_reference(&key).map_or(0, |(_, _, n)| n)
+                    };
+                    if number == 0 {
+                        return;
+                    }
+                    let (title, is_draft) = if fallback_is_fresher
+                        && let Some(fb_state) =
+                            fallback_state.filter(|s| matches!(s, PrState::Open | PrState::Draft))
+                    {
+                        let title = if fallback_title.is_empty() {
+                            detail.title.clone()
+                        } else {
+                            fallback_title.to_owned()
+                        };
+                        (title, fb_state == PrState::Draft)
+                    } else {
+                        let title = if detail.title.is_empty() {
+                            fallback_title.to_owned()
+                        } else {
+                            detail.title.clone()
+                        };
+                        (title, detail.state == DetailState::Draft)
+                    };
+                    out.push(SidebarPr { number, url: key, title, is_draft });
+                    return;
+                }
+            }
+            let Some(state) = fallback_state else {
+                return;
+            };
+            if !matches!(state, PrState::Open | PrState::Draft) {
+                return;
+            }
+            let number = if fallback_number > 0 {
+                fallback_number
+            } else {
+                review::parse_pr_reference(&key).map_or(0, |(_, _, n)| n)
+            };
+            if number == 0 {
+                return;
+            }
+            out.push(SidebarPr {
+                number,
+                url: key,
+                title: fallback_title.to_owned(),
+                is_draft: state == PrState::Draft,
+            });
+        };
+
+        // 1. Open PRs discovered directly from GitHub for the worktree's current branch.
+        if let Some(discovered) = self.discovered_branch_prs.get(worktree_path) {
+            let branch_matches = match (&discovered.head, has_branch_info) {
+                (Some(scanned_head), true) => current_branch == Some(scanned_head.as_str()),
+                _ => true,
+            };
+            if branch_matches {
+                for pr in &discovered.prs {
+                    push_pr(
+                        &pr.url,
+                        pr.number,
+                        &pr.title,
+                        Some(pr.state),
+                        Some(discovered.scanned_at),
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 2. Detail fetched for the selected worktree's current branch.
+        if let Some((fetched_at, Some(detail))) = self.pr_details.get(worktree_path) {
+            let branch_matches = !has_branch_info
+                || detail.is_cross_repository
+                || (current_branch.is_some()
+                    && (detail.head_ref_name.is_empty()
+                        || Some(detail.head_ref_name.as_str()) == current_branch));
+            if branch_matches {
+                push_pr(
+                    &detail.url,
+                    detail.number,
+                    &detail.title,
+                    Some(detail.state),
+                    Some(*fetched_at),
+                    true,
+                );
+            }
+        }
+
+        // 3. Remembered PR (if it still belongs to the worktree's current branch)
+        //    and PRs discovered from agent transcripts / Session panel whose
+        //    GitHub status in `pr_statuses` is confirmed open or draft.
+        if let Some(remembered) = self.worktree_pr_state(worktree_path) {
+            push_pr(&remembered.pr_url, 0, "", None, None, true);
+        }
+        for raw in self.panel_prs.get(worktree_path).into_iter().flatten().map(String::as_str) {
+            push_pr(raw, 0, "", None, None, false);
+        }
+
+        out
     }
 
     fn is_known_worktree(&self, path: &str) -> bool {
@@ -940,6 +1381,11 @@ impl AppCore {
         for listed in self.panel_prs.values() {
             for url in listed {
                 consider(url);
+            }
+        }
+        for discovered in self.discovered_branch_prs.values() {
+            for pr in &discovered.prs {
+                consider(&pr.url);
             }
         }
         urls
@@ -1040,15 +1486,20 @@ impl AppCore {
             .map(|(url, _)| url.clone())
             .collect();
         let background = self.background_known_prs();
+        let pending_merges: Vec<String> =
+            self.pr_work.pending_merge_confirm.iter().cloned().collect();
         let mut due: Vec<String> = Vec::new();
         let defaults_on = self.config.pr_defaults.as_ref().is_some_and(PrDefaultsConfig::any_on);
-        for url in shown.iter().chain(&rest).chain(&watched).chain(&background) {
+        for url in
+            shown.iter().chain(&rest).chain(&watched).chain(&background).chain(&pending_merges)
+        {
             // Coalesce periodic polls while one is already in flight so a slow
             // fetch finishes instead of being repeatedly superseded.
             if due.contains(url) || self.pr_work.is_polling(url) {
                 continue;
             }
             let on_show = shown.contains(url);
+            let awaiting_merge = self.pr_work.pending_merge_confirm.contains(url);
             let watch = self.pr_watch.prs.get(url);
             let needs_initial_poll = !watch.is_some_and(|w| w.dismissed || w.finished)
                 && (self.pr_statuses.get(url).and_then(|(_, detail)| detail.as_ref()).is_none()
@@ -1056,7 +1507,18 @@ impl AppCore {
                         && defaults_on
                         && !self.pr_is_done(url)
                         && watch.is_none_or(Watch::is_receipt_only)));
-            let every = if watch.is_some_and(Watch::is_active) {
+            let has_fast_unknown_retry = (watch.is_some_and(Watch::is_active) || on_show)
+                && self.pr_statuses.get(url).and_then(|(_, d)| d.as_ref()).is_some_and(|d| {
+                    matches!(d.state, DetailState::Open | DetailState::Draft)
+                        && d.mergeable == Mergeable::Unknown
+                })
+                && self.pr_work.unknown_mergeable_polls.get(url).copied().unwrap_or(0)
+                    <= MAX_FAST_UNKNOWN_POLLS;
+            let every = if has_fast_unknown_retry {
+                Some(UNKNOWN_MERGEABLE_EVERY)
+            } else if watch.is_some_and(Watch::is_active)
+                || (awaiting_merge && !self.pr_is_done(url))
+            {
                 Some(if on_show { SELECTED_EVERY } else { WATCHED_EVERY })
             } else if on_show && !self.pr_is_done(url) {
                 Some(SELECTED_EVERY)
@@ -1064,8 +1526,18 @@ impl AppCore {
                 // Retry a failed first poll (or a poll that could not resolve
                 // the signed-in viewer for PR defaults) on the backoff cadence.
                 Some(UNREADABLE_EVERY)
+            } else if !watch.is_some_and(|w| w.dismissed || w.finished)
+                && self
+                    .pr_statuses
+                    .get(url)
+                    .and_then(|(_, d)| d.as_ref())
+                    .is_some_and(|d| matches!(d.state, DetailState::Open | DetailState::Draft))
+            {
+                // Keep unwatched open PRs (including linked fork PRs and PRs in
+                // truncated repositories) from staying stuck open forever.
+                Some(BACKGROUND_OPEN_EVERY)
             } else {
-                // Asked about once (to populate status and apply PR defaults).
+                // Done or dismissed: no further background polls needed.
                 None
             };
             let every = every.map(|every| {
@@ -1091,6 +1563,7 @@ impl AppCore {
 
     /// Ask GitHub about one pull request now, and act on the answer.
     pub(super) fn poll_pr(&mut self, url: String, cx: &mut Context<Self>) {
+        let url = pr_key(&url);
         let Some((owner, repo, number)) = review::parse_pr_reference(&url) else {
             return;
         };
@@ -1123,9 +1596,36 @@ impl AppCore {
                 // about less often.
                 match fetched {
                     Ok((detail, feedback)) => {
+                        let was_previously_open =
+                            this.pr_statuses.get(&url).and_then(|(_, d)| d.as_ref()).is_some_and(
+                                |d| matches!(d.state, DetailState::Open | DetailState::Draft),
+                            );
+                        this.record_unknown_mergeable_count(&url, &detail);
                         this.pr_work.unreadable.remove(&url);
                         this.pr_statuses
                             .insert(url.clone(), (Instant::now(), Some(detail.clone())));
+                        match detail.state {
+                            DetailState::Merged => {
+                                let merge_requested =
+                                    this.pr_work.pending_merge_confirm.remove(&url);
+                                if (merge_requested || was_previously_open)
+                                    && this.pr_work.merged_siblings_polled.insert(url.clone())
+                                {
+                                    this.poll_sibling_open_prs(
+                                        &detail.owner,
+                                        &detail.repo,
+                                        detail.number,
+                                        cx,
+                                    );
+                                }
+                            }
+                            DetailState::Closed => {
+                                this.pr_work.pending_merge_confirm.remove(&url);
+                            }
+                            DetailState::Open | DetailState::Draft => {
+                                this.pr_work.merged_siblings_polled.remove(&url);
+                            }
+                        }
                         if !this.pr_work.loaded {
                             if this.pr_watch.prs.get(&url).is_some_and(Watch::is_active)
                                 || this
@@ -1165,6 +1665,150 @@ impl AppCore {
             });
         })
         .detach();
+    }
+
+    fn record_unknown_mergeable_count(&mut self, url: &str, detail: &Detail) {
+        if matches!(detail.state, DetailState::Open | DetailState::Draft)
+            && detail.mergeable == Mergeable::Unknown
+        {
+            *self.pr_work.unknown_mergeable_polls.entry(url.to_owned()).or_insert(0) += 1;
+        } else {
+            self.pr_work.unknown_mergeable_polls.remove(url);
+        }
+    }
+
+    /// Notice an actionable status change observed by PR Review (such as a
+    /// newly seen merge conflict or terminal state on a watched/worktree PR) by
+    /// routing through the sequenced [`Self::poll_pr`] pipeline so older PR
+    /// Review snapshots never overwrite newer watch polls or bypass review
+    /// feedback fetches.
+    pub(super) fn on_pr_detail_observed(&mut self, detail: Detail, cx: &mut Context<Self>) {
+        let raw_url = if detail.url.is_empty() {
+            format!("https://github.com/{}/{}/pull/{}", detail.owner, detail.repo, detail.number)
+        } else {
+            detail.url.clone()
+        };
+        let url = pr_key(&raw_url);
+        if url.is_empty() || self.pr_watch.get(&url).dismissed {
+            return;
+        }
+        let is_watched = self.pr_watch.prs.get(&url).is_some_and(Watch::is_active);
+        let is_known_worktree_pr = self.pr_worktree_path(&url).is_some();
+        if !is_watched && !is_known_worktree_pr {
+            return;
+        }
+        let cached = self.pr_statuses.get(&url).and_then(|(_, d)| d.as_ref());
+        let needs_poll = match cached {
+            None => true,
+            Some(prev) => {
+                let new_conflict = detail.mergeable == Mergeable::Conflicting
+                    && !(prev.mergeable == Mergeable::Conflicting
+                        && prev.head_ref_oid == detail.head_ref_oid
+                        && prev.base_ref_name == detail.base_ref_name);
+                let newly_closed_or_merged =
+                    matches!(detail.state, DetailState::Merged | DetailState::Closed)
+                        && matches!(prev.state, DetailState::Open | DetailState::Draft);
+                new_conflict || newly_closed_or_merged
+            }
+        };
+        if needs_poll {
+            self.pr_work.unknown_mergeable_polls.remove(&url);
+            self.poll_pr_or_queue(url, cx);
+        }
+    }
+
+    /// Record that `gh pr merge` succeeded for `owner/repo#merged_number` and
+    /// poll it immediately; once GitHub confirms `DetailState::Merged` (whether
+    /// immediately or after a merge queue), [`Self::poll_sibling_open_prs`]
+    /// re-polls sibling open pull requests in the same repository.
+    pub(super) fn on_pr_merge_requested(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        merged_number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let merged_url = pr_key(&format!("https://github.com/{owner}/{repo}/pull/{merged_number}"));
+        if merged_url.is_empty() {
+            return;
+        }
+        self.pr_work.pending_merge_confirm.insert(merged_url.clone());
+        if self.pr_work.loaded {
+            self.poll_pr(merged_url, cx);
+        } else {
+            self.pr_work.poll_after_load.insert(merged_url);
+        }
+    }
+
+    /// Re-poll sibling open pull requests in `owner/repo` right after
+    /// `merged_number` is confirmed merged, superseding any pre-merge in-flight
+    /// polls so newly created merge conflicts are detected immediately.
+    fn poll_sibling_open_prs(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        merged_number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let merged_url = pr_key(&format!("https://github.com/{owner}/{repo}/pull/{merged_number}"));
+        let mut siblings: Vec<String> = Vec::new();
+        let mut consider = |candidate: &str| {
+            let key = pr_key(candidate);
+            if key.is_empty() || key == merged_url || siblings.contains(&key) {
+                return;
+            }
+            let Some((c_owner, c_repo, c_num)) = review::parse_pr_reference(&key) else {
+                return;
+            };
+            if c_num == merged_number
+                || !c_owner.eq_ignore_ascii_case(owner)
+                || !c_repo.eq_ignore_ascii_case(repo)
+            {
+                return;
+            }
+            siblings.push(key);
+        };
+        for (url, watch) in &self.pr_watch.prs {
+            if watch.is_active() {
+                consider(url);
+            }
+        }
+        for (url, (_, detail)) in &self.pr_statuses {
+            if detail
+                .as_ref()
+                .is_none_or(|d| matches!(d.state, DetailState::Open | DetailState::Draft))
+            {
+                consider(url);
+            }
+        }
+        for url in self.background_known_prs() {
+            consider(&url);
+        }
+        for sibling in siblings {
+            if self.pr_watch.get(&sibling).dismissed || self.pr_is_done(&sibling) {
+                continue;
+            }
+            self.pr_work.unknown_mergeable_polls.remove(&sibling);
+            self.poll_pr_or_queue(sibling, cx);
+        }
+    }
+
+    /// Immediately poll `owner/repo#number` (superseding any pre-conflict poll)
+    /// when `gh pr merge` fails with a git merge conflict.
+    pub(super) fn on_pr_merge_conflict(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let url = pr_key(&format!("https://github.com/{owner}/{repo}/pull/{number}"));
+        if self.pr_watch.get(&url).dismissed {
+            return;
+        }
+        self.pr_work.unknown_mergeable_polls.remove(&url);
+        self.poll_pr_or_queue(url, cx);
+        cx.notify();
     }
 
     /// Watch a pull request seen for the first time as Settings → Agents
@@ -1237,6 +1881,7 @@ impl AppCore {
                 .chain(self.hosted.values().map(|h| h.worktree.as_str()))
                 .chain(self.panel_prs.keys().map(String::as_str))
                 .chain(self.discovered_pr_states.keys().map(String::as_str))
+                .chain(self.discovered_branch_prs.keys().map(String::as_str))
                 .find(|path| !path.is_empty() && matches(path))
             {
                 return Some(found.to_owned());
@@ -1251,6 +1896,9 @@ impl AppCore {
         // 1. Authoritative: the worktree whose branch / remembered PR owns `url`.
         if let Some(found) = find_worktree(&|path| {
             self.worktree_pr_state(path).is_some_and(|known| pr_key(&known.pr_url) == key)
+                || self.discovered_branch_prs.get(path).is_some_and(|discovered| {
+                    discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
+                })
         }) {
             return Some(found);
         }
@@ -1419,6 +2067,8 @@ impl AppCore {
         feedback: Option<&Feedback>,
         cx: &mut Context<Self>,
     ) {
+        let canonical = pr_key(url);
+        let url = canonical.as_str();
         if !self.pr_work.loaded {
             // Gate automated actions until `pr-watch.json` finishes loading and
             // replaying queued options so saved receipts are never missed and
@@ -1430,6 +2080,9 @@ impl AppCore {
         }
         if !self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
             return;
+        }
+        if detail.mergeable == Mergeable::Conflicting {
+            self.pr_work.merge_failures.remove(url);
         }
         let viewer = self.pr_viewer.clone();
         let watch = self.pr_watch.entry(url);
@@ -1662,7 +2315,7 @@ impl AppCore {
         self.notice = Some(format!("Merging #{number}: its checks pass…"));
         cx.spawn(async move |this, cx| {
             let merged = {
-                let head_oid = head_oid.clone();
+                let (owner, repo, head_oid) = (owner.clone(), repo.clone(), head_oid.clone());
                 cx.background_executor()
                     .spawn(async move {
                         let method = watch::merge_method(&tools, &owner, &repo);
@@ -1675,8 +2328,12 @@ impl AppCore {
                     Ok(()) => {
                         this.pr_work.merge_failures.remove(&url);
                         this.notice = Some(format!("Merged #{number}."));
+                        this.on_pr_merge_requested(&owner, &repo, number, cx);
+                        cx.notify();
+                        return;
                     }
                     Err(error) => {
+                        let is_conflict = review::is_merge_conflict_error(&error);
                         let failures = this.pr_work.merge_failures.entry(url.clone()).or_default();
                         if failures.0 != head_oid {
                             *failures = (head_oid.clone(), 0);
@@ -1684,20 +2341,27 @@ impl AppCore {
                         failures.1 += 1;
                         let again = failures.1 < MERGE_TRIES;
                         if again {
-                            // Tried again at a later poll.
+                            // Tried again at a later poll (including if a base-branch
+                            // update resolves a conflict without moving this PR's head).
                             let watch = this.pr_watch.entry(&url);
                             if watch.merge_tried.as_deref() == Some(head_oid.as_str()) {
                                 watch.merge_tried = None;
                             }
                             this.save_pr_watch(cx);
                         }
-                        this.notice = Some(if again {
+                        this.notice = Some(if is_conflict {
+                            format!("Could not merge #{number}: it has merge conflicts.")
+                        } else if again {
                             format!("Could not merge #{number} (it will try again): {error}")
                         } else {
                             format!(
                                 "Could not merge #{number}, and gave up on this commit: {error}"
                             )
                         });
+                        if is_conflict {
+                            this.on_pr_merge_conflict(&owner, &repo, number, cx);
+                            return;
+                        }
                     }
                 }
                 // Seen merged, or as it is now, at once.
@@ -1873,6 +2537,7 @@ impl AppView {
             if on {
                 core.pr_work.archive_put_off.remove(&url);
                 core.pr_work.merge_failures.remove(&url);
+                core.pr_work.unknown_mergeable_polls.remove(&url);
             }
             if !core.pr_work.loaded {
                 core.pr_work.pending_ops.push((url.clone(), op.clone()));
@@ -3147,5 +3812,651 @@ esac
             !shown.contains(&"https://github.com/o/r/pull/201".into()),
             "other tab's hidden PRs must not crowd `shown`: {shown:?}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn discover_branch_prs_tracks_multiple_open_prs_and_clears_when_closed(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::test_support::git;
+        use tempest_core::worktree::Worktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        let wt_dir = scratch._dir.path().canonicalize().unwrap().join("feature-multi-pr");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "feat/multi", &wt_dir.to_string_lossy()],
+        );
+        let bg_worktree = wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let state_file = scratch.config.join("gh-list-state.json");
+        std::fs::write(
+            &state_file,
+            r#"[
+  {"number": 201, "url": "https://github.com/acme/demo/pull/201", "title": "To main", "state": "OPEN", "isDraft": false, "headRefName": "feat/multi", "isCrossRepository": false},
+  {"number": 202, "url": "https://github.com/acme/demo/pull/202", "title": "To release", "state": "OPEN", "isDraft": true, "headRefName": "feat/multi", "isCrossRepository": false}
+]"#,
+        )
+        .unwrap();
+
+        let gh = scratch.config.join("fake-gh-multi-branch");
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "pr list "*)
+    cat '{}'
+    ;;
+  "pr view "*)
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                state_file.display()
+            ),
+        );
+
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "feature-multi-pr".into(),
+                name: "feature-multi-pr".into(),
+                path: bg_worktree.clone(),
+                repo_path,
+                title: None,
+            });
+        });
+
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "multiple open branch PRs discovered", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&bg_worktree).len() == 2)
+        });
+
+        let open = core.read_with(cx, |core, _| core.sidebar_open_prs(&bg_worktree));
+        assert_eq!(open[0].number, 201);
+        assert!(!open[0].is_draft);
+        assert_eq!(open[1].number, 202);
+        assert!(open[1].is_draft);
+
+        // F9: Secondary discovered PR (#202) resolves authoritatively to `bg_worktree`
+        // even when another worktree has the same branch name in `sidebar_info`.
+        let secondary_detail = review::parse_detail(
+            &serde_json::json!({
+                "number": 202,
+                "title": "To release",
+                "state": "OPEN",
+                "isDraft": true,
+                "url": "https://github.com/acme/demo/pull/202",
+                "headRefName": "feat/multi",
+                "baseRefName": "release",
+                "isCrossRepository": false,
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        core.update(cx, |core, _| {
+            core.sidebar_info.entry(scratch.worktree.clone()).or_default().bookmark_name =
+                Some("feat/multi".into());
+            assert_eq!(
+                core.pr_worktree_path_for_detail(
+                    "https://github.com/acme/demo/pull/202",
+                    Some(&secondary_detail),
+                )
+                .as_deref(),
+                Some(bg_worktree.as_str())
+            );
+        });
+
+        // Once GitHub no longer returns open PRs for the branch, the next scan clears them.
+        std::fs::write(&state_file, "[]").unwrap();
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "closed branch PRs cleared from sidebar", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&bg_worktree).is_empty())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_open_prs_handles_branch_switch_detached_head_fork_detail_and_fresh_scans(
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::{Duration, Instant};
+
+        use super::super::test_support::git;
+        use super::BACKGROUND_OPEN_EVERY;
+        use tempest_core::pr::detail::{CommentCounts, transform};
+        use tempest_core::session_state::OpenPrState;
+        use tempest_core::worktree::Worktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        let wt_dir = scratch._dir.path().canonicalize().unwrap().join("feature-fix-regressions");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "feat/branch-a", &wt_dir.to_string_lossy()],
+        );
+        let wt = wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let pr_url = "https://github.com/acme/demo/pull/301";
+        let fork_url = "https://github.com/acme/demo/pull/302";
+
+        let list_file = scratch.config.join("gh-list-regressions.json");
+        std::fs::write(
+            &list_file,
+            format!(
+                r#"[{{"number": 301, "url": "{pr_url}", "title": "Ready now", "state": "OPEN", "isDraft": false, "headRefName": "feat/branch-a", "isCrossRepository": false}}]"#
+            ),
+        )
+        .unwrap();
+
+        let gh = scratch.config.join("fake-gh-regressions");
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "pr list "*)
+    cat '{}'
+    ;;
+  "pr view "*)
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                list_file.display()
+            ),
+        );
+
+        let old_draft_detail = review::parse_detail(
+            &serde_json::json!({
+                "number": 301,
+                "title": "WIP draft",
+                "state": "OPEN",
+                "isDraft": true,
+                "url": pr_url,
+                "headRefName": "feat/branch-a",
+                "baseRefName": "main",
+                "isCrossRepository": false,
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        let fork_pr_detail = transform(
+            &serde_json::json!({
+                "number": 302,
+                "url": fork_url,
+                "state": "OPEN",
+                "isDraft": false,
+                "title": "Fork PR",
+                "headRefName": "fork-branch",
+                "isCrossRepository": true,
+                "createdAt": "2026-12-01T00:00:00Z",
+                "mergedAt": null,
+                "reviews": [],
+                "statusCheckRollup": []
+            }),
+            CommentCounts::default(),
+        );
+
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "feature-fix-regressions".into(),
+                name: "feature-fix-regressions".into(),
+                path: wt.clone(),
+                repo_path,
+                title: None,
+            });
+            // F4/F7: Older cached status says Draft + "WIP draft".
+            core.pr_statuses.insert(
+                pr_url.into(),
+                (Instant::now() - Duration::from_secs(60), Some(old_draft_detail)),
+            );
+            // F1: Fork PR cached in `pr_details` on the default worktree must survive same-repo snapshots.
+            core.pr_details
+                .insert(scratch.worktree.clone(), (Instant::now(), Some(fork_pr_detail)));
+            core.remember_pr(&wt, OpenPrState { bookmark_name: None, pr_url: pr_url.into() }, cx);
+        });
+
+        // Scan on feat/branch-a: newer branch scan overrides stale draft title/state (F4/F7),
+        // and fork pr_details on scratch.worktree is preserved (F1).
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "fresh branch scan applied", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&wt)
+                    .first()
+                    .is_some_and(|p| p.number == 301 && !p.is_draft && p.title == "Ready now")
+            })
+        });
+        assert!(
+            core.read_with(cx, |core, _| core.pr_details.contains_key(&scratch.worktree)),
+            "F1: fork PR detail must not be evicted by fork-filtered repo snapshot"
+        );
+
+        // F2: Switching sidebar_info to branch B immediately hides branch A's PR (even remembered).
+        core.update(cx, |core, cx| {
+            core.sidebar_info.entry(wt.clone()).or_default().bookmark_name =
+                Some("feat/branch-b".into());
+            cx.notify();
+        });
+        assert!(
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&wt).is_empty()),
+            "F2: switching branch hides previous branch's discovered and remembered PR"
+        );
+
+        // Switch back to branch A, then detach HEAD in git and run discover_branch_prs (F5).
+        core.update(cx, |core, _| {
+            core.sidebar_info.remove(&wt);
+        });
+        assert_eq!(core.read_with(cx, |core, _| core.sidebar_open_prs(&wt).len()), 1);
+        git(&wt_dir, &["checkout", "-q", "--detach", "HEAD"]);
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "detached HEAD clears branch PRs", |cx| {
+            core.read_with(cx, |core, _| {
+                !core.discovered_branch_prs.contains_key(&wt)
+                    && core.sidebar_open_prs(&wt).is_empty()
+            })
+        });
+
+        // F3: An unwatched background open PR (e.g. fork PR) is re-polled once
+        // `BACKGROUND_OPEN_EVERY` elapses so a merged PR does not stay open forever.
+        let fork_view_gh = scratch.config.join("fake-gh-fork-merge");
+        write_executable(
+            &fork_view_gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "pr view "*)
+    cat <<'JSON'
+{{
+  "number": 302,
+  "title": "Fork PR",
+  "body": "",
+  "state": "MERGED",
+  "isDraft": false,
+  "author": {{"login": "someone"}},
+  "url": "{fork_url}",
+  "headRefName": "fork-branch",
+  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseRefName": "main",
+  "isCrossRepository": true,
+  "createdAt": "2026-12-01T00:00:00Z",
+  "updatedAt": "2026-12-01T00:00:00Z",
+  "additions": 1,
+  "deletions": 0,
+  "changedFiles": 1,
+  "mergeable": "UNKNOWN",
+  "reviewDecision": null,
+  "statusCheckRollup": [],
+  "labels": []
+}}
+JSON
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#
+            ),
+        );
+        let open_fork_status = review::parse_detail(
+            &serde_json::json!({
+                "number": 302,
+                "title": "Fork PR",
+                "state": "OPEN",
+                "isDraft": false,
+                "url": fork_url,
+                "headRefName": "fork-branch",
+                "baseRefName": "main",
+                "isCrossRepository": true,
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(fork_view_gh.to_string_lossy().into_owned());
+            core.remember_pr(
+                &scratch.worktree,
+                OpenPrState { bookmark_name: None, pr_url: fork_url.into() },
+                cx,
+            );
+            core.pr_statuses.insert(
+                fork_url.into(),
+                (
+                    Instant::now() - BACKGROUND_OPEN_EVERY - Duration::from_secs(5),
+                    Some(open_fork_status),
+                ),
+            );
+            core.poll_prs(cx);
+        });
+        eventually(cx, "stale open fork PR re-polled to MERGED", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_is_done(fork_url) && core.sidebar_open_prs(&scratch.worktree).is_empty()
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unknown_mergeability_probes_rest_retries_fast_and_autofixes_conflict(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let pr_url = "https://github.com/o/r/pull/30";
+        let state_file = scratch.config.join("rest-probe-count");
+        let gh = scratch.config.join("fake-gh-unknown-conflict");
+        // Simulates GitHub after `main` advances:
+        // - `gh pr view` (GraphQL) stays stuck returning `"mergeable": "UNKNOWN"`.
+        // - First `gh api repos/o/r/pulls/30` returns `mergeable: null` (enqueuing
+        //   GitHub's background worker).
+        // - Second `gh api repos/o/r/pulls/30` returns `mergeable: false, mergeable_state: "dirty"`.
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "pr view 30 "*)
+    cat <<'JSON'
+{{"number":30,"title":"Conflicting after main moved","body":"","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/30","headRefName":"feat/30","headRefOid":"3030303030303030303030303030303030303030","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:05:00Z","additions":4,"deletions":1,"changedFiles":1,"mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}
+JSON
+    ;;
+  "api repos/o/r/pulls/30")
+    if [ ! -f '{}' ]; then
+      printf '1' > '{}'
+      printf '{{"state":"open","mergeable":null,"mergeable_state":"unknown","head":{{"sha":"3030303030303030303030303030303030303030"}},"base":{{"ref":"main"}}}}\n'
+    else
+      printf '{{"state":"open","mergeable":false,"mergeable_state":"dirty","head":{{"sha":"3030303030303030303030303030303030303030"}},"base":{{"ref":"main"}}}}\n'
+    fi
+    ;;
+  "api graphql "*)
+    printf '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"nodes":[]}},"comments":{{"nodes":[]}},"reviews":{{"nodes":[]}}}}}}}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                state_file.display(),
+                state_file.display(),
+            ),
+        );
+
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let worktree = scratch.worktree.clone();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            core.hosted.insert(
+                "agent-30".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t30".into(),
+                    worktree: worktree.clone(),
+                    kind: "antigravity".into(),
+                    pid: None,
+                    state: Some("idle".into()),
+                    labelled_at: 0,
+                    turn: 1,
+                    seen_turn: 0,
+                    session: None,
+                    instance: None,
+                    created_ms: 1000,
+                    notify_on_complete: true,
+                },
+            );
+            let watch = core.pr_watch.entry(pr_url);
+            watch.enable_auto_fix(Some("agent-30".into()), "2026-12-07T10:00:00Z".into());
+            watch.worktree_path = Some(worktree.clone());
+            core.poll_pr(pr_url.into(), cx);
+        });
+
+        // First poll probed REST (creating `state_file`) and observed `Unknown`.
+        eventually(cx, "first poll completed with Unknown mergeability", |cx| {
+            core.read_with(cx, |core, _| {
+                !core.pr_work.is_polling(pr_url)
+                    && core.pr_work.unknown_mergeable_polls.get(pr_url) == Some(&1)
+            })
+        });
+        assert!(state_file.exists(), "first poll must probe REST endpoint on Unknown");
+        assert!(recorder.sent.lock().is_empty());
+
+        // Age status by just over UNKNOWN_MERGEABLE_EVERY (6s < WATCHED_EVERY 30s)
+        // and verify `poll_prs` re-polls on the fast 5s cadence rather than waiting 30s.
+        core.update(cx, |core, cx| {
+            let detail = core.pr_statuses.get(pr_url).and_then(|(_, d)| d.clone());
+            core.pr_statuses.insert(
+                pr_url.into(),
+                (
+                    std::time::Instant::now()
+                        - super::UNKNOWN_MERGEABLE_EVERY
+                        - std::time::Duration::from_secs(1),
+                    detail,
+                ),
+            );
+            core.poll_prs(cx);
+        });
+
+        eventually(cx, "fast retry resolves REST dirty state and tells agent", |cx| {
+            recorder.sent.lock().len() == 1
+                && core.read_with(cx, |core, _| {
+                    core.pr_watch.get(pr_url).reported_conflict.is_some()
+                        && !core.pr_work.unknown_mergeable_polls.contains_key(pr_url)
+                })
+        });
+
+        let sent = recorder.sent.lock();
+        assert_eq!(sent[0].0, "agent-30");
+        assert!(
+            sent[0].1.contains("has merge conflicts with `main`"),
+            "unexpected auto-fix message: {}",
+            sent[0].1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sibling_merge_and_pr_review_conflict_observation_immediately_trigger_autofix(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use tempest_core::pr::review::Mergeable;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let pr_sibling = "https://github.com/o/r/pull/31";
+        let pr_observed = "https://github.com/o/r/pull/32";
+        let gh = scratch.config.join("fake-gh-sibling");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "pr view 29 "*)
+    printf '{"number":29,"title":"Merged PR","body":"","state":"MERGED","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/29","headRefName":"feat/29","headRefOid":"2929292929292929292929292929292929292929","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}\n'
+    ;;
+  "pr view 31 "*)
+    printf '{"number":31,"title":"Sibling PR","body":"","state":"OPEN","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/31","headRefName":"feat/31","headRefOid":"3131313131313131313131313131313131313131","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":2,"deletions":1,"changedFiles":1,"mergeable":"UNKNOWN","mergeStateStatus":"DIRTY","reviewDecision":null,"statusCheckRollup":[],"labels":[]}\n'
+    ;;
+  "pr view 32 "*)
+    printf '{"number":32,"title":"Observed PR","body":"","state":"OPEN","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/32","headRefName":"feat/32","headRefOid":"3232323232323232323232323232323232323232","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":2,"deletions":1,"changedFiles":1,"mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","reviewDecision":null,"statusCheckRollup":[],"labels":[]}\n'
+    ;;
+  "api graphql "*)
+    printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]},"comments":{"nodes":[]},"reviews":{"nodes":[]}}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        );
+
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let worktree = scratch.worktree.clone();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            for (url, agent) in [(pr_sibling, "agent-31"), (pr_observed, "agent-32")] {
+                let w = core.pr_watch.entry(url);
+                w.enable_auto_fix(Some(agent.into()), "2026-12-07T10:00:00Z".into());
+                w.worktree_path = Some(worktree.clone());
+            }
+            // PR #31 was polled 1 second ago as clean before PR #29 merged.
+            let mut clean_31 = pr(31, "me", "2026-12-07T10:05:00Z");
+            clean_31.head_ref_oid = "3131313131313131313131313131313131313131".into();
+            clean_31.base_ref_name = "main".into();
+            clean_31.mergeable = Mergeable::Mergeable;
+            core.pr_statuses.insert(pr_sibling.into(), (std::time::Instant::now(), Some(clean_31)));
+
+            // Merging PR #29 in `o/r` (even when #29 itself was previously dismissed
+            // from the Session panel) confirms #29's MERGED state and supersedes an
+            // in-flight pre-merge poll on watched sibling PR #31!
+            core.pr_watch.entry("https://github.com/o/r/pull/29").dismissed = true;
+            let _stale_inflight = core.pr_work.start_poll(pr_sibling);
+            core.on_pr_merge_requested("o", "r", 29, cx);
+
+            // Observing a conflicting detail in PR Review for PR #32 triggers a
+            // sequenced poll that notifies agent-32!
+            let mut observed_32 = pr(32, "me", "2026-12-07T10:05:00Z");
+            observed_32.head_ref_oid = "3232323232323232323232323232323232323232".into();
+            observed_32.base_ref_name = "main".into();
+            observed_32.mergeable = Mergeable::Conflicting;
+            core.on_pr_detail_observed(observed_32, cx);
+        });
+
+        eventually(cx, "both sibling merge and PR Review observation notified agents", |cx| {
+            recorder.sent.lock().len() == 2
+                && core.read_with(cx, |core, _| {
+                    core.pr_watch.get(pr_sibling).reported_conflict.is_some()
+                        && core.pr_watch.get(pr_observed).reported_conflict.is_some()
+                })
+        });
+
+        // A late, stale clean PR Review observation must NOT overwrite a newer
+        // conflicting watch status or clear `reported_conflict`.
+        core.update(cx, |core, cx| {
+            let mut stale_clean_32 = pr(32, "me", "2026-12-07T10:05:00Z");
+            stale_clean_32.head_ref_oid = "3232323232323232323232323232323232323232".into();
+            stale_clean_32.base_ref_name = "main".into();
+            stale_clean_32.mergeable = Mergeable::Mergeable;
+            core.on_pr_detail_observed(stale_clean_32, cx);
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.pr_watch.get(pr_observed).reported_conflict.is_some(),
+                "stale clean PR Review detail must not clear reported_conflict"
+            );
+            assert_eq!(
+                core.pr_statuses
+                    .get(pr_observed)
+                    .and_then(|(_, d)| d.as_ref())
+                    .map(|d| d.mergeable),
+                Some(Mergeable::Conflicting)
+            );
+        });
+
+        let sent = recorder.sent.lock();
+        assert!(sent.iter().any(|(id, msg)| id == "agent-31" && msg.contains("#31")));
+        assert!(sent.iter().any(|(id, msg)| id == "agent-32" && msg.contains("#32")));
+        drop(sent);
+
+        // If `gh pr merge` fails with a conflict at head H and `main` resolves the
+        // conflict before a `Conflicting` poll is observed, `merge_tried` is cleared
+        // so Merge when ready retries and merges the same head H.
+        let pr_retry = "https://github.com/o/r/pull/33";
+        let merge_flag = scratch.config.join("merge-33-tried");
+        let merged_done = scratch.config.join("merge-33-succeeded");
+        let gh_retry = scratch.config.join("fake-gh-merge-retry");
+        write_executable(
+            &gh_retry,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "repo view o/r "*)
+    printf '{{"squashMergeAllowed":true}}\n'
+    ;;
+  "pr merge 33 "*)
+    if [ ! -f '{}' ]; then
+      printf '1' > '{}'
+      printf 'GraphQL: Merge conflict (mergePullRequest)\n' >&2
+      exit 1
+    fi
+    printf '1' > '{}'
+    exit 0
+    ;;
+  "pr view 33 "*)
+    if [ -f '{}' ]; then
+      printf '{{"number":33,"title":"Retry merge","body":"","state":"MERGED","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/33","headRefName":"feat/33","headRefOid":"3333333333333333333333333333333333333333","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}\n'
+    else
+      printf '{{"number":33,"title":"Retry merge","body":"","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/33","headRefName":"feat/33","headRefOid":"3333333333333333333333333333333333333333","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"statusCheckRollup":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}],"labels":[]}}\n'
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                merge_flag.display(),
+                merge_flag.display(),
+                merged_done.display(),
+                merged_done.display(),
+            ),
+        );
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh_retry.to_string_lossy().into_owned());
+            let w = core.pr_watch.entry(pr_retry);
+            w.merge_when_ready = true;
+            core.poll_pr(pr_retry.into(), cx);
+        });
+        eventually(cx, "same-head merge retried and succeeded after transient conflict", |cx| {
+            merged_done.exists()
+                && core.read_with(cx, |core, _| core.pr_watch.get(pr_retry).finished)
+        });
     }
 }

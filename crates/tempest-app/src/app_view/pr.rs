@@ -427,6 +427,8 @@ impl AppView {
         let place = self.core.read(cx).pr_place(&worktree.path);
         cx.spawn_in(window, async move |this, cx| {
             let bookmark_name = new.bookmark_name.clone();
+            let pr_title = new.title.clone();
+            let pr_draft = new.draft;
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let opened =
                 cx.background_executor()
@@ -447,6 +449,42 @@ impl AppView {
                     let url = super::pr_watch::pr_key(&pr_url);
                     this.core.update(cx, |core, cx| {
                         core.pr_details.remove(&worktree.path);
+                        if let Some((_, _, number)) = pr::review::parse_pr_reference(&url) {
+                            let head = bookmark_name.clone().or_else(|| {
+                                core.sidebar_info
+                                    .get(&worktree.path)
+                                    .and_then(|info| info.bookmark_name.clone())
+                            });
+                            let entry = core
+                                .discovered_branch_prs
+                                .entry(worktree.path.clone())
+                                .or_insert_with(|| super::pr_watch::DiscoveredBranchPrs {
+                                    head: head.clone(),
+                                    scanned_at: std::time::Instant::now(),
+                                    prs: Vec::new(),
+                                });
+                            if entry.head != head {
+                                entry.head = head;
+                                entry.prs.clear();
+                            }
+                            entry.scanned_at = std::time::Instant::now();
+                            entry
+                                .prs
+                                .retain(|existing| super::pr_watch::pr_key(&existing.url) != url);
+                            entry.prs.insert(
+                                0,
+                                pr::detail::BranchPr {
+                                    number,
+                                    url: url.clone(),
+                                    title: pr_title,
+                                    state: if pr_draft {
+                                        pr::detail::PrState::Draft
+                                    } else {
+                                        pr::detail::PrState::Open
+                                    },
+                                },
+                            );
+                        }
                         core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
                         // Asked about now, so that what Settings has new pull
                         // requests watched for starts at once.
@@ -980,6 +1018,24 @@ impl AppView {
                             let (draft_id, abandon) = (draft_id.clone(), *abandon);
                             this.core.update(cx, |core, cx| {
                                 core.dismiss_pr_monitor_draft(draft_id, abandon, cx);
+                            });
+                        }
+                        PrReviewEvent::DetailLoaded(detail) => {
+                            let detail = (**detail).clone();
+                            this.core.update(cx, |core, cx| {
+                                core.on_pr_detail_observed(detail, cx);
+                            });
+                        }
+                        PrReviewEvent::PrMerged { owner, repo, number } => {
+                            let (owner, repo, number) = (owner.clone(), repo.clone(), *number);
+                            this.core.update(cx, |core, cx| {
+                                core.on_pr_merge_requested(&owner, &repo, number, cx);
+                            });
+                        }
+                        PrReviewEvent::MergeConflict { owner, repo, number } => {
+                            let (owner, repo, number) = (owner.clone(), repo.clone(), *number);
+                            this.core.update(cx, |core, cx| {
+                                core.on_pr_merge_conflict(&owner, &repo, number, cx);
                             });
                         }
                     }

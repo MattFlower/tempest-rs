@@ -44,6 +44,37 @@ use decide::{Assessed, Sources, assess, pair_by_text};
 use scope::ChangeScope;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 2;
+/// MCP prompt name (exposed as `/tempest:change-review` in clients that mount
+/// MCP prompts as `/server:prompt`).
+pub const PROMPT_NAME: &str = "change-review";
+/// Slash command name exposed across agents (`/tempest:change-review`).
+pub const COMMAND_NAME: &str = "tempest:change-review";
+/// Short description shown in agent slash-command pickers and `prompts/list`.
+pub const COMMAND_DESCRIPTION: &str = "Run Tempest Change Review on the current worktree";
+/// How to run a review and what to do with its report, whenever one is run.
+pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, so tell the user the finding and the quotation and let them decide. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
+
+/// Maximum characters forwarded from a `/tempest:change-review` argument,
+/// matching the reviewer prompt cap in [`prompt`].
+pub const MAX_COMMAND_REQUEST_CHARS: usize = prompt::MAX_REQUEST_CHARS;
+
+/// Prompt text delivered to an agent when the user invokes
+/// `/tempest:change-review` (via MCP `prompts/get` or an agent skill).
+pub fn mcp_command_prompt(extra_request: Option<&str>) -> String {
+    let extra = extra_request.map(str::trim).filter(|text| !text.is_empty());
+    match extra {
+        Some(note) => {
+            let note: String = note.chars().take(MAX_COMMAND_REQUEST_CHARS).collect();
+            format!(
+                "Run Tempest Change Review on the current worktree now using the Tempest MCP tools (`start_change_review` and `wait_for_change_review`).\n\nAdditional context from the user's command invocation (combine with what the user asked for earlier in this conversation when passing `request`, or use as `request` if this is the first message):\n{note}\n\n{AGENT_HOW}"
+            )
+        }
+        None => format!(
+            "Run Tempest Change Review on the current worktree now using the Tempest MCP tools (`start_change_review` and `wait_for_change_review`).\n\n{AGENT_HOW}"
+        ),
+    }
+}
+
 /// How long one reviewer may take.
 pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long pairing the two reviewers' findings may take.

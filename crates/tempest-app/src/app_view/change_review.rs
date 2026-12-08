@@ -910,4 +910,141 @@ mod tests {
         });
         assert_eq!(view.read_with(cx, |app, _| app.selected.clone()), before);
     }
+
+    #[gpui_kit::test]
+    fn right_panel_change_reviews_summary_links_to_worktree_review(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        use tempest_core::change_review::progress::{
+            ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState, save_progress,
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        // Save two completed reviews for the current worktree (including one recorded
+        // via its canonicalized path, matching real `git rev-parse --show-toplevel` output)
+        // plus a newer review for another worktree.
+        let canonical_wt =
+            std::fs::canonicalize(&scratch.worktree).unwrap().to_string_lossy().into_owned();
+        let mut older = report("cr-summary-old", &canonical_wt, &[]);
+        older.created_at_ms = 100;
+        save_report(&paths, &older).unwrap();
+
+        let mut newer = report("cr-summary-new", &canonical_wt, &["fix", "ask"]);
+        newer.created_at_ms = 200;
+        newer.invoked_by = Some("mcp".to_owned());
+        save_report(&paths, &newer).unwrap();
+
+        let mut other = report("cr-other-newest", "/tmp/another-worktree", &["fix"]);
+        other.created_at_ms = 500;
+        save_report(&paths, &other).unwrap();
+
+        // Show the right-hand Session panel and refresh it.
+        view.update_in(cx, |app, window, cx| {
+            if !app.session_panel_visible {
+                app.run_command("session-panel.toggle", window, cx);
+            }
+            app.sync_session_panel(window, cx);
+            if let Some(panel) = app.session_panel.clone() {
+                panel.update(cx, |panel, cx| panel.refresh_now(cx));
+            }
+        });
+        eventually(cx, "right panel renders Change Reviews summary link", |cx| {
+            cx.debug_bounds("panel-change-review-summary").is_some()
+        });
+
+        // Clicking "Change Reviews" in the right panel opens the Change Reviews screen
+        // scoped to this worktree with its latest completed review selected.
+        let summary_at = cx.debug_bounds("panel-change-review-summary").unwrap().center();
+        cx.simulate_click(summary_at, Modifiers::default());
+        eventually(cx, "clicking Change Reviews opens this worktree's latest report", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.change_reviews.as_ref().is_some_and(|v| {
+                    let v = v.read(cx);
+                    v.selected_worktree() == Some(canonical_wt.as_str())
+                        && v.report_count() == 2
+                        && v.selected_report_id() == Some("cr-summary-new")
+                })
+            })
+        });
+
+        // When both an in-progress review and past reviews exist for the worktree,
+        // the summary row still links directly to the latest completed review while
+        // the active card links to the in-progress review.
+        let now = tempest_core::time::now_ms();
+        save_progress(
+            &paths,
+            &ReviewProgress {
+                id: "cr-active-alongside".to_owned(),
+                worktree: canonical_wt,
+                pid: std::process::id(),
+                started_at_ms: now.saturating_sub(5_000),
+                updated_at_ms: now,
+                stage: ReviewStage::Reviewing,
+                invoked_by: Some("mcp".to_owned()),
+                base_name: Some("main".to_owned()),
+                files_changed: 1,
+                additions: 5,
+                deletions: 1,
+                reviewers: vec![ReviewerTaskProgress {
+                    label: "Claude".to_owned(),
+                    state: TaskState::Running,
+                    reported: 0,
+                    error: None,
+                }],
+                check_total: 0,
+                check_completed: 0,
+                findings_so_far: 0,
+                detail: None,
+            },
+        )
+        .unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            app.close_change_reviews(window, cx);
+            app.sync_session_panel(window, cx);
+            if let Some(panel) = app.session_panel.clone() {
+                panel.update(cx, |panel, cx| panel.refresh_now(cx));
+            }
+        });
+        eventually(cx, "both active card and summary row are visible", |cx| {
+            cx.debug_bounds("panel-change-review-active").is_some()
+                && cx.debug_bounds("panel-change-review-summary").is_some()
+        });
+
+        let summary_at = cx.debug_bounds("panel-change-review-summary").unwrap().center();
+        cx.simulate_click(summary_at, Modifiers::default());
+        eventually(
+            cx,
+            "clicking Change Reviews summary opens latest report even while another runs",
+            |cx| {
+                view.read_with(cx, |app, cx| {
+                    app.change_reviews.as_ref().is_some_and(|v| {
+                        let v = v.read(cx);
+                        v.active_count() == 1
+                            && v.report_count() == 2
+                            && v.selected_report_id() == Some("cr-summary-new")
+                    })
+                })
+            },
+        );
+
+        view.update_in(cx, |app, window, cx| {
+            app.close_change_reviews(window, cx);
+        });
+        eventually(cx, "active card visible again after closing overlay", |cx| {
+            cx.debug_bounds("panel-change-review-active").is_some()
+        });
+
+        let active_at = cx.debug_bounds("panel-change-review-active").unwrap().center();
+        cx.simulate_click(active_at, Modifiers::default());
+        eventually(cx, "clicking active card opens the in-progress review", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.change_reviews.as_ref().is_some_and(|v| {
+                    let v = v.read(cx);
+                    v.active_count() == 1 && v.selected_active_id() == Some("cr-active-alongside")
+                })
+            })
+        });
+    }
 }

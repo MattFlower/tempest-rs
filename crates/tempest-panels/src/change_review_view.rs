@@ -461,11 +461,12 @@ impl ChangeReviewView {
         cx: &mut Context<Self>,
     ) {
         let changed = self.repos != repos || self.worktrees != *worktrees;
+        if !changed {
+            return;
+        }
         self.repos = repos.to_vec();
         self.worktrees = worktrees.clone();
-        if changed {
-            self.refresh(cx);
-        }
+        self.refresh(cx);
         cx.notify();
     }
 
@@ -478,11 +479,12 @@ impl ChangeReviewView {
     ) {
         self.selected_worktree = worktree;
         self.pending_select_id = review_id.clone();
+        self.tier_filter = TierFilter::Shown;
         if let Some(id) = review_id {
-            if self.active.iter().any(|a| a.id == id) {
+            if self.visible_active().iter().any(|a| a.id == id) {
                 self.selected = Some(SelectedReview::Active(id));
                 self.pending_select_id = None;
-            } else if self.reports.iter().any(|r| r.id == id) {
+            } else if self.visible_reports().iter().any(|r| r.id == id) {
                 self.selected = Some(SelectedReview::Report(id));
                 self.pending_select_id = None;
             } else {
@@ -571,7 +573,9 @@ impl ChangeReviewView {
                 view.existing_dirs = existing_dirs;
                 // Resolve any pending explicit review id against both active runs
                 // and completed reports (preferring active while it is still running).
-                if let Some(wanted_id) = view.pending_select_id.take() {
+                let pending_id = view.pending_select_id.take();
+                let had_pending = pending_id.is_some();
+                if let Some(wanted_id) = pending_id {
                     if view.visible_active().iter().any(|a| a.id == wanted_id) {
                         view.selected = Some(SelectedReview::Active(wanted_id));
                     } else if view.visible_reports().iter().any(|r| r.id == wanted_id) {
@@ -586,7 +590,11 @@ impl ChangeReviewView {
                     view.selected = Some(SelectedReview::Report(id.clone()));
                 }
                 view.ensure_selection();
-                if changed || !view.active.is_empty() {
+                if changed
+                    || had_pending
+                    || view.selected != prev_selected
+                    || !view.active.is_empty()
+                {
                     cx.notify();
                 }
             });
@@ -777,6 +785,11 @@ impl ChangeReviewView {
             }
             cx.notify();
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn selected_worktree(&self) -> Option<&str> {
+        self.selected_worktree.as_deref()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2542,6 +2555,23 @@ impl Render for ChangeReviewView {
                 .cloned()
                 .map(|report| self.render_report_detail(&report, cx))
                 .unwrap_or_else(|| div().flex_1().into_any_element()),
+            None if self.loading || self.pending_select_id.is_some() => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_6()
+                .text_color(theme::overlay())
+                .child(Icon::new(IconName::FileSearch).with_size(px(28.)))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(theme::subtext())
+                        .child("Loading change reviews…"),
+                )
+                .into_any_element(),
             None => {
                 let mut empty = div()
                     .flex_1()

@@ -231,6 +231,14 @@ fn replacing_a_sign_in_revokes_the_one_before() {
     auth.save(Credentials::ApiKey { key: "lin_api_new".into() }, None).unwrap();
     assert_eq!(fake.revoked(), [refresh_token]);
     assert!(matches!(auth.connection().unwrap(), Connection::ApiKey(None)));
+
+    // Switching from OAuth to Claude mode also revokes the old OAuth token first.
+    let (_, oauth_again) = signed_in(&fake);
+    auth.save(oauth_again, None).unwrap();
+    let second_refresh = fake.refresh_token();
+    auth.save(Credentials::Claude { mcp_server: None }, None).unwrap();
+    assert_eq!(fake.revoked().last().map(String::as_str), Some(second_refresh.as_str()));
+    assert!(matches!(auth.connection().unwrap(), Connection::Claude(None)));
 }
 
 #[test]

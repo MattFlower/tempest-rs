@@ -1406,6 +1406,7 @@ fn agent_kind_for_pane(kind: PaneTabKind) -> Option<AgentKind> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use gpui_kit::TestAppContext;
     use serde_json::json;
@@ -1415,7 +1416,7 @@ mod tests {
     use tempest_linear::{Auth, Credentials, LinearClient, LinearIssueProvider};
 
     use crate::app_view::dialogs::{Dialog, DialogState};
-    use crate::app_view::test_support::{app_on_repo_in_root, eventually};
+    use crate::app_view::test_support::{app_on_repo, app_on_repo_in_root, eventually};
 
     fn connect_fake_linear(
         fake: &FakeLinear,
@@ -2459,6 +2460,168 @@ mod tests {
                 .expect("TEM-20 prompt seeded");
             assert!(prompt.contains("> Still work on me."), "{prompt}");
             assert!(!prompt.contains("Comments (quoted):"), "{prompt}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_pickup_picks_up_and_claims_tickets_via_claude_data_mule(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let claimed = Arc::new(AtomicBool::new(false));
+        let claimed_flag = claimed.clone();
+        let written_claim = Arc::new(parking_lot::Mutex::new(None::<(String, String)>));
+        let written_claim_clone = written_claim.clone();
+        let runner = Arc::new(tempest_linear::claude::ScriptedClaudeRunner::new(move |inv| {
+            let issue_core = |state_id: &str, state_name: &str, state_type: &str| {
+                serde_json::json!({
+                    "summary": {
+                        "id": "uuid-tem-39",
+                        "identifier": "TEM-39",
+                        "number": 39,
+                        "title": "Claude as a Linear Data Mule",
+                        "url": "https://linear.app/acme/issue/TEM-39/claude-data-mule",
+                        "updatedAt": "2026-12-08T12:00:00Z",
+                        "priority": 2,
+                        "state": { "id": state_id, "name": state_name, "type": state_type },
+                        "team": { "id": "team-1", "key": "TEM", "name": "Tempest" },
+                        "assigneeName": "Matt",
+                        "creatorName": "Matt",
+                        "labels": []
+                    },
+                    "description": "Fetch and update Linear through Claude JSON mode.",
+                    "branchName": "matt/tem-39-claude-data-mule"
+                })
+            };
+            if inv.stdin.contains("Search Linear issues") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "viewerName": "Matt",
+                    "issues": [issue_core("st-todo", "Todo", "unstarted")["summary"]],
+                    "nextCursor": null
+                })))
+            } else if inv.stdin.contains("Read-only lookup: fetch the Linear issue") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "issue": issue_core("st-todo", "Todo", "unstarted"),
+                    "teamStates": [
+                        { "id": "st-todo", "name": "Todo", "type": "unstarted", "position": 1.0 },
+                        { "id": "st-prog", "name": "In Progress", "type": "started", "position": 2.0 }
+                    ],
+                    "attachments": []
+                })))
+            } else if inv.stdin.contains("Create or replace a Linear attachment") {
+                // Capture the generated claimId/instanceId from the JSON parameters block.
+                let params_start = inv.stdin.find("\"metadata\"").unwrap();
+                let slice = &inv.stdin[params_start..];
+                let extract = |key: &str| {
+                    let needle = format!("\"{key}\": \"");
+                    let start = slice.find(&needle).unwrap() + needle.len();
+                    let end = slice[start..].find('"').unwrap();
+                    slice[start..start + end].to_owned()
+                };
+                *written_claim_clone.lock() = Some((extract("claimId"), extract("instanceId")));
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "attachmentId": "att-claude-1"
+                })))
+            } else if inv.stdin.contains("Update the Linear issue identified by `issueId`") {
+                claimed_flag.store(true, Ordering::SeqCst);
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "issue": issue_core("st-prog", "In Progress", "started")
+                })))
+            } else if inv.stdin.contains("Read-only lookup: list the attachments") {
+                let (claim_id, instance_id) =
+                    written_claim_clone.lock().clone().expect("claim attachment recorded");
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "attachments": [{
+                        "id": "att-claude-1",
+                        "url": tempest_linear::CLAIM_ATTACHMENT_URL,
+                        "claimId": claim_id,
+                        "instanceId": instance_id
+                    }]
+                })))
+            } else if inv.stdin.contains("Fetch the comments on the Linear issue") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "comments": [
+                        {
+                            "id": "c-1",
+                            "body": "Keep local tools off.",
+                            "quotedText": null,
+                            "createdAt": "2026-12-08T12:02:00Z",
+                            "resolvedAt": null,
+                            "resolved": false,
+                            "author": "Matt",
+                            "parentId": null
+                        }
+                    ],
+                    "truncated": false
+                })))
+            } else {
+                panic!("unexpected claude prompt: {}", inv.stdin);
+            }
+        }));
+
+        let store = MemoryStore::with(Saved {
+            credentials: Credentials::Claude { mcp_server: None },
+            account: None,
+        });
+        let auth = Auth::new(Arc::new(store), tempest_linear::Endpoints::at("http://127.0.0.1:9"));
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
+                    auth,
+                    runner.clone(),
+                ));
+                core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                    Some(LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        team_key: Some("TEM".into()),
+                        ..Default::default()
+                    });
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+
+        eventually(cx, "TEM-39 picked up via Claude data mule", |cx| {
+            claimed.load(Ordering::SeqCst)
+                && view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.linear_auto.in_flight_repos.contains(&repo.path)
+                        && core.active_linear_identifiers(&repo.id).contains("TEM-39")
+                })
+        });
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let wt = core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| {
+                    core.issue_links.get(&wt.path).and_then(|l| l.identifier.as_deref())
+                        == Some("TEM-39")
+                })
+                .expect("TEM-39 worktree created");
+            let prompt = core
+                .first_prompts
+                .iter()
+                .find(|((path, _), _)| path == &wt.path)
+                .map(|(_, p)| p.as_str())
+                .expect("TEM-39 prompt seeded");
+            assert!(
+                prompt.contains("> Fetch and update Linear through Claude JSON mode."),
+                "{prompt}"
+            );
+            assert!(prompt.contains("> Keep local tools off."), "{prompt}");
         });
     }
 }

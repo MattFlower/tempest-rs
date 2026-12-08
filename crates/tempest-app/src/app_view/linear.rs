@@ -12,7 +12,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, SharedString, WeakEntity, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, Focusable, SharedString, WeakEntity, Window, div, px,
+};
 use tempest_core::config::AppConfig;
 use tempest_linear::oauth::{SIGN_IN_TIMEOUT, SignIn};
 use tempest_linear::{Connection, Credentials, LinearClient};
@@ -33,8 +35,12 @@ pub(super) struct LinearSettings {
     /// when cancelled (it still holds the loopback port until then); the
     /// flag cancels it.
     pub connecting: Option<Arc<AtomicBool>>,
-    /// Checking a key, or disconnecting.
+    /// Checking a key, connecting via Claude, or disconnecting.
     pub busy: bool,
+    /// Status text shown while `busy` is true (e.g. checking Claude connector).
+    pub busy_message: Option<String>,
+    /// Optional custom Claude MCP server name when connected via Claude.
+    pub claude_mcp_server: Option<String>,
     /// Why the last attempt failed.
     pub error: Option<String>,
 }
@@ -58,6 +64,7 @@ impl AppCore {
     }
 
     /// Look at the kept sign-in again (Keychain, so off this thread).
+    #[cfg(test)]
     pub(super) fn load_linear_connection(&mut self, cx: &mut Context<Self>) {
         let auth = self.linear_client().auth().clone();
         cx.spawn(async move |this, cx| {
@@ -66,7 +73,8 @@ impl AppCore {
                 .spawn(async move {
                     let conn = auth.connection().map_err(|error| error.to_string());
                     let writable = auth.has_write_scope().unwrap_or(false);
-                    (conn, writable)
+                    let claude_server = auth.claude_mcp_server().ok().flatten();
+                    (conn, writable, claude_server)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -74,6 +82,7 @@ impl AppCore {
                 if this.linear_settings.idle() {
                     this.linear_settings.connection = Some(loaded.0);
                     this.linear_settings.has_write_scope = loaded.1;
+                    this.linear_settings.claude_mcp_server = loaded.2;
                     cx.notify();
                 }
             });
@@ -132,6 +141,7 @@ impl AppCore {
                     Ok((connection, writable)) => {
                         this.linear_settings.connection = Some(Ok(connection));
                         this.linear_settings.has_write_scope = writable;
+                        this.linear_settings.claude_mcp_server = None;
                         this.linear_auto.teams = None;
                     }
                     // Cancelling says nothing more.
@@ -171,6 +181,7 @@ impl AppCore {
             return;
         }
         self.linear_settings.busy = true;
+        self.linear_settings.busy_message = Some("Checking API key…".into());
         self.linear_settings.error = None;
         cx.notify();
         let client = self.linear_client();
@@ -186,15 +197,69 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.linear_settings.busy = false;
+                this.linear_settings.busy_message = None;
                 match outcome {
                     Ok(connection) => {
                         this.linear_settings.connection = Some(Ok(connection));
                         this.linear_settings.has_write_scope = true;
+                        this.linear_settings.claude_mcp_server = None;
                         this.linear_auto.teams = None;
                     }
                     Err(tempest_linear::Error::SignInExpired(_)) => {
                         this.linear_settings.error =
                             Some("Linear did not accept that key.".to_owned())
+                    }
+                    Err(error) => this.linear_settings.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Connect to Linear through Claude Code in JSON mode using Claude's
+    /// configured Linear connector / MCP server.
+    pub(super) fn connect_linear_via_claude(
+        &mut self,
+        mcp_server_input: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.linear_settings.idle() {
+            return;
+        }
+        let mcp_server = match tempest_linear::claude::normalize_mcp_server_name(&mcp_server_input)
+        {
+            Ok(server) => server,
+            Err(error) => {
+                self.linear_settings.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.linear_settings.busy = true;
+        self.linear_settings.busy_message = Some("Checking Linear access via Claude…".into());
+        self.linear_settings.error = None;
+        cx.notify();
+        let client = self.linear_client();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let credentials = Credentials::Claude { mcp_server: mcp_server.clone() };
+                    let viewer = client.viewer_for(&credentials)?;
+                    client.auth().save(credentials, Some(viewer.account()))?;
+                    Ok::<_, tempest_linear::Error>((client.auth().connection()?, mcp_server))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.linear_settings.busy = false;
+                this.linear_settings.busy_message = None;
+                match outcome {
+                    Ok((connection, server)) => {
+                        this.linear_settings.connection = Some(Ok(connection));
+                        this.linear_settings.has_write_scope = true;
+                        this.linear_settings.claude_mcp_server = server;
+                        this.linear_auto.teams = None;
                     }
                     Err(error) => this.linear_settings.error = Some(error.to_string()),
                 }
@@ -210,6 +275,7 @@ impl AppCore {
             return;
         }
         self.linear_settings.busy = true;
+        self.linear_settings.busy_message = Some("Disconnecting…".into());
         self.linear_settings.error = None;
         cx.notify();
         let auth = self.linear_client().auth().clone();
@@ -220,10 +286,12 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.linear_settings.busy = false;
+                this.linear_settings.busy_message = None;
                 match outcome {
                     Ok(connection) => {
                         this.linear_settings.connection = Some(Ok(connection));
                         this.linear_settings.has_write_scope = false;
+                        this.linear_settings.claude_mcp_server = None;
                         this.linear_auto.teams = None;
                     }
                     Err(error) => this.linear_settings.error = Some(error.to_string()),
@@ -238,6 +306,16 @@ impl AppCore {
 /// Where a personal API key is pasted.
 pub(super) fn key_input(window: &mut Window, cx: &mut Context<AppView>) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).placeholder("lin_api_…").masked(true))
+}
+
+/// Optional custom Claude MCP server name for Linear connector mode.
+pub(super) fn claude_server_input(
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx).placeholder("MCP server name (optional, auto-detected)")
+    })
 }
 
 /// Global additional custom instructions for automatically picked-up Linear tickets.
@@ -266,8 +344,8 @@ pub(super) fn instructions_input(
 }
 
 pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
-    let (account_view, key_view, auto_view, instructions_view) =
-        (view.clone(), view.clone(), view.clone(), view.clone());
+    let (account_view, key_view, claude_view, auto_view, instructions_view) =
+        (view.clone(), view.clone(), view.clone(), view.clone(), view.clone());
     SettingPage::new("Linear")
         .icon(Icon::new(IconName::CircleDot))
         .description(
@@ -288,6 +366,23 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
                 .item(
                     SettingItem::render(move |_, _, cx| key_field(&key_view, cx))
                         .keywords(["linear", "api key", "token", "personal"]),
+                ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Claude connector")
+                .description(
+                    "If you cannot sign in to Linear directly or create an API key, Tempest can fetch and update Linear data through Claude Code in JSON mode using your configured Linear connector or MCP server.",
+                )
+                .item(
+                    SettingItem::render(move |_, _, cx| claude_field(&claude_view, cx)).keywords([
+                        "linear",
+                        "claude",
+                        "connector",
+                        "mcp",
+                        "json",
+                        "data mule",
+                    ]),
                 ),
         )
         .group(
@@ -344,6 +439,9 @@ fn account_words(connection: &Connection) -> (bool, String) {
         Connection::OAuth(account) => (true, format!("Connected as {}.", who(account))),
         Connection::ApiKey(account) => {
             (true, format!("Connected as {}, with a personal API key.", who(account)))
+        }
+        Connection::Claude(account) => {
+            (true, format!("Connected as {}, via Claude.", who(account)))
         }
         Connection::Environment => {
             (true, "Using LINEAR_API_KEY from the environment Tempest started in.".into())
@@ -410,7 +508,10 @@ fn account_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                             .debug_selector(|| "linear-connection".to_owned())
                             .child(words),
                     );
-                let kept = matches!(connection, Connection::OAuth(_) | Connection::ApiKey(_));
+                let kept = matches!(
+                    connection,
+                    Connection::OAuth(_) | Connection::ApiKey(_) | Connection::Claude(_)
+                );
                 if kept {
                     let disconnect = core_entity.clone();
                     row = row.child(
@@ -468,6 +569,11 @@ fn account_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                             ),
                     );
                 }
+                if matches!(connection, Connection::Claude(_))
+                    && let Some(server) = &state.claude_mcp_server
+                {
+                    body = body.child(note(format!("Using Claude MCP server \"{server}\".")));
+                }
                 if !kept {
                     body = body.child(note(
                         "Opens Linear in your browser to approve Tempest (read and write, so Tempest can update issue statuses).",
@@ -475,6 +581,9 @@ fn account_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                 }
             }
         }
+    }
+    if let Some(busy_msg) = &state.busy_message {
+        body = body.child(note(busy_msg.clone()));
     }
     if let Some(error) = &state.error {
         body = body.child(div().text_size(px(12.)).text_color(theme::red()).child(error.clone()));
@@ -719,6 +828,57 @@ fn key_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+fn claude_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    let Some(app) = view.upgrade() else {
+        return div().into_any_element();
+    };
+    let app_ref = app.read(cx);
+    let Some(input) = app_ref.linear_claude_server_input.clone() else {
+        return div().into_any_element();
+    };
+    let core = app_ref.core.read(cx);
+    let busy = !core.linear_settings.idle();
+    let is_claude = matches!(core.linear_settings.connection, Some(Ok(Connection::Claude(_))));
+    let connect = view.clone();
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .child(Input::new(&input).appearance(false)),
+                )
+                .child(
+                    Button::new("linear-use-claude")
+                        .debug_selector(|| "linear-use-claude".to_owned())
+                        .outline()
+                        .xsmall()
+                        .disabled(busy)
+                        .label(if is_claude { "Reconnect via Claude" } else { "Use Claude" })
+                        .on_click(move |_, _, cx| {
+                            let _ = connect.update(cx, |this, cx| {
+                                this.connect_linear_via_claude(cx);
+                            });
+                        }),
+                ),
+        )
+        .child(note(
+            "Leave the server name blank for standard Linear connectors (Claude.ai Linear, linear-server, linear). Runs Claude with local file and shell tools disabled.",
+        ))
+        .into_any_element()
+}
+
 impl AppView {
     pub(super) fn save_linear_instructions(&mut self, cx: &mut Context<Self>) {
         let Some(input) = self.linear_instructions_input.clone() else {
@@ -737,6 +897,56 @@ impl AppView {
         let key = input.read(cx).value().to_string();
         input.update(cx, |input, cx| input.set_value("", window, cx));
         self.core.update(cx, |core, cx| core.save_linear_key(key, cx));
+    }
+
+    fn connect_linear_via_claude(&mut self, cx: &mut Context<Self>) {
+        let server = self
+            .linear_claude_server_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        self.core.update(cx, |core, cx| core.connect_linear_via_claude(server, cx));
+    }
+
+    /// Load the saved Linear connection for Settings and prefill the optional
+    /// Claude MCP server input when a saved custom server name exists.
+    pub(super) fn load_linear_connection_for_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.core.read(cx).linear.client().auth().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let conn = auth.connection().map_err(|error| error.to_string());
+                    let writable = auth.has_write_scope().unwrap_or(false);
+                    let claude_server = auth.claude_mcp_server().ok().flatten();
+                    (conn, writable, claude_server)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut synced_server = None;
+                this.core.update(cx, |core, cx| {
+                    if core.linear_settings.idle() {
+                        core.linear_settings.connection = Some(loaded.0);
+                        core.linear_settings.has_write_scope = loaded.1;
+                        core.linear_settings.claude_mcp_server = loaded.2.clone();
+                        synced_server = Some(loaded.2.unwrap_or_default());
+                        cx.notify();
+                    }
+                });
+                if let Some(expected) = synced_server
+                    && let Some(input) = this.linear_claude_server_input.clone()
+                    && !input.read(cx).focus_handle(cx).is_focused(window)
+                    && input.read(cx).value().trim() != expected
+                {
+                    input.update(cx, |input, cx| input.set_value(expected, window, cx));
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -992,6 +1202,132 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert!(!app.settings_open, "Settings closed by Escape");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn connect_via_claude_handles_errors_custom_server_and_disconnect(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let fail_next = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail_next.clone();
+        let runner = Arc::new(tempest_linear::claude::ScriptedClaudeRunner::new(move |inv| {
+            assert!(inv.stdin.contains("currently authenticated Linear user"));
+            if fail_flag.load(Ordering::SeqCst) {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "No Linear connector configured in Claude.",
+                    "viewer": null
+                })))
+            } else {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "viewer": {
+                        "id": "u-1",
+                        "name": "Matt",
+                        "email": "matt@example.com",
+                        "organizationName": "Acme",
+                        "urlKey": "acme"
+                    }
+                })))
+            }
+        }));
+        let auth = Auth::new(
+            Arc::new(MemoryStore::default()),
+            tempest_linear::Endpoints::at("http://127.0.0.1:9"),
+        );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
+                    auth,
+                    runner.clone(),
+                ));
+                core.load_linear_connection(cx);
+            });
+        });
+        eventually(cx, "starts disconnected", |cx| {
+            view.read_with(cx, |app, cx| {
+                matches!(connection(app, cx), Some(Ok(Connection::NotConnected)))
+            })
+        });
+
+        // Invalid custom MCP server name fails immediately without invoking Claude.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.connect_linear_via_claude("bad server name!".into(), cx);
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let err = app.core.read(cx).linear_settings.error.as_deref().unwrap_or_default();
+            assert!(err.contains("Invalid Claude MCP server name"), "{err}");
+        });
+        assert!(runner.invocations().is_empty());
+
+        // Connector failure surfaces error and stays disconnected.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.connect_linear_via_claude(String::new(), cx);
+            });
+        });
+        eventually(cx, "claude connector error shown", |cx| {
+            view.read_with(cx, |app, cx| {
+                let s = &app.core.read(cx).linear_settings;
+                !s.busy
+                    && s.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("No Linear connector configured"))
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            assert!(matches!(connection(app, cx), Some(Ok(Connection::NotConnected))));
+        });
+
+        // Connecting with a custom MCP server rule normalizes, saves, and shows Connected via Claude.
+        fail_next.store(false, Ordering::SeqCst);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.connect_linear_via_claude("mcp__work-linear__*".into(), cx);
+            });
+        });
+        eventually(cx, "connected via claude", |cx| {
+            view.read_with(cx, |app, cx| {
+                let s = &app.core.read(cx).linear_settings;
+                !s.busy
+                    && matches!(
+                        &s.connection,
+                        Some(Ok(Connection::Claude(Some(account))))
+                            if account.name == "Matt" && account.organization == "Acme"
+                    )
+                    && s.claude_mcp_server.as_deref() == Some("work-linear")
+                    && s.has_write_scope
+            })
+        });
+        let words =
+            view.read_with(cx, |app, cx| account_words(&connection(app, cx).unwrap().unwrap()).1);
+        assert_eq!(words, "Connected as Matt in Acme, via Claude.");
+        let last_inv = runner.invocations().pop().expect("claude invocation recorded");
+        let idx = last_inv.command.iter().position(|a| a == "--allowedTools").unwrap();
+        assert!(last_inv.command[idx + 1].contains("mcp__work-linear__*"));
+
+        // Opening Settings prefills the saved custom Claude MCP server input.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("open-settings", window, cx);
+        });
+        eventually(cx, "settings prefills custom claude mcp server", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.linear_claude_server_input
+                    .as_ref()
+                    .is_some_and(|input| input.read(cx).value().as_ref() == "work-linear")
+            })
+        });
+
+        // Disconnecting clears Claude mode cleanly.
+        view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.disconnect_linear(cx)));
+        eventually(cx, "disconnected from claude mode", |cx| {
+            view.read_with(cx, |app, cx| {
+                matches!(connection(app, cx), Some(Ok(Connection::NotConnected)))
+                    && app.core.read(cx).linear_settings.claude_mcp_server.is_none()
+            })
         });
     }
 }

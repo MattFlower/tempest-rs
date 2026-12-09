@@ -11,6 +11,7 @@ futures = "0.3.34"
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages"] }
 # Already in the build through gpui; pick screenshots are saved as PNG with it.
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
+log = "0.4"
 lsp-types = "0.97.0"
 parking_lot = "0.13.0"
 # The pairing code in Settings → Phone.

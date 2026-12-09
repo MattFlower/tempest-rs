@@ -2714,6 +2714,9 @@ impl AppView {
         if self.pr_review_open {
             self.set_pr_review_open(false, window, cx);
         }
+        if self.pr_triage_open {
+            self.set_pr_triage_open(false, window, cx);
+        }
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -2760,6 +2763,9 @@ impl AppView {
         }
         if self.pr_review_open {
             self.set_pr_review_open(false, window, cx);
+        }
+        if self.pr_triage_open {
+            self.set_pr_triage_open(false, window, cx);
         }
         if let Some(repo_id) = &choice.repo_id {
             self.core.update(cx, |core, cx| core.expand_repo(repo_id, cx));

@@ -210,6 +210,7 @@ impl AppView {
             return;
         }
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -664,6 +665,7 @@ impl AppView {
         // the newly created teleport tab is always visible (even when another
         // primary window already had this worktree selected behind an overlay).
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;

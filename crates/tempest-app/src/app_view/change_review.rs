@@ -104,6 +104,7 @@ impl AppView {
             return;
         }
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -195,6 +196,7 @@ impl AppView {
                     other_window.activate_window();
                     let _ = view.update(cx, |app, cx| {
                         app.set_pr_review_open(false, other_window, cx);
+                        app.set_pr_triage_open(false, other_window, cx);
                         app.managing = None;
                         app.fan_out_view = None;
                         app.scheduled_work = None;

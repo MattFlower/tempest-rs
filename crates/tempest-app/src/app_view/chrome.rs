@@ -7,8 +7,9 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, TitleBar};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Hsla, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, Context, Hsla, MouseButton, SharedString, Window, div, px};
 use tempest_core::attention::Activity;
+use tempest_core::config::ResolvedNotificationsConfig;
 use tempest_core::pane::default_worktree_tab;
 use tempest_core::types::PaneTabKind;
 
@@ -133,8 +134,9 @@ impl AppView {
         }
     }
 
-    /// The title bar: the window's buttons, the sidebar's switch and the
-    /// app's name. It is also what the window is dragged by.
+    /// The title bar: the window's buttons, the sidebar's switch, the
+    /// app's name and the notification silence toggle. It is also what
+    /// the window is dragged by.
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let repo_name = {
             let core = self.core.read(cx);
@@ -173,8 +175,46 @@ impl AppView {
             });
         // As wide as the left side and the window's buttons, so that the
         // title sits in the middle of the window.
-        let right = div().w(px(112.)).flex_none();
+        let right = div()
+            .w(px(112.))
+            .flex_none()
+            .pr_2()
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(self.render_notifications_toggle(cx));
         TitleBar::new().child(left).child(title).child(right).into_any_element()
+    }
+
+    /// The bell toggle in the upper-right of the title bar: left-click
+    /// silences or restores all notifications; right-click opens
+    /// Settings → Notifications.
+    fn render_notifications_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let resolved = self.core.read(cx).notifications_config();
+        let (icon, color, tooltip) = notifications_toggle_presentation(&resolved);
+        div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_settings_on_page("notifications", window, cx);
+                }),
+            )
+            .child(
+                Button::new("title-notifications")
+                    .debug_selector(|| "title-notifications".to_owned())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(icon).text_color(color))
+                    .tooltip(tooltip)
+                    .accessibility_label(tooltip)
+                    .toggled(!resolved.silenced)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run_command("notifications.toggle-silence", window, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// The worktree's toolbar, above its panes: its name and how its
@@ -629,6 +669,32 @@ impl AppView {
     }
 }
 
+/// Icon, colour and tooltip for the title bar's notification silence toggle.
+fn notifications_toggle_presentation(
+    config: &ResolvedNotificationsConfig,
+) -> (IconName, Hsla, &'static str) {
+    let any_enabled = config.notify_on_needs_input || config.notify_on_turn_finished;
+    if config.silenced {
+        (
+            IconName::BellOff,
+            theme::overlay(),
+            "Notifications silenced — click to restore (right-click for settings)",
+        )
+    } else if any_enabled {
+        (
+            IconName::Bell,
+            theme::blue(),
+            "Notifications enabled — click to silence all (right-click for settings)",
+        )
+    } else {
+        (
+            IconName::Bell,
+            theme::subtext(),
+            "Notifications off in settings — click to silence all (right-click for settings)",
+        )
+    }
+}
+
 /// How a worktree's agents are doing, as a word in a pill.
 fn status_badge(activity: Activity) -> gpui_kit::Div {
     let (label, colour) = match activity {
@@ -699,4 +765,230 @@ fn activity_button(
             )
         })
         .child(Icon::new(icon).with_size(px(17.)))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext, Modifiers, MouseButton, TestAppContext, px};
+    use tempest_core::config::{AppConfig, NotificationsConfig, ResolvedNotificationsConfig};
+
+    use super::notifications_toggle_presentation;
+    use crate::app_view::settings::page_index_for;
+    use crate::app_view::test_support::{app_on_repo, eventually};
+    use crate::theme;
+
+    fn resolved(
+        silenced: bool,
+        notify_on_needs_input: bool,
+        notify_on_turn_finished: bool,
+    ) -> ResolvedNotificationsConfig {
+        NotificationsConfig::resolve(Some(&NotificationsConfig {
+            silenced: Some(silenced),
+            notify_on_needs_input: Some(notify_on_needs_input),
+            notify_on_turn_finished: Some(notify_on_turn_finished),
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn notifications_toggle_presentation_matches_all_states() {
+        let (icon, color, tip) = notifications_toggle_presentation(&resolved(false, true, true));
+        assert_eq!(icon.path().as_ref(), "icons/bell.svg");
+        assert_eq!(color, theme::blue());
+        assert!(tip.starts_with("Notifications enabled"));
+
+        let (icon, color, tip) = notifications_toggle_presentation(&resolved(false, true, false));
+        assert_eq!(icon.path().as_ref(), "icons/bell.svg");
+        assert_eq!(color, theme::blue());
+        assert!(tip.starts_with("Notifications enabled"));
+
+        let (icon, color, tip) = notifications_toggle_presentation(&resolved(false, false, true));
+        assert_eq!(icon.path().as_ref(), "icons/bell.svg");
+        assert_eq!(color, theme::blue());
+        assert!(tip.starts_with("Notifications enabled"));
+
+        let (icon, color, tip) = notifications_toggle_presentation(&resolved(false, false, false));
+        assert_eq!(icon.path().as_ref(), "icons/bell.svg");
+        assert_eq!(color, theme::subtext());
+        assert!(tip.starts_with("Notifications off in settings"));
+
+        for (needs_input, turn_finished) in [(true, true), (false, false)] {
+            let (icon, color, tip) =
+                notifications_toggle_presentation(&resolved(true, needs_input, turn_finished));
+            assert_eq!(icon.path().as_ref(), "icons/bell-off.svg");
+            assert_eq!(color, theme::overlay());
+            assert!(tip.starts_with("Notifications silenced"));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_notification_toggle_clicks_and_opens_settings(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let config_file = core.read_with(cx, |core, _| core.paths.config_file());
+
+        cx.run_until_parked();
+        let bounds =
+            cx.debug_bounds("title-notifications").expect("title bar notification toggle is drawn");
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(bounds.origin.y < px(34.), "toggle should sit inside the title bar: {bounds:?}");
+        assert!(
+            bounds.center().x > viewport.width / 2.,
+            "toggle should sit on the upper-right of the title bar: {bounds:?} in {viewport:?}"
+        );
+
+        assert!(!core.read_with(cx, |core, _| core.notifications_config().silenced));
+
+        // Left-click silences notifications and persists the setting.
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.notifications_config().silenced));
+        eventually(cx, "silenced=true saved to config.json", |_| {
+            let text = std::fs::read_to_string(&config_file).unwrap_or_default();
+            text.contains("\"silenced\": true")
+        });
+
+        // Second left-click restores notifications.
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(!core.read_with(cx, |core, _| core.notifications_config().silenced));
+        eventually(cx, "silenced=false saved to config.json", |_| {
+            let text = std::fs::read_to_string(&config_file).unwrap_or_default();
+            text.contains("\"silenced\": false")
+        });
+
+        // Right-click opens Settings directly on the Notifications page.
+        let notif_page = page_index_for("notifications").expect("notifications settings page");
+        cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.settings_open));
+        let settings_state =
+            view.read_with(cx, |app, _| app.settings_state.clone().expect("settings state"));
+        assert_eq!(
+            settings_state.read_with(cx, |state, _| state.selected_index().page_ix),
+            notif_page
+        );
+
+        // Switching away via a search query (which hides Notifications) and
+        // reopening via the bell clears the search and selects Notifications.
+        let diag_page = page_index_for("diagnostics").expect("diagnostics settings page");
+        view.update_in(cx, |_, window, cx| {
+            settings_state.update(cx, |state, cx| {
+                state.set_query("slowTaskThresholdMs", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            settings_state.read_with(cx, |state, _| state.selected_index().page_ix),
+            diag_page
+        );
+        view.update_in(cx, |app, _, cx| app.close_settings(cx));
+        cx.run_until_parked();
+        cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.settings_open));
+        assert_eq!(
+            settings_state.read_with(cx, |state, _| state.selected_index().page_ix),
+            notif_page
+        );
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_notification_toggle_syncs_across_windows_and_routes_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view1, cx) = app_on_repo(cx);
+        let core = view1.read_with(cx, |app, _| app.core.clone());
+
+        view1.update_in(cx, |app, window, cx| app.run_command("window.new", window, cx));
+        eventually(cx, "second window opened", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        let (handle2, view2) = core.read_with(cx, |core, _| {
+            let record = &core.windows[1];
+            (record.handle, record.view.upgrade().expect("window 2 view"))
+        });
+
+        // Toggling silence in Window 1 immediately reflects in Window 2's shared AppCore.
+        view1.update_in(cx, |app, window, cx| {
+            app.run_command("notifications.toggle-silence", window, cx);
+        });
+        cx.run_until_parked();
+        assert!(view2.read_with(cx, |app, cx| app.core.read(cx).notifications_config().silenced));
+
+        // Open Settings in Window 1 and filter to Diagnostics via search.
+        let diag_page = page_index_for("diagnostics").expect("diagnostics settings page");
+        view1.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        cx.run_until_parked();
+        let state1 =
+            view1.read_with(cx, |app, _| app.settings_state.clone().expect("window 1 settings"));
+        view1.update_in(cx, |_, window, cx| {
+            state1.update(cx, |state, cx| {
+                state.set_query("slowTaskThresholdMs", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(state1.read_with(cx, |state, _| state.selected_index().page_ix), diag_page);
+
+        // Requesting Settings -> Notifications from Window 2 keeps Settings singleton in Window 1,
+        // clears the active search filter, and jumps Window 1's Settings to the Notifications page.
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| app.open_settings_on_page("notifications", window, cx));
+        });
+        cx.run_until_parked();
+        let notif_page = page_index_for("notifications").expect("notifications settings page");
+        assert!(view1.read_with(cx, |app, _| app.settings_open));
+        assert!(!view2.read_with(cx, |app, _| app.settings_open));
+        assert_eq!(state1.read_with(cx, |state, _| state.selected_index().page_ix), notif_page);
+    }
+
+    #[gpui_kit::test]
+    fn settings_silence_change_updates_attention_effects(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // Queue a pending debounced notification for a waiting background agent.
+        core.update(cx, |core, _| {
+            let config = core.notifications_config();
+            let subject = tempest_core::attention::Subject {
+                worktree_path: scratch.worktree.clone(),
+                worktree_name: Some("repo".into()),
+                kind: "claude".into(),
+                label: None,
+                notify_on_complete: true,
+            };
+            core.attention.observe(
+                "term-pending",
+                subject,
+                Some(tempest_core::attention::Activity::NeedsInput),
+                1_000,
+                &config,
+            );
+        });
+        assert!(
+            core.read_with(cx, |core, _| core.attention.next_due().is_some()),
+            "waiting agent should schedule a debounced notification"
+        );
+
+        // Turn silence on via change_config (the path Settings -> Notifications uses)
+        // and verify attention.config_changed drops the pending notification.
+        core.update(cx, |core, cx| {
+            core.change_config(
+                |config: &mut AppConfig| {
+                    config
+                        .notifications
+                        .get_or_insert_with(NotificationsConfig::default)
+                        .silenced = Some(true);
+                },
+                cx,
+            );
+        });
+        assert!(core.read_with(cx, |core, _| core.notifications_config().silenced));
+        assert!(
+            core.read_with(cx, |core, _| core.attention.next_due().is_none()),
+            "silencing via Settings must cancel pending debounced notifications"
+        );
+    }
 }

@@ -60,7 +60,11 @@ impl AppCore {
         let review_telemetry_was = self.config.review_telemetry.clone();
         let browser_auto_was = self.config.browser_automation.clone();
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
+        let notifications_was = self.config.notifications.clone();
         change(&mut self.config);
+        if notifications_was != self.config.notifications {
+            self.apply_notifications_config(cx);
+        }
         if worktree_order_was != self.config.worktree_order.unwrap_or_default()
             && self.config.worktree_order.unwrap_or_default() != WorktreeOrder::Manual
         {
@@ -294,6 +298,65 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// Open Settings (if not already open) and select `page` by name or index.
+    /// If Settings is open in another window, selects `page` there and brings
+    /// that window forward.
+    pub(super) fn open_settings_on_page(
+        &mut self,
+        page: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let page_ix = page_index_for(page);
+        if !self.settings_open {
+            let existing = {
+                let core = self.core.read(cx);
+                core.settings_window.filter(|handle| *handle != self.window_handle).map(|handle| {
+                    let view =
+                        core.windows.iter().find(|w| w.handle == handle).map(|w| w.view.clone());
+                    (handle, view)
+                })
+            };
+            if let Some((handle, other_view)) = existing
+                && handle
+                    .update(cx, |_, other_win, cx| {
+                        if let Some(page_ix) = page_ix
+                            && let Some(other_view) = other_view.and_then(|v| v.upgrade())
+                            && let Some(state) = other_view.read(cx).settings_state.clone()
+                        {
+                            state.update(cx, |state, cx| {
+                                state.set_query("", other_win, cx);
+                                state.set_selected_index(
+                                    gpui_kit::component::setting::SelectIndex {
+                                        page_ix,
+                                        group_ix: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                        other_win.activate_window();
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+            self.run_command("open-settings", window, cx);
+        }
+        if let Some(page_ix) = page_ix
+            && let Some(state) = self.settings_state.clone()
+        {
+            state.update(cx, |state, cx| {
+                state.set_query("", window, cx);
+                state.set_selected_index(
+                    gpui_kit::component::setting::SelectIndex { page_ix, group_ix: None },
+                    cx,
+                );
+            });
+        }
     }
 
     /// Close Settings in this window and release the singleton Settings slot.

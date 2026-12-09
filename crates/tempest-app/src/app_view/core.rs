@@ -582,6 +582,12 @@ pub(crate) struct AppCore {
     pub(super) active_seq: u64,
     /// Singleton Settings overlay owner window.
     pub(super) settings_window: Option<AnyWindowHandle>,
+    /// Shared process console log buffer shown in the Console Log pop-out window.
+    pub(super) console_log: tempest_core::console_log::ConsoleLog,
+    /// Singleton Console Log pop-out window handle (not registered in `windows`).
+    pub(super) console_log_window: Option<AnyWindowHandle>,
+    /// True while a deferred `open_window` for Console Log is in flight.
+    pub(super) console_log_opening: bool,
     /// Target window currently highlighted during a cross-window tab drag.
     pub(super) cross_window_drag_target: Option<AnyWindowHandle>,
     pub(super) loaded: bool,
@@ -896,6 +902,13 @@ impl AppCore {
             pending_notification_terminal: None,
             active_seq: 0,
             settings_window: None,
+            console_log: if live {
+                tempest_core::console_log::ConsoleLog::global().clone()
+            } else {
+                tempest_core::console_log::ConsoleLog::new()
+            },
+            console_log_window: None,
+            console_log_opening: false,
             cross_window_drag_target: None,
             loaded: false,
             pending_windows_restore: None,
@@ -1862,6 +1875,92 @@ impl AppCore {
         });
     }
 
+    /// Open the singleton Console Log pop-out window, or bring it to the front
+    /// if it is already open. Deferred so callers inside an `AppView` or
+    /// `AppCore` update never re-entrantly borrow `App`.
+    pub(crate) fn open_console_log_window(&mut self, cx: &mut Context<Self>) {
+        let core = cx.entity().clone();
+        if let Some(existing) = self.console_log_window {
+            cx.defer(move |cx| {
+                let activated = existing.update(cx, |_, window, _| window.activate_window());
+                if activated.is_err() {
+                    core.update(cx, |core, cx| {
+                        if core.console_log_window == Some(existing) {
+                            core.console_log_window = None;
+                        }
+                        core.open_console_log_window(cx);
+                    });
+                }
+            });
+            return;
+        }
+        if self.console_log_opening {
+            return;
+        }
+        self.console_log_opening = true;
+        let log = self.console_log.clone();
+        cx.defer(move |cx| {
+            let bounds = Bounds::centered(None, size(px(860.), px(540.)), cx);
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(520.), px(280.))),
+                app_id: Some(tempest_core::config::app_id().to_owned()),
+                ..gpui_kit::component::TitleBar::window_options()
+            };
+            let core_for_open = core.clone();
+            let opened = gpui_kit::open_window(opts, cx, |window, cx| {
+                window.set_window_title("Console Log");
+                let handle = window.window_handle();
+                let core_close = core_for_open.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    core_close.update(cx, |core, _| {
+                        if core.console_log_window == Some(handle) {
+                            core.console_log_window = None;
+                        }
+                    });
+                    true
+                });
+                cx.new(|cx| {
+                    let core_release = core_for_open.clone();
+                    cx.on_release(move |_, cx| {
+                        core_release.update(cx, |core, _| {
+                            if core.console_log_window == Some(handle) {
+                                core.console_log_window = None;
+                            }
+                        });
+                    })
+                    .detach();
+                    crate::console_log_view::ConsoleLogView::new(log.clone(), window, cx)
+                })
+            });
+            match opened {
+                Ok((window_handle, _view)) => {
+                    core.update(cx, |core, _| {
+                        core.console_log_opening = false;
+                        core.console_log_window = Some(window_handle);
+                    });
+                }
+                Err(error) => {
+                    eprintln!("tempest: could not open Console Log window: {error}");
+                    core.update(cx, |core, cx| {
+                        core.console_log_opening = false;
+                        core.show_notice(format!("Could not open Console Log: {error}"), cx);
+                    });
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn console_log(&self) -> tempest_core::console_log::ConsoleLog {
+        self.console_log.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn console_log_window_handle(&self) -> Option<AnyWindowHandle> {
+        self.console_log_window
+    }
+
     /// Run a menu-bar command in the active (key) window, or the first window.
     pub(crate) fn run_command_in_active_window(
         &mut self,
@@ -1871,6 +1970,41 @@ impl AppCore {
         if command_id == "window.new" {
             let next = self.next_free_worktree();
             self.open_new_window(WindowInit::blank(next), None, cx);
+            return;
+        }
+        if command_id == "console-log" {
+            self.open_console_log_window(cx);
+            return;
+        }
+        // When Console Log is the active window, File → Close Window closes it
+        // rather than a workspace window behind it. Every other menu command
+        // continues to dispatch to the most recently active workspace window so
+        // commands can be run while inspecting the Console Log.
+        if command_id == "window.close"
+            && let Some(console_handle) = self.console_log_window
+        {
+            let fallback = self.active_or_first_window().map(|w| (w.handle, w.view.clone()));
+            cx.defer(move |cx| {
+                let closed_console = console_handle
+                    .update(cx, |_, window, _| {
+                        if window.is_window_active() {
+                            window.remove_window();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !closed_console && let Some((handle, view)) = fallback {
+                    let ran = handle.update(cx, |_, window, cx| {
+                        let _ =
+                            view.update(cx, |view, cx| view.run_command(command_id, window, cx));
+                    });
+                    if let Err(error) = ran {
+                        eprintln!("could not run {command_id} from the menu: {error}");
+                    }
+                }
+            });
             return;
         }
         let Some((handle, view)) =

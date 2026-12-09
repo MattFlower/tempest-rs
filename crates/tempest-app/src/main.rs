@@ -15,8 +15,8 @@ pub(crate) use tempest_browser::{browser_server, browser_view};
 pub(crate) use tempest_editor::editor_view;
 pub(crate) use tempest_host_fs as host_fs;
 pub(crate) use tempest_panels::{
-    change_review_view, fan_out_view, palette, scheduled_work_view, session_manager_view,
-    session_panel, worktree_manager_view,
+    change_review_view, console_log_view, fan_out_view, palette, scheduled_work_view,
+    session_manager_view, session_panel, worktree_manager_view,
 };
 pub(crate) use tempest_pr_review::pr_review_view;
 pub(crate) use tempest_ui::{
@@ -163,6 +163,29 @@ fn register_command_action(core: gpui_kit::Entity<app_view::AppCore>, cx: &mut A
 /// its program).
 const QUIT_KEYS: &str = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
 
+/// Forward `log::error!` records (such as GPUI platform/rendering errors) into
+/// the in-memory Console Log so production builds surface them too.
+struct ConsoleErrorLogger;
+
+static CONSOLE_ERROR_LOGGER: ConsoleErrorLogger = ConsoleErrorLogger;
+
+impl log::Log for ConsoleErrorLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            tempest_core::console_log::ConsoleLog::global().push(
+                tempest_core::console_log::ConsoleStream::Stderr,
+                format!("[{}] {}", record.target(), record.args()),
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() {
     let mut bench_mode = None;
     let mut background = 0;
@@ -186,6 +209,16 @@ fn main() {
     }
     if let Some(mode) = bench_mode {
         return bench::run(bench::Args { mode, background });
+    }
+
+    // Capture process stderr/stdout into the in-memory Console Log (while still
+    // teeing to the original descriptors when launched from a terminal) so
+    // released `.app` bundles can inspect errors in View → Console Log.
+    if let Err(error) = tempest_core::console_log::install_stdio_capture() {
+        eprintln!("tempest: could not install console log capture: {error}");
+    }
+    if log::set_logger(&CONSOLE_ERROR_LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Error);
     }
 
     // Ready by the time the first terminal asks which font to draw in.
@@ -310,6 +343,7 @@ fn main() {
         })
         .detach();
     });
+    tempest_core::console_log::shutdown_stdio_capture();
 }
 
 #[cfg(test)]
@@ -570,5 +604,103 @@ mod tests {
                 "RunCommand(\"check-for-updates\") runs the update check"
             );
         });
+    }
+
+    #[test]
+    fn view_menu_contains_console_log() {
+        let bar = menus();
+        let view = bar.iter().find(|m| m.name.as_ref() == "View").expect("View menu");
+        assert!(
+            view.items.iter().any(|item| matches!(
+                item,
+                MenuItem::Action { name, action, .. }
+                    if name.as_ref() == "Console Log"
+                        && action.partial_eq(&RunCommand("console-log"))
+            )),
+            "View menu should contain Console Log"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn console_log_menu_action_opens_singleton_window_and_closes_cleanly(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_view::test_support::app_on_repo_in_root(cx);
+        let core = view.read_with(cx, |app, _| app.core_entity());
+        cx.update(|_, cx| register_command_action(core.clone(), cx));
+
+        let log = core.read_with(cx, |core, _| core.console_log());
+        log.push(tempest_core::console_log::ConsoleStream::Stderr, "tempest: test error");
+
+        let windows_before = cx.update(|_, cx| cx.windows().len());
+        cx.dispatch_action(RunCommand("console-log"));
+        cx.run_until_parked();
+
+        let first_handle = core.read_with(cx, |core, _| core.console_log_window_handle());
+        assert!(first_handle.is_some(), "Console Log window should open");
+        assert_eq!(
+            cx.update(|_, cx| cx.windows().len()),
+            windows_before + 1,
+            "Console Log should open as a separate pop-out window"
+        );
+
+        // Invoking Console Log again reuses the existing window rather than opening a second one.
+        cx.dispatch_action(RunCommand("console-log"));
+        cx.run_until_parked();
+        assert_eq!(
+            core.read_with(cx, |core, _| core.console_log_window_handle()),
+            first_handle,
+            "second Console Log invocation should reuse the existing window"
+        );
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), windows_before + 1);
+
+        // With Console Log active, menu commands still run against the
+        // workspace window while Console Log stays open, and File → Close
+        // Window closes Console Log itself.
+        let console_handle = first_handle.unwrap();
+        let tab_count_before = view
+            .read_with(cx, |app, cx| app.current_pane(cx).map(|pane| pane.tabs.len()).unwrap_or(0));
+        cx.update(|_, cx| {
+            let _ = console_handle.update(cx, |_, window, _| window.activate_window());
+        });
+        cx.dispatch_action(RunCommand("help.keymap"));
+        cx.run_until_parked();
+        let tab_count_after = view
+            .read_with(cx, |app, cx| app.current_pane(cx).map(|pane| pane.tabs.len()).unwrap_or(0));
+        assert_eq!(
+            tab_count_after,
+            tab_count_before + 1,
+            "menu commands should still run in the workspace window while Console Log is active"
+        );
+        assert!(
+            core.read_with(cx, |core, _| core.console_log_window_handle()).is_some(),
+            "Console Log remains open after running a menu command"
+        );
+
+        // File → Close Window closes the active Console Log window without closing the main window.
+        cx.dispatch_action(RunCommand("window.close"));
+        cx.run_until_parked();
+        assert!(
+            core.read_with(cx, |core, _| core.console_log_window_handle()).is_none(),
+            "closing Console Log window clears its tracked handle"
+        );
+        assert_eq!(
+            cx.update(|_, cx| cx.windows().len()),
+            windows_before,
+            "main Tempest window remains open after closing Console Log"
+        );
+
+        // Opening Console Log via AppView::run_command while PR Review is open
+        // leaves PR Review open in the main window.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("pr-dashboard", window, cx);
+            app.run_command("console-log", window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            core.read_with(cx, |core, _| core.console_log_window_handle()).is_some(),
+            "AppView::run_command(\"console-log\") opens Console Log"
+        );
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), windows_before + 1);
     }
 }

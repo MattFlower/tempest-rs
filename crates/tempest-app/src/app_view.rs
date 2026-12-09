@@ -160,6 +160,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "run-script",
     "palette.recent-files",
     "open-settings",
+    "console-log",
     "review-stats.export",
     "run-pane.toggle",
     "find-in-files",
@@ -2144,6 +2145,7 @@ impl AppView {
                 cx.notify()
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
+            "console-log" => self.core.update(cx, |core, cx| core.open_console_log_window(cx)),
             "find-in-files" => self.toggle_find(window, cx),
             "replace-in-files" => self.toggle_replace(window, cx),
             "vcs-view" if self.selected.is_none() => {}

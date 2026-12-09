@@ -9,6 +9,7 @@ pub mod change_review;
 pub mod commands;
 pub mod companion;
 pub mod config;
+pub mod console_log;
 pub mod diff;
 pub mod diff_comments;
 pub mod disk_usage;

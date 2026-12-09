@@ -178,6 +178,8 @@ pub const COMMANDS: &[Command] = &[
     // pane from its activity bar; here both are commands.
     command("run-script", "Run Script…", View, None, false),
     command("run-pane.toggle", "Toggle Run Pane", View, None, false),
+    // Not in tempest2: pop-out window showing captured process console output.
+    command("console-log", "Console Log", View, None, false),
     command("add-repo", "Add Repository", Repo, None, false),
     command("clone-repo", "Add Remote Repository", Repo, None, false),
     // Not in tempest2: another machine to run terminals and agents on.

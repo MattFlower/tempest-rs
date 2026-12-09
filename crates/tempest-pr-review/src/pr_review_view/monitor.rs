@@ -1,4 +1,4 @@
-//! PR Review Summary UI for the review-reply monitor and draft reply cards.
+//! PR Review Overview UI for the review-reply monitor and draft reply cards.
 //!
 //! Ported from tempest2's `PRSummary.tsx` (`ReplyMonitorToggle`, `ReplyDrafts`)
 //! and `components/pr/DraftCard.tsx`.
@@ -82,7 +82,7 @@ impl PrReviewView {
 
     /// Render the "Draft replies to reviews" toggle and draft reply cards for
     /// the user's own checked-out pull request.
-    pub(super) fn render_summary_monitor(
+    pub(super) fn render_overview_monitor(
         &self,
         detail: &Detail,
         cx: &mut Context<Self>,

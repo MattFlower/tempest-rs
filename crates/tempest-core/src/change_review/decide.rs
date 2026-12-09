@@ -32,7 +32,7 @@ const MIN_RULE_CHARS: usize = 12;
 /// they could not be checked.
 pub const MAX_UNCONFIRMED: usize = 5;
 /// A quotation shorter than this says too little to be looked for.
-const MIN_QUOTE_CHARS: usize = 12;
+pub(super) const MIN_QUOTE_CHARS: usize = 12;
 /// Files larger than this are not read to check a quotation.
 const MAX_FILE_BYTES: u64 = 2_000_000;
 
@@ -364,6 +364,7 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
         group.iter().filter_map(|f| reviewer_names.get(f.reviewer).cloned()).collect();
     reviewers.dedup();
     Finding {
+        architecture: false,
         id: String::new(),
         tier,
         severity,
@@ -499,12 +500,20 @@ pub fn settle(findings: &mut [Finding], mut checks: HashMap<String, Check>) -> u
     let mut unchecked = 0;
     let mut unconfirmed = 0;
     for finding in findings.iter_mut().filter(|finding| finding.tier == Tier::Fix) {
-        let answer = checks.remove(&finding.id).and_then(|check| Some((placed(&check)?, check)));
+        let answer = checks.remove(&finding.id).and_then(|mut check| {
+            if finding.architecture {
+                super::architecture::pin(&mut check);
+            }
+            Some((placed(&check)?, check))
+        });
         if let Some(((tier, withheld_as, why), check)) = answer {
             finding.tier = tier;
             finding.withheld_as = withheld_as;
             finding.why = why;
             finding.check = Some(check);
+            continue;
+        }
+        if finding.architecture {
             continue;
         }
         unchecked += 1;

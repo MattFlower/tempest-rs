@@ -1,0 +1,529 @@
+//! Real Git worktrees and Change Review, with scripted agents at the process boundary.
+use serde_json::{Value, json};
+use std::{fs, path::Path, sync::Mutex, time::Duration};
+use tempest_core::{
+    arch::{check::freeze_ratchet, config::CooldownFile, gardener::*},
+    config::{AppConfig, PathResolver, Paths},
+    pr::understanding::{AgentContext, AgentInvocation, CommandRunner, ReviewAgentKind},
+};
+#[path = "../examples/arch_eval/script.rs"]
+mod script;
+struct Runner {
+    mode: &'static str,
+    calls: Mutex<Vec<String>>,
+}
+impl CommandRunner for Runner {
+    fn run(&self, inv: &AgentInvocation, cwd: &Path, t: Duration) -> Result<String, String> {
+        let prompt = inv.stdin.as_deref().unwrap();
+        let narrow = prompt.starts_with("Fix every finding");
+        let correction = prompt.starts_with("Correct only");
+        self.calls.lock().unwrap().push(prompt.lines().next().unwrap_or("").into());
+        if self.mode == "one vendor"
+            && inv.agent == ReviewAgentKind::Claude
+            && prompt.starts_with("You are an adversarial")
+        {
+            return Err("Claude unavailable".into());
+        }
+        if matches!(self.mode, "retry" | "exhausted") && prompt.starts_with("Make the prescribed") {
+            return Ok(String::new());
+        }
+        if correction {
+            if self.mode == "credentials" {
+                assert!(
+                    prompt.contains("Gate 4:")
+                        && prompt.contains("[REDACTED]")
+                        && !prompt.contains("sample-secret-value")
+                );
+                return Ok(String::new());
+            }
+            assert!(prompt.contains("Gate 2:"));
+            if self.mode == "retry" {
+                fs::write(cwd.join("a/index.ts"), script::GOOD).unwrap();
+            }
+            return Ok(String::new());
+        }
+        if narrow {
+            match self.mode {
+                "restored" => {
+                    fs::write(cwd.join("a/index.ts"), script::GOOD.replace("b/index", "b/private"))
+                        .unwrap()
+                }
+                "assertion" => {
+                    fs::write(cwd.join("a/read.test.ts"), "test('zero',()=>expect(0).toBe(1));")
+                        .unwrap()
+                }
+                "size" => {
+                    for i in 0..9 {
+                        fs::write(cwd.join(format!("a/new{i}.ts")), "export {};").unwrap();
+                    }
+                }
+                "complexity" => fs::write(
+                    cwd.join("a/index.ts"),
+                    script::GOOD.replace("return v;", "if(v){return v;}return 0;"),
+                )
+                .unwrap(),
+                "verify" => fs::write(cwd.join("FAIL"), "").unwrap(),
+                "round two fix" => (),
+                _ => return script::Script.run(inv, cwd, t),
+            }
+            return Ok(String::new());
+        }
+        if matches!(self.mode, "serious" | "limited") {
+            if prompt.starts_with("You are deciding which") {
+                return Ok(json!({"findings":[{"key":"F1","holds":"yes","cause":"change","intent":"stated","source":"request","quote":"preserve all existing runtime behavior"}]}).to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({"findings":[{"key":"F1","harm":self.mode,"because":"A counterexample exists"}]}).to_string());
+            }
+        }
+        if prompt.starts_with("Triage this") {
+            if self.mode == "filtered" {
+                assert!(
+                    fs::read_to_string(cwd.join("a/index.ts"))
+                        .unwrap()
+                        .contains("WORKTREE_ONLY_SECRET")
+                );
+                assert!(!prompt.contains("WORKTREE_ONLY_SECRET") && prompt.contains("CLEAN_BLOB"));
+            }
+            let mut answer: Value =
+                serde_json::from_str(&script::Script.run(inv, cwd, t)?).unwrap();
+            match self.mode {
+                "false quote" => {
+                    answer["written_intent"] = json!({"found":true,"file":"a/index.ts","line":1,"verbatim_quote":"A fabricated reason."})
+                }
+                "contract" => answer["public_or_wire_contract_touched"] = true.into(),
+                "big plan" => {
+                    answer["proposed_move"]["non_mechanical_files"] =
+                        json!((0..9).map(|i| format!("a/{i}.ts")).collect::<Vec<_>>())
+                }
+                "invalid first"
+                    if self
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| s.starts_with("Triage this"))
+                        .count()
+                        == 1 =>
+                {
+                    answer["proposed_move"]["title"] = "bad".into()
+                }
+                "drop" => answer["coincidental"] = true.into(),
+                _ => (),
+            }
+            return Ok(answer.to_string());
+        }
+        script::Script.run(inv, cwd, t)
+    }
+}
+fn git(r: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(r)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+fn fixture(root: &Path) {
+    for dir in [".tempest", "a", "b"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join(".tempest/architecture.toml"),"version=1\nverify_cmd='test ! -e FAIL'\n[[modules]]\nname='a'\npaths=['a/**']\nentrypoints=['a/index.ts']\nallow_deps=['b']\n[[modules]]\nname='b'\npaths=['b/**']\nentrypoints=['b/index.ts']\n").unwrap();
+    fs::write(root.join("a/index.ts"), script::GOOD.replace("b/index", "b/private")).unwrap();
+    fs::write(root.join("a/read.test.ts"), "test('zero',()=>expect(0).toBe(0));").unwrap();
+    fs::write(root.join("b/index.ts"), "export {v} from './private';").unwrap();
+    fs::write(root.join("b/private.ts"), "export const v=0;").unwrap();
+    freeze_ratchet(root, None).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "baseline"]);
+}
+fn scenario(mode: &'static str, status: &str, gate: Option<u8>, narrow: usize, corrections: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fixture(&repo);
+    if mode == "credentials" {
+        // The verify command prints the token constructed at runtime.
+        let policy = repo.join(".tempest/architecture.toml");
+        let text = fs::read_to_string(&policy)
+            .unwrap()
+            .replace("test ! -e FAIL", "echo Bearer sample-secret-$(echo value); exit 1");
+        fs::write(policy, text).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "verification fixture"]);
+    }
+    if mode == "filtered" {
+        git(&repo, &["config", "filter.fixture.smudge", "sed s/CLEAN_BLOB/WORKTREE_ONLY_SECRET/g"]);
+        git(&repo, &["config", "filter.fixture.clean", "sed s/WORKTREE_ONLY_SECRET/CLEAN_BLOB/g"]);
+        fs::write(repo.join(".gitattributes"), "a/index.ts filter=fixture\n").unwrap();
+        let file = repo.join("a/index.ts");
+        fs::write(&file, format!("// CLEAN_BLOB\n{}", fs::read_to_string(&file).unwrap())).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "filtered"]);
+    }
+    let options = GardenOptions {
+        runs_dir: tmp.path().join("runs"),
+        worktrees_dir: tmp.path().join("worktrees"),
+        max_candidates: 1,
+        dry_run: false,
+        html_out: None,
+        prepare_cmd: None,
+    };
+    let paths = Paths::new(tmp.path().join("state"));
+    let config = AppConfig {
+        claude_path: Some("/usr/bin/true".into()),
+        codex_path: Some(
+            if mode == "same binary" { "/usr/bin/true" } else { "/usr/bin/false" }.into(),
+        ),
+        ..Default::default()
+    };
+    let runner = Runner { mode, calls: Default::default() };
+    let resolver = PathResolver::default();
+    let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+    let mut reports = garden(&repo, &options, &paths, &ctx).unwrap();
+    let r = reports.pop().unwrap();
+    assert_eq!(r.status, status, "{mode}: {}", r.detail);
+    assert!(options.runs_dir.join(&r.run_id).join("run.json").is_file());
+    let history = runner.calls.lock().unwrap();
+    assert_eq!(history.iter().filter(|s| s.starts_with("Fix every finding")).count(), narrow);
+    assert_eq!(history.iter().filter(|s| s.starts_with("Correct only")).count(), corrections);
+    drop(history);
+    if let Some(gate) = gate {
+        assert_eq!(
+            r.steps.last().unwrap().last().map(|g| (g.number, g.passed)),
+            Some((gate, false))
+        );
+    }
+    if mode == "credentials" {
+        let saved = fs::read_to_string(options.runs_dir.join(&r.run_id).join("run.json")).unwrap();
+        assert!(saved.contains("[REDACTED]") && !saved.contains("sample-secret-value"));
+    }
+    if status == "discarded" {
+        assert_eq!(
+            git(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count(),
+            1
+        );
+        assert!(
+            CooldownFile::load(&repo).unwrap().get(&r.candidate.candidate_id, &r.base).is_some()
+        );
+        assert!(garden(&repo, &options, &paths, &ctx).unwrap().is_empty());
+    }
+    if matches!(mode, "apply" | "dismiss") {
+        let tree = r.worktree.as_ref().unwrap();
+        let page = fs::read_to_string(r.review_page.as_ref().unwrap()).unwrap();
+        assert!(page.contains("tempest arch apply") && page.contains("tempest arch dismiss"));
+        let branch = git(tree, &["symbolic-ref", "HEAD"]);
+        git(&repo, &["config", "user.name", "Owner"]);
+        git(&repo, &["config", "user.email", "owner@example.com"]);
+        let finish = || finish_survivor(tree, None, &paths, mode == "apply");
+        fs::write(tree.join("owner-note"), "keep").unwrap();
+        assert!(finish().is_err() && tree.exists());
+        fs::remove_file(tree.join("owner-note")).unwrap();
+        let result = finish().unwrap();
+        assert!(!tree.exists());
+        assert!(git(&repo, &["for-each-ref", "--format=%(refname)", branch.trim()]).is_empty());
+        if mode == "apply" {
+            assert_eq!(result.commit.unwrap(), git(&repo, &["rev-parse", "HEAD"]).trim());
+            assert_eq!(fs::read_to_string(repo.join("a/index.ts")).unwrap(), script::GOOD);
+            assert!(
+                git(&repo, &["diff", "--name-only", "HEAD^", "HEAD"])
+                    .contains(".tempest/ratchet.json")
+            );
+        } else {
+            let cooldown = CooldownFile::load(&repo).unwrap();
+            assert!(matches!(
+                cooldown.get(&r.candidate.candidate_id, &r.candidate.files_hash).unwrap().status,
+                tempest_core::arch::config::CooldownStatus::Dismissed
+            ));
+            assert!(garden(&repo, &options, &paths, &ctx).unwrap().is_empty());
+        }
+        return;
+    }
+    if mode == "limited" {
+        let html = fs::read_to_string(r.review_page.unwrap()).unwrap();
+        assert!(
+            html.contains("Ask first") && html.contains("preserve all existing runtime behavior")
+        );
+    }
+    if mode == "filtered" {
+        return;
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join("a/index.ts")).unwrap(),
+        script::GOOD.replace("b/index", "b/private")
+    );
+}
+#[test]
+fn narrow_fix_must_repass_every_gate_before_round_two() {
+    for (mode, gate) in [
+        ("restored", 2),
+        ("assertion", 1),
+        ("size", 1),
+        ("verify", 4),
+        ("complexity", 3),
+        ("round two fix", 5),
+    ] {
+        scenario(mode, "discarded", Some(gate), 1, 0);
+    }
+}
+#[test]
+fn one_correction_and_two_successful_vendors_are_required() {
+    scenario("retry", "survived", None, 0, 1);
+    scenario("exhausted", "discarded", Some(2), 0, 1);
+    scenario("same binary", "discarded", None, 0, 0);
+    scenario("one vendor", "discarded", None, 0, 0);
+}
+#[test]
+fn triage_validates_quotes_contract_and_scope_before_building() {
+    scenario("false quote", "survived", None, 1, 0);
+    scenario("contract", "DeferredContractOrSize", None, 0, 0);
+    scenario("big plan", "DeferredContractOrSize", None, 0, 0);
+    scenario("drop", "Drop", None, 0, 0);
+}
+#[test]
+fn serious_asks_discard_and_limited_asks_keep_the_quote() {
+    scenario("serious", "discarded", Some(5), 0, 0);
+    scenario("limited", "survived", None, 0, 0);
+}
+
+#[test]
+fn preview_and_worktree_cap_never_invoke_an_agent() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("checkout");
+    fixture(&root);
+    let paths = Paths::new(t.path().join("state"));
+    let resolver = PathResolver::default();
+    let config = AppConfig::default();
+    let runner = Runner { mode: "", calls: Default::default() };
+    let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+    let mut opt = GardenOptions {
+        runs_dir: t.path().join("runs"),
+        worktrees_dir: t.path().join("worktrees"),
+        max_candidates: 1,
+        dry_run: true,
+        html_out: None,
+        prepare_cmd: None,
+    };
+    assert_eq!(garden(&root, &opt, &paths, &ctx).unwrap()[0].status, "preview");
+    assert!(!opt.runs_dir.exists());
+    for n in 1..=2 {
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("arch/{n}"),
+                t.path().join(format!("arch-{n}")).to_str().unwrap(),
+            ],
+        );
+    }
+    opt.dry_run = false;
+    let ordinary = garden(&root, &opt, &paths, &ctx).unwrap();
+    assert_eq!(ordinary.len(), 1, "unrelated arch/ branches consumed slots");
+    for n in 1..=2 {
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("tempest-gardener/{n}"),
+                t.path().join(format!("managed-{n}")).to_str().unwrap(),
+            ],
+        );
+    }
+    // The existing candidate may have failed triage. Add fresh candidates.
+    fs::write(root.join("a/fresh.ts"), "export const unused=0;").unwrap();
+    git(&root, &["add", "a/fresh.ts"]);
+    git(&root, &["commit", "-qm", "new candidate"]);
+    let calls_before = runner.calls.lock().unwrap().len();
+    assert!(garden(&root, &opt, &paths, &ctx).unwrap().is_empty());
+    assert_eq!(runner.calls.lock().unwrap().len(), calls_before);
+}
+#[test]
+fn owner_can_apply_or_dismiss_only_reviewed_survivors() {
+    scenario("apply", "survived", None, 1, 0);
+    scenario("dismiss", "survived", None, 1, 0);
+}
+
+#[test]
+fn dirty_ticket_never_changes_pinned_trunk_selection_or_failure_cooldowns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("main");
+    fixture(&repo);
+    let primary_head = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/trunk", primary_head.trim()]);
+    git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+    fs::write(repo.join("a/main-only.ts"), "export {};").unwrap();
+    git(&repo, &["add", "a/main-only.ts"]);
+    git(&repo, &["commit", "-qm", "main is ahead of origin"]);
+    let ticket = tmp.path().join("ticket");
+    git(&repo, &["worktree", "add", "-b", "ticket", ticket.to_str().unwrap()]);
+    fs::write(ticket.join("a/ticket.ts"), "export {};").unwrap();
+    git(&ticket, &["add", "."]);
+    git(&ticket, &["commit", "-qm", "ticket"]);
+    fs::write(ticket.join("a/index.ts"), script::GOOD).unwrap();
+    fs::write(ticket.join(".tempest/architecture.toml"), "invalid!").unwrap();
+    let paths = Paths::new(tmp.path().join("state"));
+    let resolver = PathResolver::default();
+    let config = AppConfig {
+        claude_path: Some("/usr/bin/true".into()),
+        codex_path: Some("/usr/bin/false".into()),
+        ..Default::default()
+    };
+    let runner = Runner { mode: "exhausted", calls: Default::default() };
+    let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+    let opt = GardenOptions {
+        runs_dir: tmp.path().join("runs"),
+        worktrees_dir: tmp.path().join("branches"),
+        max_candidates: 9,
+        dry_run: false,
+        html_out: None,
+        prepare_cmd: None,
+    };
+    let reports = garden(&ticket, &opt, &paths, &ctx).unwrap();
+    assert_eq!(reports.len(), 1);
+    let r = &reports[0];
+    assert_eq!(r.base, primary_head.trim());
+    assert_eq!(r.status, "discarded", "{}", r.detail);
+    assert_eq!(r.reviews.len(), 0);
+    assert_eq!(r.steps.len(), 2);
+    assert!(CooldownFile::load(&repo).unwrap().get(&r.candidate.candidate_id, &r.base).is_some());
+    assert!(!ticket.join(".tempest/arch-cooldown.json").exists());
+    assert!(garden(&ticket, &opt, &paths, &ctx).unwrap().is_empty());
+}
+
+#[test]
+fn bad_triage_and_creation_failures_keep_the_queue_and_reports() {
+    for mode in ["invalid first", "cannot create", "stale branch"] {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        fixture(&repo);
+        fs::write(repo.join("a/orphan.ts"), "export const unused=1;").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "two candidates"]);
+        let resolver = PathResolver::default();
+        let paths = Paths::new(t.path().join("state"));
+        let config = AppConfig {
+            claude_path: Some("/usr/bin/true".into()),
+            codex_path: Some("/usr/bin/false".into()),
+            ..Default::default()
+        };
+        let runner = Runner { mode, calls: Default::default() };
+        let ctx =
+            AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+        let mut opt = GardenOptions {
+            runs_dir: t.path().join("runs"),
+            worktrees_dir: t.path().join("trees"),
+            max_candidates: 2,
+            dry_run: true,
+            html_out: None,
+            prepare_cmd: None,
+        };
+        let previews = garden(&repo, &opt, &paths, &ctx).unwrap();
+        assert_eq!(previews.len(), 2);
+        if mode == "stale branch" {
+            let r = &previews[0];
+            git(
+                &repo,
+                &[
+                    "branch",
+                    &format!(
+                        "tempest-gardener/{}-{}-stale",
+                        &r.base[..12],
+                        &r.candidate.candidate_id[..16]
+                    ),
+                ],
+            );
+        }
+        if mode == "cannot create" {
+            fs::write(&opt.worktrees_dir, "file").unwrap();
+        }
+        opt.dry_run = false;
+        let reports = garden(&repo, &opt, &paths, &ctx).unwrap();
+        assert_eq!(reports.len(), 2);
+        let first = &reports[0];
+        for r in &reports {
+            assert!(opt.runs_dir.join(&r.run_id).join("run.json").is_file());
+        }
+        match mode {
+            "invalid first" => {
+                assert_eq!(first.status, "triage_invalid");
+                assert!(first.detail.contains("title"));
+                assert!(reports[1].triage.is_some());
+            }
+            "cannot create" => {
+                assert!(reports.iter().all(|r| r.status == "error" && !r.detail.is_empty()))
+            }
+            _ => {
+                assert!(!matches!(first.status.as_str(), "error" | "capacity"));
+                assert!(!first.steps.is_empty());
+                continue;
+            }
+        }
+        assert!(
+            CooldownFile::load(&repo)
+                .unwrap()
+                .get(&first.candidate.candidate_id, &first.base)
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn triage_snippets_use_committed_blobs_and_retries_and_reports_redact_credentials() {
+    scenario("filtered", "survived", None, 1, 0);
+    scenario("credentials", "discarded", Some(4), 0, 1);
+}
+
+#[test]
+fn abandoned_slots_are_reaped_while_running_and_reviewed_worktrees_are_preserved() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("repo");
+    fixture(&root);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    let mut trees = vec![];
+    for i in 0..3 {
+        let id = uuid::Uuid::new_v4();
+        let branch = format!("tempest-gardener/{}-000000000000000{i}-{id}", &base[..12]);
+        let tree = t.path().join(format!("arch-{id}"));
+        git(&root, &["worktree", "add", "-b", &branch, tree.to_str().unwrap()]);
+        trees.push(tree);
+    }
+    let gitdir = |i: usize| {
+        std::path::PathBuf::from(
+            git(trees[i].as_path(), &["rev-parse", "--absolute-git-dir"]).trim(),
+        )
+    };
+    let owner = fs::File::open(gitdir(1)).unwrap();
+    owner.lock().unwrap();
+    fs::write(gitdir(2).join("tempest-gardener-survivor.json"), "{}").unwrap();
+    let paths = Paths::new(t.path().join("state"));
+    let resolver = PathResolver::default();
+    let config = AppConfig::default();
+    let runner = Runner { mode: "", calls: Default::default() };
+    let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+    let opt = GardenOptions {
+        runs_dir: t.path().join("runs"),
+        worktrees_dir: t.path().join("worktrees"),
+        max_candidates: 0,
+        dry_run: false,
+        html_out: None,
+        prepare_cmd: None,
+    };
+    garden(&root, &opt, &paths, &ctx).unwrap();
+    assert!(!trees[0].exists() && trees[1].is_dir() && trees[2].is_dir());
+    drop(owner);
+    garden(&root, &opt, &paths, &ctx).unwrap();
+    assert!(!trees[1].exists() && trees[2].is_dir());
+}

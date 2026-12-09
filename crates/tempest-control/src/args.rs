@@ -22,12 +22,52 @@ pub enum ReviewStatsAction {
     Clear,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchAction {
+    Survivor {
+        apply: bool,
+        tree: String,
+    },
+    Garden {
+        max_candidates: usize,
+        dry_run: bool,
+        runs_dir: Option<String>,
+        html_out: Option<String>,
+    },
+    Init {
+        deterministic: bool,
+        dry_run: bool,
+        no_freeze: bool,
+        mermaid: Option<String>,
+    },
+    Scan {
+        limit: Option<usize>,
+        witness: bool,
+    },
+    Check {
+        base: Option<String>,
+        require_tight: bool,
+    },
+    Ratchet {
+        freeze: bool,
+    },
+    Move {
+        from: String,
+        to: String,
+        dry_run: bool,
+    },
+}
+
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Help,
     /// The agent-readable manual.
     Skill,
+    Arch {
+        worktree: Option<String>,
+        action: ArchAction,
+    },
     RepoList,
     WorktreeList {
         repo: Option<String>,
@@ -978,6 +1018,130 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             verb.unwrap_or_default()
         )),
 
+        (
+            "arch",
+            Some(
+                verb @ ("garden" | "apply" | "dismiss" | "init" | "scan" | "check" | "ratchet"
+                | "move"),
+            ),
+        ) => {
+            let mut spec = vec![Flag("worktree", None, true), JSON];
+            match verb {
+                "init" => spec.extend([
+                    Flag("deterministic", None, false),
+                    Flag("dry-run", None, false),
+                    Flag("no-freeze", None, false),
+                    Flag("mermaid", None, true),
+                ]),
+                "garden" => spec.extend([
+                    Flag("max-candidates", None, true),
+                    Flag("dry-run", None, false),
+                    Flag("runs-dir", None, true),
+                    Flag("html-out", None, true),
+                ]),
+                "scan" => spec.extend([Flag("limit", None, true), Flag("witness", None, false)]),
+                "check" => {
+                    spec.extend([Flag("base", None, true), Flag("require-tight", None, false)])
+                }
+                "ratchet" => {
+                    spec.extend([Flag("freeze", None, false), Flag("tighten", None, false)])
+                }
+                "apply" | "dismiss" => (),
+                _ => spec.push(Flag("dry-run", None, false)),
+            }
+            let optional_path: Vec<_> = rest
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    if verb == "init"
+                        && arg == "--mermaid"
+                        && rest.get(i + 1).is_none_or(|s| s.starts_with("--"))
+                    {
+                        "--mermaid=".to_owned()
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect();
+            let mut flags = parse_flags(&optional_path, &spec)?;
+            let json = flags.has("json");
+            let action = match verb {
+                "apply" | "dismiss" => {
+                    let [tree] = flags.positionals.as_slice() else {
+                        return fail(format!("Usage: tempest arch {verb} <gardener_worktree>"));
+                    };
+                    ArchAction::Survivor { apply: verb == "apply", tree: tree.clone() }
+                }
+                "init" => {
+                    no_extra(&flags.positionals, json)?;
+                    ArchAction::Init {
+                        deterministic: flags.has("deterministic"),
+                        dry_run: flags.has("dry-run"),
+                        no_freeze: flags.has("no-freeze"),
+                        mermaid: flags.take("mermaid"),
+                    }
+                }
+                "garden" => {
+                    no_extra(&flags.positionals, json)?;
+                    let max_candidates = flags
+                        .take("max-candidates")
+                        .map(|n| n.parse())
+                        .transpose()
+                        .map_err(|_| ArgError {
+                            message: "--max-candidates must be a nonnegative integer".into(),
+                            json,
+                        })?
+                        .unwrap_or(1);
+                    ArchAction::Garden {
+                        max_candidates,
+                        dry_run: flags.has("dry-run"),
+                        runs_dir: flags.take("runs-dir"),
+                        html_out: flags.take("html-out"),
+                    }
+                }
+                "scan" => {
+                    no_extra(&flags.positionals, json)?;
+                    let limit =
+                        flags.take("limit").map(|s| s.parse::<usize>()).transpose().map_err(
+                            |_| ArgError {
+                                message: "--limit must be a nonnegative integer".into(),
+                                json,
+                            },
+                        )?;
+                    ArchAction::Scan { limit, witness: flags.has("witness") }
+                }
+                "check" => {
+                    no_extra(&flags.positionals, json)?;
+                    ArchAction::Check {
+                        base: flags.take("base"),
+                        require_tight: flags.has("require-tight"),
+                    }
+                }
+                "ratchet" => {
+                    no_extra(&flags.positionals, json)?;
+                    let freeze = flags.has("freeze");
+                    if freeze == flags.has("tighten") {
+                        return fail("Choose exactly one of --freeze and --tighten".into());
+                    }
+                    ArchAction::Ratchet { freeze }
+                }
+                _ => {
+                    let [from, to] = flags.positionals.as_slice() else {
+                        return fail("Usage: tempest arch move <from> <to> [--dry-run]".into());
+                    };
+                    ArchAction::Move {
+                        from: from.clone(),
+                        to: to.clone(),
+                        dry_run: flags.has("dry-run"),
+                    }
+                }
+            };
+            done(Command::Arch { worktree: flags.take("worktree"), action }, json)
+        }
+        ("arch", _) => fail(
+            "Expected tempest arch init, check, ratchet, move, scan, garden, apply or dismiss"
+                .into(),
+        ),
         ("review", Some("show")) => {
             let mut flags = parse_flags(rest, &[Flag("all", None, false), JSON])?;
             let json = flags.has("json");
@@ -2154,6 +2318,36 @@ mod tests {
 
     fn error(line: &str) -> String {
         run(line).unwrap_err().message
+    }
+
+    #[test]
+    fn architecture_previews_mermaid_and_scanner_options() {
+        let parsed =
+            run("arch init --mermaid --dry-run --no-freeze --deterministic --json").unwrap();
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.command,
+            Command::Arch {
+                worktree: None,
+                action: ArchAction::Init {
+                    deterministic: true,
+                    dry_run: true,
+                    no_freeze: true,
+                    mermaid: Some(String::new()),
+                },
+            }
+        );
+        assert!(matches!(command("arch init --mermaid map.html"), Command::Arch {
+            action: ArchAction::Init { mermaid:Some(path), .. }, ..
+        } if path=="map.html"));
+        assert_eq!(
+            command("arch scan --worktree repo --witness --limit 3"),
+            Command::Arch {
+                worktree: Some("repo".into()),
+                action: ArchAction::Scan { limit: Some(3), witness: true },
+            }
+        );
+        assert!(error("arch scan --limit -2").contains("--limit"));
     }
 
     #[test]

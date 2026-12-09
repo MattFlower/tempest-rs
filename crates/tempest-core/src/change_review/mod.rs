@@ -16,6 +16,7 @@
 //! Everything here blocks (agent runs take minutes) and touches disk;
 //! callers run it off the main thread. No GPUI.
 
+mod architecture;
 pub mod decide;
 pub mod eval;
 pub mod page;
@@ -607,6 +608,9 @@ fn parse_pairs(raw: &str) -> Result<Vec<(usize, usize)>, String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Finding {
+    /// Set only by the deterministic architecture check. Older reports omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub architecture: bool,
     /// `F1`, `F2`, … in the report's order.
     pub id: String,
     pub tier: Tier,
@@ -842,6 +846,13 @@ fn run_review_inner(
         progress::ProgressTracker::start(paths, review_id.clone(), &tracker_root, invoked_by);
 
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
+    let arch_violations = crate::arch::check::review_diff(
+        &scope.worktree,
+        &scope.base,
+        &paths.root().join("cache"),
+        &git,
+    )
+    .map_err(|e| format!("Architecture check failed: {e}"))?;
     let mut review_snapshot = snapshot::capture_initial_snapshot(&review_id, &scope);
     let agents = choose_reviewers(context, &request.reviewers)?;
     let has_request = request.request.is_some_and(|text| !text.trim().is_empty());
@@ -1082,6 +1093,14 @@ fn run_review_inner(
     }
     let mut findings = decide::decide(&assessed[0], &assessed[1], &pairs, &names);
 
+    let mut deterministic: Vec<_> = arch_violations
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| architecture::finding(v, format!("F{}", findings.len() + i + 1)))
+        .collect();
+    deterministic.append(&mut findings);
+    let mut findings = deterministic;
+
     // What passed the rules is checked against the code, in batches at once.
     let to_check: Vec<&Finding> =
         findings.iter().filter(|finding| finding.tier == Tier::Fix).take(MAX_CHECKED).collect();
@@ -1119,8 +1138,17 @@ fn run_review_inner(
         check_duration_ms = check_started.elapsed().as_millis() as u64;
         check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
         for (id, mut check) in answers.into_iter().flatten().flatten() {
+            let Some(finding) = to_check.iter().find(|f| f.id == id) else { continue };
+            let is_arch = finding.architecture;
             check.quote_found = check.intent != Intent::None
-                && sources.has_quote(&check.source, &check.quote, request.request);
+                && if is_arch {
+                    architecture::verified(worktree, &check.source, &check.quote, request.request)
+                } else {
+                    sources.has_quote(&check.source, &check.quote, request.request)
+                };
+            if is_arch {
+                architecture::pin(&mut check);
+            }
             // Only the later questions may say how the request reads, or
             // how bad it would be to leave.
             check.reading = Reading::One;
@@ -1164,13 +1192,25 @@ fn run_review_inner(
         let unread = answers.iter().filter(|answer| answer.is_err()).count();
         reading_batch_failures = unread;
         for answer in answers.into_iter().flatten().flatten() {
-            let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) else {
+            let Some(finding) =
+                to_read.iter().find(|f| f.id.eq_ignore_ascii_case(answer.key.trim()))
+            else {
+                continue;
+            };
+            let Some(check) = checks.get_mut(&finding.id) else {
                 continue;
             };
             check.reading = answer.reading;
             if answer.reading == Reading::Open {
-                check.passage_found =
-                    sources.has_quote(&answer.source, &answer.quote, request.request);
+                let is_arch = finding.architecture;
+                check.passage_found = if is_arch {
+                    architecture::verified(worktree, &answer.source, &answer.quote, request.request)
+                } else {
+                    sources.has_quote(&answer.source, &answer.quote, request.request)
+                };
+                if is_arch {
+                    architecture::pin(check);
+                }
                 check.passage = answer.quote;
                 check.passage_source = answer.source;
                 check.other_reading = answer.other_reading;

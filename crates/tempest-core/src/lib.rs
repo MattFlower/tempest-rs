@@ -2,6 +2,7 @@
 //! session state. Nothing here depends on the UI toolkit.
 
 pub mod agents;
+pub mod arch;
 pub mod attention;
 pub mod bookmarks;
 pub mod browser;

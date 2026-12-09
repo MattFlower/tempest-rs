@@ -14,7 +14,7 @@ pushed until the user has confirmed the version in Step 1.
 1. Check that you are in the main checkout, not a git worktree: if `git rev-parse --git-dir` and `git rev-parse --git-common-dir` print different paths, stop and tell the user to run the release from the main checkout.
 2. Check that the checkout has a remote to release from: `gh repo view --json nameWithOwner -q .nameWithOwner`. Call what it prints REPO. If there is none, stop and say so.
 3. Check that the checkout is on main, matches `origin/main` and has no changes: `git fetch origin`, then `git status --short` prints nothing and `git rev-parse HEAD` equals `git rev-parse origin/main` (with jj: `jj st` shows an empty working copy on top of `main`, and `main` equals `main@origin`). If not, stop and tell the user what differs. Call that commit SHA.
-4. Check that CI passed on that commit: `gh run list --repo REPO --workflow CI --commit SHA --json databaseId,status,conclusion`. The CI workflow runs on every push to main (tests, `cargo fmt --check`, clippy), so this stands in for building and testing here.
+4. Check that CI passed on that commit: `gh run list --repo REPO --workflow CI --commit SHA --json databaseId,status,conclusion`. The CI workflow runs on every push to main (tests, `cargo fmt --check`, clippy), so this stands in for building and testing here. (It skips lint and test on the `Release X.Y.Z` commits this skill pushes, so the commit before the last release has a full run; the release commit's run shows them as skipped.)
    - **completed, success**: go on.
    - **in progress or queued**: tell the user, watch it with `gh run watch RUN_ID --repo REPO --exit-status`, and go on only if it succeeds.
    - **failure or cancelled**: stop and report it (`gh run view RUN_ID --repo REPO --log-failed`). Do not release a commit whose CI is red.
@@ -46,7 +46,7 @@ The version is in one place: `version` under `[workspace.package]` in the root `
 1. Change it with the Edit tool.
 2. Run `cargo update --workspace` so that `Cargo.lock` takes the new version (it rewrites only the workspace crates' entries and compiles nothing). Check with `git status --short` and `git diff --stat` that only `CHANGELOG.md`, `Cargo.toml`, `Cargo.lock`, and the removed fragments in `changelog.d/` changed, and that the `Cargo.lock` diff is only the workspace crates' version lines.
 
-No local build or test run: Step 1 checked that CI passed on this commit, and the release workflow runs `cargo test --workspace` again and publishes nothing unless it passes.
+No local build or test run: Step 1 checked that CI passed on this commit, and the release workflow runs `cargo test --workspace` again and publishes nothing unless it passes. For the same reason CI skips lint and test on the release commit itself: it recognises a push to main whose first line is exactly `Release VERSION`, so keep that message. Do not add `[skip ci]` to it: the tag push's head commit is the release commit, and GitHub could skip Release Build as well.
 
 ## Step 5: Commit
 

@@ -24,6 +24,16 @@ jobs:
       - name: Test changelog script
         run: python3 -m unittest -v scripts/test_changelog.py
 
+  # Release commits (`Release X.Y.Z`, pushed to main by the /release skill)
+  # only bump versions and fold changelog fragments: CI already passed on the
+  # commit before, and Release Build (started by the v* tag) runs the tests
+  # again. `route` reports `skip=true` for them, which skips lint and test so
+  # they do not take a Mac runner from the release. `changelog` still runs
+  # (it is cheap and checks the fold). This is deliberately not `[skip ci]`
+  # in the commit message: GitHub applies that to every push whose head
+  # commit carries it, and the tag push's head commit is the release commit,
+  # so it could skip Release Build too.
+  #
   # Picks self-hosted Apple Silicon Tart runners for trusted events when
   # `vars.ENABLE_SELF_HOSTED_MACOS == 'true'` and an idle `tempest-macos`
   # runner is online; otherwise falls back automatically to `macos-latest`.
@@ -37,8 +47,25 @@ jobs:
       test_runner: ${{ steps.pick.outputs.test_runner }}
       lint_self_hosted: ${{ steps.pick.outputs.lint_self_hosted }}
       test_self_hosted: ${{ steps.pick.outputs.test_self_hosted }}
+      skip: ${{ steps.release.outputs.skip }}
     steps:
+      - id: release
+        name: Skip release commits
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          SUBJECT=$(printf '%s\n' "$MESSAGE" | head -n 1)
+          if [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ] \
+            && printf '%s\n' "$SUBJECT" | grep -Eq '^Release [0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Release commit ($SUBJECT): CI passed on its parent and Release Build tests it; skipping lint and test."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - id: pick
+        if: steps.release.outputs.skip != 'true'
         env:
           ENABLE_SELF_HOSTED: ${{ vars.ENABLE_SELF_HOSTED_MACOS }}
           FORCE_GITHUB: ${{ inputs.force_github_runners == true }}
@@ -154,6 +181,7 @@ jobs:
 
   lint:
     needs: route
+    if: needs.route.outputs.skip != 'true'
     runs-on: ${{ fromJSON(needs.route.outputs.lint_runner) }}
     env:
       CARGO_INCREMENTAL: "0"
@@ -186,6 +214,7 @@ jobs:
 
   test:
     needs: route
+    if: needs.route.outputs.skip != 'true'
     runs-on: ${{ fromJSON(needs.route.outputs.test_runner) }}
     env:
       CARGO_INCREMENTAL: "0"

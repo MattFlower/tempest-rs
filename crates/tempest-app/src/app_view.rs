@@ -5288,10 +5288,17 @@ impl AppView {
         let bar_pane = pane.id.clone();
         let mut tab_bar = div()
             .id(SharedString::from(format!("tab-bar-{}", pane.id)))
+            .debug_selector({
+                let id = pane.id.clone();
+                move || format!("tab-bar-{id}")
+            })
             .h(px(28.))
             .flex_none()
             .flex()
             .items_center()
+            // Tabs shrink to share the bar rather than run off its end.
+            .min_w_0()
+            .overflow_hidden()
             .bg(theme::base())
             .border_b_1()
             .border_color(theme::surface0())
@@ -5316,6 +5323,12 @@ impl AppView {
                     })
                     .group("tab")
                     .h_full()
+                    // A tab shrinks when the bar is full, its label giving
+                    // way first; the one in front keeps room for its close
+                    // button, the others for their icon.
+                    .flex_shrink(1.)
+                    .min_w(px(if selected { 64. } else { 40. }))
+                    .overflow_hidden()
                     .px_3()
                     .flex()
                     .items_center()
@@ -5338,13 +5351,23 @@ impl AppView {
                         )
                     })
                     .hover(|style| style.text_color(theme::text()))
-                    .child(Icon::new(chrome::tab_icon(tab.kind)).with_size(px(13.)).text_color(
-                        match (selected, on_dark) {
-                            (true, true) => theme::on_terminal(true),
-                            (true, false) => theme::subtext(),
-                            (false, _) => theme::overlay(),
-                        },
-                    ))
+                    .tooltip({
+                        let label = tab.label.clone();
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                .build(window, cx)
+                        }
+                    })
+                    .child(
+                        Icon::new(chrome::tab_icon(tab.kind))
+                            .with_size(px(13.))
+                            .flex_none()
+                            .text_color(match (selected, on_dark) {
+                                (true, true) => theme::on_terminal(true),
+                                (true, false) => theme::subtext(),
+                                (false, _) => theme::overlay(),
+                            }),
+                    )
                     .on_mouse_down(MouseButton::Left, {
                         let candidate = DraggedTab {
                             pane_id: pane.id.clone(),
@@ -5418,9 +5441,9 @@ impl AppView {
                             .editors
                             .get(&tab.id)
                             .filter(|editor| editor.read(cx).is_dirty())
-                            .map(|_| div().text_color(theme::subtext()).child("●")),
+                            .map(|_| div().flex_none().text_color(theme::subtext()).child("●")),
                     )
-                    .child(tab.label.clone())
+                    .child(div().min_w_0().flex_shrink(1.).truncate().child(tab.label.clone()))
                     // What the file has gained and lost since the last commit.
                     .children(
                         self.core
@@ -5432,6 +5455,7 @@ impl AppView {
                             .map(|(added, removed)| {
                                 div()
                                     .flex()
+                                    .flex_none()
                                     .gap_1()
                                     .text_size(px(10.))
                                     .child(
@@ -5453,7 +5477,7 @@ impl AppView {
                                     ProgressState::Indeterminate => ("…".to_owned(), theme::blue()),
                                     _ => (format!("{value}%"), theme::blue()),
                                 };
-                                div().text_size(px(10.)).text_color(color).child(text)
+                                div().flex_none().text_size(px(10.)).text_color(color).child(text)
                             }),
                     )
                     .children(self.core.read(cx).browsers.get(&tab.id).and_then(|view| {
@@ -5461,6 +5485,7 @@ impl AppView {
                         match view.control_state() {
                             tempest_core::browser::control::ControlState::AgentDriving(_) => Some(
                                 div()
+                                    .flex_none()
                                     .px_1()
                                     .rounded_sm()
                                     .bg(theme::mauve().opacity(0.22))
@@ -5473,6 +5498,7 @@ impl AppView {
                                 ..
                             } => Some(
                                 div()
+                                    .flex_none()
                                     .px_1()
                                     .rounded_sm()
                                     .bg(theme::yellow().opacity(0.22))
@@ -5485,6 +5511,7 @@ impl AppView {
                                 ..
                             } => Some(
                                 div()
+                                    .flex_none()
                                     .px_1()
                                     .rounded_sm()
                                     .bg(theme::surface1())
@@ -5499,6 +5526,7 @@ impl AppView {
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
                             .size(px(16.))
+                            .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -6445,6 +6473,36 @@ mod tests {
         cx.simulate_mouse_up(place, MouseButton::Right, gpui_kit::Modifiers::default());
         cx.run_until_parked();
         terminal.read_with(cx, |terminal, _| assert!(terminal.menu_is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn tabs_shrink_to_fit_the_bar(cx: &mut TestAppContext) {
+        // However many tabs are open, each one stays within the bar
+        // rather than running off its right end.
+        let (_scratch, view, cx) = app_on_repo(cx);
+        cx.run_until_parked();
+        let (pane_id, tab_ids) = view.update_in(cx, |app, window, cx| {
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
+            for index in 0..30 {
+                let label = format!("A tab with a rather long name, number {index}");
+                app.add_tab(&pane_id, PaneTab::new(PaneTabKind::KeymapHelp, label), window, cx);
+            }
+            let tabs = app.current_pane(cx).unwrap().tabs.iter().map(|tab| tab.id.clone());
+            (pane_id, tabs.collect::<Vec<_>>())
+        });
+        cx.run_until_parked();
+        let bar =
+            cx.debug_bounds(format!("tab-bar-{pane_id}").leak()).expect("the tab bar is drawn");
+        let mut previous_right = bar.left();
+        for id in &tab_ids {
+            let tab = cx.debug_bounds(format!("tab-{id}").leak()).expect("each tab is drawn");
+            assert!(tab.left() >= previous_right, "tabs do not overlap");
+            assert!(tab.right() <= bar.right(), "tab {id} runs past the bar: {tab:?} {bar:?}");
+            assert!(tab.size.width >= px(40.), "a tab keeps room for its icon");
+            previous_right = tab.right();
+        }
+        // There is still room after them for the New Tab button.
+        assert!(previous_right + px(20.) <= bar.right(), "{previous_right:?} {bar:?}");
     }
 
     #[gpui_kit::test]

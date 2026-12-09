@@ -18,7 +18,7 @@ pub(crate) use tempest_panels::{
     change_review_view, console_log_view, fan_out_view, palette, scheduled_work_view,
     session_manager_view, session_panel, worktree_manager_view,
 };
-pub(crate) use tempest_pr_review::pr_review_view;
+pub(crate) use tempest_pr_review::{pr_review_view, pr_triage_view};
 pub(crate) use tempest_ui::{
     ai_context_view, assets, diff_comments_ui, history_view, lsp, native, theme,
 };

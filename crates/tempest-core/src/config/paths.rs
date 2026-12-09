@@ -148,6 +148,8 @@ paths! {
     review_sessions_file => "review-sessions.json";
     /// Cached verified PR understanding guides keyed by commit range.
     review_cache_dir => "review-cache";
+    /// Cached PR Triage classifications keyed by commit and triage setup hash.
+    pr_triage_cache_dir => "pr-triage-cache";
     /// Local-only opt-in statistics for PR Review and Change Review.
     review_telemetry_file => "review-telemetry.jsonl";
     /// Redacted review-statistics bundles exported for sharing or Tempest sessions.

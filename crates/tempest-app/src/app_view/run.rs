@@ -1489,6 +1489,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         // Always dismiss covering overlays (Worktree Manager / Compare Agent Runs / Scheduled Work / menus)
         // even when we skip `select_worktree` to keep an elected detached window detached.
         self.managing = None;

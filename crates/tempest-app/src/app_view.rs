@@ -40,6 +40,7 @@ mod phone;
 mod port_forwards;
 mod pr;
 mod pr_monitor;
+mod pr_triage;
 mod pr_watch;
 mod run;
 mod scheduled_work;
@@ -67,9 +68,10 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, DisplayId, DragMoveEvent,
-    Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, Render, SharedString, Task, Window, WindowBounds,
-    WindowOptions, anchored, canvas, deferred, div, point, prelude::*, px, relative, size,
+    Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Point, Render, SharedString, Task, Window,
+    WindowBounds, WindowOptions, anchored, canvas, deferred, div, point, prelude::*, px, relative,
+    size,
 };
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome};
 use tempest_core::config::{PathResolver, Paths, WorktreeOrder};
@@ -116,6 +118,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "scheduled-work",
     "claude-cloud",
     "change-review.open",
+    "pr-triage",
     "help.keymap",
     "history",
     "new-browser",
@@ -187,6 +190,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "scheduled-work",
     "claude-cloud",
     "change-review.open",
+    "pr-triage",
     "change-review.run",
     "change-review.show-last",
     "open-with-neovim",
@@ -228,6 +232,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "check-for-updates",
     "about",
     "dashboard-view",
+    "pr-triage",
     "terminal-view",
     "open-plan",
     "open-user-claude-settings",
@@ -530,6 +535,12 @@ pub struct AppView {
     pr_review_open: bool,
     /// Whether PR Review was showing at the last paint.
     pr_review_shown: bool,
+    /// The PR Triage view, made the first time it is shown.
+    pr_triage: Option<Entity<crate::pr_triage_view::PrTriageView>>,
+    /// Whether PR Triage covers the window.
+    pr_triage_open: bool,
+    /// Whether PR Triage was showing at the last paint.
+    pr_triage_shown: bool,
     /// The Session panel, once it has been shown, and whether it is showing.
     session_panel: Option<Entity<crate::session_panel::SessionPanel>>,
     session_panel_visible: bool,
@@ -572,6 +583,7 @@ pub struct AppView {
     session_panel_tabs: HashMap<String, String>,
     /// A pull request PR Review is to show the changes of when it next comes up.
     pending_review: Option<(String, String, u64)>,
+    pending_review_summary: Option<(String, String, u64)>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The menu open on a file or folder, if any.
@@ -783,6 +795,9 @@ impl AppView {
             pr_review: None,
             pr_review_open: false,
             pr_review_shown: false,
+            pr_triage: None,
+            pr_triage_open: false,
+            pr_triage_shown: false,
             session_panel: None,
             session_panel_visible,
             run_pane_drag: None,
@@ -805,6 +820,7 @@ impl AppView {
             recording_key: None,
             session_panel_tabs: HashMap::new(),
             pending_review: None,
+            pending_review_summary: None,
             sidebar_mode: SidebarMode::Worktrees,
             file_menu: None,
             focus_request: None,
@@ -1397,6 +1413,7 @@ impl AppView {
             // PR Review, Worktree Manager, Compare Agent Runs and Scheduled
             // Work cover every pane, the Git view the worktree's.
             _ if self.pr_review_open
+                || self.pr_triage_open
                 || self.managing.is_some()
                 || self.fan_out_view.is_some()
                 || self.scheduled_work.is_some()
@@ -1453,6 +1470,14 @@ impl AppView {
         {
             return;
         }
+        if self.pr_triage_open {
+            if let Some(view) = &self.pr_triage {
+                view.focus_handle(cx).focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
+            return;
+        }
         // Nothing behind a manager or Compare Agent Runs may take the keys.
         if self.managing.is_some() || self.fan_out_view.is_some() {
             self.focus.focus(window, cx);
@@ -1499,6 +1524,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         if let Some(wt) = self.selected.clone() {
             self.vcs_mode.remove(&wt);
             if self.maximized_panes.get(&wt).is_some_and(|max| max != pane_id) {
@@ -1855,6 +1881,7 @@ impl AppView {
             || self.palette.is_some()
             || self.find.is_some()
             || self.pr_review_open
+            || self.pr_triage_open
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
@@ -1889,6 +1916,7 @@ impl AppView {
             || self.palette.is_some()
             || self.find.is_some()
             || self.pr_review_open
+            || self.pr_triage_open
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
@@ -1999,6 +2027,25 @@ impl AppView {
                 _ => {}
             }
         }
+        if self.pr_triage_open {
+            match command_id {
+                "close-tab" => {
+                    self.set_pr_triage_open(false, window, cx);
+                    return;
+                }
+                "vcs.refresh" => {
+                    if let Some(view) = self.pr_triage.clone() {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let was_triaging = self.pr_triage_open && !pr_triage::keeps_pr_triage(command_id);
+        if was_triaging {
+            self.set_pr_triage_open(false, window, cx);
+        }
         // What a command shows in the worktree's place would be hidden
         // behind the Worktree or Session Manager, Compare Agent Runs, Scheduled Work, Claude Cloud, or Change Reviews.
         let was_managing = (!worktree_manager::keeps_worktree_manager(command_id)
@@ -2035,7 +2082,8 @@ impl AppView {
             // Out of PR Review or the Worktree Manager into a panel it was
             // hiding: that is the panel asked for, so it stays.
             "session-panel.toggle"
-                if (was_managing || was_reviewing) && self.session_panel_visible =>
+                if (was_managing || was_reviewing || was_triaging)
+                    && self.session_panel_visible =>
             {
                 cx.notify()
             }
@@ -2139,7 +2187,7 @@ impl AppView {
                 }
             }
             "run-pane.toggle"
-                if (was_managing || was_reviewing)
+                if (was_managing || was_reviewing || was_triaging)
                     && self
                         .selected
                         .as_ref()
@@ -2155,7 +2203,7 @@ impl AppView {
             // Out of PR Review or the Worktree Manager into a VCS view
             // it was hiding: that is the view asked for, so it stays.
             "vcs-view"
-                if (was_managing || was_reviewing)
+                if (was_managing || was_reviewing || was_triaging)
                     && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) =>
             {
                 cx.notify()
@@ -2253,8 +2301,10 @@ impl AppView {
                 let showing = self.sidebar_visible
                     && self.sidebar_mode == SidebarMode::Attention
                     && !self.pr_review_open
+                    && !was_triaging
                     && !was_managing;
                 self.set_pr_review_open(false, window, cx);
+                self.set_pr_triage_open(false, window, cx);
                 self.sidebar_mode =
                     if showing { SidebarMode::Worktrees } else { SidebarMode::Attention };
                 self.sidebar_visible = true;
@@ -2262,11 +2312,14 @@ impl AppView {
             }
             "sidebar.files" => {
                 self.set_pr_review_open(false, window, cx);
+                self.set_pr_triage_open(false, window, cx);
                 self.sidebar_mode = SidebarMode::Files;
                 self.sidebar_visible = true;
                 self.show_files(cx);
             }
-            "toggle-sidebar" if was_managing && self.sidebar_visible => cx.notify(),
+            "toggle-sidebar" if (was_managing || was_triaging) && self.sidebar_visible => {
+                cx.notify()
+            }
             "toggle-sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
                 self.sync_window_record(cx);
@@ -2284,9 +2337,11 @@ impl AppView {
                 let open = !self.pr_review_open;
                 self.set_pr_review_open(open, window, cx)
             }
-            // Back from PR Review or the Git or jj view to the worktree's tabs.
+            "pr-triage" => self.toggle_pr_triage(window, cx),
+            // Back from PR Review, PR Triage, or the Git or jj view to the worktree's tabs.
             "terminal-view" => {
                 self.set_pr_review_open(false, window, cx);
+                self.set_pr_triage_open(false, window, cx);
                 if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
                     self.toggle_vcs_view(window, cx);
                 }
@@ -3128,6 +3183,7 @@ impl AppView {
         }
         // A file is opened to be seen.
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -3528,6 +3584,7 @@ impl AppView {
         };
 
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -5174,6 +5231,9 @@ impl AppView {
         if self.pr_review_open {
             self.set_pr_review_open(false, window, cx);
         }
+        if self.pr_triage_open {
+            self.set_pr_triage_open(false, window, cx);
+        }
         self.vcs_mode.remove(worktree_path);
         self.open_in_browser_tab(url, window, cx);
     }
@@ -6490,6 +6550,7 @@ impl Render for AppView {
         self.sync_session_panel(window, cx);
         self.ensure_scripts(cx);
         self.sync_pr_review(window, cx);
+        self.sync_pr_triage(window, cx);
         self.sync_worktree_manager(cx);
         self.sync_fan_out_view(cx);
         self.sync_scheduled_work(cx);
@@ -6562,8 +6623,10 @@ impl Render for AppView {
         });
 
         let review = self.pr_review.clone().filter(|_| self.pr_review_open);
+        let triage = self.pr_triage.clone().filter(|_| self.pr_triage_open);
         let covering = review
             .map(IntoElement::into_any_element)
+            .or_else(|| triage.map(IntoElement::into_any_element))
             .or_else(|| self.managing.as_ref().map(worktree_manager::Managing::element))
             .or_else(|| self.fan_out_view.clone().map(IntoElement::into_any_element))
             .or_else(|| self.scheduled_work.clone().map(IntoElement::into_any_element))

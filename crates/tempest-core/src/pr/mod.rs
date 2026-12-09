@@ -15,6 +15,7 @@ pub mod review_sessions;
 pub mod review_state;
 pub mod signals;
 pub mod socket_server;
+pub mod triage;
 pub mod understanding;
 pub mod unified_diff;
 pub mod watch;

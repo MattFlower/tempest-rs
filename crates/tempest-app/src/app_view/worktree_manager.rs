@@ -56,6 +56,7 @@ impl AppView {
     /// covers the sidebar, the worktree, the Session panel and the Run pane.
     pub(super) fn is_window_covered(&self) -> bool {
         self.pr_review_open
+            || self.pr_triage_open
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
@@ -113,6 +114,7 @@ impl AppView {
         if self.worktree_manager_view().is_some() {
             return;
         }
+        self.pr_triage_open = false;
         self.fan_out_view = None;
         self.scheduled_work = None;
         self.claude_cloud = None;

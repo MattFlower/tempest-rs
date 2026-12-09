@@ -27,6 +27,7 @@ impl AppView {
             return;
         }
         // Other full-window overlays cover the same place: one at a time.
+        self.pr_triage_open = false;
         self.fan_out_view = None;
         self.scheduled_work = None;
         self.claude_cloud = None;

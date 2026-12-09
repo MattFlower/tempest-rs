@@ -139,6 +139,8 @@ pub const COMMANDS: &[Command] = &[
     command("notifications.toggle-silence", "Toggle Silence All Notifications", App, None, false),
     // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
     command("dashboard-view", "Toggle PR Review View", View, Some("cmd+4"), false),
+    // Not in tempest2: triage incoming PRs into straightforward vs needs human review.
+    command("pr-triage", "PR Triage", View, None, false),
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("vcs.add-comment", "Add Diff Comment", View, Some("cmd+alt+c"), false),

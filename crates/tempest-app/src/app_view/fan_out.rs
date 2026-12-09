@@ -1051,6 +1051,7 @@ impl AppView {
         };
         // Putting other window-covering overlays away first.
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.scheduled_work = None;
         self.claude_cloud = None;

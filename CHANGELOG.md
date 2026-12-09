@@ -13,6 +13,14 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.43.0] - 2026-12-08
+
+### Added
+
+- **Architecture checks and the Gardener.** `tempest arch check` reports new dependency violations and cycles in Rust, TypeScript, and JavaScript projects. Record existing exceptions with `tempest arch ratchet --freeze` and remove resolved ones with `--tighten`. `tempest arch init` proposes an architecture policy from source imports and Git history (preview it with `--deterministic --dry-run`, or export a dependency diagram with `--mermaid`). `tempest arch scan` lists potential dead code, frequently changed files with legacy dependency violations, and files in different modules that repeatedly change together. `tempest arch move` moves a source file and updates its imports, preserving incoming Rust includes, telling apart TypeScript files with the same name, and checking package entrypoints first. Use `--dry-run` to preview the affected files. `tempest arch garden` refactors a ranked candidate in a separate worktree, starting from a clean copy of trunk even when run from a feature worktree, and opens a review page for changes that survive. The page shows the structural improvement, the remaining **Ask first** notes, and verified moves folded below the semantic diff. Its commands apply the change and the tightened ratchet, or dismiss the candidate until its files change. Change Review now reports new architecture violations under **Fix**, and a verified quotation showing the requested wiring moves a finding to **Ask first**.
+- **Pop-out Console Log window.** Choose **View → Console Log** (or run **Console Log** from the Command Palette) to open a separate window showing errors and output captured from Tempest since launch, even in released app builds where terminal output is not visible. Filter by stream (**All**, **Errors**, **Output**) or search text, toggle **Follow** to keep up with incoming lines, copy a selected line or all visible lines, or clear the log.
+- **Notification silence toggle in the title bar.** A bell button in the upper-right corner of the title bar lets you silence or restore all notifications with one click, matching Tempest 2. The icon reflects the current state (blue bell when notifications are enabled, muted bell when turned off in settings, and crossed-out bell when silenced), and right-clicking it opens **Settings → Notifications**.
+
 ## [0.42.2] - 2026-12-08
 
 ### Fixed

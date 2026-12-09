@@ -73,7 +73,7 @@ pub(super) struct GuideBuild {
     /// Human-readable live status while a guide build is in flight.
     pub progress: Option<String>,
     /// True during a fresh build until the orientation brief pass finishes, so
-    /// Summary does not render a placeholder orientation if chapters arrive first.
+    /// the Guide tab does not appear with a placeholder orientation if chapters arrive first.
     pub brief_building: bool,
     /// True during a fresh build while the post-pass (critique & quiz) is still
     /// finishing in the background.
@@ -575,6 +575,14 @@ impl PrReviewView {
         self.selected.as_ref().and_then(|pr| self.workbench.guide_build(pr))
     }
 
+    /// Whether the dedicated Guide tab should be shown for the selected PR:
+    /// a guide has been generated (and, on a fresh streaming build, its
+    /// orientation brief pass has finished).
+    pub(super) fn has_guide_page(&self) -> bool {
+        self.workbench.loaded_guide().is_some()
+            && !self.active_guide_build().is_some_and(|b| b.brief_building)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_guide_build(
         &mut self,
@@ -679,7 +687,10 @@ impl PrReviewView {
                         self.show_toast(error, true, cx);
                     } else {
                         self.workbench.guide_errors.insert(key, error.clone());
-                        if self.page != Page::Summary {
+                        if self.page == Page::Guide {
+                            self.page = Page::Overview;
+                        }
+                        if self.page != Page::Overview {
                             self.show_toast(
                                 format!("The guide could not be built: {error}"),
                                 true,
@@ -1067,7 +1078,7 @@ impl PrReviewView {
     }
 
     /// Read the newest guide kept for the chosen pull request, so the
-    /// Summary shows its brief before the diff is fetched.
+    /// Guide tab is ready before the diff is fetched.
     pub(super) fn load_cached_guide(&mut self, cx: &mut Context<Self>) {
         let (Some(paths), Some((owner, repo, number))) =
             (self.paths.clone(), self.selected.clone())
@@ -2511,8 +2522,15 @@ impl PrReviewView {
             .into_any_element()
     }
 
-    /// The orientation brief (or why there is none) for the Summary page.
-    pub(super) fn render_guide_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Transient build progress or failure card shown on the Overview page
+    /// before a guide exists (once a guide exists, the Guide tab takes over).
+    pub(super) fn render_guide_status_for_overview(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.has_guide_page() {
+            return None;
+        }
         let active_build = self.active_guide_build();
         match &self.workbench.guide {
             Some(Ok(_)) if active_build.as_ref().is_some_and(|b| b.brief_building) => {
@@ -2538,104 +2556,6 @@ impl PrReviewView {
                         }))
                         .into_any_element(),
                 )
-            }
-            Some(Ok(guide)) => {
-                let view = cx.weak_entity();
-                let callbacks = BriefCallbacks {
-                    on_set_depth: Rc::new({
-                        let view = view.clone();
-                        move |depth, _, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.workbench.brief_depth = depth;
-                                cx.notify();
-                            });
-                        }
-                    }),
-                    on_jump_file: self.jump_callback(),
-                    on_update_interdiff: Rc::new({
-                        let view = view.clone();
-                        move |_, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| this.update_guide_interdiff(cx));
-                        }
-                    }),
-                    on_rebuild: Rc::new({
-                        let view = view.clone();
-                        move |_, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| this.build_guide(cx));
-                        }
-                    }),
-                    on_rate: Rc::new({
-                        let view = view.clone();
-                        move |kind, helpful, _, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| this.rate_block(kind, helpful, cx));
-                        }
-                    }),
-                    on_toggle_diagram_expand: Rc::new({
-                        let view = view.clone();
-                        move |_, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.workbench.diagram_expanded = !this.workbench.diagram_expanded;
-                                cx.notify();
-                            });
-                        }
-                    }),
-                    on_set_diagram_zoom: Rc::new({
-                        let view = view.clone();
-                        move |zoom, _, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.workbench.diagram_zoom = zoom;
-                                cx.notify();
-                            });
-                        }
-                    }),
-                    on_open_diagram: Rc::new(move |title, diagram, _, cx: &mut App| {
-                        let _ = view.update(cx, |_, cx| {
-                            cx.emit(PrReviewEvent::OpenMermaid { title, diagram })
-                        });
-                    }),
-                };
-                let mostly_familiar = self.familiarity.as_ref().is_some_and(|fam| {
-                    !fam.by_path.is_empty() && fam.unfamiliar_count * 2 < fam.by_path.len()
-                });
-                let brief = guide_ui::render_orientation_brief(
-                    guide,
-                    &self.current_head_oid(),
-                    self.workbench.brief_depth,
-                    mostly_familiar,
-                    DiagramViewState {
-                        render: &self.workbench.diagram_render,
-                        expanded: self.workbench.diagram_expanded,
-                        zoom: self.workbench.diagram_zoom,
-                        scroll: &self.workbench.diagram_scroll,
-                    },
-                    &callbacks,
-                );
-                if let Some(status) = active_build.as_ref().and_then(|b| b.progress.as_deref()) {
-                    Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("review-guide-building-status")
-                                    .debug_selector(|| "review-guide-building-status".to_owned())
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(theme::blue().opacity(0.35))
-                                    .bg(theme::blue().opacity(0.08))
-                                    .px_3()
-                                    .py_1p5()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::subtext1())
-                                    .child(status.to_owned()),
-                            )
-                            .child(brief)
-                            .into_any_element(),
-                    )
-                } else {
-                    Some(brief)
-                }
             }
             Some(Err(error)) => Some(
                 div()
@@ -2682,7 +2602,112 @@ impl PrReviewView {
                     }))
                     .into_any_element(),
             ),
-            None => None,
+            _ => None,
+        }
+    }
+
+    /// The generated orientation brief (plus live status when rebuilding or
+    /// finishing remaining passes) for the Guide tab.
+    pub(super) fn render_guide_page_content(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.has_guide_page() {
+            return None;
+        }
+        let guide = self.workbench.loaded_guide()?;
+        let active_build = self.active_guide_build();
+        let view = cx.weak_entity();
+        let callbacks = BriefCallbacks {
+            on_set_depth: Rc::new({
+                let view = view.clone();
+                move |depth, _, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.workbench.brief_depth = depth;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_jump_file: self.jump_callback(),
+            on_update_interdiff: Rc::new({
+                let view = view.clone();
+                move |_, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| this.update_guide_interdiff(cx));
+                }
+            }),
+            on_rebuild: Rc::new({
+                let view = view.clone();
+                move |_, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| this.build_guide(cx));
+                }
+            }),
+            on_rate: Rc::new({
+                let view = view.clone();
+                move |kind, helpful, _, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| this.rate_block(kind, helpful, cx));
+                }
+            }),
+            on_toggle_diagram_expand: Rc::new({
+                let view = view.clone();
+                move |_, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.workbench.diagram_expanded = !this.workbench.diagram_expanded;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_set_diagram_zoom: Rc::new({
+                let view = view.clone();
+                move |zoom, _, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.workbench.diagram_zoom = zoom;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_open_diagram: Rc::new(move |title, diagram, _, cx: &mut App| {
+                let _ =
+                    view.update(cx, |_, cx| cx.emit(PrReviewEvent::OpenMermaid { title, diagram }));
+            }),
+        };
+        let mostly_familiar = self.familiarity.as_ref().is_some_and(|fam| {
+            !fam.by_path.is_empty() && fam.unfamiliar_count * 2 < fam.by_path.len()
+        });
+        let brief = guide_ui::render_orientation_brief(
+            guide,
+            &self.current_head_oid(),
+            self.workbench.brief_depth,
+            mostly_familiar,
+            DiagramViewState {
+                render: &self.workbench.diagram_render,
+                expanded: self.workbench.diagram_expanded,
+                zoom: self.workbench.diagram_zoom,
+                scroll: &self.workbench.diagram_scroll,
+            },
+            &callbacks,
+        );
+        if let Some(status) = active_build.as_ref().and_then(|b| b.progress.as_deref()) {
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("review-guide-building-status")
+                            .debug_selector(|| "review-guide-building-status".to_owned())
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::blue().opacity(0.35))
+                            .bg(theme::blue().opacity(0.08))
+                            .px_3()
+                            .py_1p5()
+                            .text_size(px(11.5))
+                            .text_color(theme::subtext1())
+                            .child(status.to_owned()),
+                    )
+                    .child(brief)
+                    .into_any_element(),
+            )
+        } else {
+            Some(brief)
         }
     }
 

@@ -1,6 +1,6 @@
 //! PR Review: the pull requests waiting on the user across GitHub, and
-//! for the one that is chosen its summary, its changes, and the means to
-//! review, merge or hand it on.
+//! for the one that is chosen its overview, its guide, its changes, and the
+//! means to review, merge or hand it on.
 //!
 //! Everything that asks GitHub runs `gh` on a background executor.
 
@@ -191,7 +191,8 @@ pub enum PrReviewEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Summary,
+    Overview,
+    Guide,
     Changes,
 }
 
@@ -316,7 +317,8 @@ pub struct PrReviewView {
     page: Page,
     diff: Option<Result<ShownDiff, String>>,
     threads: Option<Result<Rc<Vec<ReviewThread>>, String>>,
-    summary_scroll: ScrollHandle,
+    overview_scroll: ScrollHandle,
+    guide_scroll: ScrollHandle,
     orphaned_scroll: ScrollHandle,
     diff_list: ListState,
     comment: Entity<TextareaState>,
@@ -413,7 +415,7 @@ pub struct PrReviewView {
     /// Compact bar for jotting beta notes & copying a redacted debrief from a work machine.
     feedback_open: bool,
     feedback_note: Entity<InputState>,
-    /// Slide-down review bar in the PR header (accessible from both Summary and Changes).
+    /// Slide-down review bar in the PR header (accessible from Overview, Guide, and Changes).
     review_bar_open: bool,
     /// Slide-down checks panel triggered by clicking the header checks triage pill.
     checks_bar_open: bool,
@@ -672,10 +674,11 @@ impl PrReviewView {
             filter,
             selected: None,
             detail: None,
-            page: Page::Summary,
+            page: Page::Overview,
             diff: None,
             threads: None,
-            summary_scroll: ScrollHandle::new(),
+            overview_scroll: ScrollHandle::new(),
+            guide_scroll: ScrollHandle::new(),
             orphaned_scroll: ScrollHandle::new(),
             diff_list: ListState::new(0, ListAlignment::Top, px(600.)),
             comment,
@@ -1034,10 +1037,11 @@ impl PrReviewView {
         self.checks.reset();
         self.thread_cache = None;
         self.expanded_resolved = Rc::default();
-        self.summary_scroll.set_offset(point(px(0.), px(0.)));
+        self.overview_scroll.set_offset(point(px(0.), px(0.)));
+        self.guide_scroll.set_offset(point(px(0.), px(0.)));
         self.orphaned_scroll.set_offset(point(px(0.), px(0.)));
         self.diff_list.reset(0);
-        self.page = Page::Summary;
+        self.page = Page::Overview;
         self.file_filter = FileFilter::All;
         self.category_filter = None;
         self.show_mechanical = false;
@@ -1097,7 +1101,7 @@ impl PrReviewView {
         self.checks.reset();
         self.thread_cache = None;
         self.diff_list.reset(0);
-        self.page = Page::Summary;
+        self.page = Page::Overview;
         self.request += 1;
         self.diff_request += 1;
         self.threads_request += 1;
@@ -1314,6 +1318,8 @@ impl PrReviewView {
     }
 
     fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        let page =
+            if page == Page::Guide && !self.has_guide_page() { Page::Overview } else { page };
         if self.page == Page::Changes && page != Page::Changes {
             self.flush_dwell(cx);
         }
@@ -3546,9 +3552,13 @@ impl PrReviewView {
     }
 
     fn scroll_active_page(&mut self, delta_y: f32, cx: &mut Context<Self>) {
-        match self.page {
-            Page::Summary => {
-                scroll_handle_by(&self.summary_scroll, delta_y);
+        match self.active_page() {
+            Page::Overview => {
+                scroll_handle_by(&self.overview_scroll, delta_y);
+                cx.notify();
+            }
+            Page::Guide => {
+                scroll_handle_by(&self.guide_scroll, delta_y);
                 cx.notify();
             }
             Page::Changes if self.showing_orphaned => {
@@ -3565,8 +3575,9 @@ impl PrReviewView {
     }
 
     fn scroll_active_page_by_viewport(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let viewport = match self.page {
-            Page::Summary => f32::from(self.summary_scroll.bounds().size.height),
+        let viewport = match self.active_page() {
+            Page::Overview => f32::from(self.overview_scroll.bounds().size.height),
+            Page::Guide => f32::from(self.guide_scroll.bounds().size.height),
             Page::Changes if self.showing_orphaned => {
                 f32::from(self.orphaned_scroll.bounds().size.height)
             }
@@ -3577,9 +3588,13 @@ impl PrReviewView {
     }
 
     fn scroll_active_page_to_edge(&mut self, bottom: bool, cx: &mut Context<Self>) {
-        match self.page {
-            Page::Summary => {
-                scroll_handle_to_edge(&self.summary_scroll, bottom);
+        match self.active_page() {
+            Page::Overview => {
+                scroll_handle_to_edge(&self.overview_scroll, bottom);
+                cx.notify();
+            }
+            Page::Guide => {
+                scroll_handle_to_edge(&self.guide_scroll, bottom);
                 cx.notify();
             }
             Page::Changes if self.showing_orphaned => {
@@ -4101,7 +4116,7 @@ impl PrReviewView {
                 if still_selected {
                     this.load_detail(cx);
                     // A merge or a push changes what the diff is. Invalidate any
-                    // in-flight `load_diff` even when we stay on Summary, so an older
+                    // in-flight `load_diff` even when we stay on Overview, so an older
                     // diff/state load cannot land after this action completed.
                     this.diff_request += 1;
                     this.diff = None;
@@ -4606,13 +4621,34 @@ impl PrReviewView {
             .into_any_element()
     }
 
-    fn render_summary(&self, detail: &Detail, cx: &mut Context<Self>) -> AnyElement {
+    fn active_page(&self) -> Page {
+        if self.page == Page::Guide && !self.has_guide_page() { Page::Overview } else { self.page }
+    }
+
+    fn render_guide(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = div().w_full().flex().flex_col().gap_3().p_4();
+        if let Some(guide) = self.render_guide_page_content(cx) {
+            body = body.child(guide);
+        }
+        div()
+            .id("review-guide")
+            .debug_selector(|| "review-guide".to_owned())
+            .track_scroll(&self.guide_scroll)
+            .size_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_overview(&self, detail: &Detail, cx: &mut Context<Self>) -> AnyElement {
         let open = matches!(detail.state, DetailState::Open | DetailState::Draft);
         let mut body = div().w_full().flex().flex_col().gap_3().p_4();
 
-        // The guide's orientation brief comes first: it is what to read before the diff.
-        if let Some(brief) = self.render_guide_summary(cx) {
-            body = body.child(brief);
+        // While a first guide build is in flight or failed, show its status here
+        // until the Guide tab is available.
+        if let Some(status) = self.render_guide_status_for_overview(cx) {
+            body = body.child(status);
         }
 
         // Where it is checked out here.
@@ -4721,13 +4757,13 @@ impl PrReviewView {
         }
 
         // Review-reply monitor (for the user's own checked-out pull requests).
-        if let Some(monitor_el) = self.render_summary_monitor(detail, cx) {
+        if let Some(monitor_el) = self.render_overview_monitor(detail, cx) {
             body = body.child(monitor_el);
         }
 
         // Deterministic comprehension signals (zero LLM): logic line delta,
         // local familiarity / "Who to ask", and capped sensitive-surface cues.
-        if let Some(signals_card) = self.render_summary_signals(cx) {
+        if let Some(signals_card) = self.render_overview_signals(cx) {
             body = body.child(signals_card);
         }
 
@@ -4809,8 +4845,8 @@ impl PrReviewView {
                 let key = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, check);
                 let check_for_click = check.clone();
                 let mut row = div()
-                    .id(SharedString::from(format!("review-summary-check-{index}")))
-                    .debug_selector(move || format!("review-summary-check-{index}"))
+                    .id(SharedString::from(format!("review-overview-check-{index}")))
+                    .debug_selector(move || format!("review-overview-check-{index}"))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -4840,7 +4876,7 @@ impl PrReviewView {
                     }));
                 if let Some(url) = check.url.as_deref().and_then(safe_http_url).map(str::to_owned) {
                     row = row.child(
-                        Button::new(SharedString::from(format!("summary-check-github-{index}")))
+                        Button::new(SharedString::from(format!("overview-check-github-{index}")))
                             .ghost()
                             .xsmall()
                             .icon(IconName::ExternalLink)
@@ -4900,9 +4936,9 @@ impl PrReviewView {
             );
         }
         div()
-            .id("review-summary")
-            .debug_selector(|| "review-summary".to_owned())
-            .track_scroll(&self.summary_scroll)
+            .id("review-overview")
+            .debug_selector(|| "review-overview".to_owned())
+            .track_scroll(&self.overview_scroll)
             .size_full()
             .min_h_0()
             .overflow_y_scroll()
@@ -4910,7 +4946,7 @@ impl PrReviewView {
             .into_any_element()
     }
 
-    fn render_summary_signals(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_overview_signals(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let has_diff = matches!(self.diff, Some(Ok(_)));
         let stats = self.signals.stats;
         let has_cues = !self.signals.attention_cues.is_empty();
@@ -6275,7 +6311,7 @@ impl PrReviewView {
 
     /// What can be done with a review: comment, approve or ask for changes,
     /// and for the author of a draft, mark it ready. The Submit Review bar and
-    /// the Summary page lay them out the same; `prefix` keeps their ids apart.
+    /// the Overview page lay them out the same; `prefix` keeps their ids apart.
     /// Merging is not part of a review: it sits beside Submit Review in the
     /// header (`render_merge_button`).
     fn render_review_actions(
@@ -6931,6 +6967,8 @@ impl PrReviewView {
                 .child(div().text_color(theme::red()).child(format!("−{deletions}")))
                 .child(div().text_color(theme::overlay()).child(scope_label))
         };
+        let has_guide = self.has_guide_page();
+        let active_page = self.active_page();
         let tab_row = div()
             .h(px(chrome::BAR_HEIGHT))
             .px_3()
@@ -6939,19 +6977,30 @@ impl PrReviewView {
             .gap_1()
             .child(
                 chrome::page_tab(
-                    "review-page-summary",
-                    "Summary",
+                    "review-page-overview",
+                    "Overview",
                     None,
-                    self.page == Page::Summary,
+                    active_page == Page::Overview,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Summary, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Overview, cx))),
             )
+            .when(has_guide, |row| {
+                row.child(
+                    chrome::page_tab(
+                        "review-page-guide",
+                        "Guide",
+                        None,
+                        active_page == Page::Guide,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Guide, cx))),
+                )
+            })
             .child(
                 chrome::page_tab(
                     "review-page-changes",
                     "Changes",
                     Some(detail.changed_files.to_string()),
-                    self.page == Page::Changes,
+                    active_page == Page::Changes,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Changes, cx))),
             )
@@ -6969,8 +7018,9 @@ impl PrReviewView {
                 div().pl(px(30.)).flex().flex_col().gap_1p5().child(meta_row).child(triage_strip),
             ))
             .child(tab_row);
-        let body = match self.page {
-            Page::Summary => self.render_summary(detail, cx),
+        let body = match active_page {
+            Page::Overview => self.render_overview(detail, cx),
+            Page::Guide => self.render_guide(cx),
             Page::Changes => self.render_changes(cx),
         };
         let post_pass = self.render_post_pass_panel();
@@ -8490,7 +8540,7 @@ mod tests {
 
         // Leaving Changes page releases both preview surfaces.
         view.update(cx, |view, cx| {
-            view.page = Page::Summary;
+            view.page = Page::Overview;
             cx.notify();
         });
         cx.run_until_parked();
@@ -9965,7 +10015,7 @@ mod tests {
                 viewer_login: None,
                 local: None,
             }));
-            view.page = Page::Summary;
+            view.page = Page::Overview;
             view.diff = Some(Ok(ShownDiff {
                 head_oid: "abc".into(),
                 files,
@@ -9978,44 +10028,44 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // 1. Summary overflows vertically and scrolls with mouse wheel.
-        let summary_bounds = cx.debug_bounds("review-summary").expect("review-summary drawn");
-        let max_summary =
-            view.read_with(cx, |view, _| f32::from(view.summary_scroll.max_offset().y));
-        assert!(max_summary > 100., "summary must have scrollable overflow, got {max_summary}");
+        // 1. Overview overflows vertically and scrolls with mouse wheel.
+        let overview_bounds = cx.debug_bounds("review-overview").expect("review-overview drawn");
+        let max_overview =
+            view.read_with(cx, |view, _| f32::from(view.overview_scroll.max_offset().y));
+        assert!(max_overview > 100., "overview must have scrollable overflow, got {max_overview}");
 
         cx.simulate_event(ScrollEvent {
-            position: summary_bounds.center(),
+            position: overview_bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
         });
         cx.run_until_parked();
-        let after_wheel = view.read_with(cx, |view, _| f32::from(view.summary_scroll.offset().y));
-        assert!(after_wheel < -50., "mouse wheel should scroll summary down, got {after_wheel}");
+        let after_wheel = view.read_with(cx, |view, _| f32::from(view.overview_scroll.offset().y));
+        assert!(after_wheel < -50., "mouse wheel should scroll overview down, got {after_wheel}");
 
-        // 2. Arrow keys and PageDown/Home scroll Summary.
+        // 2. Arrow keys and PageDown/Home scroll Overview.
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
-        let after_down = view.read_with(cx, |view, _| f32::from(view.summary_scroll.offset().y));
+        let after_down = view.read_with(cx, |view, _| f32::from(view.overview_scroll.offset().y));
         assert!(
             after_down < after_wheel,
-            "down arrow should scroll summary further: {after_down} vs {after_wheel}"
+            "down arrow should scroll overview further: {after_down} vs {after_wheel}"
         );
 
         cx.simulate_keystrokes("up");
         cx.run_until_parked();
-        let after_up = view.read_with(cx, |view, _| f32::from(view.summary_scroll.offset().y));
+        let after_up = view.read_with(cx, |view, _| f32::from(view.overview_scroll.offset().y));
         assert!(
             after_up > after_down,
-            "up arrow should scroll summary back up: {after_up} vs {after_down}"
+            "up arrow should scroll overview back up: {after_up} vs {after_down}"
         );
 
         cx.simulate_keystrokes("home");
         cx.run_until_parked();
-        let at_top = view.read_with(cx, |view, _| f32::from(view.summary_scroll.offset().y));
-        assert_eq!(at_top, 0., "home should return summary to top");
+        let at_top = view.read_with(cx, |view, _| f32::from(view.overview_scroll.offset().y));
+        assert_eq!(at_top, 0., "home should return overview to top");
 
         // 3. Switch to Changes: diff list scrolls vertically with mouse wheel and arrow keys.
         view.update(cx, |view, cx| view.show_page(Page::Changes, cx));

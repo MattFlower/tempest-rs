@@ -381,3 +381,7 @@ them by id into a scratch `git clone --shared` and point `--repo` at that.
 Re-review of only the fix, actions on a finding in the app (open its line,
 send it to an agent), a request for reviews started in the app, SSH hosts,
 Jujutsu workspaces without a colocated git repository.
+
+## Architecture policy
+
+When the checkout or its review base has `.tempest/architecture.toml`, the review also checks tracked source dependencies against the base revision’s ratchet. Those findings reach the intent checker alongside reviewer findings. Rust fixes their cause and existence from the dependency graph. Only verified written intent or a verified passage supporting another reading can move one to Ask first. An unavailable checker or the unchecked single-reviewer cap leaves it under Fix.

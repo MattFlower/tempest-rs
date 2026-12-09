@@ -634,6 +634,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
     // Edit policy.md mid-review (after HEAD) — augmentation must read HEAD's review-start bytes!
     std::fs::write(repo.path().join("policy.md"), "Retries are required.\n").unwrap();
     let withheld_env = Finding {
+        architecture: false,
         id: "F1".to_owned(),
         tier: Tier::Withheld,
         severity: Severity::Minor,
@@ -656,6 +657,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
         check: None,
     };
     let ask_policy = Finding {
+        architecture: false,
         id: "F2".to_owned(),
         tier: Tier::Ask,
         severity: Severity::Major,
@@ -964,4 +966,97 @@ fn change_review_telemetry_is_strictly_opt_in_and_records_completion_and_failure
         }
         other => panic!("expected ChangeReviewFailed, got {other:?}"),
     }
+}
+
+fn arch_repository(count: usize, freeze: bool) -> tempfile::TempDir {
+    use std::fs::{create_dir_all, write};
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    create_dir_all(root.join(".tempest")).unwrap();
+    create_dir_all(root.join("a")).unwrap();
+    create_dir_all(root.join("b")).unwrap();
+    write(
+        root.join(".tempest/architecture.toml"),
+        r#"
+version=1
+[[modules]]
+name="a"
+paths=["a/**"]
+remediation="Call the adapter owned by A."
+[[modules]]
+name="b"
+paths=["b/**"]
+entrypoints=["b/index.ts"]
+"#,
+    )
+    .unwrap();
+    write(root.join("b/index.ts"), "export const dep = 1;\n").unwrap();
+    let caller = "// Keep the adapter direct during migration.\nimport {dep} from '../b';\n";
+    for n in 0..count {
+        write(root.join(format!("a/c{n}.ts")), if freeze { caller } else { "// pending\n" })
+            .unwrap();
+    }
+    if freeze {
+        crate::arch::check::freeze_ratchet(root, None).unwrap();
+    }
+    scope::tests::sh(root, "git init -q -b main && git add . && git commit -qm base");
+    for n in 0..count {
+        write(root.join(format!("a/c{n}.ts")), format!("{caller}export const n = {n};\n")).unwrap();
+    }
+    repo
+}
+
+#[test]
+fn arch_facts_survive_a_negative_checker_and_require_written_intent() {
+    let agents = Agents::new();
+    agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    let repo = arch_repository(1, false);
+    let req = ReviewRequest {
+        base: Some("HEAD"),
+        request: Some("Wire the adapter directly."),
+        ..Default::default()
+    };
+    for (intent, quote, source, expected) in [
+        ("none", "", "", Tier::Fix),
+        ("stated", "Wire the adapter directly.", "request", Tier::Ask),
+        ("stated", "Wire the adapter indirectly.", "request", Tier::Fix),
+        ("stated", "Keep the adapter direct during migration.", "a/c0.ts:1", Tier::Ask),
+        ("stated", "import {dep} from '../b';", "a/c0.ts:2", Tier::Fix),
+    ] {
+        agents.checks("claude", &json!({"findings":[{"key":"F1","holds":"no","cause":"before","intent":intent,"quote":quote,"source":source}]}));
+        let report = agents.review(repo.path(), &req).unwrap();
+        assert_eq!(report.findings.len(), 1);
+        let f = &report.findings[0];
+        assert!(f.architecture && f.title.contains("a/c0.ts:2 → b/index.ts"));
+        assert!(f.failure_scenario.contains("Call the adapter owned by A."));
+        assert_eq!(f.tier, expected, "{f:?}");
+        let check = f.check.as_ref().unwrap();
+        assert_eq!((check.holds, check.cause), (Holds::Yes, Cause::Change));
+        if expected == Tier::Ask {
+            assert!(check.quote_found);
+        }
+    }
+    agents.checks(
+        "claude",
+        &json!({"findings":[{"key":"F1","holds":"unsure","cause":"before","intent":"none"}]}),
+    );
+    agents.readings("claude", &json!({"findings":[{"key":"F1","reading":"open","quote":"Wire the adapter directly.","source":"request","other_reading":"The request may explicitly require a shortcut."}]}));
+    let report = agents.review(repo.path(), &req).unwrap();
+    assert_eq!(report.findings[0].tier, Tier::Ask);
+    assert!(report.findings[0].check.as_ref().unwrap().passage_found);
+}
+
+#[test]
+fn arch_reviews_base_policy_without_an_unchecked_cap_and_silences_frozen_debt() {
+    let agents = Agents::new();
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let req = ReviewRequest { base: Some("HEAD"), ..Default::default() };
+    let repo = arch_repository(7, false);
+    std::fs::remove_file(repo.path().join(".tempest/architecture.toml")).unwrap();
+    let report = agents.review(repo.path(), &req).unwrap();
+    assert_eq!(report.findings.len(), 7);
+    assert!(report.findings.iter().all(|f| f.architecture && f.tier == Tier::Fix));
+    let legacy = arch_repository(1, true);
+    let report = agents.review(legacy.path(), &req).unwrap();
+    assert!(report.findings.is_empty());
 }

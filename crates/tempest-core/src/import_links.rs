@@ -274,7 +274,7 @@ fn resolve_file_or_dir(
     if depth >= MAX_RESOLVE_DEPTH {
         return None;
     }
-    if let Some(file) = resolve_file(candidate) {
+    if let Some(file) = resolve_file(candidate, Path::is_file) {
         return Some(file);
     }
     if candidate.is_dir() {
@@ -283,12 +283,30 @@ fn resolve_file_or_dir(
     None
 }
 
-fn resolve_file(candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_file() {
+/// Resolve a generated relative specifier against the file layout a planned
+/// move would produce, using the same extension precedence as the editor.
+pub(crate) fn relative_file_after_move(
+    spec: &str,
+    importer: &Path,
+    old: &Path,
+    new: &Path,
+) -> Option<PathBuf> {
+    let dir = importer.parent()?;
+    let resolve = |spec: &str| {
+        let path = normalize_path(&dir.join(spec));
+        resolve_file(&path, |p| p == new || (p != old && p.is_file())).or_else(|| {
+            path.is_dir().then(|| resolve_directory(&path, 1, &mut HashSet::new())).flatten()
+        })
+    };
+    resolve(spec).or_else(|| spec.find(['?', '#']).and_then(|end| resolve(&spec[..end])))
+}
+
+fn resolve_file(candidate: &Path, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    if is_file(candidate) {
         return Some(normalize_path(candidate));
     }
     // TypeScript ESM imports often write `.js`/`.jsx`/`.mjs`/`.cjs` for `.ts` sources.
-    if let Some(remapped) = remap_ts_esm_extension(candidate) {
+    if let Some(remapped) = remap_ts_esm_extension(candidate, &is_file) {
         return Some(remapped);
     }
     // Try appending each known extension (push onto OsString so `./foo.bar` -> `./foo.bar.ts`).
@@ -296,14 +314,14 @@ fn resolve_file(candidate: &Path) -> Option<PathBuf> {
         let mut with_ext = OsString::from(candidate.as_os_str());
         with_ext.push(ext);
         let path = PathBuf::from(with_ext);
-        if path.is_file() {
+        if is_file(&path) {
             return Some(normalize_path(&path));
         }
     }
     None
 }
 
-fn remap_ts_esm_extension(candidate: &Path) -> Option<PathBuf> {
+fn remap_ts_esm_extension(candidate: &Path, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let text = candidate.to_str()?;
     let replacements: &[(&str, &[&str])] = &[
         (".js", &[".ts", ".tsx", ".d.ts"]),
@@ -315,7 +333,7 @@ fn remap_ts_esm_extension(candidate: &Path) -> Option<PathBuf> {
         if let Some(stem) = text.strip_suffix(suffix) {
             for target in *targets {
                 let path = PathBuf::from(format!("{stem}{target}"));
-                if path.is_file() {
+                if is_file(&path) {
                     return Some(normalize_path(&path));
                 }
             }

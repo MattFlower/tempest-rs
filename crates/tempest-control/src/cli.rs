@@ -264,6 +264,238 @@ fn execute(
             io.show(json, &result, format::waited(&result));
             return Ok(result.exit_code);
         }
+        Command::Arch { worktree, action } => {
+            use crate::args::ArchAction;
+            use tempest_core::arch::{check, move_item};
+            if schedule_env.on_host {
+                return Err(ControlError::bad_request(
+                    "Run tempest arch in the host checkout directly.",
+                ));
+            }
+            let cwd = std::path::Path::new(schedule_env.cwd);
+            let root = match &worktree {
+                Some(path) => cwd.join(path),
+                None => cwd
+                    .ancestors()
+                    .find(|dir| {
+                        dir.join(tempest_core::arch::config::ARCHITECTURE).is_file()
+                            || dir.join(".git").exists()
+                    })
+                    .unwrap_or(cwd)
+                    .to_owned(),
+            };
+            let root = root.as_path();
+            let directory = schedule_env.paths.root().join("cache");
+            let cache = Some(directory.as_path());
+            use self::arch_line as clean;
+            let error = |msg: String| ControlError::new(422, "arch_failed", clean(&msg));
+            match action {
+                ArchAction::Survivor { apply, tree } => {
+                    let report = tempest_core::arch::gardener::finish_survivor(
+                        &cwd.join(tree),
+                        worktree.as_ref().map(|_| root),
+                        schedule_env.paths,
+                        apply,
+                    )
+                    .map_err(error)?;
+                    io.show(
+                        json,
+                        &report,
+                        clean(&format!(
+                            "{} {} {}",
+                            report.status,
+                            report.worktree.display(),
+                            report.commit.as_deref().unwrap_or("")
+                        )),
+                    );
+                }
+                ArchAction::Garden { max_candidates, dry_run, runs_dir, html_out } => {
+                    use tempest_core::arch::gardener::{GardenOptions, garden};
+                    use tempest_core::config::{
+                        AppConfig, PathResolver, RepoSettingsStore, home_dir,
+                    };
+                    use tempest_core::pr::understanding::{AgentContext, ProcessRunner};
+                    let config = AppConfig::load(schedule_env.paths);
+                    let resolver = PathResolver::default();
+                    let service = tempest_core::secrets::env_var_service()
+                        .map_err(|e| error(e.to_string()))?;
+                    let keychain = tempest_core::secrets::MacKeychain::new(service);
+                    let ctx = AgentContext {
+                        config: &config,
+                        resolver: &resolver,
+                        runner: &ProcessRunner,
+                        secrets: Some(&keychain),
+                    };
+                    // Git's first worktree is the primary repository, even when invoked from a ticket.
+                    let listing = std::process::Command::new("git")
+                        .current_dir(root)
+                        .args(["worktree", "list", "--porcelain", "-z"])
+                        .output()
+                        .map_err(|e| error(e.to_string()))?;
+                    let primary = std::str::from_utf8(&listing.stdout)
+                        .ok()
+                        .and_then(|s| s.split('\0').next()?.strip_prefix("worktree "))
+                        .ok_or_else(|| {
+                            error("Could not resolve repository worktree directory".into())
+                        })?;
+                    let options = GardenOptions {
+                        runs_dir: runs_dir
+                            .map(|s| cwd.join(s))
+                            .unwrap_or_else(|| home_dir().join("tempest/arch-runs")),
+                        worktrees_dir: std::path::Path::new(&config.worktree_root)
+                            .join(tempest_core::worktree::repo_slug(primary)),
+                        max_candidates,
+                        dry_run,
+                        html_out: html_out.map(|s| cwd.join(s)),
+                        prepare_cmd: Some(
+                            RepoSettingsStore::load(schedule_env.paths).get(primary).prepare_script,
+                        ),
+                    };
+                    let reports =
+                        garden(root, &options, schedule_env.paths, &ctx).map_err(error)?;
+                    if json {
+                        io.json(&reports)
+                    } else {
+                        for r in reports {
+                            io.line(&garden_summary(&r));
+                        }
+                    }
+                }
+                ArchAction::Init { deterministic, dry_run, no_freeze, mermaid } => {
+                    use tempest_core::arch::init::{InitOptions, initialize};
+                    use tempest_core::config::{AppConfig, PathResolver};
+                    use tempest_core::pr::understanding::{
+                        AgentContext, ProcessRunner, ReviewAgentKind,
+                    };
+                    let options = InitOptions {
+                        dry_run,
+                        no_freeze,
+                        diagram: mermaid.is_some(),
+                        diagram_path: mermaid.filter(|s| !s.is_empty()).map(|p| cwd.join(p)),
+                    };
+                    let config = AppConfig::load(schedule_env.paths);
+                    let resolver = PathResolver::default();
+                    let context = AgentContext {
+                        config: &config,
+                        resolver: &resolver,
+                        secrets: None,
+                        runner: &ProcessRunner,
+                    };
+                    let agent = if deterministic {
+                        None
+                    } else {
+                        ReviewAgentKind::available_agents(&config, &resolver)
+                            .into_iter()
+                            .find(|a| matches!(a, ReviewAgentKind::Claude | ReviewAgentKind::Codex))
+                    };
+                    let report = initialize(root, cache, &options, agent.map(|a| (&context, a)))
+                        .map_err(error)?;
+                    if json {
+                        io.json(&report)
+                    } else {
+                        if options.dry_run {
+                            io.line(&tempest_core::browser::snapshot::strip_terminal_escapes(
+                                &report.architecture_toml,
+                            ));
+                        }
+                        io.line(&format!("{} modules across {} files in {} ms ({}). {} legacy edges and {} cycles.",report.module_count,report.files,report.elapsed_ms,clean(&report.refinement),report.legacy_edges,report.legacy_cycles));
+                        if let Some(path) = &options.diagram_path {
+                            io.line(&clean(&format!("Diagram saved to {}", path.display())));
+                        } else if let Some(diagram) = &report.mermaid {
+                            io.line(&tempest_core::browser::snapshot::strip_terminal_escapes(
+                                diagram,
+                            ));
+                        }
+                    }
+                }
+                ArchAction::Scan { limit, witness } => {
+                    let candidates = tempest_core::arch::scan::scan(root, cache, limit, witness)
+                        .map_err(error)?;
+                    if json {
+                        io.json(&candidates);
+                    } else if candidates.is_empty() {
+                        io.line("No architecture candidates.");
+                    } else {
+                        for c in candidates {
+                            io.line(&clean(&format!(
+                                "{:.2} {:?} {}  {}",
+                                c.score,
+                                c.signal_kind,
+                                c.files.join(", "),
+                                c.evidence
+                            )));
+                        }
+                    }
+                }
+                ArchAction::Check { base, require_tight } => {
+                    let report = match base {
+                        Some(rev) => check::check_diff(root, &rev, cache, require_tight),
+                        None => check::check_workspace(root, cache, require_tight),
+                    }
+                    .map_err(error)?;
+                    if json {
+                        io.json(&report);
+                    } else {
+                        for finding in &report.violations {
+                            match finding {
+                                check::Violation::Edge { edge, line, module, remediation } => io
+                                    .line(&clean(&format!(
+                                        "{}:{line} → {} ({:?}, {module}) {remediation}",
+                                        edge.from_file, edge.to_file, edge.kind
+                                    ))),
+                                check::Violation::Cycle { component, .. } => {
+                                    io.line(&clean(&format!(
+                                        "Cycle with {} internal edges: {}",
+                                        component.max_edges,
+                                        component
+                                            .members
+                                            .iter()
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    )))
+                                }
+                            }
+                        }
+                        if report.stale_ratchet {
+                            io.line("Legacy allowances can be tightened. Run tempest arch ratchet --tighten.");
+                        }
+                        if report.passed() {
+                            io.line("Architecture check passed.");
+                        }
+                    }
+                    return Ok(if report.passed() { ExitCode::Idle } else { ExitCode::Error });
+                }
+                ArchAction::Ratchet { freeze } => {
+                    let result = if freeze {
+                        check::freeze_ratchet(root, cache)
+                    } else {
+                        check::tighten_ratchet(root, cache)
+                    }
+                    .map_err(error)?;
+                    io.show(
+                        json,
+                        &result,
+                        format!(
+                            "Saved {} legacy edges and {} cycles.",
+                            result.allowed_legacy_edges.len(),
+                            result.allowed_legacy_sccs.len()
+                        ),
+                    );
+                }
+                ArchAction::Move { from, to, dry_run } => {
+                    let report =
+                        move_item::move_file_and_rewrite_imports(root, &from, &to, dry_run, cache)
+                            .map_err(error)?;
+                    let action = if dry_run { "Would change" } else { "Changed" };
+                    io.show(
+                        json,
+                        &report,
+                        clean(&format!("{action} {}", report.files_changed.join(", "))),
+                    );
+                }
+            }
+        }
         Command::Review { base, worktree, request, request_file, agents, all } => {
             if schedule_env.on_host {
                 return Err(ControlError::bad_request(
@@ -1230,6 +1462,26 @@ pub fn run(
     run_with_browser(args, io, connect, None)
 }
 
+fn arch_line(text: &str) -> String {
+    tempest_core::browser::snapshot::strip_terminal_escapes(&text.replace('\r', "\\r"))
+        .replace('\n', "\\n")
+}
+
+fn garden_summary(r: &tempest_core::arch::gardener::GardenRunReport) -> String {
+    let info = if let Some(page) = &r.review_page {
+        format!("Ready for review: {}", page.display())
+    } else {
+        format!(
+            "{}: {}{}{}",
+            r.status,
+            r.candidate.evidence,
+            if r.detail.is_empty() { "" } else { " — " },
+            r.detail
+        )
+    };
+    arch_line(&info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,6 +1563,127 @@ mod tests {
         let mut connect = || Err(ControlError::not_running());
         let code = run_with_schedule(&args, &mut io, &env, &mut connect);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn arch_commands_check_freeze_tighten_and_move_without_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("project");
+        std::fs::create_dir_all(repo.join(".tempest")).unwrap();
+        std::fs::create_dir_all(repo.join("nested")).unwrap();
+        std::fs::write(repo.join(".tempest/architecture.toml"),"version=1\n[[modules]]\nname='a'\npaths=['a.ts']\n[[modules]]\nname='b'\npaths=['b.ts']").unwrap();
+        std::fs::write(repo.join("a.ts"), "import './b';").unwrap();
+        std::fs::write(repo.join("b.ts"), "export const b=1;").unwrap();
+        let paths = Paths::new(tmp.path().join("data"));
+        let scheduler = default_scheduler();
+        let cwd = repo.join("nested");
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: scheduler.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: cwd.to_str().unwrap(),
+        };
+        let run = |line: &str| {
+            let args = line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut &b""[..] };
+            let code = run_with_schedule(&args, &mut io, &env, &mut || {
+                panic!("arch connected to the daemon")
+            });
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            (code, value)
+        };
+        let (code, report) = run("arch check --json");
+        assert_eq!(code, 1);
+        assert_eq!(report["violations"][0]["edge"]["from_file"], "a.ts");
+        assert_eq!(run("arch ratchet --worktree .. --freeze --json").0, 0);
+        assert_eq!(run("arch check --require-tight --json").0, 0);
+        assert_eq!(run("arch move b.ts lib/b.ts --dry-run --json").0, 0);
+        assert!(repo.join("b.ts").exists());
+        assert_eq!(run("arch move b.ts lib/b.ts --json").0, 0);
+        assert_eq!(run("arch check --require-tight --json").0, 1);
+        assert_eq!(run("arch ratchet --tighten --json").0, 0);
+        assert_eq!(run("arch check --require-tight --json").0, 0);
+        assert_ne!(run("arch ratchet --freeze --tighten --json").0, 0);
+    }
+
+    #[test]
+    fn architecture_summary_fields_cannot_start_a_spoofed_line() {
+        for field in
+            ["init diagram", "refinement fallback", "remediation", "filename", "gate reason"]
+        {
+            let text = arch_line(&format!("{field}\u{1b}[31m\r\nForged success"));
+            assert!(!text.contains(['\r', '\n', '\u{1b}']));
+            assert!(text.ends_with(r"\r\nForged success"));
+        }
+    }
+
+    #[test]
+    fn garden_prints_non_survivor_status_reason_and_sanitizes_paths() {
+        let mut report: tempest_core::arch::gardener::GardenRunReport=serde_json::from_value(json!({
+          "run_id":"run", "base":"base", "status":"discarded", "detail":"Gate 2: \u{1b}[31mstill present",
+          "candidate":{"candidate_id":"a","signal_kind":"DeleteDead","files":["a.ts"],"files_hash":"abc","subject":"a.ts","evidence":"dead file","recent_commits":2,"caller_fanout":0,"score":1,"reference_checklist":[]},
+          "steps":[],"reviews":[],"asks":[]
+        })).unwrap();
+        for status in ["discarded", "SkipIntentional", "DeferredContractOrSize", "triage_invalid"] {
+            report.status = status.into();
+            let line = garden_summary(&report);
+            assert!(
+                line.contains(status)
+                    && line.contains("Gate 2: still present")
+                    && !line.contains('\u{1b}')
+            );
+        }
+        report.review_page = Some("unsafe\u{1b}[31mfolder/review.html".into());
+        assert_eq!(garden_summary(&report), "Ready for review: unsafefolder/review.html");
+    }
+
+    #[test]
+    fn architecture_terminal_output_sanitizes_policy_and_move_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("repo");
+        std::fs::create_dir_all(r.join(".tempest")).unwrap();
+        std::fs::write(r.join(".tempest/architecture.toml"),"version=1\n[[modules]]\nname='a'\npaths=['a.ts']\nremediation=\"use \\u001B[31mbarrel\"\n[[modules]]\nname='b'\npaths=['b.ts']").unwrap();
+        std::fs::write(r.join("a.ts"), "import './b';").unwrap();
+        std::fs::write(r.join("b.ts"), "export {};").unwrap();
+        let paths = Paths::new(t.path().join("state"));
+        let scheduler = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: scheduler.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: r.to_str().unwrap(),
+        };
+        let run = |args: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut &b""[..] };
+            run_with_schedule(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &mut io,
+                &env,
+                &mut || panic!("unexpected daemon"),
+            );
+            out.extend(err);
+            String::from_utf8(out).unwrap()
+        };
+        let check = run(&["arch", "check"]);
+        assert!(check.contains("use barrel"), "{check}");
+        assert!(!check.contains('\u{1b}'));
+        let odd = "t\u{1b}[31mint.ts";
+        let moved = run(&["arch", "move", "b.ts", odd, "--dry-run"]);
+        assert!(moved.contains("tint.ts") && !moved.contains('\u{1b}'), "{moved}");
+        for verb in ["apply", "dismiss"] {
+            let err = run(&["arch", verb, odd]);
+            assert!(!err.contains('\u{1b}'), "{err}");
+        }
     }
 
     fn review_finding(title: &str, consequence: &str) -> Value {

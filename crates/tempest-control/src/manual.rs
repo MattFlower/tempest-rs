@@ -24,6 +24,15 @@ Usage:
   tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]
   tempest agent whoami [--json]
 
+  tempest arch init [--worktree <path>] [--deterministic] [--dry-run] [--no-freeze] [--mermaid [<out.mmd|out.html>]] [--json]
+  tempest arch apply <gardener_worktree> [--worktree <destination>] [--json]
+  tempest arch dismiss <gardener_worktree> [--json]
+  tempest arch garden [--worktree <path>] [--max-candidates <n>] [--dry-run] [--runs-dir <path>] [--html-out <path>] [--json]
+  tempest arch scan [--worktree <path>] [--limit <n>] [--witness] [--json]
+  tempest arch check [--worktree <path>] [--base <rev>] [--require-tight] [--json]
+  tempest arch ratchet [--worktree <path>] (--freeze | --tighten) [--json]
+  tempest arch move [--worktree <path>] <from> <to> [--dry-run]
+
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
       [--agent <claude|codex|antigravity>]... [--all] [--json]
   tempest review show <review-id> [--all] [--json]
@@ -166,6 +175,13 @@ targets your current worktree and attaches your agent ID automatically.
   - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
 
 ### Change Review (before a pull request)
+- `tempest arch init` proposes modules from imports, directory structure and 180 days of Git co-change. It writes the policy and freezes existing exceptions. Use `--dry-run` to preview, `--deterministic` to skip agent refinement, or `--no-freeze` to keep your current baseline. `--mermaid` prints the diagram. An explicit .mmd or .html path exports it even during a preview.
+- `tempest arch garden --dry-run` previews ranked candidates. A live run keeps only worktrees that pass the structural checks, repository verification and cross-vendor Change Review. The run JSON gives the retained worktree and HTML review page.
+- `tempest arch scan` ranks dead files or symbols, recorded dependency violations in frequently changed files, and cross-module co-change. `--witness` adds diagnostics from an offline Cargo check. `--json` includes the evidence and source references.
+- `tempest arch check` checks workspace imports and cycles against `.tempest/architecture.toml`. Use `--base <rev>` to check new violations against the ratchet at that revision. A violation exits with status 1.
+- `tempest arch ratchet --freeze` records current exceptions. `--tighten` removes resolved exceptions. Check for unused allowances with `arch check --require-tight`.
+- `tempest arch move <from> <to> --dry-run` lists the files a source-file move would change. Omit `--dry-run` to move the file and rewrite imports. Paths are relative to the worktree.
+
 - `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--all] [--json]`
   - Reviews everything the worktree has changed since it left trunk (or `--base`), committed or not. Two reviewers that have not seen your conversation look for defects independently; it takes a few minutes and blocks until done.
   - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.

@@ -2101,6 +2101,7 @@ mod tests {
             request: None,
             invoked_by: Some("mcp".to_owned()),
             findings: vec![tempest_core::change_review::Finding {
+                architecture: false,
                 id: "F1".to_owned(),
                 tier: Tier::Fix,
                 severity: tempest_core::change_review::Severity::Major,

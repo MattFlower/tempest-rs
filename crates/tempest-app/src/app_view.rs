@@ -5796,6 +5796,12 @@ impl AppView {
         let main: AnyElement = match current {
             Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default(), cx),
             Some((path, tree)) => {
+                // Forget the tab bars of panes no longer drawn here; one
+                // shown again is measured afresh.
+                let panes = tree.all_panes();
+                self.tab_bar_widths
+                    .borrow_mut()
+                    .retain(|id, _| panes.iter().any(|pane| &pane.id == id));
                 let maximized =
                     self.maximized_panes.get(&path).and_then(|id| tree.find_pane(id)).cloned();
                 match maximized {

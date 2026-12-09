@@ -36,6 +36,7 @@ pub(super) fn keeps_worktree_manager(command_id: &str) -> bool {
             | "session-manager"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"

@@ -118,6 +118,7 @@ mod tests {
             IconName::BellOff,
             IconName::BookOpenText,
             IconName::Download,
+            IconName::Search,
             IconName::Server,
         ] {
             let path = icon.path();

@@ -85,7 +85,7 @@ use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use crate::editor_view::{EditorView, EditorViewEvent, FormatSettings};
 use crate::lsp::LspContext;
-use crate::palette::{Palette, PaletteAction};
+use crate::palette::{Palette, PaletteAction, WorktreeChoice, WorktreePr};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
 
@@ -157,6 +157,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "pr.link",
     "pr.review",
     "palette.files",
+    "palette.worktrees",
     "run-script",
     "palette.recent-files",
     "open-settings",
@@ -2044,6 +2045,7 @@ impl AppView {
                 cx.notify();
             }
             "palette.files" => self.open_file_palette(None, window, cx),
+            "palette.worktrees" => self.open_worktree_palette(window, cx),
             "run-script" => self.open_script_palette(window, cx),
             // For smoke runs: the settings of the first repository.
             "debug.repo-settings" => {
@@ -2322,11 +2324,34 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let palette = Palette::new(files, window, cx);
+        self.attach_palette(palette, window, cx);
+    }
+
+    fn toggle_worktree_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|palette| palette.worktrees.is_some()) {
+            self.palette = None;
+            self.focus_current_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        self.open_worktree_palette(window, cx);
+    }
+
+    fn open_worktree_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let worktrees = self.collect_listed_worktrees(cx);
+        self.palette = None;
+        let palette = Palette::new_worktrees(worktrees, window, cx);
+        self.attach_palette(palette, window, cx);
+    }
+
+    fn attach_palette(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(&palette.input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::Change => {
                     if let Some(palette) = &mut this.palette {
                         palette.selected = 0;
+                        palette.scroll.scroll_to_item(0);
+                        palette.refresh_worktree_matches(cx);
                     }
                     this.refresh_file_matches(window, cx);
                     cx.notify();
@@ -2340,6 +2365,257 @@ impl AppView {
         self.palette = Some(palette);
         self.refresh_file_matches(window, cx);
         cx.notify();
+    }
+
+    fn local_worktree_choice(
+        core: &core::AppCore,
+        repo: &SourceRepo,
+        worktree: &Worktree,
+        hidden: bool,
+        selected: Option<&str>,
+    ) -> WorktreeChoice {
+        // Treat an existing `sidebar_info` entry as authoritative so a detached
+        // HEAD (`bookmark_name == None`) never falls back to a stale discovered head.
+        let branch = match core.sidebar_info.get(&worktree.path) {
+            Some(info) => info.bookmark_name.clone(),
+            None => {
+                core.discovered_branch_heads.get(&worktree.path).and_then(|branch| branch.clone())
+            }
+        };
+        let prs = core
+            .sidebar_open_prs(&worktree.path)
+            .into_iter()
+            .map(|pr| WorktreePr { number: pr.number, is_draft: pr.is_draft })
+            .collect();
+        let linked_issue = core.issue_links.get(&worktree.path);
+        let activity = core
+            .worktree_activity(&worktree.path)
+            .filter(|activity| *activity != tempest_core::attention::Activity::Idle);
+        WorktreeChoice {
+            path: worktree.path.clone(),
+            label: worktree.label().to_owned(),
+            name: worktree.name.clone(),
+            repo_id: Some(repo.id.clone()),
+            repo_name: repo.name.clone(),
+            branch,
+            host_path: None,
+            prs,
+            issue_label: linked_issue.map(tempest_core::issue::LinkedIssue::label),
+            issue_number: linked_issue.map(|issue| issue.number),
+            host_machine: None,
+            hidden,
+            is_current: selected == Some(worktree.path.as_str()),
+            activity,
+        }
+    }
+
+    fn host_worktree_choice(
+        core: &core::AppCore,
+        repo_id: Option<String>,
+        repo_name: &str,
+        folder: &tempest_core::hosts::HostFolder,
+        selected: Option<&str>,
+    ) -> WorktreeChoice {
+        let wt_path = folder.worktree_path();
+        // Repo worktrees have authoritative `folder.branch`; plain folders
+        // keep `branch: None` so fall back to any branch discovered by PR scans.
+        let branch = if folder.repo.is_some() {
+            folder.branch.clone()
+        } else {
+            folder.branch.clone().or_else(|| {
+                core.discovered_branch_heads.get(&wt_path).and_then(|branch| branch.clone())
+            })
+        };
+        let host_path = (folder.repo.is_none() || branch.is_none()).then(|| folder.path.clone());
+        let prs = core
+            .sidebar_open_prs(&wt_path)
+            .into_iter()
+            .map(|pr| WorktreePr { number: pr.number, is_draft: pr.is_draft })
+            .collect();
+        let linked_issue = core.issue_links.get(&wt_path);
+        let activity = core
+            .worktree_activity(&wt_path)
+            .filter(|activity| *activity != tempest_core::attention::Activity::Idle);
+        WorktreeChoice {
+            is_current: selected == Some(wt_path.as_str()),
+            path: wt_path,
+            label: folder.name.clone(),
+            name: folder.name.clone(),
+            repo_id,
+            repo_name: repo_name.to_owned(),
+            branch,
+            host_path,
+            prs,
+            issue_label: linked_issue.map(tempest_core::issue::LinkedIssue::label),
+            issue_number: linked_issue.map(|issue| issue.number),
+            host_machine: Some(folder.machine.clone()),
+            hidden: false,
+            activity,
+        }
+    }
+
+    /// Every worktree currently listed in the sidebar across local repositories
+    /// (including collapsed repositories and hidden worktrees) and SSH hosts,
+    /// in sidebar display order.
+    pub(super) fn collect_listed_worktrees(&self, cx: &App) -> Vec<WorktreeChoice> {
+        let core = self.core.read(cx);
+        let selected = self.selected.as_deref();
+        let mut out = Vec::new();
+        let mut seen_paths = HashSet::new();
+
+        for repo in &core.repos {
+            let worktrees = core.worktrees.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
+            let (local_hidden, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
+                worktrees.iter().partition(|wt| core.is_worktree_hidden(&wt.path));
+            let on_hosts: Vec<tempest_core::hosts::HostFolder> = core
+                .host_folders
+                .repos_linked_to(&repo.path)
+                .flat_map(|there| core.host_folders.worktrees_of(there))
+                .cloned()
+                .collect();
+
+            let mut visible_items: Vec<(String, SidebarWorktreeItem)> =
+                Vec::with_capacity(local_shown.len() + on_hosts.len());
+            for worktree in local_shown {
+                visible_items
+                    .push((worktree.path.clone(), SidebarWorktreeItem::Local(worktree.clone())));
+            }
+            for folder in on_hosts {
+                visible_items.push((folder.worktree_path(), SidebarWorktreeItem::Host(folder)));
+            }
+            let ordered_visible =
+                core.ordered_worktree_items_for(&repo.path, &visible_items, |(path, _)| {
+                    path.as_str()
+                });
+            for (_, item) in ordered_visible {
+                match item {
+                    SidebarWorktreeItem::Local(worktree) => {
+                        if seen_paths.insert(worktree.path.clone()) {
+                            out.push(Self::local_worktree_choice(
+                                core, repo, worktree, false, selected,
+                            ));
+                        }
+                    }
+                    SidebarWorktreeItem::Host(folder) => {
+                        let wt_path = folder.worktree_path();
+                        if !wt_path.is_empty() && seen_paths.insert(wt_path) {
+                            out.push(Self::host_worktree_choice(
+                                core,
+                                Some(repo.id.clone()),
+                                &repo.name,
+                                folder,
+                                selected,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let raw_hidden: Vec<Worktree> = local_hidden.into_iter().cloned().collect();
+            for worktree in core.ordered_worktrees_for(&repo.path, &raw_hidden) {
+                if seen_paths.insert(worktree.path.clone()) {
+                    out.push(Self::local_worktree_choice(core, repo, worktree, true, selected));
+                }
+            }
+        }
+
+        let mut machine_names: Vec<String> =
+            core.machines.iter().map(|machine| machine.name.clone()).collect();
+        for folder in &core.host_folders.folders {
+            if !machine_names.contains(&folder.machine) {
+                machine_names.push(folder.machine.clone());
+            }
+        }
+        for name in machine_names {
+            for folder in core
+                .host_folders
+                .folders
+                .iter()
+                .filter(|folder| folder.machine == name && folder.repo.is_none())
+            {
+                let wt_path = folder.worktree_path();
+                if !wt_path.is_empty() && seen_paths.insert(wt_path) {
+                    out.push(Self::host_worktree_choice(
+                        core,
+                        None,
+                        &folder.machine,
+                        folder,
+                        selected,
+                    ));
+                }
+            }
+            for host_repo in
+                core.host_folders.repos.iter().filter(|host_repo| host_repo.machine == name)
+            {
+                if self.is_linked_host_repo(host_repo, cx) {
+                    continue;
+                }
+                let group_key = tempest_core::hosts::host_path(&host_repo.machine, &host_repo.path);
+                let paired: Vec<(String, &tempest_core::hosts::HostFolder)> = core
+                    .host_folders
+                    .worktrees_of(host_repo)
+                    .into_iter()
+                    .map(|folder| (folder.worktree_path(), folder))
+                    .collect();
+                let ordered: Vec<&tempest_core::hosts::HostFolder> = match group_key.as_deref() {
+                    Some(key) => core
+                        .ordered_worktree_items_for(key, &paired, |(path, _)| path.as_str())
+                        .into_iter()
+                        .map(|(_, folder)| *folder)
+                        .collect(),
+                    None => paired.into_iter().map(|(_, folder)| folder).collect(),
+                };
+                for folder in ordered {
+                    let wt_path = folder.worktree_path();
+                    if !wt_path.is_empty() && seen_paths.insert(wt_path) {
+                        out.push(Self::host_worktree_choice(
+                            core,
+                            None,
+                            &host_repo.name,
+                            folder,
+                            selected,
+                        ));
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn navigate_to_worktree(
+        &mut self,
+        choice: &WorktreeChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let still_listed = {
+            let core = self.core.read(cx);
+            core.worktrees.values().flatten().any(|wt| wt.path == choice.path)
+                || core.host_folders.find(&choice.path).is_some()
+        };
+        if !still_listed {
+            self.focus_current_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        let owned_elsewhere = self
+            .core
+            .read(cx)
+            .primary_window_for(&choice.path)
+            .is_some_and(|w| w.id != self.window_id);
+        if !owned_elsewhere {
+            if self.pr_review_open {
+                self.set_pr_review_open(false, window, cx);
+            }
+            if let Some(repo_id) = &choice.repo_id {
+                self.core.update(cx, |core, cx| core.expand_repo(repo_id, cx));
+                if self.is_worktree_hidden(&choice.path, cx) {
+                    self.hidden_shown.insert(repo_id.clone());
+                }
+            }
+        }
+        self.select_worktree(&choice.path, window, cx);
     }
 
     /// Look again for the files matching the palette's query, if what was
@@ -2528,15 +2804,25 @@ impl AppView {
         let Some(palette) = &mut self.palette else {
             return false;
         };
-        let count = if palette.files.is_some() {
-            palette.file_matches().len()
-        } else {
-            palette.matches(&is_available, cx).len()
+        let item_count = |palette: &Palette| {
+            if palette.files.is_some() {
+                palette.file_matches().len()
+            } else if palette.worktrees.is_some() {
+                palette.cached_worktree_matches().len()
+            } else {
+                palette.matches(&is_available, cx).len()
+            }
         };
         match event.keystroke.key.as_str() {
             "escape" => self.toggle_palette(window, cx),
-            "down" => palette.move_selection(1, count),
-            "up" => palette.move_selection(-1, count),
+            "down" => {
+                let count = item_count(palette);
+                palette.move_selection(1, count);
+            }
+            "up" => {
+                let count = item_count(palette);
+                palette.move_selection(-1, count);
+            }
             "enter" => self.run_palette_selection(window, cx),
             // A file can be opened in a pane of its own, to the left or
             // the right, as in tempest2.
@@ -2548,7 +2834,7 @@ impl AppView {
             }
             // And a command that opens a tab can open it in a pane of
             // its own, to that side.
-            side @ ("left" | "right") if palette.files.is_none() => {
+            side @ ("left" | "right") if palette.files.is_none() && palette.worktrees.is_none() => {
                 let chosen = palette.matches(&is_available, cx).get(palette.selected).copied();
                 if !chosen.is_some_and(|command| command.can_open_as_pane) {
                     return false;
@@ -2611,6 +2897,18 @@ impl AppView {
 
     /// Run or open what is selected in the palette's list as it is shown.
     fn run_palette_selection_as_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|palette| palette.worktrees.is_some()) {
+            let chosen = self.palette.as_mut().and_then(|palette| {
+                palette.refresh_worktree_matches(cx);
+                palette.selected_worktree().cloned()
+            });
+            let Some(choice) = chosen else {
+                return;
+            };
+            self.palette = None;
+            self.navigate_to_worktree(&choice, window, cx);
+            return;
+        }
         let Some(palette) = self.palette.take() else {
             return;
         };
@@ -4329,16 +4627,33 @@ impl AppView {
         };
         let manual_order = worktree_order == WorktreeOrder::Manual;
         let view = cx.entity().downgrade();
+        let searching_worktrees =
+            self.palette.as_ref().is_some_and(|palette| palette.worktrees.is_some());
         list = list.child(
             div()
                 .px_2()
                 .h(px(22.))
                 .flex()
                 .items_center()
+                .gap_0p5()
                 .text_size(px(10.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(theme::overlay())
-                .child(div().flex_1().child("WORKTREES"))
+                .child(div().flex_1().min_w_0().truncate().child("WORKTREES"))
+                .child(
+                    div().debug_selector(|| "sidebar-worktree-search".to_owned()).child(
+                        Button::new("sidebar-worktree-search")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Search)
+                            .toggled(searching_worktrees)
+                            .tooltip("Search Worktrees")
+                            .accessibility_label("Search Worktrees")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_worktree_palette(window, cx);
+                            })),
+                    ),
+                )
                 .child(
                     div().debug_selector(|| "sidebar-worktree-order".to_owned()).child(
                         Button::new("sidebar-worktree-order")
@@ -6092,12 +6407,17 @@ impl Render for AppView {
             // A click on a row chooses it, as Enter does the selected one.
             // A file row stands for the file drawn in it, in this palette:
             // the list may have been replaced before the click comes.
-            let shown: Vec<String> =
+            let shown_files: Vec<String> =
                 palette.file_matches().iter().map(|found| found.file.clone()).collect();
+            let shown_worktrees: Vec<String> = (0..palette.cached_worktree_matches().len())
+                .filter_map(|index| palette.cached_worktree_path(index).map(str::to_owned))
+                .collect();
             let files = palette.files.is_some();
+            let worktrees = palette.worktrees.is_some();
             let drawn_in = palette.input.entity_id();
             let mut pick = |index: usize| -> crate::palette::OnClick {
-                let file = shown.get(index).cloned();
+                let file = shown_files.get(index).cloned();
+                let worktree = shown_worktrees.get(index).cloned();
                 Box::new(cx.listener(move |this, _, window, cx| {
                     let Some(palette) = &mut this.palette else {
                         return;
@@ -6107,6 +6427,16 @@ impl Render for AppView {
                             .file_matches()
                             .iter()
                             .position(|found| Some(&found.file) == file.as_ref());
+                        match now {
+                            Some(at) if palette.input.entity_id() == drawn_in => {
+                                palette.selected = at
+                            }
+                            _ => return,
+                        }
+                    } else if worktrees {
+                        palette.refresh_worktree_matches(cx);
+                        let now = (0..palette.cached_worktree_matches().len())
+                            .position(|at| palette.cached_worktree_path(at) == worktree.as_deref());
                         match now {
                             Some(at) if palette.input.entity_id() == drawn_in => {
                                 palette.selected = at
@@ -6123,6 +6453,8 @@ impl Render for AppView {
             };
             let list = if palette.files.is_some() {
                 palette.render_files(&mut pick).into_any_element()
+            } else if palette.worktrees.is_some() {
+                palette.render_worktrees(&mut pick).into_any_element()
             } else {
                 let matches = palette.matches(&is_available, cx);
                 let query = palette.input.read(cx).value().to_string();
@@ -7511,6 +7843,444 @@ mod tests {
             let tab = app.current_pane(cx).and_then(|p| p.selected_tab()).expect("window 2 tab");
             assert_eq!(tab.kind, PaneTabKind::Browser);
             assert_eq!(tab.browser_url.as_deref(), Some(pr_url));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_worktree_search_navigates_by_name_branch_pr_and_issue(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo};
+        use tempest_core::issue::{IssueSource, LinkedIssue};
+        use tempest_core::pr::detail::{BranchPr, PrState};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let wt_search = add_second_worktree(&scratch, "tem-47-worktree-search", &view, cx);
+
+        // Add a second repository with its own worktree to verify cross-repo search.
+        let repo2_dir = scratch.repo.parent().unwrap().join("repo-two");
+        std::fs::create_dir_all(&repo2_dir).unwrap();
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git_in(&repo2_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo2_dir.join("README.md"), "repo two\n").unwrap();
+        git_in(&repo2_dir, &["add", "."]);
+        git_in(&repo2_dir, &["commit", "-q", "-m", "init"]);
+        let repo2_wt_dir = scratch.repo.parent().unwrap().join("repo-two-oauth");
+        git_in(
+            &repo2_dir,
+            &["worktree", "add", "-q", "-b", "feature/oauth-flow", &repo2_wt_dir.to_string_lossy()],
+        );
+        let repo2_path = repo2_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let repo2_oauth = repo2_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                let (repo2, repo2_wts) = {
+                    let mut mgr = core.manager.as_ref().unwrap().lock();
+                    let repo2 = mgr.add_repo(&repo2_path).expect("add second repo");
+                    let wts = mgr.worktrees(&repo2.id);
+                    (repo2, wts)
+                };
+                core.repos.push(repo2.clone());
+                core.worktrees.insert(repo2.id, repo2_wts);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.repos.len(), 2);
+            assert!(core.worktrees.values().flatten().any(|w| w.path == repo2_oauth));
+        });
+
+        // Attach metadata: custom title + Linear issue TEM-47 + PR #139 on wt_search,
+        // and GitHub issue #88 + PR #204 + branch on repo2_oauth.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                for list in core.worktrees.values_mut() {
+                    for wt in list.iter_mut() {
+                        if wt.path == wt_search {
+                            wt.title = Some("Worktree Search".into());
+                        }
+                    }
+                }
+                core.sidebar_info.entry(wt_search.clone()).or_default().bookmark_name =
+                    Some("tem-47-worktree-search".into());
+                core.sidebar_info.entry(repo2_oauth.clone()).or_default().bookmark_name =
+                    Some("feature/oauth-flow".into());
+                core.issue_links.insert(
+                    wt_search.clone(),
+                    LinkedIssue {
+                        source: IssueSource::Linear,
+                        number: 47,
+                        title: "Worktree Search".into(),
+                        url: "https://linear.app/tempest-rs/issue/TEM-47".into(),
+                        repo_slug: None,
+                        identifier: Some("TEM-47".into()),
+                    },
+                );
+                core.issue_links.insert(
+                    repo2_oauth.clone(),
+                    LinkedIssue {
+                        source: IssueSource::Github,
+                        number: 88,
+                        title: "OAuth flow".into(),
+                        url: "https://github.com/acme/repo-two/issues/88".into(),
+                        repo_slug: Some("acme/repo-two".into()),
+                        identifier: None,
+                    },
+                );
+                core.discovered_branch_prs.insert(
+                    wt_search.clone(),
+                    pr_watch::DiscoveredBranchPrs {
+                        head: Some("tem-47-worktree-search".into()),
+                        scanned_at: std::time::Instant::now(),
+                        prs: vec![BranchPr {
+                            number: 139,
+                            url: "https://github.com/acme/repo/pull/139".into(),
+                            title: "Add worktree search".into(),
+                            state: PrState::Open,
+                        }],
+                    },
+                );
+                core.discovered_branch_prs.insert(
+                    repo2_oauth.clone(),
+                    pr_watch::DiscoveredBranchPrs {
+                        head: Some("feature/oauth-flow".into()),
+                        scanned_at: std::time::Instant::now(),
+                        prs: vec![BranchPr {
+                            number: 204,
+                            url: "https://github.com/acme/repo-two/pull/204".into(),
+                            title: "OAuth".into(),
+                            state: PrState::Open,
+                        }],
+                    },
+                );
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Click the magnifying glass icon in the WORKTREES sidebar header.
+        let search_btn =
+            cx.debug_bounds("sidebar-worktree-search").expect("magnifying glass icon rendered");
+        cx.simulate_click(search_btn.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.palette.as_ref().is_some_and(|p| p.worktrees.is_some()),
+                "clicking magnifying glass opens worktree search palette"
+            );
+        });
+
+        // Clicking it again toggles the palette closed.
+        cx.simulate_click(search_btn.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(app.palette.is_none()));
+
+        // Helper: open via magnifying glass, type query, press Enter.
+        let search_and_enter = |query: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let btn = cx.debug_bounds("sidebar-worktree-search").expect("search button");
+            cx.simulate_click(btn.center(), gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        };
+
+        // 1. Search by branch name across repos -> navigates to repo2_oauth.
+        search_and_enter("oauth-flow", cx);
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(repo2_oauth.as_str()));
+        });
+
+        // 2. Search by PR number (#139) -> navigates to wt_search.
+        search_and_enter("#139", cx);
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(wt_search.as_str()));
+        });
+
+        // 3. Search by GitHub issue number (#88) -> navigates back to repo2_oauth.
+        search_and_enter("#88", cx);
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(repo2_oauth.as_str()));
+        });
+
+        // 4. Search by Linear ticket identifier (TEM-47) -> navigates to wt_search.
+        search_and_enter("TEM-47", cx);
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(wt_search.as_str()));
+        });
+
+        // 5. Search by worktree name ("default") with arrow keys and Escape / no-match Enter.
+        let btn = cx.debug_bounds("sidebar-worktree-search").expect("search button");
+        cx.simulate_click(btn.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        // No match keeps palette open on Enter; Escape closes without navigating.
+        cx.simulate_input("no-such-worktree-xyz");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_some(), "empty match Enter keeps palette open");
+            assert_eq!(app.selected.as_deref(), Some(wt_search.as_str()));
+        });
+        // Left/Right arrow keys stay in the input and do not split panes or close the palette.
+        cx.simulate_keystrokes("left");
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_some(), "left/right arrows do not trigger command pane split");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(wt_search.as_str()));
+        });
+
+        // 6. Use Down/Up arrows to select the second match for "default" (repo-two's default).
+        cx.simulate_click(btn.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_input("default");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(repo2_path.as_str()));
+        });
+
+        // 7. Click a result row directly to navigate to default_wt.
+        cx.simulate_click(btn.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_input("repo default");
+        cx.run_until_parked();
+        let first_row = cx.debug_bounds("palette-worktree-0").expect("first worktree row drawn");
+        cx.simulate_click(first_row.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(default_wt.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn worktree_search_reveals_collapsed_repo_hidden_worktree_and_host_folder(
+        cx: &mut TestAppContext,
+    ) {
+        use super::test_support::{add_second_worktree, app_on_repo};
+        use tempest_core::hosts::{HostFolder, HostRepo};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let hidden_wt = add_second_worktree(&scratch, "secret-branch", &view, cx);
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
+
+        // Hide `hidden_wt`, collapse the repo, and register an SSH host repository worktree.
+        let host_repo = HostRepo {
+            machine: "buildbox".into(),
+            path: "/srv/remote-repo".into(),
+            name: "remote-repo".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        };
+        let host_folder = HostFolder {
+            machine: "buildbox".into(),
+            path: "/srv/remote-wt".into(),
+            name: "remote-wt".into(),
+            repo: Some("/srv/remote-repo".into()),
+            branch: Some("fix/remote-cache".into()),
+        };
+        let host_path = host_folder.worktree_path();
+        view.update(cx, |app, cx| {
+            app.set_worktree_hidden(&hidden_wt, true, cx);
+            app.toggle_repo(&repo_id, cx);
+            app.core.update(cx, |core, cx| {
+                core.host_folders.repos.push(host_repo);
+                core.host_folders.folders.push(host_folder);
+                core.machines.push(tempest_hc::Machine {
+                    id: "m1".into(),
+                    name: "buildbox".into(),
+                    target: "me@buildbox".into(),
+                    state: "connected".into(),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert!(!app.core.read(cx).repos[0].is_expanded);
+            assert!(!app.hidden_shown.contains(&repo_id));
+            assert_eq!(app.selected.as_deref(), Some(default_wt.as_str()));
+        });
+
+        // Search via command palette command ("palette.worktrees") for the hidden worktree
+        // inside the collapsed repo: navigating expands the repo and opens the Hidden section.
+        view.update_in(cx, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("secret-branch");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(hidden_wt.as_str()));
+            assert!(
+                app.core.read(cx).repos[0].is_expanded,
+                "collapsed repo expanded on navigation"
+            );
+            assert!(app.hidden_shown.contains(&repo_id), "hidden drawer opened on navigation");
+        });
+
+        // Search for the SSH host worktree by its remote branch name.
+        view.update_in(cx, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("remote-cache");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            assert_eq!(app.selected.as_deref(), Some(host_path.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn worktree_search_handles_detached_head_plain_ssh_branch_and_draft_pr(
+        cx: &mut TestAppContext,
+    ) {
+        use super::test_support::{add_second_worktree, app_on_repo};
+        use tempest_core::hosts::HostFolder;
+        use tempest_core::pr::detail::{BranchPr, PrState};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let detached_wt = add_second_worktree(&scratch, "scratch-wt", &view, cx);
+
+        let plain_client = HostFolder {
+            machine: "buildbox".into(),
+            path: "/srv/client/api".into(),
+            name: "api".into(),
+            repo: None,
+            branch: None,
+        };
+        let plain_internal = HostFolder {
+            machine: "buildbox".into(),
+            path: "/srv/internal/api".into(),
+            name: "api".into(),
+            repo: None,
+            branch: None,
+        };
+        let client_path = plain_client.worktree_path();
+        let internal_path = plain_internal.worktree_path();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                // Detached HEAD in sidebar_info must override stale discovered_branch_heads.
+                core.sidebar_info.entry(detached_wt.clone()).or_default().bookmark_name = None;
+                core.discovered_branch_heads
+                    .insert(detached_wt.clone(), Some("stale-payments-branch".into()));
+                // Draft PR on default worktree must preserve `is_draft: true`.
+                core.sidebar_info.entry(scratch.worktree.clone()).or_default().bookmark_name =
+                    Some("main".into());
+                core.discovered_branch_prs.insert(
+                    scratch.worktree.clone(),
+                    pr_watch::DiscoveredBranchPrs {
+                        head: Some("main".into()),
+                        scanned_at: std::time::Instant::now(),
+                        prs: vec![BranchPr {
+                            number: 202,
+                            url: "https://github.com/acme/repo/pull/202".into(),
+                            title: "WIP draft".into(),
+                            state: PrState::Draft,
+                        }],
+                    },
+                );
+                // Plain SSH folders with identical basenames, one with a discovered branch.
+                core.host_folders.folders.push(plain_client);
+                core.host_folders.folders.push(plain_internal);
+                core.discovered_branch_heads
+                    .insert(client_path.clone(), Some("feature/plain-oauth".into()));
+                core.machines.push(tempest_hc::Machine {
+                    id: "m1".into(),
+                    name: "buildbox".into(),
+                    target: "me@buildbox".into(),
+                    state: "connected".into(),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let listed = app.collect_listed_worktrees(cx);
+            let detached = listed.iter().find(|c| c.path == detached_wt).expect("detached listed");
+            assert_eq!(detached.branch, None, "detached HEAD must not fall back to stale branch");
+
+            let default =
+                listed.iter().find(|c| c.path == scratch.worktree).expect("default listed");
+            assert_eq!(default.prs, [WorktreePr { number: 202, is_draft: true }]);
+
+            let client = listed.iter().find(|c| c.path == client_path).expect("client listed");
+            assert_eq!(client.branch.as_deref(), Some("feature/plain-oauth"));
+            assert_eq!(client.host_path.as_deref(), Some("/srv/client/api"));
+
+            let internal =
+                listed.iter().find(|c| c.path == internal_path).expect("internal listed");
+            assert_eq!(internal.host_path.as_deref(), Some("/srv/internal/api"));
+        });
+
+        // Searching for the stale branch of the detached checkout finds nothing.
+        view.update_in(cx, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("stale-payments-branch");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.as_ref().unwrap().cached_worktree_matches().is_empty());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        // Searching by discovered branch on a plain SSH folder navigates to it.
+        view.update_in(cx, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("plain-oauth");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(client_path.as_str()));
+        });
+
+        // Searching by remote folder path disambiguates same-named plain SSH folders.
+        view.update_in(cx, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("internal");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(internal_path.as_str()));
         });
     }
 }

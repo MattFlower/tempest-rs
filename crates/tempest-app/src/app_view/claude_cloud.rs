@@ -34,6 +34,7 @@ pub(super) fn keeps_claude_cloud(command_id: &str) -> bool {
             | "find-in-files"
             | "replace-in-files"
             | "open-settings"
+            | "console-log"
             | "notifications.toggle-silence"
             | "add-repo"
             | "clone-repo"

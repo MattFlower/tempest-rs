@@ -4045,6 +4045,21 @@ impl AppCore {
         self.schedule_save(cx);
         cx.notify();
     }
+
+    pub(super) fn expand_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter_mut().find(|repo| repo.id == repo_id) else {
+            return;
+        };
+        if repo.is_expanded {
+            return;
+        }
+        repo.is_expanded = true;
+        if let Some(session) = &mut self.session {
+            session.set_repo_collapsed(repo_id, false);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
 }
 
 impl Drop for AppCore {

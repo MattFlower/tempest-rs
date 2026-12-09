@@ -30,6 +30,7 @@ pub(super) fn keeps_claude_cloud(command_id: &str) -> bool {
         "claude-cloud"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"

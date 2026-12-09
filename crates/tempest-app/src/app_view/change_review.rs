@@ -31,6 +31,7 @@ pub(super) fn keeps_change_reviews(command_id: &str) -> bool {
             | "change-review.show-last"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"

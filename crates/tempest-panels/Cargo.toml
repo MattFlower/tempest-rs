@@ -21,6 +21,7 @@ tempest-core = { path = "../tempest-core" }
 tempest-hc = { path = "../tempest-hc" }
 tempest-history = { path = "../tempest-history" }
 tempest-ui = { path = "../tempest-ui" }
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }

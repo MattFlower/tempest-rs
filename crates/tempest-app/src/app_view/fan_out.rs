@@ -128,6 +128,7 @@ pub(super) fn keeps_fan_out_view(command_id: &str) -> bool {
             | "fan-out.start"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"

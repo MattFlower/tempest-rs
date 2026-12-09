@@ -27,6 +27,7 @@ pub(super) fn keeps_scheduled_work(command_id: &str) -> bool {
         "scheduled-work"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"

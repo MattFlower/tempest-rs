@@ -86,6 +86,7 @@ use CommandCategory::*;
 pub const COMMANDS: &[Command] = &[
     command("palette.toggle", "Show Command Palette", Palette, Some("cmd+shift+p"), false),
     command("palette.files", "Go to File", Palette, Some("cmd+p"), false),
+    command("palette.worktrees", "Search Worktrees", Palette, None, false),
     command("find-in-files", "Find in Files", Palette, Some("cmd+shift+f"), false),
     command("replace-in-files", "Replace in Files", Palette, Some("cmd+alt+f"), false),
     command("palette.recent-files", "Open Recent File", Palette, Some("cmd+e"), false),

@@ -16,6 +16,7 @@ pub(super) fn keeps_pr_triage(command_id: &str) -> bool {
         "pr-triage"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"

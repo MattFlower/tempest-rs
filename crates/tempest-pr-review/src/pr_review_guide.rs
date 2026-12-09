@@ -267,7 +267,7 @@ pub fn background_visibility(depth: BriefDepth, _mostly_familiar: bool) -> (bool
     }
 }
 
-/// Whether the reading-order chapter roadmap shows inline on the Summary page.
+/// Whether the reading-order chapter roadmap shows inline on the Guide page.
 pub fn shows_chapter_roadmap(depth: BriefDepth) -> bool {
     depth == BriefDepth::Deep
 }

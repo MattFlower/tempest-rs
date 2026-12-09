@@ -892,6 +892,24 @@ impl Palette {
         self.worktree_matches_cache = Some(WorktreeMatchesCache { query, found });
     }
 
+    /// Replace the live worktree list if it changed, recomputing cached matches
+    /// for the current query and keeping the highlighted worktree selected when
+    /// it is still present.
+    pub fn set_worktrees(&mut self, worktrees: Vec<WorktreeChoice>, cx: &App) {
+        if self.worktrees.as_ref() == Some(&worktrees) {
+            return;
+        }
+        let previously_selected = self.selected_worktree().map(|choice| choice.path.clone());
+        let query = self.query(cx);
+        let found = match_worktrees_cached(&query, &worktrees);
+        self.selected = previously_selected
+            .as_deref()
+            .and_then(|path| found.iter().position(|m| worktrees[m.choice_index].path == path))
+            .unwrap_or_else(|| self.selected.min(found.len().saturating_sub(1)));
+        self.worktrees = Some(worktrees);
+        self.worktree_matches_cache = Some(WorktreeMatchesCache { query, found });
+    }
+
     /// Cached worktree matches for the last refreshed query (O(1)).
     pub fn cached_worktree_matches(&self) -> &[CachedWorktreeMatch] {
         self.worktree_matches_cache.as_ref().map_or(&[], |cache| cache.found.as_slice())

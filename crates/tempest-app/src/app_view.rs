@@ -637,6 +637,7 @@ impl AppView {
         cx.observe(&core, |this, _, cx| {
             this.sync_move_dialog_wait(cx);
             this.sync_pr_review_monitor_context(cx);
+            this.sync_worktree_palette(cx);
             cx.notify();
         })
         .detach();
@@ -2344,6 +2345,18 @@ impl AppView {
         self.attach_palette(palette, window, cx);
     }
 
+    /// Keep an already-open Worktree Search palette in sync when shared sidebar
+    /// state (worktrees, branches, PRs, issues, hosts) updates in the background.
+    fn sync_worktree_palette(&mut self, cx: &mut Context<Self>) {
+        if !self.palette.as_ref().is_some_and(|palette| palette.worktrees.is_some()) {
+            return;
+        }
+        let fresh = self.collect_listed_worktrees(cx);
+        if let Some(palette) = &mut self.palette {
+            palette.set_worktrees(fresh, cx);
+        }
+    }
+
     fn attach_palette(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(&palette.input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
@@ -2370,6 +2383,7 @@ impl AppView {
     fn local_worktree_choice(
         core: &core::AppCore,
         repo: &SourceRepo,
+        repo_display_name: &str,
         worktree: &Worktree,
         hidden: bool,
         selected: Option<&str>,
@@ -2396,7 +2410,7 @@ impl AppView {
             label: worktree.label().to_owned(),
             name: worktree.name.clone(),
             repo_id: Some(repo.id.clone()),
-            repo_name: repo.name.clone(),
+            repo_name: repo_display_name.to_owned(),
             branch,
             host_path: None,
             prs,
@@ -2454,16 +2468,60 @@ impl AppView {
         }
     }
 
+    /// Compute display names for local repositories: unique names stay as
+    /// `repo.name`, while colliding names (e.g. `/clients/api` and
+    /// `/internal/api`) include the shortest distinguishing parent suffix.
+    fn disambiguated_repo_names(repos: &[SourceRepo]) -> Vec<String> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for repo in repos {
+            *counts.entry(repo.name.to_lowercase()).or_insert(0) += 1;
+        }
+        let segments: Vec<Vec<&str>> = repos
+            .iter()
+            .map(|repo| repo.path.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>())
+            .collect();
+        repos
+            .iter()
+            .enumerate()
+            .map(|(idx, repo)| {
+                let key = repo.name.to_lowercase();
+                if counts.get(&key).copied().unwrap_or(0) <= 1 {
+                    return repo.name.clone();
+                }
+                let mine = &segments[idx];
+                if mine.len() <= 1 {
+                    return repo.path.clone();
+                }
+                for depth in 2..=mine.len() {
+                    let candidate = mine[mine.len() - depth..].join("/");
+                    let unique = repos.iter().enumerate().all(|(other_idx, other)| {
+                        if other_idx == idx || other.name.to_lowercase() != key {
+                            return true;
+                        }
+                        let theirs = &segments[other_idx];
+                        let other_suffix = theirs[theirs.len().saturating_sub(depth)..].join("/");
+                        other_suffix.to_lowercase() != candidate.to_lowercase()
+                    });
+                    if unique {
+                        return candidate;
+                    }
+                }
+                repo.path.clone()
+            })
+            .collect()
+    }
+
     /// Every worktree currently listed in the sidebar across local repositories
     /// (including collapsed repositories and hidden worktrees) and SSH hosts,
     /// in sidebar display order.
     pub(super) fn collect_listed_worktrees(&self, cx: &App) -> Vec<WorktreeChoice> {
         let core = self.core.read(cx);
         let selected = self.selected.as_deref();
+        let repo_display_names = Self::disambiguated_repo_names(&core.repos);
         let mut out = Vec::new();
         let mut seen_paths = HashSet::new();
 
-        for repo in &core.repos {
+        for (repo, repo_display_name) in core.repos.iter().zip(&repo_display_names) {
             let worktrees = core.worktrees.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
             let (local_hidden, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
                 worktrees.iter().partition(|wt| core.is_worktree_hidden(&wt.path));
@@ -2492,7 +2550,12 @@ impl AppView {
                     SidebarWorktreeItem::Local(worktree) => {
                         if seen_paths.insert(worktree.path.clone()) {
                             out.push(Self::local_worktree_choice(
-                                core, repo, worktree, false, selected,
+                                core,
+                                repo,
+                                repo_display_name,
+                                worktree,
+                                false,
+                                selected,
                             ));
                         }
                     }
@@ -2502,7 +2565,7 @@ impl AppView {
                             out.push(Self::host_worktree_choice(
                                 core,
                                 Some(repo.id.clone()),
-                                &repo.name,
+                                repo_display_name,
                                 folder,
                                 selected,
                             ));
@@ -2514,7 +2577,14 @@ impl AppView {
             let raw_hidden: Vec<Worktree> = local_hidden.into_iter().cloned().collect();
             for worktree in core.ordered_worktrees_for(&repo.path, &raw_hidden) {
                 if seen_paths.insert(worktree.path.clone()) {
-                    out.push(Self::local_worktree_choice(core, repo, worktree, true, selected));
+                    out.push(Self::local_worktree_choice(
+                        core,
+                        repo,
+                        repo_display_name,
+                        worktree,
+                        true,
+                        selected,
+                    ));
                 }
             }
         }
@@ -2583,6 +2653,23 @@ impl AppView {
         out
     }
 
+    /// Dismiss any full-window covering view (PR Review, managers, etc.) and
+    /// focus the current worktree's active tab.
+    fn reveal_selected_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pr_review_open {
+            self.set_pr_review_open(false, window, cx);
+        }
+        self.managing = None;
+        self.fan_out_view = None;
+        self.scheduled_work = None;
+        self.claude_cloud = None;
+        self.change_reviews = None;
+        self.file_menu = None;
+        self.tab_menu = None;
+        self.focus_current_tab(window, cx);
+        cx.notify();
+    }
+
     fn navigate_to_worktree(
         &mut self,
         choice: &WorktreeChoice,
@@ -2599,20 +2686,30 @@ impl AppView {
             cx.notify();
             return;
         }
-        let owned_elsewhere = self
+        let owner = self
             .core
             .read(cx)
             .primary_window_for(&choice.path)
-            .is_some_and(|w| w.id != self.window_id);
-        if !owned_elsewhere {
-            if self.pr_review_open {
-                self.set_pr_review_open(false, window, cx);
-            }
-            if let Some(repo_id) = &choice.repo_id {
-                self.core.update(cx, |core, cx| core.expand_repo(repo_id, cx));
-                if self.is_worktree_hidden(&choice.path, cx) {
-                    self.hidden_shown.insert(repo_id.clone());
-                }
+            .filter(|w| w.id != self.window_id)
+            .map(|w| (w.handle, w.view.clone()));
+        if let Some((handle, view)) = owner {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, other_window, cx| {
+                    other_window.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.reveal_selected_worktree(other_window, cx);
+                    });
+                });
+            });
+            return;
+        }
+        if self.pr_review_open {
+            self.set_pr_review_open(false, window, cx);
+        }
+        if let Some(repo_id) = &choice.repo_id {
+            self.core.update(cx, |core, cx| core.expand_repo(repo_id, cx));
+            if self.is_worktree_hidden(&choice.path, cx) {
+                self.hidden_shown.insert(repo_id.clone());
             }
         }
         self.select_worktree(&choice.path, window, cx);
@@ -8281,6 +8378,174 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert_eq!(app.selected.as_deref(), Some(internal_path.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn worktree_search_live_updates_disambiguates_local_repos_and_reveals_other_window(
+        cx: &mut TestAppContext,
+    ) {
+        use super::test_support::{add_second_worktree, app_on_repo, eventually};
+        use tempest_core::pr::detail::{BranchPr, PrState};
+
+        let (scratch, win1, cx1) = app_on_repo(cx);
+        let alpha = add_second_worktree(&scratch, "alpha", &win1, cx1);
+        let core = win1.read_with(cx1, |app, _| app.core.clone());
+
+        // 1. Live updates while Worktree Search is already open: newly discovered PR
+        // becomes searchable without reopening, and dismissing it removes it.
+        win1.update_in(cx1, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx1.run_until_parked();
+        cx1.simulate_input("#515");
+        cx1.run_until_parked();
+        win1.read_with(cx1, |app, _| {
+            assert!(app.palette.as_ref().unwrap().cached_worktree_matches().is_empty());
+        });
+
+        let pr_url = "https://github.com/acme/demo/pull/515";
+        core.update(cx1, |core, cx| {
+            core.sidebar_info.entry(alpha.clone()).or_default().bookmark_name =
+                Some("alpha".into());
+            core.discovered_branch_prs.insert(
+                alpha.clone(),
+                pr_watch::DiscoveredBranchPrs {
+                    head: Some("alpha".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: vec![BranchPr {
+                        number: 515,
+                        url: pr_url.into(),
+                        title: "Live PR".into(),
+                        state: PrState::Open,
+                    }],
+                },
+            );
+            cx.notify();
+        });
+        cx1.run_until_parked();
+        win1.read_with(cx1, |app, _| {
+            let palette = app.palette.as_ref().unwrap();
+            assert_eq!(palette.cached_worktree_matches().len(), 1);
+            assert_eq!(palette.selected_worktree().map(|c| c.path.as_str()), Some(alpha.as_str()));
+        });
+
+        win1.update(cx1, |app, cx| app.dismiss_pr(pr_url, cx));
+        cx1.run_until_parked();
+        win1.read_with(cx1, |app, _| {
+            assert!(
+                app.palette.as_ref().unwrap().cached_worktree_matches().is_empty(),
+                "dismissed PR disappears from an already-open palette"
+            );
+        });
+        cx1.simulate_keystrokes("escape");
+        cx1.run_until_parked();
+
+        // 2. Duplicate local repository names are disambiguated by parent directory.
+        let make_repo = |parent: &str| {
+            let dir = scratch.repo.parent().unwrap().join(parent).join("api");
+            std::fs::create_dir_all(&dir).unwrap();
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.email", "t@example.com"],
+                &["config", "user.name", "T"],
+            ] {
+                assert!(
+                    std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(&dir)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            std::fs::write(dir.join("README.md"), parent).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["add", "."])
+                    .current_dir(&dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new("git")
+                    .args(["commit", "-q", "-m", "init"])
+                    .current_dir(&dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            dir.canonicalize().unwrap().to_string_lossy().into_owned()
+        };
+        let clients_api = make_repo("clients");
+        let internal_api = make_repo("internal");
+        core.update(cx1, |core, cx| {
+            let mgr = core.manager.as_ref().unwrap().clone();
+            for path in [&clients_api, &internal_api] {
+                let mut locked = mgr.lock();
+                let repo = locked.add_repo(path).expect("add duplicate-named repo");
+                let wts = locked.worktrees(&repo.id);
+                drop(locked);
+                core.repos.push(repo.clone());
+                core.worktrees.insert(repo.id, wts);
+            }
+            cx.notify();
+        });
+        cx1.run_until_parked();
+        win1.read_with(cx1, |app, cx| {
+            let listed = app.collect_listed_worktrees(cx);
+            let unique_repo = listed.iter().find(|c| c.path == scratch.worktree).unwrap();
+            assert_eq!(unique_repo.repo_name, "repo", "unique repo names stay unprefixed");
+            let clients = listed.iter().find(|c| c.path == clients_api).unwrap();
+            let internal = listed.iter().find(|c| c.path == internal_api).unwrap();
+            assert_eq!(clients.repo_name, "clients/api");
+            assert_eq!(internal.repo_name, "internal/api");
+        });
+        win1.update_in(cx1, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx1.run_until_parked();
+        cx1.simulate_input("clients/api");
+        cx1.run_until_parked();
+        cx1.simulate_keystrokes("enter");
+        cx1.run_until_parked();
+        win1.read_with(cx1, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(clients_api.as_str()));
+        });
+
+        // 3. Navigating to a worktree owned by another window clears its covering view.
+        win1.update_in(cx1, |app, window, cx| app.run_command("window.new", window, cx));
+        eventually(cx1, "second window opens", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        let (handle2, win2) = core.read_with(cx1, |core, _| {
+            let w = &core.windows[1];
+            (w.handle, w.view.upgrade().expect("second window view"))
+        });
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            win2.update_in(&mut cx2, |app, window, cx| {
+                app.select_worktree(&alpha, window, cx);
+                app.run_command("worktree-manager", window, cx);
+            });
+            cx2.run_until_parked();
+            win2.read_with(&cx2, |app, _| {
+                assert!(app.managing.is_some(), "window 2 is showing Worktree Manager");
+            });
+        }
+        let cx1 = &mut gpui_kit::VisualTestContext::from_window(
+            core.read_with(cx, |core, _| core.windows[0].handle),
+            cx,
+        );
+        win1.update_in(cx1, |app, window, cx| app.run_command("palette.worktrees", window, cx));
+        cx1.run_until_parked();
+        cx1.simulate_input("alpha");
+        cx1.run_until_parked();
+        cx1.simulate_keystrokes("enter");
+        cx1.run_until_parked();
+        win2.read_with(cx1, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(alpha.as_str()));
+            assert!(
+                app.managing.is_none(),
+                "navigating from another window dismisses the owning window's covering view"
+            );
         });
     }
 }

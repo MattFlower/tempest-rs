@@ -643,6 +643,7 @@ impl AppView {
         self.pr_review_open = open;
         if open {
             // These cover the same place: one at a time.
+            self.pr_triage_open = false;
             self.fan_out_view = None;
             self.managing = None;
             self.scheduled_work = None;
@@ -672,6 +673,7 @@ impl AppView {
         let repos = self.core.read(cx).local_repos();
         let newly_shown = !std::mem::replace(&mut self.pr_review_shown, true);
         let pending = self.pending_review.take();
+        let pending_summary = self.pending_review_summary.take();
         match &self.pr_review {
             Some(view) => {
                 let (config, lsp) = {
@@ -687,6 +689,8 @@ impl AppView {
                     }
                     if let Some(pr) = pending {
                         view.open_changes(pr, cx);
+                    } else if let Some(pr) = pending_summary {
+                        view.open_pr(pr, cx);
                     }
                 });
                 if newly_shown {
@@ -1038,12 +1042,17 @@ impl AppView {
                                 core.on_pr_merge_conflict(&owner, &repo, number, cx);
                             });
                         }
+                        PrReviewEvent::OpenTriage => {
+                            this.set_pr_triage_open(true, window, cx);
+                        }
                     }
                 })
                 .detach();
                 view.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
                 if let Some(pr) = pending {
                     view.update(cx, |view, cx| view.open_changes(pr, cx));
+                } else if let Some(pr) = pending_summary {
+                    view.update(cx, |view, cx| view.open_pr(pr, cx));
                 }
                 if newly_shown {
                     view.focus_handle(cx).focus(window, cx);

@@ -130,7 +130,8 @@ pub enum DetailState {
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mergeable {
     Mergeable,
     Conflicting,
@@ -139,7 +140,8 @@ pub enum Mergeable {
 }
 
 /// Rolled-up CI status across a PR's checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChecksRollup {
     Passing,
     Pending,
@@ -475,7 +477,7 @@ pub(super) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
         .map_err(map_gh_error)
 }
 
-fn gh_with_input(tools: &Tools, args: &[&str], input: &[u8]) -> Result<Output, String> {
+pub(super) fn gh_with_input(tools: &Tools, args: &[&str], input: &[u8]) -> Result<Output, String> {
     tools
         .gh
         .output_with_env_and_stdin(
@@ -610,7 +612,11 @@ pub fn repo_key(slug: &str) -> Option<String> {
         .then(|| format!("{owner}/{repo}").to_ascii_lowercase())
 }
 
-fn search(tools: &Tools, query: &[&str], scope: &ListScope) -> Result<Vec<ListedPr>, String> {
+pub(crate) fn search(
+    tools: &Tools,
+    query: &[&str],
+    scope: &ListScope,
+) -> Result<Vec<ListedPr>, String> {
     let qualifiers = scope.qualifiers();
     let mut args =
         vec!["search", "prs", "--state=open", "--json", SEARCH_FIELDS, "--limit", "100", "--"];

@@ -128,6 +128,7 @@ pub(super) fn keeps_fan_out_view(command_id: &str) -> bool {
             | "fan-out.start"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"
@@ -1050,6 +1051,7 @@ impl AppView {
         };
         // Putting other window-covering overlays away first.
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.scheduled_work = None;
         self.claude_cloud = None;

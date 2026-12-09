@@ -1254,6 +1254,116 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                 ),
         )
         .group(
+            SettingGroup::new()
+                .title("PR Triage")
+                .description(
+                    "Classifies incoming pull requests into straightforward (low-risk, contained, in your area) versus needing deeper human review. You can also edit this from Setup inside PR Triage.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Area of responsibility",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .pr_triage
+                                    .as_ref()
+                                    .map(|t| t.area_of_responsibility.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut triage = config.pr_triage.clone().unwrap_or_default();
+                                triage.area_of_responsibility = value.to_string();
+                                config.pr_triage = triage.normalized();
+                            },
+                        ),
+                    )
+                    .description(
+                        "Areas, folders, services, or domains you own. Straightforward PRs must stay within this area.",
+                    ),
+                )
+                .item(
+                    SettingItem::new(
+                        "Additional review criteria",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .pr_triage
+                                    .as_ref()
+                                    .and_then(|t| t.extra_criteria.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut triage = config.pr_triage.clone().unwrap_or_default();
+                                triage.extra_criteria = kept(value);
+                                config.pr_triage = triage.normalized();
+                            },
+                        ),
+                    )
+                    .description("Optional extra rules for what requires human review."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Classification agent",
+                        choice(
+                            view,
+                            &[
+                                ("auto", "Auto (first installed)"),
+                                ("claude", "Claude"),
+                                ("codex", "Codex"),
+                                ("antigravity", "Antigravity"),
+                            ],
+                            |config| {
+                                config
+                                    .pr_triage
+                                    .as_ref()
+                                    .and_then(|t| t.agent)
+                                    .map(|a| a.as_str())
+                                    .unwrap_or("auto")
+                                    .into()
+                            },
+                            |config, value| {
+                                use tempest_core::pr::understanding::ReviewAgentKind;
+                                let mut triage = config.pr_triage.clone().unwrap_or_default();
+                                triage.agent = match value.as_ref() {
+                                    "claude" => Some(ReviewAgentKind::Claude),
+                                    "codex" => Some(ReviewAgentKind::Codex),
+                                    "antigravity" => Some(ReviewAgentKind::Antigravity),
+                                    _ => None,
+                                };
+                                config.pr_triage = triage.normalized();
+                            },
+                        ),
+                    )
+                    .description("Headless agent used to classify pull requests in PR Triage."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Include team review requests",
+                        switch(
+                            view,
+                            |config| {
+                                config
+                                    .pr_triage
+                                    .as_ref()
+                                    .is_some_and(|t| t.should_include_team_reviews())
+                            },
+                            |config, on| {
+                                let mut triage = config.pr_triage.clone().unwrap_or_default();
+                                triage.include_team_reviews = on.then_some(true);
+                                config.pr_triage = triage.normalized();
+                            },
+                        ),
+                    )
+                    .description(
+                        "Also show pull requests requesting review from one of your GitHub teams.",
+                    ),
+                ),
+        )
+        .group(
             SettingGroup::new().title("Subscriptions").item(
                 SettingItem::new(
                     "Show plan usage in the status bar",

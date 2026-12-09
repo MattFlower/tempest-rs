@@ -27,6 +27,7 @@ pub(super) fn keeps_scheduled_work(command_id: &str) -> bool {
         "scheduled-work"
             | "palette.toggle"
             | "palette.files"
+            | "palette.worktrees"
             | "palette.recent-files"
             | "find-in-files"
             | "replace-in-files"
@@ -73,6 +74,7 @@ impl AppView {
             return;
         }
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.claude_cloud = None;

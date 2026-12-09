@@ -86,6 +86,7 @@ use CommandCategory::*;
 pub const COMMANDS: &[Command] = &[
     command("palette.toggle", "Show Command Palette", Palette, Some("cmd+shift+p"), false),
     command("palette.files", "Go to File", Palette, Some("cmd+p"), false),
+    command("palette.worktrees", "Search Worktrees", Palette, None, false),
     command("find-in-files", "Find in Files", Palette, Some("cmd+shift+f"), false),
     command("replace-in-files", "Replace in Files", Palette, Some("cmd+alt+f"), false),
     command("palette.recent-files", "Open Recent File", Palette, Some("cmd+e"), false),
@@ -138,6 +139,8 @@ pub const COMMANDS: &[Command] = &[
     command("notifications.toggle-silence", "Toggle Silence All Notifications", App, None, false),
     // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
     command("dashboard-view", "Toggle PR Review View", View, Some("cmd+4"), false),
+    // Not in tempest2: triage incoming PRs into straightforward vs needs human review.
+    command("pr-triage", "PR Triage", View, None, false),
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("vcs.add-comment", "Add Diff Comment", View, Some("cmd+alt+c"), false),

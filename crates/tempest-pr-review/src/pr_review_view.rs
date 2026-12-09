@@ -185,6 +185,8 @@ pub enum PrReviewEvent {
     /// conflict, so `AppCore` can immediately re-poll the PR (including REST
     /// mergeability probing) for Auto-fix.
     MergeConflict { owner: String, repo: String, number: u64 },
+    /// Switch to the PR Triage screen.
+    OpenTriage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -995,6 +997,20 @@ impl PrReviewView {
             });
         })
         .detach();
+    }
+
+    /// Show a pull request's overview in PR Review, always reloading fresh
+    /// detail and diff even when the same PR was previously selected.
+    pub fn open_pr(&mut self, pr: PrRef, cx: &mut Context<Self>) {
+        if self.selected.as_ref() == Some(&pr) {
+            self.deselect(cx);
+        }
+        self.select(pr, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn selected_pr(&self) -> Option<&PrRef> {
+        self.selected.as_ref()
     }
 
     /// Show a pull request's changes.
@@ -4440,6 +4456,17 @@ impl PrReviewView {
                             .border_1()
                             .border_color(theme::surface1())
                             .child(Input::new(&self.filter).appearance(false)),
+                    )
+                    .child(
+                        chrome::tool_button(
+                            "review-open-triage",
+                            IconName::ListChecks,
+                            None,
+                            "Open PR Triage",
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(PrReviewEvent::OpenTriage);
+                        })),
                     )
                     .child(
                         chrome::tool_button(

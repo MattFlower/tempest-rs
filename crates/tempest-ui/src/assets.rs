@@ -57,6 +57,8 @@ gpui_kit::assets::icon_assets!(
         MessageSquare,
         // Change Reviews.
         FileSearch,
+        // PR Triage.
+        ListChecks,
         // Claude Cloud Sessions.
         Cloud,
         // Browser downloads.
@@ -106,6 +108,7 @@ mod tests {
             IconName::GitBranch,
             IconName::Bell,
             IconName::GitPullRequest,
+            IconName::ListChecks,
             IconName::FileSearch,
             IconName::HardDrive,
             IconName::Columns2,
@@ -118,6 +121,7 @@ mod tests {
             IconName::BellOff,
             IconName::BookOpenText,
             IconName::Download,
+            IconName::Search,
             IconName::Server,
         ] {
             let path = icon.path();

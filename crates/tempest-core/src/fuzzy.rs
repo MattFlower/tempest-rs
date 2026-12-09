@@ -16,18 +16,25 @@ pub fn fuzzy_match(query: &str, label: &str) -> Option<FuzzyMatch> {
         return Some(FuzzyMatch { indices: Vec::new(), score: 0 });
     }
     let label_chars: Vec<char> = label.chars().collect();
-    let mut wanted = query.chars().flat_map(char::to_lowercase).peekable();
+    let wanted: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut w = 0;
     let mut indices = Vec::new();
     for (index, c) in label_chars.iter().enumerate() {
-        let Some(next) = wanted.peek() else {
+        if w >= wanted.len() {
             break;
-        };
-        if c.to_lowercase().next() == Some(*next) {
+        }
+        let mut matched = false;
+        for lc in c.to_lowercase() {
+            if w < wanted.len() && lc == wanted[w] {
+                w += 1;
+                matched = true;
+            }
+        }
+        if matched {
             indices.push(index);
-            wanted.next();
         }
     }
-    if wanted.peek().is_some() {
+    if w < wanted.len() {
         return None;
     }
 
@@ -82,5 +89,13 @@ mod tests {
     fn better_matches_rank_higher() {
         assert!(score("clo", "Close Tab") > score("clo", "Add Remote Repository clone"));
         assert!(score("nt", "New Tab") > score("nt", "Toggle Maximize Pane window tab"));
+    }
+
+    #[test]
+    fn handles_multi_char_lowercase_expansions() {
+        let matched = fuzzy_match("İb", "İstanbul").expect("dotted capital I should match");
+        assert_eq!(matched.indices, [0, 5]);
+        let plain = fuzzy_match("ib", "İstanbul").expect("ascii i still matches dotted capital I");
+        assert_eq!(plain.indices, [0, 5]);
     }
 }

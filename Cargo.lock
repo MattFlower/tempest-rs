@@ -7980,6 +7980,7 @@ dependencies = [
  "tempest-history",
  "tempest-ui",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -1976,46 +1976,26 @@ impl AppCore {
             self.open_console_log_window(cx);
             return;
         }
-        if let Some(console_handle) = self.console_log_window {
+        // When Console Log is the active window, File → Close Window closes it
+        // rather than a workspace window behind it. Every other menu command
+        // continues to dispatch to the most recently active workspace window so
+        // commands can be run while inspecting the Console Log.
+        if command_id == "window.close"
+            && let Some(console_handle) = self.console_log_window
+        {
             let fallback = self.active_or_first_window().map(|w| (w.handle, w.view.clone()));
             cx.defer(move |cx| {
-                let console_active = console_handle
+                let closed_console = console_handle
                     .update(cx, |_, window, _| {
-                        let active = window.is_window_active();
-                        if active && command_id == "window.close" {
+                        if window.is_window_active() {
                             window.remove_window();
+                            true
+                        } else {
+                            false
                         }
-                        active
                     })
                     .unwrap_or(false);
-                if console_active {
-                    // Do not let workspace/tab/pane/editor menu commands act on a
-                    // workspace window behind Console Log. Only global app-level
-                    // commands route to the main window (bringing it forward).
-                    let is_app_level = matches!(
-                        command_id,
-                        "about"
-                            | "check-for-updates"
-                            | "open-settings"
-                            | "notifications.toggle-silence"
-                            | "install-herdr-core"
-                    );
-                    if !is_app_level {
-                        return;
-                    }
-                    if let Some((handle, view)) = fallback {
-                        let ran = handle.update(cx, |_, window, cx| {
-                            window.activate_window();
-                            let _ = view
-                                .update(cx, |view, cx| view.run_command(command_id, window, cx));
-                        });
-                        if let Err(error) = ran {
-                            eprintln!("could not run {command_id} from the menu: {error}");
-                        }
-                    }
-                    return;
-                }
-                if let Some((handle, view)) = fallback {
+                if !closed_console && let Some((handle, view)) = fallback {
                     let ran = handle.update(cx, |_, window, cx| {
                         let _ =
                             view.update(cx, |view, cx| view.run_command(command_id, window, cx));

@@ -654,26 +654,27 @@ mod tests {
         );
         assert_eq!(cx.update(|_, cx| cx.windows().len()), windows_before + 1);
 
-        // With Console Log active, workspace menu commands like Close Tab do
-        // not act on the workspace window behind it, while Close Window closes
-        // Console Log itself.
+        // With Console Log active, menu commands still run against the
+        // workspace window while Console Log stays open, and File → Close
+        // Window closes Console Log itself.
         let console_handle = first_handle.unwrap();
         let tab_count_before = view
             .read_with(cx, |app, cx| app.current_pane(cx).map(|pane| pane.tabs.len()).unwrap_or(0));
         cx.update(|_, cx| {
             let _ = console_handle.update(cx, |_, window, _| window.activate_window());
         });
-        cx.dispatch_action(RunCommand("close-tab"));
+        cx.dispatch_action(RunCommand("help.keymap"));
         cx.run_until_parked();
         let tab_count_after = view
             .read_with(cx, |app, cx| app.current_pane(cx).map(|pane| pane.tabs.len()).unwrap_or(0));
         assert_eq!(
-            tab_count_after, tab_count_before,
-            "close-tab while Console Log is active must not close a tab behind it"
+            tab_count_after,
+            tab_count_before + 1,
+            "menu commands should still run in the workspace window while Console Log is active"
         );
         assert!(
             core.read_with(cx, |core, _| core.console_log_window_handle()).is_some(),
-            "Console Log remains open after ignored close-tab"
+            "Console Log remains open after running a menu command"
         );
 
         // File → Close Window closes the active Console Log window without closing the main window.

@@ -5307,7 +5307,8 @@ impl AppView {
                 move |bounds, _, cx| {
                     let old = widths.borrow_mut().insert(pane_id, bounds.size.width);
                     if old != Some(bounds.size.width) {
-                        cx.notify(view);
+                        // Deferred: a notification while drawing is lost.
+                        cx.defer(move |cx| cx.notify(view));
                     }
                 },
                 |_, _, _, _| {},
@@ -5345,6 +5346,9 @@ impl AppView {
             let on_dark = selected && theme::is_light() && tab.needs_terminal();
             let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
             let (close_pane_id, close_tab_id) = (pane.id.clone(), tab.id.clone());
+            let tab_kind = tab.kind;
+            let minimum = if selected { minimums.selected } else { minimums.other };
+            let frame = TabFrame::for_minimum(minimum, selected);
             tab_bar = tab_bar.child(
                 div()
                     .id(SharedString::from(format!("tab-{}", tab.id)))
@@ -5358,22 +5362,16 @@ impl AppView {
                     // way first; the one in front keeps room for its close
                     // button, the others for their icon, while there is room.
                     .flex_shrink(1.)
-                    .min_w(px(if selected { minimums.selected } else { minimums.other }))
+                    .min_w(px(minimum))
                     .overflow_hidden()
-                    .map(|tab| {
-                        if selected || minimums.other >= OTHER_TAB_MIN {
-                            tab.px_3()
-                        } else {
-                            tab.px_1()
-                        }
-                    })
+                    .px(px(frame.padding))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(frame.gap))
                     .cursor_pointer()
                     .text_size(px(12.))
                     .relative()
-                    .border_r_1()
+                    .when(frame.border, |tab| tab.border_r_1())
                     .border_color(theme::surface0())
                     .text_color(match (selected, on_dark) {
                         (true, true) => theme::on_terminal(false),
@@ -5395,16 +5393,18 @@ impl AppView {
                                 .build(window, cx)
                         }
                     })
-                    .child(
-                        Icon::new(chrome::tab_icon(tab.kind))
-                            .with_size(px(13.))
-                            .flex_none()
-                            .text_color(match (selected, on_dark) {
-                                (true, true) => theme::on_terminal(true),
-                                (true, false) => theme::subtext(),
-                                (false, _) => theme::overlay(),
-                            }),
-                    )
+                    .when(frame.icon, |tab| {
+                        tab.child(
+                            Icon::new(chrome::tab_icon(tab_kind))
+                                .with_size(px(13.))
+                                .flex_none()
+                                .text_color(match (selected, on_dark) {
+                                    (true, true) => theme::on_terminal(true),
+                                    (true, false) => theme::subtext(),
+                                    (false, _) => theme::overlay(),
+                                }),
+                        )
+                    })
                     .on_mouse_down(MouseButton::Left, {
                         let candidate = DraggedTab {
                             pane_id: pane.id.clone(),
@@ -6461,6 +6461,44 @@ const SELECTED_TAB_MIN: f32 = 70.;
 /// The narrowest the other tabs get while there is room: padding and icon.
 const OTHER_TAB_MIN: f32 = 40.;
 
+/// How a tab is laid out at its minimum width. A tab is never drawn
+/// narrower than its padding and border, so narrow minimums shed those
+/// (and, for the tab in front, the icon and gaps, to keep the close button).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabFrame {
+    padding: f32,
+    gap: f32,
+    border: bool,
+    icon: bool,
+}
+
+impl TabFrame {
+    fn for_minimum(minimum: f32, selected: bool) -> Self {
+        let usual = Self { padding: 12., gap: 8., border: true, icon: true };
+        if selected {
+            return if minimum >= SELECTED_TAB_MIN {
+                usual
+            } else {
+                // Just the close button, with what is left of the label.
+                Self { padding: 4., gap: 0., icon: false, ..usual }
+            };
+        }
+        match minimum {
+            m if m >= OTHER_TAB_MIN => usual,
+            // Padding and border with the 13px icon.
+            m if m >= 22. => Self { padding: 4., ..usual },
+            m if m >= 1. => Self { padding: 0., ..usual },
+            _ => Self { padding: 0., border: false, ..usual },
+        }
+    }
+
+    /// The narrowest the layout lets a tab with this frame be.
+    #[cfg(test)]
+    fn floor(self) -> f32 {
+        self.padding * 2. + if self.border { 1. } else { 0. }
+    }
+}
+
 /// The narrowest a pane's tabs may become.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TabMinimums {
@@ -6578,6 +6616,20 @@ mod tests {
         terminal.read_with(cx, |terminal, _| assert!(terminal.menu_is_open()));
     }
 
+    #[test]
+    fn a_tab_frame_never_needs_more_than_its_minimum() {
+        for tenth in 0..1000 {
+            let minimum = tenth as f32 / 10.;
+            assert!(TabFrame::for_minimum(minimum, false).floor() <= minimum, "{minimum}");
+            // The tab in front keeps its close button down to the narrowest
+            // a pane may be (60px, less the New Tab button).
+            if minimum >= 25. {
+                let frame = TabFrame::for_minimum(minimum, true);
+                assert!(frame.floor() + 16. <= minimum, "{minimum}: {frame:?}");
+            }
+        }
+    }
+
     #[gpui_kit::test]
     fn tabs_shrink_to_fit_the_bar(cx: &mut TestAppContext) {
         // However many tabs are open, each one stays within the bar
@@ -6585,7 +6637,17 @@ mod tests {
         // button of the tab in front and the New Tab button.
         let (_scratch, view, cx) = app_on_repo(cx);
         cx.run_until_parked();
-        for count in [30, 100] {
+        let size = cx.update(|window, _| window.viewport_size());
+        let full = (size.width, size.height);
+        // The last round is in a bar barely wider than the narrowest pane.
+        for (count, narrow) in [(30, false), (100, false), (400, false), (400, true)] {
+            if narrow {
+                let pane_id =
+                    view.read_with(cx, |app, cx| app.current_pane(cx).unwrap().id.clone());
+                let left = cx.debug_bounds(format!("tab-bar-{pane_id}").leak()).unwrap().left();
+                cx.simulate_resize(gpui_kit::size(left + px(64.), full.1));
+                cx.run_until_parked();
+            }
             let (pane_id, tab_ids, selected) = view.update_in(cx, |app, window, cx| {
                 let pane_id = app.current_pane(cx).unwrap().id.clone();
                 while app.current_pane(cx).unwrap().tabs.len() < count {

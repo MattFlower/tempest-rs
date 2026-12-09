@@ -81,7 +81,8 @@ actions!(
         ActualSize,
         Reload,
         FocusAddress,
-        TogglePick
+        TogglePick,
+        CopyUrl
     ]
 );
 
@@ -104,6 +105,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-r", Reload, context),
         KeyBinding::new("cmd-l", FocusAddress, context),
         KeyBinding::new("cmd-shift-e", TogglePick, context),
+        KeyBinding::new("cmd-shift-c", CopyUrl, context),
     ]
 }
 
@@ -557,6 +559,9 @@ pub struct BrowserView {
     confined_file_url: Rc<RefCell<Option<String>>>,
     /// Local mirrored HTML file backing a confined remote MCP page.
     confined_remote_file: Option<PathBuf>,
+    /// True while the tab's current navigation is displaying `confined_remote_file`
+    /// (loaded under an opaque `about:blank` origin) rather than an explicit navigation away.
+    confined_remote_showing: bool,
     /// Where screenshots of picks are kept, once the app has said.
     captures_dir: Option<PathBuf>,
     /// The agent this pane last sent a pick to.
@@ -757,6 +762,7 @@ impl BrowserView {
             markdown_preview_url,
             confined_file_url,
             confined_remote_file: None,
+            confined_remote_showing: false,
             captures_dir: None,
             last_pick_target: None,
             control,
@@ -1505,8 +1511,10 @@ impl BrowserView {
             && self.confined_remote_file.is_some()
             && is_same_document_url(url, own)
         {
+            self.confined_remote_showing = true;
             self.load_confined_remote_html(window, cx);
         } else {
+            self.confined_remote_showing = false;
             let has_loopback_scope = self.nav_gate.borrow().allowed_loopback_endpoints.is_some();
             match (&self.page, request) {
                 (Some(page), Some(request)) if !has_loopback_scope => page.load_request(request),
@@ -1568,6 +1576,50 @@ impl BrowserView {
     fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.viewer.is_none() {
             self.address.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// The current page URL to copy, preferring WebKit's live URL when not mid-load
+    /// and falling back to the logical remote URL when a forward is suspended
+    /// or waiting on an offer.
+    fn url_to_copy(&self) -> String {
+        if let Some(offer) = self.forward_offer.as_ref() {
+            return offer.requested_url.clone();
+        }
+        if self.forward_badge.is_some()
+            && (self.state.url.is_empty() || self.state.url.eq_ignore_ascii_case("about:blank"))
+            && let Some(saved) = self.suspended_remote_url.as_ref()
+        {
+            return saved.clone();
+        }
+        if self.confined_remote_showing {
+            if !self.state.url.is_empty() && !self.state.url.eq_ignore_ascii_case("about:blank") {
+                return self.state.url.clone();
+            }
+            if let Some(confined) = self.confined_file_url.borrow().as_ref() {
+                return confined.clone();
+            }
+        }
+        let live = self
+            .page
+            .as_ref()
+            .filter(|_| {
+                !self.confined_remote_showing && self.failure.is_none() && !self.provisional_loading
+            })
+            .map(|page| page.state().url)
+            .filter(|url| !url.is_empty());
+        live.unwrap_or_else(|| self.state.url.clone())
+    }
+
+    /// Copy the current page's URL to the clipboard. A file viewer has no web URL.
+    fn copy_url(&self, cx: &mut Context<Self>) {
+        if self.viewer.is_some() || self.refused.is_some() {
+            return;
+        }
+        let address = self.url_to_copy();
+        if !address.is_empty() {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address));
+            cx.emit(BrowserViewEvent::Notice("Copied page address.".to_owned()));
         }
     }
 
@@ -1795,7 +1847,7 @@ impl BrowserView {
                     }
                 }
                 ContextMenuAction::CopyPageUrl(url) => {
-                    let address = if url.is_empty() { self.state.url.clone() } else { url };
+                    let address = if url.is_empty() { self.url_to_copy() } else { url };
                     if !address.is_empty() {
                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address));
                         cx.emit(BrowserViewEvent::Notice("Copied page address.".to_owned()));
@@ -2871,6 +2923,7 @@ impl Render for BrowserView {
                         this.step_zoom(0, cx)
                     }))
                     .separator()
+                    .item(act("Copy Page Address".to_owned(), |this, _, cx| this.copy_url(cx)))
                     .item(act("Open in Default Browser".to_owned(), |this, _, cx| {
                         if !this.state.url.is_empty() {
                             cx.emit(BrowserViewEvent::OpenExternally(this.state.url.clone()));
@@ -3089,6 +3142,7 @@ impl Render for BrowserView {
                 cx.listener(|this, _: &FocusAddress, window, cx| this.focus_address(window, cx)),
             )
             .on_action(cx.listener(|this, _: &TogglePick, window, cx| this.toggle_pick(window, cx)))
+            .on_action(cx.listener(|this, _: &CopyUrl, _, cx| this.copy_url(cx)))
             // Escape puts away whichever bar or mode is active when the pane
             // has the keyboard; in the page, `PageEvent::Escape` handles find
             // and the picker hears Escape itself.
@@ -5796,7 +5850,7 @@ mod tests {
             })
             .collect();
         taken.sort();
-        // Find, find again, zoom, reload, the address field and picking.
+        // Find, find again, zoom, reload, the address field, copying the URL and picking.
         // Copy, paste, undo, select all and the rest stay the page's.
         assert_eq!(
             taken,
@@ -5809,6 +5863,7 @@ mod tests {
                 "cmd-g",
                 "cmd-l",
                 "cmd-r",
+                "cmd-shift-c",
                 "cmd-shift-e",
                 "cmd-shift-g"
             ]
@@ -7652,6 +7707,7 @@ mod native {
             view.reserve_action::<super::Reload>();
             view.reserve_action::<super::FocusAddress>();
             view.reserve_action::<super::TogglePick>();
+            view.reserve_action::<super::CopyUrl>();
         }
 
         /// Detach the `WKWebView` from its previous window's `NativeView` and

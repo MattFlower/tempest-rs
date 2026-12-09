@@ -3392,6 +3392,211 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn cmd_shift_c_copies_browser_url_to_clipboard(cx: &mut TestAppContext) {
+        use tempest_core::port_forward::ForwardState;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        eventually(cx, "the address field has the keyboard", |cx| address_focused(&browser, cx));
+
+        // On a blank tab with no URL, Cmd+Shift+C leaves the clipboard alone.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some("before".into()));
+        assert_eq!(view.read_with(cx, |app, cx| app.core.read(cx).notice.clone()), None);
+
+        // Once a page is loaded, Cmd+Shift+C copies its URL and shows a notice.
+        let url = "https://example.com/docs?q=1#top";
+        browser.update_in(cx, |browser, window, cx| browser.navigate(url, window, cx));
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(url.to_owned()));
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).notice.clone()).as_deref(),
+            Some("Copied page address.")
+        );
+
+        // Typing draft text into the address bar does not change what Cmd+Shift+C copies.
+        cx.simulate_keystrokes("cmd-l");
+        cx.simulate_input("draft-not-submitted");
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("reset".into()));
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(url.to_owned()));
+
+        // A refused URL is not copied.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.navigate("javascript:alert(1)", window, cx);
+        });
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("keep".into()));
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some("keep".into()));
+
+        // A failed navigation still copies the address that was attempted.
+        let failed_url = "http://no-such-host.invalid/missing";
+        browser.update_in(cx, |browser, window, cx| {
+            browser.navigate(failed_url, window, cx);
+            browser.page_event(failure(browser, failed_url, -1003), window, cx);
+        });
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(failed_url.to_owned())
+        );
+
+        // A suspended SSH forward copies its logical remote URL rather than about:blank.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.navigate_direct("http://127.0.0.1:18050/dash?x=1", window, cx);
+            browser.set_forward_badge(
+                Some(crate::browser_view::ForwardBadge {
+                    forward_id: "fwd-1".into(),
+                    host: "devbox".into(),
+                    remote_port: 3000,
+                    local_port: 18050,
+                    state: ForwardState::Active,
+                    warning: None,
+                }),
+                cx,
+            );
+            browser.suspend_for_forward_drop(window, cx);
+        });
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("http://localhost:3000/dash?x=1".to_owned())
+        );
+
+        // Stopping a forward and requesting a different port copies the new offer URL,
+        // not the stale suspended URL from the stopped forward.
+        browser.update(cx, |browser, cx| {
+            browser.set_forward_badge(None, cx);
+            browser.show_forward_offer(
+                "devbox".into(),
+                4000,
+                "http://localhost:4000/new".into(),
+                cx,
+            );
+        });
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("http://localhost:4000/new".to_owned())
+        );
+
+        // A pending SSH forward offer over an about:blank tab copies its requested URL.
+        view.update_in(cx, |app, window, cx| app.run_command("new-browser", window, cx));
+        eventually(cx, "second browser tab exists", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.len() == 2)
+        });
+        let offer_browser = view.read_with(cx, |app, cx| {
+            let tab_id = app.current_pane(cx).unwrap().selected_tab().unwrap().id.clone();
+            app.core.read(cx).browsers.get(&tab_id).unwrap().clone()
+        });
+        eventually(cx, "second browser address field has keyboard", |cx| {
+            address_focused(&offer_browser, cx)
+        });
+        offer_browser.update_in(cx, |browser, window, cx| {
+            browser.navigate("about:blank", window, cx);
+            browser.show_forward_offer(
+                "devbox".into(),
+                3000,
+                "http://localhost:3000/pending".into(),
+                cx,
+            );
+        });
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("http://localhost:3000/pending".to_owned())
+        );
+
+        // A confined remote HTML tab copies its stored URL even after WebKit commits about:blank.
+        let report_file = scratch.config.join("remote-report.html");
+        std::fs::write(&report_file, "<h1>Report</h1>").unwrap();
+        let report_url = format!("file://{}", report_file.display());
+        offer_browser.update_in(cx, |browser, window, cx| {
+            browser.update_confined_remote(&report_url, report_file.clone(), window, cx);
+            let nav = browser.navigation();
+            browser.page_event(
+                PageEvent::Finished { url: "about:blank".into(), navigation: nav },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            offer_browser.read_with(cx, |browser, _| browser.url().to_owned()),
+            "about:blank"
+        );
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("stale".into()));
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(report_url));
+
+        // Explicitly navigating that confined tab away to about:blank copies about:blank,
+        // not the previous report URL.
+        offer_browser.update_in(cx, |browser, window, cx| {
+            browser.navigate("about:blank", window, cx);
+            let nav = browser.navigation();
+            browser.page_event(
+                PageEvent::Finished { url: "about:blank".into(), navigation: nav },
+                window,
+                cx,
+            );
+        });
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("about:blank".to_owned())
+        );
+
+        // A markdown viewer tab is not a web browser, so Cmd+Shift+C does nothing.
+        let doc = scratch.repo.join("README.md");
+        std::fs::write(&doc, "# Hello\n").unwrap();
+        let doc_str = doc.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| app.open_in_viewer(&doc_str, window, cx));
+        eventually(cx, "markdown viewer opens", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.len() == 3)
+        });
+        let viewer = view.read_with(cx, |app, cx| {
+            let tab_id = app.current_pane(cx).unwrap().selected_tab().unwrap().id.clone();
+            app.core.read(cx).browsers.get(&tab_id).unwrap().clone()
+        });
+        // Focus the viewer's find bar so focus is inside the viewer's BrowserPane context.
+        viewer.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::ContextAction(tempest_core::browser::ContextMenuAction::FindInPage),
+                window,
+                cx,
+            );
+        });
+        assert!(viewer.read_with(cx, |browser, _| browser.find_is_open()));
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("untouched".into()));
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some("untouched".into()));
+
+        // Outside a browser pane (e.g. in an editor tab), Cmd+Shift+C does not copy a browser URL.
+        view.update_in(cx, |app, window, cx| {
+            app.open_file(
+                &doc_str,
+                None,
+                Some(tempest_core::pane::EditorType::BuiltIn),
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "editor tab is active", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.current_pane(cx)
+                    .and_then(|pane| pane.selected_tab())
+                    .is_some_and(|tab| tab.kind == PaneTabKind::Editor)
+            })
+        });
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("editor-clip".into()));
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("editor-clip".into())
+        );
+    }
+
+    #[gpui_kit::test]
     fn reload_in_a_browser_pane_tries_a_failed_address_again(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let browser = browser_tab(&view, cx);

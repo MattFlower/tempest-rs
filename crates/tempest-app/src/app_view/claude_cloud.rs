@@ -289,22 +289,6 @@ impl AppView {
         cx.notify();
     }
 
-    fn open_settings_on_page(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open {
-            self.run_command("open-settings", window, cx);
-        }
-        if let Some(page_ix) = super::settings::page_index_for(page)
-            && let Some(state) = self.settings_state.clone()
-        {
-            state.update(cx, |state, cx| {
-                state.set_selected_index(
-                    gpui_kit::component::setting::SelectIndex { page_ix, group_ix: None },
-                    cx,
-                );
-            });
-        }
-    }
-
     pub(super) fn close_claude_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.claude_cloud.take().is_some() {
             self.focus_current_tab(window, cx);

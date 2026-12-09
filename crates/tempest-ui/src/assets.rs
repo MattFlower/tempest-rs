@@ -65,6 +65,8 @@ gpui_kit::assets::icon_assets!(
         Server,
         // Sidebar worktree ordering.
         ArrowUpDown,
+        // Title bar notification silence toggle.
+        BellOff,
     ]
 );
 
@@ -113,6 +115,7 @@ mod tests {
             IconName::Terminal,
             IconName::Settings,
             // Other app icons bundled in ExtraIcons.
+            IconName::BellOff,
             IconName::BookOpenText,
             IconName::Download,
             IconName::Server,

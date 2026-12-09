@@ -1282,10 +1282,16 @@ impl AppCore {
         });
     }
 
-    /// Apply changed notification settings and save them.
-    fn notifications_changed(&mut self, cx: &mut Context<Self>) {
+    /// Apply changed notification settings to the attention manager (pending
+    /// notifications and Dock badge).
+    pub(super) fn apply_notifications_config(&mut self, cx: &mut Context<Self>) {
         let effects = self.attention.config_changed(&self.notifications_config());
         self.perform(effects, cx);
+    }
+
+    /// Apply changed notification settings and save them.
+    fn notifications_changed(&mut self, cx: &mut Context<Self>) {
+        self.apply_notifications_config(cx);
         self.save_config(cx);
         cx.notify();
     }

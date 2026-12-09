@@ -1771,6 +1771,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_pr_review_open(false, window, cx);
+        self.set_pr_triage_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -1897,6 +1898,7 @@ impl AppView {
             // The worktree is there, but no tab shows this terminal.
             (None, Some(path)) if self.core.read(cx).trees.contains_key(&path) => {
                 self.set_pr_review_open(false, window, cx);
+                self.set_pr_triage_open(false, window, cx);
                 self.managing = None;
                 self.fan_out_view = None;
                 self.scheduled_work = None;

@@ -607,6 +607,9 @@ pub struct AppConfig {
     /// week. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_review_recent_only: Option<bool>,
+    /// PR Triage setup: area of responsibility, extra criteria, containment limits, and agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_triage: Option<crate::pr::triage::PrTriageConfig>,
     /// Global cap on concurrently active (not idle) agents when starting a
     /// multi-agent fan-out run or picking up a Linear ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -678,6 +681,7 @@ impl Default for AppConfig {
             pr_guide_prebuild: None,
             pr_review_ignored_repos: None,
             pr_review_recent_only: None,
+            pr_triage: None,
             max_concurrent_agents: None,
             worktree_include_disabled: None,
             worktree_order: None,
@@ -739,6 +743,7 @@ const KNOWN_KEYS: &[&str] = &[
     "prGuidePrebuild",
     "prReviewIgnoredRepos",
     "prReviewRecentOnly",
+    "prTriage",
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
     "worktreeOrder",
@@ -1005,6 +1010,12 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
             unique
         });
     config.pr_review_recent_only = boolean(raw, "prReviewRecentOnly");
+    config.pr_triage = raw
+        .get("prTriage")
+        .and_then(|value| {
+            serde_json::from_value::<crate::pr::triage::PrTriageConfig>(value.clone()).ok()
+        })
+        .and_then(crate::pr::triage::PrTriageConfig::normalized);
     config.max_concurrent_agents = raw
         .get("maxConcurrentAgents")
         .and_then(Value::as_u64)

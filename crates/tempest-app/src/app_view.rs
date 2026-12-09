@@ -592,6 +592,9 @@ pub struct AppView {
     focus_request: Option<String>,
     /// Width of each split as last painted, to turn drag distances into ratios.
     split_widths: Rc<RefCell<HashMap<String, Pixels>>>,
+    /// How wide each pane's tab bar was when last drawn, by pane id, so its
+    /// tabs can be made narrow enough to fit it.
+    tab_bar_widths: Rc<RefCell<HashMap<String, Pixels>>>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -825,6 +828,7 @@ impl AppView {
             file_menu: None,
             focus_request: None,
             split_widths: Rc::default(),
+            tab_bar_widths: Rc::default(),
             _tasks: Vec::new(),
         }
     }
@@ -5764,12 +5768,47 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let bar_pane = pane.id.clone();
+        let selected_index =
+            pane.tabs.iter().position(|tab| Some(&tab.id) == pane.selected_tab_id.as_ref());
+        let measured = self.tab_bar_widths.borrow().get(&pane.id).copied();
+        let minimums = tab_minimums(
+            measured.map(|width| f32::from(width) - NEW_TAB_ROOM),
+            pane.tabs.len(),
+            selected_index.is_some(),
+        );
+        // Remember how wide the bar is; when that changes, draw again so
+        // the tabs fit it.
+        let measure = {
+            let widths = self.tab_bar_widths.clone();
+            let (pane_id, view) = (pane.id.clone(), cx.entity_id());
+            canvas(
+                move |bounds, _, cx| {
+                    let old = widths.borrow_mut().insert(pane_id, bounds.size.width);
+                    if old != Some(bounds.size.width) {
+                        // Deferred: a notification while drawing is lost.
+                        cx.defer(move |cx| cx.notify(view));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
         let mut tab_bar = div()
             .id(SharedString::from(format!("tab-bar-{}", pane.id)))
+            .debug_selector({
+                let id = pane.id.clone();
+                move || format!("tab-bar-{id}")
+            })
             .h(px(28.))
             .flex_none()
             .flex()
             .items_center()
+            // Tabs shrink to share the bar rather than run off its end.
+            .min_w_0()
+            .overflow_hidden()
+            .relative()
+            .child(measure)
             .bg(theme::base())
             .border_b_1()
             .border_color(theme::surface0())
@@ -5785,6 +5824,9 @@ impl AppView {
             let on_dark = selected && theme::is_light() && tab.needs_terminal();
             let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
             let (close_pane_id, close_tab_id) = (pane.id.clone(), tab.id.clone());
+            let tab_kind = tab.kind;
+            let minimum = if selected { minimums.selected } else { minimums.other };
+            let frame = TabFrame::for_minimum(minimum, selected);
             tab_bar = tab_bar.child(
                 div()
                     .id(SharedString::from(format!("tab-{}", tab.id)))
@@ -5794,14 +5836,20 @@ impl AppView {
                     })
                     .group("tab")
                     .h_full()
-                    .px_3()
+                    // A tab shrinks when the bar is full, its label giving
+                    // way first; the one in front keeps room for its close
+                    // button, the others for their icon, while there is room.
+                    .flex_shrink(1.)
+                    .min_w(px(minimum))
+                    .overflow_hidden()
+                    .px(px(frame.padding))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(frame.gap))
                     .cursor_pointer()
                     .text_size(px(12.))
                     .relative()
-                    .border_r_1()
+                    .when(frame.border, |tab| tab.border_r_1())
                     .border_color(theme::surface0())
                     .text_color(match (selected, on_dark) {
                         (true, true) => theme::on_terminal(false),
@@ -5816,13 +5864,25 @@ impl AppView {
                         )
                     })
                     .hover(|style| style.text_color(theme::text()))
-                    .child(Icon::new(chrome::tab_icon(tab.kind)).with_size(px(13.)).text_color(
-                        match (selected, on_dark) {
-                            (true, true) => theme::on_terminal(true),
-                            (true, false) => theme::subtext(),
-                            (false, _) => theme::overlay(),
-                        },
-                    ))
+                    .tooltip({
+                        let label = tab.label.clone();
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                .build(window, cx)
+                        }
+                    })
+                    .when(frame.icon, |tab| {
+                        tab.child(
+                            Icon::new(chrome::tab_icon(tab_kind))
+                                .with_size(px(13.))
+                                .flex_none()
+                                .text_color(match (selected, on_dark) {
+                                    (true, true) => theme::on_terminal(true),
+                                    (true, false) => theme::subtext(),
+                                    (false, _) => theme::overlay(),
+                                }),
+                        )
+                    })
                     .on_mouse_down(MouseButton::Left, {
                         let candidate = DraggedTab {
                             pane_id: pane.id.clone(),
@@ -5883,100 +5943,140 @@ impl AppView {
                             this.move_tab(dragged, &to_pane, Some(&before), window, cx);
                         }
                     }))
-                    .children(self.core.read(cx).tab_activity(tab).map(|activity| {
+                    // What follows the icon gives way as one, the label
+                    // first, so the close button is never pushed out.
+                    .child(
                         div()
-                            .size(px(6.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(agents::activity_color(activity))
-                    }))
-                    .children(
-                        self.core
-                            .read(cx)
-                            .editors
-                            .get(&tab.id)
-                            .filter(|editor| editor.read(cx).is_dirty())
-                            .map(|_| div().text_color(theme::subtext()).child("●")),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .overflow_hidden()
+                            .children(self.core.read(cx).tab_activity(tab).map(|activity| {
+                                div()
+                                    .size(px(6.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(agents::activity_color(activity))
+                            }))
+                            .children(
+                                self.core
+                                    .read(cx)
+                                    .editors
+                                    .get(&tab.id)
+                                    .filter(|editor| editor.read(cx).is_dirty())
+                                    .map(|_| {
+                                        div().flex_none().text_color(theme::subtext()).child("●")
+                                    }),
+                            )
+                            .child(
+                                div().min_w_0().flex_shrink(1.).truncate().child(tab.label.clone()),
+                            )
+                            // What the file has gained and lost since the last commit.
+                            .children(
+                                self.core
+                                    .read(cx)
+                                    .editors
+                                    .get(&tab.id)
+                                    .map(|editor| editor.read(cx).change_summary())
+                                    .filter(|summary| *summary != (0, 0))
+                                    .map(|(added, removed)| {
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .gap_1()
+                                            .text_size(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_color(theme::green())
+                                                    .child(format!("+{added}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme::red())
+                                                    .child(format!("−{removed}")),
+                                            )
+                                    }),
+                            )
+                            .children(
+                                tab.terminal_id
+                                    .as_ref()
+                                    .and_then(|id| self.core.read(cx).progress.get(id).copied())
+                                    .map(|(state, value)| {
+                                        let (text, color) = match state {
+                                            ProgressState::Error => {
+                                                (format!("{value}%"), theme::red())
+                                            }
+                                            ProgressState::Pause => {
+                                                (format!("{value}%"), theme::overlay())
+                                            }
+                                            ProgressState::Indeterminate => {
+                                                ("…".to_owned(), theme::blue())
+                                            }
+                                            _ => (format!("{value}%"), theme::blue()),
+                                        };
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.))
+                                            .text_color(color)
+                                            .child(text)
+                                    }),
+                            )
+                            .children(self.core.read(cx).browsers.get(&tab.id).and_then(|view| {
+                                let view = view.read(cx);
+                                match view.control_state() {
+                                    tempest_core::browser::control::ControlState::AgentDriving(
+                                        _,
+                                    ) => Some(
+                                        div()
+                                            .flex_none()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(theme::mauve().opacity(0.22))
+                                            .text_size(px(10.))
+                                            .text_color(theme::mauve())
+                                            .child("Agent"),
+                                    ),
+                                    tempest_core::browser::control::ControlState::UserDriving {
+                                        pending_handoff: true,
+                                        ..
+                                    } => Some(
+                                        div()
+                                            .flex_none()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(theme::yellow().opacity(0.22))
+                                            .text_size(px(10.))
+                                            .text_color(theme::yellow())
+                                            .child("Needs you"),
+                                    ),
+                                    tempest_core::browser::control::ControlState::UserDriving {
+                                        pending_handoff: false,
+                                        ..
+                                    } => Some(
+                                        div()
+                                            .flex_none()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(theme::surface1())
+                                            .text_size(px(10.))
+                                            .text_color(theme::subtext())
+                                            .child("You"),
+                                    ),
+                                    _ => None,
+                                }
+                            })),
                     )
-                    .child(tab.label.clone())
-                    // What the file has gained and lost since the last commit.
-                    .children(
-                        self.core
-                            .read(cx)
-                            .editors
-                            .get(&tab.id)
-                            .map(|editor| editor.read(cx).change_summary())
-                            .filter(|summary| *summary != (0, 0))
-                            .map(|(added, removed)| {
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .text_size(px(10.))
-                                    .child(
-                                        div().text_color(theme::green()).child(format!("+{added}")),
-                                    )
-                                    .child(
-                                        div().text_color(theme::red()).child(format!("−{removed}")),
-                                    )
-                            }),
-                    )
-                    .children(
-                        tab.terminal_id
-                            .as_ref()
-                            .and_then(|id| self.core.read(cx).progress.get(id).copied())
-                            .map(|(state, value)| {
-                                let (text, color) = match state {
-                                    ProgressState::Error => (format!("{value}%"), theme::red()),
-                                    ProgressState::Pause => (format!("{value}%"), theme::overlay()),
-                                    ProgressState::Indeterminate => ("…".to_owned(), theme::blue()),
-                                    _ => (format!("{value}%"), theme::blue()),
-                                };
-                                div().text_size(px(10.)).text_color(color).child(text)
-                            }),
-                    )
-                    .children(self.core.read(cx).browsers.get(&tab.id).and_then(|view| {
-                        let view = view.read(cx);
-                        match view.control_state() {
-                            tempest_core::browser::control::ControlState::AgentDriving(_) => Some(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(theme::mauve().opacity(0.22))
-                                    .text_size(px(10.))
-                                    .text_color(theme::mauve())
-                                    .child("Agent"),
-                            ),
-                            tempest_core::browser::control::ControlState::UserDriving {
-                                pending_handoff: true,
-                                ..
-                            } => Some(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(theme::yellow().opacity(0.22))
-                                    .text_size(px(10.))
-                                    .text_color(theme::yellow())
-                                    .child("Needs you"),
-                            ),
-                            tempest_core::browser::control::ControlState::UserDriving {
-                                pending_handoff: false,
-                                ..
-                            } => Some(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(theme::surface1())
-                                    .text_size(px(10.))
-                                    .text_color(theme::subtext())
-                                    .child("You"),
-                            ),
-                            _ => None,
-                        }
-                    }))
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
+                            .debug_selector({
+                                let id = tab.id.clone();
+                                move || format!("close-{id}")
+                            })
                             .size(px(16.))
+                            .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -6174,6 +6274,12 @@ impl AppView {
         let main: AnyElement = match current {
             Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default(), cx),
             Some((path, tree)) => {
+                // Forget the tab bars of panes no longer drawn here; one
+                // shown again is measured afresh.
+                let panes = tree.all_panes();
+                self.tab_bar_widths
+                    .borrow_mut()
+                    .retain(|id, _| panes.iter().any(|pane| &pane.id == id));
                 let maximized =
                     self.maximized_panes.get(&path).and_then(|id| tree.find_pane(id)).cloned();
                 match maximized {
@@ -6852,6 +6958,75 @@ pub(super) fn detached_frame_for_cursor(
     }
 }
 
+/// Room the New Tab button takes at the end of a tab bar, with its margins.
+const NEW_TAB_ROOM: f32 = 32.;
+/// The narrowest the tab in front gets: its padding, icon and close button.
+const SELECTED_TAB_MIN: f32 = 70.;
+/// The narrowest the other tabs get while there is room: padding and icon.
+const OTHER_TAB_MIN: f32 = 40.;
+
+/// How a tab is laid out at its minimum width. A tab is never drawn
+/// narrower than its padding and border, so narrow minimums shed those
+/// (and, for the tab in front, the icon and gaps, to keep the close button).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabFrame {
+    padding: f32,
+    gap: f32,
+    border: bool,
+    icon: bool,
+}
+
+impl TabFrame {
+    fn for_minimum(minimum: f32, selected: bool) -> Self {
+        let usual = Self { padding: 12., gap: 8., border: true, icon: true };
+        if selected {
+            return if minimum >= SELECTED_TAB_MIN {
+                usual
+            } else {
+                // Just the close button, with what is left of the label.
+                Self { padding: 4., gap: 0., icon: false, ..usual }
+            };
+        }
+        match minimum {
+            m if m >= OTHER_TAB_MIN => usual,
+            // Padding and border with the 13px icon.
+            m if m >= 22. => Self { padding: 4., ..usual },
+            m if m >= 1. => Self { padding: 0., ..usual },
+            _ => Self { padding: 0., border: false, ..usual },
+        }
+    }
+
+    /// The narrowest the layout lets a tab with this frame be.
+    #[cfg(test)]
+    fn floor(self) -> f32 {
+        self.padding * 2. + if self.border { 1. } else { 0. }
+    }
+}
+
+/// The narrowest a pane's tabs may become.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabMinimums {
+    selected: f32,
+    other: f32,
+}
+
+/// How narrow tabs may become so that `count` of them fit in `room`
+/// (the bar's width less the New Tab button; `None` before it is
+/// measured). Past the usual minimums, the tabs not in front give way.
+fn tab_minimums(room: Option<f32>, count: usize, has_selected: bool) -> TabMinimums {
+    let usual = TabMinimums { selected: SELECTED_TAB_MIN, other: OTHER_TAB_MIN };
+    let Some(room) = room.filter(|_| count > 0) else {
+        return usual;
+    };
+    let room = room.max(0.);
+    let selected = if has_selected { SELECTED_TAB_MIN.min(room) } else { 0. };
+    let others = count - usize::from(has_selected);
+    if others == 0 || selected + others as f32 * OTHER_TAB_MIN <= room {
+        return TabMinimums { selected, ..usual };
+    }
+    TabMinimums { selected, other: ((room - selected) / others as f32).floor().max(0.) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_support::app_on_repo;
@@ -6943,6 +7118,81 @@ mod tests {
         cx.simulate_mouse_up(place, MouseButton::Right, gpui_kit::Modifiers::default());
         cx.run_until_parked();
         terminal.read_with(cx, |terminal, _| assert!(terminal.menu_is_open()));
+    }
+
+    #[test]
+    fn a_tab_frame_never_needs_more_than_its_minimum() {
+        for tenth in 0..1000 {
+            let minimum = tenth as f32 / 10.;
+            assert!(TabFrame::for_minimum(minimum, false).floor() <= minimum, "{minimum}");
+            // The tab in front keeps its close button down to the narrowest
+            // a pane may be (60px, less the New Tab button).
+            if minimum >= 25. {
+                let frame = TabFrame::for_minimum(minimum, true);
+                assert!(frame.floor() + 16. <= minimum, "{minimum}: {frame:?}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tabs_shrink_to_fit_the_bar(cx: &mut TestAppContext) {
+        // However many tabs are open, each one stays within the bar
+        // rather than running off its right end, and so do the close
+        // button of the tab in front and the New Tab button.
+        let (_scratch, view, cx) = app_on_repo(cx);
+        cx.run_until_parked();
+        let size = cx.update(|window, _| window.viewport_size());
+        let full = (size.width, size.height);
+        // The last round is in a bar barely wider than the narrowest pane.
+        for (count, narrow) in [(30, false), (100, false), (400, false), (400, true)] {
+            if narrow {
+                let pane_id =
+                    view.read_with(cx, |app, cx| app.current_pane(cx).unwrap().id.clone());
+                let left = cx.debug_bounds(format!("tab-bar-{pane_id}").leak()).unwrap().left();
+                cx.simulate_resize(gpui_kit::size(left + px(64.), full.1));
+                cx.run_until_parked();
+            }
+            let (pane_id, tab_ids, selected) = view.update_in(cx, |app, window, cx| {
+                let pane_id = app.current_pane(cx).unwrap().id.clone();
+                while app.current_pane(cx).unwrap().tabs.len() < count {
+                    let label = format!("A tab with a rather long name, number {count}");
+                    let tab = PaneTab::new(PaneTabKind::KeymapHelp, label);
+                    app.add_tab(&pane_id, tab, window, cx);
+                }
+                let pane = app.current_pane(cx).unwrap();
+                let tabs = pane.tabs.iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
+                (pane_id, tabs, pane.selected_tab_id.clone().unwrap())
+            });
+            cx.run_until_parked();
+            let bar =
+                cx.debug_bounds(format!("tab-bar-{pane_id}").leak()).expect("the tab bar is drawn");
+            let mut previous_right = bar.left();
+            for id in &tab_ids {
+                let tab = cx.debug_bounds(format!("tab-{id}").leak()).expect("each tab is drawn");
+                assert!(tab.left() >= previous_right, "tabs do not overlap");
+                assert!(tab.right() <= bar.right(), "tab {id} runs past the bar: {tab:?} {bar:?}");
+                previous_right = tab.right();
+            }
+            let tab = cx.debug_bounds(format!("tab-{selected}").leak()).unwrap();
+            let close = cx.debug_bounds(format!("close-{selected}").leak()).unwrap();
+            assert!(close.right() <= tab.right(), "{count} tabs: {close:?} is cut off {tab:?}");
+            // There is still room after them for the New Tab button.
+            assert!(previous_right + px(20.) <= bar.right(), "{previous_right:?} {bar:?}");
+        }
+    }
+
+    #[test]
+    fn tab_minimums_give_way_only_when_the_tabs_would_not_fit() {
+        let usual = TabMinimums { selected: SELECTED_TAB_MIN, other: OTHER_TAB_MIN };
+        // Not measured yet, or room to spare: the usual minimums.
+        assert_eq!(tab_minimums(None, 50, true), usual);
+        assert_eq!(tab_minimums(Some(1000.), 10, true), usual);
+        // Too many: the tab in front keeps its room, the others share the rest.
+        assert_eq!(tab_minimums(Some(470.), 21, true), TabMinimums { selected: 70., other: 20. });
+        assert_eq!(tab_minimums(Some(400.), 20, false), TabMinimums { selected: 0., other: 20. });
+        // A bar narrower than one tab.
+        assert_eq!(tab_minimums(Some(50.), 3, true), TabMinimums { selected: 50., other: 0. });
+        assert_eq!(tab_minimums(Some(-10.), 1, true), TabMinimums { selected: 0., other: 40. });
     }
 
     #[gpui_kit::test]

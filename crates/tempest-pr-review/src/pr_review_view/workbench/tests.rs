@@ -232,15 +232,20 @@ fn a_cached_guide_guides_the_review_with_a_brief_and_notes(cx: &mut TestAppConte
         assert_eq!(view.diff.as_ref().unwrap().as_ref().unwrap().selected, 1);
     });
 
-    // The Summary leads with the brief, which names the unexplained file;
-    // its chip goes to that file in the diff.
+    // Overview stays free of the generated guide; the Guide tab shows the brief,
+    // which names the unexplained file, and its chip goes to that file in the diff.
     view.update(cx, |view, cx| {
         view.select_diff_file(0, cx);
-        view.show_page(Page::Summary, cx);
+        view.show_page(Page::Overview, cx);
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("review-page-overview").is_some());
+    assert!(cx.debug_bounds("review-page-guide").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_none(), "generated guide lives on Guide tab");
+    click(cx, "review-page-guide");
     assert!(cx.debug_bounds("guide-brief").is_some());
     view.read_with(cx, |view, _| {
+        assert!(view.page == Page::Guide);
         let guide = view.workbench.loaded_guide().unwrap();
         assert_eq!(guide.intent_map.unexplained_files, ["src/b.rs"]);
         assert_eq!(guide.verification.grounded_claims, 3);
@@ -336,13 +341,16 @@ fn the_post_pass_is_held_back_until_asked_and_the_quiz_is_recorded(cx: &mut Test
     let paths = Paths::new(data.path());
     let (view, cx) = open_view(cx, &gh, &paths, None);
 
-    // Picked from the list: the Summary, with the brief read from the cache.
+    // Picked from the list: opens Overview, and the Guide tab appears once the cached guide loads.
     view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
     eventually(cx, "the details and the cached guide load", |cx| {
         view.read_with(cx, |view, _| {
             matches!(view.detail, Some(Ok(_))) && view.workbench.loaded_guide().is_some()
         })
     });
+    assert!(cx.debug_bounds("review-page-guide").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_none());
+    click(cx, "review-page-guide");
     assert!(cx.debug_bounds("guide-brief").is_some());
     assert!(cx.debug_bounds("guide-post-pass").is_none(), "held back");
 
@@ -524,6 +532,8 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_pr_review(
     understanding::save_cached_guide(&paths, &guide).unwrap();
 
     view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "guide tab appears", |cx| cx.debug_bounds("review-page-guide").is_some());
+    click(cx, "review-page-guide");
     eventually(cx, "guide loads with diagram card", |cx| {
         cx.debug_bounds("guide-diagram-card").is_some()
     });
@@ -547,7 +557,7 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_pr_review(
     click(cx, "guide-diagram-inline");
     view.read_with(cx, |view, _| {
         assert!(view.workbench.diagram_expanded);
-        assert!(view.page == Page::Summary);
+        assert!(view.page == Page::Guide);
     });
     let expanded = cx.debug_bounds("guide-diagram-inline").expect("expanded diagram drawn");
     assert!(expanded.size.height > compact.size.height);
@@ -573,6 +583,8 @@ fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::Tes
     understanding::save_cached_guide(&paths, &guide).unwrap();
 
     view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "guide tab appears", |cx| cx.debug_bounds("review-page-guide").is_some());
+    click(cx, "review-page-guide");
     eventually(cx, "guide loads with diagram card", |cx| {
         cx.debug_bounds("guide-diagram-card").is_some()
     });
@@ -736,6 +748,10 @@ fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs
     understanding::save_cached_guide(&paths, &old_guide).unwrap();
 
     view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "guide tab appears for stale cached guide", |cx| {
+        cx.debug_bounds("review-page-guide").is_some()
+    });
+    click(cx, "review-page-guide");
     eventually(cx, "stale guide banner with incremental update button shows", |cx| {
         cx.debug_bounds("guide-update-interdiff").is_some()
     });
@@ -1183,10 +1199,10 @@ fn a_critique_finding_added_before_the_diff_is_there_waits_for_it(cx: &mut TestA
     let paths = Paths::new(data.path());
     let (view, cx) = open_critique(cx, &gh, &paths, TWO_FILE_DIFF);
 
-    // As after the head moved while on the Summary: no diff, yet the button
+    // As after the head moved while on Overview: no diff, yet the button
     // is there to press.
     view.update(cx, |view, cx| {
-        view.show_page(Page::Summary, cx);
+        view.show_page(Page::Overview, cx);
         view.diff = None;
         cx.notify();
     });
@@ -1394,7 +1410,7 @@ fn building_guide_continues_in_background_when_switching_reviews(cx: &mut TestAp
         })
     });
 
-    // Clicking back to PR #7 immediately shows the built guide from cache.
+    // Clicking back to PR #7 makes the Guide tab available from cache.
     view.update(cx, |view, cx| view.select(pr7.clone(), cx));
     eventually(cx, "PR #7 loads the guide built in the background", |cx| {
         view.read_with(cx, |view, _| {
@@ -1403,6 +1419,9 @@ fn building_guide_continues_in_background_when_switching_reviews(cx: &mut TestAp
                 .is_some_and(|g| g.orientation.one_liner == "Built while away")
         })
     });
+    assert!(cx.debug_bounds("review-page-guide").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_none());
+    click(cx, "review-page-guide");
     assert!(cx.debug_bounds("guide-brief").is_some());
 }
 
@@ -1466,8 +1485,10 @@ fn returning_to_a_pr_while_its_guide_is_still_building_shows_progress_and_applie
         })
     });
     assert_eq!(runner.call_count(), 3, "clicking Build Guide while in flight starts no duplicate");
-    assert!(cx.debug_bounds("guide-brief").is_some());
     assert!(cx.debug_bounds("review-guide-building").is_none());
+    assert!(cx.debug_bounds("review-page-guide").is_some());
+    click(cx, "review-page-guide");
+    assert!(cx.debug_bounds("guide-brief").is_some());
     view.read_with(cx, |view, _| {
         assert_eq!(view.workbench.sidebar_mode, SidebarMode::Guided);
         let (msg, is_error) = view.toast.clone().unwrap();
@@ -1597,6 +1618,10 @@ fn interdiff_guide_update_continues_when_switching_away_and_back(cx: &mut TestAp
         view.workbench.push_guide_build_gate(&pr7, gate_rx);
         view.select(pr7.clone(), cx);
     });
+    eventually(cx, "guide tab appears for stale guide", |cx| {
+        cx.debug_bounds("review-page-guide").is_some()
+    });
+    click(cx, "review-page-guide");
     eventually(cx, "stale guide banner shows", |cx| {
         cx.debug_bounds("guide-update-interdiff").is_some()
     });
@@ -1609,10 +1634,13 @@ fn interdiff_guide_update_continues_when_switching_away_and_back(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.debug_bounds("review-pr-building-o/r#7").is_some());
     view.update(cx, |view, cx| view.select(pr7.clone(), cx));
-    eventually(cx, "PR #7 detail reloads while interdiff update runs", |cx| {
-        view.read_with(cx, |view, _| matches!(view.detail, Some(Ok(_))))
+    eventually(cx, "PR #7 detail and cached guide reload while interdiff update runs", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_))) && view.workbench.loaded_guide().is_some()
+        })
     });
     assert!(cx.debug_bounds("review-pr-building-o/r#7").is_some());
+    click(cx, "review-page-guide");
 
     gate_tx.send(()).unwrap();
     eventually(cx, "interdiff update applies after returning", |cx| {
@@ -1682,6 +1710,7 @@ fn stale_background_build_does_not_activate_guided_mode_or_overwrite_newer_guide
         assert_eq!(view.workbench.sidebar_mode, SidebarMode::AllFiles);
         assert_eq!(view.workbench.loaded_guide().unwrap().head_oid, HEAD);
     });
+    click(cx, "review-page-guide");
     assert!(cx.debug_bounds("guide-update-interdiff").is_some());
 
     // Now start another build at commit A, switch away, put a cached guide for B on disk,
@@ -1841,7 +1870,7 @@ fn first_build_failure_on_changes_page_notifies_and_persists_across_switches(
         assert!(is_error && msg.contains("network error"), "{msg}");
     });
 
-    // Switching away and returning later still shows the error card on Summary.
+    // Switching away and returning later still shows the error card on Overview.
     view.update(cx, |view, cx| view.select(pr12.clone(), cx));
     cx.run_until_parked();
     view.update(cx, |view, cx| view.select(pr7.clone(), cx));
@@ -1944,16 +1973,19 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
 
     let pr7 = ("o".to_owned(), "r".to_owned(), 7);
     view.update(cx, |view, cx| view.select(pr7.clone(), cx));
-    eventually(cx, "PR detail loads on Summary without a cached guide", |cx| {
+    eventually(cx, "PR detail loads on Overview without a cached guide", |cx| {
         view.read_with(cx, |view, _| {
             matches!(view.detail, Some(Ok(_))) && view.workbench.loaded_guide().is_none()
         })
     });
+    assert!(cx.debug_bounds("review-page-overview").is_some());
+    assert!(cx.debug_bounds("review-page-guide").is_none());
 
     // 1. Progressive UI rendering:
-    // 1a. If Chapters arrives before Brief on a fresh build, Summary shows live
-    // status rather than rendering a fabricated default orientation, and an open
-    // Finish Pass drawer shows a loading state instead of "No issues flagged".
+    // 1a. If Chapters arrives before Brief on a fresh build, Overview shows live
+    // status and the Guide tab stays hidden rather than rendering a fabricated
+    // default orientation, and an open Finish Pass drawer shows a loading state
+    // instead of "No issues flagged".
     let partial_chapters = ReviewGuideV1 {
         schema_version: understanding::GUIDE_SCHEMA_VERSION,
         owner: "o".into(),
@@ -1994,6 +2026,10 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
     });
     cx.run_until_parked();
     assert!(
+        cx.debug_bounds("review-page-guide").is_none(),
+        "must not show Guide tab before Brief finishes"
+    );
+    assert!(
         cx.debug_bounds("guide-brief").is_none(),
         "must not draw placeholder orientation before Brief finishes"
     );
@@ -2003,7 +2039,8 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
         "open Finish Pass shows loading while Post-Pass is still running"
     );
 
-    // 1b. When Brief arrives, Orientation Brief renders with the status banner.
+    // 1b. When Brief arrives, the Guide tab appears and renders the Orientation
+    // Brief with the live status banner.
     let partial_brief = ReviewGuideV1 {
         schema_version: understanding::GUIDE_SCHEMA_VERSION,
         owner: "o".into(),
@@ -2036,16 +2073,21 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
         );
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("review-page-guide").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_none());
+    click(cx, "review-page-guide");
     assert!(cx.debug_bounds("guide-brief").is_some());
     assert!(cx.debug_bounds("review-guide-building-status").is_some());
     let notes_gen_before_err = view.read_with(cx, |view, _| {
+        assert!(view.page == Page::Guide);
         assert!(view.active_guide_build().is_some_and(|b| b.post_pass_building));
         assert!(view.workbench.loaded_guide().unwrap().chapters.is_empty());
         view.workbench.notes_gen
     });
 
-    // 1c. If a subsequent stage fails on a fresh build, partial state and cached
-    // diff notes are invalidated and replaced with an error.
+    // 1c. If a subsequent stage fails on a fresh build while viewing the Guide
+    // tab, partial state and cached diff notes are invalidated, the Guide tab
+    // hides, and the view falls back to Overview with the error card.
     view.update(cx, |view, cx| {
         view.apply_guide_build_message(
             &pr7,
@@ -2060,21 +2102,27 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("review-guide-building-status").is_none());
+    assert!(cx.debug_bounds("review-page-guide").is_none());
+    assert!(cx.debug_bounds("review-guide-error").is_some());
     view.read_with(cx, |view, _| {
+        assert!(view.page == Page::Overview);
         assert!(matches!(view.workbench.guide, Some(Err(_))));
         assert!(!view.workbench.is_building_guide(&pr7));
         assert!(view.workbench.notes_gen > notes_gen_before_err);
         assert_eq!(view.workbench.sidebar_mode, SidebarMode::AllFiles);
     });
 
-    // 2. End-to-end click Build Guide: runs all three parallel passes, renders
-    // complete guide, and caches it on disk.
+    // 2. End-to-end click Build Guide: runs all three parallel passes, enables
+    // the Guide tab, renders complete guide, and caches it on disk.
     click(cx, "review-build-guide");
     eventually(cx, "all three passes finish and complete guide is cached", |cx| {
         view.read_with(cx, |view, _| {
             !view.workbench.is_building_guide(&pr7) && view.workbench.loaded_guide().is_some()
         })
     });
+    assert!(cx.debug_bounds("review-page-guide").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_none());
+    click(cx, "review-page-guide");
     assert!(cx.debug_bounds("guide-brief").is_some());
     assert!(cx.debug_bounds("review-guide-building-status").is_none());
     assert_eq!(runner.prompts.lock().unwrap().len(), 3);
@@ -2325,4 +2373,84 @@ fn long_critique_titles_wrap_and_long_file_chips_stay_within_card(cx: &mut TestA
     let chip = cx.debug_bounds("guide-critique-0").expect("no-line chip bounds");
     assert!(chip.right() <= card.right(), "no-line chip {chip:?} overflows card {card:?}");
     assert!(cx.debug_bounds("guide-critique-0-line").is_none());
+}
+
+#[gpui_kit::test]
+fn overview_and_guide_tabs_are_separated_and_guide_scrolls(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
+
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let runner = ScriptedAgent::for_guide_builds(vec![]);
+    let (view, cx) = open_empty_view(cx, &gh, &paths, runner);
+
+    // Without a generated guide, only Overview and Changes tabs are shown.
+    view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "PR detail loads on Overview without a guide", |cx| {
+        view.read_with(cx, |view, _| matches!(view.detail, Some(Ok(_))))
+    });
+    assert!(cx.debug_bounds("review-page-overview").is_some());
+    assert!(cx.debug_bounds("review-page-changes").is_some());
+    assert!(cx.debug_bounds("review-page-guide").is_none());
+    assert!(cx.debug_bounds("review-overview").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_none());
+
+    // Asking for Page::Guide without a guide falls back to Overview.
+    view.update(cx, |view, cx| view.show_page(Page::Guide, cx));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| assert!(view.page == Page::Overview));
+
+    // Once a guide is generated, the Guide tab appears and separates the brief
+    // from Overview, with its own scrollable viewport.
+    let mut long_guide = guide();
+    long_guide.orientation.narrow_background = (0..80)
+        .map(|i| format!("Background paragraph line {i} explaining the change."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    view.update(cx, |view, cx| view.set_guide(long_guide, true, cx));
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("review-page-guide").is_some());
+    assert!(cx.debug_bounds("review-overview").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_none());
+
+    click(cx, "review-page-guide");
+    assert!(cx.debug_bounds("review-guide").is_some());
+    assert!(cx.debug_bounds("guide-brief").is_some());
+    assert!(cx.debug_bounds("review-overview").is_none());
+
+    // Scroll the Guide tab with mouse wheel and arrow/Home keys.
+    view.update_in(cx, |view, window, cx| view.focus.focus(window, cx));
+    let guide_bounds = cx.debug_bounds("review-guide").expect("review-guide drawn");
+    let max_guide = view.read_with(cx, |view, _| f32::from(view.guide_scroll.max_offset().y));
+    assert!(max_guide > 100., "guide page must have scrollable overflow, got {max_guide}");
+
+    cx.simulate_event(ScrollEvent {
+        position: guide_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    cx.run_until_parked();
+    let after_wheel = view.read_with(cx, |view, _| f32::from(view.guide_scroll.offset().y));
+    assert!(after_wheel < -50., "mouse wheel should scroll guide down, got {after_wheel}");
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let after_down = view.read_with(cx, |view, _| f32::from(view.guide_scroll.offset().y));
+    assert!(after_down < after_wheel, "down arrow should scroll guide further");
+
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    let at_top = view.read_with(cx, |view, _| f32::from(view.guide_scroll.offset().y));
+    assert_eq!(at_top, 0., "home should return guide to top");
+
+    // Switching back to Overview returns to the PR Overview cleanly.
+    click(cx, "review-page-overview");
+    assert!(cx.debug_bounds("review-overview").is_some());
+    assert!(cx.debug_bounds("review-guide").is_none());
+    assert!(cx.debug_bounds("guide-brief").is_none());
 }

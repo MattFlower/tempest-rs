@@ -70,7 +70,8 @@ below in **Repository → Settings → Secrets and variables → Actions**:
 ### 1. Install prerequisites on the Mac
 
 ```sh
-brew install cirruslabs/cli/tart hudochenkov/sshpass/sshpass gh jq
+brew trust openai/tools
+brew install openai/tools/tart hudochenkov/sshpass/sshpass gh jq
 gh auth login   # needs repo admin scope to mint short-lived runner registration tokens
 ```
 

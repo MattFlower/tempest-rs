@@ -558,7 +558,7 @@ fn mutate_buffer_on_window(
 
 impl AppView {
     fn local_worktree(&self) -> Option<String> {
-        self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
+        self.selected.clone().filter(|p| tempest_core::cloud_worktrees::is_local_path(p))
     }
 
     pub(super) fn close_find_panel(&mut self) {

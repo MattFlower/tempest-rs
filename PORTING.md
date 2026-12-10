@@ -5,7 +5,7 @@ How tempest3 tracks `~/code/tempest2`. The routine is in PLAN.md, section 5.
 ## Sync pointer
 
 ```
-Last synced tempest2 commit: 5f8899d0  (Install the tempest CLI via a cask postflight shim, 2026-11-30)
+Last synced tempest2 commit: 1038b1f5  (Update README with project history and links, 2026-12-06)
 Branch followed: git main
 ```
 
@@ -19,6 +19,7 @@ Branch followed: git main
 | 2026-12-03 | `5f8899d0` (no new commits) | Nothing to port. Session for worktree titles, which are new in tempest3: a contract addition tempest2 does not have (`set_worktree_title`, `title` on `create_worktree`, `tempest worktree title`, `worktree-titles.json`). |
 | 2026-12-04 | `5f8899d0` (no new commits) | Nothing to port. Session for worktrees on SSH hosts and placement when this Mac is busy, which tempest2's `main` does not have (stages 2 and 2b of its `ssh-remotes` design). |
 | 2026-12-04 | `5f8899d0` (no new commits) | Nothing to port. Session for SSH host port forwarding into browser panes and agent browser driving on SSH hosts, which is new in tempest3. |
+| 2026-12-10 | `5f8899d0..1038b1f5` | Nothing to port (README only). Session for Claude Cloud sessions as worktrees, which are new in tempest3. |
 
 ## Port map
 

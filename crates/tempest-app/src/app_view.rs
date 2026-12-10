@@ -15,6 +15,7 @@ mod browser;
 mod change_review;
 mod chrome;
 mod claude_cloud;
+mod cloud_worktrees;
 pub(crate) mod core;
 mod core_install;
 mod cutover;
@@ -322,6 +323,7 @@ pub(crate) struct Loaded {
     running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
+    cloud_worktrees: tempest_core::cloud_worktrees::CloudWorktrees,
     moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
     issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
@@ -388,6 +390,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let cloud_worktrees = tempest_core::cloud_worktrees::CloudWorktrees::load(&load_paths);
     let moved_worktrees = tempest_core::move_to_host::MovedWorktreesStore::load(&load_paths);
     let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
     let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
@@ -412,6 +415,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         running,
         layout,
         host_folders,
+        cloud_worktrees,
         moved_worktrees,
         issue_links,
         diff_comments,
@@ -518,6 +522,7 @@ pub struct AppView {
     dialog: Option<dialogs::DialogState>,
     about: Option<dialogs::AboutModal>,
     context_menu: Option<dialogs::ContextMenu>,
+    cloud_menu: Option<cloud_worktrees::CloudMenu>,
     /// The menu shown by right-clicking a repository, and where.
     repo_menu: Option<(gpui_kit::Point<Pixels>, SourceRepo)>,
     /// The menu shown by right-clicking a tab, and where.
@@ -792,6 +797,7 @@ impl AppView {
             dialog: None,
             about: None,
             context_menu: None,
+            cloud_menu: None,
             repo_menu: None,
             tab_menu: None,
             notice: None,
@@ -1441,6 +1447,8 @@ impl AppView {
                 panes
                     .into_iter()
                     .filter_map(|pane| pane.selected_tab()?.terminal_id.clone())
+                    // A cloud session in front is being looked at.
+                    .chain(self.selected_cloud().map(str::to_owned))
                     .collect()
             }
             None => Vec::new(),
@@ -1963,9 +1971,11 @@ impl AppView {
                 && self.change_reviews.as_ref().is_some_and(|view| {
                     view.read(cx)
                         .target_worktree_for_review()
-                        .is_some_and(|wt| !tempest_core::hosts::is_host_path(&wt))
+                        .is_some_and(|wt| tempest_core::cloud_worktrees::is_local_path(&wt))
                 });
-        if !local_review_override && self.refused_on_host(command_id, cx) {
+        if !local_review_override
+            && (self.refused_on_host(command_id, cx) || self.refused_on_cloud(command_id, cx))
+        {
             return;
         }
         // What a command shows in the worktree's place, its sidebar or Run
@@ -2554,6 +2564,34 @@ impl AppView {
         }
     }
 
+    fn cloud_worktree_choice(
+        core: &core::AppCore,
+        repo: &SourceRepo,
+        repo_name: &str,
+        session: &tempest_core::cloud_worktrees::CloudWorktree,
+        selected: Option<&str>,
+    ) -> WorktreeChoice {
+        let path = session.worktree_path();
+        WorktreeChoice {
+            is_current: selected == Some(path.as_str()),
+            label: session.label().to_owned(),
+            name: session.session_id.clone(),
+            repo_id: Some(repo.id.clone()),
+            repo_name: repo_name.to_owned(),
+            branch: session.branch.clone(),
+            host_path: None,
+            prs: Vec::new(),
+            issue_label: None,
+            issue_number: None,
+            host_machine: Some("Claude Cloud".to_owned()),
+            hidden: false,
+            activity: core
+                .cloud_activity(&path)
+                .filter(|activity| *activity != tempest_core::attention::Activity::Idle),
+            path,
+        }
+    }
+
     /// Compute display names for local repositories: unique names stay as
     /// `repo.name`, while colliding names (e.g. `/clients/api` and
     /// `/internal/api`) include the shortest distinguishing parent suffix.
@@ -2627,6 +2665,10 @@ impl AppView {
             for folder in on_hosts {
                 visible_items.push((folder.worktree_path(), SidebarWorktreeItem::Host(folder)));
             }
+            for session in core.cloud_worktrees.of_repo(&repo.path) {
+                visible_items
+                    .push((session.worktree_path(), SidebarWorktreeItem::Cloud(session.clone())));
+            }
             let ordered_visible =
                 core.ordered_worktree_items_for(&repo.path, &visible_items, |(path, _)| {
                     path.as_str()
@@ -2653,6 +2695,17 @@ impl AppView {
                                 Some(repo.id.clone()),
                                 repo_display_name,
                                 folder,
+                                selected,
+                            ));
+                        }
+                    }
+                    SidebarWorktreeItem::Cloud(session) => {
+                        if seen_paths.insert(session.worktree_path()) {
+                            out.push(Self::cloud_worktree_choice(
+                                core,
+                                repo,
+                                repo_display_name,
+                                session,
                                 selected,
                             ));
                         }
@@ -2770,6 +2823,7 @@ impl AppView {
             let core = self.core.read(cx);
             core.worktrees.values().flatten().any(|wt| wt.path == choice.path)
                 || core.host_folders.find(&choice.path).is_some()
+                || core.cloud_worktrees.find(&choice.path).is_some()
         };
         if !still_listed {
             self.focus_current_tab(window, cx);
@@ -2931,6 +2985,9 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
+        if self.refused_on_cloud("palette.files", cx) {
+            return;
+        }
         // Show what was found last time at once, and look again.
         let (known, host) = {
             let core = self.core.read(cx);
@@ -3525,7 +3582,9 @@ impl AppView {
                         };
                         Some(wt)
                     } else if let Some(orig) =
-                        origin_selected.as_ref().filter(|s| !tempest_core::hosts::is_host_path(s))
+                        origin_selected
+                            .as_ref()
+                            .filter(|s| tempest_core::cloud_worktrees::is_local_path(s))
                     {
                         Some(orig.clone())
                     } else {
@@ -4223,7 +4282,11 @@ impl AppView {
     }
 
     fn split_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.split_pane_with(default_worktree_tab(Some(PaneTabKind::Shell)), window, cx);
+        let kind = match self.selected_cloud() {
+            Some(_) => PaneTabKind::Claude,
+            None => PaneTabKind::Shell,
+        };
+        self.split_pane_with(default_worktree_tab(Some(kind)), window, cx);
     }
 
     /// A new pane beside the one in front, holding a tab.
@@ -4886,6 +4949,8 @@ impl AppView {
         for (index, repo) in repos.iter().enumerate() {
             let repo_id = repo.id.clone();
             let worktrees = worktrees_map.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
+            let listed =
+                worktrees.len() + self.core.read(cx).cloud_worktrees.of_repo(&repo.path).count();
             let linear_auto_badge = {
                 let core = self.core.read(cx);
                 core.repo_settings
@@ -4949,12 +5014,12 @@ impl AppView {
                             .child(repo.name.to_uppercase()),
                     )
                     // Folded, it says how many worktrees it holds.
-                    .when(!repo.is_expanded && !worktrees.is_empty(), |row| {
+                    .when(!repo.is_expanded && listed > 0, |row| {
                         row.child(
                             div()
                                 .text_size(px(10.))
                                 .text_color(theme::overlay())
-                                .child(worktrees.len().to_string()),
+                                .child(listed.to_string()),
                         )
                     })
                     .children(linear_auto_badge.map(|(active, max, has_err, paused)| {
@@ -5028,6 +5093,10 @@ impl AppView {
             for folder in on_hosts {
                 visible_items.push((folder.worktree_path(), SidebarWorktreeItem::Host(folder)));
             }
+            for session in self.core.read(cx).cloud_worktrees.of_repo(&repo.path) {
+                visible_items
+                    .push((session.worktree_path(), SidebarWorktreeItem::Cloud(session.clone())));
+            }
             let ordered_visible: Vec<SidebarWorktreeItem> = {
                 let core = self.core.read(cx);
                 core.ordered_worktree_items_for(&repo.path, &visible_items, |(path, _)| {
@@ -5053,6 +5122,14 @@ impl AppView {
                             true,
                             px(26.),
                             Some(&repo.path),
+                            manual_order,
+                            cx,
+                        ));
+                    }
+                    SidebarWorktreeItem::Cloud(session) => {
+                        list = list.child(self.render_cloud_worktree(
+                            session,
+                            &repo.path,
                             manual_order,
                             cx,
                         ));
@@ -6377,7 +6454,11 @@ impl AppView {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .children(self.render_worktree_toolbar(cx).or_else(|| self.render_host_toolbar(cx)))
+                .children(
+                    self.render_worktree_toolbar(cx)
+                        .or_else(|| self.render_host_toolbar(cx))
+                        .or_else(|| self.render_cloud_toolbar(cx)),
+                )
                 .children(self.render_host_helpers_banner(cx))
                 .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                 .children(run_pane),
@@ -6385,7 +6466,7 @@ impl AppView {
         .children(
             self.session_panel
                 .clone()
-                .filter(|_| self.session_panel_visible && self.selected_host().is_none())
+                .filter(|_| self.session_panel_visible && !self.selected_is_elsewhere())
                 .map(|panel| {
                     div()
                         .debug_selector(|| "session-panel".to_owned())
@@ -6480,8 +6561,11 @@ impl AppCore {
         let (mut launch, kind) = self.launch_for_tab(tab, &id, worktree_path, cx)?;
         let worktree =
             self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path);
-        let repo = worktree
-            .and_then(|worktree| self.repos.iter().find(|repo| repo.path == worktree.repo_path));
+        let on_cloud = tempest_core::cloud_worktrees::is_cloud_path(worktree_path);
+        let repo_path = worktree
+            .map(|worktree| worktree.repo_path.clone())
+            .or_else(|| self.cloud_repo_path(worktree_path));
+        let repo = repo_path.and_then(|path| self.repos.iter().find(|repo| repo.path == path));
         launch.env.extend(terminal_context_env(
             &id,
             worktree_path,
@@ -6494,7 +6578,9 @@ impl AppCore {
         // is launching a brand-new terminal process. Attaching a view to an already-running,
         // adopted, or legacy `herdr-core` terminal never upgrades it into trusted authority.
         let attaching_existing = self.hosted.contains_key(&id) || tab.reattach;
-        if !attaching_existing {
+        // What a cloud session's terminal shows runs on another machine, and
+        // has no use for either.
+        if !attaching_existing && !on_cloud {
             let browser_token = self.mint_browser_token(
                 worktree_path.to_owned(),
                 id.clone(),
@@ -6516,7 +6602,12 @@ impl AppCore {
         if let Some(service) = tempest_core::secrets::keychain_service_override() {
             launch.env.insert(tempest_core::secrets::KEYCHAIN_SERVICE_ENV.to_owned(), service);
         }
-        let cwd = tab.shell_cwd.clone().unwrap_or_else(|| worktree_path.to_owned());
+        let cwd = if on_cloud {
+            self.cloud_repo_path(worktree_path)
+                .unwrap_or_else(|| tempest_core::config::home_dir().to_string_lossy().into_owned())
+        } else {
+            tab.shell_cwd.clone().unwrap_or_else(|| worktree_path.to_owned())
+        };
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {
             Some(host) => {
@@ -6652,11 +6743,12 @@ pub(super) struct DraggedWorktree {
 }
 
 /// One visible worktree row under a local repository heading: either a local
-/// checkout or a linked SSH host worktree.
+/// checkout, a linked SSH host worktree, or a Claude Cloud session.
 #[derive(Clone)]
 enum SidebarWorktreeItem {
     Local(Worktree),
     Host(tempest_core::hosts::HostFolder),
+    Cloud(tempest_core::cloud_worktrees::CloudWorktree),
 }
 
 /// An edge that can be dragged to resize what it bounds.
@@ -6846,6 +6938,7 @@ impl Render for AppView {
             .children(palette)
             .children(find)
             .children(self.render_context_menu(cx))
+            .children(self.render_cloud_menu(cx))
             .children(self.render_repo_menu(cx))
             .children(self.render_file_menu(cx))
             .children(self.render_tab_menu(cx))

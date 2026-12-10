@@ -166,6 +166,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_cloud().is_some() {
+            // A tab here only ever shows the cloud session.
+            self.notice =
+                Some("Select a worktree on this Mac to resume this session in.".to_owned());
+            return cx.notify();
+        }
         let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             return;
         };
@@ -261,10 +267,9 @@ impl AppView {
     /// Make the Session panel when it is first shown, and keep it on the
     /// agent in front.
     pub(super) fn sync_session_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Not for a folder on a host: what the panel reads is on this machine.
+        // Not for a folder on a host or a cloud session: what the panel reads is on this machine.
         // Nor while PR Review or the Worktree Manager covers it.
-        if !self.session_panel_visible || self.is_window_covered() || self.selected_host().is_some()
-        {
+        if !self.session_panel_visible || self.is_window_covered() || self.selected_is_elsewhere() {
             return;
         }
         self.refresh_pr_detail(cx);

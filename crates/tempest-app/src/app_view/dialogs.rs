@@ -141,6 +141,8 @@ pub(super) enum NewWorktreeMode {
     /// From a Linear issue (`TEM-9`).
     Linear,
     Pr,
+    /// A Claude Code Cloud session.
+    Cloud,
 }
 
 pub(super) enum IssuePickerState {
@@ -161,6 +163,9 @@ pub(super) struct NewWorktreeFrom {
     pub agent_kind: tempest_core::types::PaneTabKind,
     /// Where a blank worktree is made, when there is a host it could go to.
     pub place: Option<super::host_repos::PlaceState>,
+    /// What a cloud session is to do, and where in the cloud.
+    pub cloud_prompt: Entity<TextareaState>,
+    pub cloud_environments: Box<super::cloud_worktrees::CloudEnvironments>,
 }
 
 impl NewWorktreeFrom {
@@ -169,7 +174,7 @@ impl NewWorktreeFrom {
         match mode {
             NewWorktreeMode::Issue => Some(&mut self.issues),
             NewWorktreeMode::Linear => Some(&mut self.linear_issues),
-            NewWorktreeMode::Blank | NewWorktreeMode::Pr => None,
+            NewWorktreeMode::Blank | NewWorktreeMode::Pr | NewWorktreeMode::Cloud => None,
         }
     }
 }
@@ -606,6 +611,9 @@ impl AppView {
             }
             Dialog::OpenPr { body, .. } => body.read(cx).focus_handle(cx).is_focused(window),
             Dialog::FanOut { prompt, .. } => prompt.read(cx).focus_handle(cx).is_focused(window),
+            Dialog::New { from, .. } => {
+                from.cloud_prompt.read(cx).focus_handle(cx).is_focused(window)
+            }
             _ => false,
         }
     }
@@ -685,6 +693,9 @@ impl AppView {
             start_agent,
             agent_kind,
             place: self.initial_place(&repo, cx),
+            cloud_prompt: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("What should Claude do?")),
+            cloud_environments: Default::default(),
         };
         let dialog =
             Dialog::New { repo, name, branch, branches: Vec::new(), show_remote: false, from };
@@ -906,9 +917,16 @@ impl AppView {
         };
         from.mode = mode;
         state.error = None;
+        if mode == NewWorktreeMode::Cloud {
+            let prompt = from.cloud_prompt.clone();
+            prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
+            self.load_cloud_branches(cx);
+            self.load_cloud_environments(cx);
+            return cx.notify();
+        }
         let repo_path = repo.path.clone();
         let focus_target = match mode {
-            NewWorktreeMode::Blank => name.clone(),
+            NewWorktreeMode::Blank | NewWorktreeMode::Cloud => name.clone(),
             NewWorktreeMode::Issue | NewWorktreeMode::Linear | NewWorktreeMode::Pr => {
                 from.source_ref.clone()
             }
@@ -917,7 +935,7 @@ impl AppView {
             NewWorktreeMode::Issue => "Issue #42, owner/repo#42, or GitHub URL",
             NewWorktreeMode::Linear => "Linear issue TEM-9, or its URL",
             NewWorktreeMode::Pr => "PR #142, owner/repo#142, or GitHub URL",
-            NewWorktreeMode::Blank => "",
+            NewWorktreeMode::Blank | NewWorktreeMode::Cloud => "",
         };
         if mode != NewWorktreeMode::Blank {
             from.source_ref.update(cx, |input, cx| {
@@ -988,6 +1006,21 @@ impl AppView {
         ) {
             return self.submit_move_to_host(window, cx);
         }
+        match &self.dialog {
+            Some(DialogState { busy: false, dialog: Dialog::New { from, .. }, .. })
+                if from.mode == NewWorktreeMode::Cloud =>
+            {
+                return self.start_cloud_worktree(window, cx);
+            }
+            Some(DialogState { dialog: Dialog::Title { worktree, title }, .. })
+                if tempest_core::cloud_worktrees::is_cloud_path(&worktree.path) =>
+            {
+                let (path, title) = (worktree.path.clone(), title.read(cx).value().to_string());
+                self.core.update(cx, |core, cx| core.set_cloud_title(&path, &title, cx));
+                return self.close_dialog(window, cx);
+            }
+            _ => {}
+        }
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -1052,6 +1085,8 @@ impl AppView {
                     })
                     .detach();
                 }
+                // Started above.
+                NewWorktreeMode::Cloud => {}
                 NewWorktreeMode::Pr => {
                     let typed = from.source_ref.read(cx).value().trim().to_owned();
                     if tempest_core::issue::detect_github_url_kind(&typed)
@@ -2031,7 +2066,13 @@ impl AppView {
                         NewWorktreeMode::Linear,
                         cx,
                     ))
-                    .child(mode_tab("new-worktree-mode-pr", "From PR", NewWorktreeMode::Pr, cx));
+                    .child(mode_tab("new-worktree-mode-pr", "From PR", NewWorktreeMode::Pr, cx))
+                    .child(mode_tab(
+                        "new-worktree-mode-cloud",
+                        "Claude Cloud",
+                        NewWorktreeMode::Cloud,
+                        cx,
+                    ));
 
                 let (content, confirm_label): (AnyElement, &'static str) = match from.mode {
                     NewWorktreeMode::Blank => {
@@ -2272,6 +2313,37 @@ impl AppView {
                             "Create",
                         )
                     }
+                    NewWorktreeMode::Cloud => {
+                        let typed = branch.read(cx).value();
+                        // The session clones from GitHub, where a branch
+                        // only on this Mac is not.
+                        let remote = from.cloud_environments.branches.iter().map(String::as_str);
+                        let suggestions = branch_suggestions(remote, typed.trim(), branch, cx);
+                        let environments = self.render_cloud_environments(from, busy, cx);
+                        (
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(label("What to do"))
+                                .child(self.render_cloud_prompt(from))
+                                .child(label("Name (optional)"))
+                                .child(field(name))
+                                .child(label("Start from branch (blank for the default one)"))
+                                .child(field(branch))
+                                .children(suggestions)
+                                .when_some(environments, |form, environments| {
+                                    form.child(label("Environment")).child(environments)
+                                })
+                                .child(
+                                    div().text_size(px(11.)).text_color(theme::overlay()).child(
+                                        "Claude works on it in the cloud, from what is on GitHub: unpushed commits are not there.",
+                                    ),
+                                )
+                                .into_any_element(),
+                            "Start",
+                        )
+                    }
                     NewWorktreeMode::Pr => (
                         div()
                             .flex()
@@ -2322,11 +2394,20 @@ impl AppView {
                     .gap_2()
                     .child(label("Name in the sidebar"))
                     .child(field(title))
-                    .child(div().text_size(px(11.)).text_color(theme::overlay()).child(format!(
-                        "Only what it is called here changes: its directory, branch and \
-                         worktree name ({}) stay as they are. Leave it empty to go by that name.",
-                        worktree.name
-                    )))
+                    .child(div().text_size(px(11.)).text_color(theme::overlay()).child(
+                        if tempest_core::cloud_worktrees::is_cloud_path(&worktree.path) {
+                            format!(
+                                "Only what it is called here changes. Leave it empty to go by its name on claude.ai ({}).",
+                                worktree.name
+                            )
+                        } else {
+                            format!(
+                                "Only what it is called here changes: its directory, branch and \
+                                 worktree name ({}) stay as they are. Leave it empty to go by that name.",
+                                worktree.name
+                            )
+                        },
+                    ))
                     .into_any_element();
                 (format!("Rename {}", worktree.label()).into(), body, "Rename")
             }
@@ -5490,7 +5571,9 @@ impl AppView {
                     Ok(repos) => {
                         let gone_paths: Vec<String> = this.core.update(cx, |core, cx| {
                             let gone = core.worktrees.remove(&repo.id).unwrap_or_default();
-                            let paths: Vec<String> = gone.iter().map(|w| w.path.clone()).collect();
+                            let mut paths: Vec<String> =
+                                gone.iter().map(|w| w.path.clone()).collect();
+                            paths.extend(core.forget_repo_cloud_worktrees(&repo.path, cx));
                             for path in &paths {
                                 core.forget_run_pane(path, cx);
                             }
@@ -5940,7 +6023,7 @@ impl AppCore {
                 Some(Box::new(tempest_core::issue::GithubIssueProvider::new(self.pr_tools())))
             }
             NewWorktreeMode::Linear => Some(Box::new(self.linear.clone())),
-            NewWorktreeMode::Blank | NewWorktreeMode::Pr => None,
+            NewWorktreeMode::Blank | NewWorktreeMode::Pr | NewWorktreeMode::Cloud => None,
         }
     }
 

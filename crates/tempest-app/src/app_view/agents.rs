@@ -968,11 +968,14 @@ impl AppCore {
         let now = self.now_ms();
         let mut alive: std::collections::HashSet<String> = self.hosted.keys().cloned().collect();
         alive.extend(self.run_terminal_ids().map(str::to_owned));
+        let cloud = self.cloud_attention();
+        alive.extend(cloud.iter().map(|(path, _, _)| path.clone()));
         let mut effects = self.attention.retain(&alive, &config);
         let observed: Vec<(String, Subject, Option<Activity>)> = self
             .hosted
             .iter()
             .map(|(id, hosted)| (id.clone(), self.subject_of(id, hosted), hosted.activity()))
+            .chain(cloud)
             .collect();
         for (id, subject, activity) in observed {
             effects.extend(self.attention.observe(&id, subject, activity, now, &config));
@@ -1355,7 +1358,7 @@ impl AppCore {
             return;
         }
         let wants_focus = terminal.labels.get(labels::FOCUS).is_some_and(|focus| focus == "1");
-        if !tempest_core::hosts::is_host_path(&worktree)
+        if tempest_core::cloud_worktrees::is_local_path(&worktree)
             && !self.worktrees.values().flatten().any(|ws| ws.path == worktree)
         {
             self.refresh_worktrees(cx);
@@ -1500,6 +1503,9 @@ impl AppCore {
 
     /// One activity for all of a worktree's agents (`Activity::summary`).
     pub(super) fn worktree_activity(&self, worktree_path: &str) -> Option<Activity> {
+        if tempest_core::cloud_worktrees::is_cloud_path(worktree_path) {
+            return self.cloud_activity(worktree_path);
+        }
         Activity::summary(
             self.hosted.values().filter(|hosted| hosted.worktree == worktree_path).filter_map(
                 |hosted| {
@@ -1548,6 +1554,14 @@ impl AppCore {
         worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<(AgentCommand, &'static str)> {
+        let cloud_session = tempest_core::cloud_worktrees::session_id_of(worktree_path);
+        if cloud_session.is_some() && tab.kind != PaneTabKind::Claude {
+            self.tab_errors.entry(tab.id.clone()).or_insert_with(|| {
+                "A Claude Cloud session runs only Claude: its files are not on this Mac.".to_owned()
+            });
+            return None;
+        }
+        let cloud_session = cloud_session.map(str::to_owned);
         let kind = match tab.kind {
             PaneTabKind::Shell => {
                 let launch_key = (worktree_path.to_owned(), terminal_id.to_owned());
@@ -1691,7 +1705,9 @@ impl AppCore {
             let built = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(session_id) = teleport_session_id {
+                    if let Some(session_id) = cloud_session {
+                        build_cloud_attach_command(&config, &paths, &session_id)
+                    } else if let Some(session_id) = teleport_session_id {
                         build_teleport_command(
                             &config,
                             &paths,
@@ -1804,12 +1820,50 @@ impl AppView {
     /// herdr-core holds), and at launch, when the click on a banner is what
     /// started Tempest, nothing is loaded yet: the request waits for that.
     pub(super) fn answer_focus_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(terminal_id) = self.focus_request.take() else {
+        let Some(mut terminal_id) = self.focus_request.take() else {
             return;
         };
         if self.core.read(cx).manager.is_none() {
             self.focus_request = Some(terminal_id);
             return;
+        }
+        // A cloud session goes by its worktree path.
+        if tempest_core::cloud_worktrees::is_cloud_path(&terminal_id) {
+            let other = {
+                let core = self.core.read(cx);
+                if core.cloud_worktrees.find(&terminal_id).is_none() {
+                    return;
+                }
+                core.primary_window_for(&terminal_id)
+                    .filter(|w| w.id != self.window_id)
+                    .map(|w| (w.handle, w.view.clone()))
+            };
+            if let Some((handle, view)) = other {
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |app, cx| {
+                        app.focus_request = Some(terminal_id);
+                        cx.notify();
+                    });
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                });
+                return;
+            }
+            self.select_worktree(&terminal_id, window, cx);
+            self.reveal_selected_worktree(window, cx);
+            // Go to the Claude tab that shows it: the one in front, or any.
+            let in_front = self.current_pane(cx).and_then(|pane| pane.selected_tab()).cloned();
+            let tabs = self.core.read(cx).trees.get(&terminal_id).map(|tree| {
+                tree.all_panes().into_iter().flat_map(|pane| pane.tabs.clone()).collect::<Vec<_>>()
+            });
+            let shown = in_front
+                .into_iter()
+                .chain(tabs.into_iter().flatten())
+                .find(|tab| tab.kind == PaneTabKind::Claude)
+                .and_then(|tab| tab.terminal_id);
+            match shown {
+                Some(shown) => terminal_id = shown,
+                None => return,
+            }
         }
         // If another window owns this terminal (e.g. a detached window or
         // another primary window showing its worktree), hand off and activate it.
@@ -1961,6 +2015,9 @@ impl AppView {
         let Some(terminal_id) = terminal_id else {
             return;
         };
+        if tempest_core::cloud_worktrees::is_cloud_path(&terminal_id) {
+            return self.focus_terminal(terminal_id, cx);
+        }
         // If another window owns this terminal or its worktree, activate that window.
         let other_owner = {
             let core = self.core.read(cx);
@@ -2369,6 +2426,20 @@ impl AppView {
         })
         .detach();
     }
+}
+
+/// Build the command that shows a running cloud session. Slow, as below.
+fn build_cloud_attach_command(
+    config: &AppConfig,
+    paths: &Paths,
+    session_id: &str,
+) -> Result<AgentCommand, String> {
+    let resolver = PathResolver::default();
+    let keychain = MacKeychain::from_env()
+        .map_err(|error| format!("Invalid Keychain configuration: {error}"))?;
+    let launcher =
+        AgentLauncher { secrets: Some(&keychain), ..AgentLauncher::new(config, &resolver, paths) };
+    launcher.claude_cloud_attach(session_id).map_err(|error| error.to_string())
 }
 
 fn build_teleport_command(

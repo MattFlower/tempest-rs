@@ -561,6 +561,9 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
+        if self.selected_cloud().is_some() {
+            return;
+        }
         self.core.update(cx, |core, cx| core.show_files_for(root, cx));
     }
 
@@ -994,6 +997,16 @@ impl AppView {
     pub(super) fn render_file_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
         let title = match &self.selected {
+            Some(_) if self.selected_cloud().is_some() => {
+                rows.push(
+                    div()
+                        .p_2()
+                        .text_color(theme::overlay())
+                        .child("This session's files are in the cloud.")
+                        .into_any_element(),
+                );
+                "FILES".to_owned()
+            }
             Some(root) => {
                 self.render_entries(root, root, 0, &mut rows, cx);
                 root.rsplit('/').find(|part| !part.is_empty()).unwrap_or("FILES").to_uppercase()

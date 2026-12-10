@@ -289,6 +289,14 @@ pub(super) fn gather_scripts_from(
                 scripts::gradle_scripts_in(files),
             ),
         ),
+        (
+            "Justfile",
+            offered(
+                settings.disable_just_scripts,
+                &settings.hidden_just_scripts,
+                scripts::just_scripts_in(files),
+            ),
+        ),
     ];
     for (source, found) in declared {
         choices.extend(found.into_iter().map(|script| ScriptChoice {
@@ -1811,6 +1819,35 @@ mod tests {
     use super::super::test_support::{app_on_repo, eventually};
     use super::*;
     use gpui_kit::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn justfile_recipes_are_offered_unless_hidden_or_turned_off() {
+        use tempest_core::config::RepoSettings;
+        let mut files = BuildFiles::default();
+        files
+            .texts
+            .insert("justfile".to_owned(), "build:\n    cargo build\nlint:\n    true\n".to_owned());
+        let offered = |settings: &RepoSettings| -> Vec<(&'static str, String, Option<String>)> {
+            gather_scripts_from(settings, &files)
+                .into_iter()
+                .map(|choice| (choice.source, choice.name, choice.script))
+                .collect()
+        };
+        assert_eq!(
+            offered(&RepoSettings::default()),
+            [
+                ("Justfile", "build".to_owned(), Some("just build".to_owned())),
+                ("Justfile", "lint".to_owned(), Some("just lint".to_owned())),
+            ]
+        );
+        let hidden = RepoSettings {
+            hidden_just_scripts: Some(vec!["build".to_owned()]),
+            ..Default::default()
+        };
+        assert_eq!(offered(&hidden).len(), 1);
+        let off = RepoSettings { disable_just_scripts: Some(true), ..Default::default() };
+        assert!(offered(&off).is_empty());
+    }
 
     fn output(view: &Entity<AppView>, worktree: &str, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |app, cx| {

@@ -1,5 +1,6 @@
 //! The scripts a worktree offers to run: those in its `package.json`,
-//! and the usual Maven and Gradle tasks when it is such a project.
+//! the recipes of its justfile, and the usual Maven and Gradle tasks
+//! when it is such a project.
 //!
 //! Discovery reads build files as text. It makes no attempt to evaluate
 //! them: what is found is what is written down.
@@ -43,7 +44,15 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// The build files a worktree's scripts are found in.
-pub const BUILD_FILES: [&str; 4] = ["package.json", "pom.xml", "build.gradle", "build.gradle.kts"];
+pub const BUILD_FILES: [&str; 7] = [
+    "package.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    JUSTFILES[0],
+    JUSTFILES[1],
+    JUSTFILES[2],
+];
 /// The files whose mere presence says how they are run: a package
 /// manager's lock file, a build tool's wrapper.
 pub const MARKER_FILES: [&str; 6] =
@@ -280,6 +289,113 @@ pub fn gradle_scripts_in(files: &BuildFiles) -> Vec<Script> {
         }
     }
     names.iter().map(|name| script(runner, name)).collect()
+}
+
+/// The names a justfile goes by, in the order `just` looks for them.
+pub const JUSTFILES: [&str; 3] = ["justfile", "Justfile", ".justfile"];
+
+/// The recipes of the worktree's justfile, run with `just`.
+pub fn just_scripts(worktree: &Path) -> Vec<Script> {
+    just_scripts_in(&BuildFiles::read_local(worktree))
+}
+
+/// [`just_scripts`], from build files already read.
+///
+/// Left out: private recipes (a name starting with `_`, or marked
+/// `[private]`), recipes that need arguments, which Run has no way to
+/// give, and what is in modules and imported files.
+pub fn just_scripts_in(files: &BuildFiles) -> Vec<Script> {
+    let Some(text) = JUSTFILES.iter().find_map(|name| files.text(name)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut private = false;
+    // The quotes of a string spanning lines, while in one.
+    let mut open_string: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(quotes) = open_string {
+            if line.matches(quotes).count() % 2 == 1 {
+                open_string = None;
+            }
+            continue;
+        }
+        open_string = ["'''", "\"\"\"", "```"]
+            .into_iter()
+            .find(|quotes| line.matches(quotes).count() % 2 == 1);
+        // Recipe bodies are indented; what is not starts a new item.
+        if line.starts_with([' ', '\t']) || line.trim().is_empty() {
+            continue;
+        }
+        let line = line.trim_end();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(attributes) = line.strip_prefix('[') {
+            private |= attributes
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .any(|word| word == "private");
+            continue;
+        }
+        let was_private = std::mem::take(&mut private);
+        if let Some(name) = recipe_name(line)
+            && !was_private
+            && !name.starts_with('_')
+            && !names.iter().any(|known| known == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.iter().map(|name| named_script("just", name)).collect()
+}
+
+/// The name of the recipe a justfile line starts, when it starts one that
+/// can be run without arguments. Assignments (`x := 1`), settings,
+/// aliases and the like are not recipes.
+fn recipe_name(line: &str) -> Option<&str> {
+    let line = line.strip_prefix('@').unwrap_or(line);
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(line.len());
+    let name = &line[..end];
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    // The parameters, up to the colon that ends them; quotes and
+    // parentheses in default values are passed over.
+    let mut parameters: Vec<String> = vec![String::new()];
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    let mut chars = line[end..].chars().peekable();
+    loop {
+        let c = chars.next()?;
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ':') if depth == 0 => {
+                if chars.peek() == Some(&'=') {
+                    return None;
+                }
+                break;
+            }
+            (None, c) if depth == 0 && c.is_whitespace() => {
+                parameters.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(current) = parameters.last_mut() {
+            current.push(c);
+        }
+    }
+    let needs_argument =
+        parameters.iter().filter(|parameter| !parameter.is_empty()).any(|parameter| {
+            let parameter = parameter.strip_prefix('$').unwrap_or(parameter);
+            !parameter.starts_with('*') && !parameter.contains('=')
+        });
+    (!needs_argument).then_some(name)
 }
 
 /// What a script is launched with: the command for a login shell, and the
@@ -705,6 +821,68 @@ mod tests {
     }
 
     #[test]
+    fn just_offers_the_recipes_that_need_no_arguments() {
+        let justfile = r#"
+set shell := ["bash", "-c"]
+set dotenv-load
+export RUST_LOG := "info"
+version := `git describe`
+banner := '''
+fake: not a recipe
+'''
+alias b := build
+import 'extra.just'
+mod tools
+
+# The first recipe is the default.
+default: build
+
+# Build it.
+build *flags:
+    cargo build {{flags}}
+    echo done:
+
+@test filter='' $RUST_BACKTRACE="1": build
+    cargo test {{filter}}
+
+deploy target:
+    ./deploy.sh {{target}}
+
+publish +crates:
+    cargo publish
+
+serve port=(8000 + 80) host="0.0.0.0":
+    python -m http.server {{port}}
+
+_helper:
+    echo hidden
+
+[private]
+# A doc comment between the attribute and the recipe.
+secret:
+    echo hidden
+
+[group('ci'), no-cd]
+lint-all:
+    cargo clippy
+
+[linux]
+build:
+    echo again
+"#;
+        let dir = project(&[("justfile", justfile)]);
+        let scripts = just_scripts(dir.path());
+        assert_eq!(names(&scripts), ["default", "build", "test", "serve", "lint-all"]);
+        assert_eq!(scripts[3].command, "just serve");
+        assert_eq!(scripts[4].command, "just lint-all");
+
+        let dotted = project(&[(".justfile", "check:\n    true\n")]);
+        assert_eq!(names(&just_scripts(dotted.path())), ["check"]);
+        assert!(just_scripts(project(&[]).path()).is_empty());
+        assert!(just_scripts(project(&[("justfile", "x := 1\n")]).path()).is_empty());
+    }
+
+    #[test]
     fn build_files_read_here_or_listed_there_give_the_same_scripts() {
         let package = r#"{ "scripts": { "dev": "vite" } }"#;
         let dir = project(&[
@@ -712,6 +890,7 @@ mod tests {
             ("yarn.lock", ""),
             ("build.gradle.kts", "plugins { application }"),
             ("gradlew", ""),
+            ("Justfile", "dev:\n    vite\n"),
         ]);
         let here = BuildFiles::read_local(dir.path());
         // What a host says: which files are there (the listing script,
@@ -734,6 +913,7 @@ mod tests {
         assert_eq!(here, there);
         assert_eq!(package_scripts_in(&there)[0].command, "yarn run dev");
         assert_eq!(gradle_scripts_in(&there)[0].command, "./gradlew clean");
+        assert_eq!(just_scripts_in(&there)[0].command, "just dev");
         assert!(maven_scripts_in(&there).is_empty());
         assert!(package_scripts_in(&BuildFiles::default()).is_empty());
     }

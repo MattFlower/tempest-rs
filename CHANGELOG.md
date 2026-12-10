@@ -13,6 +13,28 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.44.0] - 2026-12-09
+
+### Added
+
+- **PR Triage classifies incoming pull requests into Straightforward or Needs Human Review.** Open **PR Triage** from the activity bar, the **View** menu, the command palette, or the **PR Triage** button in **PR Review** to see open pull requests requesting your review or assigned to you (with optional toggles for **Team reviews**, **Hide drafts**, and **Last 7 days**). Describe your area of responsibility, extra review criteria, and containment limits in **Setup** (or under **Settings → Agents → PR Triage**). Each pull request card explains why it received its classification, escalates automatically when safety checks detect data model, schema, infrastructure, security, CI failure, or merge conflict signals, and offers one-click **Approve** and **Open in PR Review** buttons.
+- Pressing `Cmd+Shift+C` in the built-in browser copies the current page's URL to the clipboard (also available as **Copy Page Address** in the browser's More menu).
+- **Worktree Search in the sidebar.** Added a magnifying glass button to the
+  `WORKTREES` header in the left sidebar (also available as **Search Worktrees**
+  in the Command Palette) to search across all listed repositories and SSH hosts
+  by worktree name or title, branch name, pull request number, or linked
+  issue/ticket number, and navigate directly to the chosen worktree with Enter.
+- The Run menu now offers the recipes of a worktree's justfile, run with `just`, alongside `package.json` scripts and Maven and Gradle tasks. This works for local worktrees and folders on SSH hosts. Private recipes, recipes that need arguments and recipes for another system (such as `[linux]` ones on a Mac) are left out. Manage Scripts has a Justfile recipes switch to turn them all off, and you can hide single recipes there like other scripts.
+
+### Changed
+
+- **PR Review now separates Overview and Guide into their own tabs.** The
+  Summary tab is renamed to **Overview** and focuses on pull request details
+  (checkout status, reviewers, checks, description, and review actions). When a
+  guide has been generated for a pull request, a new **Guide** tab appears next
+  to **Overview** with the generated orientation brief and diagram.
+- Tabs in a pane now shrink to fit the tab bar, however many are open. Long names are cut short with an ellipsis (hover a tab to see its full name), so tabs no longer go out of view past the right edge, and the New Tab button stays visible.
+
 ## [0.43.0] - 2026-12-08
 
 ### Added

@@ -87,9 +87,11 @@ impl BuildFiles {
                 files.present.insert(name.to_owned());
             }
         }
-        // A justfile by the name it has, whatever its case.
+        // A justfile by the name it has, whatever its case. Only a file:
+        // reading a named pipe would wait for a writer.
         for entry in std::fs::read_dir(worktree).into_iter().flatten().flatten() {
             if let Some(name) = entry.file_name().to_str().filter(|name| is_justfile_name(name))
+                && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file())
                 && let Ok(text) = std::fs::read_to_string(entry.path())
             {
                 files.texts.insert(name.to_owned(), text);
@@ -340,13 +342,11 @@ pub fn just_scripts(worktree: &Path) -> Vec<Script> {
 /// that need arguments, which Run has no way to give, and what is in
 /// modules and imported files. Of a recipe defined more than once, the
 /// last definition counts, as it does with `set allow-duplicate-recipes`.
+/// Nothing is offered when there is more than one justfile (`justfile`
+/// and `.justfile`), which `just` refuses to choose between.
 pub fn just_scripts_in(files: &BuildFiles) -> Vec<Script> {
-    let justfiles = || files.texts.iter().filter(|(name, _)| is_justfile_name(name));
-    let Some(text) = justfiles()
-        .find(|(name, _)| !name.starts_with('.'))
-        .or_else(|| justfiles().next())
-        .map(|(_, text)| text.as_str())
-    else {
+    let mut justfiles = files.texts.iter().filter(|(name, _)| is_justfile_name(name));
+    let (Some((_, text)), None) = (justfiles.next(), justfiles.next()) else {
         return Vec::new();
     };
     let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -411,6 +411,17 @@ fn after_string(text: &str) -> Option<Option<&str>> {
     }
 }
 
+/// `text` without the spaces, and backslashed line breaks, it starts with.
+fn skip_space(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        match text.strip_prefix('\\').filter(|rest| rest.starts_with(['\n', '\r'])) {
+            Some(rest) => text = rest,
+            None => return text,
+        }
+    }
+}
+
 /// How far a name (of a recipe, parameter or attribute) goes.
 fn name_end(text: &str) -> usize {
     text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(text.len())
@@ -418,8 +429,8 @@ fn name_end(text: &str) -> usize {
 
 /// The first item of a justfile and what follows it. A line that is
 /// indented, a recipe's body, is an item; one that is not goes on over
-/// line breaks in strings and brackets, as a long default value or
-/// assignment does. Comments are passed over.
+/// line breaks in strings and brackets, and after a backslash, as a long
+/// default value or assignment does. Comments are passed over.
 fn just_item(text: &str) -> (&str, &str) {
     let split = |at: usize| (&text[..at], text.get(at + 1..).unwrap_or(""));
     if text.starts_with([' ', '\t']) {
@@ -440,6 +451,10 @@ fn just_item(text: &str) -> (&str, &str) {
         match chars.next() {
             None => return (text, ""),
             Some('\n') if depth == 0 => return split(text.len() - rest.len()),
+            // A line ending in a backslash goes on on the next.
+            Some('\\') if chars.as_str().starts_with(['\n', '\r']) => {
+                chars.next();
+            }
             Some('#') => {
                 rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
                 continue;
@@ -524,7 +539,7 @@ fn recipe_header(item: &str) -> Option<(&str, bool)> {
     let mut rest = &item[end..];
     let mut needs_arguments = false;
     loop {
-        rest = rest.trim_start();
+        rest = skip_space(rest);
         if let Some(after) = rest.strip_prefix(':') {
             return (!after.starts_with('=')).then_some((name, needs_arguments));
         }
@@ -532,54 +547,56 @@ fn recipe_header(item: &str) -> Option<(&str, bool)> {
         // export it, its name, and `=` and a default value.
         let variadic = rest.chars().next().filter(|c| matches!(c, '+' | '*'));
         if variadic.is_some() {
-            rest = rest[1..].trim_start();
+            rest = skip_space(&rest[1..]);
         }
         if let Some(after) = rest.strip_prefix('$') {
-            rest = after.trim_start();
+            rest = skip_space(after);
         }
         let end = name_end(rest);
         if end == 0 {
             return None;
         }
-        rest = rest[end..].trim_start();
+        rest = skip_space(&rest[end..]);
         if let Some(after) = rest.strip_prefix('=') {
-            rest = after_value(after.trim_start())?;
+            rest = after_value(skip_space(after))?;
         } else if variadic != Some('*') {
             needs_arguments = true;
         }
     }
 }
 
-/// What follows a parameter's default value: a string, an expression in
-/// parentheses, or a variable's name.
+/// What follows a parameter's default value: a string (`x'~'` too, a
+/// string the shell expands), an expression in parentheses, a function
+/// call, or a variable's name.
 fn after_value(text: &str) -> Option<&str> {
-    if let Some(after) = after_string(text) {
+    if let Some(after) = after_string(text.strip_prefix('x').unwrap_or(text)) {
         return after;
     }
-    if text.starts_with('(') {
-        let mut depth = 0usize;
-        let mut rest = text;
-        loop {
-            if let Some(after) = after_string(rest) {
-                rest = after?;
-                continue;
-            }
-            let mut chars = rest.chars();
-            match chars.next()? {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(chars.as_str());
-                    }
-                }
-                _ => {}
-            }
-            rest = chars.as_str();
-        }
-    }
     let end = name_end(text);
-    (end > 0).then(|| &text[end..])
+    let rest = &text[end..];
+    if !rest.starts_with('(') {
+        return (end > 0).then_some(rest);
+    }
+    let mut depth = 0usize;
+    let mut rest = rest;
+    loop {
+        if let Some(after) = after_string(rest) {
+            rest = after?;
+            continue;
+        }
+        let mut chars = rest.chars();
+        match chars.next()? {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(chars.as_str());
+                }
+            }
+            _ => {}
+        }
+        rest = chars.as_str();
+    }
 }
 
 /// What a script is launched with: the command for a login shell, and the
@@ -1093,6 +1110,24 @@ build:
         assert_eq!(on("macos", "message := '\nticket-4815:\n'\nbuild:\n    a\n"), ["build"]);
         // A byte order mark before an attribute.
         assert!(on("macos", "\u{feff}[private]\ndeploy:\n    a\n").is_empty());
+        // Function calls, strings the shell expands, and backslashed line breaks.
+        assert_eq!(
+            on(
+                "macos",
+                "serve port=env('PORT', '8000') dir=x'~':\n    a\nbuild \\\n  profile='debug':\n    b\n\
+                 message := \\\n  '\nticket-4815:\n'\nlint:\n    c\n"
+            ),
+            ["serve", "build", "lint"]
+        );
+        // `just` will not choose between two justfiles, so neither is read.
+        let both = project(&[("justfile", "build:\n    a\n"), (".justfile", "lint:\n    b\n")]);
+        assert!(just_scripts(both.path()).is_empty());
+        // A named pipe is not read: that would wait for a writer.
+        let pipe = project(&[]);
+        let made = std::process::Command::new("mkfifo").arg(pipe.path().join("justfile")).status();
+        if made.is_ok_and(|status| status.success()) {
+            assert!(just_scripts(pipe.path()).is_empty());
+        }
         // The last definition counts.
         let twice = "set allow-duplicate-recipes\ndeploy:\n    a\n[private]\ndeploy:\n    b\n";
         assert!(on("macos", twice).is_empty());

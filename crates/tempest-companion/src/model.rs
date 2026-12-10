@@ -27,6 +27,8 @@ use crate::api::{Agent, AgentKind, AgentStatus, Placement, Terminal, Worktree};
 pub struct KnownWorktree {
     pub id: String,
     pub name: String,
+    /// What the sidebar calls it instead, if it has been given a title.
+    pub title: Option<String>,
     pub path: String,
     pub repo_id: String,
     pub repo_name: String,
@@ -63,6 +65,7 @@ impl KnownWorktree {
         Some(KnownWorktree {
             id: path.clone(),
             name: folder.name.clone(),
+            title: None,
             path,
             repo_id,
             repo_name,
@@ -487,6 +490,7 @@ impl Model {
             placement: common.placement,
             exit_code: common.exit_code,
             reports_status: Some(common.reports_status),
+            turn: Some(tracked.terminal.turn + tracked.extra_turns),
         }
     }
 
@@ -551,6 +555,7 @@ impl Model {
                 .map(AgentStatus::of),
                 host: known.host.clone(),
                 hidden: hidden.is_some_and(|hidden| hidden.contains(&known.path)),
+                title: known.title.clone(),
             })
             .collect()
     }
@@ -674,6 +679,7 @@ mod tests {
         KnownWorktree {
             id: "w1".into(),
             name: "one".into(),
+            title: None,
             path: "/w/one".into(),
             repo_id: "r1".into(),
             repo_name: "repo".into(),
@@ -858,6 +864,7 @@ mod tests {
         other.labels.insert("tempest.terminal".into(), "a2".into());
         model.replace(vec![old, live, other]);
         model.set_worktrees(vec![KnownWorktree {
+            title: None,
             id: "w1".into(),
             name: "one".into(),
             path: "/w/one".into(),
@@ -880,6 +887,7 @@ mod tests {
         busy.labels.insert("tempest.terminal".into(), "a2".into());
         model.replace(vec![done, busy]);
         model.set_worktrees(vec![KnownWorktree {
+            title: None,
             id: "w1".into(),
             name: "one".into(),
             path: "/w/one".into(),

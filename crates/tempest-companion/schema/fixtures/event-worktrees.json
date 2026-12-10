@@ -11,7 +11,8 @@
       "status": "needsInput",
       "dot": "needsInput",
       "host": null,
-      "hidden": false
+      "hidden": false,
+      "title": "Fix the login page"
     }
   ]
 }

@@ -537,6 +537,13 @@ impl AppCore {
                     }
                     hosted.state = Some(state.to_owned());
                 }
+                // A turn looked at somewhere else: on a phone, which tells us
+                // through the companion daemon.
+                if let Some(seen) =
+                    event.data["labels"][LABEL_SEEN].as_str().and_then(|seen| seen.parse().ok())
+                {
+                    hosted.seen_turn = hosted.seen_turn.max(seen);
+                }
                 // From another machine, session ids are validated before being
                 // remembered (never read as local files), and `tempest.show`
                 // only accepts `<counter>:id:<uuid>` so the Mac fetches the
@@ -2432,6 +2439,7 @@ mod tests {
     use tempest_hc::{HcEvent, HcTerminal, labels};
 
     use super::super::test_support::{app_on_repo, eventually, git};
+    use super::{Activity, AppCore, LABEL_SEEN};
 
     fn launched_terminal(
         address: &str,
@@ -2475,6 +2483,47 @@ mod tests {
                 "created_ms": terminal.created_ms,
             }),
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_turn_seen_on_a_phone_is_seen_here(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.repo.to_string_lossy().into_owned();
+        let mut terminal =
+            launched_terminal("t1", "agent-1", &worktree, "claude", "Claude", false, 100);
+        terminal.turn = 3;
+        let seen = |turn: &str| HcEvent {
+            seq: 2,
+            kind: "labels".to_owned(),
+            terminal: Some("t1".to_owned()),
+            data: json!({ "labels": { LABEL_SEEN: turn } }),
+        };
+        let event = |kind: &str, data: serde_json::Value| HcEvent {
+            seq: 3,
+            kind: kind.to_owned(),
+            terminal: Some("t1".to_owned()),
+            data,
+        };
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_snapshot(vec![terminal.clone()], cx);
+                let idle = json!({ "status": { "state": "idle" } });
+                core.apply_hosted_event(event("status", idle), cx);
+                let dot = |core: &AppCore| core.hosted["agent-1"].activity();
+                assert_eq!(dot(core), Some(Activity::DoneUnseen));
+                // An earlier turn than the last one: still unseen.
+                core.apply_hosted_event(seen("2"), cx);
+                assert_eq!(dot(core), Some(Activity::DoneUnseen));
+                core.apply_hosted_event(seen("3"), cx);
+                assert_eq!(dot(core), Some(Activity::Idle));
+                // Late word of an older one changes nothing, and the next
+                // turn is news again.
+                core.apply_hosted_event(seen("1"), cx);
+                assert_eq!(dot(core), Some(Activity::Idle));
+                core.apply_hosted_event(event("turn", json!({ "turn": 4 })), cx);
+                assert_eq!(dot(core), Some(Activity::DoneUnseen));
+            });
+        });
     }
 
     #[gpui_kit::test]

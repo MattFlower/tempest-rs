@@ -14,9 +14,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tempest_companion::agents::Agents;
 use tempest_companion::auth::{Auth, Limits};
 use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_companion::listen::{Listeners, Serving};
+use tempest_companion::once::Once;
 use tempest_companion::server::{Companion, HEARTBEAT};
 use tempest_companion::{net, tls};
 use tempest_core::companion::store::MIN_PORT;
@@ -107,8 +109,13 @@ fn main() {
 
     let hub = Hub::new();
     let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), Limits::default()));
-    let companion =
-        Arc::new(Companion { hub: hub.clone(), auth: auth.clone(), heartbeat: HEARTBEAT });
+    let companion = Arc::new(Companion {
+        hub: hub.clone(),
+        auth: auth.clone(),
+        agents: Agents::new(hub.clone(), core.clone(), paths.clone()),
+        asked: Once::default(),
+        heartbeat: HEARTBEAT,
+    });
     let serving = Serving::new(companion, identity.config, runtime.handle().clone());
     let mut listeners = Listeners::new(serving);
     let mut chosen = settings(&files);

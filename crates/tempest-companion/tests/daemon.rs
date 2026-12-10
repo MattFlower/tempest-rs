@@ -8,8 +8,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -17,14 +16,12 @@ use serde_json::Value;
 use tempest_companion::api::{AgentStatus, Event, Placement};
 use tempest_companion::auth::Limits;
 use tempest_companion::hub::{self, CoreAddress, Hub};
-use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, LaunchAgentParams, SendMessageParams};
 use tempest_core::companion::Files;
-use tempest_core::config::Paths;
-use tempest_hc::{HcClient, RunParams, ScratchCore, find_hc, labels};
+use tempest_hc::{RunParams, labels};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-use common::{Daemon, Phone, Socket};
+use common::{Daemon, Phone, Scratch, Socket};
 
 /// Reads lines as prompts. A line containing "ask" stops at a permission
 /// prompt until the next line answers it.
@@ -47,72 +44,6 @@ while IFS= read -r line; do
   status idle
 done
 "#;
-
-struct Scratch {
-    socket: PathBuf,
-    client: HcClient,
-    _core: ScratchCore,
-    dir: tempfile::TempDir,
-}
-
-impl Scratch {
-    fn start() -> Option<Scratch> {
-        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
-        let dir = tempfile::Builder::new().prefix("tq").tempdir_in("/tmp").unwrap();
-        let session = format!("tq-{}", std::process::id());
-        let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
-        let socket = core.socket();
-        let client = core.connect().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let agent = dir.path().join("fake-agent");
-        std::fs::write(&agent, FAKE_AGENT).unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = serde_json::json!({ "claudePath": agent, "claudeArgs": [] });
-        std::fs::write(data.join("config.json"), config.to_string()).unwrap();
-        let repo = dir.path().join("app");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let done =
-                std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
-            assert!(done.status.success(), "git {args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "first",
-        ]);
-        let scratch = Scratch { socket, client, _core: core, dir };
-        scratch.control().manager().add_repo(&scratch.repo()).unwrap();
-        Some(scratch)
-    }
-
-    fn repo(&self) -> String {
-        self.dir.path().join("app").canonicalize().unwrap().to_string_lossy().into_owned()
-    }
-
-    fn paths(&self) -> Paths {
-        Paths::new(self.dir.path().join("data"))
-    }
-
-    fn control(&self) -> Control {
-        let caller = Caller { cwd: self.repo(), ..Default::default() };
-        let client = HcClient::connect_socket(&self.socket).unwrap();
-        Control::new(client, self.paths(), caller)
-    }
-
-    fn address_of(&self, agent: &str) -> String {
-        let wanted = BTreeMap::from([(labels::TERMINAL.to_owned(), agent.to_owned())]);
-        self.client.list_all(&wanted).unwrap().remove(0).address
-    }
-}
 
 /// Read events until one passes `wanted`, keeping every one heard.
 async fn until(
@@ -147,10 +78,21 @@ fn agent_status(event: &Event, id: &str, status: AgentStatus) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phones_see_agents_change_status_live() {
-    let Some(scratch) = Scratch::start() else {
+    let Some(scratch) = Scratch::start(FAKE_AGENT) else {
         eprintln!("skipped: hc is not installed");
         return;
     };
+    // The title the sidebar shows its worktree by.
+    let mut control = scratch.control();
+    let repository = hub::known_worktrees(&scratch.paths())[0].id.clone();
+    control
+        .manager()
+        .set_worktree_title(
+            &repository,
+            Some("Fix the login page"),
+            tempest_core::worktree_titles::TitleSource::User,
+        )
+        .unwrap();
     let hub = Hub::new();
     hub::follow_core(hub.clone(), CoreAddress { socket: scratch.socket.clone() });
     hub::follow_worktrees(hub.clone(), scratch.paths(), Duration::from_millis(100));
@@ -158,6 +100,7 @@ async fn phones_see_agents_change_status_live() {
     let daemon = Daemon::on(
         Files::of(&scratch.paths()),
         hub.clone(),
+        CoreAddress { socket: scratch.socket.clone() },
         Limits { approval: Duration::from_secs(10), ..Limits::default() },
         Duration::from_millis(150),
     );
@@ -263,6 +206,7 @@ async fn phones_see_agents_change_status_live() {
     assert!(agents.is_empty() && terminals.is_empty());
     assert_eq!(worktrees.len(), 1);
     assert_eq!(worktrees[0].path, scratch.repo());
+    assert_eq!(worktrees[0].title.as_deref(), Some("Fix the login page"));
 
     // Launch the stand-in as Claude, the way `tempest agent launch` does,
     // timing how soon a phone hears of it.

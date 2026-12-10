@@ -1,6 +1,6 @@
 {
   "name": "tempest-companion",
-  "version": "0.36.0",
+  "version": "0.43.0",
   "apiVersions": [
     "v1"
   ],
@@ -9,6 +9,9 @@
     "agents",
     "events",
     "pairing",
-    "terminals"
+    "terminals",
+    "read",
+    "input",
+    "seen"
   ]
 }

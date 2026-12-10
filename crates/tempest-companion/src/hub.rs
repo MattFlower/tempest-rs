@@ -90,6 +90,11 @@ impl Hub {
         self.state.lock().agents.values().cloned().collect()
     }
 
+    /// One agent, as the list has it.
+    pub fn agent(&self, id: &str) -> Option<Agent> {
+        self.state.lock().agents.get(id).cloned()
+    }
+
     pub fn terminals(&self) -> Vec<Terminal> {
         self.state.lock().terminals.values().cloned().collect()
     }
@@ -290,6 +295,7 @@ pub fn known_worktrees(paths: &Paths) -> Vec<KnownWorktree> {
             Some(KnownWorktree {
                 id: worktree.id,
                 name: worktree.name,
+                title: worktree.title,
                 path: worktree.path,
                 repo_id: repo.id.clone(),
                 repo_name: repo.name.clone(),

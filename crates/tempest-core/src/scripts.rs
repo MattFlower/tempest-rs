@@ -1,5 +1,6 @@
 //! The scripts a worktree offers to run: those in its `package.json`,
-//! and the usual Maven and Gradle tasks when it is such a project.
+//! the recipes of its justfile, and the usual Maven and Gradle tasks
+//! when it is such a project.
 //!
 //! Discovery reads build files as text. It makes no attempt to evaluate
 //! them: what is found is what is written down.
@@ -42,30 +43,57 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
 }
 
-/// The build files a worktree's scripts are found in.
+/// The build files a worktree's scripts are found in, besides its
+/// justfile (see [`is_justfile_name`]).
 pub const BUILD_FILES: [&str; 4] = ["package.json", "pom.xml", "build.gradle", "build.gradle.kts"];
 /// The files whose mere presence says how they are run: a package
 /// manager's lock file, a build tool's wrapper.
 pub const MARKER_FILES: [&str; 6] =
     ["bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml", "mvnw", "gradlew"];
 
+/// Whether a file of that name is a justfile: `just` takes `justfile`,
+/// in any case, or `.justfile`.
+pub fn is_justfile_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("justfile") || name.eq_ignore_ascii_case(".justfile")
+}
+
+/// Whether the text of a file of that name is what scripts are found from.
+pub fn is_build_file(name: &str) -> bool {
+    BUILD_FILES.contains(&name) || is_justfile_name(name)
+}
+
 /// What scripts are found from: the text of a worktree's build files and
-/// which of the marker files it has. Read here with [`BuildFiles::read_local`],
-/// or from a folder on another machine.
+/// which of the marker files it has, and the system of the machine it is
+/// on. Read here with [`BuildFiles::read_local`], or from a folder on
+/// another machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BuildFiles {
-    /// The text of each of [`BUILD_FILES`] there is, by name.
+    /// The text of each build file there is (see [`is_build_file`]), by name.
     pub texts: BTreeMap<String, String>,
-    /// Those of [`MARKER_FILES`] (and of [`BUILD_FILES`]) that are there.
+    /// Those of [`MARKER_FILES`] (and of the build files) that are there.
     pub present: std::collections::BTreeSet<String>,
+    /// The system the scripts run on, as `just` names it (`macos`,
+    /// `linux`, ...), when known.
+    pub os: Option<String>,
 }
 
 impl BuildFiles {
     /// Read a worktree on this machine. Blocks.
     pub fn read_local(worktree: &Path) -> Self {
-        let mut files = BuildFiles::default();
+        let mut files = BuildFiles { os: Some(std::env::consts::OS.to_owned()), ..Self::default() };
         for name in BUILD_FILES {
             if let Ok(text) = std::fs::read_to_string(worktree.join(name)) {
+                files.texts.insert(name.to_owned(), text);
+                files.present.insert(name.to_owned());
+            }
+        }
+        // A justfile by the name it has, whatever its case. Only a file:
+        // reading a named pipe would wait for a writer.
+        for entry in std::fs::read_dir(worktree).into_iter().flatten().flatten() {
+            if let Some(name) = entry.file_name().to_str().filter(|name| is_justfile_name(name))
+                && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file())
+                && let Ok(text) = std::fs::read_to_string(entry.path())
+            {
                 files.texts.insert(name.to_owned(), text);
                 files.present.insert(name.to_owned());
             }
@@ -87,11 +115,31 @@ impl BuildFiles {
     }
 }
 
-/// Which of the files named as its arguments are in the current
-/// directory, one name a line. For a folder on another machine, where
-/// it is run by `/bin/sh` in that folder.
-pub const PRESENT_FILES_SCRIPT: &str =
-    r#"for f in "$@"; do if [ -e "$f" ]; then printf '%s\n' "$f"; fi; done"#;
+/// What is in the current directory, for a folder on another machine,
+/// where it is run by `/bin/sh` in that folder: first `os:` and the
+/// system's name, then which of the files named as its arguments are
+/// there, and its justfile, one name a line. [`read_listing`] reads it.
+pub const PRESENT_FILES_SCRIPT: &str = r#"printf 'os:%s\n' "$(uname -s 2>/dev/null)"; for f in "$@" [Jj][Uu][Ss][Tt][Ff][Ii][Ll][Ee] .[Jj][Uu][Ss][Tt][Ff][Ii][Ll][Ee]; do if [ -e "$f" ]; then printf '%s\n' "$f"; fi; done"#;
+
+/// What [`PRESENT_FILES_SCRIPT`] printed: the system, as `just` names it,
+/// and the build and marker files that are there. Anything else is
+/// passed over.
+pub fn read_listing(listing: &str) -> (Option<String>, Vec<&str>) {
+    let mut os = None;
+    let mut names = Vec::new();
+    for line in listing.lines() {
+        if let Some(system) = line.strip_prefix("os:") {
+            let system = system.trim();
+            os = (!system.is_empty()).then(|| match system {
+                "Darwin" => "macos".to_owned(),
+                other => other.to_ascii_lowercase(),
+            });
+        } else if is_build_file(line) || MARKER_FILES.contains(&line) {
+            names.push(line);
+        }
+    }
+    (os, names)
+}
 
 /// The `scripts` of `package.json`, run with whichever package manager
 /// the lock file says the project uses.
@@ -280,6 +328,275 @@ pub fn gradle_scripts_in(files: &BuildFiles) -> Vec<Script> {
         }
     }
     names.iter().map(|name| script(runner, name)).collect()
+}
+
+/// The recipes of the worktree's justfile, run with `just`.
+pub fn just_scripts(worktree: &Path) -> Vec<Script> {
+    just_scripts_in(&BuildFiles::read_local(worktree))
+}
+
+/// [`just_scripts`], from build files already read.
+///
+/// Left out: private recipes (a name starting with `_`, or marked
+/// `[private]`), those for another system (`[linux]` on a Mac), those
+/// that need arguments, which Run has no way to give, and what is in
+/// modules and imported files. Of a recipe defined more than once, the
+/// last definition counts, as it does with `set allow-duplicate-recipes`.
+/// Nothing is offered when there is more than one justfile (`justfile`
+/// and `.justfile`), which `just` refuses to choose between.
+pub fn just_scripts_in(files: &BuildFiles) -> Vec<Script> {
+    let mut justfiles = files.texts.iter().filter(|(name, _)| is_justfile_name(name));
+    let (Some((_, text)), None) = (justfiles.next(), justfiles.next()) else {
+        return Vec::new();
+    };
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Each recipe once, where it is first defined, and whether it is offered.
+    let mut recipes: Vec<(&str, bool)> = Vec::new();
+    // The attributes of the recipe to come.
+    let mut attributes: Vec<&str> = Vec::new();
+    while !rest.is_empty() {
+        let (item, after) = just_item(rest);
+        rest = after;
+        // A line of a recipe's body, a comment, or nothing.
+        if item.starts_with([' ', '\t']) || item.starts_with('#') || item.trim().is_empty() {
+            continue;
+        }
+        if let Some(list) = item.strip_prefix('[') {
+            attributes.extend(attribute_names(list));
+            continue;
+        }
+        let attributes = std::mem::take(&mut attributes);
+        let Some((name, needs_arguments)) = recipe_header(item) else {
+            continue;
+        };
+        if !runs_on(&attributes, files.os.as_deref()) {
+            continue;
+        }
+        let offered =
+            !needs_arguments && !name.starts_with('_') && !attributes.contains(&"private");
+        match recipes.iter_mut().find(|(known, _)| *known == name) {
+            Some(recipe) => recipe.1 = offered,
+            None => recipes.push((name, offered)),
+        }
+    }
+    recipes
+        .into_iter()
+        .filter(|(_, offered)| *offered)
+        .map(|(name, _)| named_script("just", name))
+        .collect()
+}
+
+/// The quotes a justfile's strings are written in, longest first.
+const JUST_QUOTES: [&str; 6] = ["'''", "\"\"\"", "```", "'", "\"", "`"];
+
+/// When `text` starts with a string, what follows it; `Some(None)` when
+/// the string is not closed.
+fn after_string(text: &str) -> Option<Option<&str>> {
+    let quote = JUST_QUOTES.iter().find(|quote| text.starts_with(*quote))?;
+    let escapes = quote.starts_with('"');
+    let mut rest = &text[quote.len()..];
+    loop {
+        if let Some(after) = rest.strip_prefix(quote) {
+            return Some(Some(after));
+        }
+        let mut chars = rest.chars();
+        match chars.next() {
+            None => return Some(None),
+            Some('\\') if escapes => {
+                chars.next();
+            }
+            Some(_) => {}
+        }
+        rest = chars.as_str();
+    }
+}
+
+/// `text` without the spaces, and backslashed line breaks, it starts with.
+fn skip_space(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        match text.strip_prefix('\\').filter(|rest| rest.starts_with(['\n', '\r'])) {
+            Some(rest) => text = rest,
+            None => return text,
+        }
+    }
+}
+
+/// How far a name (of a recipe, parameter or attribute) goes.
+fn name_end(text: &str) -> usize {
+    text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(text.len())
+}
+
+/// The first item of a justfile and what follows it. A line that is
+/// indented, a recipe's body, is an item; one that is not goes on over
+/// line breaks in strings and brackets, and after a backslash, as a long
+/// default value or assignment does. Comments are passed over.
+fn just_item(text: &str) -> (&str, &str) {
+    let split = |at: usize| (&text[..at], text.get(at + 1..).unwrap_or(""));
+    if text.starts_with([' ', '\t']) {
+        return split(text.find('\n').unwrap_or(text.len()));
+    }
+    let mut depth = 0usize;
+    let mut rest = text;
+    loop {
+        match after_string(rest) {
+            Some(Some(after)) => {
+                rest = after;
+                continue;
+            }
+            Some(None) => return (text, ""),
+            None => {}
+        }
+        let mut chars = rest.chars();
+        match chars.next() {
+            None => return (text, ""),
+            Some('\n') if depth == 0 => return split(text.len() - rest.len()),
+            // A line ending in a backslash goes on on the next.
+            Some('\\') if chars.as_str().starts_with(['\n', '\r']) => {
+                chars.next();
+            }
+            Some('#') => {
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+                continue;
+            }
+            Some('(' | '[' | '{') => depth += 1,
+            Some(')' | ']' | '}') => depth = depth.saturating_sub(1),
+            Some(_) => {}
+        }
+        rest = chars.as_str();
+    }
+}
+
+/// The names of the attributes in `[a, b('x'), c: 'y']`, from after the `[`.
+fn attribute_names(list: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = list;
+    let mut depth = 0usize;
+    let mut expecting_name = true;
+    loop {
+        if let Some(after) = after_string(rest) {
+            let Some(after) = after else { break };
+            rest = after;
+            continue;
+        }
+        if expecting_name {
+            let trimmed = rest.trim_start();
+            let end = name_end(trimmed);
+            if end > 0 {
+                names.push(&trimmed[..end]);
+                rest = &trimmed[end..];
+                expecting_name = false;
+                continue;
+            }
+        }
+        let mut chars = rest.chars();
+        match chars.next() {
+            None => break,
+            Some('(') => depth += 1,
+            Some(')') => depth = depth.saturating_sub(1),
+            Some(',') if depth == 0 => expecting_name = true,
+            Some(']') if depth == 0 => break,
+            Some(_) => {}
+        }
+        rest = chars.as_str();
+    }
+    names
+}
+
+/// Whether a recipe with these attributes is run on `os`: one with no
+/// system named is run everywhere, and so is any where the system is
+/// not known.
+fn runs_on(attributes: &[&str], os: Option<&str>) -> bool {
+    const SYSTEMS: [&str; 9] = [
+        "linux",
+        "macos",
+        "windows",
+        "unix",
+        "openbsd",
+        "freebsd",
+        "netbsd",
+        "dragonfly",
+        "android",
+    ];
+    let mut named = attributes.iter().filter(|attribute| SYSTEMS.contains(attribute)).peekable();
+    let Some(os) = os else {
+        return true;
+    };
+    named.peek().is_none()
+        || named.any(|system| *system == os || (*system == "unix" && os != "windows"))
+}
+
+/// The name of the recipe a justfile item defines, and whether it needs
+/// arguments to run. Assignments (`x := 1`), settings, aliases, imports
+/// and modules are not recipes.
+fn recipe_header(item: &str) -> Option<(&str, bool)> {
+    let item = item.strip_prefix('@').unwrap_or(item);
+    let end = name_end(item);
+    let name = &item[..end];
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    let mut rest = &item[end..];
+    let mut needs_arguments = false;
+    loop {
+        rest = skip_space(rest);
+        if let Some(after) = rest.strip_prefix(':') {
+            return (!after.starts_with('=')).then_some((name, needs_arguments));
+        }
+        // A parameter: `+` (one or more) or `*` (any number), `$` to
+        // export it, its name, and `=` and a default value.
+        let variadic = rest.chars().next().filter(|c| matches!(c, '+' | '*'));
+        if variadic.is_some() {
+            rest = skip_space(&rest[1..]);
+        }
+        if let Some(after) = rest.strip_prefix('$') {
+            rest = skip_space(after);
+        }
+        let end = name_end(rest);
+        if end == 0 {
+            return None;
+        }
+        rest = skip_space(&rest[end..]);
+        if let Some(after) = rest.strip_prefix('=') {
+            rest = after_value(skip_space(after))?;
+        } else if variadic != Some('*') {
+            needs_arguments = true;
+        }
+    }
+}
+
+/// What follows a parameter's default value: a string (`x'~'` too, a
+/// string the shell expands), an expression in parentheses, a function
+/// call, or a variable's name.
+fn after_value(text: &str) -> Option<&str> {
+    if let Some(after) = after_string(text.strip_prefix('x').unwrap_or(text)) {
+        return after;
+    }
+    let end = name_end(text);
+    let rest = &text[end..];
+    if !rest.starts_with('(') {
+        return (end > 0).then_some(rest);
+    }
+    let mut depth = 0usize;
+    let mut rest = rest;
+    loop {
+        if let Some(after) = after_string(rest) {
+            rest = after?;
+            continue;
+        }
+        let mut chars = rest.chars();
+        match chars.next()? {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(chars.as_str());
+                }
+            }
+            _ => {}
+        }
+        rest = chars.as_str();
+    }
 }
 
 /// What a script is launched with: the command for a login shell, and the
@@ -705,6 +1022,118 @@ mod tests {
     }
 
     #[test]
+    fn just_offers_the_recipes_that_need_no_arguments() {
+        let justfile = r#"
+set shell := ["bash", "-c"]
+set dotenv-load
+export RUST_LOG := "info"
+version := `git describe`
+banner := '''
+fake: not a recipe
+'''
+alias b := build
+import 'extra.just'
+mod tools
+
+# The first recipe is the default.
+default: build
+
+# Build it.
+build *flags:
+    cargo build {{flags}}
+    echo done:
+
+@test filter='' $RUST_BACKTRACE="1": build
+    cargo test {{filter}}
+
+deploy target:
+    ./deploy.sh {{target}}
+
+publish +crates:
+    cargo publish
+
+serve port=(8000 + 80) host="0.0.0.0":
+    python -m http.server {{port}}
+
+_helper:
+    echo hidden
+
+[private]
+# A doc comment between the attribute and the recipe.
+secret:
+    echo hidden
+
+[group('ci'), no-cd]
+lint-all:
+    cargo clippy
+
+[linux]
+build:
+    echo again
+"#;
+        let dir = project(&[("justfile", justfile)]);
+        let scripts = just_scripts(dir.path());
+        assert_eq!(names(&scripts), ["default", "build", "test", "serve", "lint-all"]);
+        assert_eq!(scripts[3].command, "just serve");
+        assert_eq!(scripts[4].command, "just lint-all");
+
+        let dotted = project(&[(".justfile", "check:\n    true\n")]);
+        assert_eq!(names(&just_scripts(dotted.path())), ["check"]);
+        assert!(just_scripts(project(&[]).path()).is_empty());
+        assert!(just_scripts(project(&[("justfile", "x := 1\n")]).path()).is_empty());
+
+        let on = |os: &str, justfile: &str| -> Vec<String> {
+            let files = BuildFiles {
+                texts: BTreeMap::from([("justfile".to_owned(), justfile.to_owned())]),
+                os: Some(os.to_owned()),
+                ..BuildFiles::default()
+            };
+            just_scripts_in(&files).into_iter().map(|script| script.name).collect()
+        };
+        // Only those for the system they run on.
+        let systems = "[linux]\npackage:\n    a\n[macos]\npackage:\n    b\n\
+                       [linux]\nlinux-only:\n    c\n[unix]\nanywhere:\n    d\n";
+        assert_eq!(on("macos", systems), ["package", "anywhere"]);
+        assert_eq!(on("linux", systems), ["package", "linux-only", "anywhere"]);
+        // An attribute's arguments are not attributes.
+        assert_eq!(on("macos", "[group('private')]\nbuild:\n    a\n"), ["build"]);
+        // Spaces in a parameter, and a header over several lines.
+        assert_eq!(
+            on(
+                "macos",
+                "build target = 'debug' * flags:\n    a\nshow text=('a'\n    + 'b'):\n    b\n"
+            ),
+            ["build", "show"]
+        );
+        // Comments and strings over several lines say nothing of recipes.
+        assert!(on("macos", "# ```\n[private]\n# ```\ndeploy:\n    a\n").is_empty());
+        assert_eq!(on("macos", "message := '\nticket-4815:\n'\nbuild:\n    a\n"), ["build"]);
+        // A byte order mark before an attribute.
+        assert!(on("macos", "\u{feff}[private]\ndeploy:\n    a\n").is_empty());
+        // Function calls, strings the shell expands, and backslashed line breaks.
+        assert_eq!(
+            on(
+                "macos",
+                "serve port=env('PORT', '8000') dir=x'~':\n    a\nbuild \\\n  profile='debug':\n    b\n\
+                 message := \\\n  '\nticket-4815:\n'\nlint:\n    c\n"
+            ),
+            ["serve", "build", "lint"]
+        );
+        // `just` will not choose between two justfiles, so neither is read.
+        let both = project(&[("justfile", "build:\n    a\n"), (".justfile", "lint:\n    b\n")]);
+        assert!(just_scripts(both.path()).is_empty());
+        // A named pipe is not read: that would wait for a writer.
+        let pipe = project(&[]);
+        let made = std::process::Command::new("mkfifo").arg(pipe.path().join("justfile")).status();
+        if made.is_ok_and(|status| status.success()) {
+            assert!(just_scripts(pipe.path()).is_empty());
+        }
+        // The last definition counts.
+        let twice = "set allow-duplicate-recipes\ndeploy:\n    a\n[private]\ndeploy:\n    b\n";
+        assert!(on("macos", twice).is_empty());
+    }
+
+    #[test]
     fn build_files_read_here_or_listed_there_give_the_same_scripts() {
         let package = r#"{ "scripts": { "dev": "vite" } }"#;
         let dir = project(&[
@@ -712,6 +1141,8 @@ mod tests {
             ("yarn.lock", ""),
             ("build.gradle.kts", "plugins { application }"),
             ("gradlew", ""),
+            // A case `just` takes, though none of the usual ones.
+            ("JUSTFILE", "dev:\n    vite\n"),
         ]);
         let here = BuildFiles::read_local(dir.path());
         // What a host says: which files are there (the listing script,
@@ -723,10 +1154,12 @@ mod tests {
             .current_dir(dir.path())
             .output()
             .unwrap();
-        let mut there = BuildFiles::default();
-        for name in String::from_utf8(listed.stdout).unwrap().lines() {
+        let listing = String::from_utf8(listed.stdout).unwrap();
+        let (os, present) = read_listing(&listing);
+        let mut there = BuildFiles { os, ..BuildFiles::default() };
+        for name in present {
             there.present.insert(name.to_owned());
-            if BUILD_FILES.contains(&name) {
+            if is_build_file(name) {
                 let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
                 there.texts.insert(name.to_owned(), text);
             }
@@ -734,8 +1167,10 @@ mod tests {
         assert_eq!(here, there);
         assert_eq!(package_scripts_in(&there)[0].command, "yarn run dev");
         assert_eq!(gradle_scripts_in(&there)[0].command, "./gradlew clean");
+        assert_eq!(just_scripts_in(&there)[0].command, "just dev");
         assert!(maven_scripts_in(&there).is_empty());
         assert!(package_scripts_in(&BuildFiles::default()).is_empty());
+        assert!(just_scripts_in(&BuildFiles::default()).is_empty());
     }
 
     #[test]

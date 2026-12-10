@@ -2517,6 +2517,14 @@ impl AppView {
                             |settings, on| settings.disable_gradle_scripts = Some(!on),
                         ))
                         .children(declared_scripts("Gradle", declared, draft, cx))
+                        .child(toggle(
+                            "repo-just-scripts",
+                            "Justfile recipes",
+                            shown(draft.disable_just_scripts),
+                            cx,
+                            |settings, on| settings.disable_just_scripts = Some(!on),
+                        ))
+                        .children(declared_scripts("Justfile", declared, draft, cx))
                         .child(label("Custom scripts"));
 
                     let custom_scripts: Vec<_> = draft.custom_scripts.iter().flatten().collect();
@@ -4569,6 +4577,7 @@ impl AppView {
                         named("package.json", scripts::package_scripts(dir))
                             .chain(named("Maven", scripts::maven_scripts(dir)))
                             .chain(named("Gradle", scripts::gradle_scripts(dir)))
+                            .chain(named("Justfile", scripts::just_scripts(dir)))
                             .collect();
                     (repo_path, all)
                 })
@@ -5712,6 +5721,7 @@ fn hidden_scripts<'a>(settings: &'a mut RepoSettings, source: &str) -> &'a mut O
     match source {
         "Maven" => &mut settings.hidden_maven_scripts,
         "Gradle" => &mut settings.hidden_gradle_scripts,
+        "Justfile" => &mut settings.hidden_just_scripts,
         _ => &mut settings.hidden_package_scripts,
     }
 }

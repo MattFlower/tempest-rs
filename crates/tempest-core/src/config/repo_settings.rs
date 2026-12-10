@@ -266,6 +266,10 @@ pub struct RepoSettings {
     pub hidden_gradle_scripts: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradle_script_run_mode: RunModes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_just_scripts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_just_scripts: Option<Vec<String>>,
     /// No language servers for worktrees of this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_lsp: Option<bool>,
@@ -299,6 +303,8 @@ impl RepoSettings {
         self.disable_gradle_scripts = from.disable_gradle_scripts;
         self.hidden_gradle_scripts = from.hidden_gradle_scripts.clone();
         self.gradle_script_run_mode = from.gradle_script_run_mode.clone();
+        self.disable_just_scripts = from.disable_just_scripts;
+        self.hidden_just_scripts = from.hidden_just_scripts.clone();
     }
 
     /// Take what Repository Settings edits from `from`: the worktree
@@ -381,6 +387,7 @@ mod tests {
             prepare_script: "stale".into(),
             disable_package_scripts: Some(true),
             hidden_maven_scripts: Some(vec!["clean".into()]),
+            hidden_just_scripts: Some(vec!["deploy".into()]),
             ..Default::default()
         };
 
@@ -390,6 +397,7 @@ mod tests {
         assert_eq!(scripts.disable_lsp, Some(true));
         assert_eq!(scripts.disable_package_scripts, Some(true));
         assert_eq!(scripts.hidden_maven_scripts, Some(vec!["clean".to_owned()]));
+        assert_eq!(scripts.hidden_just_scripts, Some(vec!["deploy".to_owned()]));
         assert_eq!(scripts.custom_scripts, None);
 
         let mut general = latest.clone();

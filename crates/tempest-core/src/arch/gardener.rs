@@ -21,6 +21,20 @@ use std::{
 };
 
 pub use super::gates::evaluate_deterministic_gates;
+
+/// Where a garden run is, for a caller that shows progress. Stages arrive in
+/// order for each candidate; `Finished` carries the run's final status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum GardenStage {
+    Scanning,
+    Triage { subject: String },
+    Worktree { subject: String },
+    Building { subject: String },
+    Gates { subject: String },
+    Review { subject: String },
+    Finished { subject: String, status: String },
+}
+
 pub struct GardenOptions {
     pub runs_dir: PathBuf,
     pub worktrees_dir: PathBuf,
@@ -152,8 +166,12 @@ struct Run<'a> {
     tree: &'a Path,
     dir: &'a Path,
     cache: &'a Path,
+    progress: &'a dyn Fn(GardenStage),
 }
 impl Run<'_> {
+    fn stage(&self, r: &GardenRunReport, make: fn(String) -> GardenStage) {
+        (self.progress)(make(r.candidate.subject.clone()));
+    }
     fn execute(&self, r: &mut GardenRunReport, plan: &TriagePlan) -> Result<(), String> {
         let tree = self.tree;
         let base = Baseline::capture(tree, Some(self.cache))?;
@@ -184,23 +202,29 @@ impl Run<'_> {
         let prompt = format!(
             "Make the prescribed behavior-preserving structural change in this isolated worktree. Use the reference_checklist and the module remediation verbatim as your constraints. Use tempest arch move for mechanical imports and tempest arch check to inspect the result. Preserve error handling, edge cases, privacy and wire contracts. Do not add compatibility shims, weaken or skip assertions, edit architecture policy/ratchet, commit, or change unrelated code.\n{packet}"
         );
+        self.stage(r, |subject| GardenStage::Building { subject });
         builder(self.ctx, tree, &prompt)?;
+        self.stage(r, |subject| GardenStage::Gates { subject });
         if let Err(error) = checked(tree, &base, r, self.cache) {
+            self.stage(r, |subject| GardenStage::Building { subject });
             builder(
                 self.ctx,
                 tree,
                 &format!("Correct only this deterministic gate failure. {error}\n{prompt}"),
             )?;
+            self.stage(r, |subject| GardenStage::Gates { subject });
             checked(tree, &base, r, self.cache)?;
         }
         let request = format!(
             "Pure behavior-preserving structural refactoring: {}. Must preserve all existing runtime behavior, edge cases, error handling, and privacy/redaction guarantees, and must not introduce gratuitous wrapper layers or touch unrelated code.",
             r.candidate.evidence
         );
+        self.stage(r, |subject| GardenStage::Review { subject });
         let mut findings = review(self.ctx, self.paths, tree, r, &request)?;
         let fixes: Vec<_> = findings.iter().filter(|f| f.tier == Tier::Fix).collect();
         if !fixes.is_empty() {
             r.narrow_fix_attempted = true;
+            self.stage(r, |subject| GardenStage::Building { subject });
             let asked: Vec<_> = findings.iter().filter(|f| f.tier == Tier::Ask).collect();
             builder(
                 self.ctx,
@@ -210,7 +234,9 @@ impl Run<'_> {
                     serde_json::json!({"Fix":fixes,"Ask first":asked})
                 ),
             )?;
+            self.stage(r, |subject| GardenStage::Gates { subject });
             checked(tree, &base, r, self.cache)?;
+            self.stage(r, |subject| GardenStage::Review { subject });
             findings = review(self.ctx, self.paths, tree, r, &request)?;
         }
         r.asks = findings.iter().filter(|f| f.tier == Tier::Ask).cloned().collect();
@@ -234,13 +260,7 @@ impl Run<'_> {
         let final_tree = super::graph::Graph::build(tree, Some(self.cache))?;
         let tightened = super::check::tighten_ratchet(tree, Some(self.cache))?;
         super::git(tree, &["add", "--", RATCHET])?;
-        let delta = format!(
-            "Legacy edges {} → {}. Recorded cycles {} → {}.",
-            base.ratchet.allowed_legacy_edges.len(),
-            tightened.allowed_legacy_edges.len(),
-            base.ratchet.allowed_legacy_sccs.len(),
-            tightened.allowed_legacy_sccs.len()
-        );
+        let delta = ratchet_delta(&base.ratchet, &tightened);
         let changes = review_page::classify(tree, &r.base, &base.graph, &final_tree)?;
         let html = review_page::build_review_page_html(
             &plan.title,
@@ -263,6 +283,7 @@ impl Run<'_> {
             candidate: r.candidate.clone(),
             title: plan.title.clone(),
             commit: None,
+            report: Some(self.dir.join("run.json")),
         };
         receipt.save(tree)?;
         worktree_titles::set(
@@ -293,12 +314,13 @@ fn prepare(tree: &Path, cmd: &str, timeout: Duration) -> Result<(), String> {
         return Err("Worktree prepare timed out".into());
     }
     if result.exit_code != Some(0) {
-        return Err(format!(
+        // Saved in the run report and shown in the app, as gate output is.
+        return Err(super::gates::redact_verification(&format!(
             "Worktree prepare failed ({:?}): {} {}",
             result.exit_code,
             result.stderr.trim(),
             result.stdout.trim()
-        ));
+        )));
     }
     Ok(())
 }
@@ -421,6 +443,17 @@ impl Drop for Snapshot<'_> {
     }
 }
 
+/// How a survivor changed the recorded debt, as its review page says it.
+pub fn ratchet_delta(before: &RatchetFile, after: &RatchetFile) -> String {
+    format!(
+        "Legacy edges {} → {}. Recorded cycles {} → {}.",
+        before.allowed_legacy_edges.len(),
+        after.allowed_legacy_edges.len(),
+        before.allowed_legacy_sccs.len(),
+        after.allowed_legacy_sccs.len()
+    )
+}
+
 /// Dry runs rank a clean trunk snapshot without invoking agents or reserving a gardening slot.
 pub fn garden(
     root: &Path,
@@ -428,6 +461,21 @@ pub fn garden(
     paths: &Paths,
     ctx: &AgentContext<'_>,
 ) -> Result<Vec<GardenRunReport>, String> {
+    garden_with(root, options, paths, ctx, None, &|_| {})
+}
+
+/// [`garden`], limited to the candidate `only` names (its id and content
+/// hash, when given), reporting each stage to `progress` as it starts. A
+/// candidate whose files changed at trunk since it was chosen is not run.
+pub fn garden_with(
+    root: &Path,
+    options: &GardenOptions,
+    paths: &Paths,
+    ctx: &AgentContext<'_>,
+    only: Option<(&str, &str)>,
+    progress: &dyn Fn(GardenStage),
+) -> Result<Vec<GardenRunReport>, String> {
+    progress(GardenStage::Scanning);
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let base = trunk(&root)?;
     let root = primary(&root)?;
@@ -443,11 +491,21 @@ pub fn garden(
     let config = ArchitectureConfig::load(source)?;
     let cache = paths.root().join("cache");
     let mut reports = Vec::new();
+    let mut changed = false;
     for candidate in
         scan::scan_with_cooldowns(source, Some(&cache), None, false, &CooldownFile::load(&root)?)?
     {
         if reports.len() >= options.max_candidates {
             break;
+        }
+        if let Some((id, files_hash)) = only {
+            if id != candidate.candidate_id {
+                continue;
+            }
+            if files_hash != candidate.files_hash {
+                changed = true;
+                continue;
+            }
         }
         let prefix = format!("{NAMESPACE}{}-{}-", &base[..12], &candidate.candidate_id[..16]);
         if !options.dry_run && !open_slots(&root, &prefix, config.gardener.max_open_worktrees)? {
@@ -485,6 +543,7 @@ pub fn garden(
                 r.status = "capacity".into();
                 return Ok(());
             }
+            progress(GardenStage::Triage { subject: r.candidate.subject.clone() });
             let (answer, decision) = match triage::triage(source, &root, &r.candidate, &config, ctx)
             {
                 Ok(result) => result,
@@ -545,6 +604,7 @@ pub fn garden(
                     r.status = "cooldown".into();
                     return Ok(());
                 }
+                progress(GardenStage::Worktree { subject: r.candidate.subject.clone() });
                 fs::create_dir_all(&options.worktrees_dir).map_err(|e| e.to_string())?;
                 super::git(
                     &root,
@@ -560,7 +620,7 @@ pub fn garden(
                 )?;
                 super::lock_workspace(&admin_dir(&tree)?)?
             };
-            let run = Run { options, paths, ctx, tree: &tree, dir: &dir, cache: &cache };
+            let run = Run { options, paths, ctx, tree: &tree, dir: &dir, cache: &cache, progress };
             let outcome = run.execute(&mut r, &plan);
             let evidence = super::git(&tree, &["add", "-A", "--", "."])
                 .and_then(|_| {
@@ -625,7 +685,16 @@ pub fn garden(
             )?;
         }
         write_report(&dir, &r)?;
+        progress(GardenStage::Finished {
+            subject: r.candidate.subject.clone(),
+            status: r.status.clone(),
+        });
         reports.push(r);
+    }
+    if changed && reports.is_empty() {
+        return Err("Its files changed at trunk since the queue was scanned. \
+                    Re-scan to see the candidate as it is now."
+            .into());
     }
     Ok(reports)
 }
@@ -640,11 +709,26 @@ struct Survivor {
     candidate: ArchCandidate,
     title: String,
     commit: Option<String>,
+    /// The run's `run.json`, wherever `--runs-dir` put it. Older receipts
+    /// lack it, and their report is looked for in the default directory.
+    #[serde(default)]
+    report: Option<PathBuf>,
 }
 impl Survivor {
     fn file(tree: &Path) -> Result<PathBuf, String> {
         Ok(PathBuf::from(super::git(tree, &["rev-parse", "--absolute-git-dir"])?.trim())
             .join("tempest-gardener-survivor.json"))
+    }
+    /// Whether `tree` still holds exactly what the gates and reviewers passed:
+    /// the same branch, base and tree, with nothing unstaged or untracked.
+    fn unchanged(&self, tree: &Path) -> Result<bool, String> {
+        let branch = super::git(tree, &["symbolic-ref", "--short", "HEAD"])?;
+        Ok(self.branch.starts_with(NAMESPACE)
+            && branch.trim() == self.branch
+            && super::git(tree, &["rev-parse", "HEAD"])?.trim() == self.base
+            && super::git(tree, &["write-tree"])?.trim() == self.tree
+            && super::git(tree, &["diff", "--name-only"])?.is_empty()
+            && super::git(tree, &["ls-files", "--others", "--exclude-standard"])?.is_empty())
     }
     fn save(&self, tree: &Path) -> Result<(), String> {
         write_atomic(&Self::file(tree)?, &serde_json::to_vec(self).map_err(|e| e.to_string())?)
@@ -679,14 +763,7 @@ pub fn finish_survivor(
             .map_err(|_| "Worktree has no Gardener survivor receipt")?,
     )
     .map_err(|e| e.to_string())?;
-    let branch = super::git(&tree, &["symbolic-ref", "--short", "HEAD"])?;
-    if !receipt.branch.starts_with(NAMESPACE)
-        || branch.trim() != receipt.branch
-        || super::git(&tree, &["rev-parse", "HEAD"])?.trim() != receipt.base
-        || super::git(&tree, &["write-tree"])?.trim() != receipt.tree
-        || !super::git(&tree, &["diff", "--name-only"])?.is_empty()
-        || !super::git(&tree, &["ls-files", "--others", "--exclude-standard"])?.is_empty()
-    {
+    if !receipt.unchanged(&tree)? {
         return Err("The survivor has changed since review".into());
     }
     let dest = destination.unwrap_or(&root);
@@ -739,9 +816,200 @@ pub fn finish_survivor(
     })
 }
 
+/// Whether `path` names a Gardener worktree (`arch-<run id>`), surviving or
+/// still being worked on. Reads nothing from disk.
+pub fn is_gardener_worktree(path: &str) -> bool {
+    Path::new(path.trim_end_matches('/'))
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("arch-"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// A Gardener worktree that passed all five gates and waits for its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurvivorSummary {
+    pub worktree: PathBuf,
+    pub title: String,
+    pub signal: scan::Signal,
+    pub subject: String,
+}
+
+/// The repository's Gardener worktrees: how many are open (survivors and runs
+/// in progress, counted against `max_open_worktrees`) and which survived.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gardening {
+    pub open: usize,
+    pub survivors: Vec<SurvivorSummary>,
+}
+
+pub fn gardening(root: &Path) -> Result<Gardening, String> {
+    let list = super::git(root, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut result = Gardening::default();
+    for entry in list.split("\0\0") {
+        let Some(path) = entry.split('\0').find_map(|s| s.strip_prefix("worktree ")) else {
+            continue;
+        };
+        if !entry
+            .split('\0')
+            .filter_map(|s| s.strip_prefix("branch refs/heads/"))
+            .any(|b| b.starts_with(NAMESPACE))
+        {
+            continue;
+        }
+        result.open += 1;
+        let tree = Path::new(path);
+        let Some(receipt) = Survivor::file(tree)
+            .ok()
+            .and_then(|file| fs::read(file).ok())
+            .and_then(|bytes| serde_json::from_slice::<Survivor>(&bytes).ok())
+        else {
+            continue;
+        };
+        result.survivors.push(SurvivorSummary {
+            worktree: tree.into(),
+            title: receipt.title,
+            signal: receipt.candidate.signal_kind,
+            subject: receipt.candidate.subject,
+        });
+    }
+    Ok(result)
+}
+
+/// Everything the two-minute review of a survivor shows.
+#[derive(Clone, Debug)]
+pub struct SurvivorDetails {
+    pub worktree: PathBuf,
+    pub title: String,
+    pub base: String,
+    pub candidate: ArchCandidate,
+    /// The run's saved report, when its run directory is still there.
+    pub report: Option<GardenRunReport>,
+    /// The worktree no longer holds the tree the gates and reviewers passed,
+    /// so `changes` shows edits they never saw and Apply would be refused.
+    pub edited: bool,
+    pub ratchet_delta: String,
+    pub changes: review_page::ReviewDiff,
+}
+
+impl SurvivorDetails {
+    /// The gates of the attempt that survived.
+    pub fn gates(&self) -> &[Gate] {
+        self.report.as_ref().and_then(|r| r.steps.last()).map(Vec::as_slice).unwrap_or_default()
+    }
+    /// Limited and unrated Ask first notes that travel with the result.
+    pub fn asks(&self) -> &[Finding] {
+        self.report.as_ref().map(|r| r.asks.as_slice()).unwrap_or_default()
+    }
+}
+
+/// Read a survivor's receipt and saved run, and classify its change again
+/// against a clean checkout of the reviewed base: semantic edits apart from
+/// hash-verified moves and path-only import updates.
+pub fn survivor_details(
+    tree: &Path,
+    runs_dir: &Path,
+    cache: Option<&Path>,
+) -> Result<SurvivorDetails, String> {
+    let tree = tree.canonicalize().map_err(|e| e.to_string())?;
+    let receipt: Survivor = serde_json::from_slice(
+        &fs::read(Survivor::file(&tree)?)
+            .map_err(|_| "Worktree has no Gardener survivor receipt")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let report = receipt
+        .report
+        .clone()
+        .or_else(|| {
+            tree.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("arch-"))
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                .map(|id| runs_dir.join(id).join("run.json"))
+        })
+        .and_then(|file| fs::read(file).ok())
+        .and_then(|bytes| serde_json::from_slice::<GardenRunReport>(&bytes).ok())
+        // Only this run's own report speaks for it.
+        .filter(|r| {
+            tree.file_name().and_then(|n| n.to_str()) == Some(&format!("arch-{}", r.run_id))
+                && r.base == receipt.base
+                && r.candidate.candidate_id == receipt.candidate.candidate_id
+        });
+    let edited = !receipt.unchanged(&tree)?;
+    let before = super::git(&tree, &["show", &format!("{}:{RATCHET}", receipt.base)])
+        .ok()
+        .and_then(|text| serde_json::from_str::<RatchetFile>(&text).ok())
+        .unwrap_or_default();
+    let after = RatchetFile::load(&tree)?;
+    // The base's sources as blobs, without adding a worktree to the repository.
+    let snapshot = super::check::base_tree(&tree, &receipt.base)?;
+    let old = super::graph::Graph::build(snapshot.path(), cache)?;
+    let new = super::graph::Graph::build(&tree, cache)?;
+    let changes = review_page::classify(&tree, &receipt.base, &old, &new)?;
+    Ok(SurvivorDetails {
+        worktree: tree,
+        title: receipt.title,
+        base: receipt.base,
+        candidate: receipt.candidate,
+        report,
+        edited,
+        ratchet_delta: ratchet_delta(&before, &after),
+        changes,
+    })
+}
+
+/// The policy at trunk, which the Gardener works from (its cap and churn
+/// window included), even when `root` is a feature worktree with its own.
+pub fn trunk_policy(root: &Path) -> Result<ArchitectureConfig, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let base = trunk(&root)?;
+    let text = super::git(&root, &["show", &format!("{base}:{}", super::config::ARCHITECTURE)])?;
+    ArchitectureConfig::parse(&text)
+}
+
+/// The ranked queue as the Gardener will see it: scanned from a clean
+/// checkout of trunk with the primary checkout's cooldowns, so a candidate's
+/// identity and content hash are the ones a run and a dismissal use.
+pub fn queue(root: &Path, cache: Option<&Path>) -> Result<Vec<ArchCandidate>, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let base = trunk(&root)?;
+    let root = primary(&root)?;
+    let snapshot = Snapshot::new(&root, &base)?;
+    scan::scan_with_cooldowns(snapshot.temp.path(), cache, None, false, &CooldownFile::load(&root)?)
+}
+
+/// Keep a candidate out of the queue: record it as dismissed in the primary
+/// checkout's cooldown, keyed by its content, as `tempest arch dismiss` does.
+pub fn dismiss_candidate(root: &Path, candidate: &ArchCandidate) -> Result<(), String> {
+    let root = primary(&root.canonicalize().map_err(|e| e.to_string())?)?;
+    triage::remember(
+        &root,
+        candidate,
+        &candidate.files_hash,
+        CooldownStatus::Dismissed,
+        &Default::default(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gardener_worktrees_are_named_after_their_run() {
+        assert!(is_gardener_worktree("/w/repo/arch-6f1e0c1a-8d2b-4c39-9a57-2f0d7b0f3e11"));
+        assert!(is_gardener_worktree("/w/repo/arch-6f1e0c1a-8d2b-4c39-9a57-2f0d7b0f3e11/"));
+        assert!(!is_gardener_worktree("/w/repo/arch-refactor"));
+        assert!(!is_gardener_worktree("/w/repo/feature"));
+    }
+
+    #[test]
+    fn a_failed_prepare_does_not_repeat_credentials() {
+        let t = tempfile::tempdir().unwrap();
+        let cmd = "echo api_token=private-one >&2; echo 'Bearer private-two'; echo kept; exit 1";
+        let err = prepare(t.path(), cmd, Duration::from_secs(10)).unwrap_err();
+        assert!(!err.contains("private-one") && !err.contains("private-two"), "{err}");
+        assert!(err.contains("[REDACTED]") && err.contains("kept"), "{err}");
+    }
     #[test]
     fn prepare_has_null_stdin_captures_output_and_times_out() {
         let t = tempfile::tempdir().unwrap();

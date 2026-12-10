@@ -59,6 +59,7 @@ impl AppView {
             self.scheduled_work = None;
             self.claude_cloud = None;
             self.change_reviews = None;
+            self.architecture = None;
             self.focus.focus(window, cx);
         } else {
             self.refocus = true;

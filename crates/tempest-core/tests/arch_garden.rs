@@ -189,9 +189,33 @@ fn scenario(mode: &'static str, status: &str, gate: Option<u8>, narrow: usize, c
     let runner = Runner { mode, calls: Default::default() };
     let resolver = PathResolver::default();
     let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
-    let mut reports = garden(&repo, &options, &paths, &ctx).unwrap();
+    let stages = Mutex::new(Vec::new());
+    let mut reports =
+        garden_with(&repo, &options, &paths, &ctx, None, &|s| stages.lock().unwrap().push(s))
+            .unwrap();
     let r = reports.pop().unwrap();
     assert_eq!(r.status, status, "{mode}: {}", r.detail);
+    let stages = stages.into_inner().unwrap();
+    assert_eq!(stages.first(), Some(&GardenStage::Scanning));
+    assert_eq!(
+        stages.last(),
+        Some(&GardenStage::Finished {
+            subject: r.candidate.subject.clone(),
+            status: r.status.clone()
+        })
+    );
+    if status == "survived" {
+        let subject = r.candidate.subject.clone();
+        for wanted in [
+            GardenStage::Triage { subject: subject.clone() },
+            GardenStage::Worktree { subject: subject.clone() },
+            GardenStage::Building { subject: subject.clone() },
+            GardenStage::Gates { subject: subject.clone() },
+            GardenStage::Review { subject },
+        ] {
+            assert!(stages.contains(&wanted), "{mode}: {wanted:?} missing from {stages:?}");
+        }
+    }
     assert!(options.runs_dir.join(&r.run_id).join("run.json").is_file());
     let history = runner.calls.lock().unwrap();
     assert_eq!(history.iter().filter(|s| s.starts_with("Fix every finding")).count(), narrow);
@@ -219,6 +243,32 @@ fn scenario(mode: &'static str, status: &str, gate: Option<u8>, narrow: usize, c
     }
     if matches!(mode, "apply" | "dismiss") {
         let tree = r.worktree.as_ref().unwrap();
+        let open = gardening(&repo).unwrap();
+        assert_eq!(open.open, 1);
+        assert_eq!(open.survivors.len(), 1);
+        assert_eq!(open.survivors[0].worktree, tree.canonicalize().unwrap());
+        assert!(is_gardener_worktree(&tree.to_string_lossy()));
+        // The receipt says where its report is, whatever runs directory the
+        // reader assumes.
+        let details = survivor_details(tree, &tmp.path().join("elsewhere"), None).unwrap();
+        assert_eq!(details.title, open.survivors[0].title);
+        assert_eq!(details.report.as_ref().map(|r| r.run_id.as_str()), Some(r.run_id.as_str()));
+        assert!(!details.edited);
+        assert!(details.gates().iter().any(|g| g.number == 5 && g.passed));
+        assert_eq!(details.ratchet_delta, r.detail);
+        assert!(
+            details.changes.semantic.iter().any(|(p, _)| p == "a/index.ts")
+                || details.changes.imports.iter().any(|(p, _)| p == "a/index.ts"),
+            "{:?}",
+            details.changes
+        );
+        // An edit after review is shown as one the gates never saw.
+        let edited = tree.join("a/index.ts");
+        let kept = fs::read(&edited).unwrap();
+        fs::write(&edited, "export const changed = 2;\n").unwrap();
+        assert!(survivor_details(tree, &options.runs_dir, None).unwrap().edited);
+        fs::write(&edited, kept).unwrap();
+        assert!(!survivor_details(tree, &options.runs_dir, None).unwrap().edited);
         let page = fs::read_to_string(r.review_page.as_ref().unwrap()).unwrap();
         assert!(page.contains("tempest arch apply") && page.contains("tempest arch dismiss"));
         let branch = git(tree, &["symbolic-ref", "HEAD"]);
@@ -349,6 +399,82 @@ fn preview_and_worktree_cap_never_invoke_an_agent() {
     let calls_before = runner.calls.lock().unwrap().len();
     assert!(garden(&root, &opt, &paths, &ctx).unwrap().is_empty());
     assert_eq!(runner.calls.lock().unwrap().len(), calls_before);
+    // The ordinary run survived; the two managed branches have no receipt.
+    let open = gardening(&root).unwrap();
+    assert_eq!((open.open, open.survivors.len()), (3, 1));
+    assert_eq!(
+        open.survivors[0].worktree,
+        ordinary[0].worktree.as_ref().unwrap().canonicalize().unwrap()
+    );
+}
+#[test]
+fn one_candidate_can_be_chosen_or_dismissed_from_the_queue() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("checkout");
+    fixture(&root);
+    fs::write(root.join("a/fresh.ts"), "export const unused=0;").unwrap();
+    git(&root, &["add", "a/fresh.ts"]);
+    git(&root, &["commit", "-qm", "second candidate"]);
+    let paths = Paths::new(t.path().join("state"));
+    let resolver = PathResolver::default();
+    let config = AppConfig::default();
+    let runner = Runner { mode: "", calls: Default::default() };
+    let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+    let opt = GardenOptions {
+        runs_dir: t.path().join("runs"),
+        worktrees_dir: t.path().join("worktrees"),
+        max_candidates: 1,
+        dry_run: true,
+        html_out: None,
+        prepare_cmd: None,
+    };
+    let opt_all = GardenOptions {
+        runs_dir: t.path().join("runs"),
+        worktrees_dir: t.path().join("worktrees"),
+        max_candidates: usize::MAX,
+        dry_run: true,
+        html_out: None,
+        prepare_cmd: None,
+    };
+    let queue_after = |root: &Path| tempest_core::arch::gardener::queue(root, None).unwrap();
+    // An uncommitted edit changes the working tree's hash of the file, not
+    // trunk's: the queue is trunk's, as the Gardener sees it.
+    fs::write(root.join("a/fresh.ts"), "export const unused=1;").unwrap();
+    let queue = queue(&root, None).unwrap();
+    assert!(queue.len() >= 2, "{queue:?}");
+    let second = queue.iter().find(|c| c.files.iter().any(|f| f == "a/fresh.ts")).unwrap();
+    let local = tempest_core::arch::scan::scan(&root, None, None, false).unwrap();
+    let here = local.iter().find(|c| c.candidate_id == second.candidate_id).unwrap();
+    assert_ne!(here.files_hash, second.files_hash);
+    let chosen = garden_with(
+        &root,
+        &opt,
+        &paths,
+        &ctx,
+        Some((&second.candidate_id, &second.files_hash)),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].candidate.candidate_id, second.candidate_id);
+    assert!(
+        garden_with(&root, &opt, &paths, &ctx, Some(("absent", "x")), &|_| {}).unwrap().is_empty()
+    );
+    // Chosen with content trunk no longer has, it is not run.
+    let stale =
+        garden_with(&root, &opt, &paths, &ctx, Some((&second.candidate_id, "old")), &|_| {});
+    assert!(stale.unwrap_err().contains("changed at trunk"));
+    dismiss_candidate(&root, second).unwrap();
+    let entry = CooldownFile::load(&root).unwrap();
+    assert!(matches!(
+        entry.get(&second.candidate_id, &second.files_hash).unwrap().status,
+        tempest_core::arch::config::CooldownStatus::Dismissed
+    ));
+    // Dismissed from the queue, the Gardener passes it by at trunk.
+    let after = garden_with(&root, &opt_all, &paths, &ctx, None, &|_| {}).unwrap();
+    assert!(after.iter().all(|r| r.candidate.candidate_id != second.candidate_id));
+    assert!(queue_after(&root).iter().all(|c| c.candidate_id != second.candidate_id));
+    assert!(runner.calls.lock().unwrap().is_empty());
 }
 #[test]
 fn owner_can_apply_or_dismiss_only_reviewed_survivors() {

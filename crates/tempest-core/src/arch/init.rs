@@ -408,6 +408,85 @@ fn diagram(
     Ok(out)
 }
 
+/// Write the policy and, when given, the frozen debt. A failed freeze puts
+/// the previous policy back, so the two files never disagree.
+fn write_policy(root: &Path, toml: &str, debt: Option<&RatchetFile>) -> Result<(), String> {
+    if root.join(".tempest").is_symlink() {
+        return Err("Refusing to write through a .tempest symlink".into());
+    }
+    let file = root.join(config::ARCHITECTURE);
+    let old = if file.try_exists().map_err(|e| e.to_string())? {
+        Some(fs::read(&file).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    crate::config::write_atomic(&file, toml.as_bytes()).map_err(|e| e.to_string())?;
+    if let Some(debt) = debt
+        && let Err(error) = debt.save(root)
+    {
+        match old {
+            Some(bytes) => crate::config::write_atomic(&file, &bytes),
+            None => fs::remove_file(&file),
+        }
+        .map_err(|e| format!("{error}; restoring policy: {e}"))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A fingerprint of the policy and ratchet on disk (or their absence), taken
+/// before a proposal so adopting it can tell whether they changed meanwhile.
+pub fn policy_state(root: &Path) -> Result<String, String> {
+    let read = |path: &str| -> Result<Option<Vec<u8>>, String> {
+        match fs::read(root.join(path)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{path}: {e}")),
+        }
+    };
+    let state = (read(config::ARCHITECTURE)?, read(config::RATCHET)?);
+    Ok(super::digest(&serde_json::to_vec(&state).map_err(|e| e.to_string())?))
+}
+
+/// What an edited policy would freeze today, and its diagram, without
+/// writing anything: the preview an owner confirms.
+pub fn measure(
+    root: &Path,
+    cache: Option<&Path>,
+    architecture_toml: &str,
+) -> Result<(RatchetFile, String), String> {
+    let config = ArchitectureConfig::parse(architecture_toml)?;
+    let graph = Graph::build(root, cache)?;
+    let debt = super::check::debt(&graph, &config)?;
+    let mermaid = diagram(&graph, &config, &debt)?;
+    Ok((debt, mermaid))
+}
+
+/// Adopt a policy its owner has reviewed (and perhaps edited) after a dry
+/// run: check it parses, write it, and freeze the debt it measures today.
+/// `expected` is [`policy_state`] when the proposal was made: if the policy
+/// or ratchet changed since, nothing is written.
+pub fn adopt(
+    root: &Path,
+    cache: Option<&Path>,
+    architecture_toml: &str,
+    expected: Option<&str>,
+) -> Result<RatchetFile, String> {
+    let config = ArchitectureConfig::parse(architecture_toml)?;
+    let _lock = super::lock_workspace(root)?;
+    let graph = Graph::build(root, cache)?;
+    let debt = super::check::debt(&graph, &config)?;
+    // Checked last, right before writing, so an edit saved while the graph
+    // was built is not written over.
+    if expected.is_some_and(|state| policy_state(root).as_deref() != Ok(state)) {
+        return Err("The architecture policy or ratchet changed after this proposal was made. \
+             Propose again to start from it."
+            .into());
+    }
+    write_policy(root, architecture_toml, Some(&debt))?;
+    Ok(debt)
+}
+
 pub fn initialize(
     root: &Path,
     cache: Option<&Path>,
@@ -453,27 +532,7 @@ pub fn initialize(
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if !options.dry_run {
-        if root.join(".tempest").is_symlink() {
-            return Err("Refusing to write through a .tempest symlink".into());
-        }
-        let file = root.join(config::ARCHITECTURE);
-        let old = if file.try_exists().map_err(|e| e.to_string())? {
-            Some(fs::read(&file).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        crate::config::write_atomic(&file, architecture_toml.as_bytes())
-            .map_err(|e| e.to_string())?;
-        if !options.no_freeze
-            && let Err(error) = debt.save(root)
-        {
-            match old {
-                Some(bytes) => crate::config::write_atomic(&file, &bytes),
-                None => fs::remove_file(&file),
-            }
-            .map_err(|e| format!("{error}; restoring policy: {e}"))?;
-            return Err(error);
-        }
+        write_policy(root, &architecture_toml, (!options.no_freeze).then_some(&debt))?;
     }
     Ok(InitReport {
         architecture_toml,

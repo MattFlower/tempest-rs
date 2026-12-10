@@ -210,7 +210,7 @@ pub fn check_workspace(
 /// Materialize only regular files needed for dependency resolution. Read blobs
 /// directly so checkout filters, hooks, symlinks and export-ignore rules cannot
 /// run code or hide the base's files. Use the exact same analyzer on both trees.
-fn base_tree(root: &Path, rev: &str) -> Result<tempfile::TempDir, String> {
+pub(super) fn base_tree(root: &Path, rev: &str) -> Result<tempfile::TempDir, String> {
     let git = |args: &[&str]| -> Result<Vec<u8>, String> {
         let out = Command::new("git")
             .arg("-C")

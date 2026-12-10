@@ -107,6 +107,65 @@ Run reports and change evidence live under `~/tempest/arch-runs/<run-id>/`. Use 
 to change the destination or `--html-out` for a copy of the latest surviving page. Each report records
 every deterministic attempt and Change Review ID. All arch commands accept `--worktree PATH`.
 
+## In the app
+
+The **Architecture** screen (`tempest-panels/src/architecture_view.rs`, wired in
+`tempest-app/src/app_view/architecture.rs`) shows these same flows. The `architecture.open` command
+opens it from the activity bar, the palette or a repository's context menu. Like Change Reviews, it
+covers everything right of the activity bar. It shows the worktree in front. A Gardener worktree
+stands for its repository, so choosing one opens its review.
+
+Each job is one call in `tempest_core::arch::workbench` on the background executor, with the CLI's
+defaults: the shared parse cache, `~/tempest/arch-runs` for new runs and Tempest's worktree folder.
+The view calls them through the `ArchBackend` trait so panel tests can substitute a fake.
+
+- **No policy.** **Bootstrap Architecture** runs `init` as a dry run with a diagram (AI-refined, or
+  **Deterministic Only**), noting `init::policy_state` (a digest of the policy and ratchet files, or
+  their absence) first. The proposal page draws the Mermaid graph inline, lists the modules parsed
+  from an editable TOML editor and shows the legacy counts. Once editing pauses, `init::measure`
+  recomputes the counts and diagram for the edited text, and Confirm waits for it, so the baseline
+  shown is the one frozen. Only **Confirm & Freeze Ratchet** writes anything. It calls
+  `init::adopt`, which parses the edited text, refuses if the policy files are no longer in the
+  noted state (another window or terminal wrote them), then writes the text and freezes the debt it
+  measures. A failed freeze restores the previous policy. **Propose Again** reopens this flow for a
+  configured repository.
+- **Dashboard.** `workbench::health` runs `check_workspace` with `require_tight`. Its violations
+  are the health list, and `stale_ratchet` shows **Tighten Ratchet**. The counters come from
+  `ratchet.json`, and the open Gardener worktrees from `gardener::gardening`. The queue is
+  `gardener::queue`: the scan the Gardener itself makes, of a clean checkout of trunk with the
+  primary checkout's cooldowns. So a row's candidate id and content hash are the ones a run and a
+  **Dismiss** (`gardener::dismiss_candidate`) use, even on a feature worktree with local edits.
+  The cap and churn window shown are trunk's policy (`gardener::trunk_policy`), which the Gardener
+  uses, falling back to the local policy before it reaches trunk. **Re-scan** (and the refresh
+  command) reloads the page in front: the dashboard from whether a policy exists, a survivor's review
+  from its worktree. A newer scan always wins over an older
+  one, and candidates dismissed on screen stay out of scans that read the cooldown first.
+- **Gardener runs.** `gardener::garden_with` is `garden` with an optional single candidate and a
+  progress callback (`GardenStage`). The view keeps each run in a process-wide map keyed by the
+  repository's primary checkout (whichever worktree started it), which is where the sidebar's
+  Gardening rows open the screen. A `GardenSignal` global is bumped when a run starts and ends, so
+  every open screen on the repository shows it and refreshes its lists. A single candidate is run
+  by its id and content hash, and `garden_with` refuses it if trunk's copy has changed since. Closing the screen does not stop the run. Reopening it shows progress, and the end
+  of a run is reported once. A sweep takes as many candidates as there are free slots, but at least
+  one. The Gardener reads the policy at trunk, so a policy that was just confirmed must be committed first.
+- **Survivors.** The sidebar groups worktrees named `arch-<run id>` (`is_gardener_worktree`,
+  no disk access) under **Gardening** with `open/max_open_worktrees`. `AppCore::gardening` reads
+  the cap, the Gardener branches checked out (hidden worktrees included, as the Gardener counts
+  them) and the receipts off the main thread on every periodic sidebar scan, so runs that end with
+  the screen closed, or from the CLI, show up. The review page calls `survivor_details`. It reads
+  the receipt and its `run.json` (the receipt records where, so `--runs-dir` runs keep their gates
+  and Ask first notes; a report whose run id, base or candidate differ from the receipt is ignored), computes the ratchet delta against the base's `ratchet.json`, and
+  classifies the change again against a temporary checkout of the base. When the worktree no
+  longer holds the tree the gates passed (`edited`), the page says so instead of showing the gates,
+  and offers neither Apply nor Dismiss (`finish_survivor` refuses both, so edits are not lost with
+  the worktree) until the edits are undone. Semantic patches are shown first. Verified moves and path-only
+  import updates stay collapsed. A move links to its destination line (`ReviewDiff::move_targets`),
+  and a deleted file (`ReviewDiff::deleted`) is not linked. **Apply** and **Dismiss** call `finish_survivor`, whose checks (an unedited survivor, an
+  unmoved destination) apply as in the CLI. The job holds the screen until it ends and reports
+  `SurvivorFinished` even if the screen closed. The app then lets the worktree go
+  (`forget_worktree`), closes detached windows of it and moves any other window showing it elsewhere, and shows the outcome as a notice
+  when the screen is gone. A refusal stays on screen.
+
 ## Evaluating the pipeline
 
 ```sh

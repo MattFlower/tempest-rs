@@ -4429,6 +4429,13 @@ impl AppView {
                     }
                 },
             )))
+            .child(item("repo-architecture", "Architecture", false).on_click(cx.listener({
+                let root = repo.path.clone();
+                move |this, _, window, cx| {
+                    this.repo_menu = None;
+                    this.open_architecture(root.clone(), None, window, cx);
+                }
+            })))
             .child(item("repo-refresh", "Refresh Worktrees", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.repo_menu = None;

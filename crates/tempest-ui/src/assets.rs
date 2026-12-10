@@ -59,6 +59,8 @@ gpui_kit::assets::icon_assets!(
         FileSearch,
         // PR Triage.
         ListChecks,
+        // Architecture's Gardener.
+        Sprout,
         // Claude Cloud Sessions.
         Cloud,
         // Browser downloads.
@@ -110,6 +112,7 @@ mod tests {
             IconName::GitPullRequest,
             IconName::ListChecks,
             IconName::FileSearch,
+            IconName::Network,
             IconName::HardDrive,
             IconName::Columns2,
             IconName::Cpu,
@@ -120,6 +123,7 @@ mod tests {
             // Other app icons bundled in ExtraIcons.
             IconName::BellOff,
             IconName::BookOpenText,
+            IconName::Sprout,
             IconName::Download,
             IconName::Search,
             IconName::Server,

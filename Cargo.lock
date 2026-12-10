@@ -7973,6 +7973,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "parking_lot 0.13.0",
+ "serde_json",
  "tempest-claude-cloud",
  "tempest-control",
  "tempest-core",

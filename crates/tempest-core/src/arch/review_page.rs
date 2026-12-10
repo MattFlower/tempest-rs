@@ -14,12 +14,16 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReviewDiff {
     pub semantic: Vec<(String, String)>,
     pub moves: Vec<(String, String)>,
+    /// Where each of `moves` landed: the destination file and first line.
+    pub move_targets: Vec<(String, usize)>,
     pub import_updates: usize,
     pub imports: Vec<(String, String)>,
+    /// Files the change deletes: only the base has them.
+    pub deleted: Vec<String>,
 }
 type Locations = BTreeMap<String, BTreeSet<usize>>;
 
@@ -165,6 +169,7 @@ pub fn classify(
             br.end - 1
         );
         result.moves.push((label, moved_code));
+        result.move_targets.push((b.0.clone(), b.1));
         old.entry(a.0).or_default().extend(ar);
         new.entry(b.0).or_default().extend(br);
     }
@@ -206,6 +211,9 @@ pub fn classify(
                 continue;
             }
             if header.is_empty() {
+                if line.starts_with("deleted file mode") && !result.deleted.contains(&p) {
+                    result.deleted.push(p.clone());
+                }
                 if line.starts_with("old mode")
                     || line.starts_with("new mode")
                     || line.starts_with("Binary files")

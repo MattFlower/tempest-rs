@@ -216,6 +216,7 @@ impl AppView {
         self.fan_out_view = None;
         self.scheduled_work = None;
         self.change_reviews = None;
+        self.architecture = None;
 
         let (client, allow_keychain) = {
             let core = self.core.read(cx);
@@ -672,6 +673,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         self.vcs_mode.remove(&worktree);
         let Some(pane_id) = self.current_pane(cx).map(|p| p.id.clone()) else {
             return;

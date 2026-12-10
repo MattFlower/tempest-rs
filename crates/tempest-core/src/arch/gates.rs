@@ -461,7 +461,7 @@ fn collateral(
     Ok("No collateral boundary, cycle, fan-out or complexity growth.".into())
 }
 
-fn redact_verification(text: &str) -> String {
+pub(super) fn redact_verification(text: &str) -> String {
     use std::sync::LazyLock;
     static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?ix)

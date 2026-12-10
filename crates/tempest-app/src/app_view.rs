@@ -5219,11 +5219,11 @@ impl AppView {
             }))
     }
 
-    /// Open a pull request clicked in the left sidebar: plain click opens it
+    /// Open a pull request or issue clicked in the left sidebar: plain click opens it
     /// in a Tempest browser tab (switching to or activating that worktree's
     /// window); Command-click (Ctrl-click on Linux) opens it in the OS default
     /// browser without disturbing the current worktree.
-    pub(super) fn open_sidebar_pr(
+    pub(super) fn open_sidebar_link(
         &mut self,
         worktree_path: &str,
         url: &str,
@@ -5251,16 +5251,16 @@ impl AppView {
                 let _ = handle.update(cx, |_, other_window, cx| {
                     other_window.activate_window();
                     let _ = view.update(cx, |app, cx| {
-                        app.open_sidebar_pr_in_browser_here(&path, &url, other_window, cx);
+                        app.open_sidebar_link_in_browser_here(&path, &url, other_window, cx);
                     });
                 });
             });
             return;
         }
-        self.open_sidebar_pr_in_browser_here(worktree_path, safe, window, cx);
+        self.open_sidebar_link_in_browser_here(worktree_path, safe, window, cx);
     }
 
-    fn open_sidebar_pr_in_browser_here(
+    fn open_sidebar_link_in_browser_here(
         &mut self,
         worktree_path: &str,
         url: &str,
@@ -5298,6 +5298,47 @@ impl AppView {
                 pr.number, pr.title
             )
         }
+    }
+
+    /// The tag naming a worktree's linked issue, under its name in the left
+    /// sidebar. It opens the issue, unless its address is not a web address.
+    fn render_sidebar_issue_tag(
+        &self,
+        worktree: &Worktree,
+        issue: &tempest_core::issue::LinkedIssue,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tag_id = format!("worktree-issue-{}", worktree.id);
+        let sel_id = tag_id.clone();
+        let tag = div()
+            .id(SharedString::from(tag_id))
+            .debug_selector(move || sel_id.clone())
+            .flex_none()
+            .px_1()
+            .rounded_sm()
+            .bg(theme::surface0())
+            .text_size(px(10.))
+            .text_color(theme::blue())
+            .child(issue.label());
+        if tempest_core::pr::checks::safe_http_url(&issue.url).is_none() {
+            return tag.into_any_element();
+        }
+        let cmd = if cfg!(target_os = "macos") { "⌘-click" } else { "Ctrl-click" };
+        let title = tempest_core::markdown::sanitize_terminal_text(&issue.title).replace('\n', " ");
+        let title = if title.is_empty() { title } else { format!(": {title}") };
+        let tip = format!("{}{title} — Click to open, {cmd} for default browser", issue.label());
+        let wt_path = worktree.path.clone();
+        let url = issue.url.clone();
+        tag.cursor_pointer()
+            .hover(|style| style.bg(theme::surface1()))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_sidebar_link(&wt_path, &url, event, window, cx);
+            }))
+            .into_any_element()
     }
 
     /// Compact pull request badge for a worktree row in the left sidebar:
@@ -5343,7 +5384,7 @@ impl AppView {
                     })
                     .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.open_sidebar_pr(&wt_path, &pr_url, event, window, cx);
+                        this.open_sidebar_link(&wt_path, &pr_url, event, window, cx);
                     }))
                     .child(Icon::new(IconName::GitPullRequest).with_size(px(10.)).text_color(color))
                     .child(format!("#{}", pr.number))
@@ -5449,7 +5490,7 @@ impl AppView {
                 })
                 .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    this.open_sidebar_pr(&wt_path, &pr_url, event, window, cx);
+                    this.open_sidebar_link(&wt_path, &pr_url, event, window, cx);
                 }))
                 .child(
                     Icon::new(IconName::GitPullRequest)
@@ -5662,7 +5703,6 @@ impl AppView {
                             }),
                     )
                     .when(branch.is_some() || linked_issue.is_some(), |col| {
-                        let worktree_id = worktree.id.clone();
                         col.child(
                             div()
                                 .h(px(16.))
@@ -5682,17 +5722,7 @@ impl AppView {
                                         .child(div().truncate().child(branch))
                                 }))
                                 .children(linked_issue.map(|issue| {
-                                    div()
-                                        .debug_selector(move || {
-                                            format!("worktree-issue-{worktree_id}")
-                                        })
-                                        .flex_none()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(theme::surface0())
-                                        .text_size(px(10.))
-                                        .text_color(theme::blue())
-                                        .child(issue.label())
+                                    self.render_sidebar_issue_tag(worktree, &issue, cx)
                                 })),
                         )
                     })
@@ -8099,6 +8129,77 @@ mod tests {
 
         assert!(cx.debug_bounds(alpha_pr_sel).is_none(), "merged PR badge hidden");
         assert!(cx.debug_bounds(alpha_stats_sel).is_some(), "diff stats restored after merge");
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_issue_tag_opens_the_issue(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo};
+        use tempest_core::issue::{IssueSource, LinkedIssue};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let alpha_id = core.read_with(cx, |core, _| {
+            core.worktrees.values().flatten().find(|w| w.path == alpha).unwrap().id.clone()
+        });
+        let tag_sel: &'static str = format!("worktree-issue-{alpha_id}").leak();
+        let issue_url = "https://linear.app/tempest-rs/issue/TEM-50";
+        let link = |url: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let issue = LinkedIssue {
+                source: IssueSource::Linear,
+                number: 50,
+                title: "Linear Ticket Should Be a Link".into(),
+                url: url.into(),
+                repo_slug: None,
+                identifier: Some("TEM-50".into()),
+            };
+            core.update(cx, |core, cx| {
+                core.issue_links.insert(alpha.clone(), issue);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+
+        link(issue_url, cx);
+        let tag = cx.debug_bounds(tag_sel).expect("issue tag rendered");
+
+        // Command-click opens the default browser without switching worktrees.
+        let cmd_mod = if cfg!(target_os = "macos") {
+            gpui_kit::Modifiers { platform: true, ..gpui_kit::Modifiers::default() }
+        } else {
+            gpui_kit::Modifiers { control: true, ..gpui_kit::Modifiers::default() }
+        };
+        cx.simulate_click(tag.center(), cmd_mod);
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(issue_url));
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(default_wt.as_str()));
+        });
+
+        // Plain click selects the worktree and opens the issue in a browser tab.
+        cx.simulate_click(tag.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.selected.as_deref(), Some(alpha.as_str()));
+            let tab = app.current_pane(cx).and_then(|p| p.selected_tab()).expect("selected tab");
+            assert_eq!(tab.kind, PaneTabKind::Browser);
+            assert_eq!(tab.browser_url.as_deref(), Some(issue_url));
+        });
+
+        // With no web address to open, a click on the tag is a click on the row.
+        link("file:///etc/passwd", cx);
+        view.update_in(cx, |app, window, cx| app.select_worktree(&default_wt, window, cx));
+        cx.run_until_parked();
+        let tag = cx.debug_bounds(tag_sel).expect("issue tag rendered without a link");
+        cx.simulate_click(tag.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.selected.as_deref(), Some(alpha.as_str()));
+            let browser_tabs = app.current_tree(cx).unwrap().1.all_panes();
+            let browser_tabs = browser_tabs.iter().flat_map(|pane| pane.tabs.iter());
+            assert_eq!(browser_tabs.filter(|tab| tab.kind == PaneTabKind::Browser).count(), 1);
+        });
     }
 
     #[gpui_kit::test]

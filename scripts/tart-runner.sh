@@ -9,7 +9,7 @@
 # Usage:
 #   scripts/tart-runner.sh init-base         # one-time: pull & provision golden VM image
 #   scripts/tart-runner.sh provision-base    # update git, Rust, sccache and the runner in the existing image
-#   scripts/tart-runner.sh run [--once]      # start ephemeral runner loop (Ctrl-C to stop)
+#   scripts/tart-runner.sh run [--once]      # start ephemeral runner loop (Ctrl-C or Tempest's Stop)
 #   scripts/tart-runner.sh cleanup           # delete any leftover ephemeral run VMs
 #
 # See docs/self-hosted-mac-runners.md for full setup instructions and security model.
@@ -178,31 +178,59 @@ provision_base() {
   echo "==> Base image '$BASE_VM' is up to date. Runners pick it up from their next job."
 }
 
+# Remove an idle runner registration from GitHub when stopped early, so the
+# workflow router does not see a ghost online runner while GitHub waits for
+# heartbeat timeout.
+deregister_runner() {
+  local rid
+  rid="$(gh api "repos/${REPO}/actions/runners?per_page=100" 2>/dev/null |
+    jq -r --arg name "$1" '.runners[]? | select(.name == $name and .busy == false) | .id' 2>/dev/null |
+    head -1 || true)"
+  if [ -n "$rid" ]; then
+    gh api -X DELETE "repos/${REPO}/actions/runners/${rid}" >/dev/null 2>&1 || true
+  fi
+}
+
+# Wait for the runner script (process $1) to be gone, then remove what it left:
+# VM $2 and runner registration $3. Runs in a session of its own, so it outlives
+# a closed terminal, Tempest's Stop (a hangup, then SIGKILL to the process group
+# 1.5 s later) and SIGKILL, none of which leave the script time to clean up.
+reap() {
+  local owner="$1" vm="$2" runner_name="$3"
+  trap '' HUP INT
+  while kill -0 "$owner" 2>/dev/null; do
+    sleep 1
+  done
+  # More than once: a clone under way when the script died may finish late.
+  local _
+  for _ in 1 2 3 4 5; do
+    if tart list --source local -q 2>/dev/null | grep -Fxq "$vm"; then
+      tart stop --timeout 5 "$vm" >/dev/null 2>&1 || true
+      tart delete "$vm" >/dev/null 2>&1 || true
+    fi
+    sleep 2
+  done
+  deregister_runner "$runner_name"
+}
+
 run_one_job() {
   local vm="tempest-ci-run-${SLOT}-$$"
   local runner_name="${RUNNER_PREFIX}-slot${SLOT}-$(date +%s)"
   local run_pid=""
+  local reaper_pid=""
   local interrupted=0
 
-  deregister_runner() {
-    # Immediately remove an idle runner registration from GitHub when stopped
-    # early (e.g. Ctrl-C) so the workflow router does not see a ghost online
-    # runner while GitHub waits for heartbeat timeout.
-    local rid
-    rid="$(gh api "repos/${REPO}/actions/runners?per_page=100" 2>/dev/null |
-      jq -r --arg name "$runner_name" '.runners[]? | select(.name == $name and .busy == false) | .id' 2>/dev/null |
-      head -1 || true)"
-    if [ -n "$rid" ]; then
-      gh api -X DELETE "repos/${REPO}/actions/runners/${rid}" >/dev/null 2>&1 || true
-    fi
-  }
   cleanup_vm() {
-    deregister_runner
+    deregister_runner "$runner_name"
     tart stop "$vm" >/dev/null 2>&1 || true
     if [ -n "$run_pid" ]; then
       wait "$run_pid" 2>/dev/null || true
     fi
     tart delete "$vm" >/dev/null 2>&1 || true
+    if [ -n "$reaper_pid" ]; then
+      kill "$reaper_pid" 2>/dev/null || true
+      wait "$reaper_pid" 2>/dev/null || true
+    fi
   }
   on_signal() {
     interrupted=1
@@ -210,7 +238,15 @@ run_one_job() {
     exit 130
   }
   trap cleanup_vm RETURN
-  trap on_signal INT TERM
+  # Only Ctrl-C is handled here, as it also ends the ssh in the foreground. bash
+  # holds any other trap until that ssh ends, so HUP and TERM are left to end the
+  # script at once, and the reaper cleans up.
+  trap on_signal INT
+
+  /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \
+    "$BASH" "$SCRIPT_DIR/tart-runner.sh" __reap "$$" "$vm" "$runner_name" \
+    </dev/null >/dev/null 2>&1 &
+  reaper_pid=$!
 
   mkdir -p "$CACHE_DIR/sccache" "$CACHE_DIR/cargo-slot-${SLOT}" || return 1
 
@@ -297,8 +333,11 @@ run_loop() {
   fi
 
   if [ "$once" = 1 ]; then
-    run_one_job
-    return $?
+    local once_status=0
+    run_one_job || once_status=$?
+    # Set by run_one_job; it would fire again as this function returns.
+    trap - RETURN
+    return "$once_status"
   fi
 
   while true; do
@@ -343,6 +382,10 @@ run)
   run_loop "$@"
   ;;
 cleanup) cleanup_all ;;
+__reap) # internal: see reap()
+  shift
+  reap "$@"
+  ;;
 *)
   echo "Usage: $0 {init-base|provision-base|run [--once]|cleanup}" >&2
   exit 2

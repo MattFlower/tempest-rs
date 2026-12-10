@@ -113,6 +113,10 @@ first, and each job refuses to register if `git` is older than 2.54
   Press `Ctrl-C` anytime to stop cleanly and destroy the ephemeral VM (or pass
   `--once` to handle a single job and exit).
 
+  Pressing Stop in Tempest, closing the terminal or killing the script works
+  too: a watcher process outlives it, deletes the VM a few seconds later and
+  removes the idle runner from GitHub. A job in progress is lost either way.
+
 - **On a Mac mini (2 concurrent slots for parallel `lint` + `test` or `build-macos` + `test`)**:
   Run two terminals or two LaunchAgents with `TEMPEST_RUNNER_SLOT=1` and
   `TEMPEST_RUNNER_SLOT=2` (for example, 4–6 vCPUs each on a 10–14 core Mac
@@ -124,7 +128,7 @@ first, and each job refuses to register if `git` is older than 2.54
   If the Mac mini is also used interactively, prefix the command with
   `nice -n 10` so desktop apps always stay snappy.
 
-- **Cleanup** (if a Mac rebooted mid-job):
+- **Cleanup** (if a Mac rebooted or lost power mid-job):
   ```sh
   scripts/tart-runner.sh cleanup
   ```

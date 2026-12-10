@@ -22,7 +22,7 @@ VM_USER="${TEMPEST_TART_USER:-admin}"
 VM_PASS="${TEMPEST_TART_PASS:-admin}"
 VM_CPUS="${TEMPEST_TART_CPUS:-6}"
 VM_MEM_MB="${TEMPEST_TART_MEM_MB:-12288}"
-VM_DISK_GB="${TEMPEST_TART_DISK_GB:-80}"
+VM_DISK_GB="${TEMPEST_TART_DISK_GB:-200}"
 CACHE_DIR="${TEMPEST_TART_CACHE_DIR:-$HOME/.cache/tempest-ci-runner}"
 RUNNER_LABEL="${TEMPEST_RUNNER_LABEL:-tempest-macos}"
 RUNNER_PREFIX="${TEMPEST_RUNNER_NAME:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}"
@@ -89,9 +89,9 @@ provision_vm() {
   # Fetch latest GitHub Actions macOS ARM64 runner URL on the host so the VM
   # does not need GitHub API credentials.
   local runner_url
-  runner_url="$(curl -sf https://api.github.com/repos/actions/runner/releases/latest \
-    | jq -r '.assets[] | select(.name | test("actions-runner-osx-arm64-[0-9.]+\\.tar\\.gz$")) | .browser_download_url' \
-    | head -1)"
+  runner_url="$(curl -sf https://api.github.com/repos/actions/runner/releases/latest |
+    jq -r '.assets[] | select(.name | test("actions-runner-osx-arm64-[0-9.]+\\.tar\\.gz$")) | .browser_download_url' |
+    head -1)"
   if [ -z "$runner_url" ]; then
     echo "error: could not resolve latest actions-runner-osx-arm64 tarball URL" >&2
     exit 1
@@ -189,9 +189,9 @@ run_one_job() {
     # early (e.g. Ctrl-C) so the workflow router does not see a ghost online
     # runner while GitHub waits for heartbeat timeout.
     local rid
-    rid="$(gh api "repos/${REPO}/actions/runners?per_page=100" 2>/dev/null \
-      | jq -r --arg name "$runner_name" '.runners[]? | select(.name == $name and .busy == false) | .id' 2>/dev/null \
-      | head -1 || true)"
+    rid="$(gh api "repos/${REPO}/actions/runners?per_page=100" 2>/dev/null |
+      jq -r --arg name "$runner_name" '.runners[]? | select(.name == $name and .busy == false) | .id' 2>/dev/null |
+      head -1 || true)"
     if [ -n "$rid" ]; then
       gh api -X DELETE "repos/${REPO}/actions/runners/${rid}" >/dev/null 2>&1 || true
     fi
@@ -322,12 +322,12 @@ cleanup_all() {
   local found=0
   while IFS= read -r vm; do
     case "$vm" in
-      tempest-ci-run-*)
-        found=1
-        echo "Removing leftover ephemeral VM: $vm"
-        tart stop "$vm" >/dev/null 2>&1 || true
-        tart delete "$vm" || true
-        ;;
+    tempest-ci-run-*)
+      found=1
+      echo "Removing leftover ephemeral VM: $vm"
+      tart stop "$vm" >/dev/null 2>&1 || true
+      tart delete "$vm" || true
+      ;;
     esac
   done < <(tart list -q)
   if [ "$found" = 0 ]; then
@@ -336,12 +336,15 @@ cleanup_all() {
 }
 
 case "${1:-}" in
-  init-base) init_base ;;
-  provision-base) provision_base ;;
-  run) shift; run_loop "$@" ;;
-  cleanup) cleanup_all ;;
-  *)
-    echo "Usage: $0 {init-base|provision-base|run [--once]|cleanup}" >&2
-    exit 2
-    ;;
+init-base) init_base ;;
+provision-base) provision_base ;;
+run)
+  shift
+  run_loop "$@"
+  ;;
+cleanup) cleanup_all ;;
+*)
+  echo "Usage: $0 {init-base|provision-base|run [--once]|cleanup}" >&2
+  exit 2
+  ;;
 esac

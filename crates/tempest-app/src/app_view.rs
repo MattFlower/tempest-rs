@@ -6603,7 +6603,7 @@ impl AppCore {
             launch.env.insert(tempest_core::secrets::KEYCHAIN_SERVICE_ENV.to_owned(), service);
         }
         let cwd = if on_cloud {
-            cloud_worktrees::cloud_cwd(self, worktree_path)
+            self.cloud_repo_path(worktree_path)
                 .unwrap_or_else(|| tempest_core::config::home_dir().to_string_lossy().into_owned())
         } else {
             tab.shell_cwd.clone().unwrap_or_else(|| worktree_path.to_owned())

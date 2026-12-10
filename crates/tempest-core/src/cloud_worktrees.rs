@@ -56,6 +56,9 @@ pub struct CloudWorktree {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<i64>,
+    /// It finished a turn that the user has not looked at.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unseen: bool,
 }
 
 impl CloudWorktree {
@@ -105,7 +108,11 @@ impl CloudWorktrees {
                 return CloudWorktrees::default();
             }
         };
-        kept.sessions.retain(|session| is_attachable_cloud_session_id(&session.session_id));
+        let mut seen = std::collections::HashSet::new();
+        kept.sessions.retain(|session| {
+            is_attachable_cloud_session_id(&session.session_id)
+                && seen.insert(session.session_id.clone())
+        });
         kept
     }
 
@@ -207,6 +214,17 @@ mod tests {
         assert_eq!(kept.label(), "Fix the login");
         kept.name = " ".into();
         assert_eq!(kept.label(), "session_01a");
+    }
+
+    #[test]
+    fn a_session_listed_twice_in_the_file_is_kept_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let twice = CloudWorktrees {
+            sessions: vec![session("session_01a", "/repo"), session("session_01a", "/repo")],
+        };
+        twice.save(&paths).unwrap();
+        assert_eq!(CloudWorktrees::load(&paths).sessions.len(), 1);
     }
 
     #[test]

@@ -1820,7 +1820,7 @@ impl AppView {
     /// herdr-core holds), and at launch, when the click on a banner is what
     /// started Tempest, nothing is loaded yet: the request waits for that.
     pub(super) fn answer_focus_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(terminal_id) = self.focus_request.take() else {
+        let Some(mut terminal_id) = self.focus_request.take() else {
             return;
         };
         if self.core.read(cx).manager.is_none() {
@@ -1850,7 +1850,20 @@ impl AppView {
             }
             self.select_worktree(&terminal_id, window, cx);
             self.reveal_selected_worktree(window, cx);
-            return;
+            // Go to the Claude tab that shows it: the one in front, or any.
+            let in_front = self.current_pane(cx).and_then(|pane| pane.selected_tab()).cloned();
+            let tabs = self.core.read(cx).trees.get(&terminal_id).map(|tree| {
+                tree.all_panes().into_iter().flat_map(|pane| pane.tabs.clone()).collect::<Vec<_>>()
+            });
+            let shown = in_front
+                .into_iter()
+                .chain(tabs.into_iter().flatten())
+                .find(|tab| tab.kind == PaneTabKind::Claude)
+                .and_then(|tab| tab.terminal_id);
+            match shown {
+                Some(shown) => terminal_id = shown,
+                None => return,
+            }
         }
         // If another window owns this terminal (e.g. a detached window or
         // another primary window showing its worktree), hand off and activate it.

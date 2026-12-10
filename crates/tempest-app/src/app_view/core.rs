@@ -523,6 +523,7 @@ pub(crate) struct AppCore {
     /// doing when last asked, by worktree path.
     pub(super) cloud_worktrees: tempest_core::cloud_worktrees::CloudWorktrees,
     pub(super) cloud_states: HashMap<String, super::cloud_worktrees::CloudState>,
+    pub(super) cloud_saves: super::cloud_worktrees::CloudSaves,
     pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
     pub(super) moved_worktrees_latest: Arc<Mutex<tempest_core::move_to_host::MovedWorktreesStore>>,
     pub(super) moved_worktrees_save_lock: Arc<std::sync::Mutex<()>>,
@@ -886,6 +887,7 @@ impl AppCore {
             host_folders: Default::default(),
             cloud_worktrees: Default::default(),
             cloud_states: HashMap::new(),
+            cloud_saves: Default::default(),
             moved_worktrees: Default::default(),
             moved_worktrees_latest: Arc::new(Mutex::new(Default::default())),
             moved_worktrees_save_lock: Arc::new(std::sync::Mutex::new(())),
@@ -1304,6 +1306,7 @@ impl AppCore {
             .flat_map(|repo| self.worktrees.get(&repo.id).into_iter().flatten())
             .map(|wt| wt.path.clone())
             .chain(self.host_worktree_paths())
+            .chain(self.cloud_worktree_paths())
             .find(|path| !claimed.contains(path.as_str()))
     }
 
@@ -1587,7 +1590,7 @@ impl AppCore {
         active_visible.sort();
         active_visible.dedup();
         if any_active {
-            self.mark_cloud_seen(&active_visible);
+            self.mark_cloud_seen(&active_visible, cx);
         }
         if self.host.is_some() {
             self.terminals.retain(|key, _| all_visible.contains(key));

@@ -2625,6 +2625,7 @@ impl AppView {
                 .or_else(|| {
                     core.host_worktree_paths()
                         .into_iter()
+                        .chain(core.cloud_worktree_paths())
                         .find(|p| core.primary_window_for(p).is_none())
                 });
             (other_affected, next)

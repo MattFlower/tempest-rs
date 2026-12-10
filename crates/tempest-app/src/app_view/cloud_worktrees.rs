@@ -8,7 +8,7 @@
 //! the attention system under the session's worktree path, which stands in
 //! for a terminal's id there.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -78,17 +78,43 @@ pub(super) struct CloudState {
     /// Turns it was seen to finish, and how many of them the user has looked at.
     turn: u64,
     seen_turn: u64,
+    /// When it last changed, and what it was called then.
+    updated_at: Option<i64>,
+    title: String,
     /// Why it could not be asked, the last time.
     pub error: Option<String>,
 }
 
 impl CloudState {
-    fn take(&mut self, status: SessionStatus) {
-        if self.status.is_some_and(SessionStatus::is_active) && !status.is_active() {
-            self.turn += 1;
-        }
-        self.status = Some(status);
+    fn take(&mut self, session: &CloudSession) {
         self.error = None;
+        let updated = session.updated_at.as_deref().and_then(tempest_core::time::parse_iso8601);
+        let title = session.title.trim();
+        // A status left out, or one not known, says nothing of the turn.
+        if session.status != SessionStatus::Unknown {
+            let was_active = self.status.is_some_and(SessionStatus::is_active);
+            // Idle both times, but not untouched: a turn began and ended
+            // between the two. Being renamed touches it too.
+            let turn_between = self.status == Some(SessionStatus::Idle)
+                && session.status == SessionStatus::Idle
+                && self.title == title
+                && self.updated_at.zip(updated).is_some_and(|(before, now)| now > before);
+            if (was_active && !session.status.is_active()) || turn_between {
+                self.turn += 1;
+            }
+            self.status = Some(session.status);
+        }
+        self.updated_at = updated.or(self.updated_at);
+        self.title = title.to_owned();
+    }
+
+    /// One whose last turn had not been looked at when Tempest quit.
+    fn unseen() -> Self {
+        CloudState { turn: 1, ..Default::default() }
+    }
+
+    fn is_unseen(&self) -> bool {
+        self.turn != self.seen_turn
     }
 
     fn activity(&self) -> Option<Activity> {
@@ -110,6 +136,14 @@ impl CloudState {
     }
 }
 
+/// The saves of `cloud-worktrees.json` asked for, by number, and the latest
+/// one written.
+#[derive(Default)]
+pub(super) struct CloudSaves {
+    asked: u64,
+    written: Arc<Mutex<u64>>,
+}
+
 /// The right-click menu of a session's row.
 pub(super) struct CloudMenu {
     pub position: Point<Pixels>,
@@ -123,6 +157,25 @@ pub(super) struct CloudEnvironments {
     pub listed: Vec<CloudEnvironment>,
     /// None: the account's first.
     pub chosen: Option<String>,
+    /// The branches on origin, by the name they have there.
+    pub branches: Vec<String>,
+}
+
+/// The branches of a repository's origin, as last fetched.
+fn origin_branches(repo_path: &str) -> Vec<String> {
+    const ORIGIN: &str = "refs/remotes/origin/";
+    let listed = std::process::Command::new("git")
+        .args(["-C", repo_path, "for-each-ref", "--format=%(refname)", ORIGIN])
+        .output();
+    let Ok(listed) = listed else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(ORIGIN))
+        .filter(|name| *name != "HEAD")
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether the New menu offers a kind of tab in a cloud session.
@@ -152,6 +205,10 @@ impl AppCore {
         self.cloud_worktrees.find(worktree_path).map(|session| session.repo_path.clone())
     }
 
+    pub(super) fn cloud_worktree_paths(&self) -> Vec<String> {
+        self.cloud_worktrees.sessions.iter().map(CloudWorktree::worktree_path).collect()
+    }
+
     /// Keep a session in the sidebar, under `repo_path`. Returns its
     /// worktree path; none for a session no terminal could show.
     pub(super) fn keep_cloud_session(
@@ -173,9 +230,11 @@ impl AppCore {
                 .as_deref()
                 .and_then(tempest_core::time::parse_iso8601)
                 .or_else(|| Some(tempest_core::time::now_ms() as i64)),
+            unseen: false,
         })?;
-        self.cloud_states.entry(path.clone()).or_default().take(session.status);
+        self.cloud_states.entry(path.clone()).or_default().take(session);
         self.cloud_info_changed(&path, session);
+        self.note_cloud_unseen();
         self.save_cloud_worktrees(cx);
         self.sync_attention(cx);
         cx.notify();
@@ -202,15 +261,14 @@ impl AppCore {
         // Each save writes the whole file, on another thread. They are
         // numbered so that an earlier one, arriving late, does not put back
         // what a later one took out.
-        static ASKED: AtomicU64 = AtomicU64::new(0);
-        static WRITTEN: Mutex<u64> = Mutex::new(0);
-        let number = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
+        self.cloud_saves.asked += 1;
+        let (number, written) = (self.cloud_saves.asked, self.cloud_saves.written.clone());
         let (kept, paths) = (self.cloud_worktrees.clone(), self.paths.clone());
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut written = WRITTEN.lock();
+                    let mut written = written.lock();
                     if *written > number {
                         return Ok(());
                     }
@@ -248,6 +306,13 @@ impl AppCore {
             }
         }
         if !paths.is_empty() {
+            for window in &mut self.windows {
+                if window.worktree.as_ref().is_some_and(|path| paths.contains(path)) {
+                    window.worktree = None;
+                    window.detached_tree = None;
+                }
+            }
+            self.drop_closed_terminals(cx);
             self.save_cloud_worktrees(cx);
             self.sync_attention(cx);
         }
@@ -261,6 +326,9 @@ impl AppCore {
             info.created_at_ms = session.created_at_ms;
             info.last_modified_at_ms = session.created_at_ms;
             info.bookmark_name = session.branch.clone();
+            if session.unseen {
+                self.cloud_states.insert(session.worktree_path(), CloudState::unseen());
+            }
         }
         self.cloud_worktrees = kept;
     }
@@ -350,9 +418,10 @@ impl AppCore {
                 kept.branch = session.branch.clone();
                 save = true;
             }
-            self.cloud_states.entry(path.clone()).or_default().take(session.status);
+            self.cloud_states.entry(path.clone()).or_default().take(&session);
             self.cloud_info_changed(&path, &session);
         }
+        save |= self.note_cloud_unseen();
         if save {
             self.save_cloud_worktrees(cx);
         }
@@ -384,12 +453,28 @@ impl AppCore {
     }
 
     /// The user is looking at these: what they finished is now seen.
-    pub(super) fn mark_cloud_seen(&mut self, visible: &[String]) {
+    pub(super) fn mark_cloud_seen(&mut self, visible: &[String], cx: &mut Context<Self>) {
         for id in visible {
             if let Some(state) = self.cloud_states.get_mut(id) {
                 state.seen_turn = state.turn;
             }
         }
+        if self.note_cloud_unseen() {
+            self.save_cloud_worktrees(cx);
+        }
+    }
+
+    /// Note with the kept sessions which have a turn not looked at, so that
+    /// it is remembered across restarts. Whether that changed any.
+    fn note_cloud_unseen(&mut self) -> bool {
+        let mut changed = false;
+        for kept in &mut self.cloud_worktrees.sessions {
+            let state = self.cloud_states.get(&kept.worktree_path());
+            let unseen = state.is_some_and(CloudState::is_unseen);
+            changed |= kept.unseen != unseen;
+            kept.unseen = unseen;
+        }
+        changed
     }
 
     pub(super) fn set_cloud_title(&mut self, path: &str, title: &str, cx: &mut Context<Self>) {
@@ -451,6 +536,28 @@ impl AppView {
     }
 
     // --- Starting one ---
+
+    /// List the branches a new session could start from.
+    pub(super) fn load_cloud_branches(&mut self, cx: &mut Context<Self>) {
+        let Some(DialogState { id, dialog: Dialog::New { repo, .. }, .. }) = &self.dialog else {
+            return;
+        };
+        let (dialog_id, repo_path) = (*id, repo.path.clone());
+        cx.spawn(async move |this, cx| {
+            let listed =
+                cx.background_executor().spawn(async move { origin_branches(&repo_path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState { id, dialog: Dialog::New { from, .. }, .. }) =
+                    &mut this.dialog
+                    && *id == dialog_id
+                {
+                    from.cloud_environments.branches = listed;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
 
     /// Ask which environments a new session could run in, the first time
     /// the dialog comes to that.
@@ -1210,11 +1317,6 @@ impl AppView {
     }
 }
 
-/// The directory a cloud session's terminals are in: its repository here.
-pub(super) fn cloud_cwd(core: &AppCore, worktree_path: &str) -> Option<String> {
-    core.cloud_repo_path(worktree_path).filter(|path| std::path::Path::new(path).is_dir())
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -1418,8 +1520,8 @@ mod tests {
         assert_eq!(heard(SessionStatus::RequiresAction, cx), Some(Activity::NeedsInput));
         assert_eq!(heard(SessionStatus::Idle, cx), Some(Activity::DoneUnseen));
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| {
-                core.mark_cloud_seen(std::slice::from_ref(&path));
+            app.core.update(cx, |core, cx| {
+                core.mark_cloud_seen(std::slice::from_ref(&path), cx);
                 assert_eq!(core.worktree_activity(&path), Some(Activity::Idle));
             });
         });
@@ -1440,6 +1542,102 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 app.core.read(cx).worktree_activity(&path) == Some(Activity::Working)
             })
+        });
+    }
+
+    #[test]
+    fn a_turn_is_counted_when_it_ends_and_not_when_nothing_is_known() {
+        let at = |status, minute: u32| {
+            let mut session = session(status);
+            session.updated_at = Some(format!("2026-12-06T21:{minute:02}:00Z"));
+            session
+        };
+        let mut state = CloudState::default();
+        state.take(&at(SessionStatus::Running, 1));
+        // No status in the answer.
+        state.take(&at(SessionStatus::Unknown, 1));
+        assert_eq!(state.activity(), Some(Activity::Working));
+        state.take(&at(SessionStatus::Idle, 2));
+        assert_eq!(state.turn, 1);
+        // Untouched since.
+        state.take(&at(SessionStatus::Idle, 2));
+        assert_eq!(state.turn, 1);
+        // A turn between two looks.
+        state.take(&at(SessionStatus::Idle, 3));
+        assert_eq!(state.turn, 2);
+        // Renamed.
+        let mut renamed = at(SessionStatus::Idle, 4);
+        renamed.title = "Another name".into();
+        state.take(&renamed);
+        assert_eq!(state.turn, 2);
+    }
+
+    #[test]
+    fn a_turn_not_looked_at_is_remembered() {
+        let mut state = CloudState::unseen();
+        assert!(state.is_unseen());
+        state.take(&session(SessionStatus::Idle));
+        assert_eq!(state.activity(), Some(Activity::DoneUnseen));
+    }
+
+    #[gpui_kit::test]
+    fn the_branches_offered_are_those_of_origin(cx: &mut TestAppContext) {
+        let (scratch, _server, _view, _cx) = app_with_cloud(cx);
+        for name in ["origin/main", "origin/fix/login", "upstream/topic"] {
+            git(&scratch.repo, &["update-ref", &format!("refs/remotes/{name}"), "HEAD"]);
+        }
+        assert_eq!(origin_branches(&scratch.worktree), ["fix/login", "main"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_notification_leads_to_the_claude_tab(cx: &mut TestAppContext) {
+        let (scratch, _server, view, cx) = app_with_cloud(cx);
+        add_origin(&scratch);
+        start(&scratch, &view, cx, "Fix the login");
+        eventually(cx, "the session is selected", |cx| {
+            view.read_with(cx, |app, _| app.selected_cloud().is_some())
+        });
+        let selected_kind = |view: &Entity<AppView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.current_pane(cx).and_then(|pane| pane.selected_tab()).map(|tab| tab.kind)
+            })
+        };
+        let path = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::KeymapHelp, false, false, window, cx);
+        });
+        assert_eq!(selected_kind(&view, cx), Some(PaneTabKind::KeymapHelp));
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&scratch.worktree, window, cx);
+            app.focus_request = Some(path.clone());
+            cx.notify();
+        });
+        eventually(cx, "its Claude tab is in front", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(path.as_str()))
+                && selected_kind(&view, cx) == Some(PaneTabKind::Claude)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn removing_a_repository_ends_what_shows_its_sessions(cx: &mut TestAppContext) {
+        let (scratch, _server, view, cx) = app_with_cloud(cx);
+        add_origin(&scratch);
+        start(&scratch, &view, cx, "Fix the login");
+        eventually(cx, "the session is selected", |cx| {
+            view.read_with(cx, |app, _| app.selected_cloud().is_some())
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                assert!(
+                    core.tab_terminals.iter().any(|(path, _)| path.starts_with("claude-cloud:"))
+                );
+                assert_eq!(core.forget_repo_cloud_worktrees(&scratch.worktree, cx).len(), 1);
+                assert!(
+                    !core.tab_terminals.iter().any(|(path, _)| path.starts_with("claude-cloud:"))
+                );
+                assert!(core.cloud_worktrees.sessions.is_empty());
+            });
+            app.selected = None;
         });
     }
 

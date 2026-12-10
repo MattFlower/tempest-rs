@@ -920,6 +920,7 @@ impl AppView {
         if mode == NewWorktreeMode::Cloud {
             let prompt = from.cloud_prompt.clone();
             prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
+            self.load_cloud_branches(cx);
             self.load_cloud_environments(cx);
             return cx.notify();
         }
@@ -2316,10 +2317,7 @@ impl AppView {
                         let typed = branch.read(cx).value();
                         // The session clones from GitHub, where a branch
                         // only on this Mac is not.
-                        let remote = branches
-                            .iter()
-                            .filter(|option| !option.local)
-                            .map(|option| option.name.as_str());
+                        let remote = from.cloud_environments.branches.iter().map(String::as_str);
                         let suggestions = branch_suggestions(remote, typed.trim(), branch, cx);
                         let environments = self.render_cloud_environments(from, busy, cx);
                         (

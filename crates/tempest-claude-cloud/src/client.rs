@@ -126,7 +126,8 @@ impl CloudClient {
             return Ok((oauth, org.clone()));
         }
         let org =
-            ccr::fetch_org_uuid(self.transport.as_ref(), &self.endpoints, &oauth.access_token)?;
+            ccr::fetch_org_uuid(self.transport.as_ref(), &self.endpoints, &oauth.access_token)
+                .map_err(|err| redact_error(err, &oauth.access_token))?;
         if let Ok(mut guard) = self.cached_org.lock() {
             *guard = Some((oauth.access_token.clone(), org.clone()));
         }
@@ -237,7 +238,8 @@ impl CloudClient {
                     &oauth.access_token,
                     &org,
                     include_archived,
-                )?
+                )
+                .map_err(|err| redact_error(err, &oauth.access_token))?
             }
             SessionSource::ManagedAgent => {
                 let key = self.require_managed_api_key(allow_keychain)?;
@@ -319,6 +321,7 @@ impl CloudClient {
                     &oauth.access_token,
                     &org,
                 )
+                .map_err(|err| redact_error(err, &oauth.access_token))
             }
             SessionSource::ManagedAgent => {
                 let key = self.require_managed_api_key(allow_keychain)?;
@@ -343,6 +346,7 @@ impl CloudClient {
                     &org,
                     session_id,
                 )
+                .map_err(|err| redact_error(err, &oauth.access_token))
             }
             SessionSource::ManagedAgent => {
                 let key = self.require_managed_api_key(allow_keychain)?;
@@ -367,6 +371,7 @@ impl CloudClient {
                     &org,
                     session_id,
                 )
+                .map_err(|err| redact_error(err, &oauth.access_token))
             }
             SessionSource::ManagedAgent => {
                 let key = self.require_managed_api_key(allow_keychain)?;
@@ -388,6 +393,7 @@ impl CloudClient {
             &org,
             req,
         )
+        .map_err(|err| redact_error(err, &oauth.access_token))
     }
 
     pub fn create_managed_session(
@@ -424,6 +430,7 @@ impl CloudClient {
                     session_id,
                     text,
                 )
+                .map_err(|err| redact_error(err, &oauth.access_token))
             }
             SessionSource::ManagedAgent => {
                 let key = self.require_managed_api_key(allow_keychain)?;
@@ -497,6 +504,7 @@ impl CloudClient {
                     &org,
                     session_id,
                 )
+                .map_err(|err| redact_error(err, &oauth.access_token))
             }
             SessionSource::ManagedAgent => {
                 let key = self.require_managed_api_key(allow_keychain)?;

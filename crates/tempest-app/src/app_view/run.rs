@@ -1505,6 +1505,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         self.file_menu = None;
         self.tab_menu = None;
         if self.selected.as_deref() != Some(worktree) {

@@ -45,6 +45,43 @@ use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
 
 /// Background sidebar refresh result for a single worktree.
+/// What the sidebar's Gardening group says about a repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GardeningInfo {
+    /// Gardener branches checked out, hidden worktrees included: what the
+    /// Gardener counts against the cap.
+    pub(super) open: usize,
+    /// The configured cap, read from the repository's policy.
+    pub(super) max_open: usize,
+    /// Directory names (`arch-<run id>`) of the worktrees that survived.
+    pub(super) survivors: HashSet<String>,
+}
+
+impl GardeningInfo {
+    fn read(repo: &str) -> Self {
+        use tempest_core::arch::config::{ArchitectureConfig, GardenerConfig};
+        let root = std::path::Path::new(repo);
+        let max_open = ArchitectureConfig::load(root)
+            .map(|c| c.gardener.max_open_worktrees)
+            .unwrap_or_else(|_| GardenerConfig::default().max_open_worktrees);
+        let gardening = tempest_core::arch::gardener::gardening(root).unwrap_or_default();
+        let survivors = gardening
+            .survivors
+            .iter()
+            .filter_map(|s| s.worktree.file_name()?.to_str().map(str::to_owned))
+            .collect();
+        Self { open: gardening.open, max_open, survivors }
+    }
+
+    /// Whether the Gardener worktree at `path` survived review.
+    pub(super) fn survived(&self, path: &str) -> bool {
+        std::path::Path::new(path.trim_end_matches('/'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| self.survivors.contains(n))
+    }
+}
+
 pub(super) enum SidebarInfoUpdate {
     Full(SidebarInfo),
     TimestampsOnly { created_at_ms: Option<i64>, last_modified_at_ms: Option<i64> },
@@ -313,6 +350,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
+    /// Per repository path with Gardener worktrees: how many may be open, and
+    /// the directory names of those that survived review.
+    pub(super) gardening: HashMap<String, GardeningInfo>,
     /// Monotonic generation bumped whenever a sidebar info scan starts.
     pub(super) sidebar_info_gen: u64,
     /// Generation of the newest sidebar info scan applied so far; older scans are dropped.
@@ -726,6 +766,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
             titles_read: HashMap::new(),
@@ -3004,6 +3045,8 @@ impl AppCore {
                     }
                     this.apply_worktree_changes(changes, cx);
                     this.apply_sidebar_infos(scan_gen, infos);
+                    // Runs end and survivors appear without the app's doing.
+                    this.refresh_gardening(cx);
                     if this.issue_links != issue_links {
                         this.issue_links = issue_links;
                     }
@@ -3872,7 +3915,48 @@ impl AppCore {
     }
 
     /// Re-read branch, diff and timestamp info for every worktree off the main thread.
+    /// Read the Gardener's cap and survivors for repositories that have
+    /// Gardener worktrees, off the main thread.
+    pub(super) fn refresh_gardening(&mut self, cx: &mut Context<Self>) {
+        let repos: Vec<String> = self
+            .repos
+            .iter()
+            .filter(|repo| {
+                self.worktrees.get(&repo.id).is_some_and(|list| {
+                    list.iter().any(|w| tempest_core::arch::gardener::is_gardener_worktree(&w.path))
+                })
+            })
+            .map(|repo| repo.path.clone())
+            .collect();
+        if repos.is_empty() {
+            if !self.gardening.is_empty() {
+                self.gardening.clear();
+                cx.notify();
+            }
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let found: HashMap<String, GardeningInfo> = cx
+                .background_executor()
+                .spawn(async move {
+                    repos
+                        .into_iter()
+                        .map(|repo| (repo.clone(), GardeningInfo::read(&repo)))
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.gardening != found {
+                    this.gardening = found;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_sidebar_info(&mut self, cx: &mut Context<Self>) {
+        self.refresh_gardening(cx);
         let Some(manager) = self.manager.clone() else {
             return;
         };

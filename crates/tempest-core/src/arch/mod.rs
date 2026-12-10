@@ -12,6 +12,7 @@ mod rust_modules;
 pub mod scan;
 mod syntax;
 pub mod triage;
+pub mod workbench;
 pub(crate) use syntax::quoted_comment;
 
 use std::path::{Component, Path};

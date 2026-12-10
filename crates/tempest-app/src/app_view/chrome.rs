@@ -433,6 +433,7 @@ impl AppView {
         let review = self.pr_review_open;
         let triage = self.pr_triage_open;
         let change_reviews = self.change_reviews.is_some();
+        let architecture = self.architecture.is_some();
         let managing = self.worktree_manager_view().is_some();
         let sessions = self.session_manager_view().is_some();
         let comparing = self.fan_out_view.is_some();
@@ -441,6 +442,7 @@ impl AppView {
         let covered = review
             || triage
             || change_reviews
+            || architecture
             || self.managing.is_some()
             || comparing
             || scheduling
@@ -557,6 +559,15 @@ impl AppView {
                 "change-review.open",
                 change_reviews,
                 true,
+                theme::blue(),
+                cx,
+            ))
+            .child(activity_button(
+                IconName::Network,
+                "Architecture",
+                "architecture.open",
+                architecture,
+                architecture || self.selected.is_some(),
                 theme::blue(),
                 cx,
             ))

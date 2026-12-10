@@ -172,6 +172,9 @@ pub const COMMANDS: &[Command] = &[
     command("change-review.open", "Change Reviews", View, None, false),
     command("change-review.run", "Review Changes", Worktree, None, false),
     command("change-review.show-last", "Show Last Change Review", Worktree, None, false),
+    // Not in tempest2: the repository's module policy, its ratchet, the
+    // Gardener's candidate queue and the review of its surviving worktrees.
+    command("architecture.open", "Architecture", View, None, false),
     command("review-stats.export", "Export Review Statistics", App, None, false),
     // Not in tempest2: every terminal herdr-core keeps, and where each shows.
     command("session-manager", "Session Manager", View, None, false),

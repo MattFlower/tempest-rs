@@ -1,5 +1,6 @@
 //! Standalone panel and modal views for Tempest.
 
+pub mod architecture_view;
 pub mod change_review_view;
 pub mod claude_cloud_view;
 pub mod console_log_view;

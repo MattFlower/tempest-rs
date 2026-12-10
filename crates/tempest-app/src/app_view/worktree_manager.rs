@@ -62,6 +62,7 @@ impl AppView {
             || self.scheduled_work.is_some()
             || self.claude_cloud.is_some()
             || self.change_reviews.is_some()
+            || self.architecture.is_some()
     }
 
     /// The Worktree Manager, if it is the one open.
@@ -119,6 +120,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         let tools = self.pr_tools(cx);
         let (repos, worktrees) = {
             let core = self.core.read(cx);

@@ -810,10 +810,15 @@ fn review_page_collapses_only_verified_moves_and_keeps_semantics_visible() {
         "a/caller.ts",
         "import {kept} from './new';\nexport function caller(){return kept();}\n",
     );
+    fs::remove_file(root.join("a/orphan.ts")).unwrap();
     git(root, &["add", "-A"]);
     let after = Graph::build(root, None).unwrap();
     let changes = classify(root, "HEAD", &before, &after).unwrap();
     assert!(changes.moves.iter().any(|(m, _)| m.contains("kept") && m.contains("a/new.ts:1–3")));
+    // Each move says where it landed, and deleted files are named.
+    assert_eq!(changes.move_targets.len(), changes.moves.len());
+    assert!(changes.move_targets.contains(&("a/new.ts".to_owned(), 1)));
+    assert_eq!(changes.deleted, ["a/orphan.ts"]);
     assert_eq!(changes.imports.len(), 1);
     assert_eq!(changes.imports[0].0, "a/caller.ts");
     let visible = changes.semantic.iter().map(|(_, s)| s.as_str()).collect::<String>();
@@ -1266,4 +1271,59 @@ fn gate_signatures_include_modifiers_generics_alias_targets_and_const_types() {
         .public_signatures
         .join(" ");
     assert!(!sig.contains("PRIVATE") && sig.contains("f"), "{sig}");
+}
+
+#[test]
+fn a_proposal_writes_nothing_until_its_edited_policy_is_adopted() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("repo");
+    put(&root, "a/index.ts", "export const a = 1;");
+    put(&root, "a/inner.ts", "import { b } from '../b/inner';\nexport const c = b;");
+    put(&root, "b/index.ts", "export * from './inner';");
+    put(&root, "b/inner.ts", "export const b = 1;");
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["add", "."]);
+    git(&root, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "start"]);
+    let paths = crate::config::Paths::new(t.path().join("state"));
+    let super::workbench::Proposed { report: proposal, state } =
+        super::workbench::propose(&root, &paths, false).unwrap();
+    assert_eq!(proposal.refinement, "deterministic");
+    assert!(proposal.mermaid.is_some());
+    assert!(!proposal.frozen);
+    assert!(!root.join(ARCHITECTURE).exists() && !root.join(RATCHET).exists());
+    assert!(!super::workbench::configured(&root));
+
+    // A policy that does not parse is refused and nothing is written.
+    assert!(super::workbench::confirm(&root, &paths, "version = 2", &state).is_err());
+    assert!(!root.join(ARCHITECTURE).exists());
+
+    // The preview of the edited policy is what confirming freezes.
+    let (preview, mermaid) = super::workbench::measure(&root, &paths, POLICY).unwrap();
+    assert!(mermaid.starts_with("flowchart"));
+    assert!(!root.join(ARCHITECTURE).exists());
+
+    // A policy written by someone else after the proposal is not replaced.
+    put(&root, ".tempest/architecture.toml", POLICY);
+    let error = super::workbench::confirm(&root, &paths, POLICY, &state).unwrap_err();
+    assert!(error.contains("changed after this proposal"), "{error}");
+    assert!(!root.join(RATCHET).exists());
+    fs::remove_file(root.join(ARCHITECTURE)).unwrap();
+
+    // The owner's edited policy is written as given, with today's debt frozen.
+    let debt = super::workbench::confirm(&root, &paths, POLICY, &state).unwrap();
+    assert_eq!(debt, preview);
+    assert_eq!(fs::read_to_string(root.join(ARCHITECTURE)).unwrap(), POLICY);
+    assert_eq!(RatchetFile::load(&root).unwrap(), debt);
+    assert!(!debt.allowed_legacy_edges.is_empty());
+    let health = super::workbench::health(&root, &paths).unwrap();
+    assert!(health.report.violations.is_empty() && !health.report.stale_ratchet);
+    assert_eq!(health.legacy_edges, debt.allowed_legacy_edges.len());
+    assert_eq!(health.gardening.open, 0);
+
+    // Fixing the deep import leaves an allowance that tightening removes.
+    put(&root, "a/inner.ts", "export const c = 1;");
+    assert!(super::workbench::health(&root, &paths).unwrap().report.stale_ratchet);
+    let tightened = super::workbench::tighten(&root, &paths).unwrap();
+    assert!(tightened.allowed_legacy_edges.is_empty());
+    assert!(!super::workbench::health(&root, &paths).unwrap().report.stale_ratchet);
 }

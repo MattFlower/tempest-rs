@@ -110,6 +110,7 @@ impl AppView {
         self.fan_out_view = None;
         self.scheduled_work = None;
         self.claude_cloud = None;
+        self.architecture = None;
 
         let (paths, repos, worktrees) = {
             let core = self.core.read(cx);
@@ -191,6 +192,7 @@ impl AppView {
             .filter(|w| w.id != self.window_id)
             .map(|w| (w.handle, w.view.clone()));
         self.close_change_reviews(window, cx);
+        self.architecture = None;
         if let Some((handle, view)) = other_owner {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, other_window, cx| {
@@ -203,6 +205,7 @@ impl AppView {
                         app.scheduled_work = None;
                         app.claude_cloud = None;
                         app.change_reviews = None;
+                        app.architecture = None;
                         action(app, other_window, cx);
                         cx.notify();
                     });
@@ -218,7 +221,7 @@ impl AppView {
         }
     }
 
-    fn open_change_review_worktree(
+    pub(super) fn open_change_review_worktree(
         &mut self,
         path: &str,
         window: &mut Window,
@@ -266,7 +269,7 @@ impl AppView {
         .detach();
     }
 
-    fn open_change_review_live_file(
+    pub(super) fn open_change_review_live_file(
         &mut self,
         worktree: &str,
         path: &str,

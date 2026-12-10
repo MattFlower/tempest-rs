@@ -649,6 +649,7 @@ impl AppView {
             self.scheduled_work = None;
             self.claude_cloud = None;
             self.change_reviews = None;
+            self.architecture = None;
             // Out of the tab behind, which would go on taking the keys.
             self.focus.focus(window, cx);
         } else {

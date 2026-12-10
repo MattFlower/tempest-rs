@@ -1056,6 +1056,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
 
         if let Some(existing) = self.fan_out_view.clone() {
             if let Some(run_id) = select_run_id {

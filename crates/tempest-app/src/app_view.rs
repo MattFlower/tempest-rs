@@ -10,6 +10,7 @@
 
 mod agent_forwards;
 mod agents;
+mod architecture;
 mod browser;
 mod change_review;
 mod chrome;
@@ -118,6 +119,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "scheduled-work",
     "claude-cloud",
     "change-review.open",
+    "architecture.open",
     "pr-triage",
     "help.keymap",
     "history",
@@ -190,6 +192,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "scheduled-work",
     "claude-cloud",
     "change-review.open",
+    "architecture.open",
     "pr-triage",
     "change-review.run",
     "change-review.show-last",
@@ -497,6 +500,8 @@ pub struct AppView {
     claude_cloud: Option<Entity<tempest_panels::claude_cloud_view::ClaudeCloudView>>,
     /// Change Reviews view, shown in place of the worktree's panes while open.
     change_reviews: Option<Entity<crate::change_review_view::ChangeReviewView>>,
+    /// Architecture view, shown in place of the worktree's panes while open.
+    architecture: Option<Entity<crate::architecture_view::ArchitectureView>>,
     selected: Option<String>,
     /// The pane with keyboard focus, by worktree path.
     focused_panes: HashMap<String, String>,
@@ -774,6 +779,7 @@ impl AppView {
             scheduled_work: None,
             claude_cloud: None,
             change_reviews: None,
+            architecture: None,
             selected,
             focused_panes,
             chord_generation: 0,
@@ -1327,6 +1333,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         self.file_menu = None;
         self.tab_menu = None;
         self.ensure_worktree_tree(path, cx);
@@ -1422,7 +1429,8 @@ impl AppView {
                 || self.fan_out_view.is_some()
                 || self.scheduled_work.is_some()
                 || self.claude_cloud.is_some()
-                || self.change_reviews.is_some() =>
+                || self.change_reviews.is_some()
+                || self.architecture.is_some() =>
             {
                 Vec::new()
             }
@@ -1471,6 +1479,7 @@ impl AppView {
             || self.scheduled_work.is_some()
             || self.claude_cloud.is_some()
             || self.change_reviews.is_some()
+            || self.architecture.is_some()
         {
             return;
         }
@@ -1551,6 +1560,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
         else {
             return;
@@ -1891,6 +1901,7 @@ impl AppView {
             || self.scheduled_work.is_some()
             || self.claude_cloud.is_some()
             || self.change_reviews.is_some()
+            || self.architecture.is_some()
         {
             return None;
         }
@@ -1926,6 +1937,7 @@ impl AppView {
             || self.scheduled_work.is_some()
             || self.claude_cloud.is_some()
             || self.change_reviews.is_some()
+            || self.architecture.is_some()
         {
             return None;
         }
@@ -2019,6 +2031,18 @@ impl AppView {
                 _ => {}
             }
         }
+        if self.architecture.is_some() {
+            match command_id {
+                "close-tab" => return self.close_architecture(window, cx),
+                "vcs.refresh" => {
+                    if let Some(view) = self.architecture.clone() {
+                        view.update(cx, |view, cx| view.reload(cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.change_reviews.is_some() {
             match command_id {
                 "close-tab" => return self.close_change_reviews(window, cx),
@@ -2060,7 +2084,9 @@ impl AppView {
             || (!claude_cloud::keeps_claude_cloud(command_id)
                 && self.claude_cloud.take().is_some())
             || (!change_review::keeps_change_reviews(command_id)
-                && self.change_reviews.take().is_some());
+                && self.change_reviews.take().is_some())
+            || (!architecture::keeps_architecture(command_id)
+                && self.architecture.take().is_some());
         if was_managing {
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -2226,6 +2252,7 @@ impl AppView {
             "fan-out.start" => self.open_fan_out_dialog(None, window, cx),
             "fan-out.compare" => self.toggle_fan_out_view(window, cx),
             "change-review.open" => self.toggle_change_reviews(window, cx),
+            "architecture.open" => self.toggle_architecture(window, cx),
             "change-review.run" => self.review_changes(window, cx),
             "change-review.show-last" => self.show_last_change_review(window, cx),
             "review-stats.export" => self.export_review_stats(cx),
@@ -2726,6 +2753,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         self.file_menu = None;
         self.tab_menu = None;
         self.focus_current_tab(window, cx);
@@ -3199,6 +3227,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         let Some(worktree_path) = self.selected.clone() else {
             return;
         };
@@ -3600,6 +3629,7 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
+        self.architecture = None;
         if let Some(worktree) = self.selected.clone() {
             self.core.update(cx, |core, cx| {
                 if let Some(session) = &mut core.session {
@@ -4977,6 +5007,11 @@ impl AppView {
             // under the same repository heading.
             let (local_hidden, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
                 worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
+            // The Gardener's worktrees get a group of their own below the rest.
+            let (gardening, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
+                local_shown.into_iter().partition(|worktree| {
+                    tempest_core::arch::gardener::is_gardener_worktree(&worktree.path)
+                });
             let on_hosts: Vec<_> = {
                 let kept = &self.core.read(cx).host_folders;
                 kept.repos_linked_to(&repo.path)
@@ -5023,6 +5058,9 @@ impl AppView {
                         ));
                     }
                 }
+            }
+            if !gardening.is_empty() {
+                list = list.child(self.render_gardening_group(&repo.path, &gardening, cx));
             }
             let hidden: Vec<Worktree> = {
                 let raw_hidden: Vec<Worktree> = local_hidden.into_iter().cloned().collect();
@@ -5237,6 +5275,7 @@ impl AppView {
             self.scheduled_work = None;
             self.claude_cloud = None;
             self.change_reviews = None;
+            self.architecture = None;
         }
         if self.pr_review_open {
             self.set_pr_review_open(false, window, cx);
@@ -6743,7 +6782,8 @@ impl Render for AppView {
             .or_else(|| self.fan_out_view.clone().map(IntoElement::into_any_element))
             .or_else(|| self.scheduled_work.clone().map(IntoElement::into_any_element))
             .or_else(|| self.claude_cloud.clone().map(IntoElement::into_any_element))
-            .or_else(|| self.change_reviews.clone().map(IntoElement::into_any_element));
+            .or_else(|| self.change_reviews.clone().map(IntoElement::into_any_element))
+            .or_else(|| self.architecture.clone().map(IntoElement::into_any_element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
         let body = match covering {
             // PR Review and the Worktree Manager cover all but the

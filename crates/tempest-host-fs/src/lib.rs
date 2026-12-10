@@ -1856,7 +1856,8 @@ done";
     }
 
     /// The build files scripts are found from, in a folder on the host: one
-    /// call to learn which are there, then one read of each build file.
+    /// call to learn which are there (and the host's system), then one read
+    /// of each build file.
     pub fn build_files(&self, remote_worktree: &str) -> Result<BuildFiles, String> {
         let names: Vec<&str> =
             scripts::BUILD_FILES.iter().chain(scripts::MARKER_FILES.iter()).copied().collect();
@@ -1866,14 +1867,13 @@ done";
         if out.timed_out || !out.succeeded() {
             return Err(format!("Could not look in {remote_worktree} on {}.", self.machine));
         }
-        let mut files = BuildFiles::default();
-        for name in String::from_utf8_lossy(&out.stdout).lines() {
-            // Only what was asked about.
-            let Some(name) = names.iter().find(|known| **known == name) else {
-                continue;
-            };
-            files.present.insert((*name).to_owned());
-            if !scripts::BUILD_FILES.contains(name) {
+        let listing = String::from_utf8_lossy(&out.stdout);
+        // Only what was asked about.
+        let (os, present) = scripts::read_listing(&listing);
+        let mut files = BuildFiles { os, ..BuildFiles::default() };
+        for name in present {
+            files.present.insert(name.to_owned());
+            if !scripts::is_build_file(name) {
                 continue;
             }
             let path = hosts::join_remote_path(remote_worktree, name);
@@ -1881,10 +1881,10 @@ done";
             // gone since, too large) is passed over, as it is here.
             match read_text_paged_checked(&self.client(), &self.machine, &path) {
                 Ok(text) => {
-                    files.texts.insert((*name).to_owned(), text);
+                    files.texts.insert(name.to_owned(), text);
                 }
                 Err(_) => {
-                    files.present.remove(*name);
+                    files.present.remove(name);
                 }
             }
         }

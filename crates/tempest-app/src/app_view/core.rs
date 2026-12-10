@@ -519,6 +519,10 @@ pub(crate) struct AppCore {
     pub(super) core_install: super::core_install::CoreInstallState,
     pub(super) updates: updates::Updates,
     pub(super) host_folders: tempest_core::hosts::HostFolders,
+    /// The Claude Code Cloud sessions listed as worktrees, and how each was
+    /// doing when last asked, by worktree path.
+    pub(super) cloud_worktrees: tempest_core::cloud_worktrees::CloudWorktrees,
+    pub(super) cloud_states: HashMap<String, super::cloud_worktrees::CloudState>,
     pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
     pub(super) moved_worktrees_latest: Arc<Mutex<tempest_core::move_to_host::MovedWorktreesStore>>,
     pub(super) moved_worktrees_save_lock: Arc<std::sync::Mutex<()>>,
@@ -880,6 +884,8 @@ impl AppCore {
             core_install: super::core_install::CoreInstallState::Idle,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
+            cloud_worktrees: Default::default(),
+            cloud_states: HashMap::new(),
             moved_worktrees: Default::default(),
             moved_worktrees_latest: Arc::new(Mutex::new(Default::default())),
             moved_worktrees_save_lock: Arc::new(std::sync::Mutex::new(())),
@@ -1406,8 +1412,9 @@ impl AppCore {
         Vec<crate::editor_view::WorktreeGuard>,
     ) {
         self.sync_known_worktree_guards();
-        let owner =
-            owner_worktree.filter(|wt| !tempest_core::hosts::is_host_path(wt)).map(str::to_owned);
+        let owner = owner_worktree
+            .filter(|wt| tempest_core::cloud_worktrees::is_local_path(wt))
+            .map(str::to_owned);
         let initial_guards = self
             .worktree_guard_registry
             .lock()
@@ -1579,6 +1586,9 @@ impl AppCore {
         }
         active_visible.sort();
         active_visible.dedup();
+        if any_active {
+            self.mark_cloud_seen(&active_visible);
+        }
         if self.host.is_some() {
             self.terminals.retain(|key, _| all_visible.contains(key));
             if any_active {
@@ -2754,6 +2764,7 @@ impl AppCore {
             running,
             layout,
             host_folders,
+            cloud_worktrees,
             moved_worktrees,
             issue_links,
             diff_comments,
@@ -2774,6 +2785,7 @@ impl AppCore {
             self.save_review_sessions(cx);
         }
         self.host_folders = host_folders;
+        self.cloud_worktrees_loaded(cloud_worktrees);
         self.moved_worktrees = moved_worktrees;
         self.fan_out_runs = fan_out_runs;
         self.issue_links = issue_links;
@@ -2832,6 +2844,7 @@ impl AppCore {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.watch_machines(cx);
+            self.watch_cloud_worktrees(cx);
             self.watch_port_forwards(cx);
             self.watch_for_updates(cx);
             self.watch_phone(cx);
@@ -2861,6 +2874,7 @@ impl AppCore {
             .into_iter()
             .map(|ws| ws.path)
             .chain(self.host_worktree_paths())
+            .chain(self.cloud_worktrees.sessions.iter().map(|session| session.worktree_path()))
             .collect();
         let saved_windows: Vec<WindowSessionState> = session.windows().to_vec();
         let remembered = session
@@ -3348,9 +3362,13 @@ impl AppCore {
         let saved = self.session.as_ref().and_then(|session| session.pane_state(path)).cloned();
         let tree = match saved {
             Some(state) => self.hydrate_saved_tree(&state, path, true),
-            None => self
-                .tree_from_running_terminals(path)
-                .unwrap_or_else(|| new_worktree_tree(self.config.default_pane_kind)),
+            None => self.tree_from_running_terminals(path).unwrap_or_else(|| {
+                new_worktree_tree(if tempest_core::cloud_worktrees::is_cloud_path(path) {
+                    Some(tempest_core::types::PaneTabKind::Claude)
+                } else {
+                    self.config.default_pane_kind
+                })
+            }),
         };
         self.trees.insert(path.to_owned(), tree);
         self.drop_closed_terminals(cx);
@@ -4051,6 +4069,9 @@ impl AppCore {
                     paths.push(folder.worktree_path());
                 }
             }
+            paths.extend(
+                self.cloud_worktrees.of_repo(&repo.path).map(|session| session.worktree_path()),
+            );
             return Some(paths);
         }
         let host_repo = self.host_folders.repos.iter().find(|r| {

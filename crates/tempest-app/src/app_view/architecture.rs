@@ -66,7 +66,7 @@ impl AppView {
             cx.notify();
             return;
         };
-        if tempest_core::hosts::is_host_path(&selected) {
+        if !tempest_core::cloud_worktrees::is_local_path(&selected) {
             self.notice = Some(
                 "Architecture works on worktrees on this Mac; run tempest arch on the host."
                     .to_owned(),

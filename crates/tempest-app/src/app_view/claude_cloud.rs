@@ -281,6 +281,9 @@ impl AppView {
                 ClaudeCloudEvent::ConnectTerminal { session_id, title } => {
                     this.connect_managed_terminal(session_id.clone(), title.clone(), window, cx);
                 }
+                ClaudeCloudEvent::ShowInSidebar(session) => {
+                    this.show_cloud_session_in_sidebar((**session).clone(), window, cx);
+                }
                 ClaudeCloudEvent::OpenSettings => {
                     this.open_settings_on_page("claude-cloud", window, cx);
                 }
@@ -311,7 +314,7 @@ impl AppView {
 
     fn active_repo_path_and_branch(&self, cx: &App) -> Option<(String, Option<String>)> {
         let path = self.selected.as_deref()?;
-        if tempest_core::hosts::is_host_path(path) {
+        if !tempest_core::cloud_worktrees::is_local_path(path) {
             return None;
         }
         let core = self.core.read(cx);
@@ -349,7 +352,7 @@ impl AppView {
         let extra_mounts: Vec<String> =
             mount_path.into_iter().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect();
         let selected_local =
-            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p));
+            self.selected.clone().filter(|p| tempest_core::cloud_worktrees::is_local_path(p));
         let worktree_candidates: Vec<(String, String, Option<String>)> = {
             let core = self.core.read(cx);
             let mut candidates = Vec::new();
@@ -543,7 +546,8 @@ impl AppView {
         // whenever it already belongs to the session's repository.
         let (selected_local, selected_repo_path, repo_candidates) = {
             let core = self.core.read(cx);
-            let selected_local = selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p));
+            let selected_local =
+                selected.clone().filter(|p| tempest_core::cloud_worktrees::is_local_path(p));
             let selected_repo_path = selected_local.as_deref().and_then(|path| {
                 core.worktrees
                     .values()
@@ -598,7 +602,7 @@ impl AppView {
         .detach();
     }
 
-    fn route_teleport_to_worktree(
+    pub(super) fn route_teleport_to_worktree(
         &mut self,
         target_worktree: Option<String>,
         session_id: String,
@@ -616,7 +620,7 @@ impl AppView {
             });
             return;
         };
-        if tempest_core::hosts::is_host_path(&worktree) {
+        if !tempest_core::cloud_worktrees::is_local_path(&worktree) {
             self.core.update(cx, |core, cx| {
                 core.notice = Some(
                     "Teleport runs `claude --teleport` locally. Select a local repository first."
@@ -714,7 +718,7 @@ impl AppView {
             });
             return;
         };
-        if tempest_core::hosts::is_host_path(&worktree) {
+        if !tempest_core::cloud_worktrees::is_local_path(&worktree) {
             self.core.update(cx, |core, cx| {
                 core.notice = Some(
                     "Connect Terminal runs `ant` locally. Select a local worktree first.".into(),
@@ -758,7 +762,7 @@ impl AppView {
     }
 }
 
-fn git_origin_github_url(repo_path: &str) -> Option<String> {
+pub(super) fn git_origin_github_url(repo_path: &str) -> Option<String> {
     let out = std::process::Command::new("git")
         .args(["-C", repo_path, "remote", "get-url", "origin"])
         .output()
@@ -806,7 +810,7 @@ fn git_worktree_branch(wt_path: &str) -> Option<String> {
 
 /// Convert `git@github.com:owner/repo.git` or `https://github.com/owner/repo.git`
 /// into `https://github.com/owner/repo`.
-fn normalize_github_https_url(raw: &str) -> Option<String> {
+pub(super) fn normalize_github_https_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
     if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
         return Some(format!("https://github.com/{rest}"));

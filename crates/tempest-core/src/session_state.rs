@@ -246,11 +246,13 @@ impl SessionState {
 
     /// Drop what names a local worktree whose directory is gone, as Tempest
     /// does when it reads the file: its tabs, and any detached window of
-    /// it, are not restored. A folder on another machine cannot be looked
-    /// for from here; it goes when the user takes it out of the sidebar.
+    /// it, are not restored. A folder on another machine, or a cloud session,
+    /// cannot be looked for from here; it goes when the user takes it out of
+    /// the sidebar.
     /// Whether anything was dropped.
     pub fn drop_missing_worktrees(&mut self) -> bool {
-        let exists = |path: &str| crate::hosts::is_host_path(path) || Path::new(path).exists();
+        let exists =
+            |path: &str| !crate::cloud_worktrees::is_local_path(path) || Path::new(path).exists();
         let mut cleaned = false;
 
         let before = self.worktrees.len();

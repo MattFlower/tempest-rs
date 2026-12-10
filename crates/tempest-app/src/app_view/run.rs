@@ -1414,6 +1414,7 @@ impl AppView {
     /// Look for the scripts of a worktree seen for the first time.
     pub(super) fn ensure_scripts(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.selected.clone()
+            && !tempest_core::cloud_worktrees::is_cloud_path(&path)
             && !self.core.read(cx).scripts.contains_key(&path)
         {
             self.core.update(cx, |core, cx| core.refresh_scripts_for(path, cx));

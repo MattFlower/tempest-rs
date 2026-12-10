@@ -7,6 +7,7 @@ pub mod attention;
 pub mod bookmarks;
 pub mod browser;
 pub mod change_review;
+pub mod cloud_worktrees;
 pub mod commands;
 pub mod companion;
 pub mod config;

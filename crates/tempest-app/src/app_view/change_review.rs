@@ -96,7 +96,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let target_wt = worktree_override.or_else(|| {
-            self.selected.clone().filter(|path| !tempest_core::hosts::is_host_path(path))
+            self.selected.clone().filter(|path| tempest_core::cloud_worktrees::is_local_path(path))
         });
         if let Some(view) = self.change_reviews.clone() {
             view.update(cx, |view, cx| view.focus_worktree(target_wt, review_id, cx));

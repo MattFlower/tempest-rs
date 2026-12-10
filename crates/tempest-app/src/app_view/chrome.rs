@@ -62,6 +62,7 @@ impl AppView {
     ) -> AnyElement {
         let view = cx.entity().downgrade();
         let pane_id = pane_id.to_owned();
+        let on_cloud = self.selected_cloud().is_some();
         div()
             .mx_1()
             .flex_none()
@@ -73,6 +74,9 @@ impl AppView {
                     .tooltip("New Tab")
                     .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                         for (index, (label, kind, resume)) in NEW_ITEMS.into_iter().enumerate() {
+                            if on_cloud && !super::cloud_worktrees::offered_in_cloud(kind, resume) {
+                                continue;
+                            }
                             // The viewers come after the things that run.
                             if index == 9 {
                                 menu = menu.separator();
@@ -124,6 +128,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_refused_on_cloud(kind, cx) {
+            return;
+        }
         let mut tab = default_worktree_tab(Some(kind));
         tab.resume = resume;
         if split {

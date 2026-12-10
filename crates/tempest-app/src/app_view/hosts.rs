@@ -2557,10 +2557,23 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let own_id = self.window_id.clone();
-        let (other_affected, next) = self.core.update(cx, |core, cx| {
+        self.core.update(cx, |core, cx| {
             core.host_folders.remove(path);
             core.save_host_folders(cx);
+        });
+        self.forget_remote_worktree(path, window, cx);
+    }
+
+    /// Let go of all that is open in a worktree whose files are not on this
+    /// Mac (a folder on a host, a cloud session), and go to another.
+    pub(super) fn forget_remote_worktree(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let own_id = self.window_id.clone();
+        let (other_affected, next) = self.core.update(cx, |core, cx| {
             if let Some(lsp) = core.lsp.clone() {
                 let stop_path = path.to_owned();
                 std::thread::spawn(move || lsp.stop_workspace(&stop_path));

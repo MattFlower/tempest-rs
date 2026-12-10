@@ -61,6 +61,8 @@ pub enum ClaudeCloudEvent {
     Teleport { session_id: String, title: String, repo_url: Option<String>, branch: Option<String> },
     /// Launch a local terminal running `ant beta:sessions connect <session_id>`.
     ConnectTerminal { session_id: String, title: String },
+    /// List a Claude Code Cloud session in the sidebar, as a worktree.
+    ShowInSidebar(Box<CloudSession>),
     /// Open Settings → Claude Cloud.
     OpenSettings,
     /// Close the overlay.
@@ -1750,6 +1752,18 @@ impl ClaudeCloudView {
             );
         }
         if is_cloud {
+            let shown = session.clone();
+            header_actions = header_actions.child(
+                Button::new("session-show-in-sidebar")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::PanelLeftOpen)
+                    .label("Show in Sidebar")
+                    .tooltip("List this session under its repository, like a worktree")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ClaudeCloudEvent::ShowInSidebar(Box::new(shown.clone())));
+                    })),
+            );
             let sid = session.id.clone();
             let title = session.display_title().to_owned();
             let repo_url = session.repo_url.clone();

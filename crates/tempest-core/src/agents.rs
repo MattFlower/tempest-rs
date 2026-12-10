@@ -331,6 +331,19 @@ pub fn is_safe_remote_session_id(id: &str) -> bool {
         && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
 }
 
+/// Whether `claude --cloud <id>` would take an id for a session of Claude
+/// Code Cloud. It takes anything else for the description of a new session
+/// and starts one, so nothing else may be given to it.
+pub fn is_attachable_cloud_session_id(id: &str) -> bool {
+    ["session_", "cse_"].iter().any(|prefix| {
+        id.strip_prefix(prefix).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.len() <= 124
+                && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    })
+}
+
 /// Whether Claude still has a session, so `--resume` will not fail.
 pub fn claude_session_exists(session_id: &str, worktree_path: &str) -> bool {
     claude_session_exists_in(&home_dir().join(".claude/projects"), session_id, worktree_path)
@@ -1559,6 +1572,28 @@ impl<'a> AgentLauncher<'a> {
             env: self.secret_env(&self.config.claude_env_var_names),
             hooks_active: self.hook_binary.is_some() && settings.is_some(),
             mcp_active: mcp_config.is_some(),
+            ..Default::default()
+        })
+    }
+
+    /// Build `claude --cloud <session_id>`, which shows a running Claude Code
+    /// Cloud session in a terminal. The session's own machine runs the hooks
+    /// and tools, so this one's settings, MCP servers and arguments (which
+    /// are for sessions here) are left out.
+    pub fn claude_cloud_attach(&self, session_id: &str) -> Result<AgentCommand, ResolveError> {
+        if !is_attachable_cloud_session_id(session_id) {
+            return Err(ResolveError::NotFound(format!(
+                "valid Claude cloud session id (got {session_id:?})"
+            )));
+        }
+        let parts = vec![
+            self.binary("claude", &self.config.claude_path)?,
+            "--cloud".to_owned(),
+            session_id.to_owned(),
+        ];
+        Ok(AgentCommand {
+            command: self.wrap_command(&parts),
+            env: self.secret_env(&self.config.claude_env_var_names),
             ..Default::default()
         })
     }
@@ -3064,6 +3099,16 @@ mod tests {
 
         assert!(launcher.claude_teleport("--bad-flag", "/repo/wt").is_err());
         assert!(launcher.claude_teleport("session;rm -rf /", "/repo/wt").is_err());
+
+        let attach = launcher.claude_cloud_attach("session_01AbC").unwrap();
+        assert!(!attach.hooks_active);
+        let line = shell_line(&attach);
+        assert!(line.contains("'--cloud' 'session_01AbC'"), "{line}");
+        assert!(!line.contains("--settings"), "{line}");
+        // Anything that is not a session's id would start a new session.
+        for bad in ["fix the login", "sesn_01managed", "session_", "--print"] {
+            assert!(launcher.claude_cloud_attach(bad).is_err(), "{bad:?}");
+        }
 
         let ant_path = PathBuf::from(fixture.bin("ant"));
         std::fs::write(&ant_path, "#!/bin/sh\n").unwrap();

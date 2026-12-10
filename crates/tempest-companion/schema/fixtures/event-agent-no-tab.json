@@ -16,6 +16,7 @@
     "createdAt": 1796000000000,
     "placement": "noTab",
     "exitCode": null,
-    "reportsStatus": false
+    "reportsStatus": false,
+    "turn": 0
   }
 }

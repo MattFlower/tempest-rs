@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "screen_changed",
+    "message": "The agent's screen has changed since it was read; the key was not pressed"
+  }
+}

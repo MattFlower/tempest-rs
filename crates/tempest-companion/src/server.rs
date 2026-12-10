@@ -7,10 +7,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Extension, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -19,13 +19,17 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::agents::{Agents, HISTORY_LINES};
 use crate::api::{
-    API_VERSIONS, AgentList, ApiError, ChallengeReply, ErrorReply, Event, FEATURES, Hello,
-    PairReply, PairRequest, SessionReply, SessionRequest, TerminalList, WorktreeList,
+    API_VERSIONS, AgentHistory, AgentList, AgentScreen, ApiError, ChallengeReply, ErrorReply,
+    Event, FEATURES, Hello, InputReply, InterruptRequest, KeyRequest, PairReply, PairRequest,
+    SeenReply, SeenRequest, SendRequest, SessionReply, SessionRequest, TerminalList, WorktreeList,
 };
 use crate::auth::{Auth, Granted};
 use crate::hub::Hub;
 use crate::listen::Conn;
+use crate::once::{Once, Refusal, is_id};
+use crate::screen::exact;
 
 /// How often a quiet event stream says it is still there.
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -38,10 +42,17 @@ pub const SESSION_ENDED: u16 = 4401;
 pub struct Companion {
     pub hub: Arc<Hub>,
     pub auth: Arc<Auth>,
+    pub agents: Arc<Agents>,
+    /// What phones asked to have typed, so that nothing is typed twice.
+    pub asked: Once<Outcome>,
     pub heartbeat: Duration,
 }
 
+/// What came of typing something. What `interrupt` saw, if it was that.
+pub type Outcome = Result<Option<bool>, Failure>;
+
 /// An error reply with a stable `kind`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure(pub StatusCode, pub &'static str, pub String);
 
 impl IntoResponse for Failure {
@@ -82,6 +93,12 @@ pub fn router(companion: Arc<Companion>) -> Router {
         .route("/v1/agents", get(agents))
         .route("/v1/terminals", get(terminals))
         .route("/v1/events", get(events))
+        .route("/v1/agents/{id}/screen", get(agent_screen))
+        .route("/v1/agents/{id}/history", get(agent_history))
+        .route("/v1/agents/{id}/send", post(send_message))
+        .route("/v1/agents/{id}/keys", post(press_key))
+        .route("/v1/agents/{id}/interrupt", post(interrupt))
+        .route("/v1/agents/{id}/seen", post(mark_seen))
         .fallback(|| async {
             Failure(StatusCode::NOT_FOUND, "not_found", "No such endpoint".into())
         })
@@ -180,6 +197,172 @@ async fn agents(State(companion): State<Arc<Companion>>) -> Result<Json<AgentLis
 async fn terminals(State(companion): State<Arc<Companion>>) -> Result<Json<TerminalList>, Failure> {
     require_core(&companion)?;
     Ok(Json(TerminalList { terminals: companion.hub.terminals() }))
+}
+
+type Id = Result<Path<String>, PathRejection>;
+
+fn agent_id(id: Id) -> Result<String, Failure> {
+    id.map(|Path(id)| id).map_err(|_| bad_request("That is not an agent's id".into()))
+}
+
+/// Ask herdr-core something, off the threads that serve.
+async fn ask<T: Send + 'static>(
+    companion: &Companion,
+    question: impl FnOnce(&Agents) -> Result<T, Failure> + Send + 'static,
+) -> Result<Json<T>, Failure> {
+    let agents = companion.agents.clone();
+    match tokio::task::spawn_blocking(move || question(&agents)).await {
+        Ok(answer) => answer.map(Json),
+        Err(_) => Err(Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Something went wrong in the daemon".into(),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct Since {
+    since: Option<String>,
+}
+
+async fn agent_screen(
+    State(companion): State<Arc<Companion>>,
+    id: Id,
+    query: Result<Query<Since>, QueryRejection>,
+) -> Result<Json<AgentScreen>, Failure> {
+    let id = agent_id(id)?;
+    let Query(query) = query.map_err(|rejection| bad_request(rejection.body_text()))?;
+    ask(&companion, move |agents| agents.screen(&id, query.since.as_deref())).await
+}
+
+#[derive(Deserialize)]
+struct Lines {
+    lines: Option<usize>,
+}
+
+async fn agent_history(
+    State(companion): State<Arc<Companion>>,
+    id: Id,
+    query: Result<Query<Lines>, QueryRejection>,
+) -> Result<Json<AgentHistory>, Failure> {
+    let id = agent_id(id)?;
+    let Query(query) = query.map_err(|rejection| bad_request(rejection.body_text()))?;
+    let lines = query.lines.unwrap_or(HISTORY_LINES);
+    ask(&companion, move |agents| agents.history(&id, lines)).await
+}
+
+async fn mark_seen(
+    State(companion): State<Arc<Companion>>,
+    id: Id,
+    body: Result<Json<SeenRequest>, JsonRejection>,
+) -> Result<Json<SeenReply>, Failure> {
+    let id = agent_id(id)?;
+    let Json(request) = body.map_err(bad_body)?;
+    ask(&companion, move |agents| agents.seen(&id, request.turn)).await
+}
+
+/// Type something, once: whatever of this phone's has `request_id` and
+/// asks for `asked`.
+async fn type_once(
+    companion: &Companion,
+    granted: &Granted,
+    epoch: &str,
+    request_id: String,
+    asked: &[&str],
+    work: impl FnOnce(&Agents) -> Outcome + Send + 'static,
+) -> Result<Json<InputReply>, Failure> {
+    if !is_id(&request_id) {
+        return Err(bad_request(
+            "requestId must be 8 to 64 letters, digits, - and _, and new for each thing typed"
+                .into(),
+        ));
+    }
+    // What an earlier run of the daemon typed, this one does not know.
+    if epoch != companion.hub.epoch() {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            "epoch_changed",
+            "The daemon has started again since; nothing was typed for this request".into(),
+        ));
+    }
+    let agents = companion.agents.clone();
+    let typing = async move {
+        tokio::task::spawn_blocking(move || work(&agents))
+            .await
+            .unwrap_or_else(|_| Err(unknown_outcome()))
+    };
+    let done = companion.asked.run(&granted.phone_id, &request_id, exact(asked), typing).await;
+    match done {
+        Ok((outcome, repeated)) => {
+            outcome.map(|stopped| Json(InputReply { request_id, repeated, stopped }))
+        }
+        Err(Refusal::Unknown) => Err(unknown_outcome()),
+        Err(Refusal::Reused) => Err(Failure(
+            StatusCode::CONFLICT,
+            "request_id_reused",
+            "This requestId was used for something else".into(),
+        )),
+        Err(Refusal::TooBusy) => Err(Failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_busy",
+            "This phone has too much waiting to be typed".into(),
+        )),
+    }
+}
+
+fn unknown_outcome() -> Failure {
+    Failure(StatusCode::CONFLICT, "delivery_unknown", "It may or may not have been typed".into())
+}
+
+async fn send_message(
+    State(companion): State<Arc<Companion>>,
+    Extension(granted): Extension<Granted>,
+    id: Id,
+    body: Result<Json<SendRequest>, JsonRejection>,
+) -> Result<Json<InputReply>, Failure> {
+    let id = agent_id(id)?;
+    let Json(SendRequest { request_id, epoch, text }) = body.map_err(bad_body)?;
+    let asked = [id.clone(), "send".into(), text.clone()];
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    let ended = granted.ended.clone();
+    type_once(&companion, &granted, &epoch, request_id, &asked, move |agents| {
+        agents.send(&id, &text, &ended).map(|()| None)
+    })
+    .await
+}
+
+async fn press_key(
+    State(companion): State<Arc<Companion>>,
+    Extension(granted): Extension<Granted>,
+    id: Id,
+    body: Result<Json<KeyRequest>, JsonRejection>,
+) -> Result<Json<InputReply>, Failure> {
+    let id = agent_id(id)?;
+    let Json(KeyRequest { request_id, epoch, screen, key }) = body.map_err(bad_body)?;
+    let asked = [id.clone(), "keys".into(), screen.clone(), key.name().into()];
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    let ended = granted.ended.clone();
+    type_once(&companion, &granted, &epoch, request_id, &asked, move |agents| {
+        agents.key(&id, key, &screen, &ended).map(|()| None)
+    })
+    .await
+}
+
+async fn interrupt(
+    State(companion): State<Arc<Companion>>,
+    Extension(granted): Extension<Granted>,
+    id: Id,
+    body: Result<Json<InterruptRequest>, JsonRejection>,
+) -> Result<Json<InputReply>, Failure> {
+    let id = agent_id(id)?;
+    let Json(InterruptRequest { request_id, epoch }) = body.map_err(bad_body)?;
+    let ended = granted.ended.clone();
+    let agent = id.clone();
+    type_once(&companion, &granted, &epoch, request_id, &[&id, "interrupt"], move |agents| {
+        agents.interrupt(&agent, &ended)
+    })
+    .await
 }
 
 /// `?epoch=…&since=…`: resume after the last event a phone saw.

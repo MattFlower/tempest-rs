@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "agent_not_found",
+    "message": "There is no such agent"
+  }
+}

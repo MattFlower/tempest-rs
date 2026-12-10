@@ -12,8 +12,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tempest_companion::api::{
-    AgentList, ChallengeReply, ErrorReply, Event, Hello, PairReply, PairRequest, PairingCode,
-    SessionReply, SessionRequest, TerminalList, WorktreeList,
+    AgentHistory, AgentList, AgentScreen, ChallengeReply, ErrorReply, Event, Hello, InputReply,
+    InterruptRequest, KeyRequest, PairReply, PairRequest, PairingCode, SeenReply, SeenRequest,
+    SendRequest, SessionReply, SessionRequest, TerminalList, WorktreeList,
 };
 use tempest_companion::schema;
 use tempest_core::companion::store::{
@@ -68,7 +69,7 @@ fn every_fixture_decodes() {
         .filter(|name| name.ends_with(".json"))
         .collect();
     names.sort();
-    assert!(names.len() >= 24, "fixtures are missing: {names:?}");
+    assert!(names.len() >= 40, "fixtures are missing: {names:?}");
     for name in names {
         let text = std::fs::read_to_string(dir().join("fixtures").join(&name)).unwrap();
         let fixture: Value = serde_json::from_str(&text).unwrap();
@@ -83,6 +84,18 @@ fn every_fixture_decodes() {
             "auth-challenge.json" => round_trip::<ChallengeReply>(&name, &fixture),
             "auth-session-request.json" => round_trip::<SessionRequest>(&name, &fixture),
             "auth-session.json" => round_trip::<SessionReply>(&name, &fixture),
+            "agent-screen.json" | "agent-screen-prompt.json" | "agent-screen-unchanged.json" => {
+                round_trip::<AgentScreen>(&name, &fixture)
+            }
+            "agent-history.json" => round_trip::<AgentHistory>(&name, &fixture),
+            "send-request.json" => round_trip::<SendRequest>(&name, &fixture),
+            "keys-request.json" => round_trip::<KeyRequest>(&name, &fixture),
+            "interrupt-request.json" => round_trip::<InterruptRequest>(&name, &fixture),
+            "input-reply.json" | "input-reply-repeated.json" | "input-reply-interrupt.json" => {
+                round_trip::<InputReply>(&name, &fixture)
+            }
+            "seen-request.json" => round_trip::<SeenRequest>(&name, &fixture),
+            "seen-reply.json" => round_trip::<SeenReply>(&name, &fixture),
             "vector-pair.json" | "vector-auth.json" => vector_holds(&name, &fixture),
             name if name.starts_with("event-") => round_trip::<Event>(name, &fixture),
             name if name.starts_with("error-") => round_trip::<ErrorReply>(name, &fixture),

@@ -28,6 +28,40 @@
       },
       "auth": true
     },
+    "GET /v1/agents/{id}/screen": {
+      "query": {
+        "since": "string"
+      },
+      "reply": "#/$defs/AgentScreen",
+      "auth": true
+    },
+    "GET /v1/agents/{id}/history": {
+      "query": {
+        "lines": "integer"
+      },
+      "reply": "#/$defs/AgentHistory",
+      "auth": true
+    },
+    "POST /v1/agents/{id}/send": {
+      "request": "#/$defs/SendRequest",
+      "reply": "#/$defs/InputReply",
+      "auth": true
+    },
+    "POST /v1/agents/{id}/keys": {
+      "request": "#/$defs/KeyRequest",
+      "reply": "#/$defs/InputReply",
+      "auth": true
+    },
+    "POST /v1/agents/{id}/interrupt": {
+      "request": "#/$defs/InterruptRequest",
+      "reply": "#/$defs/InputReply",
+      "auth": true
+    },
+    "POST /v1/agents/{id}/seen": {
+      "request": "#/$defs/SeenRequest",
+      "reply": "#/$defs/SeenReply",
+      "auth": true
+    },
     "errors": {
       "reply": "#/$defs/ErrorReply"
     },
@@ -73,7 +107,7 @@
           "items": {
             "type": "string"
           },
-          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events), and\nlater others. Unknown names are ignored."
+          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events),\n`read` (an agent's `screen` and `history`), `input` (its `send`,\n`keys` and `interrupt`), `seen`, and later others. Unknown names are\nignored."
         }
       },
       "required": [
@@ -152,6 +186,14 @@
           "type": "boolean",
           "description": "Whether the user hid it from Tempest's sidebar.",
           "default": false
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What the sidebar calls it in place of `name`, when the user or an\nagent has given it a title; null when it has none, and from daemons\nolder than Tempest 0.45.",
+          "default": null
         }
       },
       "required": [
@@ -308,6 +350,16 @@
             "null"
           ],
           "description": "Whether the agent has reported a status since it started; once\ntrue it stays true, after it exits too. Tempest's sidebar draws no\ndot for one that has not (it is `idle` here). Null from daemons\nolder than Tempest 0.37.",
+          "default": null
+        },
+        "turn": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many turns it has finished. What `seen` takes, though the one\nin an `AgentScreen` is the one to send: it goes with what was read.\nNull from daemons older than Tempest 0.45.",
           "default": null
         }
       },
@@ -665,7 +717,7 @@
       "properties": {
         "kind": {
           "type": "string",
-          "description": "`unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,\n`approval_timeout`, `too_busy`, `not_found`, `bad_request`,\n`herdr_core_unavailable`, `internal`. More kinds may be added; treat\nan unknown one as `internal`."
+          "description": "`unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,\n`approval_timeout`, `too_busy`, `not_found`, `bad_request`,\n`herdr_core_unavailable`, `internal`, and with reading and\nanswering an agent `agent_not_found`, `not_an_agent`,\n`agent_not_running`, `agent_changed`, `agent_needs_input`,\n`shell_input_off`, `screen_changed`, `epoch_changed`,\n`request_id_reused`, `delivery_unknown`, `multiline_unsafe`,\n`host_unreachable`. More kinds may be added; treat an unknown one as\n`internal`."
         },
         "message": {
           "type": "string"
@@ -831,6 +883,273 @@
         "expiresIn"
       ],
       "description": "The reply to `POST /v1/auth/session`."
+    },
+    "AgentScreen": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string",
+          "description": "This run of the daemon, as in a `snapshot`. Input carries it back."
+        },
+        "screen": {
+          "type": "string",
+          "description": "Names what is on the screen, for `keys` to carry back. Opaque. It\nstays the same while only a spinner, a blinking dot or a clock\nmoves."
+        },
+        "version": {
+          "type": "string",
+          "description": "Names this answer exactly, for the next `?since=`. Opaque."
+        },
+        "unchanged": {
+          "type": "boolean",
+          "description": "Whether `since` was this `version`. Then there is no `text`."
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The screen as plain text, without the spaces at the ends of lines\nor the empty lines at the end. Null when `unchanged`."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "Whether the top of `text` was cut off for size."
+        },
+        "columns": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The terminal's size in cells."
+        },
+        "rows": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "status": {
+          "$ref": "#/$defs/AgentStatus"
+        },
+        "needs": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many turns it had finished when this was read, for `seen`."
+        },
+        "inputRefused": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why input would be refused now, as the error kind it would get\n(`shell_input_off`, `agent_not_running`); null when it would be\ntaken. A value the phone does not know means refused."
+        }
+      },
+      "required": [
+        "agentId",
+        "epoch",
+        "screen",
+        "version",
+        "unchanged",
+        "truncated",
+        "columns",
+        "rows",
+        "status",
+        "turn"
+      ],
+      "description": "`GET /v1/agents/{id}/screen`: what is on an agent's screen now."
+    },
+    "AgentHistory": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "Whether the top of `text` was cut off for size."
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "False when there is more above that could not be read just now."
+        }
+      },
+      "required": [
+        "agentId",
+        "text",
+        "truncated",
+        "complete"
+      ],
+      "description": "`GET /v1/agents/{id}/history`: an agent's screen and what is above it."
+    },
+    "SendRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "Made by the phone, new for each thing its user does, and the same\nagain only to retry one that got no answer: 8 to 64 letters,\ndigits, `-` and `_`."
+        },
+        "epoch": {
+          "type": "string",
+          "description": "The daemon's run, from an `AgentScreen` or a `snapshot`."
+        },
+        "text": {
+          "type": "string",
+          "description": "What to type. Enter is pressed after it."
+        }
+      },
+      "required": [
+        "requestId",
+        "epoch",
+        "text"
+      ],
+      "description": "The body of `POST /v1/agents/{id}/send`: a message from the user."
+    },
+    "KeyRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "As in `SendRequest`."
+        },
+        "epoch": {
+          "type": "string",
+          "description": "As in `SendRequest`."
+        },
+        "screen": {
+          "type": "string",
+          "description": "The `screen` of the `AgentScreen` the user was looking at."
+        },
+        "key": {
+          "$ref": "#/$defs/Key"
+        }
+      },
+      "required": [
+        "requestId",
+        "epoch",
+        "screen",
+        "key"
+      ],
+      "description": "The body of `POST /v1/agents/{id}/keys`."
+    },
+    "Key": {
+      "type": "string",
+      "enum": [
+        "enter",
+        "esc",
+        "tab",
+        "shiftTab",
+        "up",
+        "down",
+        "left",
+        "right",
+        "space",
+        "backspace",
+        "pageUp",
+        "pageDown",
+        "ctrlC",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "y",
+        "n"
+      ],
+      "description": "A key `POST /v1/agents/{id}/keys` can press. Any other is refused as\n`bad_request`."
+    },
+    "InterruptRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "As in `SendRequest`."
+        },
+        "epoch": {
+          "type": "string",
+          "description": "As in `SendRequest`."
+        }
+      },
+      "required": [
+        "requestId",
+        "epoch"
+      ],
+      "description": "The body of `POST /v1/agents/{id}/interrupt`."
+    },
+    "InputReply": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "repeated": {
+          "type": "boolean",
+          "description": "Whether it had been done already, for an earlier request with this\nid. Nothing was typed this time."
+        },
+        "stopped": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "For `interrupt`, whether the agent was seen to stop; null when it\ndoes not report its status, and for the others.",
+          "default": null
+        }
+      },
+      "required": [
+        "requestId",
+        "repeated"
+      ],
+      "description": "The reply to `send`, `keys` and `interrupt`: it was done."
+    },
+    "SeenRequest": {
+      "type": "object",
+      "properties": {
+        "turn": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The `turn` of the `AgentScreen` the user looked at."
+        }
+      },
+      "required": [
+        "turn"
+      ],
+      "description": "The body of `POST /v1/agents/{id}/seen`."
+    },
+    "SeenReply": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "seenTurn": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The last turn marked as seen now."
+        }
+      },
+      "required": [
+        "agentId",
+        "seenTurn"
+      ],
+      "description": "The reply to `POST /v1/agents/{id}/seen`."
     }
   }
 }

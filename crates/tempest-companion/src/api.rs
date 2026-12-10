@@ -11,7 +11,8 @@ pub const API_VERSIONS: &[&str] = &["v1"];
 
 /// What this daemon can do. A phone shows or hides what it offers from
 /// these, never by comparing version numbers.
-pub const FEATURES: &[&str] = &["worktrees", "agents", "events", "pairing", "terminals"];
+pub const FEATURES: &[&str] =
+    &["worktrees", "agents", "events", "pairing", "terminals", "read", "input", "seen"];
 
 /// `GET /v1/hello`. Needs no session, so a phone can tell what a daemon
 /// serves before it has one.
@@ -28,8 +29,10 @@ pub struct Hello {
     /// The API versions served, such as `v1`.
     pub api_versions: Vec<String>,
     /// What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,
-    /// `terminals` (`GET /v1/terminals`, and terminals in the events), and
-    /// later others. Unknown names are ignored.
+    /// `terminals` (`GET /v1/terminals`, and terminals in the events),
+    /// `read` (an agent's `screen` and `history`), `input` (its `send`,
+    /// `keys` and `interrupt`), `seen`, and later others. Unknown names are
+    /// ignored.
     pub features: Vec<String>,
 }
 
@@ -180,6 +183,11 @@ pub struct Agent {
     /// older than Tempest 0.37.
     #[serde(default)]
     pub reports_status: Option<bool>,
+    /// How many turns it has finished. What `seen` takes, though the one
+    /// in an `AgentScreen` is the one to send: it goes with what was read.
+    /// Null from daemons older than Tempest 0.45.
+    #[serde(default)]
+    pub turn: Option<u64>,
 }
 
 /// A terminal of Tempest's that runs no coding agent: a shell, or a kind
@@ -260,6 +268,11 @@ pub struct Worktree {
     /// Whether the user hid it from Tempest's sidebar.
     #[serde(default)]
     pub hidden: bool,
+    /// What the sidebar calls it in place of `name`, when the user or an
+    /// agent has given it a title; null when it has none, and from daemons
+    /// older than Tempest 0.45.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// `GET /v1/worktrees`.
@@ -334,6 +347,194 @@ impl Event {
     }
 }
 
+/// `GET /v1/agents/{id}/screen`: what is on an agent's screen now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentScreen {
+    pub agent_id: String,
+    /// This run of the daemon, as in a `snapshot`. Input carries it back.
+    pub epoch: String,
+    /// Names what is on the screen, for `keys` to carry back. Opaque. It
+    /// stays the same while only a spinner, a blinking dot or a clock
+    /// moves.
+    pub screen: String,
+    /// Names this answer exactly, for the next `?since=`. Opaque.
+    pub version: String,
+    /// Whether `since` was this `version`. Then there is no `text`.
+    pub unchanged: bool,
+    /// The screen as plain text, without the spaces at the ends of lines
+    /// or the empty lines at the end. Null when `unchanged`.
+    pub text: Option<String>,
+    /// Whether the top of `text` was cut off for size.
+    pub truncated: bool,
+    /// The terminal's size in cells.
+    pub columns: u16,
+    pub rows: u16,
+    pub status: AgentStatus,
+    pub needs: Option<String>,
+    /// How many turns it had finished when this was read, for `seen`.
+    pub turn: u64,
+    /// Why input would be refused now, as the error kind it would get
+    /// (`shell_input_off`, `agent_not_running`); null when it would be
+    /// taken. A value the phone does not know means refused.
+    pub input_refused: Option<String>,
+}
+
+/// `GET /v1/agents/{id}/history`: an agent's screen and what is above it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHistory {
+    pub agent_id: String,
+    pub text: String,
+    /// Whether the top of `text` was cut off for size.
+    pub truncated: bool,
+    /// False when there is more above that could not be read just now.
+    pub complete: bool,
+}
+
+/// A key `POST /v1/agents/{id}/keys` can press. Any other is refused as
+/// `bad_request`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Key {
+    Enter,
+    Esc,
+    Tab,
+    ShiftTab,
+    Up,
+    Down,
+    Left,
+    Right,
+    Space,
+    Backspace,
+    PageUp,
+    PageDown,
+    CtrlC,
+    #[serde(rename = "0")]
+    Digit0,
+    #[serde(rename = "1")]
+    Digit1,
+    #[serde(rename = "2")]
+    Digit2,
+    #[serde(rename = "3")]
+    Digit3,
+    #[serde(rename = "4")]
+    Digit4,
+    #[serde(rename = "5")]
+    Digit5,
+    #[serde(rename = "6")]
+    Digit6,
+    #[serde(rename = "7")]
+    Digit7,
+    #[serde(rename = "8")]
+    Digit8,
+    #[serde(rename = "9")]
+    Digit9,
+    Y,
+    N,
+}
+
+impl Key {
+    /// What herdr-core calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Key::Enter => "enter",
+            Key::Esc => "esc",
+            Key::Tab => "tab",
+            Key::ShiftTab => "shift+tab",
+            Key::Up => "up",
+            Key::Down => "down",
+            Key::Left => "left",
+            Key::Right => "right",
+            Key::Space => "space",
+            Key::Backspace => "backspace",
+            Key::PageUp => "pageup",
+            Key::PageDown => "pagedown",
+            Key::CtrlC => "ctrl+c",
+            Key::Digit0 => "0",
+            Key::Digit1 => "1",
+            Key::Digit2 => "2",
+            Key::Digit3 => "3",
+            Key::Digit4 => "4",
+            Key::Digit5 => "5",
+            Key::Digit6 => "6",
+            Key::Digit7 => "7",
+            Key::Digit8 => "8",
+            Key::Digit9 => "9",
+            Key::Y => "y",
+            Key::N => "n",
+        }
+    }
+}
+
+/// The body of `POST /v1/agents/{id}/send`: a message from the user.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SendRequest {
+    /// Made by the phone, new for each thing its user does, and the same
+    /// again only to retry one that got no answer: 8 to 64 letters,
+    /// digits, `-` and `_`.
+    pub request_id: String,
+    /// The daemon's run, from an `AgentScreen` or a `snapshot`.
+    pub epoch: String,
+    /// What to type. Enter is pressed after it.
+    pub text: String,
+}
+
+/// The body of `POST /v1/agents/{id}/keys`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyRequest {
+    /// As in `SendRequest`.
+    pub request_id: String,
+    /// As in `SendRequest`.
+    pub epoch: String,
+    /// The `screen` of the `AgentScreen` the user was looking at.
+    pub screen: String,
+    pub key: Key,
+}
+
+/// The body of `POST /v1/agents/{id}/interrupt`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptRequest {
+    /// As in `SendRequest`.
+    pub request_id: String,
+    /// As in `SendRequest`.
+    pub epoch: String,
+}
+
+/// The reply to `send`, `keys` and `interrupt`: it was done.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InputReply {
+    pub request_id: String,
+    /// Whether it had been done already, for an earlier request with this
+    /// id. Nothing was typed this time.
+    pub repeated: bool,
+    /// For `interrupt`, whether the agent was seen to stop; null when it
+    /// does not report its status, and for the others.
+    #[serde(default)]
+    pub stopped: Option<bool>,
+}
+
+/// The body of `POST /v1/agents/{id}/seen`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenRequest {
+    /// The `turn` of the `AgentScreen` the user looked at.
+    pub turn: u64,
+}
+
+/// The reply to `POST /v1/agents/{id}/seen`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenReply {
+    pub agent_id: String,
+    /// The last turn marked as seen now.
+    pub seen_turn: u64,
+}
+
 /// The body of every error reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -348,8 +549,13 @@ pub struct ErrorReply {
 pub struct ApiError {
     /// `unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,
     /// `approval_timeout`, `too_busy`, `not_found`, `bad_request`,
-    /// `herdr_core_unavailable`, `internal`. More kinds may be added; treat
-    /// an unknown one as `internal`.
+    /// `herdr_core_unavailable`, `internal`, and with reading and
+    /// answering an agent `agent_not_found`, `not_an_agent`,
+    /// `agent_not_running`, `agent_changed`, `agent_needs_input`,
+    /// `shell_input_off`, `screen_changed`, `epoch_changed`,
+    /// `request_id_reused`, `delivery_unknown`, `multiline_unsafe`,
+    /// `host_unreachable`. More kinds may be added; treat an unknown one as
+    /// `internal`.
     pub kind: String,
     pub message: String,
 }

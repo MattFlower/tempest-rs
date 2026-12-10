@@ -348,6 +348,12 @@ All replies are JSON. Times are milliseconds since 1970.
 | `GET /v1/agents` | yes | `{ "agents": [Agent] }` | `AgentList` |
 | `GET /v1/terminals` | yes | `{ "terminals": [Terminal] }` (feature `terminals`) | `TerminalList` |
 | `GET /v1/events` | yes | WebSocket of `Event` messages | `Event` |
+| `GET /v1/agents/{id}/screen` | yes | An agent's screen (feature `read`) | `AgentScreen` |
+| `GET /v1/agents/{id}/history` | yes | Its screen and what is above it (`read`) | `AgentHistory` |
+| `POST /v1/agents/{id}/send` | yes | Takes `SendRequest`; a message to it (feature `input`) | `InputReply` |
+| `POST /v1/agents/{id}/keys` | yes | Takes `KeyRequest`; one key (`input`) | `InputReply` |
+| `POST /v1/agents/{id}/interrupt` | yes | Takes `InterruptRequest`; stops it (`input`) | `InputReply` |
+| `POST /v1/agents/{id}/seen` | yes | Takes `SeenRequest`; a turn was looked at (feature `seen`) | `SeenReply` |
 
 Request bodies are JSON (`Content-Type: application/json`), at most
 16 KiB. The daemon ignores request fields it does not know.
@@ -357,7 +363,8 @@ Request bodies are JSON (`Content-Type: application/json`), at most
 ```json
 { "name": "tempest-companion", "version": "0.29.0",
   "apiVersions": ["v1"],
-  "features": ["worktrees", "agents", "events", "pairing", "terminals"] }
+  "features": ["worktrees", "agents", "events", "pairing", "terminals",
+               "read", "input", "seen"] }
 ```
 
 An **agent** is a coding-agent terminal of Tempest's (Claude, Codex, Pi,
@@ -381,6 +388,7 @@ Antigravity). Its fields:
 - `host`: the SSH host it runs on, or null on this Mac.
 - `parentId` and `createdAt`.
 - `placement` (from 0.37): whether a tab shows it (below).
+- `turn` (from 0.45): how many turns it has finished.
 
 See `fixtures/agents.json` for a full example.
 
@@ -461,6 +469,8 @@ only once nothing is, with one exception: only Claude and Codex report
 (Antigravity, Pi, and in `dot` a shell or other terminal), so its
 `working` comes after `finishedUnseen`.
 `hidden` says whether the user hid it from the sidebar.
+`title` (from 0.45) is what the sidebar calls it when the user or an agent
+has given it a title; show it in place of `name`. Null when it has none.
 
 **SSH host folders** are worktrees too (from 0.37): `host` names the
 machine and `id` is the folder's path (`ssh://host/path`). Their
@@ -480,6 +490,232 @@ The folders come from `hosts.json` in the data folder.
 The lists are answered from the daemon's own up-to-date view, not by
 asking herdr-core for each request. While herdr-core is not running,
 they answer `503` with `herdr_core_unavailable`.
+
+## Reading and answering an agent
+
+Designed in session 7 of the mobile plan, before the code (from 0.45;
+features `read`, `input` and `seen`). What was tried on real agents to
+get here is marked "tried".
+
+### Reading
+
+| Request | Gives |
+|---|---|
+| `GET /v1/agents/{id}/screen[?since=VERSION]` | `AgentScreen`: what is on its screen now, as text |
+| `GET /v1/agents/{id}/history[?lines=N]` | `AgentHistory`: the screen and up to N lines (300 unless said, at most 1,000) above it |
+
+- **Text, with no colours.** At most 64 KiB of screen and 256 KiB of
+  history; what is over is cut from the top, and `truncated` says so.
+- **The phone polls `screen`** about once a second while it has the agent
+  open, and at once after its own input or an `agent` event for it.
+  `since` is the `version` of the last answer: if nothing has changed the
+  answer is `unchanged` with no text, a few hundred bytes. There is no
+  "screen changed" event, because:
+  - herdr-core announces no output, so to send one the daemon would have
+    to hold the terminal's byte stream open. That is session 8's.
+  - A working agent's screen changes several times a second (a spinner, a
+    blinking dot), so an event for each would be a stream of screens by
+    another name, sent to every phone whether it looks or not.
+  - What cannot wait a second, an agent stopping at a prompt, is already
+    an event.
+- **`history` is asked for, never polled.** Some agents draw on a full
+  screen of their own (Claude with `"tui": "fullscreen"`), which keeps no
+  history: herdr-core reads one by scrolling the program while it waits
+  for a prompt, which takes a few seconds (tried: 2.5 s) and is seen on
+  the Mac if its tab is in front. It is how `tempest agent read` works
+  too. While such an agent works or asks, the answer is its screen alone
+  and `complete` is false.
+- An agent that has ended can be read until its terminal is removed.
+  Terminals that are not agents cannot be read yet (`not_an_agent`).
+- `inputRefused` says beforehand whether input would be refused, with the
+  error kind it would get (`shell_input_off`, `agent_not_running`); null
+  when it would be taken.
+
+### Answering
+
+| Request | Body | Does |
+|---|---|---|
+| `POST /v1/agents/{id}/send` | `SendRequest`: `requestId`, `epoch`, `text` | Types a message and presses Enter |
+| `POST /v1/agents/{id}/keys` | `KeyRequest`: `requestId`, `epoch`, `screen`, `key` | Presses one named key |
+| `POST /v1/agents/{id}/interrupt` | `InterruptRequest`: `requestId`, `epoch` | Presses Esc until it stops working |
+| `POST /v1/agents/{id}/seen` | `SeenRequest`: `turn` | Marks that turn, and those before it, as looked at |
+
+**A message comes from the user.** It goes through
+`tempest_control::Control::send` with no sender, so the agent gets exactly
+the text, as if it had been typed on the Mac: no `[Tempest message from …]`
+header, and no changing whom its `reply_to_agent` answers. (There is no
+separate "reply": answering an agent is sending to it.) Control characters
+and escape sequences are taken out. herdr-core's rules hold:
+
+- It waits for text being typed on the Mac to be sent or cleared, up to a
+  minute, so the phone should allow 100 seconds and say it is waiting.
+- It refuses an agent at a prompt, with `agent_needs_input`. The daemon
+  also refuses when the screen looks like a prompt that the agent does
+  not report (Codex asking whether to trust a folder, anything
+  Antigravity asks), since a message's Enter would pick the option that
+  happens to be highlighted.
+
+**Keys**: `enter`, `esc`, `tab`, `shiftTab`, `up`, `down`, `left`, `right`,
+`space`, `backspace`, `pageUp`, `pageDown`, `ctrlC`, `0` to `9`, `y` and
+`n`. That answers every prompt of Claude's and Codex's that does not ask
+for words. One key a request, because each is checked against what the
+user saw. Never bytes.
+
+**Interrupt** needs no `screen`: Esc can refuse a prompt but never accept
+one. Every agent kind stops on Esc. Claude in vim mode needs two (tried),
+so if the agent still says it is working after 1.5 s it is pressed once
+more. One that already says it is idle is not pressed at all. `stopped`
+says what came of it: null if the agent does not report its status.
+Claude stopped before it has said anything puts the message back in its
+input box (tried), where the next message is added to it: the phone should
+read the screen after an interrupt.
+
+**Seen** takes the `turn` from the `AgentScreen` (or `Agent`) the user
+looked at. The daemon reads the turn before the screen, so a turn that
+ends in between is newer than `turn` and stays unseen. It never goes
+back. It sets the same label the desktop does, and the desktop's dot
+clears when the label changes.
+
+### Never a shell
+
+Input reaches only a running agent. Every input request looks at
+herdr-core afresh, just before typing; nothing comes from the lists. It is
+refused with `shell_input_off` unless all of these hold:
+
+1. **The terminal is one of Tempest's agent terminals** (by its labels),
+   the only running one with that id. A shell is refused whatever runs in
+   it, a `claude` typed into a shell tab included.
+2. **The agent is what runs in it now.** An agent that has ended has no
+   terminal to type into (`agent_not_running`), because Tempest starts it
+   with `exec`. But a terminal can outlive its agent: one kept with
+   `hc keep` becomes a shell when it is lost, and a wrapper script set as
+   the agent's path may end in one. So the program in the terminal's
+   foreground must be the one the terminal started (the same process),
+   and must be the agent by name: its own program's, or the one Tempest's
+   launch line named. Anything else is refused, not only known shells,
+   and so is the login shell while it is still starting the agent.
+3. **The agent is not itself taking a shell command.** Claude, Codex, Pi
+   and Antigravity all run a line that starts with `!` in the user's
+   shell, with no permission prompt (tried, with Claude). So a message with any
+   line that starts with `!` (after anything invisible) is refused, and so is every message and key while the
+   prompt on screen is in that mode (a `!` somebody left there would turn
+   an ordinary message into a command: tried). Esc, Ctrl-C, Backspace and
+   interrupt, which can only leave the mode, still go through. (Claude in
+   vim mode may need a Backspace typed on the Mac.)
+
+While a message waits for text being typed on the Mac, the daemon looks
+again ten times a second, and withdraws it if 2 or 3 stops holding or
+the phone is removed. The answer is then `delivery_unknown`.
+
+What this does not catch:
+
+- A wrapper that reads and runs commands itself, without becoming another
+  program.
+- A message that waits for text being typed on the Mac, when what that
+  text does, once sent, is end the agent and leave a shell (`/exit`, with
+  a wrapper or `hc keep`). herdr-core lets the message go the moment the
+  text is sent, and does not say it is about to. An agent started the
+  usual way leaves no shell behind.
+- An editor the agent has opened over itself (Claude's Ctrl-G, which no
+  named key can press). What is sent goes into the editor.
+- A change in the few milliseconds between looking and typing. On an SSH
+  host, a change while a message waits there for text being typed: the
+  waiting is done on that machine, and cannot be withdrawn from here.
+- What the agent does. Asked to run a command, and allowed to, it will.
+
+### Never twice
+
+A phone that loses its connection does not know whether its request was
+carried out. So `send`, `keys` and `interrupt` carry a `requestId` the phone
+makes (a UUID; 8 to 64 of `A-Z a-z 0-9 - _`), and the `epoch` from the
+`AgentScreen` or the event stream.
+
+- **One id, one outcome, for ever.** The first request with an id is
+  carried out, even if its connection drops meanwhile. The same request
+  again waits for that outcome if need be and gets the same answer, a
+  refusal included, with `repeated` true on success. Nothing is typed
+  again.
+- The same id with anything else in it is `request_id_reused`.
+- **The phone makes a new id for each thing the user does**, and reuses
+  one only to retry when no answer came.
+- Ids are kept, per phone, for at least an hour, in memory (never the
+  text: only a hash of the request). So a phone gives up retrying long
+  before that: after ten minutes at most.
+- **A restarted daemon has forgotten them**, so the `epoch`, which names
+  its run, must be the current one. Otherwise: `epoch_changed`, nothing
+  typed. Told that about a first try, the phone can take the new epoch
+  from `screen` and send again; about a *retry*, it must say that the
+  message may have arrived and let the user look.
+- `delivery_unknown` means the same: it may have been typed.
+
+### Never the wrong prompt
+
+The prompt can change between the user reading it and pressing Enter. So
+`keys` must carry the `screen` from the `AgentScreen` the user was looking
+at, and the daemon refuses with `screen_changed` if it is not that any
+more. Then the phone reads the screen again, shows it, and lets the user
+decide; it never retries by itself.
+
+`screen` is a hash, opaque to the phone. It is the same screen while:
+
+1. It is the same terminal, and **nothing has been typed from a phone
+   since** it was read. So a double tap on Enter presses it once.
+2. The agent is still at a prompt, or still is not; and if it is, **it is
+   the same one**: the time it stopped and its turn count are the same.
+   Claude's next prompt, even one that reads exactly alike, has another
+   time (tried: three questions in a row, one a repeat). The time is
+   herdr-core's; the hook helper's own label is renewed six seconds into
+   the same prompt (tried), so it counts only when there is nothing else.
+3. **The text is the same**, apart from what moves by itself. At a
+   prompt, or when the agent cannot be trusted to say it is at one
+   (Antigravity, Pi, one that has reported nothing, or a screen that looks
+   like a prompt), that is the whole screen. Otherwise (Claude or Codex
+   working or idle) it is only the input box and what is below it, so
+   that output scrolling by does not refuse Shift-Tab.
+
+"What moves by itself", which is left out of the comparison:
+
+- the blinking dot or bullet at the start of a line (tried: a Claude
+  permission prompt redraws one twice a second, so an exact comparison
+  fails every other key);
+- spinner lines (`✻ Cogitating… (12s)`): all of one away from a prompt,
+  and at a prompt only the digits after its dots;
+- away from a prompt, digits on a line that says how to interrupt;
+- a clock (`12:34`) in the last three lines, and any digits there when
+  nothing looks like a prompt (a status line's percentages).
+
+Before looking, the daemon waits for three seconds without typing on the
+Mac, so that it does not look while somebody there is answering the same
+prompt. Then it looks, and presses the key, all in one go.
+
+What this does not catch:
+
+- A difference only in what is left out: two prompts that differ in a
+  leading bullet, the seconds of a spinner, or a time of day in the last
+  three lines.
+- A change in the moment between looking and pressing (about 20 ms), or
+  that the program has not drawn yet: after its own key the daemon waits
+  0.3 s for that.
+- Somebody starting to type on the Mac in that same moment. herdr-core
+  then holds the key until they pause, and it lands on whatever is there.
+- What is not on the screen: a command too long for it, or scrolled out of
+  it. The phone shows the user what the Mac would.
+
+### Agents on SSH hosts
+
+They work, the same way: herdr-core relays reading, keys and what runs in
+the foreground, and `Control::send` delivers through a helper on the host
+(`python3` and `hc` must be there, as for `tempest agent send`). Tried with a
+second herdr-core reached through a stand-in for ssh, as the tests do, not
+over a real network. When the machine cannot be reached, everything above
+answers `host_unreachable`. A host's herdr-core too old to say what runs
+in the foreground gets `shell_input_off`: it cannot be told from a shell.
+
+### What is kept, and what is logged
+
+Nothing of a screen, a message or a key is logged or written down by the
+daemon. (`Control::send` records a message in the agent's inbox file on the
+Mac, as it does for one from the command line.)
 
 ## The event stream
 
@@ -541,12 +777,23 @@ change. Kinds so far:
 | `pairing_closed` | 403 | `pair` with no code open (none shown, expired, used, cancelled, another phone waiting on it), and equally `pair` with a wrong code, which counts toward the five | Ask for a new QR code |
 | `approval_denied` | 403 | The Mac's user pressed Deny | Say so |
 | `approval_timeout` | 408 | Nobody answered on the Mac within two minutes | Ask for a new QR code |
-| `too_busy` | 503 | Too many challenges or connections outstanding | Try again shortly |
+| `too_busy` | 503 | Too many challenges, connections or things to type outstanding; or a key that waited 30 s for somebody typing on the Mac | Try again shortly, with a new `requestId` |
 | `not_found` | 404 | No such endpoint (with a session) | |
 | `bad_request` | 400 | A malformed request | |
 | `herdr_core_unavailable` | 503 | herdr-core is not running | Show "Tempest's terminals are not running" |
 | `internal` | 500 | Anything else | |
-| `shell_input_off` | 403 | (with input, later) typing into a shell while that is turned off | |
+| `agent_not_found` | 404 | No agent or terminal has that id | Drop it; wait for the event |
+| `not_an_agent` | 403 | `screen` or `history` of a terminal that is not an agent's | |
+| `agent_not_running` | 409 | Input for an agent that has ended | Show it as ended |
+| `agent_changed` | 409 | Two running terminals claim the id, or another took its place just now | Read the screen again |
+| `agent_needs_input` | 409 | `send` to an agent at a prompt. Nothing was typed | Show the prompt and the keys |
+| `shell_input_off` | 403 | What is typed would or might reach a shell ("Never a shell") | Say so; offer no retry |
+| `screen_changed` | 409 | `keys` for a screen that is not there any more. Nothing was pressed | Read and show the screen; let the user decide |
+| `epoch_changed` | 409 | Input carrying another run's `epoch`. Nothing was typed by this request | See "Never twice" |
+| `request_id_reused` | 409 | A `requestId` used for something else | A bug in the phone; make a new id |
+| `delivery_unknown` | 409 | It may or may not have been typed | Say so, and show the screen; never retry by itself |
+| `multiline_unsafe` | 409 | A message of several lines that cannot be sent safely there now | Offer to send one line |
+| `host_unreachable` | 503 | The machine the agent runs on cannot be reached | Say so; keep what was shown |
 
 More kinds may be added. Treat an unknown kind as `internal`.
 
@@ -639,7 +886,9 @@ build it comes from. It never starts herdr-core itself.
 `tests/security.rs` is a phone written in Rust, over real TLS on
 loopback: pairing, and every refusal in the threat model that a test can
 show. `tests/daemon.rs` pairs the same way before it follows agents on a
-scratch herdr-core. One test is left out of the usual run because it
+scratch herdr-core. `tests/answering.rs` reads and answers stand-in agents
+on one, on this Mac and through a second core standing in for an SSH
+host. One test is left out of the usual run because it
 listens on the local network for a moment:
 
 ```sh
@@ -650,7 +899,7 @@ cargo test -p tempest-companion --test security -- --ignored
 
 These come in later sessions of the mobile plan, as growth:
 
-- `read`, `send`, `keys`, `interrupt`, marking seen;
+- typing into shells, and the switch that allows it (session 8);
 - `launch` and `worktree create`;
 - the terminal stream;
 - the notification key and push (session 11);

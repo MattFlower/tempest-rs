@@ -5,8 +5,9 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
 use crate::api::{
-    AgentList, ChallengeReply, ErrorReply, Event, Hello, PairReply, PairRequest, PairingCode,
-    SessionReply, SessionRequest, TerminalList, WorktreeList,
+    AgentHistory, AgentList, AgentScreen, ChallengeReply, ErrorReply, Event, Hello, InputReply,
+    InterruptRequest, KeyRequest, PairReply, PairRequest, PairingCode, SeenReply, SeenRequest,
+    SendRequest, SessionReply, SessionRequest, TerminalList, WorktreeList,
 };
 
 /// The whole `/v1` API: each request and reply type in `$defs`, and which
@@ -26,6 +27,14 @@ pub fn v1() -> Value {
     generator.subschema_for::<ChallengeReply>();
     generator.subschema_for::<SessionRequest>();
     generator.subschema_for::<SessionReply>();
+    generator.subschema_for::<AgentScreen>();
+    generator.subschema_for::<AgentHistory>();
+    generator.subschema_for::<SendRequest>();
+    generator.subschema_for::<KeyRequest>();
+    generator.subschema_for::<InterruptRequest>();
+    generator.subschema_for::<InputReply>();
+    generator.subschema_for::<SeenRequest>();
+    generator.subschema_for::<SeenReply>();
     let defs: Map<String, Value> = generator.take_definitions(true).into_iter().collect();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -40,6 +49,36 @@ pub fn v1() -> Value {
                 "websocket": true,
                 "message": "#/$defs/Event",
                 "query": { "epoch": "string", "since": "integer" },
+                "auth": true,
+            },
+            "GET /v1/agents/{id}/screen": {
+                "query": { "since": "string" },
+                "reply": "#/$defs/AgentScreen",
+                "auth": true,
+            },
+            "GET /v1/agents/{id}/history": {
+                "query": { "lines": "integer" },
+                "reply": "#/$defs/AgentHistory",
+                "auth": true,
+            },
+            "POST /v1/agents/{id}/send": {
+                "request": "#/$defs/SendRequest",
+                "reply": "#/$defs/InputReply",
+                "auth": true,
+            },
+            "POST /v1/agents/{id}/keys": {
+                "request": "#/$defs/KeyRequest",
+                "reply": "#/$defs/InputReply",
+                "auth": true,
+            },
+            "POST /v1/agents/{id}/interrupt": {
+                "request": "#/$defs/InterruptRequest",
+                "reply": "#/$defs/InputReply",
+                "auth": true,
+            },
+            "POST /v1/agents/{id}/seen": {
+                "request": "#/$defs/SeenRequest",
+                "reply": "#/$defs/SeenReply",
                 "auth": true,
             },
             "errors": { "reply": "#/$defs/ErrorReply" },

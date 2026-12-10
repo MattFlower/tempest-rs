@@ -78,6 +78,13 @@ async fn nothing_but_hello_without_a_session() {
             ("GET", "/v1/worktrees"),
             ("GET", "/v1/agents"),
             ("GET", "/v1/events"),
+            ("GET", "/v1/agents/a-1/screen"),
+            ("GET", "/v1/agents/a-1/history"),
+            ("POST", "/v1/agents/a-1/send"),
+            ("POST", "/v1/agents/a-1/keys"),
+            ("POST", "/v1/agents/a-1/interrupt"),
+            ("POST", "/v1/agents/a-1/seen"),
+            ("GET", "/v1/agents/..%2f..%2fhello/screen"),
             ("GET", "/v1/nothing"),
             ("GET", "/"),
             ("GET", "/v1/pair"),
@@ -617,4 +624,47 @@ async fn the_local_network_when_chosen() {
     assert_eq!(listeners.advertised(), 0);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(tokio::net::TcpStream::connect(local[0].as_str()).await.is_err(), "closed again");
+}
+
+/// With a session, reading and answering get as far as herdr-core, and
+/// what is malformed gets no further than the door.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_typed_must_say_which_request_and_which_run_it_is_for() {
+    let daemon = Daemon::start(quick());
+    let phone = Phone::new("phone");
+    daemon.pair(&phone).await;
+    let token = daemon.session(&phone).await.unwrap();
+    for path in ["screen", "history"] {
+        let (status, reply) = daemon.get(&format!("/v1/agents/a/{path}"), Some(&token)).await;
+        assert_eq!((status, kind(&reply)), (LET_IN, "herdr_core_unavailable"), "{path}");
+    }
+    let epoch = daemon.hub.epoch().to_owned();
+    for (path, more) in [
+        ("send", json!({ "text": "hello" })),
+        ("keys", json!({ "screen": "x", "key": "enter" })),
+        ("interrupt", json!({})),
+    ] {
+        let path = format!("/v1/agents/a/{path}");
+        let body = |id: &str, epoch: &str| {
+            let mut body = more.clone();
+            body["requestId"] = id.into();
+            body["epoch"] = epoch.into();
+            body
+        };
+        let (status, reply) = daemon.say(&path, &token, more.clone()).await;
+        assert_eq!((status, kind(&reply)), (400, "bad_request"), "{path}");
+        let (status, reply) = daemon.say(&path, &token, body("short", &epoch)).await;
+        assert_eq!((status, kind(&reply)), (400, "bad_request"), "{path}");
+        let (status, reply) = daemon.say(&path, &token, body("request-0", "old")).await;
+        assert_eq!((status, kind(&reply)), (409, "epoch_changed"), "{path}");
+        let id = format!("request{}", path.replace('/', "-"));
+        let (status, reply) = daemon.say(&path, &token, body(&id, &epoch)).await;
+        assert_eq!((status, kind(&reply)), (LET_IN, "herdr_core_unavailable"), "{path}");
+    }
+    // Only keys with a name: no bytes, and nothing else.
+    for key in ["\u{1b}[A", "ctrl+d", "ctrlD", "a", "!", "enter enter", ""] {
+        let body = json!({ "requestId": "request-9", "epoch": epoch, "screen": "x", "key": key });
+        let (status, reply) = daemon.say("/v1/agents/a/keys", &token, body).await;
+        assert_eq!((status, kind(&reply)), (400, "bad_request"), "{key:?}");
+    }
 }

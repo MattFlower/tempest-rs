@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "shell_input_off",
+    "message": "What runs in this terminal now is not the agent, so nothing can be typed into it from a phone"
+  }
+}

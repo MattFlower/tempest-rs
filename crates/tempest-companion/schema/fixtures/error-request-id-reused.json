@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "request_id_reused",
+    "message": "This requestId was used for something else"
+  }
+}

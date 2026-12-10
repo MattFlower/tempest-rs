@@ -78,6 +78,9 @@ pub struct Status {
 pub struct Foreground {
     pub pid: u32,
     pub name: String,
+    /// The program and its arguments, as the machine has them.
+    #[serde(default)]
+    pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: String,
 }
@@ -95,6 +98,9 @@ pub struct HcTerminal {
     pub pid: Option<u32>,
     #[serde(default)]
     pub cwd: String,
+    /// What it was started with.
+    #[serde(default)]
+    pub argv: Vec<String>,
     #[serde(default)]
     pub cols: u16,
     #[serde(default)]
@@ -1023,6 +1029,21 @@ impl HcClient {
     pub fn read(&self, terminal: &str, lines: u32) -> Result<String, HcError> {
         let result = self.call("terminal.read", json!({ "terminal": terminal, "lines": lines }))?;
         Ok(result["text"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Press named keys (`enter`, `esc`, `shift+tab`, …), encoded for the
+    /// program's keyboard modes, once a person has not typed there for
+    /// three seconds. With no keys, only wait for that.
+    pub fn keys(&self, terminal: &str, keys: &[&str], timeout: Duration) -> Result<(), HcError> {
+        let params = json!({ "terminal": terminal, "keys": keys });
+        self.call_within("terminal.keys", params, timeout).map(drop)
+    }
+
+    /// Close the connection now, for every copy of this client. A call
+    /// still waiting fails as disconnected, and herdr-core withdraws a
+    /// `terminal.send` that is still waiting for a person's draft to clear.
+    pub fn hang_up(&self) {
+        let _ = self._hangup.0.shutdown(std::net::Shutdown::Both);
     }
 
     /// Open a terminal's stream. The sink first receives a repaint of the

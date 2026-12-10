@@ -5,7 +5,10 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,18 +16,22 @@ use std::time::{Duration, Instant};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
+use tempest_companion::agents::Agents;
 use tempest_companion::auth::{Auth, Limits};
-use tempest_companion::hub::Hub;
+use tempest_companion::hub::{CoreAddress, Hub};
 use tempest_companion::listen::{self, Open, Serving};
 use tempest_companion::net::{Network, Target};
+use tempest_companion::once::Once;
 use tempest_companion::server::Companion;
 use tempest_companion::tls;
+use tempest_control::service::{Caller, Control};
 use tempest_core::companion::Files;
 use tempest_core::companion::store::{
     Decision, Offer, auth_message, base64_encode, pair_message, phone_id,
 };
 use tempest_core::companion::tls::{pinned_client, server_name};
 use tempest_core::config::Paths;
+use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -42,6 +49,74 @@ pub struct Daemon {
     _dir: Option<tempfile::TempDir>,
 }
 
+/// A scratch herdr-core with a data directory, a repository, and a
+/// stand-in for Claude.
+pub struct Scratch {
+    pub socket: PathBuf,
+    pub client: HcClient,
+    pub _core: ScratchCore,
+    pub dir: tempfile::TempDir,
+}
+
+impl Scratch {
+    pub fn start(agent_script: &str) -> Option<Scratch> {
+        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+        let dir = tempfile::Builder::new().prefix("tq").tempdir_in("/tmp").unwrap();
+        let session = dir.path().file_name().unwrap().to_string_lossy().replace('.', "");
+        let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
+        let socket = core.socket();
+        let client = core.connect().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let agent = dir.path().join("fake-agent");
+        std::fs::write(&agent, agent_script).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = serde_json::json!({ "claudePath": agent, "claudeArgs": [] });
+        std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+        let repo = dir.path().join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let done =
+                std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(done.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "first",
+        ]);
+        let scratch = Scratch { socket, client, _core: core, dir };
+        scratch.control().manager().add_repo(&scratch.repo()).unwrap();
+        Some(scratch)
+    }
+
+    pub fn repo(&self) -> String {
+        self.dir.path().join("app").canonicalize().unwrap().to_string_lossy().into_owned()
+    }
+
+    pub fn paths(&self) -> Paths {
+        Paths::new(self.dir.path().join("data"))
+    }
+
+    pub fn control(&self) -> Control {
+        let caller = Caller { cwd: self.repo(), ..Default::default() };
+        let client = HcClient::connect_socket(&self.socket).unwrap();
+        Control::new(client, self.paths(), caller)
+    }
+
+    pub fn address_of(&self, agent: &str) -> String {
+        let wanted = BTreeMap::from([(labels::TERMINAL.to_owned(), agent.to_owned())]);
+        self.client.list_all(&wanted).unwrap().remove(0).address
+    }
+}
+
 pub fn loopback(port: u16) -> Target {
     Target {
         address: format!("127.0.0.1:{port}").parse().unwrap(),
@@ -57,15 +132,30 @@ impl Daemon {
     pub fn start(limits: Limits) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::of(&Paths::new(dir.path()));
-        let mut daemon = Daemon::on(files, Hub::new(), limits, Duration::from_secs(15));
+        let core = CoreAddress { socket: dir.path().join("no.sock") };
+        let mut daemon = Daemon::on(files, Hub::new(), core, limits, Duration::from_secs(15));
         daemon._dir = Some(dir);
         daemon
     }
 
-    pub fn on(files: Files, hub: Arc<Hub>, limits: Limits, heartbeat: Duration) -> Daemon {
+    pub fn on(
+        files: Files,
+        hub: Arc<Hub>,
+        core: CoreAddress,
+        limits: Limits,
+        heartbeat: Duration,
+    ) -> Daemon {
         let identity = tls::load_or_make(&files).unwrap();
         let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), limits));
-        let companion = Arc::new(Companion { hub: hub.clone(), auth: auth.clone(), heartbeat });
+        // Its files are in the data directory's `companion` folder.
+        let paths = Paths::new(files.dir().parent().unwrap());
+        let companion = Arc::new(Companion {
+            hub: hub.clone(),
+            auth: auth.clone(),
+            agents: Agents::new(hub.clone(), core, paths),
+            asked: Once::default(),
+            heartbeat,
+        });
         let serving = Serving::new(companion, identity.config, tokio::runtime::Handle::current());
         let target = loopback(0);
         let open = listen::open(&serving, &target, std::slice::from_ref(&target)).unwrap();
@@ -160,6 +250,11 @@ impl Daemon {
 
     pub async fn post(&self, path: &str, body: &Value) -> (u16, Value) {
         self.request("POST", path, None, Some(body)).await
+    }
+
+    /// A post by a phone with a session.
+    pub async fn say(&self, path: &str, token: &str, body: Value) -> (u16, Value) {
+        self.request("POST", path, Some(token), Some(&body)).await
     }
 
     /// Pair `phone` with a fresh code, allowed on the Mac.

@@ -5,6 +5,7 @@
 //! like the app, `tempest` and `tempest-hook`, and works out what each
 //! agent is doing on this side, so that phones never read labels.
 
+pub mod agents;
 pub mod api;
 pub mod auth;
 pub mod bonjour;
@@ -12,6 +13,9 @@ pub mod hub;
 pub mod listen;
 pub mod model;
 pub mod net;
+pub mod once;
+pub mod program;
 pub mod schema;
+pub mod screen;
 pub mod server;
 pub mod tls;

@@ -1,6 +1,6 @@
 {
   "type": "snapshot",
-  "seq": 18,
+  "seq": 20,
   "epoch": "5e1f0c9a3b7d",
   "worktrees": [
     {
@@ -12,7 +12,8 @@
       "status": "idle",
       "dot": "idle",
       "host": null,
-      "hidden": false
+      "hidden": false,
+      "title": "Fix the login page"
     }
   ],
   "agents": [
@@ -31,7 +32,8 @@
       "createdAt": 1796000000000,
       "placement": "inTab",
       "exitCode": null,
-      "reportsStatus": true
+      "reportsStatus": true,
+      "turn": 2
     }
   ],
   "terminals": [

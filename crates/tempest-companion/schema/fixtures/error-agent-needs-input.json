@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "agent_needs_input",
+    "message": "This agent is waiting at a prompt, so the message was not typed"
+  }
+}

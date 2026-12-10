@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "epoch_changed",
+    "message": "The daemon has started again since; nothing was typed for this request"
+  }
+}

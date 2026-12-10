@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "agent_not_running",
+    "message": "This agent is not running"
+  }
+}

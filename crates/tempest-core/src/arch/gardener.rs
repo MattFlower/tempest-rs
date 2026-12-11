@@ -417,7 +417,8 @@ fn trunk(root: &Path) -> Result<String, String> {
 /// Why the Gardener cannot start when trunk has no policy: a policy written
 /// here is not committed and merged yet.
 pub const NO_POLICY_AT_TRUNK: &str = "Trunk has no .tempest/architecture.toml yet. \
-     Commit .tempest/ and merge it to trunk so the Gardener can work from it.";
+     Commit .tempest/ and merge it to trunk so the Gardener can work from it. \
+     If it is already merged, run git fetch.";
 
 /// Whether a checkout has a policy, looked for as the policy is read.
 fn has_policy(tree: &Path) -> bool {

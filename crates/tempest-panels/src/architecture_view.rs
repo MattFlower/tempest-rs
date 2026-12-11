@@ -1926,7 +1926,8 @@ impl ArchitectureView {
         if list.is_empty() {
             let why = if self.no_policy_at_trunk {
                 "The Gardener works from trunk, which has no policy yet. \
-                 Commit .tempest/ and merge it to trunk to see candidates here."
+                 Commit .tempest/ and merge it to trunk to see candidates here. \
+                 If it is already merged, run git fetch, then Re-scan."
             } else {
                 "Nothing to garden: no candidates outside cooldown."
             };

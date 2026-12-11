@@ -179,7 +179,8 @@ pub struct Measured {
 pub trait ArchBackend: Send + Sync + 'static {
     fn configured(&self, root: &Path) -> bool;
     fn health(&self, root: &Path) -> Result<HealthSummary, String>;
-    fn candidates(&self, root: &Path) -> Result<Vec<ArchCandidate>, String>;
+    /// The Gardener's queue, or None while trunk has no policy to work from.
+    fn candidates(&self, root: &Path) -> Result<Option<Vec<ArchCandidate>>, String>;
     fn propose(&self, root: &Path, refine: bool) -> Result<Proposal, String>;
     /// What `toml` would freeze, for the preview.
     fn measure(&self, root: &Path, toml: &str) -> Result<Measured, String>;
@@ -212,7 +213,7 @@ impl ArchBackend for CoreBackend {
     fn health(&self, root: &Path) -> Result<HealthSummary, String> {
         workbench::health(root, &self.paths).map(Into::into)
     }
-    fn candidates(&self, root: &Path) -> Result<Vec<ArchCandidate>, String> {
+    fn candidates(&self, root: &Path) -> Result<Option<Vec<ArchCandidate>>, String> {
         workbench::candidates(root, &self.paths)
     }
     fn propose(&self, root: &Path, refine: bool) -> Result<Proposal, String> {
@@ -430,6 +431,9 @@ pub struct ArchitectureView {
     configured: bool,
     health: Load<HealthSummary>,
     candidates: Load<Vec<ArchCandidate>>,
+    /// The last scan found no policy at trunk (one written here is not
+    /// committed and merged yet), so the Gardener has no queue.
+    no_policy_at_trunk: bool,
     busy: Option<Busy>,
     notice: Option<String>,
     error: Option<String>,
@@ -542,6 +546,7 @@ impl ArchitectureView {
             configured: false,
             health: Load::Loading,
             candidates: Load::Loading,
+            no_policy_at_trunk: false,
             busy: None,
             notice: None,
             error: None,
@@ -671,8 +676,10 @@ impl ArchitectureView {
                 cx.background_executor().spawn(async move { backend.candidates(&root) }).await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation == generation && view.scan_seq == seq {
+                    view.no_policy_at_trunk = matches!(candidates, Ok(None));
                     view.candidates = match candidates {
-                        Ok(mut c) => {
+                        Ok(None) => Load::Ready(Vec::new()),
+                        Ok(Some(mut c)) => {
                             c.retain(|c| {
                                 !view
                                     .dismissed
@@ -2113,12 +2120,20 @@ impl ArchitectureView {
             Load::Ready(list) => list,
         };
         if list.is_empty() {
+            let why = if self.no_policy_at_trunk {
+                "The Gardener works from trunk, which has no policy yet. \
+                 Commit .tempest/ and merge it to trunk to see candidates here. \
+                 If it is already merged, run git fetch, then Re-scan."
+            } else {
+                "Nothing to garden: no candidates outside cooldown."
+            };
             return c
                 .child(
                     div()
+                        .debug_selector(|| "arch-candidates-empty".to_owned())
                         .text_size(px(12.))
                         .text_color(theme::overlay())
-                        .child("Nothing to garden: no candidates outside cooldown."),
+                        .child(why),
                 )
                 .into_any_element();
         }

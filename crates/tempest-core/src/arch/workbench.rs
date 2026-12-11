@@ -116,9 +116,10 @@ pub fn tighten(root: &Path, paths: &Paths) -> Result<RatchetFile, String> {
 
 /// The ranked queue, scanned from trunk as the Gardener will scan it (even
 /// when `root` is a feature worktree), so dismissing or running a candidate
-/// acts on the code the row describes.
-pub fn candidates(root: &Path, paths: &Paths) -> Result<Vec<ArchCandidate>, String> {
-    gardener::queue(root, Some(&cache(paths)))
+/// acts on the code the row describes. None while trunk has no policy (one
+/// written here is not committed and merged yet), so there is no queue.
+pub fn candidates(root: &Path, paths: &Paths) -> Result<Option<Vec<ArchCandidate>>, String> {
+    gardener::queue_at_trunk(root, Some(&cache(paths)))
 }
 
 pub fn dismiss_candidate(root: &Path, candidate: &ArchCandidate) -> Result<(), String> {

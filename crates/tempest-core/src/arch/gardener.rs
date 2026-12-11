@@ -413,6 +413,17 @@ fn trunk(root: &Path) -> Result<String, String> {
     }
     Err("Repository has no trunk commit".into())
 }
+
+/// Why the Gardener cannot start when trunk has no policy: a policy written
+/// here is not committed and merged yet.
+pub const NO_POLICY_AT_TRUNK: &str = "Trunk has no .tempest/architecture.toml yet. \
+     Commit .tempest/ and merge it to trunk so the Gardener can work from it. \
+     If it is already merged, run git fetch.";
+
+/// Whether a checkout has a policy, looked for as the policy is read.
+fn has_policy(tree: &Path) -> bool {
+    tree.join(super::config::ARCHITECTURE).is_file()
+}
 struct Snapshot<'a> {
     repo: &'a Path,
     temp: tempfile::TempDir,
@@ -481,6 +492,9 @@ pub fn garden_with(
     let root = primary(&root)?;
     let snapshot = Snapshot::new(&root, &base)?;
     let source = snapshot.temp.path();
+    if !has_policy(source) {
+        return Err(NO_POLICY_AT_TRUNK.into());
+    }
     let common = PathBuf::from(
         super::git(&root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim(),
     );
@@ -971,11 +985,23 @@ pub fn trunk_policy(root: &Path) -> Result<ArchitectureConfig, String> {
 /// checkout of trunk with the primary checkout's cooldowns, so a candidate's
 /// identity and content hash are the ones a run and a dismissal use.
 pub fn queue(root: &Path, cache: Option<&Path>) -> Result<Vec<ArchCandidate>, String> {
+    queue_at_trunk(root, cache)?.ok_or_else(|| NO_POLICY_AT_TRUNK.into())
+}
+
+/// [`queue`], or None when trunk has no policy to scan with.
+pub fn queue_at_trunk(
+    root: &Path,
+    cache: Option<&Path>,
+) -> Result<Option<Vec<ArchCandidate>>, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let base = trunk(&root)?;
     let root = primary(&root)?;
     let snapshot = Snapshot::new(&root, &base)?;
+    if !has_policy(snapshot.temp.path()) {
+        return Ok(None);
+    }
     scan::scan_with_cooldowns(snapshot.temp.path(), cache, None, false, &CooldownFile::load(&root)?)
+        .map(Some)
 }
 
 /// Keep a candidate out of the queue: record it as dismissed in the primary

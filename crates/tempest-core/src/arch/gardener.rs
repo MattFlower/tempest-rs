@@ -419,14 +419,9 @@ fn trunk(root: &Path) -> Result<String, String> {
 pub const NO_POLICY_AT_TRUNK: &str = "Trunk has no .tempest/architecture.toml yet. \
      Commit .tempest/ and merge it to trunk so the Gardener can work from it.";
 
-fn has_policy(root: &Path, rev: &str) -> bool {
-    super::git(root, &["cat-file", "-e", &format!("{rev}:{}", super::config::ARCHITECTURE)]).is_ok()
-}
-
-/// Whether trunk has a policy for the Gardener to work from.
-pub fn policy_at_trunk(root: &Path) -> Result<bool, String> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    Ok(has_policy(&root, &trunk(&root)?))
+/// Whether a checkout has a policy, looked for as the policy is read.
+fn has_policy(tree: &Path) -> bool {
+    tree.join(super::config::ARCHITECTURE).is_file()
 }
 struct Snapshot<'a> {
     repo: &'a Path,
@@ -493,12 +488,12 @@ pub fn garden_with(
     progress(GardenStage::Scanning);
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let base = trunk(&root)?;
-    if !has_policy(&root, &base) {
-        return Err(NO_POLICY_AT_TRUNK.into());
-    }
     let root = primary(&root)?;
     let snapshot = Snapshot::new(&root, &base)?;
     let source = snapshot.temp.path();
+    if !has_policy(source) {
+        return Err(NO_POLICY_AT_TRUNK.into());
+    }
     let common = PathBuf::from(
         super::git(&root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim(),
     );
@@ -989,14 +984,23 @@ pub fn trunk_policy(root: &Path) -> Result<ArchitectureConfig, String> {
 /// checkout of trunk with the primary checkout's cooldowns, so a candidate's
 /// identity and content hash are the ones a run and a dismissal use.
 pub fn queue(root: &Path, cache: Option<&Path>) -> Result<Vec<ArchCandidate>, String> {
+    queue_at_trunk(root, cache)?.ok_or_else(|| NO_POLICY_AT_TRUNK.into())
+}
+
+/// [`queue`], or None when trunk has no policy to scan with.
+pub fn queue_at_trunk(
+    root: &Path,
+    cache: Option<&Path>,
+) -> Result<Option<Vec<ArchCandidate>>, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let base = trunk(&root)?;
-    if !has_policy(&root, &base) {
-        return Err(NO_POLICY_AT_TRUNK.into());
-    }
     let root = primary(&root)?;
     let snapshot = Snapshot::new(&root, &base)?;
+    if !has_policy(snapshot.temp.path()) {
+        return Ok(None);
+    }
     scan::scan_with_cooldowns(snapshot.temp.path(), cache, None, false, &CooldownFile::load(&root)?)
+        .map(Some)
 }
 
 /// Keep a candidate out of the queue: record it as dismissed in the primary

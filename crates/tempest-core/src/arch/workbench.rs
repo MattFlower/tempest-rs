@@ -119,10 +119,7 @@ pub fn tighten(root: &Path, paths: &Paths) -> Result<RatchetFile, String> {
 /// acts on the code the row describes. None while trunk has no policy (one
 /// written here is not committed and merged yet), so there is no queue.
 pub fn candidates(root: &Path, paths: &Paths) -> Result<Option<Vec<ArchCandidate>>, String> {
-    if !gardener::policy_at_trunk(root)? {
-        return Ok(None);
-    }
-    gardener::queue(root, Some(&cache(paths))).map(Some)
+    gardener::queue_at_trunk(root, Some(&cache(paths)))
 }
 
 pub fn dismiss_candidate(root: &Path, candidate: &ArchCandidate) -> Result<(), String> {

@@ -665,11 +665,9 @@ fn a_policy_not_yet_at_trunk_gives_no_queue() {
     git(&repo, &["commit", "-qm", "no policy at trunk"]);
     fs::write(repo.join(".tempest/architecture.toml"), text).unwrap();
     let paths = Paths::new(tmp.path().join("state"));
-    assert!(!policy_at_trunk(&repo).unwrap());
     assert_eq!(queue(&repo, None).unwrap_err(), NO_POLICY_AT_TRUNK);
     assert!(tempest_core::arch::workbench::candidates(&repo, &paths).unwrap().is_none());
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "policy"]);
-    assert!(policy_at_trunk(&repo).unwrap());
     assert!(tempest_core::arch::workbench::candidates(&repo, &paths).unwrap().is_some());
 }

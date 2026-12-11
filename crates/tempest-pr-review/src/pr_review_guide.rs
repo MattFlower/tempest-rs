@@ -85,53 +85,7 @@ pub type AnswerQuiz = Rc<dyn Fn(String, usize, &mut Window, &mut App)>;
 /// Something was asked of one critique finding.
 pub type CritiqueAction = Rc<dyn Fn(CritiqueFinding, &mut Window, &mut App)>;
 
-/// Inline zoom mode for the orientation brief's Mermaid diagram.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DiagramZoom {
-    /// Fit inside the card's width and viewport height.
-    Fit,
-    /// Explicit scale factor relative to the diagram's natural logical size (`1.0` = 100%).
-    Scale(f32),
-}
-
-impl Default for DiagramZoom {
-    fn default() -> Self {
-        Self::Scale(1.)
-    }
-}
-
-impl DiagramZoom {
-    pub const STEPS: &'static [f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
-    pub const MIN_SCALE: f32 = 0.25;
-    pub const MAX_SCALE: f32 = 3.0;
-
-    /// Next larger zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
-    /// so zooming in from Fit always enlarges what is currently on screen.
-    pub fn step_in_from(self, fitted_scale: Option<f32>) -> Option<Self> {
-        let current = match self {
-            Self::Scale(s) => s,
-            Self::Fit => fitted_scale.unwrap_or(1.0),
-        };
-        Self::STEPS.iter().copied().find(|&step| step > current + 0.01).map(Self::Scale)
-    }
-
-    /// Next smaller zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
-    /// so zooming out from Fit never enlarges a fitted diagram.
-    pub fn step_out_from(self, fitted_scale: Option<f32>) -> Option<Self> {
-        let current = match self {
-            Self::Scale(s) => s,
-            Self::Fit => fitted_scale?,
-        };
-        Self::STEPS.iter().rev().copied().find(|&step| step < current - 0.01).map(Self::Scale)
-    }
-
-    pub fn label(self) -> String {
-        match self {
-            Self::Fit => "Fit".to_owned(),
-            Self::Scale(s) => format!("{}%", (s * 100.).round() as u32),
-        }
-    }
-}
+pub use tempest_ui::mermaid_render::DiagramZoom;
 
 /// Minimum and maximum inline viewport heights (excluding padding) for compact
 /// and expanded states. Generous defaults keep diagrams legible from the start.

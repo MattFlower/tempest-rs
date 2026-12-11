@@ -263,6 +263,72 @@ fn bootstrapping_writes_nothing_until_the_owner_confirms(cx: &mut TestAppContext
     assert!(fake.calls().contains(&"health".to_owned()));
 }
 
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
+    cx.simulate_click(at, gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn canvas_size(cx: &mut VisualTestContext) -> (f32, f32) {
+    let b = cx.debug_bounds("arch-diagram-canvas").expect("the graph is drawn");
+    (f32::from(b.size.width), f32::from(b.size.height))
+}
+
+#[gpui_kit::test]
+fn the_dependency_graph_zooms_and_pops_out(cx: &mut TestAppContext) {
+    let fake = Arc::new(Fake::default());
+    let (view, cx, events) = open(fake.clone(), "/repo/graph", cx);
+    view.update(cx, |v, cx| v.bootstrap(false, cx));
+    cx.run_until_parked();
+    // A proposal without a graph offers neither zoom nor Pop Out.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("arch-diagram-pop-out").is_none());
+    assert!(cx.debug_bounds("arch-diagram-zoom-in").is_none());
+
+    // A graph wider than the column starts at its own size, not squeezed.
+    view.update(cx, |v, cx| {
+        let Page::Proposal(page) = &mut v.page else { panic!("no proposal") };
+        page.proposal.mermaid = Some("flowchart LR\n  core --> ui".into());
+        v.diagram =
+            Diagram::Ready { image: tempest_ui::assets::app_icon(), width: 1400., height: 320. };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (w, h) = canvas_size(cx);
+    assert!((w - 1400.).abs() < 2. && (h - 320.).abs() < 2., "{w}x{h}");
+
+    click(cx, "arch-diagram-zoom-in");
+    view.read_with(cx, |v, _| assert_eq!(v.diagram_zoom(), DiagramZoom::Scale(1.25)));
+    let (w, _) = canvas_size(cx);
+    assert!((w - 1750.).abs() < 2., "{w}");
+
+    click(cx, "arch-diagram-zoom-out");
+    click(cx, "arch-diagram-zoom-out");
+    view.read_with(cx, |v, _| assert_eq!(v.diagram_zoom(), DiagramZoom::Scale(0.75)));
+
+    // Fit shows it whole in the box; the percentage puts it back at 100%.
+    click(cx, "arch-diagram-zoom-fit");
+    view.read_with(cx, |v, _| assert_eq!(v.diagram_zoom(), DiagramZoom::Fit));
+    let frame = cx.debug_bounds("arch-diagram").expect("the box is drawn");
+    let (w, _) = canvas_size(cx);
+    assert!(w <= f32::from(frame.size.width), "{w} fits {:?}", frame.size);
+    click(cx, "arch-diagram-zoom-reset");
+    view.read_with(cx, |v, _| assert_eq!(v.diagram_zoom(), DiagramZoom::Scale(1.)));
+
+    // The smallest step is as far as it goes.
+    view.update(cx, |v, cx| v.set_diagram_zoom(DiagramZoom::Scale(0.01), cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.diagram_zoom(), DiagramZoom::Scale(DiagramZoom::MIN_SCALE))
+    });
+
+    click(cx, "arch-diagram-pop-out");
+    assert!(events.lock().contains(&ArchitectureViewEvent::PopOutDiagram {
+        title: "graph dependency graph".into(),
+        mermaid: "flowchart LR\n  core --> ui".into(),
+    }));
+}
+
 #[gpui_kit::test]
 fn a_discarded_proposal_changes_nothing(cx: &mut TestAppContext) {
     let fake = Arc::new(Fake::default());

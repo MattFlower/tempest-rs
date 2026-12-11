@@ -16,7 +16,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{Disableable, Icon, Sizable};
+use gpui_kit::component::{Disableable, Icon, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, EventEmitter, Hsla, ObjectFit, ScrollHandle, SharedString, Task, Window,
@@ -33,8 +33,14 @@ use tempest_core::arch::workbench;
 use tempest_core::change_review::page::{asked_about, serious_if_left, written_at};
 use tempest_core::change_review::{Finding, Harm};
 use tempest_core::config::Paths;
-use tempest_ui::mermaid_render::render_mermaid_inline;
+use tempest_ui::mermaid_render::{DiagramZoom, render_mermaid_inline};
 use tempest_ui::theme;
+
+/// The dependency graph's box: how tall it may grow before it scrolls, and
+/// the padding around the graph inside it.
+const DIAGRAM_MIN_H: f32 = 160.;
+const DIAGRAM_MAX_H: f32 = 560.;
+const DIAGRAM_PADDING: f32 = 24.;
 
 const POLL_RUNNING: Duration = Duration::from_millis(700);
 /// How long the policy editor must be still before its preview is measured.
@@ -58,6 +64,12 @@ pub enum ArchitectureViewEvent {
     SurvivorFinished {
         tree: String,
         outcome: Result<String, String>,
+    },
+    /// Show the dependency graph in a window of its own, where it can be
+    /// zoomed and panned: `title`, Mermaid source.
+    PopOutDiagram {
+        title: String,
+        mermaid: String,
     },
     Close,
 }
@@ -424,6 +436,8 @@ pub struct ArchitectureView {
     editor: gpui_kit::Entity<TextareaState>,
     diagram: Diagram,
     diagram_task: Option<Task<()>>,
+    diagram_zoom: DiagramZoom,
+    diagram_scroll: ScrollHandle,
     /// Text for the editor, set at the next paint (that has a window).
     pending_text: Option<String>,
     /// Bumped whenever the root or page changes, so stale loads are dropped.
@@ -534,6 +548,8 @@ impl ArchitectureView {
             editor,
             diagram: Diagram::None,
             diagram_task: None,
+            diagram_zoom: DiagramZoom::default(),
+            diagram_scroll: ScrollHandle::new(),
             pending_text: None,
             generation: 0,
             scan_seq: 0,
@@ -1454,7 +1470,7 @@ impl ArchitectureView {
                     .child(format!("Could not measure the edited policy: {e}")),
             );
         }
-        left = left.child(section_title("DEPENDENCY GRAPH")).child(self.render_diagram_box());
+        left = left.child(self.render_diagram_header(cx)).child(self.render_diagram_box());
         left = left.child(section_title("MODULES"));
         match &page.modules {
             Ok(modules) => {
@@ -1499,6 +1515,138 @@ impl ArchitectureView {
             .into_any_element()
     }
 
+    /// The dependency graph's heading and its zoom and pop-out controls.
+    fn render_diagram_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(section_title("DEPENDENCY GRAPH"))
+            .child(div().flex_1());
+        if matches!(self.diagram, Diagram::Ready { .. }) {
+            let fitted = self.fitted_scale();
+            let next_out = self.diagram_zoom.step_out_from(fitted);
+            let next_in = self.diagram_zoom.step_in_from(fitted);
+            let is_fit = self.diagram_zoom == DiagramZoom::Fit;
+            row = row
+                .child(
+                    Button::new("arch-diagram-zoom-out")
+                        .debug_selector(|| "arch-diagram-zoom-out".to_owned())
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ZoomOut)
+                        .tooltip("Zoom out")
+                        .disabled(next_out.is_none())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(zoom) = next_out {
+                                this.set_diagram_zoom(zoom, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("arch-diagram-zoom-reset")
+                        .debug_selector(|| "arch-diagram-zoom-reset".to_owned())
+                        .ghost()
+                        .xsmall()
+                        .label(self.diagram_zoom.label())
+                        .tooltip("Show at 100%")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_diagram_zoom(DiagramZoom::Scale(1.), cx)
+                        })),
+                )
+                .child(
+                    Button::new("arch-diagram-zoom-in")
+                        .debug_selector(|| "arch-diagram-zoom-in".to_owned())
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ZoomIn)
+                        .tooltip("Zoom in")
+                        .disabled(next_in.is_none())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(zoom) = next_in {
+                                this.set_diagram_zoom(zoom, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("arch-diagram-zoom-fit")
+                        .debug_selector(|| "arch-diagram-zoom-fit".to_owned())
+                        .ghost()
+                        .xsmall()
+                        .label("Fit")
+                        .selected(is_fit)
+                        .tooltip(if is_fit { "Show at 100%" } else { "Fit the graph in the box" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next =
+                                if is_fit { DiagramZoom::Scale(1.) } else { DiagramZoom::Fit };
+                            this.set_diagram_zoom(next, cx)
+                        })),
+                );
+        }
+        if self.diagram_source().is_some() {
+            row = row.child(
+                Button::new("arch-diagram-pop-out")
+                    .debug_selector(|| "arch-diagram-pop-out".to_owned())
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .label("Pop Out")
+                    .tooltip("Open the graph in a window of its own")
+                    .on_click(cx.listener(|this, _, _, cx| this.pop_out_diagram(cx))),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// The scale Fit shows the graph at, once the box has been laid out.
+    fn fitted_scale(&self) -> Option<f32> {
+        let Diagram::Ready { width, height, .. } = &self.diagram else { return None };
+        if self.diagram_zoom != DiagramZoom::Fit {
+            return None;
+        }
+        let bounds = self.diagram_scroll.bounds();
+        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        (bw > 1. && bh > 1. && *width > 0. && *height > 0.).then(|| {
+            let avail_w = (bw - DIAGRAM_PADDING).max(1.);
+            let avail_h = (bh - DIAGRAM_PADDING).max(1.);
+            (avail_w / width).min(avail_h / height).min(1.)
+        })
+    }
+
+    pub fn diagram_zoom(&self) -> DiagramZoom {
+        self.diagram_zoom
+    }
+
+    pub fn set_diagram_zoom(&mut self, zoom: DiagramZoom, cx: &mut Context<Self>) {
+        let zoom = match zoom {
+            DiagramZoom::Scale(s) => {
+                DiagramZoom::Scale(s.clamp(DiagramZoom::MIN_SCALE, DiagramZoom::MAX_SCALE))
+            }
+            DiagramZoom::Fit => DiagramZoom::Fit,
+        };
+        if zoom != self.diagram_zoom {
+            self.diagram_zoom = zoom;
+            cx.notify();
+        }
+    }
+
+    /// The Mermaid source of the graph the proposal shows.
+    fn diagram_source(&self) -> Option<&str> {
+        match &self.page {
+            Page::Proposal(page) => page.proposal.mermaid.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Ask for the dependency graph in a window of its own.
+    pub fn pop_out_diagram(&mut self, cx: &mut Context<Self>) {
+        let Some(mermaid) = self.diagram_source() else { return };
+        let mermaid = mermaid.to_owned();
+        let title = format!("{} dependency graph", short_name(&self.root));
+        cx.emit(ArchitectureViewEvent::PopOutDiagram { title, mermaid });
+    }
+
     fn render_diagram_box(&self) -> AnyElement {
         let frame = div()
             .id("arch-diagram")
@@ -1507,22 +1655,61 @@ impl ArchitectureView {
             .border_1()
             .border_color(theme::surface0())
             .bg(theme::crust())
-            .p_2()
-            .overflow_x_scroll()
             .text_size(px(11.))
             .text_color(theme::overlay());
-        match &self.diagram {
-            Diagram::None => frame.child("No diagram.").into_any_element(),
-            Diagram::Loading => frame.child("Drawing the module graph…").into_any_element(),
-            Diagram::Failed(e) => frame.child(format!("Could not draw it: {e}")).into_any_element(),
-            Diagram::Ready { image, width, height } => {
-                let scale = (640. / width.max(1.)).min(1.);
+        let Diagram::Ready { image, width, height } = &self.diagram else {
+            let frame = frame.p_2();
+            return match &self.diagram {
+                Diagram::Loading => frame.child("Drawing the module graph…"),
+                Diagram::Failed(e) => frame.child(format!("Could not draw it: {e}")),
+                _ => frame.child("No diagram."),
+            }
+            .into_any_element();
+        };
+        let (width, height) = (width.max(1.), height.max(1.));
+        match self.diagram_zoom {
+            DiagramZoom::Fit => frame
+                .h(px(DIAGRAM_MAX_H + DIAGRAM_PADDING))
+                .p_3()
+                .overflow_hidden()
+                .track_scroll(&self.diagram_scroll)
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("arch-diagram-canvas")
+                        .debug_selector(|| "arch-diagram-canvas".to_owned())
+                        .size_full()
+                        .max_w(px(width))
+                        .child(img(image.clone()).object_fit(ObjectFit::Contain).size_full()),
+                )
+                .into_any_element(),
+            DiagramZoom::Scale(scale) => {
+                let (w, h) = (width * scale, height * scale);
+                let viewport_h = h.clamp(DIAGRAM_MIN_H, DIAGRAM_MAX_H);
                 frame
+                    .h(px(viewport_h + DIAGRAM_PADDING))
+                    .overflow_scroll()
+                    .track_scroll(&self.diagram_scroll)
                     .child(
-                        img(image.clone())
-                            .object_fit(ObjectFit::Contain)
-                            .w(px(width * scale))
-                            .h(px(height * scale)),
+                        div()
+                            .w(px(w + DIAGRAM_PADDING))
+                            .min_w_full()
+                            .h(px(h + DIAGRAM_PADDING))
+                            .min_h_full()
+                            .p_3()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("arch-diagram-canvas")
+                                    .debug_selector(|| "arch-diagram-canvas".to_owned())
+                                    .flex_none()
+                                    .w(px(w))
+                                    .h(px(h))
+                                    .child(img(image.clone()).w(px(w)).h(px(h))),
+                            ),
                     )
                     .into_any_element()
             }

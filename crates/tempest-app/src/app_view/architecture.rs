@@ -12,6 +12,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, SharedString, Window, div, px};
 use tempest_core::arch::config::GardenerConfig;
 use tempest_core::arch::gardener::is_gardener_worktree;
+use tempest_core::pane::PaneTab;
+use tempest_core::types::PaneTabKind;
 use tempest_core::worktree::Worktree;
 
 use super::AppView;
@@ -60,7 +62,11 @@ impl AppView {
         }
     }
 
-    fn open_architecture_for_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_architecture_for_selected(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(selected) = self.selected.clone() else {
             self.notice = Some("Choose a worktree to see its architecture.".to_owned());
             cx.notify();
@@ -232,6 +238,14 @@ impl AppView {
                             cx.notify();
                         }
                     }
+                    ArchitectureViewEvent::PopOutDiagram { title, mermaid } => {
+                        this.pop_out_architecture_diagram(
+                            title.clone(),
+                            mermaid.clone(),
+                            window,
+                            cx,
+                        );
+                    }
                     ArchitectureViewEvent::Close => this.close_architecture(window, cx),
                 }
             },
@@ -240,6 +254,57 @@ impl AppView {
         self.architecture = Some(view);
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Show the dependency graph as a page (zoom and pan included) in a
+    /// browser tab of a window of its own. The page is written off the main
+    /// thread. Where the tab cannot have a window of its own (it would be
+    /// the worktree's only tab), it stays here and Architecture closes so
+    /// it can be seen.
+    pub(super) fn pop_out_architecture_diagram(
+        &mut self,
+        title: String,
+        mermaid: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.core.read(cx).paths.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::pr_review_view::write_mermaid_page(&paths, &title, &mermaid)
+                        .map(|url| (url, title))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (url, title) = match written {
+                    Ok(page) => page,
+                    Err(e) => {
+                        this.notice = Some(e);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let Some(pane_id) = this.current_pane(cx).map(|pane| pane.id.clone()) else {
+                    cx.open_url(&url);
+                    return;
+                };
+                let mut tab = PaneTab::new(PaneTabKind::Browser, &title);
+                tab.browser_url = Some(url);
+                let tab_id = tab.id.clone();
+                this.add_tab(&pane_id, tab, window, cx);
+                let win_id = this.window_id.clone();
+                let moved = this.core.update(cx, |core, cx| {
+                    core.move_tab_to_new_window(&win_id, &pane_id, &tab_id, None, cx)
+                });
+                if !moved {
+                    this.close_architecture(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_architecture(&mut self, window: &mut Window, cx: &mut Context<Self>) {

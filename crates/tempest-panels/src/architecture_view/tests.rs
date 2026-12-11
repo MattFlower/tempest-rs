@@ -37,6 +37,8 @@ struct Fake {
     configured: Mutex<bool>,
     calls: Mutex<Vec<String>>,
     candidates: Mutex<Vec<ArchCandidate>>,
+    /// Trunk has no policy yet: the policy is only in this checkout.
+    no_policy_at_trunk: Mutex<bool>,
     survivors: Mutex<Vec<SurvivorSummary>>,
     fail_finish: bool,
     /// Scans still list a dismissed candidate (they read the cooldown first).
@@ -78,9 +80,12 @@ impl ArchBackend for Fake {
             hotspot_window_days: 30,
         })
     }
-    fn candidates(&self, _: &Path) -> Result<Vec<ArchCandidate>, String> {
+    fn candidates(&self, _: &Path) -> Result<Option<Vec<ArchCandidate>>, String> {
         self.log("candidates".into());
-        Ok(self.candidates.lock().clone())
+        if *self.no_policy_at_trunk.lock() {
+            return Ok(None);
+        }
+        Ok(Some(self.candidates.lock().clone()))
     }
     fn propose(&self, _: &Path, refine: bool) -> Result<Proposal, String> {
         self.log(format!("propose refine={refine}"));
@@ -322,6 +327,30 @@ fn a_scan_that_read_the_cooldown_first_does_not_bring_a_dismissal_back(cx: &mut 
     view.update(cx, |v, cx| v.refresh(cx));
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(matches!(&v.candidates, Load::Ready(c) if c.len() == 2)));
+}
+
+#[gpui_kit::test]
+fn a_policy_not_yet_at_trunk_explains_the_empty_queue(cx: &mut TestAppContext) {
+    let fake = Arc::new(Fake::default());
+    *fake.configured.lock() = true;
+    *fake.no_policy_at_trunk.lock() = true;
+    let (view, cx, _) = open(fake.clone(), "/repo/untracked", cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.page_name(), "dashboard");
+        assert!(v.no_policy_at_trunk);
+        assert!(matches!(&v.candidates, Load::Ready(c) if c.is_empty()));
+    });
+    assert!(cx.debug_bounds("arch-candidates-empty").is_some());
+    // Once the policy is merged, a re-scan lists the queue.
+    *fake.no_policy_at_trunk.lock() = false;
+    *fake.candidates.lock() = vec![candidate("c1", "core/old.ts")];
+    let rescan = cx.debug_bounds("arch-rescan").expect("Re-scan is drawn");
+    cx.simulate_click(rescan.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(!v.no_policy_at_trunk);
+        assert!(matches!(&v.candidates, Load::Ready(c) if c.len() == 1));
+    });
 }
 
 #[gpui_kit::test]

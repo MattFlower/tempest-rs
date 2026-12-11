@@ -413,6 +413,21 @@ fn trunk(root: &Path) -> Result<String, String> {
     }
     Err("Repository has no trunk commit".into())
 }
+
+/// Why the Gardener cannot start when trunk has no policy: a policy written
+/// here is not committed and merged yet.
+pub const NO_POLICY_AT_TRUNK: &str = "Trunk has no .tempest/architecture.toml yet. \
+     Commit .tempest/ and merge it to trunk so the Gardener can work from it.";
+
+fn has_policy(root: &Path, rev: &str) -> bool {
+    super::git(root, &["cat-file", "-e", &format!("{rev}:{}", super::config::ARCHITECTURE)]).is_ok()
+}
+
+/// Whether trunk has a policy for the Gardener to work from.
+pub fn policy_at_trunk(root: &Path) -> Result<bool, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    Ok(has_policy(&root, &trunk(&root)?))
+}
 struct Snapshot<'a> {
     repo: &'a Path,
     temp: tempfile::TempDir,
@@ -478,6 +493,9 @@ pub fn garden_with(
     progress(GardenStage::Scanning);
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let base = trunk(&root)?;
+    if !has_policy(&root, &base) {
+        return Err(NO_POLICY_AT_TRUNK.into());
+    }
     let root = primary(&root)?;
     let snapshot = Snapshot::new(&root, &base)?;
     let source = snapshot.temp.path();
@@ -973,6 +991,9 @@ pub fn trunk_policy(root: &Path) -> Result<ArchitectureConfig, String> {
 pub fn queue(root: &Path, cache: Option<&Path>) -> Result<Vec<ArchCandidate>, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let base = trunk(&root)?;
+    if !has_policy(&root, &base) {
+        return Err(NO_POLICY_AT_TRUNK.into());
+    }
     let root = primary(&root)?;
     let snapshot = Snapshot::new(&root, &base)?;
     scan::scan_with_cooldowns(snapshot.temp.path(), cache, None, false, &CooldownFile::load(&root)?)

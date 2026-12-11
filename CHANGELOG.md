@@ -13,6 +13,14 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.46.0] - 2026-12-10
+
+### Added
+
+- **Phones can read and answer agents.** The phone connection (Settings → Phone) now lets a paired phone read an agent's screen and history, send it a message, press keys to answer its prompts and interrupt it. It never types into a shell: only a running agent can be answered. Looking at a finished agent on a phone clears its blue dot in Tempest too. A phone app that can do this will follow.
+- **Click a worktree's ticket in the sidebar to open it.** The Linear ticket or GitHub issue shown under a worktree's name is now a link: click it to open the issue in a Tempest browser tab, or ⌘-click to open it in your default browser.
+- **Claude Cloud sessions now sit in the sidebar with your worktrees.** New Worktree has a **Claude Cloud** tab: say what Claude should do, and Tempest starts a cloud session on the repository's GitHub remote and lists it under that repository. Click it to work with the running session in a Claude tab, beside your local worktrees. A dot shows when it is working, needs you or has finished, and you are notified as for any other agent. Right-click it to rename it, show its transcript, open it on claude.ai, teleport it to your Mac, or archive it. To list a session you started elsewhere, choose **Show in Sidebar** in Claude Cloud Sessions.
+
 ## [0.45.0] - 2026-12-10
 
 ### Added

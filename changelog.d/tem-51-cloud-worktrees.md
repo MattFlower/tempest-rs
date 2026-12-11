@@ -1,3 +1,0 @@
-### Added
-
-- **Claude Cloud sessions now sit in the sidebar with your worktrees.** New Worktree has a **Claude Cloud** tab: say what Claude should do, and Tempest starts a cloud session on the repository's GitHub remote and lists it under that repository. Click it to work with the running session in a Claude tab, beside your local worktrees. A dot shows when it is working, needs you or has finished, and you are notified as for any other agent. Right-click it to rename it, show its transcript, open it on claude.ai, teleport it to your Mac, or archive it. To list a session you started elsewhere, choose **Show in Sidebar** in Claude Cloud Sessions.

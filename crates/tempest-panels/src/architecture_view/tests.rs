@@ -322,6 +322,43 @@ fn the_dependency_graph_zooms_and_pops_out(cx: &mut TestAppContext) {
         assert_eq!(v.diagram_zoom(), DiagramZoom::Scale(DiagramZoom::MIN_SCALE))
     });
 
+    view.update(cx, |v, cx| v.set_diagram_zoom(DiagramZoom::Scale(f32::NAN), cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.diagram_zoom(), DiagramZoom::Scale(DiagramZoom::MIN_SCALE))
+    });
+
+    // A wheel over a graph with nothing below it pans sideways.
+    view.update(cx, |v, cx| v.set_diagram_zoom(DiagramZoom::Scale(3.), cx));
+    view.update(cx, |v, cx| {
+        v.diagram =
+            Diagram::Ready { image: tempest_ui::assets::app_icon(), width: 1400., height: 100. };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let at = cx.debug_bounds("arch-diagram").expect("the box is drawn").center();
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: at,
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.diagram_scroll.offset().x < px(0.)));
+
+    // Fit from a small scale knows its own size at once, before it is laid out.
+    view.update(cx, |v, cx| {
+        v.diagram =
+            Diagram::Ready { image: tempest_ui::assets::app_icon(), width: 200., height: 600. };
+        v.set_diagram_zoom(DiagramZoom::Scale(0.25), cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.set_diagram_zoom(DiagramZoom::Fit, cx);
+        let fitted = v.fitted_scale().unwrap();
+        assert!((fitted - 560. / 600.).abs() < 0.01, "{fitted}");
+    });
+    cx.run_until_parked();
+
     click(cx, "arch-diagram-pop-out");
     assert!(events.lock().contains(&ArchitectureViewEvent::PopOutDiagram {
         title: "graph dependency graph".into(),

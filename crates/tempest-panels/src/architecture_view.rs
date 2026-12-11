@@ -1605,12 +1605,12 @@ impl ArchitectureView {
         if self.diagram_zoom != DiagramZoom::Fit {
             return None;
         }
-        let bounds = self.diagram_scroll.bounds();
-        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        (bw > 1. && bh > 1. && *width > 0. && *height > 0.).then(|| {
+        // Fit's box has a fixed height. Only its width is taken from the last
+        // layout: that is the same in every mode, where the height is not.
+        let bw = f32::from(self.diagram_scroll.bounds().size.width);
+        (bw > 1. && *width > 0. && *height > 0.).then(|| {
             let avail_w = (bw - DIAGRAM_PADDING).max(1.);
-            let avail_h = (bh - DIAGRAM_PADDING).max(1.);
-            (avail_w / width).min(avail_h / height).min(1.)
+            (avail_w / width).min(DIAGRAM_MAX_H / height).min(1.)
         })
     }
 
@@ -1620,6 +1620,7 @@ impl ArchitectureView {
 
     pub fn set_diagram_zoom(&mut self, zoom: DiagramZoom, cx: &mut Context<Self>) {
         let zoom = match zoom {
+            DiagramZoom::Scale(s) if s.is_nan() => return,
             DiagramZoom::Scale(s) => {
                 DiagramZoom::Scale(s.clamp(DiagramZoom::MIN_SCALE, DiagramZoom::MAX_SCALE))
             }
@@ -1689,7 +1690,15 @@ impl ArchitectureView {
                 let viewport_h = h.clamp(DIAGRAM_MIN_H, DIAGRAM_MAX_H);
                 frame
                     .h(px(viewport_h + DIAGRAM_PADDING))
-                    .overflow_scroll()
+                    // With nothing to scroll vertically, a mouse wheel pans
+                    // sideways, which GPUI does for a horizontal box only.
+                    .map(|el| {
+                        if h > viewport_h {
+                            el.overflow_scroll()
+                        } else {
+                            el.overflow_x_scroll().overflow_y_hidden()
+                        }
+                    })
                     .track_scroll(&self.diagram_scroll)
                     .child(
                         div()

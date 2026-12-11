@@ -13,6 +13,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.46.1] - 2026-12-11
+
+### Fixed
+
+- **Architecture's dependency graph can now be read.** It used to be shrunk to fit a narrow column, leaving the module names too small to make out. It now starts at full size and scrolls, with zoom out, zoom in, 100% and Fit buttons above it. Pop Out opens the graph in a window of its own, where it can be zoomed and panned with the mouse or keyboard.
+- The Architecture view's Hotspot Candidates no longer shows the error ".tempest/architecture.toml: No such file or directory" after you write a policy that is not yet on trunk. It now explains that the Gardener works from trunk and asks you to commit `.tempest/` and merge it, or to fetch if it is already merged. `tempest arch garden` says the same instead of the file error.
+
 ## [0.46.0] - 2026-12-10
 
 ### Added

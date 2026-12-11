@@ -2454,3 +2454,24 @@ fn overview_and_guide_tabs_are_separated_and_guide_scrolls(cx: &mut TestAppConte
     assert!(cx.debug_bounds("review-guide").is_none());
     assert!(cx.debug_bounds("guide-brief").is_none());
 }
+
+#[test]
+fn diagram_pages_are_private_and_open_from_any_folder() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("tempest#dev 100%");
+    let paths = Paths::new(&root);
+    // A folder an earlier version made is closed to others too.
+    std::fs::create_dir_all(paths.mermaid_diagrams_dir()).unwrap();
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = paths.mermaid_diagrams_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let url = super::write_mermaid_page(&paths, "Graph", "flowchart LR").unwrap();
+    assert!(!url.contains('#'), "{url}");
+    let page = tempest_core::url_utils::file_url_to_path(&url).unwrap();
+    assert_eq!(page.parent(), Some(dir.as_path()));
+    assert!(std::fs::read_to_string(&page).unwrap().contains("flowchart LR"));
+    assert_eq!((mode(&dir), mode(&page)), (0o700, 0o600));
+}

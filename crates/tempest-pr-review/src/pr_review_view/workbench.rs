@@ -3086,13 +3086,20 @@ fn short_oid(oid: &str) -> &str {
     oid.get(..7).unwrap_or(oid)
 }
 
-/// Write a diagram's page to the data folder and return its address.
+/// Write a diagram's page to the data folder, readable only by this user (it
+/// can describe a private repository), and return its address.
 pub fn write_mermaid_page(paths: &Paths, title: &str, diagram: &str) -> Result<String, String> {
     let html = tempest_core::markdown::build_mermaid_html(diagram, title);
-    let path = paths.mermaid_diagrams_dir().join(format!("review-{}.html", uuid::Uuid::new_v4()));
-    tempest_core::config::write_atomic(&path, html.as_bytes())
-        .map_err(|e| format!("Could not write the diagram: {e}"))?;
-    Ok(format!("file://{}", path.display()))
+    let dir = paths.mermaid_diagrams_dir();
+    let dir_name = dir.file_name().and_then(|name| name.to_str()).unwrap_or("mermaid-diagrams");
+    let path = tempest_core::config::write_atomic_private_under(
+        paths.root(),
+        &[dir_name],
+        &format!("review-{}.html", uuid::Uuid::new_v4()),
+        html.as_bytes(),
+    )
+    .map_err(|e| format!("Could not write the diagram: {e}"))?;
+    Ok(tempest_core::url_utils::file_url(&path.to_string_lossy()))
 }
 
 #[cfg(test)]

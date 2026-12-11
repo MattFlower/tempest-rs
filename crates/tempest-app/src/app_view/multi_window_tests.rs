@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, VisualTestContext};
 use tempest_core::attention::Effect;
 use tempest_core::config::Paths;
-use tempest_core::pane::PaneTab;
+use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
 
@@ -1340,5 +1340,59 @@ fn closing_moved_tab_after_async_save_does_not_close_other_tab_in_detached_windo
             det_tree.find_pane_by_tab_id(&shell_tab_id).is_some(),
             "other tab in detached window must remain untouched"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn architecture_pops_its_dependency_graph_out_into_a_window_of_its_own(cx: &mut TestAppContext) {
+    let (scratch, view1, cx) = app_on_repo(cx);
+    let wt_a = scratch.worktree.clone();
+    let wt_b = add_second_worktree(&scratch, "feature-b", &view1, cx);
+    let core = view1.read_with(cx, |app, _| app.core.clone());
+
+    // The first of two tabs is in front, beside an empty pane with the focus.
+    let before = view1.update_in(cx, |app, window, cx| {
+        let pane = app.current_pane(cx).unwrap().clone();
+        app.add_tab(&pane.id, PaneTab::new(PaneTabKind::Browser, "Other"), window, cx);
+        app.select_tab(&pane.id, &pane.tabs[0].id, window, cx);
+        app.open_architecture_for_selected(window, cx);
+        app.core.update(cx, |core, _| {
+            let empty = Pane::new(None);
+            let tree = PaneNode::split(
+                vec![core.trees[&wt_a].clone(), PaneNode::Leaf(empty.clone())],
+                None,
+            );
+            core.trees.insert(wt_a.clone(), tree);
+            app.focused_panes.insert(wt_a.clone(), empty.id);
+            format!("{:?}", core.trees[&wt_a])
+        })
+    });
+    // Choosing another worktree before the page is written changes nothing.
+    view1.update_in(cx, |app, _, cx| {
+        let view = app.architecture.clone().unwrap();
+        view.update(cx, |_, cx| {
+            cx.emit(crate::architecture_view::ArchitectureViewEvent::PopOutDiagram {
+                title: "repo dependency graph".into(),
+                mermaid: "flowchart LR\n  core --> ui".into(),
+            })
+        });
+    });
+    view1.update_in(cx, |app, window, cx| app.select_worktree(&wt_b, window, cx));
+    let windows = wait_for_window_count(&core, 2, cx);
+    let (_, handle2, _) = windows[1].clone();
+    let _ = cx.update_window(handle2, |_, window, cx| window.draw(cx).clear(cx));
+
+    core.read_with(cx, |c, _| {
+        assert_eq!(c.windows[1].worktree.as_deref(), Some(wt_a.as_str()));
+        let tree = c.windows[1].detached_tree.as_ref().expect("a detached window");
+        let tabs: Vec<_> = tree.all_panes().into_iter().flat_map(|p| p.tabs.clone()).collect();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].kind, PaneTabKind::Browser);
+        let url = tabs[0].browser_url.as_deref().expect("the page's address");
+        let path = url.strip_prefix("file://").expect("a page on disk");
+        let html = std::fs::read_to_string(path).unwrap();
+        assert!(html.contains("flowchart LR") && html.contains("id=\"zoom-in\""));
+        // The window it came from keeps its selected tab and its empty split.
+        assert_eq!(format!("{:?}", c.trees[&wt_a]), before);
     });
 }

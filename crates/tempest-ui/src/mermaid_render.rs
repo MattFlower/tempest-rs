@@ -20,6 +20,55 @@ pub struct RenderedDiagram {
     pub height: f32,
 }
 
+/// Zoom of a Mermaid diagram shown inline (PR Review's orientation brief,
+/// Architecture's dependency graph).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiagramZoom {
+    /// Fit inside the card's width and viewport height.
+    Fit,
+    /// Explicit scale factor relative to the diagram's natural logical size (`1.0` = 100%).
+    Scale(f32),
+}
+
+impl Default for DiagramZoom {
+    fn default() -> Self {
+        Self::Scale(1.)
+    }
+}
+
+impl DiagramZoom {
+    pub const STEPS: &'static [f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
+    pub const MIN_SCALE: f32 = 0.25;
+    pub const MAX_SCALE: f32 = 3.0;
+
+    /// Next larger zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
+    /// so zooming in from Fit always enlarges what is currently on screen.
+    pub fn step_in_from(self, fitted_scale: Option<f32>) -> Option<Self> {
+        let current = match self {
+            Self::Scale(s) => s,
+            Self::Fit => fitted_scale.unwrap_or(1.0),
+        };
+        Self::STEPS.iter().copied().find(|&step| step > current + 0.01).map(Self::Scale)
+    }
+
+    /// Next smaller zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
+    /// so zooming out from Fit never enlarges a fitted diagram.
+    pub fn step_out_from(self, fitted_scale: Option<f32>) -> Option<Self> {
+        let current = match self {
+            Self::Scale(s) => s,
+            Self::Fit => fitted_scale?,
+        };
+        Self::STEPS.iter().rev().copied().find(|&step| step < current - 0.01).map(Self::Scale)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Fit => "Fit".to_owned(),
+            Self::Scale(s) => format!("{}%", (s * 100.).round() as u32),
+        }
+    }
+}
+
 /// Render a Mermaid diagram into an inline GPUI `Image`.
 ///
 /// The WebKit layout and snapshot happen asynchronously on the main thread

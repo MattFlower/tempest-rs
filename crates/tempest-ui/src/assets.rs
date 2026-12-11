@@ -71,6 +71,9 @@ gpui_kit::assets::icon_assets!(
         ArrowUpDown,
         // Title bar notification silence toggle.
         BellOff,
+        // Architecture's dependency graph zoom.
+        ZoomIn,
+        ZoomOut,
     ]
 );
 
@@ -127,6 +130,8 @@ mod tests {
             IconName::Download,
             IconName::Search,
             IconName::Server,
+            IconName::ZoomIn,
+            IconName::ZoomOut,
         ] {
             let path = icon.path();
             let loaded = AppAssets.load(path.as_ref()).ok().flatten();

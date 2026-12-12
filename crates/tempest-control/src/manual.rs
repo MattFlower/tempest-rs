@@ -36,6 +36,7 @@ Usage:
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
       [--agent <claude|codex|antigravity>]... [--all] [--json]
   tempest review show <review-id> [--all] [--json]
+  tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]
   tempest review stats [--unredacted] [--json]
   tempest review stats status [--json]
   tempest review stats export [path] [--unredacted] [--json]
@@ -191,6 +192,8 @@ targets your current worktree and attaches your agent ID automatically.
   - Run a review when the user asks for one (including `/tempest:change-review` in Claude Code, Antigravity, and Pi, or `tempest:change-review` in Codex), or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` (and MCP prompt `change-review`) run the same review without blocking for all of it.
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
+- `tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]`
+  - **Follow-ups** are problems a review found that the change did not cause. The user decides what to do with each; ask, and never choose for them. With no action it shows one in full. `session` and `ticket` say what to start or where to file it (Linear when the repository has a team key in Repository Settings, else GitHub); run it again with the worktree's name or the ticket's address to record it. `here` is for a fix in this session, in a commit of its own; run it again with the commit's hash once it is made. `discard` drops it. What is chosen is remembered and later reviews do not raise it again; `undo` forgets it.
 - `tempest review stats [--unredacted] [--json]`
   - Summarizes local opt-in PR Review and Change Review statistics (redacted by default; opt in under Settings → Diagnostics → Review statistics).
 - `tempest review stats export [path] [--unredacted] [--json]`

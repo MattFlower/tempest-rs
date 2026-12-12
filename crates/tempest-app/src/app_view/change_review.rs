@@ -58,11 +58,15 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 fn outcome(name: &str, report: &ReviewReport) -> String {
     let fix = report.in_tier(Tier::Fix).count();
     let ask = report.in_tier(Tier::Ask).count();
+    let later = match report.in_tier(Tier::FollowUp).count() {
+        0 => String::new(),
+        count => format!(" {} for you to decide on.", plural(count, "follow-up", "follow-ups")),
+    };
     if fix + ask == 0 {
-        return format!("Change review of {name}: no findings.");
+        return format!("Change review of {name}: no findings.{later}");
     }
     format!(
-        "Change review of {name}: {} to fix, {ask} to ask about first.",
+        "Change review of {name}: {} to fix, {ask} to ask about first.{later}",
         plural(fix, "finding", "findings"),
     )
 }

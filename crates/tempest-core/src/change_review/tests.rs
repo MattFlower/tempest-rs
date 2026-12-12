@@ -48,7 +48,7 @@ impl Agents {
              case \"$prompt\" in\n\
              'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
              'You are doing one focused pass'*) printf '%s' \"$prompt\" > '{root}/{name}.focused-prompt'; cat '{root}/{name}.focused' ;;\n\
-             'You are deciding which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.check-prompt'; cat '{root}/{name}.check' ;;\n\
+             'You are deciding which review findings'*) printf '%s' \"$prompt\" >> '{root}/{name}.check-prompt'; cat '{root}/{name}.check' ;;\n\
              'You are helping order'*) cat '{root}/{name}.harm' ;;\n\
              'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; cat '{root}/{name}.reading' ;;\n\
              *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
@@ -168,11 +168,12 @@ fn two_agents_review_and_a_third_run_checks_what_they_found() {
     let asked = report.findings[1].check.as_ref().unwrap();
     assert_eq!((asked.quote.as_str(), asked.quote_found), ("Spell out the numbers.", true));
     assert!(report.notes.iter().all(|note| !note.contains("not checked")), "{:?}", report.notes);
-    // The checker is given what passed the rules, and nothing withheld.
+    // The checker is given what passed the rules, and what may be a
+    // follow-up; nothing withheld as small.
     let asked_of_it = agents.read("claude.check-prompt");
     assert!(asked_of_it.contains("\"key\": \"F2\"") && asked_of_it.contains("Crash on empty"));
     assert!(asked_of_it.contains("> Spell out the numbers."), "{asked_of_it}");
-    assert!(!asked_of_it.contains("Odd spacing") && !asked_of_it.contains("Old bug"));
+    assert!(!asked_of_it.contains("Odd spacing") && asked_of_it.contains("Old bug"));
     // Only what would be fixed is asked how the request reads.
     let read = agents.read("claude.reading-prompt");
     assert!(read.contains("The number is gone") && !read.contains("Crash on empty"), "{read}");
@@ -421,6 +422,94 @@ fn what_would_be_serious_to_leave_comes_first_under_ask_first() {
     let text = page::report_markdown(&report);
     assert!(text.contains("Serious if left: The total is stored wrong."), "{text}");
     assert_eq!(text.matches("Serious if left").count(), 1);
+}
+
+#[test]
+fn what_the_change_did_not_cause_is_a_follow_up_until_the_user_decides() {
+    let agents = Agents::new();
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let mut old = finding("Number lost", 20, "wrong_result", "normal_use");
+    old["origin"] = json!("pre_existing");
+    let pairs = json!({ "pairs": [{ "a": "A1", "b": "B1" }] });
+    agents.install("claude", &review(json!([old])), &pairs, 0);
+    let checked = |cause: &str, intent: &str| json!({ "findings": [{ "key": "F1", "holds": "yes", "cause": cause, "intent": intent, "why": "Same on main." }] });
+    let repo = repository();
+    let placed = || {
+        let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+        let found = report.findings[0].clone();
+        assert_eq!(report.findings.len(), 1);
+        (report, found)
+    };
+    // Nobody has looked into it: it is not offered.
+    let (_, found) = placed();
+    assert_eq!((found.tier, found.withheld_as), (Tier::Withheld, Some(WithheldAs::PreExisting)));
+    // Said to be meant, with nothing found written to say so: offered.
+    agents.checks("claude", &checked("before", "stated"));
+    assert_eq!(placed().1.tier, Tier::FollowUp);
+    // The check says it is the change's after all: not one for later.
+    agents.checks("claude", &checked("change", "none"));
+    let (report, found) = placed();
+    assert_eq!(found.tier, Tier::Ask);
+    let text = page::report_markdown(&report);
+    assert!(
+        text.contains("not on a line the change wrote") && !text.contains("quotation"),
+        "{text}"
+    );
+
+    agents.checks("claude", &checked("before", "none"));
+    agents.harms(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "harm": "serious", "because": "Data goes." }] }),
+    );
+    let (report, found) = placed();
+    assert_eq!((found.tier, found.withheld_as), (Tier::FollowUp, None));
+    let text = page::report_markdown(&report);
+    assert!(
+        text.contains("## Follow-ups (1)") && text.contains("Serious if left: Data goes."),
+        "{text}"
+    );
+    assert!(text.contains("Nothing here needs fixing before a pull request"), "{text}");
+    let prompt = follow_ups::session_prompt(&found);
+    assert!(
+        prompt.contains("> Where: src/lib.rs:20")
+            && prompt.contains("> Checked against the code: Same on main."),
+        "{prompt}"
+    );
+
+    // Decided, it is not raised again, until that is taken back.
+    let (report, found) = follow_ups::find(&paths, &report.id, "f1").unwrap();
+    follow_ups::decide(&paths, &report, &found, follow_ups::Action::Discard, None).unwrap();
+    let (_, again) = placed();
+    assert_eq!((again.tier, again.withheld_as), (Tier::Withheld, Some(WithheldAs::AlreadyDecided)));
+    // Another repository's decisions are its own.
+    let other = follow_ups::repository_of(repository().path());
+    assert!(follow_ups::decisions(&paths, &other).is_empty());
+    // One decision settles one finding, whatever the pairing says.
+    // (The one agent reviews twice, so one of the two comes back twice.)
+    let mut other = old.clone();
+    other["title"] = json!("Another number lost");
+    let twice = json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B1" }] });
+    agents.install("claude", &review(json!([old, other])), &twice, 0);
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+        { "key": "F1", "holds": "yes", "cause": "before", "intent": "none", "why": "Same." },
+        { "key": "F2", "holds": "yes", "cause": "before", "intent": "none", "why": "Same." }, { "key": "F3", "holds": "yes", "cause": "before", "intent": "none", "why": "Same." },
+    ] }),
+    );
+    let both = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(both.in_tier(Tier::FollowUp).count(), 2);
+    assert_eq!(both.withheld_counts(), [(WithheldAs::AlreadyDecided, 1)]);
+    // A worktree since removed still says which repository it was of.
+    assert_eq!(report.repository.as_deref(), Some(follow_ups::repository_of(repo.path()).as_str()));
+    let gone = ReviewReport { worktree: "/gone".into(), ..report.clone() };
+    assert_eq!(follow_ups::repository(&gone), follow_ups::repository(&report));
+
+    agents.install("claude", &review(json!([old])), &pairs, 0);
+    agents.checks("claude", &checked("before", "none"));
+    follow_ups::undo(&paths, &report, &found).unwrap();
+    assert_eq!(placed().1.tier, Tier::FollowUp);
+    assert!(follow_ups::find(&paths, &report.id, "F9").is_err());
 }
 
 #[test]
@@ -725,6 +814,7 @@ fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff(
         schema_version: REPORT_SCHEMA_VERSION,
         id: "cr-sec-1".to_owned(),
         worktree: scope.worktree.to_string_lossy().into_owned(),
+        repository: None,
         base_name: scope.base_name.clone(),
         base: scope.base.clone(),
         head: scope.head.clone(),

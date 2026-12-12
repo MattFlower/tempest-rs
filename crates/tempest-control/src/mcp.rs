@@ -1595,7 +1595,10 @@ mod tests {
         assert!(told(&asked).contains("Do not run it unasked."), "{}", told(&asked));
         // The other tools are all off here, and nothing is said of them.
         assert!(!told(&asked).contains("launch_agent") && !told(&asked).contains("show_webpage"));
-        assert_eq!(offered(&asked), ["start_change_review", "wait_for_change_review"]);
+        assert_eq!(
+            offered(&asked),
+            ["start_change_review", "wait_for_change_review", "handle_follow_up"]
+        );
         let started: Value =
             serde_json::from_str(asked[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
@@ -1604,7 +1607,7 @@ mod tests {
         // Before every pull request: the same tools, and told to use them.
         let always = serve_reviews(ChangeReviewMode::Always, None, &lines);
         assert!(told(&always).contains("Run it before you open a pull request"));
-        assert_eq!(offered(&always).len(), 2);
+        assert_eq!(offered(&always).len(), 3);
 
         // A failed review comes back from the wait as a tool error.
         let wait = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "wait_for_change_review", "arguments": { "review_id": started["review_id"] } } });

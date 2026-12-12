@@ -390,11 +390,12 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
 
 fn in_order(findings: &mut [Finding]) {
     findings.sort_by(|x, y| {
-        // Within a tier: under Ask first what would be serious to leave,
+        // Within a tier: of what the user decides, what would be serious to leave,
         // then what both reviewers found, then the more severe, then what
         // quotes code that is there.
         let serious = |f: &Finding| {
-            f.tier == Tier::Ask && f.check.as_ref().is_some_and(|check| check.harm == Harm::Serious)
+            matches!(f.tier, Tier::Ask | Tier::FollowUp)
+                && f.check.as_ref().is_some_and(|check| check.harm == Harm::Serious)
         };
         let key = |f: &Finding| {
             (f.tier, !serious(f), !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded)
@@ -468,10 +469,19 @@ fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
             "it holds, this change caused it, and nothing written says the behaviour is meant"
                 .to_owned(),
         )),
-        (Holds::Yes, Cause::Before) => Some((
+        // Older, and meant: nothing to follow up. Only what is found
+        // written says so: a claim of intent alone does not hide a problem
+        // that holds.
+        (Holds::Yes, Cause::Before) if check.intent == Intent::Stated && check.quote_found => Some((
             Tier::Withheld,
             Some(WithheldAs::PreExisting),
-            "the check found the code behaved this way before the change".to_owned(),
+            "the code behaved this way before the change, and something written says it is meant"
+                .to_owned(),
+        )),
+        (Holds::Yes, Cause::Before) => Some((
+            Tier::FollowUp,
+            None,
+            "it holds, and the code behaved this way before the change".to_owned(),
         )),
         (Holds::No | Holds::Unsure, _) => Some((
             Tier::Withheld,
@@ -481,39 +491,81 @@ fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
     }
 }
 
+/// Whether a finding the rules withheld is worth checking as a follow-up:
+/// serious enough to have been shown, had it been the change's.
+pub fn may_be_follow_up(finding: &Finding) -> bool {
+    finding.tier == Tier::Withheld
+        && finding.severity >= Severity::Major
+        && matches!(
+            finding.withheld_as,
+            Some(WithheldAs::PreExisting | WithheldAs::OutOfScope | WithheldAs::BesideChange)
+        )
+}
+
+/// Where a checked finding goes, knowing where the rules had put it.
+fn placed_from(finding: &Finding, check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
+    let placed = placed(check)?;
+    // The rules found no line of the change it belongs to, and the checker
+    // says the change caused it. They disagree, so it is not fixed unread;
+    // nor is it one for later, since the change may be bringing it.
+    if placed.0 == Tier::Fix && may_be_follow_up(finding) {
+        return Some((
+            Tier::Ask,
+            None,
+            "it holds, and the check says this change caused it, but it is not on a line the change wrote"
+                .to_owned(),
+        ));
+    }
+    Some(placed)
+}
+
 /// Whether the first question's answers alone put a finding under Fix.
 pub fn would_be_fixed(check: &Check) -> bool {
     placed(check).is_some_and(|(tier, ..)| tier == Tier::Fix)
 }
 
-/// Whether the answers so far put a finding under Ask first.
-pub fn would_be_asked(check: &Check) -> bool {
-    placed(check).is_some_and(|(tier, ..)| tier == Tier::Ask)
+/// Whether the answers so far leave a finding for the user to decide, so
+/// that it matters how bad it would be to leave.
+pub fn would_be_weighed(finding: &Finding, check: &Check) -> bool {
+    placed_from(finding, check).is_some_and(|(tier, ..)| matches!(tier, Tier::Ask | Tier::FollowUp))
 }
 
 /// Apply the checker's answers, by finding id, to the findings that
 /// passed the rules, and put the report in its final order: fix, ask,
-/// withheld. A finding with no usable answer stays under `Fix` unchecked,
-/// and of those only so many of one reviewer's are listed. Returns how
-/// many stay unchecked.
-pub fn settle(findings: &mut [Finding], mut checks: HashMap<String, Check>) -> usize {
+/// follow-ups, withheld. A finding with no usable answer stays under `Fix`
+/// unchecked (or withheld, if the rules had withheld it),
+/// and of those only so many of one reviewer's are listed. `decided` are
+/// the ids of those the user has already dealt with as follow-ups. Returns
+/// how many stay unchecked.
+pub fn settle(
+    findings: &mut [Finding],
+    mut checks: HashMap<String, Check>,
+    decided: &HashSet<String>,
+) -> usize {
     let mut unchecked = 0;
     let mut unconfirmed = 0;
-    for finding in findings.iter_mut().filter(|finding| finding.tier == Tier::Fix) {
+    for finding in
+        findings.iter_mut().filter(|finding| finding.tier == Tier::Fix || may_be_follow_up(finding))
+    {
         let answer = checks.remove(&finding.id).and_then(|mut check| {
             if finding.architecture {
                 super::architecture::pin(&mut check);
             }
-            Some((placed(&check)?, check))
+            Some((placed_from(finding, &check)?, check))
         });
         if let Some(((tier, withheld_as, why), check)) = answer {
             finding.tier = tier;
             finding.withheld_as = withheld_as;
             finding.why = why;
             finding.check = Some(check);
+            if tier == Tier::FollowUp && decided.contains(&finding.id) {
+                finding.tier = Tier::Withheld;
+                finding.withheld_as = Some(WithheldAs::AlreadyDecided);
+                finding.why = "you have already decided what to do about it".to_owned();
+            }
             continue;
         }
-        if finding.architecture {
+        if finding.architecture || finding.tier == Tier::Withheld {
             continue;
         }
         unchecked += 1;
@@ -732,6 +784,14 @@ mod tests {
     }
 
     #[test]
+    fn an_older_problem_is_withheld_as_meant_only_on_what_is_found_written() {
+        let meant =
+            |quote_found| Check { quote_found, ..check(Holds::Yes, Cause::Before, Intent::Stated) };
+        assert_eq!(placed(&meant(true)).unwrap().1, Some(WithheldAs::PreExisting));
+        assert_eq!(placed(&meant(false)).unwrap().0, Tier::FollowUp);
+    }
+
+    #[test]
     fn the_checkers_answers_decide_what_is_fixed_asked_about_and_withheld() {
         let dir = repository();
         let scope = scope(dir.path());
@@ -756,7 +816,7 @@ mod tests {
             // An answer that does not say what caused it is no answer.
             (id("half"), check(Holds::Yes, Cause::Unclear, Intent::None)),
         ]);
-        assert_eq!(settle(&mut report, checks), 2);
+        assert_eq!(settle(&mut report, checks, &HashSet::new()), 2);
         let got: Vec<(&str, Tier, Option<WithheldAs>, bool)> = report
             .iter()
             .map(|f| (f.title.as_str(), f.tier, f.withheld_as, f.check.is_some()))
@@ -770,7 +830,7 @@ mod tests {
                 ("silent", Tier::Fix, None, false),
                 ("meant", Tier::Ask, None, true),
                 ("route", Tier::Ask, None, true),
-                ("older", Tier::Withheld, Some(WithheldAs::PreExisting), true),
+                ("older", Tier::FollowUp, None, true),
                 ("wrong", Tier::Withheld, Some(WithheldAs::Unconfirmed), true),
             ]
         );
@@ -833,7 +893,7 @@ mod tests {
         // Nothing is cut before the check: it is given all of them.
         assert!(report.iter().all(|f| f.tier == Tier::Fix));
         // The check answered nothing.
-        assert_eq!(settle(&mut report, HashMap::new()), MAX_UNCONFIRMED + 1);
+        assert_eq!(settle(&mut report, HashMap::new(), &HashSet::new()), MAX_UNCONFIRMED + 1);
         let count = |tier| report.iter().filter(|f| f.tier == tier).count();
         // The pair does not count against the limit.
         assert_eq!(count(Tier::Fix), MAX_UNCONFIRMED + 1);

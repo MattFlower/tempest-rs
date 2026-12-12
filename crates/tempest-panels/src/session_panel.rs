@@ -2083,6 +2083,7 @@ mod tests {
             schema_version: tempest_core::change_review::REPORT_SCHEMA_VERSION,
             id: "cr-panel-live".to_owned(),
             worktree: wt_str,
+            repository: None,
             base_name: "main".to_owned(),
             base: "aaaa1111".to_owned(),
             head: "bbbb2222".to_owned(),

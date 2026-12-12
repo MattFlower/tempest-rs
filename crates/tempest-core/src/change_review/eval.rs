@@ -275,7 +275,7 @@ impl Outcomes {
         let column = match tier {
             Tier::Fix => 0,
             Tier::Ask => 1,
-            Tier::Withheld => 2,
+            Tier::FollowUp | Tier::Withheld => 2,
         };
         self.0[truth as usize][column] += 1;
     }
@@ -385,7 +385,7 @@ pub fn grade(case: &EvalCase, judged: &[Judgement], report: &ReviewReport) -> Ca
     for finding in &report.findings {
         outcomes.add(truth_of(case, judged, finding), finding.tier);
     }
-    let shown = |finding: &&Finding| finding.tier != Tier::Withheld;
+    let shown = |finding: &&Finding| matches!(finding.tier, Tier::Fix | Tier::Ask);
     let found = |keep: &dyn Fn(&&Finding) -> bool| {
         case.defects
             .iter()
@@ -413,7 +413,7 @@ pub fn grade(case: &EvalCase, judged: &[Judgement], report: &ReviewReport) -> Ca
                 !(0..case.defects.len()).any(|index| is_defect(case, judged, finding, index))
             })
             .count(),
-        withheld: report.in_tier(Tier::Withheld).count(),
+        withheld: report.findings.iter().filter(|finding| !shown(finding)).count(),
         reviewers_failed: report.reviewers.iter().filter(|run| run.error.is_some()).count(),
         outcomes,
         named: report.findings.iter().filter(|f| named(judged, f).is_some()).count(),

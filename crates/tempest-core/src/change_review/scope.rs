@@ -48,7 +48,7 @@ struct Touched {
     written: BTreeSet<usize>,
 }
 
-fn git(worktree: &Path, git_binary: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn git(worktree: &Path, git_binary: &Path, args: &[&str]) -> Result<String, String> {
     let command: Vec<String> = std::iter::once(git_binary.to_string_lossy().into_owned())
         .chain(args.iter().map(|a| (*a).to_owned()))
         .collect();

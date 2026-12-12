@@ -47,9 +47,10 @@ exists to stop that reaching the author:
     is a policy, not a fact: the cases' own review counts it as one, and
     independent judges called the same shape pre-existing. Fixing it means
     changing code the change did not write, so the owner decides.
-  - **Withheld**: does not hold or could not be confirmed (`unconfirmed`), or
-    the same input reached the same result by a path that existed before
-    (`pre_existing`).
+  - **Follow-up**: holds, and the same input reached the same result before
+    the change, with nothing written saying it is meant. See below.
+  - **Withheld**: does not hold or could not be confirmed (`unconfirmed`),
+    or is older and meant (`pre_existing`).
 - **The checker can withhold only on something written.** Its opinion that a
   behaviour is reasonable is not an intent, and the prompt says so. Measured,
   that is what kept it from dropping real defects.
@@ -57,8 +58,8 @@ exists to stop that reaching the author:
   is the better finder and Claude the better checker (below).
 - **A finding the check did not answer stays under Fix, marked not checked**,
   with a note; of those, one reviewer's word is listed five times at most
-  (`MAX_UNCONFIRMED`). At most 24 findings are checked, eight to a run, the
-  runs at once.
+  (`MAX_UNCONFIRMED`). At most 40 findings are checked, eight to a run, the
+  runs at once, and eight more that may be follow-ups.
 - Two reviewers finding the same thing no longer decides where it goes, only
   the order: it comes first, and the report says who found it.
 - **An empty report is a normal answer**, and the prompt, the report and the
@@ -69,6 +70,45 @@ more reviewers, running code as a filter on findings, deleting a finding
 that fails a check (demote it; the research found each of the first three made
 results worse, and deletion costs recall), or a way for the checker to
 withhold a finding without quoting something written.
+
+## Follow-ups
+
+Real problems the change did not cause (`Tier::FollowUp`,
+`change_review/follow_ups.rs`). The user says what becomes of each: a new
+session, a ticket, a fix here, or nothing. Easy to get wrong:
+
+- **They never hold up the change.** Ask first is "decide before the pull
+  request"; a follow-up can wait. A new way to reach old code
+  (`Cause::NewPath`) is therefore Ask first and not a follow-up: the change
+  ships that exposure.
+- **Only what was checked is offered.** Findings of major severity that the
+  rules withhold as pre-existing, out of scope or beside the change get a
+  check too (`MAX_FOLLOW_UPS_CHECKED`); unanswered, they stay withheld. If
+  the checker says the change caused one after all, it goes to Ask first,
+  since the rules and the checker disagree. Minor findings are not offered:
+  they are mostly the change's own.
+- **Agents are told only its name** until the user chooses
+  (`followUps` in `report_json`; `handle_follow_up` gives the rest). An agent
+  shown a problem tends to fix it.
+- **A choice is remembered**, one file each in `change-review-follow-ups/`,
+  by repository (the main checkout's path, so all its worktrees share it). Before
+  the check the pairing prompt is asked which findings are ones already
+  decided. Those are checked last, so that they do not use up the follow-up
+  checks, and are withheld as `already_decided`. Reviewers
+  word one problem differently each time, so nothing simpler matches; a wrong
+  match hides a real problem, which is why they are counted and not dropped.
+- **Tempest does not file the ticket; the agent does**, told where: Linear
+  when the repository has a team key in its settings, else GitHub. Many
+  follow-ups are possible leaks, so for a security finding the agent is told
+  to ask again before filing one that others can read (marked security, or a
+  secret or private data leak). A fix here is remembered only once the agent
+  names its commit, so a session that stops first does not hide it.
+- **An older problem is withheld as meant** only when the quotation that
+  says so is found; otherwise it is offered.
+
+Not measured yet. Of the 46 findings judged that used to be withheld as
+pre-existing, 12 were real, 29 judgement calls and 5 wrong, so about one in
+four is clearly worth doing.
 
 ## The parts
 
@@ -86,7 +126,7 @@ withhold a finding without quoting something written.
     `change-reviews/<id>.json` in the data directory, readable by the user
     only.
 - `tempest-control/src/review.rs`: what agents are offered. `run` (the
-  installed agents, the user's settings and Keychain), `report_json`, the two
+  installed agents, the user's settings and Keychain), `report_json`, the three
   MCP tools and the instruction text.
 - `tempest-app/src/app_view/change_review.rs`: the commands Review Changes
   and Show Last Change Review. The review runs on a background thread; the

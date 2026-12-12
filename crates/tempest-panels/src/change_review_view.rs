@@ -68,10 +68,11 @@ enum SelectedReview {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TierFilter {
-    /// Fix + Ask first (default).
+    /// Fix + Ask first + Follow-ups (default).
     Shown,
     Fix,
     Ask,
+    FollowUps,
     Withheld,
     All,
 }
@@ -210,6 +211,7 @@ fn tier_color(tier: Tier) -> Hsla {
     match tier {
         Tier::Fix => theme::red(),
         Tier::Ask => theme::yellow(),
+        Tier::FollowUp => theme::blue(),
         Tier::Withheld => theme::overlay(),
     }
 }
@@ -218,6 +220,7 @@ fn tier_label(tier: Tier) -> &'static str {
     match tier {
         Tier::Fix => "FIX",
         Tier::Ask => "ASK FIRST",
+        Tier::FollowUp => "FOLLOW-UP",
         Tier::Withheld => "WITHHELD",
     }
 }
@@ -1154,6 +1157,7 @@ impl ChangeReviewView {
                 let id = report.id.clone();
                 let fix = report.in_tier(Tier::Fix).count();
                 let ask = report.in_tier(Tier::Ask).count();
+                let follow_ups = report.in_tier(Tier::FollowUp).count();
                 let withheld = report.in_tier(Tier::Withheld).count();
 
                 let mut top = div().flex().items_center().justify_between().gap_1().child(
@@ -1233,6 +1237,20 @@ impl ChangeReviewView {
                                 .child("Partial"),
                         );
                     }
+                }
+                if follow_ups > 0 {
+                    badges = badges.child(
+                        div()
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(theme::blue().opacity(0.18))
+                            .text_size(px(10.))
+                            .text_color(theme::blue())
+                            .child(format!(
+                                "{follow_ups} follow-up{}",
+                                if follow_ups == 1 { "" } else { "s" }
+                            )),
+                    );
                 }
                 if withheld > 0 {
                     badges = badges.child(
@@ -1531,6 +1549,7 @@ impl ChangeReviewView {
         let now = now_ms();
         let fix_count = report.in_tier(Tier::Fix).count();
         let ask_count = report.in_tier(Tier::Ask).count();
+        let follow_up_count = report.in_tier(Tier::FollowUp).count();
         let withheld_count = report.in_tier(Tier::Withheld).count();
         let total_count = report.findings.len();
         let short_base: String = report.base.chars().take(8).collect();
@@ -1643,7 +1662,7 @@ impl ChangeReviewView {
             .gap_1p5()
             .child(filter_pill(
                 "cr-filter-shown",
-                format!("Shown ({})", fix_count + ask_count),
+                format!("Shown ({})", fix_count + ask_count + follow_up_count),
                 TierFilter::Shown,
                 self.tier_filter,
                 cx,
@@ -1659,6 +1678,13 @@ impl ChangeReviewView {
                 "cr-filter-ask",
                 format!("Ask first ({ask_count})"),
                 TierFilter::Ask,
+                self.tier_filter,
+                cx,
+            ))
+            .child(filter_pill(
+                "cr-filter-follow-ups",
+                format!("Follow-ups ({follow_up_count})"),
+                TierFilter::FollowUps,
                 self.tier_filter,
                 cx,
             ))
@@ -1762,9 +1788,10 @@ impl ChangeReviewView {
             .findings
             .iter()
             .filter(|f| match self.tier_filter {
-                TierFilter::Shown => matches!(f.tier, Tier::Fix | Tier::Ask),
+                TierFilter::Shown => f.tier != Tier::Withheld,
                 TierFilter::Fix => f.tier == Tier::Fix,
                 TierFilter::Ask => f.tier == Tier::Ask,
+                TierFilter::FollowUps => f.tier == Tier::FollowUp,
                 TierFilter::Withheld => f.tier == Tier::Withheld,
                 TierFilter::All => true,
             })
@@ -1929,7 +1956,7 @@ impl ChangeReviewView {
                     .child(reason.label()),
             );
         }
-        if finding.tier == Tier::Ask
+        if matches!(finding.tier, Tier::Ask | Tier::FollowUp)
             && finding.check.as_ref().is_some_and(|c| c.harm == Harm::Serious)
         {
             badges = badges.child(

@@ -9,7 +9,7 @@ use super::{Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Tier
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
-fn inline(text: &str) -> String {
+pub(super) fn inline(text: &str) -> String {
     let mut out = String::new();
     for ch in text.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
         match ch {
@@ -55,13 +55,15 @@ fn finding(page: &mut String, finding: &Finding) {
             let _ = writeln!(page, "> {}\n", inline(quote));
         }
         let _ = writeln!(page, "{}\n", inline(&written_at(check)));
-        if let Some(serious) = serious_if_left(check) {
-            let _ = writeln!(page, "{}\n", inline(&serious));
-        }
+    }
+    if finding.tier != Tier::Fix
+        && let Some(serious) = finding.check.as_ref().and_then(serious_if_left)
+    {
+        let _ = writeln!(page, "{}\n", inline(&serious));
     }
 }
 
-/// The line that says leaving a finding under Ask first would be serious.
+/// The line that says leaving a finding the user decides would be serious.
 pub fn serious_if_left(check: &Check) -> Option<String> {
     (check.harm == Harm::Serious).then(|| {
         format!("Serious if left: {}", check.harm_why.trim()).trim_end_matches(": ").to_owned()
@@ -71,10 +73,10 @@ pub fn serious_if_left(check: &Check) -> Option<String> {
 /// Who found it and what the check made of it, in a sentence or two.
 pub fn found_by(finding: &Finding, by: &str) -> String {
     match (&finding.check, finding.tier) {
-        (Some(check), Tier::Fix | Tier::Ask) if !check.why.trim().is_empty() => {
+        (Some(check), Tier::Fix | Tier::Ask | Tier::FollowUp) if !check.why.trim().is_empty() => {
             format!("Found by {by}. Checked: {}", check.why.trim())
         }
-        (Some(_), Tier::Fix | Tier::Ask) => format!("Found by {by}. Checked."),
+        (Some(_), Tier::Fix | Tier::Ask | Tier::FollowUp) => format!("Found by {by}. Checked."),
         (None, Tier::Fix) => format!("Found by {by}. Not checked: {}.", finding.why),
         _ => format!("Found by {by}. Withheld because: {}.", finding.why),
     }
@@ -96,6 +98,9 @@ pub fn written_at(check: &Check) -> String {
     let (quote, open) = asked_about(check);
     if quote.is_empty() && check.cause == Cause::NewPath {
         return "The code that is wrong is older than this change, which adds a new way to reach it. Fixing it means changing code the change did not write.".to_owned();
+    }
+    if quote.is_empty() && check.intent != Intent::Stated && check.reading == super::Reading::One {
+        return "The check says this change caused it, but it is not on a line the change wrote, so it may not be this change's to fix.".to_owned();
     }
     let (source, found) = if open {
         (check.passage_source.trim(), check.passage_found)
@@ -129,6 +134,8 @@ pub fn reviewers_line(report: &ReviewReport, reviewers: &[String]) -> String {
 /// What the two lists are, as both the page and the command line say it.
 pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
 pub const ASK: &str = "Each of these holds, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for, or the code that is wrong is older than this change, which only adds a new way to reach it. Whether to change it is the author's decision, not one to make while fixing. Those that would be serious to leave come first and say so.";
+
+pub const FOLLOW_UPS: &str = "Each of these holds, and this change did not cause it, so none needs to hold up a pull request. For each, choose a new session, a ticket, a fix here, or nothing; what you choose is remembered, and it is not raised again.";
 
 /// The report as Markdown. What it withheld is counted, not listed.
 pub fn report_markdown(report: &ReviewReport) -> String {
@@ -167,6 +174,11 @@ pub fn report_markdown(report: &ReviewReport) -> String {
     if !ask.is_empty() {
         let _ = writeln!(page, "## Ask first ({})\n\n{ASK}\n", ask.len());
         ask.iter().for_each(|found| finding(&mut page, found));
+    }
+    let follow_ups: Vec<&Finding> = report.in_tier(Tier::FollowUp).collect();
+    if !follow_ups.is_empty() {
+        let _ = writeln!(page, "## Follow-ups ({})\n\n{FOLLOW_UPS}\n", follow_ups.len());
+        follow_ups.iter().for_each(|found| finding(&mut page, found));
     }
     let counts = report.withheld_counts();
     if !counts.is_empty() {

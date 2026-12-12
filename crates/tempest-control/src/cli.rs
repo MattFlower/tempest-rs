@@ -520,6 +520,28 @@ fn execute(
                 .map_err(|message| ControlError::not_found("review_not_found", message))?;
             show_review(io, json, &report, all);
         }
+        Command::ReviewFollowUp { id, finding, action, reference } => {
+            let done = review::follow_up(
+                schedule_env.paths,
+                &id,
+                &finding,
+                action.as_deref(),
+                reference.as_deref(),
+            )?;
+            let said = |key: &str| done[key].as_str().map(str::to_owned);
+            let text = [
+                said("details").or_else(|| said("title")),
+                said("prompt"),
+                said("ticketBody"),
+                said("next"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            let text = tempest_core::browser::snapshot::strip_terminal_escapes(&text);
+            io.show(json, &done, text);
+        }
         Command::ReviewStats { action } => {
             let config = tempest_core::config::AppConfig::load(schedule_env.paths);
             match action {

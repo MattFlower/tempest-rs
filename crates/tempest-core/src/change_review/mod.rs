@@ -19,13 +19,14 @@
 mod architecture;
 pub mod decide;
 pub mod eval;
+pub mod follow_ups;
 pub mod page;
 pub mod progress;
 pub mod prompt;
 pub mod scope;
 pub mod snapshot;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -53,7 +54,7 @@ pub const COMMAND_NAME: &str = "tempest:change-review";
 /// Short description shown in agent slash-command pickers and `prompts/list`.
 pub const COMMAND_DESCRIPTION: &str = "Run Tempest Change Review on the current worktree";
 /// How to run a review and what to do with its report, whenever one is run.
-pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, so tell the user the finding and the quotation and let them decide. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
+pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, so tell the user the finding and the quotation and let them decide. Follow-ups are real problems this change did not cause: do not look into them or fix any of your own accord, and do not hold up a pull request for them. Once the rest is dealt with, list them to the user in one message, those marked serious first, and ask what to do with each: a new session, a ticket, a fix here in a commit of its own, or nothing. Then call handle_follow_up (or run `tempest review follow-up`) for each with what they chose. If they do not choose, leave it. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
 
 /// Maximum characters forwarded from a `/tempest:change-review` argument,
 /// matching the reviewer prompt cap in [`prompt`].
@@ -88,6 +89,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// at all: the batches run at once.
 const CHECK_BATCH: usize = 8;
 const MAX_CHECKED: usize = 5 * CHECK_BATCH;
+/// How many findings the rules withheld as not the change's are checked,
+/// to be offered as follow-ups.
+const MAX_FOLLOW_UPS_CHECKED: usize = CHECK_BATCH;
 
 lenient_enum! {
     /// What a defect costs. The classes of the review rubric.
@@ -167,6 +171,9 @@ pub enum Tier {
     /// It holds and this change caused it, but something written says
     /// the behaviour is meant: the author decides.
     Ask,
+    /// It holds, and the change did not cause it: for the user to hand to
+    /// another session, file, fix or drop. It does not hold up the change.
+    FollowUp,
     /// Kept, and not shown unless asked for.
     Withheld,
 }
@@ -343,6 +350,45 @@ fn ask_checker<T: Send>(
     })
 }
 
+/// Which findings are follow-ups the user has already dealt with, by id.
+/// Reviewers word the same thing differently each time, so a model says
+/// which are the same, as it does for the two reviewers' findings.
+fn already_decided(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+    worktree: &Path,
+    agent: ReviewAgentKind,
+    findings: &[&Finding],
+) -> HashSet<String> {
+    if findings.is_empty() {
+        return HashSet::new();
+    }
+    let mut decisions = follow_ups::decisions(paths, &follow_ups::repository_of(worktree));
+    decisions.truncate(MAX_PAIRED);
+    if decisions.is_empty() {
+        return HashSet::new();
+    }
+    let new: Vec<RawFinding> = findings.iter().map(|finding| follow_ups::as_raw(finding)).collect();
+    let old = follow_ups::decided_as_raw(&decisions);
+    let pairs = context
+        .run(agent, worktree, &prompt::pairing_prompt(&new, &old), PAIRING_TIMEOUT)
+        .and_then(|printed| parse_pairs(&printed))
+        .unwrap_or_else(|_| pair_by_text(&new, &old));
+    // One to one, and only what exists, as when reviewers' are paired.
+    let mut taken = HashSet::new();
+    let mut decided = HashSet::new();
+    for (a, b) in pairs {
+        if let Some(finding) = findings.get(a)
+            && b < old.len()
+            && !decided.contains(&finding.id)
+            && taken.insert(b)
+        {
+            decided.insert(finding.id.clone());
+        }
+    }
+    decided
+}
+
 /// Why a finding is not shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -359,16 +405,19 @@ pub enum WithheldAs {
     /// Only one reviewer reported it, and it is on a line the change left
     /// as it was, beside one it wrote.
     BesideChange,
+    /// A follow-up the user has already said what to do about.
+    AlreadyDecided,
 }
 
 impl WithheldAs {
-    pub const ALL: [WithheldAs; 6] = [
+    pub const ALL: [WithheldAs; 7] = [
         Self::Unconfirmed,
         Self::BesideChange,
         Self::Minor,
         Self::Nit,
         Self::PreExisting,
         Self::OutOfScope,
+        Self::AlreadyDecided,
     ];
 
     /// As a count is worded: "3 minor", "1 not tied to the change".
@@ -380,6 +429,7 @@ impl WithheldAs {
             Self::OutOfScope => "not tied to the change",
             Self::Unconfirmed => "not confirmed",
             Self::BesideChange => "from one reviewer, beside the change",
+            Self::AlreadyDecided => "already decided as follow-ups",
         }
     }
 }
@@ -664,6 +714,10 @@ pub struct ReviewReport {
     pub schema_version: u32,
     pub id: String,
     pub worktree: String,
+    /// The main checkout of the repository the worktree belongs to, which
+    /// cannot be asked of a worktree since removed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub repository: Option<String>,
     pub base_name: String,
     pub base: String,
     pub head: String,
@@ -1104,6 +1158,18 @@ fn run_review_inner(
     // What passed the rules is checked against the code, in batches at once.
     let to_check: Vec<&Finding> =
         findings.iter().filter(|finding| finding.tier == Tier::Fix).take(MAX_CHECKED).collect();
+    // So is what they withheld as not the change's, to be offered as
+    // follow-ups: nobody is asked about a claim no one has looked into.
+    let mut to_follow: Vec<&Finding> =
+        findings.iter().filter(|finding| decide::may_be_follow_up(finding)).collect();
+    let may_be_old: Vec<&Finding> =
+        to_follow.iter().chain(&to_check).copied().take(MAX_PAIRED).collect();
+    let decided = already_decided(context, paths, worktree, agents[0], &may_be_old);
+    // What the user has dealt with is checked last, if there is room, so
+    // that it does not keep something new from being offered.
+    to_follow.sort_by_key(|finding| decided.contains(&finding.id));
+    to_follow.truncate(MAX_FOLLOW_UPS_CHECKED);
+    let asked_about: Vec<&Finding> = to_check.iter().chain(&to_follow).copied().collect();
     let mut checks: HashMap<String, Check> = HashMap::new();
     let mut checker = None;
     let mut check_duration_ms = 0u64;
@@ -1113,22 +1179,24 @@ fn run_review_inner(
     let mut reading_checked_count = 0usize;
     let mut reading_batch_failures = 0usize;
     let mut harm_duration_ms = 0u64;
-    if !to_check.is_empty() {
+    if !asked_about.is_empty() {
         let agent = choose_checker(context, &agents);
-        let prompts: Vec<String> = to_check
-            .chunks(CHECK_BATCH)
+        let batches: Vec<&[&Finding]> =
+            to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
+        let prompts: Vec<String> = batches
+            .iter()
             .map(|batch| prompt::check_prompt(&scope, request.request, batch))
             .collect();
         tracker.update(|p| {
             p.stage = progress::ReviewStage::Checking;
-            p.findings_so_far = to_check.len();
+            p.findings_so_far = asked_about.len();
             p.check_total = prompts.len();
             p.check_completed = 0;
             p.detail = Some(format!(
                 "{} verifying {} candidate {}",
                 agent.display_name(),
-                to_check.len(),
-                if to_check.len() == 1 { "finding" } else { "findings" }
+                asked_about.len(),
+                if asked_about.len() == 1 { "finding" } else { "findings" }
             ));
         });
         check_batches = prompts.len();
@@ -1137,8 +1205,13 @@ fn run_review_inner(
         let answers = ask_checker(context, agent, worktree, &prompts, parse_checks, &bump_check);
         check_duration_ms = check_started.elapsed().as_millis() as u64;
         check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
-        for (id, mut check) in answers.into_iter().flatten().flatten() {
-            let Some(finding) = to_check.iter().find(|f| f.id == id) else { continue };
+        let answered = batches.iter().zip(answers).flat_map(|(batch, answers)| {
+            answers.into_iter().flatten().map(move |answer| (*batch, answer))
+        });
+        for (batch, (id, mut check)) in answered {
+            // An answer about a finding another run was asked about is a
+            // slip, and must not replace that run's.
+            let Some(finding) = batch.iter().find(|f| f.id == id) else { continue };
             let is_arch = finding.architecture;
             check.quote_found = check.intent != Intent::None
                 && if is_arch {
@@ -1223,14 +1296,15 @@ fn run_review_inner(
             );
         }
 
-        // What is headed for Ask first is put in order of what leaving it
+        // What is headed for Ask first or Follow-ups is put in order of what leaving it
         // would cost, so that the list's serious few are not buried. If
         // this fails the list is only in its usual order.
-        let to_weigh: Vec<(&Finding, &str)> = to_check
+        let to_weigh: Vec<(&Finding, &str)> = asked_about
             .iter()
             .filter_map(|finding| {
-                let check =
-                    checks.get(&finding.id).filter(|check| decide::would_be_asked(check))?;
+                let check = checks
+                    .get(&finding.id)
+                    .filter(|check| decide::would_be_weighed(finding, check))?;
                 Some((*finding, check.why.as_str()))
             })
             .collect();
@@ -1242,7 +1316,7 @@ fn run_review_inner(
                 p.check_total = prompts.len();
                 p.check_completed = 0;
                 p.detail = Some(format!(
-                    "Ordering {} Ask first {}",
+                    "Ordering {} {} for you to decide",
                     to_weigh.len(),
                     if to_weigh.len() == 1 { "finding" } else { "findings" }
                 ));
@@ -1261,7 +1335,7 @@ fn run_review_inner(
         }
     }
     let checked_count = checks.len();
-    let unchecked = decide::settle(&mut findings, checks);
+    let unchecked = decide::settle(&mut findings, checks, &decided);
     if unchecked > 0 {
         notes.push(format!(
             "{} under Fix {} not checked against the code, because that step did not finish for {}. Check that each is right, comes from this change and is not something done on purpose before fixing it.",
@@ -1300,6 +1374,7 @@ fn run_review_inner(
         schema_version: REPORT_SCHEMA_VERSION,
         id: review_id,
         worktree: worktree.to_string_lossy().into_owned(),
+        repository: Some(follow_ups::repository_of(worktree)),
         base_name: scope.base_name.clone(),
         base: scope.base.clone(),
         head: scope.head.clone(),
@@ -1386,7 +1461,9 @@ fn run_review_inner(
                         }
                     }
                 }
-                Tier::Withheld => {
+                // Counted with what is withheld, as these were before they
+                // were offered: neither is the change's to fix.
+                Tier::FollowUp | Tier::Withheld => {
                     withheld_count += 1;
                     if finding.focused {
                         focused_withheld += 1;
@@ -1408,7 +1485,7 @@ fn run_review_inner(
                     }
                 }
             }
-            if finding.tier != Tier::Withheld {
+            if matches!(finding.tier, Tier::Fix | Tier::Ask) {
                 *severity_shown.entry(finding.severity.as_str().to_owned()).or_default() += 1;
                 *consequence_shown.entry(finding.consequence.as_str().to_owned()).or_default() += 1;
                 if finding.security {

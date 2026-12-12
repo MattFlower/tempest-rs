@@ -150,6 +150,13 @@ pub enum Command {
         id: String,
         all: bool,
     },
+    /// Show a review's follow-up, or say what is to be done with it.
+    ReviewFollowUp {
+        id: String,
+        finding: String,
+        action: Option<String>,
+        reference: Option<String>,
+    },
     /// Inspect, export, or clear opt-in PR Review & Change Review statistics.
     ReviewStats {
         action: ReviewStatsAction,
@@ -1153,6 +1160,20 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             };
             no_extra(&flags.positionals[1..], json)?;
             done(Command::ReviewShow { id, all: flags.has("all") }, json)
+        }
+        ("review", Some("follow-up")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let mut given = flags.positionals.iter().cloned();
+            let (Some(id), Some(finding)) = (given.next(), given.next()) else {
+                return Err(ArgError {
+                    message: "Usage: tempest review follow-up <review-id> <follow-up> [session|ticket|here|discard|undo] [<worktree, ticket or commit>] [--json]".into(),
+                    json,
+                });
+            };
+            let (action, reference) = (given.next(), given.next());
+            no_extra(flags.positionals.get(4..).unwrap_or_default(), json)?;
+            done(Command::ReviewFollowUp { id, finding, action, reference }, json)
         }
         ("review", Some("stats")) => {
             let sub = rest.first().map(String::as_str);
@@ -2686,6 +2707,15 @@ mod tests {
         assert_eq!(
             command("review show cr-1 --all"),
             Command::ReviewShow { id: "cr-1".into(), all: true }
+        );
+        assert_eq!(
+            command("review follow-up cr-1 F2 ticket TEM-9"),
+            Command::ReviewFollowUp {
+                id: "cr-1".into(),
+                finding: "F2".into(),
+                action: Some("ticket".into()),
+                reference: Some("TEM-9".into()),
+            }
         );
         assert_eq!(
             command("review stats"),

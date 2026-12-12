@@ -515,6 +515,28 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
         lines.push(format!("Ask first ({}): {}", ask.len(), page::ASK));
         ask.iter().for_each(|finding| review_finding(&mut lines, finding));
     }
+    let follow_ups: Vec<&Finding> = report.in_tier(Tier::FollowUp).collect();
+    if !follow_ups.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Follow-ups ({}): {}", follow_ups.len(), page::FOLLOW_UPS));
+        for finding in follow_ups {
+            // Named and no more: agents read this too, and tend to fix
+            // what they are shown.
+            let serious = finding.check.as_ref().and_then(page::serious_if_left).is_some();
+            lines.push(format!(
+                "  {} {}:{} — {}{}",
+                finding.id,
+                finding.file,
+                finding.line,
+                finding.title,
+                if serious { " (serious if left)" } else { "" }
+            ));
+        }
+        lines.push(format!(
+            "  `tempest review follow-up {} <id>` shows one in full; add session, ticket, here or discard to choose.",
+            report.id
+        ));
+    }
     let counts = report.withheld_counts();
     if !counts.is_empty() {
         lines.push(String::new());

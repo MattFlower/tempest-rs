@@ -1,0 +1,299 @@
+version = 1
+languages = [
+    "rust",
+    "typescript",
+    "javascript",
+]
+
+[gardener]
+max_open_worktrees = 2
+max_non_mechanical_files = 8
+hotspot_window_days = 90
+hotspot_top_churn_pct = 25
+
+[[modules]]
+name = "app-spikes"
+paths = ["crates/tempest-app/examples/**"]
+entrypoints = [
+    "crates/tempest-app/examples/editor_spike.rs",
+    "crates/tempest-app/examples/webview_snapshot_spike.rs",
+    "crates/tempest-app/examples/webview_spike.rs",
+]
+allow_deps = [
+    "app-view",
+    "editor-lsp",
+]
+remediation = "Keep spikes as throwaway examples that consume public app/editor APIs only, and delete or promote them to tests once the experiment concludes."
+
+[[modules]]
+name = "app-view"
+paths = [
+    "crates/tempest-app/src/app_view.rs",
+    "crates/tempest-app/src/app_view/agent_forwards.rs",
+    "crates/tempest-app/src/app_view/agents.rs",
+    "crates/tempest-app/src/app_view/architecture.rs",
+    "crates/tempest-app/src/app_view/browser.rs",
+    "crates/tempest-app/src/app_view/change_review.rs",
+    "crates/tempest-app/src/app_view/chrome.rs",
+    "crates/tempest-app/src/app_view/claude_cloud.rs",
+    "crates/tempest-app/src/app_view/cloud_worktrees.rs",
+    "crates/tempest-app/src/app_view/core.rs",
+    "crates/tempest-app/src/app_view/core_install.rs",
+    "crates/tempest-app/src/app_view/cutover.rs",
+    "crates/tempest-app/src/app_view/dialogs.rs",
+    "crates/tempest-app/src/app_view/diff_comments.rs",
+    "crates/tempest-app/src/app_view/fan_out.rs",
+    "crates/tempest-app/src/app_view/files.rs",
+    "crates/tempest-app/src/app_view/find.rs",
+    "crates/tempest-app/src/app_view/history.rs",
+    "crates/tempest-app/src/app_view/host_folder_picker.rs",
+    "crates/tempest-app/src/app_view/host_repos.rs",
+    "crates/tempest-app/src/app_view/hosts.rs",
+    "crates/tempest-app/src/app_view/language_tests.rs",
+    "crates/tempest-app/src/app_view/layout.rs",
+    "crates/tempest-app/src/app_view/move_to_host.rs",
+    "crates/tempest-app/src/app_view/multi_window_tests.rs",
+    "crates/tempest-app/src/app_view/port_forwards.rs",
+    "crates/tempest-app/src/app_view/pr.rs",
+    "crates/tempest-app/src/app_view/pr_triage.rs",
+    "crates/tempest-app/src/app_view/pr_watch.rs",
+    "crates/tempest-app/src/app_view/run.rs",
+    "crates/tempest-app/src/app_view/scheduled_work.rs",
+    "crates/tempest-app/src/app_view/session_manager.rs",
+    "crates/tempest-app/src/app_view/settings.rs",
+    "crates/tempest-app/src/app_view/test_support.rs",
+    "crates/tempest-app/src/app_view/updates.rs",
+    "crates/tempest-app/src/app_view/vcs.rs",
+    "crates/tempest-app/src/app_view/worktree_manager.rs",
+    "crates/tempest-app/src/bench.rs",
+    "crates/tempest-app/src/main.rs",
+    "crates/tempest-app/src/terminal_view.rs",
+    "crates/tempest-core/assets/**",
+    "crates/tempest-core/examples/update_check.rs",
+    "crates/tempest-core/src/attention.rs",
+    "crates/tempest-core/src/cloud_worktrees.rs",
+    "crates/tempest-core/src/commands.rs",
+    "crates/tempest-core/src/config/paths.rs",
+    "crates/tempest-core/src/console_log.rs",
+    "crates/tempest-core/src/disk_usage.rs",
+    "crates/tempest-core/src/file_tree.rs",
+    "crates/tempest-core/src/find_in_files.rs",
+    "crates/tempest-core/src/find_in_files/**",
+    "crates/tempest-core/src/fuzzy.rs",
+    "crates/tempest-core/src/host_worktrees.rs",
+    "crates/tempest-core/src/hosts.rs",
+    "crates/tempest-core/src/keystroke.rs",
+    "crates/tempest-core/src/layout.rs",
+    "crates/tempest-core/src/lib.rs",
+    "crates/tempest-core/src/line_changes.rs",
+    "crates/tempest-core/src/move_to_host.rs",
+    "crates/tempest-core/src/open_in.rs",
+    "crates/tempest-core/src/pane.rs",
+    "crates/tempest-core/src/perf_trace.rs",
+    "crates/tempest-core/src/port_forward/**",
+    "crates/tempest-core/src/previous_sessions.rs",
+    "crates/tempest-core/src/scripts.rs",
+    "crates/tempest-core/src/scrollback_store.rs",
+    "crates/tempest-core/src/session_state.rs",
+    "crates/tempest-core/src/shell.rs",
+    "crates/tempest-core/src/types.rs",
+    "crates/tempest-core/src/update.rs",
+    "crates/tempest-core/src/url_utils.rs",
+    "crates/tempest-core/tests/ssh_forward.rs",
+    "crates/tempest-panels/src/console_log_view.rs",
+    "crates/tempest-panels/src/palette.rs",
+    "crates/tempest-term/**",
+    "crates/tempest-ui/src/assets.rs",
+]
+entrypoints = ["crates/tempest-app/src/app_view.rs"]
+allow_deps = [
+    "control-plane",
+    "companion",
+    "pr-review",
+    "editor-lsp",
+    "claude-cloud",
+    "arch-core",
+    "agent-history",
+]
+remediation = "Split the 85-file AppView into per-feature view modules that call domain crates through narrow interfaces, and move test-only files like language_tests.rs and multi_window_tests.rs under a tests module."
+
+[[modules]]
+name = "control-plane"
+paths = [
+    "crates/tempest-app/src/app_view/linear.rs",
+    "crates/tempest-app/src/app_view/linear_auto.rs",
+    "crates/tempest-browser/**",
+    "crates/tempest-cli/**",
+    "crates/tempest-control/**",
+    "crates/tempest-core/src/agents.rs",
+    "crates/tempest-core/src/browser/**",
+    "crates/tempest-core/src/config/app_config.rs",
+    "crates/tempest-core/src/config/repo_settings.rs",
+    "crates/tempest-core/src/fan_out.rs",
+    "crates/tempest-core/src/host_helpers.rs",
+    "crates/tempest-core/src/issue.rs",
+    "crates/tempest-core/src/issue/**",
+    "crates/tempest-core/src/launchd.rs",
+    "crates/tempest-core/src/placement.rs",
+    "crates/tempest-core/src/schedule/**",
+    "crates/tempest-core/src/secrets.rs",
+    "crates/tempest-core/src/worktree.rs",
+    "crates/tempest-core/src/worktree_include.rs",
+    "crates/tempest-core/src/worktree_titles.rs",
+    "crates/tempest-hc/**",
+    "crates/tempest-hook/**",
+    "crates/tempest-linear/**",
+    "crates/tempest-panels/src/fan_out_view.rs",
+]
+entrypoints = [
+    "crates/tempest-browser/src/lib.rs",
+    "crates/tempest-cli/src/main.rs",
+    "crates/tempest-control/src/lib.rs",
+    "crates/tempest-core/src/browser/mod.rs",
+]
+allow_deps = [
+    "pr-review",
+    "claude-cloud",
+    "arch-core",
+]
+remediation = "Move the Linear UI files (app_view/linear*.rs) back into app-view and separate browser hosting from the control/CLI service so each has its own entrypoint."
+
+[[modules]]
+name = "companion"
+paths = [
+    "crates/tempest-app/src/app_view/phone.rs",
+    "crates/tempest-companion/**",
+    "crates/tempest-core/src/companion.rs",
+    "crates/tempest-core/src/companion/**",
+    "crates/tempest-ui/src/native.rs",
+]
+entrypoints = [
+    "crates/tempest-companion/src/lib.rs",
+    "crates/tempest-companion/src/main.rs",
+]
+allow_deps = [
+    "control-plane",
+    "pr-review",
+    "arch-core",
+]
+remediation = "Remove any dependency on app-view by having the companion daemon consume control-plane types, and relocate app_view/phone.rs and tempest-ui/src/native.rs to the UI cluster."
+
+[[modules]]
+name = "pr-review"
+paths = [
+    "crates/tempest-app/src/app_view/pr_monitor.rs",
+    "crates/tempest-core/examples/pr.rs",
+    "crates/tempest-core/src/bookmarks.rs",
+    "crates/tempest-core/src/diff.rs",
+    "crates/tempest-core/src/diff_comments.rs",
+    "crates/tempest-core/src/file_links.rs",
+    "crates/tempest-core/src/files.rs",
+    "crates/tempest-core/src/html_preview.rs",
+    "crates/tempest-core/src/markdown.rs",
+    "crates/tempest-core/src/markdown_diff.rs",
+    "crates/tempest-core/src/pr/**",
+    "crates/tempest-core/src/time.rs",
+    "crates/tempest-core/src/vcs/**",
+    "crates/tempest-core/tests/webkit_confinement.rs",
+    "crates/tempest-editor/src/editor_view/changes.rs",
+    "crates/tempest-host-fs/**",
+    "crates/tempest-panels/src/claude_cloud_view.rs",
+    "crates/tempest-panels/src/worktree_manager_view.rs",
+    "crates/tempest-pr-review/**",
+    "crates/tempest-ui/src/ai_context_view.rs",
+    "crates/tempest-ui/src/diff_comments_ui.rs",
+    "crates/tempest-ui/src/diff_render.rs",
+    "crates/tempest-ui/src/history_view.rs",
+    "crates/tempest-ui/src/html_preview_view.rs",
+    "crates/tempest-ui/src/keys.rs",
+    "crates/tempest-ui/src/lib.rs",
+    "crates/tempest-ui/src/markdown_diff_view.rs",
+    "crates/tempest-ui/src/mermaid_render.rs",
+    "crates/tempest-ui/src/theme.rs",
+    "crates/tempest-ui/src/widgets.rs",
+    "crates/tempest-vcs-ui/**",
+]
+entrypoints = ["crates/tempest-core/src/pr/mod.rs"]
+allow_deps = [
+    "claude-cloud",
+    "arch-core",
+    "agent-history",
+]
+remediation = "Extract generic diff/markdown/bookmark/time utilities from the PR domain into a shared core module and move app_view/pr_monitor.rs into app-view."
+
+[[modules]]
+name = "editor-lsp"
+paths = [
+    "crates/tempest-app/src/app_view/status.rs",
+    "crates/tempest-core/src/editorconfig.rs",
+    "crates/tempest-core/src/formatters.rs",
+    "crates/tempest-core/src/vim.rs",
+    "crates/tempest-editor/src/editor_view.rs",
+    "crates/tempest-editor/src/editor_view/language.rs",
+    "crates/tempest-editor/src/editor_view/language_served_tests.rs",
+    "crates/tempest-editor/src/lib.rs",
+    "crates/tempest-editor/src/workspace_edit.rs",
+    "crates/tempest-lsp/**",
+    "crates/tempest-ui/src/lsp.rs",
+]
+entrypoints = [
+    "crates/tempest-editor/src/lib.rs",
+    "crates/tempest-lsp/src/lib.rs",
+]
+allow_deps = [
+    "pr-review",
+    "arch-core",
+]
+remediation = "Relocate app_view/status.rs to app-view and keep editor settings (editorconfig, formatters, vim) behind the tempest-editor public API."
+
+[[modules]]
+name = "claude-cloud"
+paths = ["crates/tempest-claude-cloud/**"]
+entrypoints = ["crates/tempest-claude-cloud/src/lib.rs"]
+allow_deps = ["arch-core"]
+remediation = "Keep this client crate self-contained behind HttpTransport and credential traits, and confine the fake transport to test builds."
+
+[[modules]]
+name = "arch-core"
+paths = [
+    "crates/tempest-core/examples/arch_eval.rs",
+    "crates/tempest-core/examples/arch_eval/**",
+    "crates/tempest-core/examples/inspect.rs",
+    "crates/tempest-core/examples/markdown.rs",
+    "crates/tempest-core/examples/review_eval.rs",
+    "crates/tempest-core/examples/stage_eval.rs",
+    "crates/tempest-core/src/arch/**",
+    "crates/tempest-core/src/change_review/**",
+    "crates/tempest-core/src/config/mod.rs",
+    "crates/tempest-core/src/config/path_resolver.rs",
+    "crates/tempest-core/src/import_links.rs",
+    "crates/tempest-core/src/process.rs",
+    "crates/tempest-core/src/review_stats.rs",
+    "crates/tempest-core/src/subscription.rs",
+    "crates/tempest-core/src/usage.rs",
+    "crates/tempest-core/tests/arch_garden.rs",
+    "crates/tempest-panels/src/architecture_view.rs",
+    "crates/tempest-panels/src/architecture_view/**",
+    "crates/tempest-panels/src/change_review_view.rs",
+    "crates/tempest-panels/src/lib.rs",
+    "crates/tempest-panels/src/scheduled_work_view.rs",
+    "crates/tempest-panels/src/session_manager_view.rs",
+    "crates/tempest-panels/src/session_panel.rs",
+]
+entrypoints = [
+    "crates/tempest-core/src/arch/mod.rs",
+    "crates/tempest-core/src/change_review/mod.rs",
+    "crates/tempest-core/src/config/mod.rs",
+]
+allow_deps = []
+remediation = "As the foundation layer, split shared config/process helpers away from arch and change-review analysis so leaf clusters don't pull in review tooling."
+
+[[modules]]
+name = "agent-history"
+paths = ["crates/tempest-history/**"]
+entrypoints = [
+    "crates/tempest-history/src/insights/mod.rs",
+    "crates/tempest-history/src/lib.rs",
+]
+allow_deps = ["arch-core"]
+remediation = "Put each agent provider (claude, codex, pi, antigravity) behind the shared provider trait so insights depend only on the abstraction."

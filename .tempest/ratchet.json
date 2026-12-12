@@ -1,0 +1,4666 @@
+{
+  "allowed_legacy_edges": [
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-app/src/app_view/linear.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-app/src/app_view/phone.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-app/src/app_view/status.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/arch/gardener.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/browser/control.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/diff_comments.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/pr/detail.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/pr/review_sessions.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-host-fs/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-lsp/src/recipes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-lsp/src/server.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-panels/src/claude_cloud_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-ui/src/keys.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/agents.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/agents.rs",
+      "to_file": "crates/tempest-core/src/browser/protocol.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/agents.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/agents.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/agents.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/agents.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/agents.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/architecture.rs",
+      "to_file": "crates/tempest-core/src/arch/config.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/architecture.rs",
+      "to_file": "crates/tempest-core/src/arch/gardener.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/architecture.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-control/src/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/browser/console.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/browser/control.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/browser/pick.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/browser/policy.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/browser/protocol.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/browser/snapshot.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/browser.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/change_review.rs",
+      "to_file": "crates/tempest-control/src/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/change_review.rs",
+      "to_file": "crates/tempest-core/src/change_review/page.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/change_review.rs",
+      "to_file": "crates/tempest-core/src/change_review/progress.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/change_review.rs",
+      "to_file": "crates/tempest-core/src/change_review/scope.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/change_review.rs",
+      "to_file": "crates/tempest-core/src/change_review/snapshot.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/change_review.rs",
+      "to_file": "crates/tempest-core/src/review_stats.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/change_review.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/claude_cloud.rs",
+      "to_file": "crates/tempest-claude-cloud/src/fake.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/claude_cloud.rs",
+      "to_file": "crates/tempest-core/src/change_review/scope.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/claude_cloud.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/claude_cloud.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/claude_cloud.rs",
+      "to_file": "crates/tempest-panels/src/claude_cloud_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/cloud_worktrees.rs",
+      "to_file": "crates/tempest-claude-cloud/src/fake.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/cloud_worktrees.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/cloud_worktrees.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/cloud_worktrees.rs",
+      "to_file": "crates/tempest-panels/src/claude_cloud_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-app/src/app_view/linear.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-app/src/app_view/phone.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/arch/config.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/arch/gardener.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/browser/protocol.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/diff_comments.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/pr/detail.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/pr/review_sessions.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/pr/watch.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/subscription.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/usage.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-linear/src/claude.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-linear/src/credentials.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-linear/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-linear/src/oauth.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-lsp/src/install.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-lsp/src/memory.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-lsp/src/recipes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-lsp/src/registry.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-lsp/src/remote.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core.rs",
+      "to_file": "crates/tempest-lsp/src/server.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/core_install.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-control/src/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/issue/linear.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/placement.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-core/src/worktree_titles.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-linear/src/credentials.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-linear/src/fake.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-linear/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-ui/src/keys.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-core/src/browser/pick.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-core/src/diff_comments.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/diff_comments.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-control/src/placement.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-control/src/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-core/src/worktree_include.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/fan_out.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/files.rs",
+      "to_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/files.rs",
+      "to_file": "crates/tempest-core/src/vcs/jj_changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/find.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/history.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/history.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/history.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/history.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/history.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/host_repos.rs",
+      "to_file": "crates/tempest-control/src/placement.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/host_repos.rs",
+      "to_file": "crates/tempest-core/src/placement.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/host_repos.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-core/src/browser/protocol.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-core/src/placement.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-lsp/src/remote.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/hosts.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear.rs",
+      "to_file": "crates/tempest-app/src/app_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/dialogs.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-core/src/pane.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-core/src/pane.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/linear_auto.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-history/src/antigravity.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-history/src/claude.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-history/src/codex.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-history/src/message.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/move_to_host.rs",
+      "to_file": "crates/tempest-history/src/pi.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/app_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/app_view/settings.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/app_view/settings.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/phone.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/port_forwards.rs",
+      "to_file": "crates/tempest-control/src/browser.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/port_forwards.rs",
+      "to_file": "crates/tempest-core/src/browser/protocol.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/port_forwards.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/port_forwards.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/port_forwards.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/pr/monitor.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/pr/review_sessions.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/pr/watch.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_monitor.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_triage.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_triage.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_triage.rs",
+      "to_file": "crates/tempest-core/src/pr/triage.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_triage.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-control/src/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/pr/detail.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/pr/host.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/pr/watch.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/pr_watch.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/run.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/run.rs",
+      "to_file": "crates/tempest-core/src/usage.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/run.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/run.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/run.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/scheduled_work.rs",
+      "to_file": "crates/tempest-control/src/schedule.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/scheduled_work.rs",
+      "to_file": "crates/tempest-control/src/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/scheduled_work.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/scheduled_work.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/scheduled_work.rs",
+      "to_file": "crates/tempest-core/src/schedule/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/scheduled_work.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/session_manager.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/session_manager.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/settings.rs",
+      "to_file": "crates/tempest-core/src/formatters.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/settings.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/settings.rs",
+      "to_file": "crates/tempest-core/src/review_stats.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/settings.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/settings.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/settings.rs",
+      "to_file": "crates/tempest-lsp/src/recipes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/settings.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-app/src/app_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-app/src/app_view/core.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-app/src/app_view/test_support.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-app/src/main.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-core/src/subscription.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-core/src/usage.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/status.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/vcs.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/vcs.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/vcs.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/app_view/worktree_manager.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-browser/src/browser_server.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-browser/src/browser_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-editor/src/editor_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-host-fs/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-panels/src/architecture_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-panels/src/change_review_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-panels/src/session_panel.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-pr-review/src/pr_triage_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-ui/src/history_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-ui/src/lsp.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-ui/src/native.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-vcs-ui/src/jj_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/main.rs",
+      "to_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/terminal_view.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/terminal_view.rs",
+      "to_file": "crates/tempest-ui/src/keys.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-app/src/terminal_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_server.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_server.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/bookmarks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/port_forward/mod.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/port_forward/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-ui/src/native.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-ui/src/native.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-browser/src/browser_view.rs",
+      "to_file": "crates/tempest-ui/src/widgets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-claude-cloud/src/credentials.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-claude-cloud/src/credentials.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-claude-cloud/src/credentials.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-claude-cloud/src/credentials.rs",
+      "to_file": "crates/tempest-core/src/subscription.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-claude-cloud/src/lib.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-claude-cloud/src/lib.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-cli/src/main.rs",
+      "to_file": "crates/tempest-core/src/companion.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-cli/src/main.rs",
+      "to_file": "crates/tempest-core/src/companion.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-cli/src/main.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-cli/src/main.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-cli/src/main.rs",
+      "to_file": "crates/tempest-core/src/pr/channel.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/agents.rs",
+      "to_file": "crates/tempest-control/src/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/agents.rs",
+      "to_file": "crates/tempest-control/src/text.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/agents.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/agents.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/agents.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/agents.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/agents.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/api.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/api.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/api.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/auth.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/hub.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/hub.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/hub.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/hub.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/hub.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/main.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/main.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-core/src/session_state.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-core/src/session_state.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/model.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/program.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/program.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/screen.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/screen.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/screen.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/src/screen.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/answering.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/answering.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/answering.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/common/mod.rs",
+      "to_file": "crates/tempest-control/src/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/common/mod.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/common/mod.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/common/mod.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/daemon.rs",
+      "to_file": "crates/tempest-control/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/daemon.rs",
+      "to_file": "crates/tempest-core/src/worktree_titles.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/daemon.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/daemon.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-companion/tests/security.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/args.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/arch/check.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/arch/config.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/arch/gardener.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/arch/init.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/arch/move_item.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/arch/scan.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/cli.rs",
+      "to_file": "crates/tempest-core/src/review_stats.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/format.rs",
+      "to_file": "crates/tempest-core/src/change_review/page.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/host_launch.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/host_launch.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/mcp.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/mcp.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/placement.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/placement.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/placement.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/placement.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/resolve.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/resolve.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/review.rs",
+      "to_file": "crates/tempest-core/src/change_review/follow_ups.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/review.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/review.rs",
+      "to_file": "crates/tempest-core/src/review_stats.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/schedule.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/schedule.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/companion/store.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/companion/store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-term/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/service.rs",
+      "to_file": "crates/tempest-term/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/time.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/types.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/src/types.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/src/types.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/cloud_cli.rs",
+      "to_file": "crates/tempest-claude-cloud/src/credentials.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/cloud_cli.rs",
+      "to_file": "crates/tempest-claude-cloud/src/fake.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/placement.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/placement.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/placement.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/schedule.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/service.rs",
+      "to_file": "crates/tempest-core/src/companion/store.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/service.rs",
+      "to_file": "crates/tempest-core/src/companion/store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-control/tests/service.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/arch_eval.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/arch_eval.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/arch_eval/audit.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/arch_eval/audit.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/arch_eval/script.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/arch_eval/script.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/inspect.rs",
+      "to_file": "crates/tempest-core/src/session_state.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/inspect.rs",
+      "to_file": "crates/tempest-core/src/session_state.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/inspect.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/inspect.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/review_eval.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/review_eval.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/stage_eval.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/examples/stage_eval.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/gardener.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/gardener.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/gardener.rs",
+      "to_file": "crates/tempest-core/src/worktree_titles.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/gardener.rs",
+      "to_file": "crates/tempest-core/src/worktree_titles.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/graph.rs",
+      "to_file": "crates/tempest-core/src/vcs/diff_filter.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/graph.rs",
+      "to_file": "crates/tempest-core/src/vcs/diff_filter.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/init.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/init.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/init.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/init.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/review_page.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/review_page.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/tests.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/tests.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/triage.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/triage.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/workbench.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/workbench.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/workbench.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/workbench.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/workbench.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/arch/workbench.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/browser/mod.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/browser/mod.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/browser/mod.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/decide.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/decide.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/follow_ups.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/follow_ups.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/mod.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/mod.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/mod.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/mod.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/progress.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/progress.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/prompt.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/prompt.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/replay.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/replay.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/scope.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/scope.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/scope.rs",
+      "to_file": "crates/tempest-core/src/pr/unified_diff.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/scope.rs",
+      "to_file": "crates/tempest-core/src/pr/unified_diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/scope.rs",
+      "to_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/scope.rs",
+      "to_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/settings.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/settings.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/snapshot.rs",
+      "to_file": "crates/tempest-core/src/pr/unified_diff.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/snapshot.rs",
+      "to_file": "crates/tempest-core/src/pr/unified_diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/snapshot.rs",
+      "to_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/snapshot.rs",
+      "to_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/tests.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/tests.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/tests.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/change_review/tests.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/cloud_worktrees.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/companion.rs",
+      "to_file": "crates/tempest-core/src/launchd.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/app_config.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/app_config.rs",
+      "to_file": "crates/tempest-core/src/pr/triage.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/app_config.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/app_config.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/mod.rs",
+      "to_file": "crates/tempest-core/src/config/app_config.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/mod.rs",
+      "to_file": "crates/tempest-core/src/config/app_config.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/mod.rs",
+      "to_file": "crates/tempest-core/src/config/paths.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/mod.rs",
+      "to_file": "crates/tempest-core/src/config/paths.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/mod.rs",
+      "to_file": "crates/tempest-core/src/config/repo_settings.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/mod.rs",
+      "to_file": "crates/tempest-core/src/config/repo_settings.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/path_resolver.rs",
+      "to_file": "crates/tempest-core/src/shell.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/path_resolver.rs",
+      "to_file": "crates/tempest-core/src/shell.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/repo_settings.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/config/repo_settings.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/console_log.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/fan_out.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/fan_out.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/fan_out.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/fan_out.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/file_links.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/file_links.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/files.rs",
+      "to_file": "crates/tempest-core/src/shell.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/files.rs",
+      "to_file": "crates/tempest-core/src/shell.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/find_in_files/replace.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_helpers.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_helpers.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_helpers.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_helpers.rs",
+      "to_file": "crates/tempest-core/src/update.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_helpers.rs",
+      "to_file": "crates/tempest-core/src/update.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_worktrees.rs",
+      "to_file": "crates/tempest-core/src/vcs/diff_filter.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_worktrees.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/host_worktrees.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/hosts.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/hosts.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/hosts.rs",
+      "to_file": "crates/tempest-core/src/placement.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/import_links.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/import_links.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/issue.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/issue.rs",
+      "to_file": "crates/tempest-core/src/pr/checks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/issue.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/issue.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/issue.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/bookmarks.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/companion.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/diff_comments.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/editorconfig.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/file_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/formatters.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/html_preview.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/import_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/launchd.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/markdown_diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/placement.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/review_stats.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/schedule/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/subscription.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/usage.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/vim.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/worktree_include.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/lib.rs",
+      "to_file": "crates/tempest-core/src/worktree_titles.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/markdown.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/markdown.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/move_to_host.rs",
+      "to_file": "crates/tempest-core/src/worktree_include.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/perf_trace.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/placement.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/port_forward/mod.rs",
+      "to_file": "crates/tempest-core/src/browser/policy.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/port_forward/ssh.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/host.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/host.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/mod.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/mod.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/review.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/review.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/review_sessions.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/review_sessions.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/review_state.rs",
+      "to_file": "crates/tempest-core/src/review_stats.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/understanding.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/understanding.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/understanding.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/watch.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/pr/watch.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/review_stats.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/review_stats.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/schedule/history.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/schedule/mod.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/schedule/mod.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/schedule/mod.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/schedule/mod.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/schedule/mod.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/scripts.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/scripts.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/subscription.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/subscription.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/update.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "to_file": "crates/tempest-core/src/pane.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git_changes.rs",
+      "to_file": "crates/tempest-core/src/pane.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git_patch.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/git_patch.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/jj.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/jj.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/mod.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/vcs/mod.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree.rs",
+      "to_file": "crates/tempest-core/src/shell.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree.rs",
+      "to_file": "crates/tempest-core/src/shell.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree_include.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree_include.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree_include.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/src/worktree_include.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/tests/arch_garden.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/tests/arch_garden.rs",
+      "to_file": "crates/tempest-core/src/pr/understanding.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-core/tests/webkit_confinement.rs",
+      "to_file": "crates/tempest-core/src/browser/policy.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-core/tests/webkit_confinement.rs",
+      "to_file": "crates/tempest-core/src/browser/policy.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/fan_out.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/import_links.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/layout.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/layout.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/line_changes.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-core/src/line_changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-host-fs/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-ui/src/keys.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view.rs",
+      "to_file": "crates/tempest-ui/src/widgets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "to_file": "crates/tempest-core/src/line_changes.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "to_file": "crates/tempest-core/src/line_changes.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "to_file": "crates/tempest-editor/src/editor_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "to_file": "crates/tempest-editor/src/editor_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/changes.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/language.rs",
+      "to_file": "crates/tempest-core/src/fuzzy.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/language.rs",
+      "to_file": "crates/tempest-core/src/fuzzy.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/language.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/language.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/language.rs",
+      "to_file": "crates/tempest-host-fs/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-editor/src/editor_view/language.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/ai_context.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/ai_context.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/antigravity_store.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/antigravity_store.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/claude_cache.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/claude_cache.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/claude_cache.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/claude_cache.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/codex_store.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/codex_store.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/insights/service.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/insights/service.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/insights/service.rs",
+      "to_file": "crates/tempest-core/src/diff_comments.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/insights/service.rs",
+      "to_file": "crates/tempest-core/src/diff_comments.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/insights/service.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/insights/service.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-history/src/pi_store.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-history/src/pi_store.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-control/src/host_launch.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-control/src/host_launch.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/companion/store.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/companion/store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/editorconfig.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/editorconfig.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/file_tree.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/file_tree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/find_in_files.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/find_in_files.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/formatters.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/formatters.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/host_helpers.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/port_forward/agent.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/port_forward/agent.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/scripts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/scripts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-host-fs/src/lib.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-linear/src/api.rs",
+      "to_file": "crates/tempest-core/src/markdown.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-linear/src/claude.rs",
+      "to_file": "crates/tempest-core/src/process.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-lsp/src/remote.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-lsp/src/remote.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-lsp/tests/remote.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-lsp/tests/remote.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/architecture_view.rs",
+      "to_file": "crates/tempest-ui/src/mermaid_render.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/architecture_view.rs",
+      "to_file": "crates/tempest-ui/src/mermaid_render.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/architecture_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/architecture_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/architecture_view/tests.rs",
+      "to_file": "crates/tempest-ui/src/assets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/architecture_view/tests.rs",
+      "to_file": "crates/tempest-ui/src/assets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-ui/src/diff_render.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-ui/src/diff_render.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/change_review_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/console_log_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "to_file": "crates/tempest-core/src/diff.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "to_file": "crates/tempest-core/src/host_worktrees.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/claude_cloud_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/claude_cloud_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/console_log_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/console_log_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/fan_out_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/palette.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/palette.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/lib.rs",
+      "to_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/palette.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-control/src/schedule.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-control/src/schedule.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/schedule/mod.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/schedule/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/scheduled_work_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_manager_view.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/issue.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/pr/review.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/pr/watch.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/pr/watch.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/time.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/url_utils.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-core/src/vcs/mod.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-history/src/insights/mod.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-ui/src/keys.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-ui/src/keys.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/session_panel.rs",
+      "to_file": "crates/tempest-ui/src/theme.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "to_file": "crates/tempest-core/src/disk_usage.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "to_file": "crates/tempest-core/src/disk_usage.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-panels/src/worktree_manager_view.rs",
+      "to_file": "crates/tempest-core/src/worktree.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_panels.rs",
+      "to_file": "crates/tempest-lsp/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_panels.rs",
+      "to_file": "crates/tempest-lsp/src/registry.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_panels.rs",
+      "to_file": "crates/tempest-lsp/src/registry.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_panels.rs",
+      "to_file": "crates/tempest-ui/src/lsp.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_panels.rs",
+      "to_file": "crates/tempest-ui/src/lsp.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-core/src/change_review/scope.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-lsp/src/registry.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view.rs",
+      "to_file": "crates/tempest-lsp/src/registry.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/checks.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/checks.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/checks.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/checks.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench.rs",
+      "to_file": "crates/tempest-core/src/review_stats.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench/tests.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench/tests.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench/tests.rs",
+      "to_file": "crates/tempest-ui/src/assets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_review_view/workbench/tests.rs",
+      "to_file": "crates/tempest-ui/src/assets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_triage_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_triage_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_triage_view.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-pr-review/src/pr_triage_view.rs",
+      "to_file": "crates/tempest-core/src/secrets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-term/src/hosted.rs",
+      "to_file": "crates/tempest-hc/src/labels.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-term/src/hosted.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "to_file": "crates/tempest-history/src/ai_context.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "to_file": "crates/tempest-history/src/antigravity_store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "to_file": "crates/tempest-history/src/claude_cache.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "to_file": "crates/tempest-history/src/claude_store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "to_file": "crates/tempest-history/src/codex_store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "to_file": "crates/tempest-history/src/pi_store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/ai_context_view.rs",
+      "to_file": "crates/tempest-history/src/ripgrep.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "to_file": "crates/tempest-core/src/agents.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "to_file": "crates/tempest-core/src/keystroke.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/diff_comments_ui.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/history_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/history_view.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/history_view.rs",
+      "to_file": "crates/tempest-history/src/claude_store.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/history_view.rs",
+      "to_file": "crates/tempest-history/src/ripgrep.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lib.rs",
+      "to_file": "crates/tempest-ui/src/assets.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lib.rs",
+      "to_file": "crates/tempest-ui/src/assets.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lib.rs",
+      "to_file": "crates/tempest-ui/src/lsp.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lib.rs",
+      "to_file": "crates/tempest-ui/src/lsp.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lib.rs",
+      "to_file": "crates/tempest-ui/src/native.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lib.rs",
+      "to_file": "crates/tempest-ui/src/native.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lsp.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/lsp.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/native.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-ui/src/native.rs",
+      "to_file": "crates/tempest-core/src/attention.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/jj_view.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/jj_view.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/jj_view.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-core/src/hosts.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-core/src/pane.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-core/src/pane.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-core/src/types.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "layer"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-hc/src/lib.rs",
+      "kind": "deep_import"
+    },
+    {
+      "from_file": "crates/tempest-vcs-ui/src/vcs_view.rs",
+      "to_file": "crates/tempest-history/src/insights/service.rs",
+      "kind": "deep_import"
+    }
+  ],
+  "allowed_legacy_sccs": [
+    {
+      "id": "file-0da12d616c3a66a93c60b7121f496dc2eb7939fdc1c76438dc709b8bc207cb4c",
+      "members": [
+        "crates/tempest-companion/src/agents.rs",
+        "crates/tempest-companion/src/auth.rs",
+        "crates/tempest-companion/src/listen.rs",
+        "crates/tempest-companion/src/server.rs"
+      ],
+      "max_edges": 6
+    },
+    {
+      "id": "file-1858c5a20a697334c19a907a6da571706a5cb01db4a78c256106f4179f95aa17",
+      "members": [
+        "crates/tempest-core/src/schedule/history.rs",
+        "crates/tempest-core/src/schedule/locks.rs",
+        "crates/tempest-core/src/schedule/mod.rs"
+      ],
+      "max_edges": 4
+    },
+    {
+      "id": "file-20bac7812531de2860e21dad0eff685ea6646f33832b81b9d39e667fd1538fbe",
+      "members": [
+        "crates/tempest-editor/src/editor_view.rs",
+        "crates/tempest-editor/src/editor_view/changes.rs",
+        "crates/tempest-editor/src/editor_view/language.rs",
+        "crates/tempest-editor/src/editor_view/language_served_tests.rs",
+        "crates/tempest-editor/src/workspace_edit.rs"
+      ],
+      "max_edges": 10
+    },
+    {
+      "id": "file-352ef99b8e0f9d7fa56c0603f2406605af6aa5668ad73135a62ea19eee5776dd",
+      "members": [
+        "crates/tempest-host-fs/src/checked_diff.rs",
+        "crates/tempest-host-fs/src/lib.rs"
+      ],
+      "max_edges": 2
+    },
+    {
+      "id": "file-3ad1b34258e39328be6e58caa56d7221f693c04cfd03bc2f4225858981f302da",
+      "members": [
+        "crates/tempest-linear/src/api.rs",
+        "crates/tempest-linear/src/claude.rs",
+        "crates/tempest-linear/src/credentials.rs",
+        "crates/tempest-linear/src/fake.rs",
+        "crates/tempest-linear/src/http.rs",
+        "crates/tempest-linear/src/lib.rs",
+        "crates/tempest-linear/src/oauth.rs",
+        "crates/tempest-linear/src/provider.rs"
+      ],
+      "max_edges": 25
+    },
+    {
+      "id": "file-512dc88236aa245a3e6a1e92a0a464c8e463f23896dbcfc72b2bd5e97817d5e4",
+      "members": [
+        "crates/tempest-term/src/hosted.rs",
+        "crates/tempest-term/src/lib.rs"
+      ],
+      "max_edges": 2
+    },
+    {
+      "id": "file-5a50678d4e290fa8d0acd59c5a4daa353f1c9aee3ef45a610de9a6165a518196",
+      "members": [
+        "crates/tempest-ui/src/ai_context_view.rs",
+        "crates/tempest-ui/src/diff_comments_ui.rs",
+        "crates/tempest-ui/src/diff_render.rs",
+        "crates/tempest-ui/src/history_view.rs",
+        "crates/tempest-ui/src/widgets.rs"
+      ],
+      "max_edges": 11
+    },
+    {
+      "id": "file-630057582bdffd1dd0b4c32f0e87b26b55e1a19623cc45c1e234b1978040d59b",
+      "members": [
+        "crates/tempest-core/src/agents.rs",
+        "crates/tempest-core/src/arch/check.rs",
+        "crates/tempest-core/src/arch/config.rs",
+        "crates/tempest-core/src/arch/gardener.rs",
+        "crates/tempest-core/src/arch/gates.rs",
+        "crates/tempest-core/src/arch/graph.rs",
+        "crates/tempest-core/src/arch/history.rs",
+        "crates/tempest-core/src/arch/init.rs",
+        "crates/tempest-core/src/arch/mod.rs",
+        "crates/tempest-core/src/arch/move_item.rs",
+        "crates/tempest-core/src/arch/review_page.rs",
+        "crates/tempest-core/src/arch/rust_modules.rs",
+        "crates/tempest-core/src/arch/scan.rs",
+        "crates/tempest-core/src/arch/syntax.rs",
+        "crates/tempest-core/src/arch/tests.rs",
+        "crates/tempest-core/src/arch/triage.rs",
+        "crates/tempest-core/src/arch/workbench.rs",
+        "crates/tempest-core/src/browser/policy.rs",
+        "crates/tempest-core/src/change_review/architecture.rs",
+        "crates/tempest-core/src/change_review/decide.rs",
+        "crates/tempest-core/src/change_review/eval.rs",
+        "crates/tempest-core/src/change_review/follow_ups.rs",
+        "crates/tempest-core/src/change_review/mod.rs",
+        "crates/tempest-core/src/change_review/page.rs",
+        "crates/tempest-core/src/change_review/progress.rs",
+        "crates/tempest-core/src/change_review/prompt.rs",
+        "crates/tempest-core/src/change_review/replay.rs",
+        "crates/tempest-core/src/change_review/scope.rs",
+        "crates/tempest-core/src/change_review/settings.rs",
+        "crates/tempest-core/src/change_review/snapshot.rs",
+        "crates/tempest-core/src/change_review/tests.rs",
+        "crates/tempest-core/src/config/app_config.rs",
+        "crates/tempest-core/src/config/mod.rs",
+        "crates/tempest-core/src/config/path_resolver.rs",
+        "crates/tempest-core/src/config/repo_settings.rs",
+        "crates/tempest-core/src/diff_comments.rs",
+        "crates/tempest-core/src/fan_out.rs",
+        "crates/tempest-core/src/files.rs",
+        "crates/tempest-core/src/host_helpers.rs",
+        "crates/tempest-core/src/host_worktrees.rs",
+        "crates/tempest-core/src/hosts.rs",
+        "crates/tempest-core/src/import_links.rs",
+        "crates/tempest-core/src/issue.rs",
+        "crates/tempest-core/src/issue/linear.rs",
+        "crates/tempest-core/src/placement.rs",
+        "crates/tempest-core/src/port_forward/agent.rs",
+        "crates/tempest-core/src/port_forward/mod.rs",
+        "crates/tempest-core/src/port_forward/ssh.rs",
+        "crates/tempest-core/src/pr/blast_radius.rs",
+        "crates/tempest-core/src/pr/channel.rs",
+        "crates/tempest-core/src/pr/checks.rs",
+        "crates/tempest-core/src/pr/context.rs",
+        "crates/tempest-core/src/pr/detail.rs",
+        "crates/tempest-core/src/pr/host.rs",
+        "crates/tempest-core/src/pr/mod.rs",
+        "crates/tempest-core/src/pr/monitor.rs",
+        "crates/tempest-core/src/pr/review.rs",
+        "crates/tempest-core/src/pr/review_sessions.rs",
+        "crates/tempest-core/src/pr/review_state.rs",
+        "crates/tempest-core/src/pr/signals.rs",
+        "crates/tempest-core/src/pr/socket_server.rs",
+        "crates/tempest-core/src/pr/triage.rs",
+        "crates/tempest-core/src/pr/understanding.rs",
+        "crates/tempest-core/src/pr/unified_diff.rs",
+        "crates/tempest-core/src/pr/watch.rs",
+        "crates/tempest-core/src/review_stats.rs",
+        "crates/tempest-core/src/update.rs",
+        "crates/tempest-core/src/vcs/diff_filter.rs",
+        "crates/tempest-core/src/vcs/git.rs",
+        "crates/tempest-core/src/vcs/git_changes.rs",
+        "crates/tempest-core/src/vcs/git_patch.rs",
+        "crates/tempest-core/src/vcs/jj.rs",
+        "crates/tempest-core/src/vcs/jj_changes.rs",
+        "crates/tempest-core/src/vcs/mod.rs",
+        "crates/tempest-core/src/worktree.rs",
+        "crates/tempest-core/src/worktree_include.rs",
+        "crates/tempest-core/src/worktree_titles.rs"
+      ],
+      "max_edges": 329
+    },
+    {
+      "id": "file-7165d49a92fe6725bf00980de09e71fbb3dc50b17170cbe3be7f30acf0019830",
+      "members": [
+        "crates/tempest-pr-review/src/pr_review_view.rs",
+        "crates/tempest-pr-review/src/pr_review_view/checks.rs",
+        "crates/tempest-pr-review/src/pr_review_view/monitor.rs",
+        "crates/tempest-pr-review/src/pr_review_view/workbench.rs",
+        "crates/tempest-pr-review/src/pr_review_view/workbench/tests.rs"
+      ],
+      "max_edges": 9
+    },
+    {
+      "id": "file-84b4e2648ad87efef81c75c4595eb330781713f15e9981de5148cea3849833f5",
+      "members": [
+        "crates/tempest-panels/src/architecture_view.rs",
+        "crates/tempest-panels/src/architecture_view/tests.rs"
+      ],
+      "max_edges": 2
+    },
+    {
+      "id": "file-8bf4ce7461639034d4b30563c0e0654eb3ec5655eec09a490932075143e5d1d4",
+      "members": [
+        "crates/tempest-app/src/app_view.rs",
+        "crates/tempest-app/src/app_view/agent_forwards.rs",
+        "crates/tempest-app/src/app_view/agents.rs",
+        "crates/tempest-app/src/app_view/architecture.rs",
+        "crates/tempest-app/src/app_view/browser.rs",
+        "crates/tempest-app/src/app_view/change_review.rs",
+        "crates/tempest-app/src/app_view/chrome.rs",
+        "crates/tempest-app/src/app_view/claude_cloud.rs",
+        "crates/tempest-app/src/app_view/cloud_worktrees.rs",
+        "crates/tempest-app/src/app_view/core.rs",
+        "crates/tempest-app/src/app_view/core_install.rs",
+        "crates/tempest-app/src/app_view/cutover.rs",
+        "crates/tempest-app/src/app_view/dialogs.rs",
+        "crates/tempest-app/src/app_view/diff_comments.rs",
+        "crates/tempest-app/src/app_view/fan_out.rs",
+        "crates/tempest-app/src/app_view/files.rs",
+        "crates/tempest-app/src/app_view/find.rs",
+        "crates/tempest-app/src/app_view/history.rs",
+        "crates/tempest-app/src/app_view/host_folder_picker.rs",
+        "crates/tempest-app/src/app_view/host_repos.rs",
+        "crates/tempest-app/src/app_view/hosts.rs",
+        "crates/tempest-app/src/app_view/language_tests.rs",
+        "crates/tempest-app/src/app_view/layout.rs",
+        "crates/tempest-app/src/app_view/linear.rs",
+        "crates/tempest-app/src/app_view/linear_auto.rs",
+        "crates/tempest-app/src/app_view/move_to_host.rs",
+        "crates/tempest-app/src/app_view/multi_window_tests.rs",
+        "crates/tempest-app/src/app_view/phone.rs",
+        "crates/tempest-app/src/app_view/port_forwards.rs",
+        "crates/tempest-app/src/app_view/pr.rs",
+        "crates/tempest-app/src/app_view/pr_monitor.rs",
+        "crates/tempest-app/src/app_view/pr_triage.rs",
+        "crates/tempest-app/src/app_view/pr_watch.rs",
+        "crates/tempest-app/src/app_view/run.rs",
+        "crates/tempest-app/src/app_view/scheduled_work.rs",
+        "crates/tempest-app/src/app_view/session_manager.rs",
+        "crates/tempest-app/src/app_view/settings.rs",
+        "crates/tempest-app/src/app_view/status.rs",
+        "crates/tempest-app/src/app_view/test_support.rs",
+        "crates/tempest-app/src/app_view/updates.rs",
+        "crates/tempest-app/src/app_view/vcs.rs",
+        "crates/tempest-app/src/app_view/worktree_manager.rs",
+        "crates/tempest-app/src/bench.rs",
+        "crates/tempest-app/src/main.rs",
+        "crates/tempest-app/src/terminal_view.rs"
+      ],
+      "max_edges": 281
+    },
+    {
+      "id": "file-8f257d801acbc2a5e60f329e8b8fe43ca25a8cf6c1b17c077800837c3e9dba5c",
+      "members": [
+        "crates/tempest-history/src/insights/baseline.rs",
+        "crates/tempest-history/src/insights/claude.rs",
+        "crates/tempest-history/src/insights/codex.rs",
+        "crates/tempest-history/src/insights/mod.rs",
+        "crates/tempest-history/src/insights/service.rs"
+      ],
+      "max_edges": 11
+    },
+    {
+      "id": "file-94cacb9f2673f43599f0bdf9cd41d4f65329cd19c51eb8f8cc7554b47392309d",
+      "members": [
+        "crates/tempest-core/src/companion.rs",
+        "crates/tempest-core/src/companion/store.rs",
+        "crates/tempest-core/src/companion/tls.rs"
+      ],
+      "max_edges": 4
+    },
+    {
+      "id": "file-a9f0a44a1e952b091fa28da342fc16c6fed368378ff3772f9a22c5dfbfce6d91",
+      "members": [
+        "crates/tempest-core/examples/arch_eval.rs",
+        "crates/tempest-core/examples/arch_eval/smoke.rs"
+      ],
+      "max_edges": 2
+    },
+    {
+      "id": "file-b2a4cea31e6c13a515df5cf33ad7d510909690a1e986e55dc787079999c828b7",
+      "members": [
+        "crates/tempest-claude-cloud/src/ccr.rs",
+        "crates/tempest-claude-cloud/src/client.rs",
+        "crates/tempest-claude-cloud/src/credentials.rs",
+        "crates/tempest-claude-cloud/src/fake.rs",
+        "crates/tempest-claude-cloud/src/http.rs",
+        "crates/tempest-claude-cloud/src/lib.rs",
+        "crates/tempest-claude-cloud/src/managed.rs"
+      ],
+      "max_edges": 21
+    },
+    {
+      "id": "file-db6bfa8dd0ad3f578a0aebda3094b04a157e5ab866624eebb86fa3b6585db1ca",
+      "members": [
+        "crates/tempest-lsp/src/install.rs",
+        "crates/tempest-lsp/src/lib.rs",
+        "crates/tempest-lsp/src/memory.rs",
+        "crates/tempest-lsp/src/registry.rs",
+        "crates/tempest-lsp/src/remote.rs",
+        "crates/tempest-lsp/src/server.rs",
+        "crates/tempest-lsp/src/watched.rs"
+      ],
+      "max_edges": 19
+    },
+    {
+      "id": "file-de91e821e5cc1b1fe2fcaf3a262926d92debc38fec5bb328c7e367bebb92a6ec",
+      "members": [
+        "crates/tempest-core/src/find_in_files.rs",
+        "crates/tempest-core/src/find_in_files/replace.rs"
+      ],
+      "max_edges": 2
+    },
+    {
+      "id": "module-ce7844d04358a2690caf2ca08ab9de379c648d830c254006cbd2bddeac724882",
+      "members": [
+        "agent-history",
+        "app-view",
+        "arch-core",
+        "claude-cloud",
+        "companion",
+        "control-plane",
+        "editor-lsp",
+        "pr-review"
+      ],
+      "max_edges": 37
+    }
+  ]
+}

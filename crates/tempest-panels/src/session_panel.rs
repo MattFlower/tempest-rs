@@ -2095,7 +2095,7 @@ mod tests {
                 agent: "Claude".to_owned(),
                 summary: String::new(),
                 reported: 1,
-                error: None,
+                ..Default::default()
             }],
             focused: None,
             checker: None,

@@ -519,6 +519,12 @@ fn placed_from(finding: &Finding, check: &Check) -> Option<(Tier, Option<Withhel
     Some(placed)
 }
 
+/// Where the check's answers alone put `finding`, before the later
+/// questions; `None` when they place nothing. For measuring the check.
+pub fn placement(finding: &Finding, check: &Check) -> Option<Tier> {
+    placed_from(finding, check).map(|(tier, ..)| tier)
+}
+
 /// Whether the first question's answers alone put a finding under Fix.
 pub fn would_be_fixed(check: &Check) -> bool {
     placed(check).is_some_and(|(tier, ..)| tier == Tier::Fix)

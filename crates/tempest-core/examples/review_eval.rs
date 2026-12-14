@@ -154,6 +154,15 @@ fn scratch_repository(repo: &Path, case: &EvalCase, dir: &Path) -> Result<(), St
     sh(dir, &format!("git checkout -q -b change && {} && {commit} -m change", tree(&case.head)?))
 }
 
+/// Whether a review of this case is under way in another run on the same
+/// folder: its scratch folder is there and was made in the last hour.
+fn claimed(options: &Options, id: &str, repeat: usize) -> bool {
+    let dir = options.out.join("work").join(format!("{id}.{repeat}"));
+    std::fs::metadata(dir)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|made| made.elapsed().is_ok_and(|age| age.as_secs() < 3600))
+}
+
 fn report_path(out: &Path, id: &str, repeat: usize) -> PathBuf {
     out.join("reports").join(format!("{id}.{repeat}.json"))
 }
@@ -320,6 +329,11 @@ fn run(options: &Options, cases: &[EvalCase]) {
                 loop {
                     let Some((case, repeat)) = queue.lock().unwrap().pop_front() else { return };
                     let path = report_path(&options.out, &case.id, repeat);
+                    // Another run on the same folder may have reviewed it
+                    // since, or be reviewing it now.
+                    if path.exists() || claimed(options, &case.id, repeat) {
+                        continue;
+                    }
                     match review(options, case, repeat) {
                         Ok(report) => {
                             let json = serde_json::to_vec_pretty(&report).unwrap_or_default();

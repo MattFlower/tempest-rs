@@ -158,6 +158,13 @@ is one of them, so it is not held to reading the way the others are. Claude
 runs in plan mode and Codex in a read-only sandbox. The checker runs the
 same way as a reviewer.
 
+Each stage's model and effort are pinned (`settings.rs`), never the user's
+own defaults: Claude reviews and checks on Opus at `high`, asks the harm
+question on Haiku at `high`, and asks the reading question and pairs on Opus
+at `xhigh`; Codex runs at `medium` on its own default model. Models are named
+by id, because an alias such as `haiku` can be pointed elsewhere in the
+user's settings. Why these: "Models and effort" below.
+
 Reviewers never see the conversation that wrote the change, only the diff,
 the base's rules and the request.
 
@@ -299,6 +306,57 @@ cargo run --release -p tempest-core --example review_eval -- \
 - **Other ways to review** can be measured on the same cases: `--agent
   antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
   those commands as they ship, graded by their own ratings.
+
+### Measuring one stage
+
+`crates/tempest-core/examples/stage_eval.rs` runs one stage again on saved
+reports (`review_eval`'s), with any agent, model and effort, and grades its
+answers against `--labels`: `--stage check` asks the checker about the
+findings the report's checker was asked about, in the same batches, and
+places each on the answers alone; `--stage reading` and `--stage harm` keep
+the saved check's answers and ask only that question. It saves what each
+batch printed and cost (Claude's price and tokens, from its JSON envelope),
+resumes, regrades with `--grade-only`, and `--compare OTHER_OUT` says how
+often two runs answered alike. Run the setting in use twice first: the
+difference between those two runs is the noise anything else is judged
+against.
+
+`review_eval` measures a reviewer the same way, with the later stages held:
+`TEMPEST_REVIEW_{CLAUDE,CODEX}_MODEL`/`_EFFORT` set a model or effort for
+every run of that agent, `TEMPEST_REVIEW_{CLAUDE,CODEX}_REVIEWER_MODEL`/
+`_EFFORT` for the reviewers and the focused pass alone, and
+`TEMPEST_REVIEW_ANTIGRAVITY_MODEL` picks Antigravity's model.
+
+### Models and effort (2026-12-12)
+
+Measured on the 17 dev cases, one review each, every shown finding judged by
+two read-only judges. A setting was taken only where it matched Opus at
+`xhigh` within the difference between two `xhigh` runs.
+
+- **Check** (247 judged findings): Opus at `high` placed findings as `xhigh`
+  did (60% of Fix genuine, the same serious and required defects under Fix,
+  agreeing with `xhigh` about as often as `xhigh` agrees with itself) for 57%
+  of the cost and in 40% of the time. Opus at `medium` and Sonnet at `high`
+  cost little less again and let a few more judgement calls and non-defects
+  into Fix. Fable at `xhigh` found one serious defect more, at 2.7 times the
+  cost and six minutes a batch.
+- **Harm question:** every model rated the same findings serious, within
+  `xhigh`'s own noise; Haiku costs about 3% of Opus.
+- **Reading question:** stays on Opus at `xhigh`. Opus at every effort
+  sends to Ask first the real defects whose fix would reach beyond what was
+  asked, so the person decides whether the change grows; Sonnet at `high`
+  leaves them under Fix, at half the cost, with Fix otherwise as clean, and
+  was not taken for that reason.
+  Opus below `xhigh` leaves about five more judgement calls under Fix. Haiku
+  sends most findings, serious ones too, to Ask first.
+- **Reviewers:** Opus at `high` found as many defects as `xhigh` and
+  reported about 30% fewer findings. Fable as Claude's reviewer found no
+  more. Gemini 4 Carbon (any effort) beside Claude showed less than half the
+  required defects that Codex beside Claude did; Carbon at high in Claude's
+  place beside Codex matched Opus beside Codex, but Antigravity's allowance
+  ran out within one run and four of its reviews failed. Codex 6.3 found no
+  more than 6.2, and possibly fewer small defects; one run each.
+- Pairing and matching against decided follow-ups are not measured yet.
 
 ### What the check was measured to do (2026-12-06)
 

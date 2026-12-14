@@ -23,7 +23,9 @@ pub mod follow_ups;
 pub mod page;
 pub mod progress;
 pub mod prompt;
+pub mod replay;
 pub mod scope;
+pub mod settings;
 pub mod snapshot;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,8 +37,8 @@ use serde_json::Value;
 
 use crate::config::{Paths, write_atomic_private_under};
 use crate::pr::understanding::{
-    AgentContext, AgentInvocation, ReviewAgentKind, agent_invocation, extract_json_object,
-    lenient_enum, lenient_usize, loose_key, strip_nulls,
+    AgentContext, AgentInvocation, ReviewAgentKind, extract_json_object, lenient_enum,
+    lenient_usize, loose_key, strip_nulls,
 };
 use crate::review_stats::{
     self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewSource,
@@ -325,6 +327,7 @@ fn parse_readings(raw: &str) -> Result<Vec<ReadingAnswer>, String> {
 fn ask_checker<T: Send>(
     context: &AgentContext<'_>,
     agent: ReviewAgentKind,
+    stage: settings::Stage,
     worktree: &Path,
     prompts: &[String],
     parse: fn(&str) -> Result<T, String>,
@@ -335,9 +338,9 @@ fn ask_checker<T: Send>(
             .iter()
             .map(|prompt| {
                 threads.spawn(move || {
-                    let result = context
-                        .run(agent, worktree, prompt, CHECK_TIMEOUT)
-                        .and_then(|printed| parse(&printed));
+                    let result =
+                        settings::run(context, agent, stage, worktree, prompt, CHECK_TIMEOUT)
+                            .and_then(|printed| parse(&printed));
                     on_batch_done();
                     result
                 })
@@ -370,10 +373,16 @@ fn already_decided(
     }
     let new: Vec<RawFinding> = findings.iter().map(|finding| follow_ups::as_raw(finding)).collect();
     let old = follow_ups::decided_as_raw(&decisions);
-    let pairs = context
-        .run(agent, worktree, &prompt::pairing_prompt(&new, &old), PAIRING_TIMEOUT)
-        .and_then(|printed| parse_pairs(&printed))
-        .unwrap_or_else(|_| pair_by_text(&new, &old));
+    let pairs = settings::run(
+        context,
+        agent,
+        settings::Stage::Pairing,
+        worktree,
+        &prompt::pairing_prompt(&new, &old),
+        PAIRING_TIMEOUT,
+    )
+    .and_then(|printed| parse_pairs(&printed))
+    .unwrap_or_else(|_| pair_by_text(&new, &old));
     // One to one, and only what exists, as when reviewers' are paired.
     let mut taken = HashSet::new();
     let mut decided = HashSet::new();
@@ -553,13 +562,19 @@ fn parse_focused(raw: &str) -> Result<Vec<RawFinding>, String> {
 }
 
 /// How the focused pass went.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FocusedRun {
     pub agent: String,
     pub reported: usize,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error: Option<String>,
+    /// The model it was told to use; none is the agent's own default.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    /// How hard it was told to think.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -695,7 +710,7 @@ pub struct Finding {
 }
 
 /// How one reviewer's run went.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewerRun {
     pub agent: String,
@@ -705,6 +720,12 @@ pub struct ReviewerRun {
     pub reported: usize,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error: Option<String>,
+    /// The model it was told to use; none is the agent's own default.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    /// How hard it was told to think.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub effort: Option<String>,
 }
 
 /// A finished review.
@@ -926,9 +947,7 @@ fn run_review_inner(
     // Both at once, each knowing nothing of the other.
     let invocations: Vec<Result<AgentInvocation, String>> = agents
         .iter()
-        .map(|agent| {
-            agent_invocation(*agent, context.config, context.resolver, context.secrets, &prompt)
-        })
+        .map(|agent| settings::invocation(context, *agent, settings::Stage::Review, &prompt))
         .collect();
     let runner = context.runner;
     // Beside them, where Codex is a reviewer, Codex makes one pass that
@@ -978,9 +997,15 @@ fn run_review_inner(
             let focused = focused_prompt.as_deref().map(|prompt| {
                 threads.spawn(move || {
                     let t0 = Instant::now();
-                    let result = context
-                        .run(ReviewAgentKind::Codex, worktree, prompt, REVIEW_TIMEOUT)
-                        .and_then(|printed| parse_focused(&printed));
+                    let result = settings::run(
+                        context,
+                        ReviewAgentKind::Codex,
+                        settings::Stage::Review,
+                        worktree,
+                        prompt,
+                        REVIEW_TIMEOUT,
+                    )
+                    .and_then(|printed| parse_focused(&printed));
                     if let Some(idx) = focused_task_index {
                         tracker_ref.update(|p| {
                             if let Some(task) = p.reviewers.get_mut(idx) {
@@ -1062,7 +1087,10 @@ fn run_review_inner(
     let mut runs = Vec::new();
     let mut reviewer_stats = Vec::new();
     let mut raw: Vec<Vec<RawFinding>> = Vec::new();
-    for ((reply, duration_ms), name) in replies.into_iter().zip(&names) {
+    let settings_of = |agent| settings::for_agent(agent, settings::Stage::Review);
+    for (((reply, duration_ms), name), kind) in
+        replies.into_iter().zip(&names).zip(agents.iter().copied())
+    {
         let (summary, findings, error) = match reply {
             Ok(review) => (review.summary.trim().to_owned(), review.findings, None),
             Err(error) => (String::new(), Vec::new(), Some(error)),
@@ -1079,7 +1107,14 @@ fn run_review_inner(
             succeeded: error.is_none(),
             error_kind: error.as_deref().map(review_stats::classify_error),
         });
-        runs.push(ReviewerRun { agent: name.clone(), summary, reported: findings.len(), error });
+        runs.push(ReviewerRun {
+            agent: name.clone(),
+            summary,
+            reported: findings.len(),
+            error,
+            model: settings_of(kind).model,
+            effort: settings_of(kind).effort,
+        });
         raw.push(findings);
     }
     // What the focused pass found joins that reviewer's findings, so that
@@ -1088,18 +1123,19 @@ fn run_review_inner(
     let focused = focused_for.zip(focused).map(|(reviewer, (reply, duration_ms))| {
         focused_duration_ms = duration_ms;
         let agent = ReviewAgentKind::Codex.display_name().to_owned();
+        let codex = settings::for_agent(ReviewAgentKind::Codex, settings::Stage::Review);
         match reply {
             Ok(findings) => {
                 let reported = findings.len();
                 raw[reviewer].extend(findings);
-                FocusedRun { agent, reported, error: None }
+                FocusedRun { agent, reported, error: None, effort: codex.effort.clone(), model: codex.model.clone() }
             }
             Err(error) => {
                 notes.push(
                     "The pass that tries to get past the change's filters and follow its outputs did not finish. If the change filters, redacts or validates anything, that part has had a general review only."
                         .to_owned(),
                 );
-                FocusedRun { agent, reported: 0, error: Some(error) }
+                FocusedRun { agent, reported: 0, error: Some(error), effort: codex.effort.clone(), model: codex.model.clone() }
             }
         }
     });
@@ -1120,9 +1156,15 @@ fn run_review_inner(
             p.findings_so_far = raw[0].len() + raw[1].len();
             p.detail = Some(format!("Comparing {} and {} findings", raw[0].len(), raw[1].len()));
         });
-        let asked = context
-            .run(agents[0], worktree, &prompt::pairing_prompt(&raw[0], &raw[1]), PAIRING_TIMEOUT)
-            .and_then(|printed| parse_pairs(&printed));
+        let asked = settings::run(
+            context,
+            agents[0],
+            settings::Stage::Pairing,
+            worktree,
+            &prompt::pairing_prompt(&raw[0], &raw[1]),
+            PAIRING_TIMEOUT,
+        )
+        .and_then(|printed| parse_pairs(&printed));
         match asked {
             Ok(pairs) => (pairs, "model"),
             Err(_) => {
@@ -1202,7 +1244,15 @@ fn run_review_inner(
         check_batches = prompts.len();
         let check_started = Instant::now();
         let bump_check = || tracker.update(|p| p.check_completed += 1);
-        let answers = ask_checker(context, agent, worktree, &prompts, parse_checks, &bump_check);
+        let answers = ask_checker(
+            context,
+            agent,
+            settings::Stage::Check,
+            worktree,
+            &prompts,
+            parse_checks,
+            &bump_check,
+        );
         check_duration_ms = check_started.elapsed().as_millis() as u64;
         check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
         let answered = batches.iter().zip(answers).flat_map(|(batch, answers)| {
@@ -1258,7 +1308,15 @@ fn run_review_inner(
             });
         }
         let reading_started = Instant::now();
-        let answers = ask_checker(context, agent, worktree, &prompts, parse_readings, &bump_check);
+        let answers = ask_checker(
+            context,
+            agent,
+            settings::Stage::Reading,
+            worktree,
+            &prompts,
+            parse_readings,
+            &bump_check,
+        );
         if !prompts.is_empty() {
             reading_duration_ms = reading_started.elapsed().as_millis() as u64;
         }
@@ -1323,7 +1381,15 @@ fn run_review_inner(
             });
         }
         let harm_started = Instant::now();
-        let answers = ask_checker(context, agent, worktree, &prompts, parse_harms, &bump_check);
+        let answers = ask_checker(
+            context,
+            agent,
+            settings::Stage::Harm,
+            worktree,
+            &prompts,
+            parse_harms,
+            &bump_check,
+        );
         if !prompts.is_empty() {
             harm_duration_ms = harm_started.elapsed().as_millis() as u64;
         }

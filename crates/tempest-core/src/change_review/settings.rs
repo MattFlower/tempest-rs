@@ -1,0 +1,257 @@
+//! How hard each agent thinks during a review, and on which model.
+//!
+//! Each stage's model and effort are pinned, so that a review does not
+//! depend on what the user last chose for their own sessions, and so that
+//! measurements stay comparable. Claude's are the cheapest that measured as
+//! well as Opus at `xhigh` (2026-12-12, `AI_DOCS/change-review.md`, "Models
+//! and effort"): Opus at `high` for the reviewer and the check, Haiku at
+//! `high` for the harm question, and Opus at `xhigh` for the reading
+//! question (cheaper models fix more beyond what was asked) and for pairing
+//! (not measured yet). The models are named
+//! by id, because an alias such as `haiku` can be pointed elsewhere in the
+//! user's settings. Codex runs at `medium` on its own default model.
+//!
+//! For measuring, `TEMPEST_REVIEW_CLAUDE_MODEL`, `TEMPEST_REVIEW_CLAUDE_EFFORT`,
+//! `TEMPEST_REVIEW_CODEX_MODEL` and `TEMPEST_REVIEW_CODEX_EFFORT` override
+//! them for every run of that agent in a review;
+//! `TEMPEST_REVIEW_CLAUDE_REVIEWER_EFFORT` and
+//! `TEMPEST_REVIEW_CODEX_REVIEWER_EFFORT` (and `_REVIEWER_MODEL`) override
+//! the effort (and model) of the reviewers and the focused pass alone, so that a reviewer can be measured
+//! with the later stages held as they are; and
+//! `TEMPEST_REVIEW_ANTIGRAVITY_MODEL` chooses Antigravity's model (whose
+//! names carry their effort, such as `gemini-4-carbon-high`).
+
+use std::path::Path;
+use std::time::Duration;
+
+use crate::pr::understanding::{AgentContext, AgentInvocation, ReviewAgentKind, agent_invocation};
+
+pub const CODEX_EFFORT: &str = "medium";
+const OPUS: &str = "claude-opus-5-5";
+const HAIKU: &str = "claude-haiku-5-5";
+
+const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const CODEX_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
+
+/// The model and effort runs of one agent use. `None` is the agent's own
+/// default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSettings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Which runs of a review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The reviewers and Codex's focused pass.
+    Review,
+    /// Saying which findings are the same: the two reviewers', and new ones
+    /// against follow-ups already decided.
+    Pairing,
+    /// Whether each finding holds and what caused it.
+    Check,
+    /// Whether a finding bound for Fix is a defect only under one reading of
+    /// the request.
+    Reading,
+    /// How bad leaving each finding bound for Ask first or Follow-ups would be.
+    Harm,
+}
+
+impl Stage {
+    /// Claude's model and effort at this stage.
+    fn claude(self) -> (&'static str, &'static str) {
+        match self {
+            Stage::Review | Stage::Check => (OPUS, "high"),
+            Stage::Pairing | Stage::Reading => (OPUS, "xhigh"),
+            Stage::Harm => (HAIKU, "high"),
+        }
+    }
+}
+
+/// What a review's runs of `agent` use at `stage`.
+pub fn for_agent(agent: ReviewAgentKind, stage: Stage) -> RunSettings {
+    from(agent, stage, |name| std::env::var(name).ok())
+}
+
+fn from(agent: ReviewAgentKind, stage: Stage, var: impl Fn(&str) -> Option<String>) -> RunSettings {
+    let (prefix, model, pinned, allowed) = match agent {
+        ReviewAgentKind::Claude => {
+            let (model, effort) = stage.claude();
+            ("CLAUDE", Some(model), effort, CLAUDE_EFFORTS)
+        }
+        ReviewAgentKind::Codex => ("CODEX", None, CODEX_EFFORT, CODEX_EFFORTS),
+        // Its models' names carry their effort.
+        ReviewAgentKind::Antigravity => ("ANTIGRAVITY", None, "", &[][..]),
+    };
+    let given = |what: &str| {
+        var(&format!("TEMPEST_REVIEW_{prefix}_{what}"))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && !value.starts_with('-'))
+    };
+    let reviewer = |what: &str| (stage == Stage::Review).then(|| given(what)).flatten();
+    RunSettings {
+        model: reviewer("REVIEWER_MODEL")
+            .or_else(|| given("MODEL"))
+            .or_else(|| model.map(str::to_owned)),
+        effort: (!pinned.is_empty()).then(|| {
+            let known = |effort: &String| allowed.contains(&effort.as_str());
+            reviewer("REVIEWER_EFFORT")
+                .filter(known)
+                .or_else(|| given("EFFORT").filter(known))
+                .unwrap_or_else(|| pinned.to_owned())
+        }),
+    }
+}
+
+/// `invocation` with the model and effort set on its command line.
+pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentInvocation {
+    let mut extra = Vec::new();
+    match invocation.agent {
+        ReviewAgentKind::Claude => {
+            if let Some(model) = &settings.model {
+                extra.extend(["--model".to_owned(), model.clone()]);
+            }
+            if let Some(effort) = &settings.effort {
+                extra.extend(["--effort".to_owned(), effort.clone()]);
+            }
+        }
+        ReviewAgentKind::Codex => {
+            if let Some(model) = &settings.model {
+                extra.extend(["-m".to_owned(), model.clone()]);
+            }
+            if let Some(effort) = &settings.effort {
+                extra.extend(["-c".to_owned(), format!("model_reasoning_effort=\"{effort}\"")]);
+            }
+        }
+        ReviewAgentKind::Antigravity => {
+            if let Some(model) = &settings.model {
+                extra.push(format!("--model={model}"));
+            }
+        }
+    }
+    // Claude reads its prompt from standard input; Codex's and Antigravity's
+    // last argument is the prompt (`-`, or `--print=`), and it stays last.
+    let end = invocation.command.len();
+    let at = if invocation.agent == ReviewAgentKind::Claude { end } else { end.saturating_sub(1) };
+    invocation.command.splice(at..at, extra);
+    invocation
+}
+
+/// The read-only invocation of `agent` a review uses.
+pub fn invocation(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    stage: Stage,
+    prompt: &str,
+) -> Result<AgentInvocation, String> {
+    let invocation =
+        agent_invocation(agent, context.config, context.resolver, context.secrets, prompt)?;
+    Ok(apply(invocation, &for_agent(agent, stage)))
+}
+
+/// Run `agent` on `prompt` as a review does, and return what it printed.
+pub fn run(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    stage: Stage,
+    cwd: &Path,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    context.runner.run(&invocation(context, agent, stage, prompt)?, cwd, timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn settings(model: &str, effort: &str) -> RunSettings {
+        RunSettings { model: Some(model.to_owned()), effort: Some(effort.to_owned()) }
+    }
+
+    fn invocation(agent: ReviewAgentKind, command: &[&str]) -> AgentInvocation {
+        AgentInvocation {
+            agent,
+            command: command.iter().map(|arg| (*arg).to_owned()).collect(),
+            env: BTreeMap::new(),
+            stdin: None,
+        }
+    }
+
+    #[test]
+    fn effort_is_pinned_whatever_the_user_last_chose() {
+        let none = |_: &str| None;
+        let claude = from(ReviewAgentKind::Claude, Stage::Check, none);
+        assert_eq!(claude, settings("claude-opus-5-5", "high"));
+        assert_eq!(
+            from(ReviewAgentKind::Claude, Stage::Review, none),
+            settings("claude-opus-5-5", "high")
+        );
+        assert_eq!(
+            from(ReviewAgentKind::Claude, Stage::Reading, none),
+            settings("claude-opus-5-5", "xhigh")
+        );
+        assert_eq!(
+            from(ReviewAgentKind::Claude, Stage::Pairing, none),
+            settings("claude-opus-5-5", "xhigh")
+        );
+        assert_eq!(
+            from(ReviewAgentKind::Claude, Stage::Harm, none),
+            settings("claude-haiku-5-5", "high")
+        );
+        let codex = from(ReviewAgentKind::Codex, Stage::Check, none);
+        assert_eq!(codex, RunSettings { model: None, effort: Some("medium".to_owned()) });
+        assert_eq!(from(ReviewAgentKind::Antigravity, Stage::Check, none), RunSettings::default());
+
+        let ran = apply(invocation(ReviewAgentKind::Claude, &["claude", "-p"]), &claude);
+        assert_eq!(ran.command, ["claude", "-p", "--model", "claude-opus-5-5", "--effort", "high"]);
+        // Codex's prompt stays last.
+        let ran = apply(invocation(ReviewAgentKind::Codex, &["codex", "exec", "-"]), &codex);
+        assert_eq!(ran.command, ["codex", "exec", "-c", "model_reasoning_effort=\"medium\"", "-"]);
+    }
+
+    #[test]
+    fn a_measurement_may_choose_the_model_and_effort() {
+        let vars = |name: &str| match name {
+            "TEMPEST_REVIEW_CODEX_MODEL" => Some(" gpt-6.2-astra ".to_owned()),
+            "TEMPEST_REVIEW_CODEX_EFFORT" => Some("high".to_owned()),
+            "TEMPEST_REVIEW_CLAUDE_EFFORT" => Some("loud".to_owned()),
+            "TEMPEST_REVIEW_CLAUDE_MODEL" => Some("--dangerous".to_owned()),
+            "TEMPEST_REVIEW_ANTIGRAVITY_MODEL" => Some("gemini-4-carbon-high".to_owned()),
+            _ => None,
+        };
+        let codex = from(ReviewAgentKind::Codex, Stage::Check, vars);
+        assert_eq!(codex.model.as_deref(), Some("gpt-6.2-astra"));
+        let ran = apply(invocation(ReviewAgentKind::Codex, &["codex", "exec", "-"]), &codex);
+        assert_eq!(
+            ran.command,
+            ["codex", "exec", "-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=\"high\"", "-"]
+        );
+        // An effort it does not know, or a model that would read as a flag,
+        // is ignored.
+        let claude = from(ReviewAgentKind::Claude, Stage::Reading, vars);
+        assert_eq!(claude, settings("claude-opus-5-5", "xhigh"));
+        let agy = from(ReviewAgentKind::Antigravity, Stage::Check, vars);
+        let ran =
+            apply(invocation(ReviewAgentKind::Antigravity, &["agy", "--mode", "--print=hi"]), &agy);
+        assert_eq!(ran.command, ["agy", "--mode", "--model=gemini-4-carbon-high", "--print=hi"]);
+    }
+
+    #[test]
+    fn a_reviewer_can_be_measured_with_the_later_stages_held() {
+        let vars = |name: &str| match name {
+            "TEMPEST_REVIEW_CLAUDE_REVIEWER_EFFORT" => Some("max".to_owned()),
+            "TEMPEST_REVIEW_CLAUDE_REVIEWER_MODEL" => Some("claude-fable-5-2".to_owned()),
+            "TEMPEST_REVIEW_CLAUDE_MODEL" => Some("claude-opus-5-5".to_owned()),
+            _ => None,
+        };
+        let review = from(ReviewAgentKind::Claude, Stage::Review, vars);
+        let later = from(ReviewAgentKind::Claude, Stage::Harm, vars);
+        assert_eq!(review, settings("claude-fable-5-2", "max"));
+        // The general override names the model; the stage keeps its effort.
+        assert_eq!(later, settings("claude-opus-5-5", "high"));
+    }
+}

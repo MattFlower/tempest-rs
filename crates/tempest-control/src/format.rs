@@ -497,13 +497,8 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
     if fix.is_empty() && ask.is_empty() {
         lines.push(String::new());
-        // One reviewer finding nothing is half a review.
-        lines.push(if report.reviewers.iter().any(|run| run.error.is_some()) {
-            "No findings from the one reviewer that finished. Review again for a full review."
-                .to_owned()
-        } else {
-            "No findings. Nothing here needs fixing before a pull request.".to_owned()
-        });
+        let (first, rest) = page::empty_text(report);
+        lines.push(format!("{first} {rest}"));
     }
     if !fix.is_empty() {
         lines.push(String::new());
@@ -523,12 +518,14 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
             // Named and no more: agents read this too, and tend to fix
             // what they are shown.
             let serious = finding.check.as_ref().and_then(page::serious_if_left).is_some();
+            // On one line, whatever the reviewer's text holds.
+            let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
             lines.push(format!(
                 "  {} {}:{} — {}{}",
                 finding.id,
-                finding.file,
+                page::without_line_breaks(&finding.file),
                 finding.line,
-                finding.title,
+                one_line(&finding.title),
                 if serious { " (serious if left)" } else { "" }
             ));
         }

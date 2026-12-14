@@ -377,7 +377,11 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
         origin: raw.origin,
         evidence: evidence.trim().to_owned(),
         rule: if lead.rule_verified { raw.rule.trim().to_owned() } else { String::new() },
-        security: group.iter().any(|f| f.raw.security),
+        // Either account calling it a secret leak counts, so that the
+        // ticket caution is not lost when the other account leads.
+        security: group
+            .iter()
+            .any(|f| f.raw.security || f.raw.consequence == Consequence::SecretLeak),
         focused: group.iter().any(|f| f.raw.focused),
         reviewers,
         corroborated,
@@ -512,7 +516,7 @@ fn placed_from(finding: &Finding, check: &Check) -> Option<(Tier, Option<Withhel
         return Some((
             Tier::Ask,
             None,
-            "it holds, and the check says this change caused it, but it is not on a line the change wrote"
+            "it holds, and the check says this change caused it, but the rules had withheld it as not the change's"
                 .to_owned(),
         ));
     }
@@ -973,6 +977,19 @@ mod tests {
             (Severity::Major, Consequence::WrongResult)
         );
         assert_eq!((shown.grounded, shown.evidence.as_str()), (true, "line twenty"));
+    }
+
+    #[test]
+    fn a_secret_leak_either_reviewer_reports_keeps_the_ticket_caution() {
+        let dir = repository();
+        let scope = scope(dir.path());
+        let mut sources = Sources::new(&scope);
+        let leak = finding(Consequence::SecretLeak, Trigger::Unusual);
+        let plain = finding(Consequence::WrongResult, Trigger::Unusual);
+        let a = vec![assess(&mut sources, leak, 0, true)];
+        let b = vec![assess(&mut sources, plain, 1, true)];
+        let report = decide(&a, &b, &[(0, 0)], &names());
+        assert!(report[0].security);
     }
 
     #[test]

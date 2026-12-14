@@ -48,9 +48,9 @@ impl Agents {
              case \"$prompt\" in\n\
              'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
              'You are doing one focused pass'*) printf '%s' \"$prompt\" > '{root}/{name}.focused-prompt'; cat '{root}/{name}.focused' ;;\n\
-             'You are deciding which review findings'*) printf '%s' \"$prompt\" >> '{root}/{name}.check-prompt'; cat '{root}/{name}.check' ;;\n\
+             'You are deciding which review findings'*) printf '%s' \"$prompt\" >> '{root}/{name}.check-prompt'; if [ -f '{root}/{name}.check-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.check-when')\"; then cat '{root}/{name}.check-other'; else cat '{root}/{name}.check'; fi ;;\n\
              'You are helping order'*) cat '{root}/{name}.harm' ;;\n\
-             'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; cat '{root}/{name}.reading' ;;\n\
+             'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; if [ -f '{root}/{name}.reading-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.reading-when')\"; then cat '{root}/{name}.reading-other'; else cat '{root}/{name}.reading'; fi ;;\n\
              *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
              esac\n\
              exit {code}\n"
@@ -64,6 +64,20 @@ impl Agents {
     fn checks(&self, name: &str, reply: &Value) {
         let root = self.dir.path().display();
         std::fs::write(format!("{root}/{name}.check"), reply.to_string()).unwrap();
+    }
+
+    /// What `name` answers instead when the check prompt it is given holds `text`.
+    fn checks_when(&self, name: &str, text: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.check-when"), text).unwrap();
+        std::fs::write(format!("{root}/{name}.check-other"), reply.to_string()).unwrap();
+    }
+
+    /// What `name` answers instead when the reading prompt it is given holds `text`.
+    fn readings_when(&self, name: &str, text: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.reading-when"), text).unwrap();
+        std::fs::write(format!("{root}/{name}.reading-other"), reply.to_string()).unwrap();
     }
 
     /// What `name` answers when it is asked for the focused pass.
@@ -452,7 +466,8 @@ fn what_the_change_did_not_cause_is_a_follow_up_until_the_user_decides() {
     assert_eq!(found.tier, Tier::Ask);
     let text = page::report_markdown(&report);
     assert!(
-        text.contains("not on a line the change wrote") && !text.contains("quotation"),
+        text.contains("The rules had withheld it as not this change's")
+            && !text.contains("quotation"),
         "{text}"
     );
 
@@ -468,6 +483,8 @@ fn what_the_change_did_not_cause_is_a_follow_up_until_the_user_decides() {
         text.contains("## Follow-ups (1)") && text.contains("Serious if left: Data goes."),
         "{text}"
     );
+    // Follow-ups alone are not "no findings".
+    assert!(text.contains("**Nothing to fix or ask about.**") && !text.contains("No findings"));
     assert!(text.contains("Nothing here needs fixing before a pull request"), "{text}");
     let prompt = follow_ups::session_prompt(&found);
     assert!(
@@ -1149,4 +1166,70 @@ fn arch_reviews_base_policy_without_an_unchecked_cap_and_silences_frozen_debt() 
     let legacy = arch_repository(1, true);
     let report = agents.review(legacy.path(), &req).unwrap();
     assert!(report.findings.is_empty());
+}
+
+#[test]
+fn a_reading_answer_about_a_finding_another_batch_was_asked_about_is_not_taken() {
+    let agents = Agents::new();
+    let titles =
+        ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Ninth wrong number"];
+    let found: Vec<Value> =
+        titles.iter().map(|title| finding(title, 20, "wrong_result", "normal_use")).collect();
+    agents.install("claude", &review(json!(found)), &NO_PAIRS(), 0);
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let answers: Vec<Value> = (1..=titles.len())
+        .map(|n| json!({ "key": format!("F{n}"), "holds": "yes", "cause": "change", "intent": "none", "why": "Traced." }))
+        .collect();
+    agents.checks("claude", &json!({ "findings": answers }));
+    // The first batch reads F1 two ways; the second answers about F1 as well.
+    agents.readings(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "reading": "open", "quote": "Spell out the numbers.", "source": "request", "other_reading": "Words only." }] }),
+    );
+    agents.readings_when(
+        "claude",
+        "Ninth wrong number",
+        &json!({ "findings": [{ "key": "f1", "reading": "one" }] }),
+    );
+    let repo = repository();
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let report = agents.review(repo.path(), &request).unwrap();
+    let first = report
+        .findings
+        .iter()
+        .find(|f| f.check.as_ref().is_some_and(|c| c.passage == "Spell out the numbers."))
+        .expect("the open reading stands");
+    assert_eq!(first.tier, Tier::Ask);
+}
+
+#[test]
+fn when_the_check_of_what_may_be_a_follow_up_does_not_finish_the_report_says_so() {
+    let agents = Agents::new();
+    let mut old = finding("Old bug", 20, "wrong_result", "normal_use");
+    old["origin"] = json!("pre_existing");
+    agents.install(
+        "claude",
+        &review(json!([finding("Number lost", 20, "wrong_result", "normal_use"), old])),
+        &NO_PAIRS(),
+        0,
+    );
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    agents.checks(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "Traced." }] }),
+    );
+    agents.checks_when("claude", "Old bug", &json!("no answer at all"));
+    let repo = repository();
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    let old = report.findings.iter().find(|f| f.title == "Old bug").unwrap();
+    assert_eq!((old.tier, old.withheld_as), (Tier::Withheld, Some(WithheldAs::PreExisting)));
+    assert!(
+        report.notes.iter().any(|note| note.contains("not offered as follow-ups")),
+        "{:?}",
+        report.notes
+    );
+    // Nothing is said when it did finish.
+    agents.checks_when("claude", "Old bug", &json!({ "findings": [] }));
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(report.notes.iter().all(|note| !note.contains("follow-ups")));
 }

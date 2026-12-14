@@ -341,6 +341,9 @@ pub(super) enum Dialog {
         contestants: Vec<FanOutContestantRow>,
         scroll: gpui_kit::ScrollHandle,
     },
+    /// Shown when clicking a repository's Linear auto-pickup toggle before
+    /// automatic pickup has been configured for that repository.
+    LinearAutoNotConfigured { repo: SourceRepo },
 }
 
 pub(super) struct DialogState {
@@ -398,6 +401,7 @@ impl AppView {
                 Some(url.clone())
             }
             Dialog::RepoSettings { .. } => None,
+            Dialog::LinearAutoNotConfigured { .. } => None,
             Dialog::ScriptParameters { values, .. } => {
                 for value in values.iter().skip(1) {
                     self.submit_on_enter(value, window, cx);
@@ -1018,6 +1022,15 @@ impl AppView {
                 let (path, title) = (worktree.path.clone(), title.read(cx).value().to_string());
                 self.core.update(cx, |core, cx| core.set_cloud_title(&path, &title, cx));
                 return self.close_dialog(window, cx);
+            }
+            Some(DialogState {
+                busy: false,
+                dialog: Dialog::LinearAutoNotConfigured { repo },
+                ..
+            }) => {
+                let repo = repo.clone();
+                self.open_repo_settings_linear(repo, window, cx);
+                return;
             }
             _ => {}
         }
@@ -1846,6 +1859,9 @@ impl AppView {
             Dialog::FanOut { .. } => {
                 return self.submit_fan_out_dialog(window, cx);
             }
+            Dialog::LinearAutoNotConfigured { .. } => {
+                unreachable!("handled before manager lock in submit_dialog")
+            }
         }
         cx.notify();
     }
@@ -1890,6 +1906,7 @@ impl AppView {
     ) -> AnyElement {
         div()
             .id(id)
+            .debug_selector(move || id.to_owned())
             .px_3()
             .py_1p5()
             .rounded_md()
@@ -3429,16 +3446,35 @@ impl AppView {
                                 .disabled(busy)
                                 .label("Automatically pick up available Linear tickets")
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    let previously_configured = match &this.dialog {
+                                        Some(DialogState {
+                                            busy: false,
+                                            dialog: Dialog::RepoSettings { repo, .. },
+                                            ..
+                                        }) => this
+                                            .core
+                                            .read(cx)
+                                            .repo_settings
+                                            .get(&repo.path)
+                                            .and_then(|s| s.linear.as_ref())
+                                            .is_some_and(LinearRepoConfig::is_auto_pickup_configured),
+                                        _ => return,
+                                    };
                                     if let Some(DialogState {
                                         busy: false,
-                                        dialog: Dialog::RepoSettings { draft, .. },
+                                        dialog: Dialog::RepoSettings { draft, scroll, .. },
                                         ..
                                     }) = &mut this.dialog
                                     {
-                                        draft
-                                            .linear
-                                            .get_or_insert_with(Default::default)
-                                            .auto_pickup = Some(*checked);
+                                        let linear =
+                                            draft.linear.get_or_insert_with(Default::default);
+                                        if *checked {
+                                            linear.auto_pickup = Some(true);
+                                            scroll.scroll_to_bottom();
+                                        } else {
+                                            linear.auto_pickup =
+                                                if previously_configured { Some(false) } else { None };
+                                        }
                                         cx.notify();
                                     }
                                 })),
@@ -4310,6 +4346,32 @@ impl AppView {
                     .into_any_element();
                 (format!("Run with Several Agents in {}", repo.name).into(), body, "Start Run")
             }
+            Dialog::LinearAutoNotConfigured { repo } => {
+                let body = div()
+                    .debug_selector(|| "linear-auto-not-configured-dialog".to_owned())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text())
+                            .child(format!(
+                                "Automatic pickup of Linear tickets is not configured for {} yet.",
+                                repo.name
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(
+                                "Enable it in Repository Settings to choose your Linear team, workflow statuses, concurrency limit, and agent.",
+                            ),
+                    )
+                    .into_any_element();
+                ("Automatic Linear Ticket Pickup".into(), body, "Open Repository Settings")
+            }
         };
 
         let is_tall = matches!(
@@ -4545,7 +4607,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_repo_dialog(repo, false, window, cx);
+        self.open_repo_dialog(repo, false, false, window, cx);
+    }
+
+    /// Open a repository's settings scrolled directly to its Linear section.
+    pub(super) fn open_repo_settings_linear(
+        &mut self,
+        repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_repo_dialog(repo, false, true, window, cx);
     }
 
     /// Run → Manage Scripts…: which scripts Run Script offers, and the
@@ -4556,13 +4628,14 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_repo_dialog(repo, true, window, cx);
+        self.open_repo_dialog(repo, true, false, window, cx);
     }
 
     fn open_repo_dialog(
         &mut self,
         repo: SourceRepo,
         scripts: bool,
+        scroll_to_linear: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4631,6 +4704,10 @@ impl AppView {
                 cx,
             ),
         });
+        let scroll = gpui_kit::ScrollHandle::new();
+        if scroll_to_linear && !scripts {
+            scroll.scroll_to_bottom();
+        }
         self.open_dialog(
             Dialog::RepoSettings {
                 repo,
@@ -4640,7 +4717,7 @@ impl AppView {
                 archive,
                 linear,
                 script_editor: None,
-                scroll: gpui_kit::ScrollHandle::new(),
+                scroll,
                 declared: Vec::new(),
             },
             window,

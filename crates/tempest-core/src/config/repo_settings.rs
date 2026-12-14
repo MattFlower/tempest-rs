@@ -92,6 +92,20 @@ impl LinearRepoConfig {
         self.auto_pickup == Some(true)
     }
 
+    /// Whether automatic Linear ticket pickup has been configured for this
+    /// repository: currently enabled, explicitly disabled after setup, or
+    /// carrying auto-pickup-only options from an earlier configuration.
+    pub fn is_auto_pickup_configured(&self) -> bool {
+        self.auto_pickup.is_some()
+            || self.max_concurrent.is_some()
+            || self.effective_label().is_some()
+            || self.scope.is_some()
+            || self.available_status.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.agent.is_some()
+            || self.should_request_pr()
+            || self.extra_prompt.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
     pub fn effective_max_concurrent(&self) -> usize {
         self.max_concurrent
             .unwrap_or(Self::DEFAULT_MAX_CONCURRENT)
@@ -161,9 +175,8 @@ impl LinearRepoConfig {
         self.done_status = trim_opt(self.done_status);
         self.extra_prompt = trim_opt(self.extra_prompt);
         self.max_concurrent = self.max_concurrent.map(|n| n.clamp(1, Self::MAX_CONCURRENT_CAP));
-        if self.auto_pickup == Some(false) {
-            self.auto_pickup = None;
-        }
+        // Preserve `auto_pickup: Some(false)` so the sidebar toggle can tell
+        // "configured and disabled" apart from "never configured" (`None`).
         if self.request_pr == Some(false) {
             self.request_pr = None;
         }
@@ -533,6 +546,62 @@ mod tests {
         let source = RepoSettings { linear: Some(normalized.clone()), ..Default::default() };
         target.take_general_from(&source);
         assert_eq!(target.linear, Some(normalized));
+    }
+
+    #[test]
+    fn linear_auto_pickup_configured_distinguishes_unconfigured_disabled_and_enabled() {
+        let defaults = LinearRepoConfig::default();
+        assert!(!defaults.is_auto_pickup_configured());
+        assert!(!defaults.is_auto_pickup_enabled());
+
+        // Workflow-only settings (team key and manual status transitions) do not
+        // count as configuring automatic ticket pickup.
+        let workflow_only = LinearRepoConfig {
+            team_key: Some("TEM".into()),
+            in_progress_status: Some("Working".into()),
+            done_status: Some("Completed".into()),
+            move_to_in_progress: Some(false),
+            move_to_done: Some(false),
+            ..Default::default()
+        };
+        assert!(!workflow_only.is_auto_pickup_configured());
+        assert!(!workflow_only.is_auto_pickup_enabled());
+
+        // Explicitly disabled auto-pickup is preserved through `normalized()` and JSON.
+        let disabled = LinearRepoConfig { auto_pickup: Some(false), ..Default::default() }
+            .normalized()
+            .expect("explicitly disabled auto-pickup stays serialized");
+        assert!(disabled.is_auto_pickup_configured());
+        assert!(!disabled.is_auto_pickup_enabled());
+        let json = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(json["autoPickup"], false);
+        let round_trip: LinearRepoConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, disabled);
+
+        // Enabled auto-pickup.
+        let enabled = LinearRepoConfig { auto_pickup: Some(true), ..Default::default() }
+            .normalized()
+            .unwrap();
+        assert!(enabled.is_auto_pickup_configured());
+        assert!(enabled.is_auto_pickup_enabled());
+
+        // Legacy configs where `auto_pickup: Some(false)` was previously stripped to `None`
+        // still count as configured when auto-pickup-only fields are present.
+        for legacy in [
+            LinearRepoConfig { max_concurrent: Some(2), ..Default::default() },
+            LinearRepoConfig { label: Some("agent".into()), ..Default::default() },
+            LinearRepoConfig { scope: Some(LinearTicketScope::AssignedToMe), ..Default::default() },
+            LinearRepoConfig { available_status: Some("Ready".into()), ..Default::default() },
+            LinearRepoConfig { agent: Some(AgentKind::Claude), ..Default::default() },
+            LinearRepoConfig { request_pr: Some(true), ..Default::default() },
+            LinearRepoConfig { extra_prompt: Some("Run tests.".into()), ..Default::default() },
+        ] {
+            assert!(
+                legacy.is_auto_pickup_configured(),
+                "expected legacy config to count as configured: {legacy:?}"
+            );
+            assert!(!legacy.is_auto_pickup_enabled());
+        }
     }
 
     #[test]

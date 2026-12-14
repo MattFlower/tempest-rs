@@ -71,6 +71,9 @@ gpui_kit::assets::icon_assets!(
         ArrowUpDown,
         // Title bar notification silence toggle.
         BellOff,
+        // Sidebar repository Linear auto-pickup toggle.
+        Zap,
+        ZapOff,
         // Architecture's dependency graph zoom.
         ZoomIn,
         ZoomOut,
@@ -125,6 +128,8 @@ mod tests {
             IconName::Settings,
             // Other app icons bundled in ExtraIcons.
             IconName::BellOff,
+            IconName::Zap,
+            IconName::ZapOff,
             IconName::BookOpenText,
             IconName::Sprout,
             IconName::Download,

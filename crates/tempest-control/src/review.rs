@@ -86,13 +86,18 @@ pub fn report_json(report: &ReviewReport, all: bool) -> Value {
         "ask": report.in_tier(Tier::Ask).count(),
         "followUps": report.in_tier(Tier::FollowUp).map(|finding| json!({
             "id": finding.id,
-            "title": finding.title,
-            "file": finding.file,
+            "title": one_line(&finding.title),
+            "file": change_review::page::without_line_breaks(&finding.file),
             "line": finding.line,
             "serious": finding.check.as_ref().is_some_and(|check| check.harm == Harm::Serious),
         })).collect::<Vec<_>>(),
         "withheld": withheld,
     })
+}
+
+/// A reviewer's text on one line, as a follow-up is named.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Show a follow-up, or carry out what the user chose for it: `session`,

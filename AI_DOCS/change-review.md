@@ -59,7 +59,9 @@ exists to stop that reaching the author:
 - **A finding the check did not answer stays under Fix, marked not checked**,
   with a note; of those, one reviewer's word is listed five times at most
   (`MAX_UNCONFIRMED`). At most 40 findings are checked, eight to a run, the
-  runs at once, and eight more that may be follow-ups.
+  runs at once, and eight more that may be follow-ups. An answer, to the
+  check or to the reading question, about a finding that run was not given
+  is a slip and is dropped.
 - Two reviewers finding the same thing no longer decides where it goes, only
   the order: it comes first, and the report says who found it.
 - **An empty report is a normal answer**, and the prompt, the report and the
@@ -83,13 +85,19 @@ session, a ticket, a fix here, or nothing. Easy to get wrong:
   ships that exposure.
 - **Only what was checked is offered.** Findings of major severity that the
   rules withhold as pre-existing, out of scope or beside the change get a
-  check too (`MAX_FOLLOW_UPS_CHECKED`); unanswered, they stay withheld. If
-  the checker says the change caused one after all, it goes to Ask first,
-  since the rules and the checker disagree. Minor findings are not offered:
-  they are mostly the change's own.
+  check too (`MAX_FOLLOW_UPS_CHECKED`); unanswered, they stay withheld, and
+  a note says so when that check did not finish. Only as many are taken as
+  can be matched against past decisions with what is under Fix, so that
+  nothing checked has missed that match. If the checker says the change
+  caused one after all, it goes to Ask first, since the rules and the
+  checker disagree, and the report says that rather than citing a quotation.
+  Minor findings are not offered: they are mostly the change's own.
 - **Agents are told only its name** until the user chooses
-  (`followUps` in `report_json`; `handle_follow_up` gives the rest). An agent
-  shown a problem tends to fix it.
+  (`followUps` in `report_json`, title and file on one line;
+  `handle_follow_up` gives the rest). An agent shown a problem tends to fix
+  it. A ticket body has each part escaped whole and a session prompt quotes
+  every line (a bare carriage return counts as one), so a reviewer's text
+  cannot add structure or instructions outside the quotation.
 - **A choice is remembered**, one file each in `change-review-follow-ups/`,
   by repository (the main checkout's path, so all its worktrees share it). Before
   the check the pairing prompt is asked which findings are ones already

@@ -13,6 +13,15 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.47.1] - 2026-12-14
+
+### Changed
+
+- **Change Review uses less of your Claude allowance.** Matching the two
+  reviewers' findings, matching against follow-ups you have already decided,
+  and asking whether a finding rests on one reading of your request now run
+  on Opus at high effort instead of extra high, like the review and the check.
+
 ## [0.47.0] - 2026-12-14
 
 ### Added

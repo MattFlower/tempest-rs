@@ -13,6 +13,16 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.47.0] - 2026-12-14
+
+### Added
+
+- **Change Review now offers follow-ups.** Problems a review comes across that your change did not cause used to be left out of the report. The ones that check out are now listed under **Follow-ups**, after **Fix** and **Ask first**, and never hold up a pull request. Your agent asks what to do with each: start a new session from trunk, file a ticket, fix it here in a commit of its own, or discard it. Tickets go to Linear when the repository has a team key under **Repository Settings… → Linear**, and to GitHub otherwise. What you choose is remembered, so later reviews do not raise the same thing again. `tempest review follow-up` does the same from a terminal, and its `undo` takes a choice back.
+
+### Changed
+
+- Change Review now picks the model and effort for each of its steps itself, instead of following whatever you last chose for your own Claude and Codex sessions, so reviews behave the same from day to day. Measured on known defects, the new choices find as much as before and use noticeably less of your Claude plan: Claude reviews and checks findings on Opus at high effort, and ranks the findings it asks you about on Haiku.
+
 ## [0.46.1] - 2026-12-11
 
 ### Fixed

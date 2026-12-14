@@ -4,10 +4,10 @@
 //! depend on what the user last chose for their own sessions, and so that
 //! measurements stay comparable. Claude's are the cheapest that measured as
 //! well as Opus at `xhigh` (2026-12-12, `AI_DOCS/change-review.md`, "Models
-//! and effort"): Opus at `high` for the reviewer and the check, Haiku at
-//! `high` for the harm question, and Opus at `xhigh` for the reading
-//! question (cheaper models fix more beyond what was asked) and for pairing
-//! (not measured yet). The models are named
+//! and effort"): Opus at `high` for the reviewer and the check, and Haiku
+//! at `high` for the harm question. The reading question and pairing run on
+//! Opus at `high` too (2026-12-14), though the reading question measured
+//! slightly better at `xhigh` and pairing was not measured. The models are named
 //! by id, because an alias such as `haiku` can be pointed elsewhere in the
 //! user's settings. Codex runs at `medium` on its own default model.
 //!
@@ -62,8 +62,7 @@ impl Stage {
     /// Claude's model and effort at this stage.
     fn claude(self) -> (&'static str, &'static str) {
         match self {
-            Stage::Review | Stage::Check => (OPUS, "high"),
-            Stage::Pairing | Stage::Reading => (OPUS, "xhigh"),
+            Stage::Review | Stage::Check | Stage::Pairing | Stage::Reading => (OPUS, "high"),
             Stage::Harm => (HAIKU, "high"),
         }
     }
@@ -192,11 +191,11 @@ mod tests {
         );
         assert_eq!(
             from(ReviewAgentKind::Claude, Stage::Reading, none),
-            settings("claude-opus-5-5", "xhigh")
+            settings("claude-opus-5-5", "high")
         );
         assert_eq!(
             from(ReviewAgentKind::Claude, Stage::Pairing, none),
-            settings("claude-opus-5-5", "xhigh")
+            settings("claude-opus-5-5", "high")
         );
         assert_eq!(
             from(ReviewAgentKind::Claude, Stage::Harm, none),
@@ -233,7 +232,7 @@ mod tests {
         // An effort it does not know, or a model that would read as a flag,
         // is ignored.
         let claude = from(ReviewAgentKind::Claude, Stage::Reading, vars);
-        assert_eq!(claude, settings("claude-opus-5-5", "xhigh"));
+        assert_eq!(claude, settings("claude-opus-5-5", "high"));
         let agy = from(ReviewAgentKind::Antigravity, Stage::Check, vars);
         let ran =
             apply(invocation(ReviewAgentKind::Antigravity, &["agy", "--mode", "--print=hi"]), &agy);

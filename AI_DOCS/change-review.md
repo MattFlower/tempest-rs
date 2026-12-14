@@ -159,9 +159,8 @@ runs in plan mode and Codex in a read-only sandbox. The checker runs the
 same way as a reviewer.
 
 Each stage's model and effort are pinned (`settings.rs`), never the user's
-own defaults: Claude reviews and checks on Opus at `high`, asks the harm
-question on Haiku at `high`, and asks the reading question and pairs on Opus
-at `xhigh`; Codex runs at `medium` on its own default model. Models are named
+own defaults: Claude reviews, checks, pairs and asks the reading question
+on Opus at `high`, and asks the harm question on Haiku at `high`; Codex runs at `medium` on its own default model. Models are named
 by id, because an alias such as `haiku` can be pointed elsewhere in the
 user's settings. Why these: "Models and effort" below.
 
@@ -342,7 +341,8 @@ two read-only judges. A setting was taken only where it matched Opus at
   cost and six minutes a batch.
 - **Harm question:** every model rated the same findings serious, within
   `xhigh`'s own noise; Haiku costs about 3% of Opus.
-- **Reading question:** stays on Opus at `xhigh`. Opus at every effort
+- **Reading question:** was kept on Opus at `xhigh`, then moved to `high`
+  with the other Opus stages on 2026-12-14, accepting the cost below. Opus at every effort
   sends to Ask first the real defects whose fix would reach beyond what was
   asked, so the person decides whether the change grows; Sonnet at `high`
   leaves them under Fix, at half the cost, with Fix otherwise as clean, and

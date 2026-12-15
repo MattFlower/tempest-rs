@@ -509,9 +509,10 @@ pub fn evaluate_deterministic_gates(
             .filter(|s| !s.trim().is_empty())
             .ok_or("No verify_cmd or package test command")?;
         let tree = super::git(root, &["write-tree"])?;
+        let env = super::config::resolved_shell_env();
         let result = crate::process::run_with_timeout(
             &["sh".into(), "-c".into(), cmd.clone()],
-            None,
+            Some(&env),
             Some(root),
             None,
             std::time::Duration::from_secs(1800),

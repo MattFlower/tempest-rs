@@ -185,6 +185,32 @@ fn save(root: &Path, file: &str, data: &impl Serialize) -> Result<(), String> {
     crate::config::write_atomic(&root.join(file), &bytes).map_err(|e| format!("{file}: {e}"))
 }
 
+/// Process environment with `search_path` (the login shell's `PATH` plus common
+/// tool locations) merged ahead of any extra directories in the current `PATH`.
+/// Ensures GUI `.app` runs can execute `cargo`, `npm`, and prepare scripts.
+pub(super) fn shell_env(search_path: &str) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    if !search_path.is_empty() {
+        let mut combined = search_path.to_owned();
+        if let Some(current) = env.get("PATH") {
+            for dir in current.split(':').filter(|d| !d.is_empty()) {
+                if !combined.split(':').any(|existing| existing == dir) {
+                    combined.push(':');
+                    combined.push_str(dir);
+                }
+            }
+        }
+        env.insert("PATH".into(), combined);
+    }
+    env
+}
+
+/// Process environment with the user's resolved login-shell `PATH` merged in.
+/// Lives here because `arch::config` already bridges to `crate::config`.
+pub(super) fn resolved_shell_env() -> BTreeMap<String, String> {
+    shell_env(crate::config::resolved_path())
+}
+
 impl RatchetFile {
     pub fn load(root: &Path) -> Result<Self, String> {
         read_optional(&root.join(RATCHET))

@@ -13,7 +13,7 @@ use super::syntax::{self, SiteKind};
 pub use super::syntax::{FileFacts, Item, SymbolLocation, TestMetrics};
 use crate::vcs::diff_filter::is_excluded_diff_dir;
 
-const CACHE_VERSION: &str = "arch-parse-v14";
+const CACHE_VERSION: &str = "arch-parse-v15";
 
 pub struct SourceFile {
     pub hash: String,

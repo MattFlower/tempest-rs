@@ -1634,22 +1634,42 @@ const PAYLOAD_KEYS: &[&str] = &[
 /// Members a CLI's JSON envelope keeps the agent's text in.
 const ENVELOPE_KEYS: &[&str] = &["result", "response", "text", "output", "content", "message"];
 
-/// The agent's text inside a CLI envelope (`claude -p --output-format
-/// json` prints `{"type":"result","result":"..."}`), `None` if `map` is
-/// not one, or the error the envelope reports.
-fn envelope_text(map: &Map<String, Value>) -> Result<Option<String>, String> {
+/// What a parsed JSON object from a CLI's stdout turned out to be.
+enum Envelope {
+    /// The object is already the agent's payload, not a wrapper.
+    Payload,
+    /// A text field (`result`, `response`, …) inside a CLI wrapper.
+    Text(String),
+    /// A schema-validated JSON object (`--json-schema`'s `structured_output`).
+    Structured(String),
+}
+
+/// Inspect a CLI envelope (`claude -p --output-format json` prints
+/// `{"type":"result","result":"..."}` or `{"structured_output":{...}}`),
+/// returning the error it reports if any.
+fn envelope_text(map: &Map<String, Value>) -> Result<Envelope, String> {
     let text = ENVELOPE_KEYS.iter().find_map(|key| map.get(*key).and_then(Value::as_str));
-    if map.get("is_error").and_then(Value::as_bool) == Some(true) {
-        let said = text.or_else(|| map.get("subtype").and_then(Value::as_str));
+    let subtype = map.get("subtype").and_then(Value::as_str);
+    if map.get("is_error").and_then(Value::as_bool) == Some(true)
+        || subtype.is_some_and(|s| s.starts_with("error"))
+    {
+        let said = text.filter(|s| !s.trim().is_empty()).or(subtype);
         return Err(match said {
             Some(said) if !said.trim().is_empty() => format!("The agent reported an error: {said}"),
             _ => "The agent reported an error.".to_owned(),
         });
     }
     if PAYLOAD_KEYS.iter().any(|key| map.contains_key(*key)) {
-        return Ok(None);
+        return Ok(Envelope::Payload);
     }
-    Ok(text.map(str::to_owned))
+    if let Some(structured) = map.get("structured_output")
+        && structured.is_object()
+    {
+        return serde_json::to_string(structured)
+            .map(Envelope::Structured)
+            .map_err(|e| e.to_string());
+    }
+    Ok(text.map_or(Envelope::Payload, |s| Envelope::Text(s.to_owned())))
 }
 
 /// The text inside each ``` fence, in order.
@@ -1713,8 +1733,9 @@ fn extract_at_depth(raw: &str, depth: usize) -> Result<String, String> {
     }
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
         return match envelope_text(&map)? {
-            Some(inner) => extract_at_depth(&inner, depth + 1),
-            None => Ok(text.to_owned()),
+            Envelope::Text(inner) => extract_at_depth(&inner, depth + 1),
+            Envelope::Structured(json) => Ok(json),
+            Envelope::Payload => Ok(text.to_owned()),
         };
     }
     for block in fenced_blocks(text) {
@@ -1729,8 +1750,9 @@ fn extract_at_depth(raw: &str, depth: usize) -> Result<String, String> {
         let candidate = &text[start..=end];
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(candidate) {
             return match envelope_text(&map)? {
-                Some(inner) => extract_at_depth(&inner, depth + 1),
-                None => Ok(candidate.to_owned()),
+                Envelope::Text(inner) => extract_at_depth(&inner, depth + 1),
+                Envelope::Structured(json) => Ok(json),
+                Envelope::Payload => Ok(candidate.to_owned()),
             };
         }
     }
@@ -1746,10 +1768,12 @@ pub fn extract_json_object(raw: &str) -> Result<String, String> {
 /// The agent's text, out of a CLI envelope if it came in one.
 fn reply_text(raw: &str) -> Result<String, String> {
     let text = raw.trim();
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text)
-        && let Some(inner) = envelope_text(&map)?
-    {
-        return Ok(inner.trim().to_owned());
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
+        match envelope_text(&map)? {
+            Envelope::Text(inner) => return Ok(inner.trim().to_owned()),
+            Envelope::Structured(json) => return Ok(json),
+            Envelope::Payload => {}
+        }
     }
     Ok(text.to_owned())
 }
@@ -2029,7 +2053,7 @@ pub fn guide_agent_invocation(
 
 /// Whether a CLI error looks like an older binary rejecting one of the fast
 /// guide flags, in which case we fall back to the baseline invocation.
-fn is_unsupported_cli_flag_error(error: &str) -> bool {
+pub(crate) fn is_unsupported_cli_flag_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     [
         "unknown option",
@@ -3336,6 +3360,34 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
         let failed = serde_json::json!({"type":"result","is_error":true,"result":"Credit balance is too low"});
         let error = extract_json_object(&failed.to_string()).unwrap_err();
         assert!(error.contains("Credit balance is too low"));
+
+        let structured = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "",
+            "structured_output": {
+                "message": "not an inner envelope",
+                "ok": true
+            }
+        })
+        .to_string();
+        let extracted: Value =
+            serde_json::from_str(&extract_json_object(&structured).unwrap()).unwrap();
+        assert_eq!(extracted["message"], "not an inner envelope");
+        assert_eq!(extracted["ok"], true);
+
+        let error_subtype = serde_json::json!({
+            "type": "result",
+            "subtype": "error_max_structured_output_retries",
+            "is_error": false,
+            "result": "",
+            "structured_output": {"ok": true}
+        })
+        .to_string();
+        let err = extract_json_object(&error_subtype).unwrap_err();
+        assert!(err.contains("error_max_structured_output_retries"), "{err}");
+
         assert!(extract_json_object("").is_err());
         assert!(extract_json_object("no json here").is_err());
     }

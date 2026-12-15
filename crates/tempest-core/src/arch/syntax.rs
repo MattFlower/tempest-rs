@@ -62,6 +62,8 @@ pub(crate) struct Site {
     pub(crate) forwarded: Vec<(String, String)>,
     pub(crate) public_use: bool,
     pub(crate) published_use: bool,
+    /// Unrestricted `pub mod name;` declaration, which Gate 1 locks on root files.
+    pub(crate) published_mod: bool,
     /// Explicit Rust #[path] on a module declaration.
     pub path_attr: Option<String>,
     pub path_attribute_span: Option<Range<usize>>,
@@ -301,6 +303,7 @@ impl Collector<'_> {
             forwarded: vec![],
             public_use: false,
             published_use: false,
+            published_mod: false,
             bound_uses: vec![],
             path_attr: None,
             path_attribute_span: None,
@@ -438,6 +441,7 @@ impl Collector<'_> {
                     if !children(node).any(|c| c.kind() == "visibility_modifier") {
                         site.private_mod_at = Some(node.start_byte());
                     }
+                    site.published_mod = unrestricted(node, self.src);
                     site.declaration = Some(start..node.end_byte());
                     self.facts.sites.push(site);
                 }

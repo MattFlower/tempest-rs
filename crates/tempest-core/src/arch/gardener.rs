@@ -196,7 +196,7 @@ impl Run<'_> {
             return Err("Candidate contents differ from pinned HEAD".into());
         }
         if let Some(cmd) = self.options.prepare_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
-            prepare(tree, cmd, Duration::from_secs(1800))?;
+            prepare(tree, cmd, self.ctx.resolver.search_path(), Duration::from_secs(1800))?;
         }
         let packet = serde_json::json!({"candidate":r.candidate,"plan":plan,"policy":base.config});
         let prompt = format!(
@@ -301,10 +301,11 @@ impl Run<'_> {
     }
 }
 
-fn prepare(tree: &Path, cmd: &str, timeout: Duration) -> Result<(), String> {
+fn prepare(tree: &Path, cmd: &str, search_path: &str, timeout: Duration) -> Result<(), String> {
+    let env = shell_env(search_path);
     let result = crate::process::run_with_timeout(
         &["sh".into(), "-c".into(), cmd.into()],
-        None,
+        Some(&env),
         Some(tree),
         None,
         timeout,
@@ -587,7 +588,16 @@ pub fn garden_with(
                             .citation
                             .verbatim_quote
                             .clone(),
-                        Decision::Drop => "Coincidental or no proposed move".into(),
+                        Decision::Drop => {
+                            let answer = r.triage.as_ref().unwrap();
+                            if answer.coincidental {
+                                "Coincidental co-change".into()
+                            } else if !answer.contract_symbol_or_reason.trim().is_empty() {
+                                super::gates::redact_verification(&answer.contract_symbol_or_reason)
+                            } else {
+                                "No behavior-preserving move proposed".into()
+                            }
+                        }
                         Decision::DeferredContractOrSize => {
                             let answer = r.triage.as_ref().unwrap();
                             if answer.public_or_wire_contract_touched {
@@ -1032,7 +1042,7 @@ mod tests {
     fn a_failed_prepare_does_not_repeat_credentials() {
         let t = tempfile::tempdir().unwrap();
         let cmd = "echo api_token=private-one >&2; echo 'Bearer private-two'; echo kept; exit 1";
-        let err = prepare(t.path(), cmd, Duration::from_secs(10)).unwrap_err();
+        let err = prepare(t.path(), cmd, "", Duration::from_secs(10)).unwrap_err();
         assert!(!err.contains("private-one") && !err.contains("private-two"), "{err}");
         assert!(err.contains("[REDACTED]") && err.contains("kept"), "{err}");
     }
@@ -1042,12 +1052,13 @@ mod tests {
         let err = prepare(
             t.path(),
             "read line || { echo captured; echo diagnostic >&2; exit 7; }",
+            "",
             Duration::from_secs(2),
         )
         .unwrap_err();
         assert!(err.contains("captured") && err.contains("diagnostic") && err.contains("7"));
         assert!(
-            prepare(t.path(), "sleep 10", Duration::from_millis(30))
+            prepare(t.path(), "sleep 10", "", Duration::from_millis(30))
                 .unwrap_err()
                 .contains("timed out")
         );

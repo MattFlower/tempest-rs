@@ -671,3 +671,235 @@ fn a_policy_not_yet_at_trunk_gives_no_queue() {
     git(&repo, &["commit", "-qm", "policy"]);
     assert!(tempest_core::arch::workbench::candidates(&repo, &paths).unwrap().is_some());
 }
+
+#[test]
+fn triage_uses_json_schema_retries_prose_and_handles_nulls() {
+    struct TriageRunner {
+        mode: &'static str,
+        seen: Mutex<Vec<Vec<String>>>,
+    }
+    impl CommandRunner for TriageRunner {
+        fn run(&self, inv: &AgentInvocation, cwd: &Path, t: Duration) -> Result<String, String> {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if !prompt.starts_with("Triage this") {
+                return script::Script.run(inv, cwd, t);
+            }
+            let mut seen = self.seen.lock().unwrap();
+            let attempt = seen.len();
+            seen.push(inv.command.clone());
+            drop(seen);
+            match self.mode {
+                "structured" => {
+                    assert!(inv.command.iter().any(|a| a == "--json-schema"));
+                    let payload = json!({
+                        "written_intent": {"found": false, "file": null, "line": null, "verbatim_quote": null},
+                        "public_or_wire_contract_touched": false,
+                        "contract_symbol_or_reason": null,
+                        "coincidental": false,
+                        "worth_doing_evidence": null,
+                        "proposed_move": {
+                            "kind": "RouteViaExistingEntrypoint",
+                            "title": "Simplify internal dependencies",
+                            "non_mechanical_files": ["a/index.ts"]
+                        }
+                    });
+                    Ok(json!({
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": false,
+                        "result": "",
+                        "structured_output": payload
+                    })
+                    .to_string())
+                }
+                "flag_fallback" => {
+                    if inv.command.iter().any(|a| a == "--json-schema") {
+                        return Err("error: unknown option '--json-schema'".into());
+                    }
+                    script::Script.run(inv, cwd, t)
+                }
+                "prose_retry" | "structured_retry_err" => {
+                    if attempt == 0 {
+                        if self.mode == "structured_retry_err" {
+                            // Simulates ProcessRunner converting a nonzero Claude exit with
+                            // subtype error_max_structured_output_retries into Err.
+                            return Err(
+                                "The agent reported an error: error_max_structured_output_retries"
+                                    .into(),
+                            );
+                        }
+                        // First attempt returns prose with no JSON object.
+                        return Ok(json!({
+                            "type": "result",
+                            "subtype": "success",
+                            "is_error": false,
+                            "result": "I inspected the file and found no changes needed."
+                        })
+                        .to_string());
+                    }
+                    // Retry runs in SingleTurn mode (--tools "").
+                    let tools_pos = inv.command.iter().position(|a| a == "--tools");
+                    assert_eq!(
+                        tools_pos.and_then(|i| inv.command.get(i + 1)).map(String::as_str),
+                        Some("")
+                    );
+                    script::Script.run(inv, cwd, t)
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    for mode in ["structured", "flag_fallback", "prose_retry", "structured_retry_err"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fixture(&repo);
+        let options = GardenOptions {
+            runs_dir: tmp.path().join("runs"),
+            worktrees_dir: tmp.path().join("worktrees"),
+            max_candidates: 1,
+            dry_run: false,
+            html_out: None,
+            prepare_cmd: None,
+        };
+        let paths = Paths::new(tmp.path().join("state"));
+        let config = AppConfig {
+            claude_path: Some("/usr/bin/true".into()),
+            codex_path: Some("/usr/bin/false".into()),
+            ..Default::default()
+        };
+        let runner = TriageRunner { mode, seen: Default::default() };
+        let resolver = PathResolver::default();
+        let ctx =
+            AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+        let reports = garden(&repo, &options, &paths, &ctx).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, "survived", "{mode}: {}", reports[0].detail);
+        let seen = runner.seen.lock().unwrap();
+        if mode == "structured" {
+            assert_eq!(seen.len(), 1);
+        } else {
+            assert_eq!(seen.len(), 2, "{mode}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
+    struct NullMoveRunner {
+        mode: &'static str,
+    }
+    impl CommandRunner for NullMoveRunner {
+        fn run(&self, inv: &AgentInvocation, _: &Path, _: Duration) -> Result<String, String> {
+            assert!(inv.stdin.as_deref().unwrap_or("").starts_with("Triage this"));
+            let reply = match self.mode {
+                "intentional_null" => json!({
+                    "written_intent": {
+                        "found": true,
+                        "file": "ADR.md",
+                        "line": "1",
+                        "verbatim_quote": script::QUOTE
+                    },
+                    "public_or_wire_contract_touched": false,
+                    "contract_symbol_or_reason": "",
+                    "proposed_move": null,
+                    "coincidental": false,
+                    "worth_doing_evidence": []
+                }),
+                "contract_null" => json!({
+                    "written_intent": {"found": false, "file": "", "line": 0, "verbatim_quote": ""},
+                    "public_or_wire_contract_touched": true,
+                    "contract_symbol_or_reason": "pub mod usage is crate root API",
+                    "proposed_move": null,
+                    "coincidental": false,
+                    "worth_doing_evidence": []
+                }),
+                "no_move" => json!({
+                    "written_intent": {"found": false, "file": "", "line": 0, "verbatim_quote": ""},
+                    "public_or_wire_contract_touched": false,
+                    "contract_symbol_or_reason": "",
+                    "proposed_move": null,
+                    "coincidental": false,
+                    "worth_doing_evidence": []
+                }),
+                "redacted_drop" => json!({
+                    "written_intent": {"found": false, "file": "", "line": 0, "verbatim_quote": ""},
+                    "public_or_wire_contract_touched": false,
+                    "contract_symbol_or_reason": "Cannot safely move api_token=private-one",
+                    "proposed_move": null,
+                    "coincidental": false,
+                    "worth_doing_evidence": []
+                }),
+                "coincidental" => json!({
+                    "written_intent": {"found": false, "file": "", "line": 0, "verbatim_quote": ""},
+                    "public_or_wire_contract_touched": false,
+                    "contract_symbol_or_reason": "",
+                    "proposed_move": null,
+                    "coincidental": true,
+                    "worth_doing_evidence": []
+                }),
+                _ => unreachable!(),
+            };
+            Ok(reply.to_string())
+        }
+    }
+
+    for (mode, expected_status, expected_detail) in [
+        ("intentional_null", "SkipIntentional", script::QUOTE),
+        ("contract_null", "DeferredContractOrSize", "pub mod usage is crate root API"),
+        ("no_move", "Drop", "No behavior-preserving move proposed"),
+        ("redacted_drop", "Drop", "Cannot safely move [REDACTED]"),
+        ("coincidental", "Drop", "Coincidental co-change"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fixture(&repo);
+        if mode == "intentional_null" {
+            fs::write(repo.join("ADR.md"), format!("{}\n", script::QUOTE)).unwrap();
+            git(&repo, &["add", "ADR.md"]);
+            git(&repo, &["commit", "-qm", "add adr"]);
+        }
+        let options = GardenOptions {
+            runs_dir: tmp.path().join("runs"),
+            worktrees_dir: tmp.path().join("worktrees"),
+            max_candidates: 1,
+            dry_run: false,
+            html_out: None,
+            prepare_cmd: None,
+        };
+        let paths = Paths::new(tmp.path().join("state"));
+        let config = AppConfig {
+            claude_path: Some("/usr/bin/true".into()),
+            codex_path: Some("/usr/bin/false".into()),
+            ..Default::default()
+        };
+        let runner = NullMoveRunner { mode };
+        let resolver = PathResolver::default();
+        let ctx =
+            AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
+        let reports = garden(&repo, &options, &paths, &ctx).unwrap();
+        assert_eq!(reports.len(), 1);
+        let r = &reports[0];
+        assert_eq!(r.status, expected_status, "{mode}: {}", r.detail);
+        assert_eq!(r.detail, expected_detail, "{mode}");
+        let cooldown = CooldownFile::load(&repo).unwrap();
+        let entry = cooldown.get(&r.candidate.candidate_id, &r.candidate.files_hash);
+        match mode {
+            "intentional_null" => {
+                assert!(matches!(
+                    entry.unwrap().status,
+                    tempest_core::arch::config::CooldownStatus::Intentional
+                ));
+            }
+            "contract_null" => {
+                assert!(entry.is_none(), "deferred contract candidate must not be dismissed");
+            }
+            _ => {
+                assert!(matches!(
+                    entry.unwrap().status,
+                    tempest_core::arch::config::CooldownStatus::Dismissed
+                ));
+            }
+        }
+    }
+}

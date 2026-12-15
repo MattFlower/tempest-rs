@@ -338,8 +338,10 @@ fn cargo_witness(root: &Path, graph: &Graph) -> Result<BTreeSet<Witness>, String
     if !root.join("Cargo.toml").is_file() {
         return Ok(BTreeSet::new());
     }
+    let env = super::config::resolved_shell_env();
     let out = Command::new("cargo")
         .current_dir(root)
+        .envs(&env)
         .args(["check", "--offline", "--workspace", "--all-targets", "--message-format=json"])
         .output()
         .map_err(|e| format!("cargo check: {e}"))?;
@@ -529,6 +531,9 @@ pub(super) fn scan_with_cooldowns(
         if !hotspots.contains(e.from_file.as_str()) && !hotspots.contains(e.to_file.as_str()) {
             continue;
         }
+        if is_locked_root_module_declaration(&graph, &roots, e) {
+            continue;
+        }
         proposed.push(edge_candidate(e));
     }
     for c in &current.allowed_legacy_sccs {
@@ -668,6 +673,24 @@ pub(super) fn scan_with_cooldowns(
         ranked.truncate(limit);
     }
     Ok(ranked)
+}
+
+/// A `pub mod <child>;` declaration in a root file (such as `src/lib.rs`) is
+/// locked by Gate 1's published-export check, while Gate 2 requires the edge
+/// to disappear. No Gardener edit can satisfy both gates, so exclude it from
+/// `BreakRatchetEdge` candidates.
+fn is_locked_root_module_declaration(graph: &Graph, roots: &Roots, edge: &LegacyEdge) -> bool {
+    if !roots.entries.contains(&edge.from_file) {
+        return false;
+    }
+    let Some(file) = graph.files.get(&edge.from_file) else {
+        return false;
+    };
+    let start = (edge.from_file.clone(), 0);
+    let end = (edge.from_file.clone(), usize::MAX);
+    graph.rust.declarations.range(start..=end).any(|((_, i), target)| {
+        target == &edge.to_file && file.facts.sites.get(*i).is_some_and(|s| s.published_mod)
+    })
 }
 
 fn edge_candidate(e: &LegacyEdge) -> CandidateSpec {

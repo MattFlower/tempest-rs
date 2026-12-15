@@ -17,9 +17,11 @@ use gpui_kit::component::input::{
     spelling_context_menu,
 };
 use gpui_kit::component::input::{GoToDefinition, Redo, Search, Undo};
+use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, Render, Subscription, Task, Window, div, point, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use tempest_core::config::{AppConfig, PathResolver, RepoSettings};
 use tempest_core::editorconfig;
@@ -639,6 +641,8 @@ pub struct EditorView {
     blame_pinned: Option<blame::BlamePinned>,
     /// Counts background `git show` fetches for the pinned commit card.
     blame_detail_request: u64,
+    /// User toggled Git Annotate while the file was still loading.
+    pending_blame_on_load: bool,
     /// Vim keys, when the settings ask for them.
     vim: Option<vim::Vim>,
     /// Where the file really is, links followed: what it is known by
@@ -909,6 +913,7 @@ impl EditorView {
             blame_hover: None,
             blame_pinned: None,
             blame_detail_request: 0,
+            pending_blame_on_load: false,
             canonical: None,
             picker: None,
             rename: None,
@@ -1104,6 +1109,7 @@ impl EditorView {
             blame_hover: None,
             blame_pinned: None,
             blame_detail_request: 0,
+            pending_blame_on_load: false,
             canonical: None,
             picker: None,
             rename: None,
@@ -1145,6 +1151,12 @@ impl EditorView {
             Ok(text) => text,
             Err(error) => {
                 self.content = Content::Failed(error);
+                if std::mem::take(&mut self.pending_blame_on_load) {
+                    self.said = None;
+                    self.notice = Some(
+                        "Git Annotate: Cannot annotate a file that failed to load.".to_owned(),
+                    );
+                }
                 cx.notify();
                 return;
             }
@@ -1315,6 +1327,9 @@ impl EditorView {
         language::register(cx.weak_entity(), cx);
         self.show_for_smoke_run(window, cx);
         self.refresh_baseline(cx);
+        if std::mem::take(&mut self.pending_blame_on_load) {
+            self.toggle_git_annotate(cx);
+        }
         cx.notify();
     }
 
@@ -3085,6 +3100,530 @@ impl EditorView {
         }
         outcome.handled
     }
+
+    /// Whether Git Annotate is currently enabled for this editor.
+    pub fn is_blame_open(&self) -> bool {
+        self.blame.is_some()
+    }
+
+    /// Toggle the left-side Git Annotate gutter on or off.
+    pub fn toggle_git_annotate(&mut self, cx: &mut Context<Self>) {
+        if self.blame.is_some() {
+            self.close_git_annotate(cx);
+            return;
+        }
+        match &self.content {
+            Content::Loading => {
+                self.pending_blame_on_load = !self.pending_blame_on_load;
+                self.notice = None;
+                self.said = self
+                    .pending_blame_on_load
+                    .then(|| "Git Annotate will open once the file finishes loading.".to_owned());
+                cx.notify();
+                return;
+            }
+            Content::Failed(_) => {
+                self.pending_blame_on_load = false;
+                self.said = None;
+                self.notice =
+                    Some("Git Annotate: Cannot annotate a file that failed to load.".to_owned());
+                cx.notify();
+                return;
+            }
+            Content::Ready(_) => {}
+        }
+        self.close_diff_view(cx);
+        self.clear_gutter_hover(cx);
+        self.said = None;
+        self.notice = None;
+        self.blame = Some(blame::BlameState {
+            loading: true,
+            in_flight: false,
+            dirty: true,
+            refresh_immediately: false,
+            data: None,
+        });
+        self.refresh_blame(cx);
+        cx.notify();
+    }
+
+    /// Close Git Annotate and clear any hover/pinned commit cards.
+    pub fn close_git_annotate(&mut self, cx: &mut Context<Self>) {
+        self.blame_request = self.blame_request.wrapping_add(1);
+        self.blame_detail_request = self.blame_detail_request.wrapping_add(1);
+        self.blame_refresh_scheduled = false;
+        self.pending_blame_on_load = false;
+        let changed = self.blame.take().is_some()
+            | self.blame_hover.take().is_some()
+            | self.blame_pinned.take().is_some();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Hide the blame hover card without affecting a pinned commit card.
+    pub(super) fn clear_blame_hover(&mut self, cx: &mut Context<Self>) {
+        if self.blame_hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Dismiss the pinned commit detail card and cancel any pending `git show`.
+    pub(super) fn clear_blame_pinned(&mut self, cx: &mut Context<Self>) {
+        self.blame_detail_request = self.blame_detail_request.wrapping_add(1);
+        if self.blame_pinned.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Copy `hash` to the system clipboard and acknowledge it, updating the
+    /// pinned card's button only when the copied hash matches the pinned commit.
+    fn copy_blame_hash(&mut self, hash: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(hash.to_owned()));
+        let short: String = hash.chars().take(8).collect();
+        self.said = Some(format!("Copied commit {short}."));
+        if let Some(pinned) = &mut self.blame_pinned
+            && pinned.commit_hash == hash
+        {
+            pinned.copied = true;
+        }
+        cx.notify();
+    }
+
+    /// Schedule a debounced blame refresh after buffer edits without spawning
+    /// overlapping `git blame` processes while one is already in flight.
+    fn schedule_blame_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(blame_state) = &mut self.blame else {
+            return;
+        };
+        blame_state.dirty = true;
+        if blame_state.in_flight || std::mem::replace(&mut self.blame_refresh_scheduled, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(blame::BLAME_REFRESH_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                this.blame_refresh_scheduled = false;
+                if this.blame.is_some() {
+                    this.start_blame_request(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Request an immediate `git blame` refresh (or coalesce onto the single
+    /// in-flight run so it re-runs immediately upon completion).
+    pub(super) fn refresh_blame(&mut self, cx: &mut Context<Self>) {
+        let Some(blame_state) = &mut self.blame else {
+            return;
+        };
+        blame_state.dirty = true;
+        if blame_state.in_flight {
+            blame_state.refresh_immediately = true;
+            return;
+        }
+        self.start_blame_request(cx);
+    }
+
+    /// Start a single background `git blame --porcelain --contents -` run for
+    /// the current editor buffer.
+    fn start_blame_request(&mut self, cx: &mut Context<Self>) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let Some(blame_state) = &mut self.blame else {
+            return;
+        };
+        if blame_state.in_flight {
+            blame_state.dirty = true;
+            return;
+        }
+        blame_state.loading = true;
+        blame_state.in_flight = true;
+        blame_state.dirty = false;
+        blame_state.refresh_immediately = false;
+        self.blame_request = self.blame_request.wrapping_add(1);
+        let request_id = self.blame_request;
+        let revision = self.text_revision;
+        let store = self.store.clone();
+        let config = self.format.as_ref().map(|f| f.config.clone()).unwrap_or_default();
+        // O(1) rope snapshot; materialize bytes on the background executor.
+        let rope = state.read(cx).text().clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = rope.to_string();
+                    let bytes = text.as_bytes();
+                    match &store {
+                        FileStore::Local(path) => blame::run_local_blame(path, bytes, &config),
+                        FileStore::Remote { host, remote_path } => {
+                            host.git_blame(remote_path, Some(bytes))
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.blame_request != request_id {
+                    return;
+                }
+                let Some(blame_state) = &mut this.blame else {
+                    return;
+                };
+                blame_state.in_flight = false;
+                match result {
+                    Ok(file) => {
+                        let data = Arc::new(file);
+                        // Validate hover and pinned cards by commit hash (not parse-order index).
+                        if let Some(hover) = &mut this.blame_hover {
+                            match data
+                                .line_info(hover.row)
+                                .filter(|(_, c)| c.hash == hover.commit_hash)
+                            {
+                                Some((l, _)) => hover.commit_idx = l.commit,
+                                None => this.blame_hover = None,
+                            }
+                        }
+                        if let Some(pinned) = &mut this.blame_pinned {
+                            match data
+                                .line_info(pinned.row)
+                                .filter(|(_, c)| c.hash == pinned.commit_hash)
+                            {
+                                Some((l, _)) => pinned.commit_idx = l.commit,
+                                None => {
+                                    this.blame_pinned = None;
+                                    this.blame_detail_request =
+                                        this.blame_detail_request.wrapping_add(1);
+                                }
+                            }
+                        }
+                        let needs_immediate = std::mem::take(&mut blame_state.refresh_immediately);
+                        let dirty = blame_state.dirty;
+                        blame_state.data = Some(data);
+                        blame_state.loading = false;
+                        // If the user kept typing while `git blame` ran, schedule another pass.
+                        if needs_immediate {
+                            this.start_blame_request(cx);
+                        } else if dirty || this.text_revision != revision {
+                            this.schedule_blame_refresh(cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        // Never keep obsolete attribution attached to edited lines on error.
+                        this.blame = None;
+                        this.blame_hover = None;
+                        this.blame_pinned = None;
+                        this.blame_refresh_scheduled = false;
+                        this.blame_detail_request = this.blame_detail_request.wrapping_add(1);
+                        this.said = None;
+                        this.notice = Some(format!("Git Annotate: {error}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn blame_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let line_height = state.read(cx).line_height().unwrap_or(px(20.));
+        let delta_y = match event.delta {
+            ScrollDelta::Pixels(p) => f64::from(f32::from(p.y)),
+            ScrollDelta::Lines(l) => f64::from(l.y) * f64::from(f32::from(line_height)),
+        };
+        if delta_y != 0.0 {
+            state.update(cx, |s, cx| s.scroll_by_y_f64(delta_y, cx));
+            self.clear_blame_hover(cx);
+            cx.notify();
+        }
+    }
+
+    fn blame_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Content::Ready(state), Some(data)) =
+            (&self.content, self.blame.as_ref().and_then(|b| b.data.clone()))
+        else {
+            self.clear_blame_hover(cx);
+            return;
+        };
+        let Some((row, _)) = blame::blame_row_at_y(state.read(cx), event.position.y) else {
+            self.clear_blame_hover(cx);
+            return;
+        };
+        let Some((line, commit)) = data.line_info(row) else {
+            self.clear_blame_hover(cx);
+            return;
+        };
+        self.clear_gutter_hover(cx);
+        if self.blame_hover.as_ref().is_some_and(|h| h.row == row && h.commit_hash == commit.hash) {
+            return;
+        }
+        self.blame_hover = Some(blame::BlameHover {
+            row,
+            commit_idx: line.commit,
+            commit_hash: commit.hash.clone(),
+        });
+        cx.notify();
+    }
+
+    fn blame_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        // Focus this editor so Escape dismisses the pinned card even when focus was in another pane.
+        self.focus(window, cx);
+        let (Content::Ready(state), Some(data)) =
+            (&self.content, self.blame.as_ref().and_then(|b| b.data.clone()))
+        else {
+            return;
+        };
+        let Some((row, _)) = blame::blame_row_at_y(state.read(cx), event.position.y) else {
+            self.clear_blame_pinned(cx);
+            return;
+        };
+        let Some((line, commit)) = data.line_info(row) else {
+            self.clear_blame_pinned(cx);
+            return;
+        };
+        // Clicking the already-pinned row toggles the commit card closed.
+        if self.blame_pinned.as_ref().is_some_and(|p| p.row == row && p.commit_hash == commit.hash)
+        {
+            self.clear_blame_pinned(cx);
+            return;
+        }
+        self.blame_hover = None;
+        self.blame_detail_request = self.blame_detail_request.wrapping_add(1);
+        let request_id = self.blame_detail_request;
+
+        if commit.is_uncommitted {
+            self.blame_pinned = Some(blame::BlamePinned {
+                row,
+                commit_idx: line.commit,
+                commit_hash: commit.hash.clone(),
+                full_message: Some(Ok("Modified in working tree or unsaved buffer.".to_owned())),
+                copied: false,
+            });
+            cx.notify();
+            return;
+        }
+
+        let hash = commit.hash.clone();
+        self.blame_pinned = Some(blame::BlamePinned {
+            row,
+            commit_idx: line.commit,
+            commit_hash: hash.clone(),
+            full_message: None,
+            copied: false,
+        });
+        cx.notify();
+
+        let store = self.store.clone();
+        let config = self.format.as_ref().map(|f| f.config.clone()).unwrap_or_default();
+        let expected_hash = hash.clone();
+        cx.spawn(async move |this, cx| {
+            let message = cx
+                .background_executor()
+                .spawn(async move {
+                    match &store {
+                        FileStore::Local(path) => {
+                            blame::run_local_commit_message(path, &hash, &config)
+                        }
+                        FileStore::Remote { host, remote_path } => {
+                            host.git_commit_message(remote_path, &hash)
+                        }
+                    }
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.blame_detail_request == request_id
+                    && let Some(pinned) = &mut this.blame_pinned
+                    && pinned.commit_hash == expected_hash
+                {
+                    pinned.full_message = Some(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn blame_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        // Focus this editor so NativeMenu actions dispatch to the clicked pane, not another pane.
+        self.focus(window, cx);
+        let mut menu = NativeMenu::new();
+        if let (Content::Ready(state), Some(data)) =
+            (&self.content, self.blame.as_ref().and_then(|b| b.data.as_ref()))
+            && let Some((row, _)) = blame::blame_row_at_y(state.read(cx), event.position.y)
+            && let Some((_, commit)) = data.line_info(row)
+            && !commit.is_uncommitted
+        {
+            menu = menu
+                .menu(
+                    format!("Copy Commit Hash ({})", commit.short_hash),
+                    Box::new(blame::CopyBlameHash(commit.hash.clone())),
+                )
+                .separator();
+        }
+        menu = menu.menu("Close Git Annotate", Box::new(blame::ToggleGitAnnotate));
+        menu.show(event.position, window, cx);
+    }
+
+    fn render_blame_header(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.session_baseline.is_some() || self.diff_view.is_some() {
+            return None;
+        }
+        let blame_state = self.blame.as_ref()?;
+        let refresh = blame::blame_header_button("editor-blame-refresh", "Refresh")
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_blame(cx)))
+            .into_any_element();
+        let close = blame::blame_header_button("editor-blame-close", "Close")
+            .on_click(cx.listener(|this, _, _, cx| this.close_git_annotate(cx)))
+            .into_any_element();
+        Some(blame::build_blame_header(blame_state, refresh, close))
+    }
+
+    fn render_blame_gutter(
+        &self,
+        state: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let blame_state = self.blame.as_ref()?;
+        let painter = blame::paint_blame_gutter_canvas(
+            state.clone(),
+            blame_state.data.clone(),
+            blame_state.loading,
+            self.blame_hover.as_ref().map(|h| h.commit_idx),
+            self.blame_pinned.as_ref().map(|p| p.commit_idx),
+        );
+        Some(
+            div()
+                .id("editor-blame-gutter")
+                .debug_selector(|| "editor-blame-gutter".to_owned())
+                .flex_none()
+                .w(px(blame::BLAME_GUTTER_WIDTH))
+                .h_full()
+                .overflow_hidden()
+                .bg(theme::crust())
+                .border_r_1()
+                .border_color(theme::surface0())
+                .cursor_pointer()
+                .on_scroll(cx.listener(Self::blame_scroll_wheel))
+                .on_mouse_move(cx.listener(Self::blame_mouse_move))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !hovered {
+                        this.clear_blame_hover(cx);
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::blame_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::blame_context_menu))
+                .child(painter)
+                .into_any_element(),
+        )
+    }
+
+    fn render_blame_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Content::Ready(state) = &self.content else {
+            return None;
+        };
+        let data = self.blame.as_ref()?.data.as_ref()?;
+        let state_ref = state.read(cx);
+
+        if let Some(pinned) = &self.blame_pinned {
+            let (line, commit) = data.line_info(pinned.row)?;
+            if commit.hash != pinned.commit_hash {
+                return None;
+            }
+            // Compute anchor live from the row's current bounds so scrolling,
+            // split resizing, or moving the tab never leaves a floating card stranded.
+            let row_bounds = state_ref.row_bounds(pinned.row)?;
+            let anchor = point(row_bounds.origin.x + px(4.), row_bounds.origin.y);
+            let copy_button = (!commit.is_uncommitted).then(|| {
+                let hash_for_copy = commit.hash.clone();
+                let copy_label = if pinned.copied { "Copied" } else { "Copy hash" };
+                blame::blame_header_button("blame-copy-hash", copy_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_blame_hash(&hash_for_copy, cx);
+                    }))
+                    .into_any_element()
+            });
+            let close_button = blame::blame_header_button("blame-pinned-close", "Close")
+                .on_click(cx.listener(|this, _, _, cx| this.clear_blame_pinned(cx)))
+                .into_any_element();
+            return Some(blame::build_blame_pinned_card(
+                line,
+                commit,
+                pinned,
+                anchor,
+                copy_button,
+                close_button,
+            ));
+        }
+
+        let hover = self.blame_hover.as_ref()?;
+        let (line, commit) = data.line_info(hover.row)?;
+        if commit.hash != hover.commit_hash {
+            return None;
+        }
+        let row_bounds = state_ref.row_bounds(hover.row)?;
+        let anchor = point(row_bounds.origin.x + px(4.), row_bounds.origin.y);
+        Some(blame::build_blame_hover_card(line, commit, anchor))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blame_file(&self) -> Option<&blame::BlameFile> {
+        self.blame.as_ref().and_then(|b| b.data.as_deref())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blame_hovered_row(&self) -> Option<usize> {
+        self.blame_hover.as_ref().map(|h| h.row)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blame_pinned_row(&self) -> Option<usize> {
+        self.blame_pinned.as_ref().map(|p| p.row)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blame_pinned_message(&self) -> Option<&str> {
+        self.blame_pinned
+            .as_ref()
+            .and_then(|p| p.full_message.as_ref())
+            .and_then(|res| res.as_deref().ok())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blame_row_point(&self, row: usize, cx: &App) -> Option<Point<Pixels>> {
+        let Content::Ready(state) = &self.content else {
+            return None;
+        };
+        let bounds = state.read(cx).row_bounds(row)?;
+        Some(point(bounds.origin.x - px(40.), bounds.center().y))
+    }
 }
 
 impl Drop for EditorView {
@@ -3153,7 +3692,9 @@ impl Render for EditorView {
                 Content::Ready(state) => {
                     let view = cx.weak_entity();
                     let blame_gutter = self.render_blame_gutter(state, cx);
-                    let state_for_menu = state.clone();
+                    // Weak handle avoids a strong reference cycle: Input stores this
+                    // closure inside EditorState's context_menu_handler.
+                    let state_for_menu = state.downgrade();
                     let blame_open = self.is_blame_open();
                     div()
                         .id("editor-body")
@@ -3181,7 +3722,10 @@ impl Render for EditorView {
                                         .h_full()
                                         .appearance(false)
                                         .context_menu(move |menu, _, cx| {
-                                            let state_ref = state_for_menu.read(cx);
+                                            let Some(state) = state_for_menu.upgrade() else {
+                                                return menu;
+                                            };
+                                            let state_ref = state.read(cx);
                                             let on_gutter = matches!(
                                                 state_ref.context_menu_hit(),
                                                 Some(InputHit {
@@ -4180,5 +4724,250 @@ mod tests {
         }
         drop(save_task);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "rev C\n");
+    }
+
+    fn init_blame_repo(dir: &Path) -> PathBuf {
+        let run = |args: &[&str], author: &str, email: &str, date: &str| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", author)
+                .env("GIT_AUTHOR_EMAIL", email)
+                .env("GIT_COMMITTER_NAME", author)
+                .env("GIT_COMMITTER_EMAIL", email)
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"], "Alice Dev", "alice@example.com", "1700000000 +0000");
+        let file = dir.join("sample.rs");
+        std::fs::write(&file, "fn one() {}\n").unwrap();
+        run(&["add", "sample.rs"], "Alice Dev", "alice@example.com", "1700000000 +0000");
+        run(
+            &["commit", "-m", "Add first function\n\nBody explaining commit one."],
+            "Alice Dev",
+            "alice@example.com",
+            "1700000000 +0000",
+        );
+        std::fs::write(&file, "fn one() {}\nfn two() {}\n").unwrap();
+        run(
+            &["commit", "-am", "Add second function\n\nBody explaining commit two."],
+            "Bob Ops",
+            "bob@example.com",
+            "1700086400 +0000",
+        );
+        std::fs::write(&file, "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();
+        run(
+            &["commit", "-am", "Add third function"],
+            "Carol QA",
+            "carol@example.com",
+            "1700172800 +0000",
+        );
+        file
+    }
+
+    #[gpui_kit::test]
+    fn git_annotate_loads_pins_focuses_tracks_hashes_and_live_edits(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = init_blame_repo(dir.path());
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(file, None, None, None, None, window, cx)
+        });
+        let wait =
+            |cx: &mut gpui_kit::VisualTestContext,
+             what: &str,
+             mut ready: Box<dyn FnMut(&mut gpui_kit::VisualTestContext) -> bool>| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !ready(cx) {
+                    assert!(std::time::Instant::now() < deadline, "timed out waiting for: {what}");
+                    cx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+        wait(
+            cx,
+            "editor ready",
+            Box::new(|cx| view.read_with(cx, |v, cx| v.ready_text(cx).is_some())),
+        );
+
+        view.update_in(cx, |v, window, cx| {
+            assert!(v.run_command("editor.git-annotate", window, cx));
+        });
+        wait(
+            cx,
+            "blame data loaded",
+            Box::new(|cx| view.read_with(cx, |v, _| v.is_blame_open() && v.blame_file().is_some())),
+        );
+        let hash_b = view.read_with(cx, |v, _| {
+            let blame = v.blame_file().expect("blame loaded");
+            assert_eq!(blame.lines.len(), 3);
+            assert_eq!(blame.line_info(0).unwrap().1.author, "Alice Dev");
+            assert_eq!(blame.line_info(1).unwrap().1.author, "Bob Ops");
+            assert_eq!(blame.line_info(2).unwrap().1.author, "Carol QA");
+            blame.line_info(1).unwrap().1.hash.clone()
+        });
+
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+
+        // Hover row 0 in the blame gutter.
+        let pt0 = view.read_with(cx, |v, cx| v.blame_row_point(0, cx)).expect("row 0 point");
+        cx.simulate_mouse_move(pt0, None, Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.blame_hovered_row(), Some(0)));
+
+        // Click row 0 to pin commit detail card (and focus the editor so Escape works without extra focus).
+        cx.simulate_mouse_down(pt0, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(pt0, MouseButton::Left, Default::default());
+        wait(
+            cx,
+            "pinned commit message loaded",
+            Box::new(|cx| {
+                view.read_with(cx, |v, _| {
+                    v.blame_pinned_row() == Some(0)
+                        && v.blame_pinned_message()
+                            .is_some_and(|m| m.contains("Body explaining commit one."))
+                })
+            }),
+        );
+
+        // Copying a DIFFERENT commit's hash must not mark the pinned commit as copied.
+        view.update(cx, |v, cx| v.copy_blame_hash(&hash_b, cx));
+        view.read_with(cx, |v, _| {
+            assert!(!v.blame_pinned.as_ref().unwrap().copied);
+        });
+
+        // Escape dismisses the pinned card (because clicking the blame row focused the editor).
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.is_blame_open());
+            assert_eq!(v.blame_pinned_row(), None);
+        });
+
+        // Pin row 1 (commit B, parse index 1), then delete row 1 so commit C moves into row 1
+        // and also gets parse index 1: refresh MUST drop the stale pin for commit B.
+        let pt1 = view.read_with(cx, |v, cx| v.blame_row_point(1, cx)).expect("row 1 point");
+        cx.simulate_mouse_down(pt1, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(pt1, MouseButton::Left, Default::default());
+        wait(
+            cx,
+            "row 1 pinned",
+            Box::new(|cx| {
+                view.read_with(cx, |v, _| {
+                    v.blame_pinned_row() == Some(1)
+                        && v.blame_pinned_message()
+                            .is_some_and(|m| m.contains("Body explaining commit two."))
+                })
+            }),
+        );
+        view.update_in(cx, |v, window, cx| {
+            v.set_text_for_test("fn one() {}\nfn three() {}\n", window, cx);
+            v.refresh_blame(cx);
+        });
+        wait(
+            cx,
+            "deleted pinned row clears pin when commit hash changes",
+            Box::new(|cx| {
+                view.read_with(cx, |v, _| {
+                    v.blame_file().is_some_and(|b| b.lines.len() == 2)
+                        && v.blame_pinned_row().is_none()
+                })
+            }),
+        );
+
+        // Live edit marks the modified line as uncommitted.
+        view.update_in(cx, |v, window, cx| {
+            v.set_text_for_test("fn one() {}\nfn edited() {}\n", window, cx);
+            v.refresh_blame(cx);
+        });
+        wait(
+            cx,
+            "live edit reflected in blame",
+            Box::new(|cx| {
+                view.read_with(cx, |v, _| {
+                    v.blame_file()
+                        .and_then(|b| b.line_info(1))
+                        .is_some_and(|(_, c)| c.is_uncommitted)
+                })
+            }),
+        );
+
+        // Toggle off clears blame state cleanly.
+        view.update_in(cx, |v, window, cx| {
+            assert!(v.run_command("editor.git-annotate", window, cx));
+        });
+        view.read_with(cx, |v, _| {
+            assert!(!v.is_blame_open());
+            assert!(v.blame_file().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn git_annotate_reports_notice_for_untracked_and_failed_files(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _ = init_blame_repo(dir.path());
+        let untracked = dir.path().join("untracked.rs");
+        std::fs::write(&untracked, "fn brand_new() {}\n").unwrap();
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(untracked, None, None, None, None, window, cx)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !view.read_with(cx, |v, cx| v.ready_text(cx).is_some()) {
+            assert!(std::time::Instant::now() < deadline);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        view.update_in(cx, |v, window, cx| {
+            assert!(v.run_command("editor.git-annotate", window, cx));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !view.read_with(cx, |v, _| {
+            !v.is_blame_open()
+                && v.notice.as_deref().is_some_and(|n| n.contains("not tracked by Git"))
+        }) {
+            assert!(std::time::Instant::now() < deadline);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // A missing/failed file also reports a notice instead of silently doing nothing.
+        let missing = dir.path().join("does-not-exist.rs");
+        let (failed_view, cx2) = cx.add_window_view(|window, cx| {
+            EditorView::new(missing, None, None, None, None, window, cx)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !failed_view.read_with(cx2, |v, _| matches!(v.content, Content::Failed(_))) {
+            assert!(std::time::Instant::now() < deadline);
+            cx2.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        failed_view.update_in(cx2, |v, window, cx| {
+            assert!(v.run_command("editor.git-annotate", window, cx));
+        });
+        failed_view.read_with(cx2, |v, _| {
+            assert!(!v.is_blame_open());
+            assert!(
+                v.notice.as_deref().is_some_and(|n| n.contains("failed to load")),
+                "expected failure notice, got {:?}",
+                v.notice
+            );
+        });
     }
 }

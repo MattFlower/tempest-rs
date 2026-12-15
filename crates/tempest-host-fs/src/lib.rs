@@ -1657,22 +1657,35 @@ impl HostFs {
         contents: Option<&[u8]>,
     ) -> Result<vcs::git_blame::BlameFile, vcs::git_blame::BlameError> {
         use vcs::git_blame::{BlameError, interpret_blame_error, parse_blame_porcelain};
-        let slash = remote_file.rfind('/').ok_or(BlameError::NotAGitRepo)?;
-        let dir = if slash == 0 { "/" } else { &remote_file[..slash] };
-        let name = &remote_file[slash + 1..];
+        if contents.is_some_and(|bytes| bytes.len() > MAX_REMOTE_BYTES) {
+            return Err(BlameError::TooLarge);
+        }
+        // Resolve tracked symlinks so git blame compares target text against
+        // the target file's history instead of the 1-line symlink blob.
+        let resolved =
+            self.canonicalize_path(remote_file).unwrap_or_else(|| remote_file.to_owned());
+        let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
+        let dir = if slash == 0 { "/" } else { &resolved[..slash] };
+        let name = &resolved[slash + 1..];
         if name.is_empty() {
             return Err(BlameError::Failed("Invalid remote file path.".to_owned()));
         }
         let target = format!("./{name}");
-        let stdin = contents.filter(|bytes| bytes.len() <= MAX_REMOTE_BYTES);
         let mut argv = vec!["git", "--literal-pathspecs", "blame", "--porcelain"];
-        if stdin.is_some() {
+        if contents.is_some() {
             argv.extend(["--contents", "-"]);
         }
         argv.extend(["--", &target]);
         let out = self
             .client()
-            .exec_argv(Some(&self.machine), &argv, Some(dir), &BTreeMap::new(), stdin, GIT_TIMEOUT)
+            .exec_argv(
+                Some(&self.machine),
+                &argv,
+                Some(dir),
+                &BTreeMap::new(),
+                contents,
+                GIT_TIMEOUT,
+            )
             .map_err(|err| BlameError::Failed(err.to_string()))?;
         if out.timed_out {
             return Err(BlameError::Failed("git blame timed out on remote host.".to_owned()));
@@ -1693,12 +1706,14 @@ impl HostFs {
         remote_file: &str,
         hash: &str,
     ) -> Result<String, vcs::git_blame::BlameError> {
-        use vcs::git_blame::BlameError;
-        if !vcs::is_commit_id(hash) || hash.bytes().all(|b| b == b'0') {
+        use vcs::git_blame::{BlameError, is_full_blame_hash};
+        if !is_full_blame_hash(hash) || hash.bytes().all(|b| b == b'0') {
             return Err(BlameError::Failed("Invalid commit hash.".to_owned()));
         }
-        let slash = remote_file.rfind('/').ok_or(BlameError::NotAGitRepo)?;
-        let dir = if slash == 0 { "/" } else { &remote_file[..slash] };
+        let resolved =
+            self.canonicalize_path(remote_file).unwrap_or_else(|| remote_file.to_owned());
+        let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
+        let dir = if slash == 0 { "/" } else { &resolved[..slash] };
         let out = self
             .client()
             .exec_argv(
@@ -1712,6 +1727,9 @@ impl HostFs {
             .map_err(|err| BlameError::Failed(err.to_string()))?;
         if out.timed_out {
             return Err(BlameError::Failed("git show timed out on remote host.".to_owned()));
+        }
+        if out.truncated {
+            return Err(BlameError::TooLarge);
         }
         let code = out.code.unwrap_or(-1);
         if code != 0 {

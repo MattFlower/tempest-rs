@@ -1,12 +1,11 @@
-//! Git annotate (`git blame --porcelain`) for the built-in editor.
+//! Pure parser, data types, error classification, and formatting helpers for
+//! `git blame --porcelain` annotations in the built-in editor.
 //!
-//! Every subprocess function here blocks; call them off the main thread.
+//! Kept free of `vcs` / `config` back-edges so it stays a leaf module; the
+//! blocking subprocess runners live in `vcs::git_blame` / `vcs::git_commit_message`.
 
 use std::collections::HashMap;
-use std::path::Path;
 
-use super::{Tool, is_commit_id};
-use crate::config::{AppConfig, PathResolver};
 use crate::time;
 
 /// Cap `git blame --porcelain` stdout so a huge file cannot exhaust memory.
@@ -172,12 +171,81 @@ pub fn abbreviate_author(name: &str, max_chars: usize) -> String {
     out
 }
 
-fn is_full_blame_hash(token: &str) -> bool {
-    (40..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
+/// True only for exact Git full object IDs: 40 hex chars (SHA-1) or 64 hex chars (SHA-256).
+pub fn is_full_blame_hash(token: &str) -> bool {
+    (token.len() == 40 || token.len() == 64) && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn strip_angle_brackets(mail: &str) -> String {
     mail.trim().trim_start_matches('<').trim_end_matches('>').to_owned()
+}
+
+/// Decode a Git C-quoted pathname (e.g. `"caf\303\251.rs"` -> `café.rs`).
+pub fn unquote_git_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return raw.to_owned();
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            let next = inner[i + 1];
+            match next {
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                b'\\' | b'"' => {
+                    out.push(next);
+                    i += 2;
+                }
+                b'0'..=b'3'
+                    if i + 3 < inner.len()
+                        && (b'0'..=b'7').contains(&inner[i + 2])
+                        && (b'0'..=b'7').contains(&inner[i + 3]) =>
+                {
+                    let val =
+                        ((next - b'0') << 6) | ((inner[i + 2] - b'0') << 3) | (inner[i + 3] - b'0');
+                    out.push(val);
+                    i += 4;
+                }
+                _ => {
+                    out.push(next);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Parse raw `git blame --porcelain` stdout bytes into a [`BlameFile`].
@@ -187,6 +255,9 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
     }
 
     let mut commits: Vec<BlameCommit> = Vec::new();
+    // Remember each commit's most recent `(filename, previous)` so repeated
+    // lines in a `--porcelain` group inherit the path metadata Git omits.
+    let mut commit_paths: Vec<(String, Option<(String, String)>)> = Vec::new();
     let mut commit_index: HashMap<String, usize> = HashMap::new();
     let mut entries: Vec<BlameLine> = Vec::new();
 
@@ -212,7 +283,6 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
             if raw_line.starts_with(b"\t") {
                 let pending = current.take().expect("checked as_mut");
                 let idx = if let Some(&existing) = commit_index.get(&pending.hash) {
-                    // Fill in any fields if a later stanza supplies them.
                     let commit = &mut commits[existing];
                     if let Some(author) = pending.author {
                         commit.author = author;
@@ -249,14 +319,22 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
                         is_uncommitted,
                         is_boundary: pending.is_boundary,
                     });
+                    commit_paths.push((String::new(), None));
                     idx
                 };
+                if let Some(filename) = pending.filename {
+                    commit_paths[idx].0 = filename;
+                }
+                if let Some(previous) = pending.previous {
+                    commit_paths[idx].1 = Some(previous);
+                }
+                let (filename, previous) = commit_paths[idx].clone();
                 entries.push(BlameLine {
                     commit: idx,
                     orig_line: pending.orig_line,
                     final_line: pending.final_line,
-                    filename: pending.filename.unwrap_or_default(),
-                    previous: pending.previous,
+                    filename,
+                    previous,
                 });
                 continue;
             }
@@ -278,12 +356,12 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
             } else if let Some(rest) = text.strip_prefix("summary ") {
                 pending.summary = Some(rest.to_owned());
             } else if let Some(rest) = text.strip_prefix("filename ") {
-                pending.filename = Some(rest.to_owned());
+                pending.filename = Some(unquote_git_path(rest));
             } else if let Some(rest) = text.strip_prefix("previous ")
                 && let Some((prev_hash, prev_path)) = rest.split_once(' ')
                 && is_full_blame_hash(prev_hash)
             {
-                pending.previous = Some((prev_hash.to_owned(), prev_path.to_owned()));
+                pending.previous = Some((prev_hash.to_owned(), unquote_git_path(prev_path)));
             }
             continue;
         }
@@ -322,6 +400,10 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
         });
     }
 
+    if current.is_some() {
+        return Err(BlameError::Failed("Unexpected end of git blame output.".to_owned()));
+    }
+
     entries.sort_by_key(|line| line.final_line);
     let mut min_time: Option<i64> = None;
     let mut max_time: Option<i64> = None;
@@ -338,19 +420,21 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
 
 /// Interpret a non-zero `git blame` exit status and stderr into a clean [`BlameError`].
 pub fn interpret_blame_error(code: i32, stderr: &str) -> BlameError {
+    for raw_line in stderr.lines() {
+        let lower = raw_line.trim().to_ascii_lowercase();
+        if lower.starts_with("fatal: no such path ")
+            || lower.starts_with("fatal: cannot stat path ")
+            || lower.starts_with("fatal: bad revision 'head'")
+            || lower.contains("exists on disk, but not in")
+            || lower.contains("does not have any commits yet")
+        {
+            return BlameError::Untracked;
+        }
+        if lower.starts_with("fatal: not a git repository") {
+            return BlameError::NotAGitRepo;
+        }
+    }
     let trimmed = stderr.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("not a git repository") {
-        return BlameError::NotAGitRepo;
-    }
-    if lower.contains("no such path")
-        || lower.contains("exists on disk, but not in")
-        || lower.contains("cannot stat path")
-        || lower.contains("bad revision 'head'")
-        || lower.contains("does not have any commits yet")
-    {
-        return BlameError::Untracked;
-    }
     if trimmed.is_empty() {
         BlameError::Failed(format!("git blame failed (exit {code})."))
     } else {
@@ -358,89 +442,14 @@ pub fn interpret_blame_error(code: i32, stderr: &str) -> BlameError {
     }
 }
 
-/// Run `git blame --porcelain` on a local file.
-///
-/// When `contents` is `Some`, passes those bytes via `--contents -` so unsaved
-/// editor buffers and uncommitted edits annotate at their exact live line numbers.
-pub fn git_blame(
-    file: &Path,
-    contents: Option<&[u8]>,
-    config: &AppConfig,
-    resolver: &PathResolver,
-) -> Result<BlameFile, BlameError> {
-    let dir = file.parent().ok_or(BlameError::NotAGitRepo)?;
-    let name = file
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| BlameError::Failed("Invalid file path.".to_owned()))?;
-    // Colocated jj+git repos also carry `.git`, so check for `.git` directly.
-    if !dir.ancestors().any(|ancestor| ancestor.join(".git").exists()) {
-        return Err(BlameError::NotAGitRepo);
-    }
-    let git = Tool::new("git", config.git_path.clone(), resolver.clone());
-    let target = format!("./{name}");
-    let mut args = vec!["--literal-pathspecs", "blame", "--porcelain"];
-    if contents.is_some() {
-        args.extend(["--contents", "-"]);
-    }
-    args.extend(["--", &target]);
-    let (code, stdout, stderr) = git
-        .output_raw_bounded_with_stdin(&args, dir, contents, MAX_BLAME_BYTES)
-        .map_err(|err| {
-            if err.0.contains("too large") {
-                BlameError::TooLarge
-            } else {
-                BlameError::Failed(err.0)
-            }
-        })?;
-    if code != 0 {
-        return Err(interpret_blame_error(code, &stderr));
-    }
-    parse_blame_porcelain(&stdout)
-}
-
-/// Fetch the full commit message (`%B`) for `hash` in the repository containing `file`.
-pub fn git_commit_message(
-    file: &Path,
-    hash: &str,
-    config: &AppConfig,
-    resolver: &PathResolver,
-) -> Result<String, BlameError> {
-    if !is_commit_id(hash) || hash.bytes().all(|b| b == b'0') {
-        return Err(BlameError::Failed("Invalid commit hash.".to_owned()));
-    }
-    let dir = file.parent().ok_or(BlameError::NotAGitRepo)?;
-    if !dir.ancestors().any(|ancestor| ancestor.join(".git").exists()) {
-        return Err(BlameError::NotAGitRepo);
-    }
-    let git = Tool::new("git", config.git_path.clone(), resolver.clone());
-    let (code, stdout, stderr) = git
-        .output_raw_bounded(
-            &["--literal-pathspecs", "show", "--no-patch", "--format=%B", hash, "--"],
-            dir,
-            MAX_COMMIT_MESSAGE_BYTES,
-        )
-        .map_err(|err| BlameError::Failed(err.0))?;
-    if code != 0 {
-        let msg = stderr.trim();
-        return Err(BlameError::Failed(if msg.is_empty() {
-            format!("git show failed (exit {code}).")
-        } else {
-            msg.to_owned()
-        }));
-    }
-    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vcs::test_support::{has, resolver};
 
     #[test]
-    fn parses_porcelain_with_repeated_commits_and_uncommitted_lines() {
+    fn parses_porcelain_with_repeated_commits_preserving_filename_and_previous() {
         let sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let parent = "1111111111111111111111111111111111111111";
         let zeros = "0000000000000000000000000000000000000000";
         let raw = format!(
             "\
@@ -454,6 +463,7 @@ committer-mail <ada@example.com>
 committer-time 1700000000
 committer-tz +0000
 summary Initial algorithm
+previous {parent} old_engine.rs
 boundary
 filename engine.rs
 \tfn main() {{
@@ -472,7 +482,6 @@ summary Version of engine.rs from engine.rs
 filename engine.rs
 \t    println!(\"{{x}}\");
 {sha1} 3 4 1
-filename engine.rs
 \t}}
 "
         );
@@ -484,6 +493,7 @@ filename engine.rs
         assert_eq!(l0.orig_line, 1);
         assert_eq!(l0.final_line, 1);
         assert_eq!(l0.filename, "engine.rs");
+        assert_eq!(l0.previous, Some((parent.to_owned(), "old_engine.rs".to_owned())));
         assert_eq!(c0.short_hash, "a1b2c3d4");
         assert_eq!(c0.author, "Ada Lovelace");
         assert_eq!(c0.author_mail, "ada@example.com");
@@ -493,20 +503,26 @@ filename engine.rs
         assert!(blame.is_group_start(0));
         assert!(!blame.is_group_start(1));
 
+        // Continuation line inherits filename and previous from first stanza.
+        let (l1, _) = blame.line_info(1).unwrap();
+        assert_eq!(l1.filename, "engine.rs");
+        assert_eq!(l1.previous, Some((parent.to_owned(), "old_engine.rs".to_owned())));
+
         let (_, c2) = blame.line_info(2).unwrap();
         assert!(c2.is_uncommitted);
         assert!(blame.is_group_start(2));
         assert!(blame.commit_heat(c2).is_none());
 
-        let (_, c3) = blame.line_info(3).unwrap();
+        let (l3, c3) = blame.line_info(3).unwrap();
         assert_eq!(c3.hash, sha1);
+        assert_eq!(l3.filename, "engine.rs");
         assert!(blame.is_group_start(3));
         assert_eq!(blame.min_time, Some(1_700_000_000));
         assert_eq!(blame.max_time, Some(1_700_000_000));
     }
 
     #[test]
-    fn parses_sha256_and_previous_field() {
+    fn parses_sha256_and_unquotes_git_filenames() {
         let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let parent = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let raw = format!(
@@ -517,8 +533,8 @@ author-mail <grace@navy.mil>
 author-time 1710000000
 author-tz -0500
 summary Rename module
-previous {parent} old/name.rs
-filename new/name.rs
+previous {parent} \"old\\tdir/\\\"a\\\\b\\\".rs\"
+filename \"caf\\303\\251.rs\"
 \tpub fn run() {{}}
 "
         );
@@ -527,8 +543,34 @@ filename new/name.rs
         let (line, commit) = blame.line_info(0).unwrap();
         assert_eq!(commit.hash, sha256);
         assert_eq!(commit.short_hash, "01234567");
-        assert_eq!(line.previous, Some((parent.to_owned(), "old/name.rs".to_owned())));
-        assert_eq!(line.filename, "new/name.rs");
+        assert_eq!(line.filename, "café.rs");
+        assert_eq!(line.previous, Some((parent.to_owned(), "old\tdir/\"a\\b\".rs".to_owned())));
+    }
+
+    #[test]
+    fn rejects_invalid_hash_lengths_and_truncated_final_entry() {
+        let bad_41 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let raw_bad_hash = format!("{bad_41} 1 1 1\nauthor Alice\nfilename x.rs\n\tx\n");
+        assert!(parse_blame_porcelain(raw_bad_hash.as_bytes()).is_err());
+
+        let valid_40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let raw_truncated = format!("{valid_40} 1 1 1\nauthor Alice\nfilename x.rs\n");
+        assert!(parse_blame_porcelain(raw_truncated.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn error_classifier_does_not_misclassify_filenames_containing_git_phrases() {
+        assert_eq!(
+            interpret_blame_error(128, "fatal: no such path 'not a git repository.txt' in HEAD\n"),
+            BlameError::Untracked
+        );
+        assert_eq!(
+            interpret_blame_error(
+                128,
+                "fatal: not a git repository (or any of the parent directories): .git\n"
+            ),
+            BlameError::NotAGitRepo
+        );
     }
 
     #[test]
@@ -552,87 +594,5 @@ filename new/name.rs
         assert_eq!(commit_heat_score(100, 100, 200), 0.0);
         assert_eq!(commit_heat_score(200, 100, 200), 1.0);
         assert_eq!(commit_heat_score(150, 100, 200), 0.5);
-    }
-
-    #[test]
-    fn real_git_blame_annotates_committed_and_unsaved_lines_and_fetches_message() {
-        if !has("git") {
-            return;
-        }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let run_git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .env("GIT_AUTHOR_NAME", "Alice Dev")
-                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
-                .env("GIT_COMMITTER_NAME", "Alice Dev")
-                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
-                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run_git(&["init"]);
-        let file = dir.path().join("hello.rs");
-        std::fs::write(&file, "line 1\nline 2\n").unwrap();
-        run_git(&["add", "hello.rs"]);
-        run_git(&["commit", "-m", "First commit\n\nDetailed body text."]);
-
-        // Second commit adds a third line with a different author/date.
-        std::fs::write(&file, "line 1\nline 2\nline 3\n").unwrap();
-        let out = std::process::Command::new("git")
-            .args(["commit", "-am", "Second commit"])
-            .current_dir(dir.path())
-            .env("GIT_AUTHOR_NAME", "Bob Ops")
-            .env("GIT_AUTHOR_EMAIL", "bob@example.com")
-            .env("GIT_COMMITTER_NAME", "Bob Ops")
-            .env("GIT_COMMITTER_EMAIL", "bob@example.com")
-            .env("GIT_AUTHOR_DATE", "1700086400 +0000")
-            .env("GIT_COMMITTER_DATE", "1700086400 +0000")
-            .output()
-            .expect("commit 2");
-        assert!(out.status.success());
-
-        let config = AppConfig::default();
-        let res = resolver();
-
-        // Blame with unsaved in-memory edit on line 2.
-        let edited = b"line 1\nline 2 edited\nline 3\n";
-        let blame = git_blame(&file, Some(edited), &config, &res).expect("git blame");
-        assert_eq!(blame.lines.len(), 3);
-        let (_, c0) = blame.line_info(0).unwrap();
-        let (_, c1) = blame.line_info(1).unwrap();
-        let (_, c2) = blame.line_info(2).unwrap();
-        assert_eq!(c0.author, "Alice Dev");
-        assert_eq!(c0.summary, "First commit");
-        assert!(!c0.is_uncommitted);
-        assert!(c1.is_uncommitted);
-        assert_eq!(c2.author, "Bob Ops");
-        assert_eq!(c2.summary, "Second commit");
-        assert!(!c2.is_uncommitted);
-
-        // Fetch full multi-line commit message for the first commit.
-        let full_msg =
-            git_commit_message(&file, &c0.hash, &config, &res).expect("full commit message");
-        assert!(full_msg.contains("First commit"));
-        assert!(full_msg.contains("Detailed body text."));
-
-        // Untracked file produces Untracked error.
-        let untracked = dir.path().join("new.rs");
-        std::fs::write(&untracked, "brand new\n").unwrap();
-        assert_eq!(git_blame(&untracked, None, &config, &res), Err(BlameError::Untracked));
-
-        // File outside a git repo produces NotAGitRepo.
-        let outside_dir = tempfile::tempdir().expect("outside");
-        let outside_file = outside_dir.path().join("plain.txt");
-        std::fs::write(&outside_file, "hi\n").unwrap();
-        assert_eq!(git_blame(&outside_file, None, &config, &res), Err(BlameError::NotAGitRepo));
     }
 }

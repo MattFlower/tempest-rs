@@ -196,9 +196,8 @@ impl LinearRepoConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.is_auto_pickup_enabled()
             && self.should_move_to_in_progress()
-            && self
-                .effective_available_status()
-                .eq_ignore_ascii_case(self.effective_in_progress_status())
+            && self.effective_available_status().to_lowercase()
+                == self.effective_in_progress_status().to_lowercase()
         {
             return Err(
                 "Available and In Progress statuses must be different when automatic pickup moves tickets to In Progress."
@@ -499,6 +498,41 @@ mod tests {
             ..Default::default()
         };
         assert!(same_status.validate().is_err());
+
+        // Unicode case variants resolve to the same Linear workflow state and must collide too.
+        for (avail, in_prog) in [
+            ("Équipe", "équipe"),
+            (" Équipe ", "équipe"),
+            ("Prüfung", "prüfung"),
+            ("В работе", "в работе"),
+            ("Groß", "GROẞ"),
+        ] {
+            let unicode_same = LinearRepoConfig {
+                auto_pickup: Some(true),
+                available_status: Some(avail.into()),
+                in_progress_status: Some(in_prog.into()),
+                ..Default::default()
+            };
+            assert!(
+                unicode_same.validate().is_err(),
+                "expected Unicode case variants {avail:?} and {in_prog:?} to collide"
+            );
+
+            let disabled_move =
+                LinearRepoConfig { move_to_in_progress: Some(false), ..unicode_same.clone() };
+            assert!(disabled_move.validate().is_ok());
+
+            let disabled_pickup = LinearRepoConfig { auto_pickup: Some(false), ..unicode_same };
+            assert!(disabled_pickup.validate().is_ok());
+        }
+
+        let distinct_unicode = LinearRepoConfig {
+            auto_pickup: Some(true),
+            available_status: Some("À faire".into()),
+            in_progress_status: Some("En cours".into()),
+            ..Default::default()
+        };
+        assert!(distinct_unicode.validate().is_ok());
 
         // Same status is allowed when moving to In Progress is disabled.
         let disabled_move =

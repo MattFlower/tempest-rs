@@ -945,6 +945,15 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
         let r = &reports[0];
         assert_eq!(r.status, expected_status, "{mode}: {}", r.detail);
         assert_eq!(r.detail, expected_detail, "{mode}");
+        if matches!(mode, "intentional_null" | "contract_null" | "redacted_drop") {
+            let saved =
+                fs::read_to_string(options.runs_dir.join(&r.run_id).join("run.json")).unwrap();
+            let cli_json = serde_json::to_string(r).unwrap();
+            for serialized in [&saved, &cli_json] {
+                assert!(!serialized.contains("private-one"), "{mode}: leaked in {serialized}");
+                assert!(serialized.contains("[REDACTED]"), "{mode}: missing redaction");
+            }
+        }
         let cooldown = CooldownFile::load(&repo).unwrap();
         let entry = cooldown.get(&r.candidate.candidate_id, &r.candidate.files_hash).unwrap();
         match mode {

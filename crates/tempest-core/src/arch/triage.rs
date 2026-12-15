@@ -60,6 +60,23 @@ pub struct Answer {
     pub coincidental: bool,
     pub worth_doing_evidence: Vec<Citation>,
 }
+
+impl Answer {
+    /// Return a copy whose free-text fields have terminal escapes stripped and
+    /// credential patterns redacted, safe to persist in `run.json` and CLI JSON.
+    pub(super) fn redacted(mut self) -> Self {
+        self.written_intent.citation.verbatim_quote =
+            redact_verification(&self.written_intent.citation.verbatim_quote);
+        self.contract_symbol_or_reason = redact_verification(&self.contract_symbol_or_reason);
+        if let Some(plan) = &mut self.proposed_move {
+            plan.title = redact_verification(&plan.title);
+        }
+        for citation in &mut self.worth_doing_evidence {
+            citation.verbatim_quote = redact_verification(&citation.verbatim_quote);
+        }
+        self
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Decision {
     Drop,

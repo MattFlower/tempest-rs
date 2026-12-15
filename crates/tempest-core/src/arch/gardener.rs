@@ -564,7 +564,7 @@ pub fn garden_with(
                 Ok(result) => result,
                 Err(error) => {
                     r.status = "triage_invalid".into();
-                    r.detail = error;
+                    r.detail = redact_verification(&error);
                     triage::remember(
                         &root,
                         &r.candidate,
@@ -575,7 +575,7 @@ pub fn garden_with(
                     return Ok(());
                 }
             };
-            r.triage = Some(answer);
+            r.triage = Some(answer.redacted());
             let plan = match decision {
                 Decision::Proceed(plan) => plan,
                 _ => {

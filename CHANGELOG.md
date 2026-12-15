@@ -13,6 +13,46 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.48.0] - 2026-12-15
+
+### Added
+
+- **Sidebar toggle for automatic Linear ticket pickup.** Each repository row in the sidebar now has a lightning toggle button beside `+` to enable or disable **Automatically pick up available Linear tickets** for that repository with one click (right-click to jump straight to its Linear settings). Clicking the toggle on a repository that has not been configured yet explains how to set it up and offers a button to open the Linear section of Repository Settings.
+
+### Fixed
+
+- **Change Review reports are more accurate.** A review whose only findings
+  are follow-ups no longer opens with "No findings". A finding under Ask first
+  because the check says the change caused something the rules had set aside
+  now says so, instead of claiming it is not on a line the change wrote.
+  When the check of possible follow-ups does not finish, the report now says
+  so instead of looking complete. A stray answer from one checking run can no
+  longer move another run's finding from Ask first to Fix. If either reviewer
+  calls a finding a secret leak, you are asked again before a ticket for it is
+  filed. Follow-up names stay on one line, and a reviewer's text can no longer
+  change the layout of a ticket or step outside the quoted description in a
+  new session's prompt.
+- **Architecture Gardener queue, triage reliability, and shell environment.**
+  Fixed three issues that could stop **Run Gardener** from producing any
+  survivors:
+  - Hotspot scanning no longer queues Rust `pub mod` declarations on crate and
+    module roots (such as `lib.rs` declaring top-level submodules) that cannot
+    pass the Gardener's own public-export gate, letting actionable refactoring
+    candidates surface at the top of the queue.
+  - Gardener triage now enforces structured JSON output with Claude (falling
+    back cleanly on older Claude releases and retrying once without tools if a
+    reply omits JSON) instead of failing with "No JSON object found in the
+    agent's reply."
+  - Triage decisions now check documented intent and public-contract
+    constraints even when no edit is proposed, cool down deferred candidates
+    until their files change so sweeps advance through the queue, redact
+    credentials from triage summaries and cooldown quotes, and report the
+    actual reason on non-coincidental drops instead of "dropped as
+    coincidental".
+  - Gardener prepare scripts, verification commands, and compiler-witness
+    checks now inherit your login shell `PATH` so tools such as `cargo` and
+    `npm` work when **Run Gardener** is started from the macOS app bundle.
+
 ## [0.47.1] - 2026-12-14
 
 ### Changed

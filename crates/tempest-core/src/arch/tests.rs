@@ -1327,3 +1327,75 @@ fn a_proposal_writes_nothing_until_its_edited_policy_is_adopted() {
     assert!(tightened.allowed_legacy_edges.is_empty());
     assert!(!super::workbench::health(&root, &paths).unwrap().report.stale_ratchet);
 }
+
+#[test]
+fn scan_skips_locked_root_pub_mod_edges_but_keeps_use_and_private_mod_edges() {
+    use super::scan::{Signal, scan};
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    git(r, &["init", "-q", "-b", "main"]);
+    put(
+        r,
+        ARCHITECTURE,
+        r#"
+version = 1
+[[modules]]
+name = "root"
+paths = ["src/lib.rs", "src/caller.rs"]
+entrypoints = ["src/lib.rs"]
+allow_deps = ["other"]
+[[modules]]
+name = "other"
+paths = ["src/locked.rs", "src/private_child.rs", "src/entry.rs", "src/entry/**"]
+entrypoints = ["src/entry.rs"]
+"#,
+    );
+    put(r, "Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n");
+    put(r, "src/locked.rs", "pub fn val() -> u8 { 1 }\n");
+    put(r, "src/private_child.rs", "pub fn hidden() -> u8 { 2 }\n");
+    put(r, "src/entry.rs", "pub mod imported;\n");
+    put(r, "src/entry/imported.rs", "pub fn thing() -> u8 { 3 }\n");
+    put(r, "src/caller.rs", "use crate::locked::val;\npub fn run() -> u8 { val() }\n");
+    let lib = "pub mod caller;\npub mod entry;\npub mod locked;\nmod private_child;\nuse crate::entry::imported::thing;\npub fn top() -> u8 { private_child::hidden() + thing() }\n";
+    put(r, "src/lib.rs", lib);
+    freeze_ratchet(r, None).unwrap();
+    fixture_commit(r);
+    // Make src/lib.rs and src/caller.rs the top churn hotspots.
+    put(r, "src/lib.rs", &format!("// touch\n{lib}"));
+    put(r, "src/caller.rs", "// touch\nuse crate::locked::val;\npub fn run() -> u8 { val() }\n");
+    fixture_commit(r);
+
+    let candidates = scan(r, None, None, false).unwrap();
+    let subjects: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.signal_kind == Signal::BreakRatchetEdge)
+        .map(|c| c.subject.as_str())
+        .collect();
+    assert!(
+        !subjects.contains(&"DeepImport:src/lib.rs→src/locked.rs"),
+        "pub mod on crate root cannot pass Gate 1 + Gate 2: {subjects:?}"
+    );
+    assert!(
+        subjects.contains(&"DeepImport:src/lib.rs→src/private_child.rs"),
+        "private mod declaration stays in the queue: {subjects:?}"
+    );
+    assert!(
+        subjects.contains(&"DeepImport:src/lib.rs→src/entry/imported.rs"),
+        "non-mod use import from crate root stays in the queue: {subjects:?}"
+    );
+    assert!(
+        subjects.contains(&"DeepImport:src/caller.rs→src/locked.rs"),
+        "regular caller import stays in the queue: {subjects:?}"
+    );
+}
+
+#[test]
+fn shell_env_merges_search_path_ahead_of_existing_path_without_duplicates() {
+    let env = shell_env("/custom/bin::/usr/bin:/custom/bin:");
+    let path = env.get("PATH").unwrap();
+    assert!(path.starts_with("/custom/bin:/usr/bin"), "{path}");
+    let entries: Vec<_> = path.split(':').collect();
+    assert!(entries.iter().all(|entry| !entry.is_empty()), "empty PATH entry in {path}");
+    let unique: std::collections::BTreeSet<_> = entries.iter().copied().collect();
+    assert_eq!(entries.len(), unique.len(), "duplicate PATH entries in {path}");
+}

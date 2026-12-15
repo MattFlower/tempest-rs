@@ -67,6 +67,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, DisplayId, DragMoveEvent,
@@ -4860,6 +4861,35 @@ impl AppView {
             .into_any_element()
     }
 
+    /// Toggle automatic Linear ticket pickup for `repo`, or explain how to set
+    /// it up when it has not been configured yet.
+    pub(super) fn toggle_repo_linear_auto_pickup(
+        &mut self,
+        repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.core.read(cx).linear_auto_toggle_state(&repo.path) {
+            linear_auto::LinearAutoToggleState::Unconfigured => {
+                self.open_dialog(dialogs::Dialog::LinearAutoNotConfigured { repo }, window, cx);
+            }
+            linear_auto::LinearAutoToggleState::Disabled => {
+                let result = self.core.update(cx, |core, cx| {
+                    core.set_repo_linear_auto_pickup(repo.path.clone(), true, cx)
+                });
+                if let Err(error) = result {
+                    self.open_repo_settings_linear(repo, window, cx);
+                    self.fail_dialog(error, cx);
+                }
+            }
+            linear_auto::LinearAutoToggleState::Enabled { .. } => {
+                let _ = self.core.update(cx, |core, cx| {
+                    core.set_repo_linear_auto_pickup(repo.path.clone(), false, cx)
+                });
+            }
+        }
+    }
+
     fn render_sidebar_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.sidebar_mode {
             SidebarMode::Attention => return self.render_attention_list(cx).into_any_element(),
@@ -4953,9 +4983,10 @@ impl AppView {
             let worktrees = worktrees_map.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
             let listed =
                 worktrees.len() + self.core.read(cx).cloud_worktrees.of_repo(&repo.path).count();
-            let linear_auto_badge = {
+            let (linear_auto_badge, linear_toggle) = {
                 let core = self.core.read(cx);
-                core.repo_settings
+                let badge = core
+                    .repo_settings
                     .get(&repo.path)
                     .and_then(|s| s.linear.as_ref())
                     .filter(|c| c.is_auto_pickup_enabled())
@@ -4970,7 +5001,10 @@ impl AppView {
                             .is_some();
                         let paused = core.linear_auto.paused;
                         (active, max, has_err, paused)
-                    })
+                    });
+                let toggle =
+                    linear_auto_toggle_presentation(core.linear_auto_toggle_state(&repo.path));
+                (badge, toggle)
             };
             let group = SharedString::from(format!("repo-row-{}", repo.id));
             // A repository heads its worktrees: smaller, heavier, quieter.
@@ -5046,9 +5080,60 @@ impl AppView {
                             .child(text)
                     }))
                     .child({
+                        let repo_for_click = repo.clone();
+                        let repo_for_right_click = repo.clone();
+                        let selector_id = repo.id.clone();
+                        let hover_color = linear_toggle.hover_color;
+                        let tooltip = linear_toggle.tooltip;
+                        div()
+                            .id(SharedString::from(format!("linear-auto-toggle-{}", repo.id)))
+                            .debug_selector(move || {
+                                format!("repo-linear-auto-toggle-{selector_id}")
+                            })
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_color(linear_toggle.color)
+                            .when(!linear_toggle.always_visible, |button| {
+                                button
+                                    .invisible()
+                                    .group_hover(group.clone(), |style| style.visible())
+                            })
+                            .hover(move |style| style.bg(theme::surface1()).text_color(hover_color))
+                            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.repo_menu = None;
+                                    this.open_repo_settings_linear(
+                                        repo_for_right_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_repo_linear_auto_pickup(
+                                    repo_for_click.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(linear_toggle.icon).with_size(px(12.)))
+                    })
+                    .child({
                         let repo_id = repo.id.clone();
                         div()
                             .id(SharedString::from(format!("new-worktree-{}", repo.id)))
+                            .debug_selector({
+                                let id = repo.id.clone();
+                                move || format!("new-worktree-{id}")
+                            })
                             .size(px(20.))
                             .flex()
                             .items_center()
@@ -7001,6 +7086,66 @@ impl Render for AppView {
     }
 }
 
+/// Visual presentation for a repository's sidebar Linear auto-pickup toggle.
+#[derive(Clone, Copy, Debug)]
+struct LinearAutoTogglePresentation {
+    icon: IconName,
+    color: gpui_kit::Hsla,
+    hover_color: gpui_kit::Hsla,
+    tooltip: &'static str,
+    always_visible: bool,
+}
+
+/// Icon, colour, tooltip, and visibility for a repository's Linear auto-pickup toggle.
+fn linear_auto_toggle_presentation(
+    state: linear_auto::LinearAutoToggleState,
+) -> LinearAutoTogglePresentation {
+    match state {
+        linear_auto::LinearAutoToggleState::Enabled { globally_paused: true, .. } => {
+            LinearAutoTogglePresentation {
+                icon: IconName::Zap,
+                color: theme::overlay(),
+                hover_color: theme::text(),
+                tooltip: "Automatic Linear ticket pickup paused globally — click to disable for this repository (right-click for settings)",
+                always_visible: true,
+            }
+        }
+        linear_auto::LinearAutoToggleState::Enabled { globally_paused: false, has_error: true } => {
+            LinearAutoTogglePresentation {
+                icon: IconName::Zap,
+                color: theme::red(),
+                hover_color: theme::red(),
+                tooltip: "Automatic Linear ticket pickup enabled (error) — click to disable (right-click for settings)",
+                always_visible: true,
+            }
+        }
+        linear_auto::LinearAutoToggleState::Enabled {
+            globally_paused: false,
+            has_error: false,
+        } => LinearAutoTogglePresentation {
+            icon: IconName::Zap,
+            color: theme::blue(),
+            hover_color: theme::blue(),
+            tooltip: "Automatic Linear ticket pickup enabled — click to disable (right-click for settings)",
+            always_visible: true,
+        },
+        linear_auto::LinearAutoToggleState::Disabled => LinearAutoTogglePresentation {
+            icon: IconName::ZapOff,
+            color: theme::overlay(),
+            hover_color: theme::text(),
+            tooltip: "Automatic Linear ticket pickup disabled — click to enable (right-click for settings)",
+            always_visible: true,
+        },
+        linear_auto::LinearAutoToggleState::Unconfigured => LinearAutoTogglePresentation {
+            icon: IconName::ZapOff,
+            color: theme::overlay(),
+            hover_color: theme::text(),
+            tooltip: "Automatic Linear ticket pickup not configured — click to set up",
+            always_visible: false,
+        },
+    }
+}
+
 #[cfg(test)]
 impl AppView {
     pub(crate) fn is_about_open(&self) -> bool {
@@ -7223,6 +7368,50 @@ mod tests {
     use super::test_support::app_on_repo;
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn linear_auto_toggle_presentation_matches_all_states() {
+        use linear_auto::LinearAutoToggleState;
+
+        let enabled = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
+            globally_paused: false,
+            has_error: false,
+        });
+        assert_eq!(enabled.icon.path().as_ref(), "icons/zap.svg");
+        assert_eq!(enabled.color, theme::blue());
+        assert!(enabled.always_visible);
+        assert!(enabled.tooltip.contains("click to disable"));
+
+        let errored = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
+            globally_paused: false,
+            has_error: true,
+        });
+        assert_eq!(errored.icon.path().as_ref(), "icons/zap.svg");
+        assert_eq!(errored.color, theme::red());
+        assert!(errored.always_visible);
+        assert!(errored.tooltip.contains("error"));
+
+        let paused = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
+            globally_paused: true,
+            has_error: false,
+        });
+        assert_eq!(paused.icon.path().as_ref(), "icons/zap.svg");
+        assert_eq!(paused.color, theme::overlay());
+        assert!(paused.always_visible);
+        assert!(paused.tooltip.contains("paused globally"));
+
+        let disabled = linear_auto_toggle_presentation(LinearAutoToggleState::Disabled);
+        assert_eq!(disabled.icon.path().as_ref(), "icons/zap-off.svg");
+        assert_eq!(disabled.color, theme::overlay());
+        assert!(disabled.always_visible);
+        assert!(disabled.tooltip.contains("click to enable"));
+
+        let unconfigured = linear_auto_toggle_presentation(LinearAutoToggleState::Unconfigured);
+        assert_eq!(unconfigured.icon.path().as_ref(), "icons/zap-off.svg");
+        assert_eq!(unconfigured.color, theme::overlay());
+        assert!(!unconfigured.always_visible);
+        assert!(unconfigured.tooltip.contains("not configured"));
+    }
 
     #[gpui_kit::test]
     fn the_plus_of_a_pane_opens_what_is_chosen_in_that_pane(cx: &mut TestAppContext) {

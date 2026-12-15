@@ -1610,8 +1610,11 @@ impl WorktreeManager {
         repo_path: &str,
         settings: &RepoSettings,
     ) -> std::io::Result<()> {
-        self.repo_settings.set(repo_path, settings);
-        self.repo_settings.save(&self.paths)
+        let mut updated = self.repo_settings.clone();
+        updated.set(repo_path, settings);
+        updated.save(&self.paths)?;
+        self.repo_settings = updated;
+        Ok(())
     }
 
     // --- Remotes and links ---
@@ -2936,5 +2939,52 @@ mod tests {
         assert_eq!(reorder_worktree_paths(&cur, "b", "a", true), None);
         assert_eq!(reorder_worktree_paths(&cur, "x", "a", false), None);
         assert_eq!(reorder_worktree_paths(&cur, "a", "x", true), None);
+    }
+
+    #[test]
+    fn failed_save_repo_settings_does_not_dirty_store_for_later_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let mut manager = WorktreeManager::load(paths.clone(), PathResolver::default(), &|_| false);
+
+        let initial_a = RepoSettings {
+            prepare_script: "echo initial".into(),
+            linear: Some(crate::config::LinearRepoConfig {
+                auto_pickup: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        manager.save_repo_settings("/repo/a", &initial_a).unwrap();
+
+        // Force the next save of repo A to fail by replacing `repo-settings.json` with a directory.
+        let settings_file = paths.repo_settings_file();
+        std::fs::remove_file(&settings_file).unwrap();
+        std::fs::create_dir(&settings_file).unwrap();
+
+        let failed_a = RepoSettings {
+            prepare_script: "echo failed".into(),
+            linear: Some(crate::config::LinearRepoConfig {
+                auto_pickup: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(manager.save_repo_settings("/repo/a", &failed_a).is_err());
+        assert_eq!(
+            manager.repo_settings("/repo/a"),
+            initial_a,
+            "failed save must not mutate the manager's in-memory settings"
+        );
+
+        // Restore writable storage and save an unrelated repository B.
+        std::fs::remove_dir(&settings_file).unwrap();
+        let settings_b = RepoSettings { prepare_script: "echo b".into(), ..Default::default() };
+        manager.save_repo_settings("/repo/b", &settings_b).unwrap();
+
+        // Reloading from disk must still have repo A's original settings, not the failed save.
+        let reloaded = crate::config::RepoSettingsStore::load(&paths);
+        assert_eq!(reloaded.get("/repo/a"), initial_a);
+        assert_eq!(reloaded.get("/repo/b"), settings_b);
     }
 }

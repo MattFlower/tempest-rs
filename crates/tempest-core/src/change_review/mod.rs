@@ -56,7 +56,7 @@ pub const COMMAND_NAME: &str = "tempest:change-review";
 /// Short description shown in agent slash-command pickers and `prompts/list`.
 pub const COMMAND_DESCRIPTION: &str = "Run Tempest Change Review on the current worktree";
 /// How to run a review and what to do with its report, whenever one is run.
-pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, so tell the user the finding and the quotation and let them decide. Follow-ups are real problems this change did not cause: do not look into them or fix any of your own accord, and do not hold up a pull request for them. Once the rest is dealt with, list them to the user in one message, those marked serious first, and ask what to do with each: a new session, a ticket, a fix here in a commit of its own, or nothing. Then call handle_follow_up (or run `tempest review follow-up`) for each with what they chose. If they do not choose, leave it. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
+pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, or the rules had withheld it as not this change's and the check says it is, so tell the user the finding and the quotation and let them decide. Follow-ups are real problems this change did not cause: do not look into them or fix any of your own accord, and do not hold up a pull request for them. Once the rest is dealt with, list them to the user in one message, those marked serious first, and ask what to do with each: a new session, a ticket, a fix here in a commit of its own, or nothing. Then call handle_follow_up (or run `tempest review follow-up`) for each with what they chose. If they do not choose, leave it. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
 
 /// Maximum characters forwarded from a `/tempest:change-review` argument,
 /// matching the reviewer prompt cap in [`prompt`].
@@ -1202,10 +1202,14 @@ fn run_review_inner(
         findings.iter().filter(|finding| finding.tier == Tier::Fix).take(MAX_CHECKED).collect();
     // So is what they withheld as not the change's, to be offered as
     // follow-ups: nobody is asked about a claim no one has looked into.
-    let mut to_follow: Vec<&Finding> =
-        findings.iter().filter(|finding| decide::may_be_follow_up(finding)).collect();
-    let may_be_old: Vec<&Finding> =
-        to_follow.iter().chain(&to_check).copied().take(MAX_PAIRED).collect();
+    // Only as many as can be matched against past decisions with the rest,
+    // so that nothing checked has missed that match.
+    let mut to_follow: Vec<&Finding> = findings
+        .iter()
+        .filter(|finding| decide::may_be_follow_up(finding))
+        .take(MAX_PAIRED.saturating_sub(to_check.len()))
+        .collect();
+    let may_be_old: Vec<&Finding> = to_check.iter().chain(&to_follow).copied().collect();
     let decided = already_decided(context, paths, worktree, agents[0], &may_be_old);
     // What the user has dealt with is checked last, if there is room, so
     // that it does not keep something new from being offered.
@@ -1255,6 +1259,14 @@ fn run_review_inner(
         );
         check_duration_ms = check_started.elapsed().as_millis() as u64;
         check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
+        // What may be a follow-up is offered only once checked: say so when
+        // that check did not finish, rather than let the report look complete.
+        if answers.iter().skip(to_check.chunks(CHECK_BATCH).len()).any(|a| a.is_err()) {
+            notes.push(
+                "Some findings withheld as older than this change or outside it were not checked, because that step did not finish, so they are not offered as follow-ups. Review again to have them checked."
+                    .to_owned(),
+            );
+        }
         let answered = batches.iter().zip(answers).flat_map(|(batch, answers)| {
             answers.into_iter().flatten().map(move |answer| (*batch, answer))
         });
@@ -1322,9 +1334,13 @@ fn run_review_inner(
         }
         let unread = answers.iter().filter(|answer| answer.is_err()).count();
         reading_batch_failures = unread;
-        for answer in answers.into_iter().flatten().flatten() {
-            let Some(finding) =
-                to_read.iter().find(|f| f.id.eq_ignore_ascii_case(answer.key.trim()))
+        let answered = to_read.chunks(CHECK_BATCH).zip(answers).flat_map(|(batch, answers)| {
+            answers.into_iter().flatten().map(move |answer| (batch, answer))
+        });
+        for (batch, answer) in answered {
+            // Only about a finding that run was asked about: another run's
+            // must not replace that run's answer.
+            let Some(finding) = batch.iter().find(|f| f.id.eq_ignore_ascii_case(answer.key.trim()))
             else {
                 continue;
             };

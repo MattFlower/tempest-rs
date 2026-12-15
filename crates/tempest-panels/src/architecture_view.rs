@@ -313,7 +313,7 @@ pub fn garden_outcome(r: &GardenRunReport) -> String {
         "capacity" => "waits: every gardening slot is taken",
         "cooldown" => "is cooling down",
         "SkipIntentional" => "is intentional, as written",
-        "Drop" => "was dropped as coincidental",
+        "Drop" => "was dropped",
         "DeferredContractOrSize" => "was deferred (public contract or too large)",
         "triage_invalid" => "could not be triaged",
         "error" => "failed",

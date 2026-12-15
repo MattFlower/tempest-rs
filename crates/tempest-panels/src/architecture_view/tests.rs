@@ -636,6 +636,15 @@ fn outcomes_say_what_happened() {
     r.candidate.subject = "src/a\nb.ts → src/core.ts".into();
     assert!(!garden_outcome(&r).contains('\n'));
     r.candidate.subject = "a.ts".into();
+    r.status = "Drop".into();
+    r.detail = "No behavior-preserving move proposed".into();
+    assert_eq!(garden_outcome(&r), "a.ts was dropped: No behavior-preserving move proposed");
+    r.status = "DeferredContractOrSize".into();
+    r.detail = "pub mod usage".into();
+    assert_eq!(
+        garden_outcome(&r),
+        "a.ts was deferred (public contract or too large): pub mod usage"
+    );
     r.status = "survived".into();
     assert_eq!(garden_outcome(&r), "a.ts survived all five gates and waits for review.");
     let _ = PathBuf::new();

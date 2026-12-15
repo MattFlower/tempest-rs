@@ -100,7 +100,7 @@ pub fn written_at(check: &Check) -> String {
         return "The code that is wrong is older than this change, which adds a new way to reach it. Fixing it means changing code the change did not write.".to_owned();
     }
     if quote.is_empty() && check.intent != Intent::Stated && check.reading == super::Reading::One {
-        return "The check says this change caused it, but it is not on a line the change wrote, so it may not be this change's to fix.".to_owned();
+        return "The rules had withheld it as not this change's, but the check says this change caused it.".to_owned();
     }
     let (source, found) = if open {
         (check.passage_source.trim(), check.passage_found)
@@ -131,9 +131,39 @@ pub fn reviewers_line(report: &ReviewReport, reviewers: &[String]) -> String {
     }
 }
 
+/// `text` on one line: each line break, of any kind, a space, and nothing
+/// else changed, so that a file name keeps its spaces.
+pub fn without_line_breaks(text: &str) -> String {
+    text.split(['\r', '\n', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}'])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a report with nothing to fix or ask about says, in two sentences.
+pub fn empty_text(report: &ReviewReport) -> (&'static str, &'static str) {
+    let follow_ups = report.in_tier(Tier::FollowUp).next().is_some();
+    // One reviewer finding nothing is half a review.
+    if report.reviewers.iter().any(|run| run.error.is_some()) {
+        let first = if follow_ups {
+            "Nothing to fix or ask about from the one reviewer that finished."
+        } else {
+            "No findings from the one reviewer that finished."
+        };
+        return (first, "Review again for a full review.");
+    }
+    if follow_ups {
+        (
+            "Nothing to fix or ask about.",
+            "Nothing here needs fixing before a pull request; the follow-ups below are for the user to choose for.",
+        )
+    } else {
+        ("No findings.", "Nothing here needs fixing before a pull request.")
+    }
+}
+
 /// What the two lists are, as both the page and the command line say it.
 pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
-pub const ASK: &str = "Each of these holds, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for, or the code that is wrong is older than this change, which only adds a new way to reach it. Whether to change it is the author's decision, not one to make while fixing. Those that would be serious to leave come first and say so.";
+pub const ASK: &str = "Each of these holds, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for, or the code that is wrong is older than this change, which only adds a new way to reach it, or the rules had withheld it as not this change's and the check says it is. Whether to change it is the author's decision, not one to make while fixing. Those that would be serious to leave come first and say so.";
 
 pub const FOLLOW_UPS: &str = "Each of these holds, and this change did not cause it, so none needs to hold up a pull request. For each, choose a new session, a ticket, a fix here, or nothing; what you choose is remembered, and it is not raised again.";
 
@@ -160,12 +190,8 @@ pub fn report_markdown(report: &ReviewReport) -> String {
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
     if fix.is_empty() && ask.is_empty() {
-        // One reviewer finding nothing is half a review.
-        page.push_str(if report.reviewers.iter().any(|run| run.error.is_some()) {
-            "**No findings from the one reviewer that finished.** Review again for a full review.\n\n"
-        } else {
-            "**No findings.** Nothing here needs fixing before a pull request.\n\n"
-        });
+        let (first, rest) = empty_text(report);
+        let _ = writeln!(page, "**{first}** {rest}\n");
     }
     if !fix.is_empty() {
         let _ = writeln!(page, "## Fix ({})\n\n{FIX}\n", fix.len());

@@ -69,8 +69,8 @@ The preview scans a temporary clean trunk checkout without calling an agent. A l
 Claude about written intent, public or wire contracts, the proposed edit and evidence of shared
 logic. Quoted text must occur within 15 lines of its citation. A commit-message citation uses
 `git:<full-sha>` from the five recent commits touching the candidate. Coincidental or empty
-proposals and verified intentional structures go into `.tempest/arch-cooldown.json` under
-their content hash. Public-contract changes and oversized plans are deferred.
+proposals, verified intentional structures, and deferred public-contract or oversized plans go
+into `.tempest/arch-cooldown.json` under their content hash so sweeps move on until the files change.
 
 The Gardener in `tempest-core` scans and edits local Git worktrees at a pinned trunk commit
 (`origin/HEAD`, then local `main`, `master`, or `HEAD`). The core host-worktree API takes a

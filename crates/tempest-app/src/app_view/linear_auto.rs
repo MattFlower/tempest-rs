@@ -94,6 +94,23 @@ pub(super) struct LinearAutoState {
     /// Repositories known to still have unlaunched worktrees in
     /// `linear-pending-launches.json` waiting for a retry or agent slot.
     pub has_pending_launches: HashSet<String>,
+    /// Repositories with a background `repo-settings.json` save in flight from
+    /// the sidebar auto-pickup toggle.
+    pub saving_auto_pickup: HashSet<String>,
+    /// Latest desired `auto_pickup` value queued while a save is already in
+    /// flight for that repository.
+    pub pending_auto_pickup_save: HashMap<String, bool>,
+}
+
+/// Sidebar toggle state for a repository's automatic Linear ticket pickup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinearAutoToggleState {
+    /// Automatic pickup has never been configured for this repository.
+    Unconfigured,
+    /// Configured, currently turned off for this repository.
+    Disabled,
+    /// Configured and turned on for this repository.
+    Enabled { globally_paused: bool, has_error: bool },
 }
 
 impl Default for LinearAutoState {
@@ -119,6 +136,8 @@ impl Default for LinearAutoState {
             teams_loading: false,
             recovered_on_startup: HashSet::new(),
             has_pending_launches: HashSet::new(),
+            saving_auto_pickup: HashSet::new(),
+            pending_auto_pickup_save: HashMap::new(),
         }
     }
 }
@@ -392,6 +411,134 @@ impl AppCore {
             self.poll_linear_auto(cx);
         }
         cx.notify();
+    }
+
+    /// Sidebar toggle state for `repo_path`'s automatic Linear ticket pickup.
+    pub(super) fn linear_auto_toggle_state(&self, repo_path: &str) -> LinearAutoToggleState {
+        let Some(cfg) = self.repo_settings.get(repo_path).and_then(|s| s.linear.as_ref()) else {
+            return LinearAutoToggleState::Unconfigured;
+        };
+        if cfg.is_auto_pickup_enabled() {
+            let has_error = self
+                .linear_auto
+                .status
+                .get(repo_path)
+                .and_then(|s| s.last_error.as_ref())
+                .is_some();
+            LinearAutoToggleState::Enabled { globally_paused: self.linear_auto.paused, has_error }
+        } else if cfg.is_auto_pickup_configured() {
+            LinearAutoToggleState::Disabled
+        } else {
+            LinearAutoToggleState::Unconfigured
+        }
+    }
+
+    /// Enable or disable automatic Linear ticket pickup for one repository and
+    /// persist the change to `repo-settings.json` off the main thread.
+    pub(super) fn set_repo_linear_auto_pickup(
+        &mut self,
+        repo_path: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut settings = self.repo_settings.get(&repo_path).cloned().unwrap_or_default();
+        let mut linear = settings.linear.take().unwrap_or_default();
+        linear.auto_pickup = Some(enabled);
+        linear.validate()?;
+        settings.linear = linear.normalized();
+        self.repo_settings.insert(repo_path.clone(), settings);
+
+        self.cancel_linear_pickup_for_repo(&repo_path);
+        if !enabled {
+            self.linear_auto.due_now.remove(&repo_path);
+        }
+        self.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+        cx.notify();
+
+        self.persist_repo_linear_auto_pickup(repo_path, enabled, cx);
+        Ok(())
+    }
+
+    fn persist_repo_linear_auto_pickup(
+        &mut self,
+        repo_path: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.linear_auto.saving_auto_pickup.contains(&repo_path) {
+            self.linear_auto.pending_auto_pickup_save.insert(repo_path, enabled);
+            return;
+        }
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        self.linear_auto.saving_auto_pickup.insert(repo_path.clone());
+        cx.spawn(async move |this, cx| {
+            let path = repo_path.clone();
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut manager = manager.lock();
+                    let previous = manager.repo_settings(&path);
+                    let mut latest = previous.clone();
+                    let mut linear = latest.linear.take().unwrap_or_default();
+                    linear.auto_pickup = Some(enabled);
+                    if let Err(err) = linear.validate() {
+                        return Err((err, previous));
+                    }
+                    latest.linear = linear.normalized();
+                    manager
+                        .save_repo_settings(&path, &latest)
+                        .map(|()| latest)
+                        .map_err(|err| (err.to_string(), previous))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.linear_auto.saving_auto_pickup.remove(&repo_path);
+                if let Some(next_enabled) =
+                    this.linear_auto.pending_auto_pickup_save.remove(&repo_path)
+                {
+                    this.persist_repo_linear_auto_pickup(repo_path, next_enabled, cx);
+                    return;
+                }
+                match saved {
+                    Ok(kept) => {
+                        let was_enabled = this
+                            .repo_settings
+                            .get(&repo_path)
+                            .and_then(|s| s.linear.as_ref())
+                            .is_some_and(LinearRepoConfig::is_auto_pickup_enabled);
+                        let now_enabled = kept
+                            .linear
+                            .as_ref()
+                            .is_some_and(LinearRepoConfig::is_auto_pickup_enabled);
+                        this.repo_settings.insert(repo_path.clone(), kept);
+                        if was_enabled != now_enabled {
+                            this.cancel_linear_pickup_for_repo(&repo_path);
+                            if !now_enabled {
+                                this.linear_auto.due_now.remove(&repo_path);
+                            }
+                            this.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err((error, previous)) => {
+                        let entry = this.repo_settings.entry(repo_path.clone()).or_default();
+                        let mut linear = entry.linear.take().unwrap_or_default();
+                        linear.auto_pickup = previous.linear.and_then(|l| l.auto_pickup);
+                        entry.linear = linear.normalized();
+                        this.cancel_linear_pickup_for_repo(&repo_path);
+                        this.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+                        this.show_notice(
+                            format!("Could not save repository settings: {error}"),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Forget a ticket from `locally_claimed` once Linear has transitioned it
@@ -1415,6 +1562,7 @@ mod tests {
     use tempest_linear::fake::{FakeLinear, comment_json, issue_json};
     use tempest_linear::{Auth, Credentials, LinearClient, LinearIssueProvider};
 
+    use super::LinearAutoToggleState;
     use crate::app_view::dialogs::{Dialog, DialogState};
     use crate::app_view::test_support::{app_on_repo, app_on_repo_in_root, eventually};
 
@@ -2759,6 +2907,268 @@ mod tests {
             let core = app.core.read(cx);
             let status = core.linear_auto.status.get(&repo.path).expect("repo status recorded");
             assert_eq!(status.last_error, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_linear_auto_toggle_guides_unconfigured_repo_and_toggles_once_configured(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, px};
+        use tempest_core::config::RepoSettings;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let repo_settings_file = scratch.config.join("repo-settings.json");
+
+        // Seed an unrelated repo setting so we also verify the toggle preserves it.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let mut settings =
+                    RepoSettings { prepare_script: "echo hi".into(), ..Default::default() };
+                settings.linear =
+                    Some(LinearRepoConfig { team_key: Some("TEM".into()), ..Default::default() });
+                core.manager
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .save_repo_settings(&repo.path, &settings)
+                    .unwrap();
+                core.repo_settings.insert(repo.path.clone(), settings);
+            });
+        });
+        cx.run_until_parked();
+
+        // The toggle sits on the repository row immediately to the left of `+`.
+        let toggle_selector: &'static str = format!("repo-linear-auto-toggle-{}", repo.id).leak();
+        let plus_selector: &'static str = format!("new-worktree-{}", repo.id).leak();
+        let toggle_bounds = cx
+            .debug_bounds(toggle_selector)
+            .expect("sidebar Linear auto-pickup toggle is laid out");
+        let plus_bounds = cx.debug_bounds(plus_selector).expect("sidebar + button is laid out");
+        assert!(
+            (toggle_bounds.center().y - plus_bounds.center().y).abs() < px(2.),
+            "toggle should sit on the same row as +: {toggle_bounds:?} vs {plus_bounds:?}"
+        );
+        assert!(
+            toggle_bounds.right() <= plus_bounds.left() + px(1.),
+            "toggle should sit to the left of +: {toggle_bounds:?} vs {plus_bounds:?}"
+        );
+
+        // Workflow-only `team_key` does not count as configuring auto-pickup.
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).linear_auto_toggle_state(&repo.path)),
+            LinearAutoToggleState::Unconfigured
+        );
+
+        // Hover and click the toggle: repo stays expanded and the setup dialog opens.
+        cx.simulate_mouse_move(toggle_bounds.center(), None, Modifiers::default());
+        cx.simulate_click(toggle_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |app, cx| app.core.read(cx).repos[0].is_expanded),
+            "clicking the toggle must not collapse the repository row"
+        );
+        assert!(view.read_with(cx, |app, _| {
+            matches!(
+                &app.dialog,
+                Some(DialogState {
+                    dialog: Dialog::LinearAutoNotConfigured { repo: r },
+                    ..
+                }) if r.path == repo.path
+            )
+        }));
+
+        // Click "Open Repository Settings" in the dialog -> jumps to RepoSettings scrolled to Linear.
+        let confirm_bounds =
+            cx.debug_bounds("dialog-confirm").expect("confirm button on not-configured dialog");
+        cx.simulate_click(confirm_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        let scrolled_offset = view.read_with(cx, |app, _| match &app.dialog {
+            Some(DialogState {
+                dialog: Dialog::RepoSettings { repo: r, scripts: false, scroll, .. },
+                ..
+            }) if r.path == repo.path => scroll.offset().y,
+            _ => panic!("expected Repository Settings dialog to open"),
+        });
+        assert!(
+            scrolled_offset < px(0.),
+            "Repository Settings should open scrolled down to the Linear section (offset={scrolled_offset:?})"
+        );
+        let auto_checkbox_bounds = cx
+            .debug_bounds("repo-linear-auto-pickup")
+            .expect("auto-pickup checkbox should be rendered in Repository Settings");
+
+        // Enable auto-pickup in Repository Settings and save.
+        cx.simulate_click(auto_checkbox_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "auto_pickup=true saved via Repository Settings", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.dialog.is_none()
+                    && matches!(
+                        app.core.read(cx).linear_auto_toggle_state(&repo.path),
+                        LinearAutoToggleState::Enabled { .. }
+                    )
+            })
+        });
+
+        // Click the sidebar toggle to disable auto-pickup.
+        let toggle_bounds = cx.debug_bounds(toggle_selector).expect("toggle bounds after enabling");
+        cx.simulate_click(toggle_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).linear_auto_toggle_state(&repo.path)),
+            LinearAutoToggleState::Disabled
+        );
+        eventually(cx, "autoPickup=false persisted to repo-settings.json", |_| {
+            let text = std::fs::read_to_string(&repo_settings_file).unwrap_or_default();
+            text.contains("\"autoPickup\": false")
+                && text.contains("\"teamKey\": \"TEM\"")
+                && text.contains("\"prepareScript\": \"echo hi\"")
+        });
+
+        // Click the sidebar toggle again to re-enable auto-pickup (no setup dialog).
+        cx.simulate_click(toggle_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.dialog.is_none()));
+        assert!(matches!(
+            view.read_with(cx, |app, cx| app.core.read(cx).linear_auto_toggle_state(&repo.path)),
+            LinearAutoToggleState::Enabled { .. }
+        ));
+        eventually(cx, "autoPickup=true persisted to repo-settings.json", |_| {
+            let text = std::fs::read_to_string(&repo_settings_file).unwrap_or_default();
+            text.contains("\"autoPickup\": true") && text.contains("\"prepareScript\": \"echo hi\"")
+        });
+
+        // Right-clicking the toggle opens Repository Settings scrolled to Linear without opening repo_menu.
+        cx.simulate_mouse_down(toggle_bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(toggle_bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.repo_menu.is_none()));
+        assert!(view.read_with(cx, |app, _| {
+            matches!(
+                &app.dialog,
+                Some(DialogState {
+                    dialog: Dialog::RepoSettings { repo: r, scripts: false, scroll, .. },
+                    ..
+                }) if r.path == repo.path && scroll.offset().y < px(0.)
+            )
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_linear_auto_toggle_handles_validation_errors_rapid_clicks_and_uncheck(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::config::RepoSettings;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let repo_settings_file = scratch.config.join("repo-settings.json");
+
+        // 1. Re-enabling when available_status collides with in_progress_status opens
+        //    Repository Settings with the validation error instead of saving invalid config.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let settings = RepoSettings {
+                    linear: Some(LinearRepoConfig {
+                        auto_pickup: Some(false),
+                        in_progress_status: Some("Todo".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                core.manager
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .save_repo_settings(&repo.path, &settings)
+                    .unwrap();
+                core.repo_settings.insert(repo.path.clone(), settings);
+            });
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.toggle_repo_linear_auto_pickup(repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| {
+            matches!(
+                &app.dialog,
+                Some(DialogState {
+                    dialog: Dialog::RepoSettings { .. },
+                    error: Some(err),
+                    ..
+                }) if err.contains("must be different")
+            )
+        }));
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).linear_auto_toggle_state(&repo.path)),
+            LinearAutoToggleState::Disabled
+        );
+
+        // 2. Rapidly toggling ON -> OFF -> ON settles cleanly on the final state on disk.
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, _| {
+                let settings = RepoSettings {
+                    linear: Some(LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                core.manager
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .save_repo_settings(&repo.path, &settings)
+                    .unwrap();
+                core.repo_settings.insert(repo.path.clone(), settings);
+            });
+            app.toggle_repo_linear_auto_pickup(repo.clone(), window, cx); // -> false
+            app.toggle_repo_linear_auto_pickup(repo.clone(), window, cx); // -> true
+            app.toggle_repo_linear_auto_pickup(repo.clone(), window, cx); // -> false
+        });
+        eventually(cx, "rapid toggle sequence settles to autoPickup=false on disk", |cx| {
+            let idle = view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.linear_auto.saving_auto_pickup.contains(&repo.path)
+                    && core.linear_auto_toggle_state(&repo.path) == LinearAutoToggleState::Disabled
+            });
+            let text = std::fs::read_to_string(&repo_settings_file).unwrap_or_default();
+            idle && text.contains("\"autoPickup\": false")
+        });
+
+        // 3. Peeking at the auto-pickup checkbox in an unconfigured repo and unchecking it
+        //    before saving leaves the repo unconfigured.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                let empty = RepoSettings::default();
+                core.manager
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .save_repo_settings(&repo.path, &empty)
+                    .unwrap();
+                core.repo_settings.insert(repo.path.clone(), empty);
+            });
+            app.open_repo_settings_linear(repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let cb = cx.debug_bounds("repo-linear-auto-pickup").expect("auto-pickup checkbox");
+        cx.simulate_click(cb.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        let cb = cx.debug_bounds("repo-linear-auto-pickup").expect("auto-pickup checkbox");
+        cx.simulate_click(cb.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "peeking and unchecking leaves repo unconfigured", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.dialog.is_none()
+                    && app.core.read(cx).linear_auto_toggle_state(&repo.path)
+                        == LinearAutoToggleState::Unconfigured
+            })
         });
     }
 }

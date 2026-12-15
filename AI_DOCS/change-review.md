@@ -168,7 +168,9 @@ same way as a reviewer.
 
 Each stage's model and effort are pinned (`settings.rs`), never the user's
 own defaults: Claude reviews, checks, pairs and asks the reading question
-on Opus at `high`, and asks the harm question on Haiku at `high`; Codex runs at `medium` on its own default model. Models are named
+on Opus at `high`, and asks the harm question on Haiku at `high`; Codex
+runs `gpt-6.2-astra` at `medium`, whatever the user's `~/.codex/config.toml`
+names. Models are named
 by id, because an alias such as `haiku` can be pointed elsewhere in the
 user's settings. Why these: "Models and effort" below.
 
@@ -362,8 +364,17 @@ two read-only judges. A setting was taken only where it matched Opus at
   more. Gemini 4 Carbon (any effort) beside Claude showed less than half the
   required defects that Codex beside Claude did; Carbon at high in Claude's
   place beside Codex matched Opus beside Codex, but Antigravity's allowance
-  ran out within one run and four of its reviews failed. Codex 6.3 found no
-  more than 6.2, and possibly fewer small defects; one run each.
+  ran out within one run and four of its reviews failed.
+- **Codex model** (two runs of each, 2026-12-12 and 2026-12-15, Opus at
+  `xhigh` beside it): `gpt-6.2-astra` showed more of the required defects
+  (11 and 10 of 16, against 9 and 8 for `gpt-6.3-astra`), put more of them
+  under Fix (5 and 7, against 4 and 3) and put about half as many more small
+  defects the change brought under Fix (69 and 63, against 45 and 42), with
+  Fix as clean (75–79% genuine either way). 6.3 reports about 10% fewer
+  findings and a quarter fewer in the focused pass. Codex's model is pinned
+  to 6.2 so that a new Codex default does not change reviews before it is
+  measured; a model a user's Codex cannot run makes that reviewer fail, as a
+  retired Claude model would.
 - Pairing and matching against decided follow-ups are not measured yet.
 
 ### What the check was measured to do (2026-12-06)

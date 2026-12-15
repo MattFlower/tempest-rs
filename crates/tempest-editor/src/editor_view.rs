@@ -635,6 +635,8 @@ pub struct EditorView {
     blame_request: u64,
     /// A debounced `git blame` refresh is pending after buffer edits.
     blame_refresh_scheduled: bool,
+    /// Generation counter cancelling obsolete edit debounce timers on refresh or close.
+    blame_timer_gen: u64,
     /// Lightweight hover card for the row under the pointer in the blame gutter.
     blame_hover: Option<blame::BlameHover>,
     /// Pinned interactive commit detail card opened by clicking a blame row.
@@ -910,6 +912,7 @@ impl EditorView {
             blame: None,
             blame_request: 0,
             blame_refresh_scheduled: false,
+            blame_timer_gen: 0,
             blame_hover: None,
             blame_pinned: None,
             blame_detail_request: 0,
@@ -1106,6 +1109,7 @@ impl EditorView {
             blame: None,
             blame_request: 0,
             blame_refresh_scheduled: false,
+            blame_timer_gen: 0,
             blame_hover: None,
             blame_pinned: None,
             blame_detail_request: 0,
@@ -3151,6 +3155,7 @@ impl EditorView {
     pub fn close_git_annotate(&mut self, cx: &mut Context<Self>) {
         self.blame_request = self.blame_request.wrapping_add(1);
         self.blame_detail_request = self.blame_detail_request.wrapping_add(1);
+        self.blame_timer_gen = self.blame_timer_gen.wrapping_add(1);
         self.blame_refresh_scheduled = false;
         self.pending_blame_on_load = false;
         let changed = self.blame.take().is_some()
@@ -3200,9 +3205,14 @@ impl EditorView {
         if blame_state.in_flight || std::mem::replace(&mut self.blame_refresh_scheduled, true) {
             return;
         }
+        self.blame_timer_gen = self.blame_timer_gen.wrapping_add(1);
+        let timer_gen = self.blame_timer_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(blame::BLAME_REFRESH_DELAY).await;
             let _ = this.update(cx, |this, cx| {
+                if this.blame_timer_gen != timer_gen {
+                    return;
+                }
                 this.blame_refresh_scheduled = false;
                 if this.blame.is_some() {
                     this.start_blame_request(cx);
@@ -3219,6 +3229,9 @@ impl EditorView {
             return;
         };
         blame_state.dirty = true;
+        // Cancel any pending edit timer so it cannot launch a redundant run afterward.
+        self.blame_timer_gen = self.blame_timer_gen.wrapping_add(1);
+        self.blame_refresh_scheduled = false;
         if blame_state.in_flight {
             blame_state.refresh_immediately = true;
             return;
@@ -3239,6 +3252,8 @@ impl EditorView {
             blame_state.dirty = true;
             return;
         }
+        self.blame_timer_gen = self.blame_timer_gen.wrapping_add(1);
+        self.blame_refresh_scheduled = false;
         blame_state.loading = true;
         blame_state.in_flight = true;
         blame_state.dirty = false;
@@ -3274,6 +3289,19 @@ impl EditorView {
                 blame_state.in_flight = false;
                 match result {
                     Ok(file) => {
+                        let needs_immediate = std::mem::take(&mut blame_state.refresh_immediately);
+                        let dirty = blame_state.dirty;
+                        // Reject results computed against an older buffer revision so edited
+                        // or inserted lines are never attributed to stale commits.
+                        if this.text_revision != revision {
+                            if needs_immediate {
+                                this.start_blame_request(cx);
+                            } else {
+                                this.schedule_blame_refresh(cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
                         let data = Arc::new(file);
                         // Validate hover and pinned cards by commit hash (not parse-order index).
                         if let Some(hover) = &mut this.blame_hover {
@@ -3298,14 +3326,11 @@ impl EditorView {
                                 }
                             }
                         }
-                        let needs_immediate = std::mem::take(&mut blame_state.refresh_immediately);
-                        let dirty = blame_state.dirty;
                         blame_state.data = Some(data);
                         blame_state.loading = false;
-                        // If the user kept typing while `git blame` ran, schedule another pass.
                         if needs_immediate {
                             this.start_blame_request(cx);
-                        } else if dirty || this.text_revision != revision {
+                        } else if dirty {
                             this.schedule_blame_refresh(cx);
                         }
                         cx.notify();
@@ -3552,14 +3577,14 @@ impl EditorView {
         let data = self.blame.as_ref()?.data.as_ref()?;
         let state_ref = state.read(cx);
 
-        if let Some(pinned) = &self.blame_pinned {
-            let (line, commit) = data.line_info(pinned.row)?;
-            if commit.hash != pinned.commit_hash {
-                return None;
-            }
+        if let Some(pinned) = &self.blame_pinned
+            && let Some((line, commit)) = data.line_info(pinned.row)
+            && commit.hash == pinned.commit_hash
+            && let Some(row_bounds) = state_ref.row_bounds(pinned.row)
+        {
             // Compute anchor live from the row's current bounds so scrolling,
             // split resizing, or moving the tab never leaves a floating card stranded.
-            let row_bounds = state_ref.row_bounds(pinned.row)?;
+            // If the pinned row is off-screen, fall through so visible rows still get hover cards.
             let anchor = point(row_bounds.origin.x + px(4.), row_bounds.origin.y);
             let copy_button = (!commit.is_uncommitted).then(|| {
                 let hash_for_copy = commit.hash.clone();

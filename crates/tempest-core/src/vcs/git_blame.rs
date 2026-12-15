@@ -5,6 +5,7 @@
 //! blocking subprocess runners live in `vcs::git_blame` / `vcs::git_commit_message`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::time;
 
@@ -52,10 +53,12 @@ pub struct BlameLine {
     pub orig_line: usize,
     /// 1-based line number in the annotated buffer.
     pub final_line: usize,
-    /// Path of the file in the originating commit (may differ after a rename).
-    pub filename: String,
+    /// Path of the file in the originating commit (may differ after a rename),
+    /// shared via `Arc<str>` across repeated lines in a commit to avoid
+    /// per-line heap allocation amplification.
+    pub filename: Arc<str>,
     /// Parent commit hash and path before this commit, when reported by Git.
-    pub previous: Option<(String, String)>,
+    pub previous: Option<(Arc<str>, Arc<str>)>,
 }
 
 /// Parsed `git blame --porcelain` annotations for one file.
@@ -248,16 +251,34 @@ pub fn unquote_git_path(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// True if `line` has the shape of a `git blame --porcelain` record header
+/// (`<full-hash> <orig-line> <final-line> [<num-lines>]`).
+fn is_porcelain_header_line(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let (Some(hash), Some(orig), Some(final_l)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    is_full_blame_hash(hash) && orig.parse::<usize>().is_ok() && final_l.parse::<usize>().is_ok()
+}
+
 /// Parse raw `git blame --porcelain` stdout bytes into a [`BlameFile`].
 pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
     if bytes.is_empty() {
         return Ok(BlameFile::default());
     }
 
+    #[derive(Clone)]
+    struct CommitPaths {
+        filename: Arc<str>,
+        previous: Option<(Arc<str>, Arc<str>)>,
+    }
+
+    let empty_path: Arc<str> = Arc::from("");
     let mut commits: Vec<BlameCommit> = Vec::new();
-    // Remember each commit's most recent `(filename, previous)` so repeated
-    // lines in a `--porcelain` group inherit the path metadata Git omits.
-    let mut commit_paths: Vec<(String, Option<(String, String)>)> = Vec::new();
+    // Remember each commit's most recent `(filename, previous)` using shared
+    // `Arc<str>` handles so repeated lines in a `--porcelain` group inherit
+    // path metadata in O(1) memory.
+    let mut commit_paths: Vec<CommitPaths> = Vec::new();
     let mut commit_index: HashMap<String, usize> = HashMap::new();
     let mut entries: Vec<BlameLine> = Vec::new();
 
@@ -271,8 +292,8 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
         author_tz: Option<String>,
         summary: Option<String>,
         is_boundary: bool,
-        filename: Option<String>,
-        previous: Option<(String, String)>,
+        filename: Option<Arc<str>>,
+        previous: Option<(Arc<str>, Arc<str>)>,
     }
 
     let mut current: Option<Pending> = None;
@@ -319,16 +340,17 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
                         is_uncommitted,
                         is_boundary: pending.is_boundary,
                     });
-                    commit_paths.push((String::new(), None));
+                    commit_paths
+                        .push(CommitPaths { filename: Arc::clone(&empty_path), previous: None });
                     idx
                 };
                 if let Some(filename) = pending.filename {
-                    commit_paths[idx].0 = filename;
+                    commit_paths[idx].filename = filename;
                 }
                 if let Some(previous) = pending.previous {
-                    commit_paths[idx].1 = Some(previous);
+                    commit_paths[idx].previous = Some(previous);
                 }
-                let (filename, previous) = commit_paths[idx].clone();
+                let CommitPaths { filename, previous } = commit_paths[idx].clone();
                 entries.push(BlameLine {
                     commit: idx,
                     orig_line: pending.orig_line,
@@ -356,12 +378,17 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> Result<BlameFile, BlameError> {
             } else if let Some(rest) = text.strip_prefix("summary ") {
                 pending.summary = Some(rest.to_owned());
             } else if let Some(rest) = text.strip_prefix("filename ") {
-                pending.filename = Some(unquote_git_path(rest));
+                pending.filename = Some(Arc::from(unquote_git_path(rest)));
             } else if let Some(rest) = text.strip_prefix("previous ")
                 && let Some((prev_hash, prev_path)) = rest.split_once(' ')
                 && is_full_blame_hash(prev_hash)
             {
-                pending.previous = Some((prev_hash.to_owned(), unquote_git_path(prev_path)));
+                pending.previous =
+                    Some((Arc::from(prev_hash), Arc::from(unquote_git_path(prev_path))));
+            } else if is_porcelain_header_line(&text) {
+                return Err(BlameError::Failed(
+                    "Malformed git blame output: missing source line.".to_owned(),
+                ));
             }
             continue;
         }
@@ -492,8 +519,8 @@ filename engine.rs
         let (l0, c0) = blame.line_info(0).unwrap();
         assert_eq!(l0.orig_line, 1);
         assert_eq!(l0.final_line, 1);
-        assert_eq!(l0.filename, "engine.rs");
-        assert_eq!(l0.previous, Some((parent.to_owned(), "old_engine.rs".to_owned())));
+        assert_eq!(&*l0.filename, "engine.rs");
+        assert_eq!(l0.previous, Some((Arc::from(parent), Arc::from("old_engine.rs"))));
         assert_eq!(c0.short_hash, "a1b2c3d4");
         assert_eq!(c0.author, "Ada Lovelace");
         assert_eq!(c0.author_mail, "ada@example.com");
@@ -503,10 +530,11 @@ filename engine.rs
         assert!(blame.is_group_start(0));
         assert!(!blame.is_group_start(1));
 
-        // Continuation line inherits filename and previous from first stanza.
+        // Continuation line inherits filename and previous via shared Arc<str>.
         let (l1, _) = blame.line_info(1).unwrap();
-        assert_eq!(l1.filename, "engine.rs");
-        assert_eq!(l1.previous, Some((parent.to_owned(), "old_engine.rs".to_owned())));
+        assert_eq!(&*l1.filename, "engine.rs");
+        assert!(Arc::ptr_eq(&l0.filename, &l1.filename));
+        assert_eq!(l1.previous, Some((Arc::from(parent), Arc::from("old_engine.rs"))));
 
         let (_, c2) = blame.line_info(2).unwrap();
         assert!(c2.is_uncommitted);
@@ -515,7 +543,7 @@ filename engine.rs
 
         let (l3, c3) = blame.line_info(3).unwrap();
         assert_eq!(c3.hash, sha1);
-        assert_eq!(l3.filename, "engine.rs");
+        assert_eq!(&*l3.filename, "engine.rs");
         assert!(blame.is_group_start(3));
         assert_eq!(blame.min_time, Some(1_700_000_000));
         assert_eq!(blame.max_time, Some(1_700_000_000));
@@ -543,12 +571,12 @@ filename \"caf\\303\\251.rs\"
         let (line, commit) = blame.line_info(0).unwrap();
         assert_eq!(commit.hash, sha256);
         assert_eq!(commit.short_hash, "01234567");
-        assert_eq!(line.filename, "café.rs");
-        assert_eq!(line.previous, Some((parent.to_owned(), "old\tdir/\"a\\b\".rs".to_owned())));
+        assert_eq!(&*line.filename, "café.rs");
+        assert_eq!(line.previous, Some((Arc::from(parent), Arc::from("old\tdir/\"a\\b\".rs"))));
     }
 
     #[test]
-    fn rejects_invalid_hash_lengths_and_truncated_final_entry() {
+    fn rejects_invalid_hash_lengths_truncated_and_missing_source_records() {
         let bad_41 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let raw_bad_hash = format!("{bad_41} 1 1 1\nauthor Alice\nfilename x.rs\n\tx\n");
         assert!(parse_blame_porcelain(raw_bad_hash.as_bytes()).is_err());
@@ -556,6 +584,12 @@ filename \"caf\\303\\251.rs\"
         let valid_40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let raw_truncated = format!("{valid_40} 1 1 1\nauthor Alice\nfilename x.rs\n");
         assert!(parse_blame_porcelain(raw_truncated.as_bytes()).is_err());
+
+        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let raw_missing_source = format!(
+            "{valid_40} 1 1 1\nauthor Alice\n{sha_b} 2 2 1\nauthor Bob\nfilename f\n\tsecond\n"
+        );
+        assert!(parse_blame_porcelain(raw_missing_source.as_bytes()).is_err());
     }
 
     #[test]

@@ -1660,10 +1660,19 @@ impl HostFs {
         if contents.is_some_and(|bytes| bytes.len() > MAX_REMOTE_BYTES) {
             return Err(BlameError::TooLarge);
         }
+        // Pin host identity across canonicalize -> blame so an alias rebinding
+        // or host replacement cannot receive unsaved buffer bytes.
+        let pinned = self.pin_identity().map_err(BlameError::Failed)?;
         // Resolve tracked symlinks so git blame compares target text against
         // the target file's history instead of the 1-line symlink blob.
-        let resolved =
-            self.canonicalize_path(remote_file).unwrap_or_else(|| remote_file.to_owned());
+        let resolved = pinned
+            .exec_sh(CANONICALIZE_ONE_SCRIPT, &[remote_file], None)
+            .ok()
+            .filter(|out| out.succeeded() && !out.truncated)
+            .map(|out| out.text())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| remote_file.to_owned());
+        pinned.verify().map_err(BlameError::Failed)?;
         let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
         let dir = if slash == 0 { "/" } else { &resolved[..slash] };
         let name = &resolved[slash + 1..];
@@ -1676,10 +1685,10 @@ impl HostFs {
             argv.extend(["--contents", "-"]);
         }
         argv.extend(["--", &target]);
-        let out = self
-            .client()
+        let out = pinned
+            .client
             .exec_argv(
-                Some(&self.machine),
+                Some(&pinned.machine),
                 &argv,
                 Some(dir),
                 &BTreeMap::new(),
@@ -1687,6 +1696,7 @@ impl HostFs {
                 GIT_TIMEOUT,
             )
             .map_err(|err| BlameError::Failed(err.to_string()))?;
+        pinned.verify().map_err(BlameError::Failed)?;
         if out.timed_out {
             return Err(BlameError::Failed("git blame timed out on remote host.".to_owned()));
         }
@@ -1706,18 +1716,25 @@ impl HostFs {
         remote_file: &str,
         hash: &str,
     ) -> Result<String, vcs::git_blame::BlameError> {
-        use vcs::git_blame::{BlameError, is_full_blame_hash};
+        use vcs::git_blame::{BlameError, MAX_COMMIT_MESSAGE_BYTES, is_full_blame_hash};
         if !is_full_blame_hash(hash) || hash.bytes().all(|b| b == b'0') {
             return Err(BlameError::Failed("Invalid commit hash.".to_owned()));
         }
-        let resolved =
-            self.canonicalize_path(remote_file).unwrap_or_else(|| remote_file.to_owned());
+        let pinned = self.pin_identity().map_err(BlameError::Failed)?;
+        let resolved = pinned
+            .exec_sh(CANONICALIZE_ONE_SCRIPT, &[remote_file], None)
+            .ok()
+            .filter(|out| out.succeeded() && !out.truncated)
+            .map(|out| out.text())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| remote_file.to_owned());
+        pinned.verify().map_err(BlameError::Failed)?;
         let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
         let dir = if slash == 0 { "/" } else { &resolved[..slash] };
-        let out = self
-            .client()
+        let out = pinned
+            .client
             .exec_argv(
-                Some(&self.machine),
+                Some(&pinned.machine),
                 &["git", "--literal-pathspecs", "show", "--no-patch", "--format=%B", hash, "--"],
                 Some(dir),
                 &BTreeMap::new(),
@@ -1725,10 +1742,11 @@ impl HostFs {
                 FS_TIMEOUT,
             )
             .map_err(|err| BlameError::Failed(err.to_string()))?;
+        pinned.verify().map_err(BlameError::Failed)?;
         if out.timed_out {
             return Err(BlameError::Failed("git show timed out on remote host.".to_owned()));
         }
-        if out.truncated {
+        if out.truncated || out.stdout.len() as u64 > MAX_COMMIT_MESSAGE_BYTES {
             return Err(BlameError::TooLarge);
         }
         let code = out.code.unwrap_or(-1);

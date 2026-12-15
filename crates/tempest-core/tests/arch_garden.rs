@@ -718,6 +718,60 @@ fn triage_uses_json_schema_retries_prose_and_handles_nulls() {
                     }
                     script::Script.run(inv, cwd, t)
                 }
+                "effort_fallback_keeps_tools" => {
+                    if inv.command.iter().any(|a| a == "--json-schema") {
+                        return Err("error: unknown option '--json-schema'".into());
+                    }
+                    if inv.command.iter().any(|a| a == "--effort") {
+                        return Err("error: unknown option '--effort'".into());
+                    }
+                    if attempt == 2 {
+                        // First successful ReadOnlyFast call returns prose without JSON.
+                        return Ok("No JSON here".into());
+                    }
+                    // SingleTurn retry must preserve --tools "" even when --effort was stripped.
+                    let tools_pos = inv.command.iter().position(|a| a == "--tools");
+                    assert_eq!(
+                        tools_pos.and_then(|i| inv.command.get(i + 1)).map(String::as_str),
+                        Some(""),
+                        "SingleTurn retry lost --tools \"\": {:?}",
+                        inv.command
+                    );
+                    assert!(inv.command.iter().any(|a| a == "--strict-mcp-config"));
+                    assert!(inv.command.iter().any(|a| a == "--no-session-persistence"));
+                    script::Script.run(inv, cwd, t)
+                }
+                "incomplete_retry" => {
+                    if attempt == 0 {
+                        // Missing written_intent.found and proposed_move must not be accepted as a dismissal.
+                        return Ok(json!({
+                            "written_intent": {},
+                            "public_or_wire_contract_touched": false,
+                            "coincidental": false
+                        })
+                        .to_string());
+                    }
+                    script::Script.run(inv, cwd, t)
+                }
+                "missing_found_retry" => {
+                    if attempt == 0 {
+                        // Missing written_intent.found with a valid quote must not default to false and proceed.
+                        return Ok(json!({
+                            "written_intent": {"file": "ADR.md", "line": 1, "verbatim_quote": script::QUOTE},
+                            "public_or_wire_contract_touched": false,
+                            "contract_symbol_or_reason": "",
+                            "coincidental": false,
+                            "proposed_move": {
+                                "kind": "RouteViaExistingEntrypoint",
+                                "title": "Simplify internal dependencies",
+                                "non_mechanical_files": ["a/index.ts"]
+                            },
+                            "worth_doing_evidence": []
+                        })
+                        .to_string());
+                    }
+                    script::Script.run(inv, cwd, t)
+                }
                 "prose_retry" | "structured_retry_err" => {
                     if attempt == 0 {
                         if self.mode == "structured_retry_err" {
@@ -750,7 +804,15 @@ fn triage_uses_json_schema_retries_prose_and_handles_nulls() {
         }
     }
 
-    for mode in ["structured", "flag_fallback", "prose_retry", "structured_retry_err"] {
+    for mode in [
+        "structured",
+        "flag_fallback",
+        "effort_fallback_keeps_tools",
+        "incomplete_retry",
+        "missing_found_retry",
+        "prose_retry",
+        "structured_retry_err",
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fixture(&repo);
@@ -776,10 +838,10 @@ fn triage_uses_json_schema_retries_prose_and_handles_nulls() {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, "survived", "{mode}: {}", reports[0].detail);
         let seen = runner.seen.lock().unwrap();
-        if mode == "structured" {
-            assert_eq!(seen.len(), 1);
-        } else {
-            assert_eq!(seen.len(), 2, "{mode}: {seen:?}");
+        match mode {
+            "structured" => assert_eq!(seen.len(), 1),
+            "effort_fallback_keeps_tools" => assert_eq!(seen.len(), 6, "{mode}: {seen:?}"),
+            _ => assert_eq!(seen.len(), 2, "{mode}: {seen:?}"),
         }
     }
 }
@@ -798,7 +860,7 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
                         "found": true,
                         "file": "ADR.md",
                         "line": "1",
-                        "verbatim_quote": script::QUOTE
+                        "verbatim_quote": "Keep api_token=private-one for compatibility."
                     },
                     "public_or_wire_contract_touched": false,
                     "contract_symbol_or_reason": "",
@@ -809,7 +871,7 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
                 "contract_null" => json!({
                     "written_intent": {"found": false, "file": "", "line": 0, "verbatim_quote": ""},
                     "public_or_wire_contract_touched": true,
-                    "contract_symbol_or_reason": "pub mod usage is crate root API",
+                    "contract_symbol_or_reason": "Preserve api_token=private-one in public contract",
                     "proposed_move": null,
                     "coincidental": false,
                     "worth_doing_evidence": []
@@ -825,7 +887,7 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
                 "redacted_drop" => json!({
                     "written_intent": {"found": false, "file": "", "line": 0, "verbatim_quote": ""},
                     "public_or_wire_contract_touched": false,
-                    "contract_symbol_or_reason": "Cannot safely move api_token=private-one",
+                    "contract_symbol_or_reason": "Cannot safely move api_to\u{001b}[31mken\u{001b}[0m=private-one",
                     "proposed_move": null,
                     "coincidental": false,
                     "worth_doing_evidence": []
@@ -845,8 +907,8 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
     }
 
     for (mode, expected_status, expected_detail) in [
-        ("intentional_null", "SkipIntentional", script::QUOTE),
-        ("contract_null", "DeferredContractOrSize", "pub mod usage is crate root API"),
+        ("intentional_null", "SkipIntentional", "Keep [REDACTED] for compatibility."),
+        ("contract_null", "DeferredContractOrSize", "Preserve [REDACTED] in public contract"),
         ("no_move", "Drop", "No behavior-preserving move proposed"),
         ("redacted_drop", "Drop", "Cannot safely move [REDACTED]"),
         ("coincidental", "Drop", "Coincidental co-change"),
@@ -855,7 +917,8 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
         let repo = tmp.path().join("repo");
         fixture(&repo);
         if mode == "intentional_null" {
-            fs::write(repo.join("ADR.md"), format!("{}\n", script::QUOTE)).unwrap();
+            fs::write(repo.join("ADR.md"), "Keep api_token=private-one for compatibility.\n")
+                .unwrap();
             git(&repo, &["add", "ADR.md"]);
             git(&repo, &["commit", "-qm", "add adr"]);
         }
@@ -883,20 +946,26 @@ fn triage_classifies_null_move_by_intent_contract_or_drop_reason() {
         assert_eq!(r.status, expected_status, "{mode}: {}", r.detail);
         assert_eq!(r.detail, expected_detail, "{mode}");
         let cooldown = CooldownFile::load(&repo).unwrap();
-        let entry = cooldown.get(&r.candidate.candidate_id, &r.candidate.files_hash);
+        let entry = cooldown.get(&r.candidate.candidate_id, &r.candidate.files_hash).unwrap();
         match mode {
             "intentional_null" => {
                 assert!(matches!(
-                    entry.unwrap().status,
+                    entry.status,
                     tempest_core::arch::config::CooldownStatus::Intentional
                 ));
+                assert_eq!(entry.quote_text, "Keep [REDACTED] for compatibility.");
             }
             "contract_null" => {
-                assert!(entry.is_none(), "deferred contract candidate must not be dismissed");
+                assert!(matches!(
+                    entry.status,
+                    tempest_core::arch::config::CooldownStatus::Deferred
+                ));
+                // A second sweep skips the cooled-down deferred candidate instead of re-triaging it.
+                assert!(garden(&repo, &options, &paths, &ctx).unwrap().is_empty());
             }
             _ => {
                 assert!(matches!(
-                    entry.unwrap().status,
+                    entry.status,
                     tempest_core::arch::config::CooldownStatus::Dismissed
                 ));
             }

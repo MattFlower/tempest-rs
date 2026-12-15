@@ -580,20 +580,15 @@ pub fn garden_with(
                 Decision::Proceed(plan) => plan,
                 _ => {
                     r.detail = match &decision {
-                        Decision::SkipIntentional => r
-                            .triage
-                            .as_ref()
-                            .unwrap()
-                            .written_intent
-                            .citation
-                            .verbatim_quote
-                            .clone(),
+                        Decision::SkipIntentional => redact_verification(
+                            &r.triage.as_ref().unwrap().written_intent.citation.verbatim_quote,
+                        ),
                         Decision::Drop => {
                             let answer = r.triage.as_ref().unwrap();
                             if answer.coincidental {
                                 "Coincidental co-change".into()
                             } else if !answer.contract_symbol_or_reason.trim().is_empty() {
-                                super::gates::redact_verification(&answer.contract_symbol_or_reason)
+                                redact_verification(&answer.contract_symbol_or_reason)
                             } else {
                                 "No behavior-preserving move proposed".into()
                             }
@@ -601,7 +596,7 @@ pub fn garden_with(
                         Decision::DeferredContractOrSize => {
                             let answer = r.triage.as_ref().unwrap();
                             if answer.public_or_wire_contract_touched {
-                                answer.contract_symbol_or_reason.clone()
+                                redact_verification(&answer.contract_symbol_or_reason)
                             } else {
                                 format!(
                                     "Plan exceeds the {}-file limit",

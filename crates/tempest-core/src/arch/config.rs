@@ -187,20 +187,23 @@ fn save(root: &Path, file: &str, data: &impl Serialize) -> Result<(), String> {
 
 /// Process environment with `search_path` (the login shell's `PATH` plus common
 /// tool locations) merged ahead of any extra directories in the current `PATH`.
-/// Ensures GUI `.app` runs can execute `cargo`, `npm`, and prepare scripts.
+/// Strips empty and duplicate entries across both sources so GUI `.app` runs
+/// can execute `cargo`, `npm`, and prepare scripts without enabling empty-entry
+/// current-directory lookup.
 pub(super) fn shell_env(search_path: &str) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = std::env::vars().collect();
     if !search_path.is_empty() {
-        let mut combined = search_path.to_owned();
-        if let Some(current) = env.get("PATH") {
-            for dir in current.split(':').filter(|d| !d.is_empty()) {
-                if !combined.split(':').any(|existing| existing == dir) {
-                    combined.push(':');
-                    combined.push_str(dir);
-                }
+        let mut seen = BTreeSet::new();
+        let mut dirs = Vec::new();
+        let inherited = env.get("PATH").cloned().unwrap_or_default();
+        for dir in search_path.split(':').chain(inherited.split(':')) {
+            if !dir.is_empty() && seen.insert(dir) {
+                dirs.push(dir);
             }
         }
-        env.insert("PATH".into(), combined);
+        if !dirs.is_empty() {
+            env.insert("PATH".into(), dirs.join(":"));
+        }
     }
     env
 }
@@ -209,6 +212,75 @@ pub(super) fn shell_env(search_path: &str) -> BTreeMap<String, String> {
 /// Lives here because `arch::config` already bridges to `crate::config`.
 pub(super) fn resolved_shell_env() -> BTreeMap<String, String> {
     shell_env(crate::config::resolved_path())
+}
+
+/// Strip ANSI/CSI/OSC/DCS terminal escape sequences and C0 control characters
+/// (preserving `\n` and `\t`) so terminal formatting cannot split credential
+/// tokens before redaction or inject escapes into terminal output.
+fn strip_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' | b'P' | b'_' | b'^' | b'X' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    if let Some(ch) = input[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '\n' || ch == '\t' || (!ch.is_control() && ch != '\u{007f}') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(super) fn redact_verification(text: &str) -> String {
+    use std::sync::LazyLock;
+    static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?ix)
+        \bauthorization\s*:\s*[^\r\n]+
+        | \bbearer[\t\x20]+[^\s,;"']+
+        | \b(?:sk-|ghp_|github_pat_|xoxb-)[a-z0-9_-]+
+        | \bAKIA[A-Z0-9]{16}\b
+        | \b[\w.-]*(?:secret|token|password|api[_-]?key|access[_-]?key)[\w.-]*[\t\x20]*=[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;,]+)
+    "#).unwrap()
+    });
+    let clean = strip_escapes(text);
+    SECRET.replace_all(&clean, "[REDACTED]").into_owned()
 }
 
 impl RatchetFile {
@@ -225,6 +297,7 @@ impl RatchetFile {
 pub enum CooldownStatus {
     Intentional,
     Dismissed,
+    Deferred,
     Failed,
 }
 

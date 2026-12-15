@@ -1391,10 +1391,11 @@ entrypoints = ["src/entry.rs"]
 
 #[test]
 fn shell_env_merges_search_path_ahead_of_existing_path_without_duplicates() {
-    let env = shell_env("/custom/bin:/usr/bin");
+    let env = shell_env("/custom/bin::/usr/bin:/custom/bin:");
     let path = env.get("PATH").unwrap();
     assert!(path.starts_with("/custom/bin:/usr/bin"), "{path}");
     let entries: Vec<_> = path.split(':').collect();
+    assert!(entries.iter().all(|entry| !entry.is_empty()), "empty PATH entry in {path}");
     let unique: std::collections::BTreeSet<_> = entries.iter().copied().collect();
     assert_eq!(entries.len(), unique.len(), "duplicate PATH entries in {path}");
 }

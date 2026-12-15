@@ -461,19 +461,7 @@ fn collateral(
     Ok("No collateral boundary, cycle, fan-out or complexity growth.".into())
 }
 
-pub(super) fn redact_verification(text: &str) -> String {
-    use std::sync::LazyLock;
-    static SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?ix)
-        \bauthorization\s*:\s*[^\r\n]+
-        | \bbearer[\t\x20]+[^\s,;"']+
-        | \b(?:sk-|ghp_|github_pat_|xoxb-)[a-z0-9_-]+
-        | \bAKIA[A-Z0-9]{16}\b
-        | \b[\w.-]*(?:secret|token|password|api[_-]?key|access[_-]?key)[\w.-]*[\t\x20]*=[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;,]+)
-    "#).unwrap()
-    });
-    SECRET.replace_all(text, "[REDACTED]").into_owned()
-}
+pub(super) use super::config::redact_verification;
 
 /// Include new files in the reviewed diff and reject a verification command that
 /// rewrites that diff. The original checkout is never staged.
@@ -559,6 +547,7 @@ mod tests {
             "token=sample",
             "CLIENT_SECRET='sample word'",
             "API_KEY=sample",
+            "api_to\x1b[31mken\x1b[0m=private-one",
         ];
         for secret in secrets {
             let text = redact_verification(&format!("before\n{secret}\nafter"));

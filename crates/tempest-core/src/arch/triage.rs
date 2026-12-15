@@ -83,7 +83,7 @@ pub(super) fn remember(
         status,
         quote_file: q.file.clone(),
         quote_line: q.line,
-        quote_text: q.verbatim_quote.clone(),
+        quote_text: redact_verification(&q.verbatim_quote),
         decided_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -158,13 +158,26 @@ fn triage_schema() -> String {
     .to_string()
 }
 
+fn strip_flag_with_arg(command: &mut Vec<String>, flag: &str) {
+    if let Some(idx) = command.iter().position(|a| a == flag) {
+        let end = (idx + 2).min(command.len());
+        command.drain(idx..end);
+    }
+}
+
+fn strip_flag(command: &mut Vec<String>, flag: &str) {
+    if let Some(idx) = command.iter().position(|a| a == flag) {
+        command.remove(idx);
+    }
+}
+
 fn run_with_schema(
     ctx: &AgentContext<'_>,
     root: &Path,
     prompt: &str,
     mode: GuideRunMode,
 ) -> Result<String, String> {
-    let mut inv = guide_agent_invocation(
+    let base = guide_agent_invocation(
         ReviewAgentKind::Claude,
         ctx.config,
         ctx.resolver,
@@ -172,11 +185,30 @@ fn run_with_schema(
         prompt,
         mode,
     )?;
-    inv.command.extend(["--json-schema".to_owned(), triage_schema()]);
-    match ctx.runner.run(&inv, root, Duration::from_secs(180)) {
+    let mut with_schema = base.clone();
+    with_schema.command.extend(["--json-schema".to_owned(), triage_schema()]);
+    let timeout = Duration::from_secs(180);
+    let err = match ctx.runner.run(&with_schema, root, timeout) {
+        Ok(out) => return Ok(out),
+        Err(err) if is_unsupported_cli_flag_error(&err) => err,
+        Err(err) => return Err(err),
+    };
+    let _ = err;
+    match ctx.runner.run(&base, root, timeout) {
+        Ok(out) => return Ok(out),
+        Err(err) if !is_unsupported_cli_flag_error(&err) => return Err(err),
+        Err(_) => {}
+    }
+    // Preserve tool/MCP/session restrictions (especially `--tools ""` on
+    // SingleTurn retries) when only newer flags like `--effort` or
+    // `--disable-slash-commands` are unsupported.
+    let mut restricted = base;
+    strip_flag_with_arg(&mut restricted.command, "--effort");
+    strip_flag(&mut restricted.command, "--disable-slash-commands");
+    match ctx.runner.run(&restricted, root, timeout) {
         Ok(out) => Ok(out),
         Err(err) if is_unsupported_cli_flag_error(&err) => {
-            ctx.run_for_guide(ReviewAgentKind::Claude, root, prompt, Duration::from_secs(180), mode)
+            ctx.run(ReviewAgentKind::Claude, root, prompt, timeout)
         }
         Err(err) => Err(err),
     }
@@ -188,7 +220,14 @@ fn parse_answer(raw: &str) -> Result<Answer, String> {
     let Some(obj) = value.as_object() else {
         return Err("Triage reply was not a JSON object".into());
     };
-    if !obj.get("written_intent").is_some_and(serde_json::Value::is_object)
+    let has_intent_found = obj
+        .get("written_intent")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|intent| intent.get("found"))
+        .is_some_and(serde_json::Value::is_boolean);
+    let has_proposed_move = obj.get("proposed_move").is_some_and(|v| v.is_null() || v.is_object());
+    if !has_intent_found
+        || !has_proposed_move
         || !obj.get("public_or_wire_contract_touched").is_some_and(serde_json::Value::is_boolean)
         || !obj.get("coincidental").is_some_and(serde_json::Value::is_boolean)
     {
@@ -267,6 +306,7 @@ pub fn triage(
         remember(cooldown_root, c, &c.files_hash, CooldownStatus::Dismissed, &Citation::default())?;
         Decision::Drop
     } else if a.public_or_wire_contract_touched {
+        remember(cooldown_root, c, &c.files_hash, CooldownStatus::Deferred, &Citation::default())?;
         Decision::DeferredContractOrSize
     } else if let Some(plan) = a.proposed_move.as_ref() {
         let files: BTreeSet<_> = plan.non_mechanical_files.iter().collect();
@@ -278,6 +318,13 @@ pub fn triage(
             return Err("Invalid triage plan title or paths".into());
         }
         if files.len() > config.gardener.max_non_mechanical_files {
+            remember(
+                cooldown_root,
+                c,
+                &c.files_hash,
+                CooldownStatus::Deferred,
+                &Citation::default(),
+            )?;
             Decision::DeferredContractOrSize
         } else if c.signal_kind == Signal::ExtractSharedContract
             && !c.files.iter().all(|p| {

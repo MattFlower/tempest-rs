@@ -3171,4 +3171,109 @@ mod tests {
             })
         });
     }
+
+    #[gpui_kit::test]
+    fn unicode_case_variant_statuses_are_rejected_across_toggle_save_and_polling(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::config::RepoSettings;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let repo_settings_file = scratch.config.join("repo-settings.json");
+
+        // 1. Sidebar auto-pickup toggle rejects stored Unicode case-variant statuses
+        //    and opens Repository Settings with the validation error.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let settings = RepoSettings {
+                    linear: Some(LinearRepoConfig {
+                        auto_pickup: Some(false),
+                        available_status: Some("Équipe".into()),
+                        in_progress_status: Some("équipe".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                core.manager
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .save_repo_settings(&repo.path, &settings)
+                    .unwrap();
+                core.repo_settings.insert(repo.path.clone(), settings);
+            });
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.toggle_repo_linear_auto_pickup(repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| {
+            matches!(
+                &app.dialog,
+                Some(DialogState {
+                    dialog: Dialog::RepoSettings { .. },
+                    error: Some(err),
+                    ..
+                }) if err.contains("must be different")
+            )
+        }));
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).linear_auto_toggle_state(&repo.path)),
+            LinearAutoToggleState::Disabled
+        );
+        let on_disk = std::fs::read_to_string(&repo_settings_file).unwrap_or_default();
+        assert!(
+            on_disk.contains("\"autoPickup\": false"),
+            "invalid Unicode case-variant config must not persist autoPickup=true: {on_disk}"
+        );
+
+        // 2. Repository Settings Save rejects enabling auto-pickup with Unicode case variants.
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, error, .. }) =
+                &mut app.dialog
+            {
+                draft.linear.get_or_insert_with(Default::default).auto_pickup = Some(true);
+                *error = None;
+            }
+            app.submit_dialog(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| {
+            matches!(
+                &app.dialog,
+                Some(DialogState {
+                    dialog: Dialog::RepoSettings { .. },
+                    error: Some(err),
+                    ..
+                }) if err.contains("must be different")
+            )
+        }));
+
+        // 3. Polling rejects a manually-edited colliding Unicode config before calling Linear.
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, cx| {
+                let cfg = LinearRepoConfig {
+                    auto_pickup: Some(true),
+                    available_status: Some("Équipe".into()),
+                    in_progress_status: Some("équipe".into()),
+                    ..Default::default()
+                };
+                core.poll_linear_repo(repo.clone(), cfg, cx);
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(!core.linear_auto.in_flight_repos.contains(&repo.path));
+            let err = core
+                .linear_auto
+                .status
+                .get(&repo.path)
+                .and_then(|s| s.last_error.as_deref())
+                .expect("validation error recorded on poll");
+            assert!(err.contains("must be different"), "{err}");
+        });
+    }
 }

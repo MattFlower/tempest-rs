@@ -13,6 +13,16 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.49.0] - 2026-12-15
+
+### Added
+
+- **Git Annotate in the built-in editor.** Press ⌘⌥G, choose **Tools → Toggle Git Annotate**, run **Toggle Git Annotate** from the command palette, or right-click the editor gutter, editor text, or an editor tab and choose **Annotate with Git Blame** to show per-line Git commit annotations along the left side of the editor. Each contiguous block shows the short commit hash, author, date, and a recency indicator aligned with the editor's lines, updating as you edit so unsaved or uncommitted lines are marked accordingly. Hover a line to preview its commit summary, click to pin the full commit message and copy the commit hash, or right-click the annotation gutter to copy a commit hash or close annotations. Works for both local repositories and SSH host worktrees, and the shortcut can be rebound under **Settings → Keyboard**.
+
+### Fixed
+
+- Linear automatic ticket pickup validation now compares **Available status** and **In Progress status** using Unicode case-insensitive matching instead of ASCII-only matching. Non-ASCII case variants such as `Équipe` and `équipe` are now caught when saving Repository Settings, toggling automatic pickup from the sidebar, or polling, matching how Linear workflow states are resolved.
+
 ## [0.48.0] - 2026-12-15
 
 ### Added

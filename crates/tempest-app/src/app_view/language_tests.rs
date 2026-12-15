@@ -105,6 +105,7 @@ fn editor_language_and_formatting_keys_use_keymap_and_rebind(cx: &mut TestAppCon
         "editor.signature-help",
         "editor.format-document",
         "editor.format-selection",
+        "editor.git-annotate",
     ] {
         let cmd = COMMANDS.iter().find(|c| c.id == id).expect(id);
         assert_eq!(cmd.category, CommandCategory::Editor);
@@ -216,4 +217,26 @@ fn editor_shortcuts_yield_to_find_bar_and_modals(cx: &mut TestAppContext) {
     assert!(!editor.read_with(cx, |editor, _| editor.asking_new_name()));
 
     registry.stop_all_and_wait();
+}
+
+#[gpui_kit::test]
+fn git_annotate_shortcut_toggles_blame_in_native_editor(cx: &mut TestAppContext) {
+    let (scratch, view, cx) = app_on_repo(cx);
+    let file = format!("{}/notes.txt", scratch.worktree);
+    view.update_in(cx, |app, window, cx| app.open_file(&file, None, None, window, cx));
+    eventually(cx, "editor ready", |cx| {
+        front(&view, cx).is_some_and(|e| e.read_with(cx, |e, cx| e.ready_text(cx).is_some()))
+    });
+    let editor = front(&view, cx).unwrap();
+    assert!(!editor.read_with(cx, |e, _| e.is_blame_open()));
+
+    // ⌘⌥G toggles Git Annotate on the focused editor via AppView's keymap.
+    cx.simulate_keystrokes("cmd-alt-g");
+    eventually(cx, "git annotate loads blame for committed file", |cx| {
+        editor.read_with(cx, |e, _| e.is_blame_open() && e.blame_file().is_some())
+    });
+
+    // Pressing ⌘⌥G again toggles Git Annotate off.
+    cx.simulate_keystrokes("cmd-alt-g");
+    eventually(cx, "git annotate closes", |cx| editor.read_with(cx, |e, _| !e.is_blame_open()));
 }

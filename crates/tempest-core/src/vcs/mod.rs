@@ -6,6 +6,7 @@
 
 pub mod diff_filter;
 mod git;
+pub mod git_blame;
 pub mod git_changes;
 pub mod git_patch;
 mod jj;
@@ -612,7 +613,20 @@ impl Tool {
         cwd: &Path,
         max_bytes: u64,
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
-        use std::io::Read as _;
+        self.output_raw_bounded_with_stdin(args, cwd, None, max_bytes)
+    }
+
+    /// Run with optional stdin bytes and capture raw stdout up to `max_bytes`
+    /// (plus stderr up to 64 KiB) without lossy UTF-8 conversion. Kills the
+    /// child process and returns an error if stdout exceeds `max_bytes`.
+    pub fn output_raw_bounded_with_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        input: Option<&[u8]>,
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        use std::io::{Read as _, Write as _};
         const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
         let binary = self
@@ -624,15 +638,25 @@ impl Tool {
             .args(args)
             .current_dir(cwd)
             .env("PATH", self.resolver.search_path())
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
             VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
         })?;
+        let mut stdin_pipe = child.stdin.take();
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
-        let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let (write_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
+            let stdin_writer = input.map(|bytes| {
+                let mut pipe = stdin_pipe.take();
+                scope.spawn(move || -> std::io::Result<()> {
+                    if let Some(mut pipe) = pipe.take() {
+                        pipe.write_all(bytes)?;
+                    }
+                    Ok(())
+                })
+            });
             let err_reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
                 let mut buf = Vec::new();
                 if let Some(pipe) = stderr_pipe.take() {
@@ -648,10 +672,16 @@ impl Tool {
             if out_buf.len() as u64 > max_bytes {
                 let _ = child.kill();
             }
+            let write_res = match stdin_writer {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked"))),
+                None => Ok(()),
+            };
             let err_res = err_reader
                 .join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
-            (out_res.map(|_| out_buf), err_res)
+            (write_res, out_res.map(|_| out_buf), err_res)
         });
         let status = child.wait().map_err(|error| {
             VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
@@ -665,12 +695,18 @@ impl Tool {
                 max_bytes / (1024 * 1024)
             )));
         }
+        let code = status.code().unwrap_or(-1);
+        if code == 0
+            && let Err(error) = write_res
+        {
+            return Err(VcsError::new(format!(
+                "{} {}: failed writing stdin: {error}",
+                self.binary,
+                args.join(" ")
+            )));
+        }
         let stderr_bytes = stderr_res.unwrap_or_default();
-        Ok((
-            status.code().unwrap_or(-1),
-            stdout_bytes,
-            String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        ))
+        Ok((code, stdout_bytes, String::from_utf8_lossy(&stderr_bytes).into_owned()))
     }
 
     /// Run and capture up to `max_bytes` of raw stdout without buffering the
@@ -862,6 +898,103 @@ pub fn committed_content_bounded(
         Err(err) if err.0.contains("too large") => Err(err.0),
         Err(_) => Ok(None),
     }
+}
+
+/// Resolve `file` through symlinks when it is a symbolic link so `git blame`
+/// attributes the target file's content against the target's history rather
+/// than comparing the target's text against the 1-line symlink blob.
+fn resolve_blame_target(file: &Path) -> PathBuf {
+    match std::fs::symlink_metadata(file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf())
+        }
+        _ => file.to_path_buf(),
+    }
+}
+
+/// Run `git blame --porcelain` on a local file.
+///
+/// When `contents` is `Some`, passes those bytes via `--contents -` so unsaved
+/// editor buffers and uncommitted edits annotate at their exact live line numbers.
+pub fn git_blame(
+    file: &Path,
+    contents: Option<&[u8]>,
+    config: &AppConfig,
+    resolver: &PathResolver,
+) -> Result<git_blame::BlameFile, git_blame::BlameError> {
+    use git_blame::{BlameError, MAX_BLAME_BYTES, interpret_blame_error, parse_blame_porcelain};
+    let target_file = resolve_blame_target(file);
+    let dir = target_file.parent().ok_or(BlameError::NotAGitRepo)?;
+    let name = target_file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| BlameError::Failed("Invalid file path.".to_owned()))?;
+    // Colocated jj+git repos also carry `.git`, so check for `.git` directly.
+    if !dir.ancestors().any(|ancestor| ancestor.join(".git").exists()) {
+        return Err(BlameError::NotAGitRepo);
+    }
+    let git = Tool::new("git", config.git_path.clone(), resolver.clone());
+    let target = format!("./{name}");
+    let mut args = vec!["--literal-pathspecs", "blame", "--porcelain"];
+    if contents.is_some() {
+        args.extend(["--contents", "-"]);
+    }
+    args.extend(["--", &target]);
+    let (code, stdout, stderr) = git
+        .output_raw_bounded_with_stdin(&args, dir, contents, MAX_BLAME_BYTES)
+        .map_err(|err| {
+            if err.0.contains("too large") {
+                BlameError::TooLarge
+            } else {
+                BlameError::Failed(err.0)
+            }
+        })?;
+    if code != 0 {
+        return Err(interpret_blame_error(code, &stderr));
+    }
+    parse_blame_porcelain(&stdout)
+}
+
+/// Fetch the full commit message (`%B`) for `hash` in the repository containing `file`.
+pub fn git_commit_message(
+    file: &Path,
+    hash: &str,
+    config: &AppConfig,
+    resolver: &PathResolver,
+) -> Result<String, git_blame::BlameError> {
+    use git_blame::{BlameError, MAX_COMMIT_MESSAGE_BYTES, is_full_blame_hash};
+    if !is_full_blame_hash(hash) || hash.bytes().all(|b| b == b'0') {
+        return Err(BlameError::Failed("Invalid commit hash.".to_owned()));
+    }
+    let target_file = resolve_blame_target(file);
+    let dir = target_file.parent().ok_or(BlameError::NotAGitRepo)?;
+    if !dir.ancestors().any(|ancestor| ancestor.join(".git").exists()) {
+        return Err(BlameError::NotAGitRepo);
+    }
+    let git = Tool::new("git", config.git_path.clone(), resolver.clone());
+    let (code, stdout, stderr) = git
+        .output_raw_bounded(
+            &["--literal-pathspecs", "show", "--no-patch", "--format=%B", hash, "--"],
+            dir,
+            MAX_COMMIT_MESSAGE_BYTES,
+        )
+        .map_err(|err| {
+            if err.0.contains("too large") {
+                BlameError::TooLarge
+            } else {
+                BlameError::Failed(err.0)
+            }
+        })?;
+    if code != 0 {
+        let msg = stderr.trim();
+        return Err(BlameError::Failed(if msg.is_empty() {
+            format!("git show failed (exit {code}).")
+        } else {
+            msg.to_owned()
+        }));
+    }
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 /// Read the totals from the last line of `diff --stat` output, e.g.
@@ -1068,5 +1201,107 @@ mod committed_tests {
         if outside.path().ancestors().all(|dir| detect_vcs_type(dir).is_err()) {
             assert_eq!(committed_content(&outside.path().join("x"), &config, &resolver), None);
         }
+    }
+
+    #[test]
+    fn real_git_blame_handles_commits_unsaved_edits_symlinks_and_messages() {
+        if !test_support::has("git") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_git = |args: &[&str], author: &str, email: &str, date: &str| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", author)
+                .env("GIT_AUTHOR_EMAIL", email)
+                .env("GIT_COMMITTER_NAME", author)
+                .env("GIT_COMMITTER_EMAIL", email)
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"], "Alice Dev", "alice@example.com", "1700000000 +0000");
+        let file = dir.path().join("hello.rs");
+        std::fs::write(&file, "line 1\nline 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("hello.rs", dir.path().join("link.rs")).unwrap();
+        }
+        run_git(&["add", "."], "Alice Dev", "alice@example.com", "1700000000 +0000");
+        run_git(
+            &["commit", "-m", "First commit\n\nDetailed body text."],
+            "Alice Dev",
+            "alice@example.com",
+            "1700000000 +0000",
+        );
+
+        std::fs::write(&file, "line 1\nline 2\nline 3\n").unwrap();
+        run_git(
+            &["commit", "-am", "Second commit"],
+            "Bob Ops",
+            "bob@example.com",
+            "1700086400 +0000",
+        );
+
+        let config = AppConfig::default();
+        let res = test_support::resolver();
+
+        // Blame with unsaved in-memory edit on line 2.
+        let edited = b"line 1\nline 2 edited\nline 3\n";
+        let blame = git_blame(&file, Some(edited), &config, &res).expect("git blame");
+        assert_eq!(blame.lines.len(), 3);
+        let (_, c0) = blame.line_info(0).unwrap();
+        let (_, c1) = blame.line_info(1).unwrap();
+        let (_, c2) = blame.line_info(2).unwrap();
+        assert_eq!(c0.author, "Alice Dev");
+        assert_eq!(c0.summary, "First commit");
+        assert!(!c0.is_uncommitted);
+        assert!(c1.is_uncommitted);
+        assert_eq!(c2.author, "Bob Ops");
+        assert_eq!(c2.summary, "Second commit");
+        assert!(!c2.is_uncommitted);
+
+        // Tracked symlink resolves to its target file instead of blaming the symlink blob.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.rs");
+            let target_bytes = std::fs::read(&link).unwrap();
+            let link_blame = git_blame(&link, Some(&target_bytes), &config, &res).expect("symlink");
+            assert_eq!(link_blame.lines.len(), 3);
+            assert!(!link_blame.line_info(0).unwrap().1.is_uncommitted);
+            assert_eq!(link_blame.line_info(0).unwrap().1.author, "Alice Dev");
+            assert_eq!(link_blame.line_info(2).unwrap().1.author, "Bob Ops");
+        }
+
+        // Fetch full multi-line commit message for the first commit.
+        let full_msg =
+            git_commit_message(&file, &c0.hash, &config, &res).expect("full commit message");
+        assert!(full_msg.contains("First commit"));
+        assert!(full_msg.contains("Detailed body text."));
+
+        // Untracked file produces Untracked error.
+        let untracked = dir.path().join("new.rs");
+        std::fs::write(&untracked, "brand new\n").unwrap();
+        assert_eq!(
+            git_blame(&untracked, None, &config, &res),
+            Err(git_blame::BlameError::Untracked)
+        );
+
+        // File outside a git repo produces NotAGitRepo.
+        let outside_dir = tempfile::tempdir().expect("outside");
+        let outside_file = outside_dir.path().join("plain.txt");
+        std::fs::write(&outside_file, "hi\n").unwrap();
+        assert_eq!(
+            git_blame(&outside_file, None, &config, &res),
+            Err(git_blame::BlameError::NotAGitRepo)
+        );
     }
 }

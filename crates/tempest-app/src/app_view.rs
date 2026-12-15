@@ -224,6 +224,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "editor.signature-help",
     "editor.format-document",
     "editor.format-selection",
+    "editor.git-annotate",
     "sidebar.workspaces",
     "sidebar.attention",
     "sidebar.files",
@@ -2325,7 +2326,8 @@ impl AppView {
             | "editor.go-to-symbol"
             | "editor.signature-help"
             | "editor.format-document"
-            | "editor.format-selection" => {
+            | "editor.format-selection"
+            | "editor.git-annotate" => {
                 if let Some(editor) = self.target_editor(window, cx) {
                     editor.update(cx, |editor, cx| {
                         editor.run_command(command_id, window, cx);
@@ -6437,9 +6439,16 @@ impl AppView {
         let can_pop_out = self.current_tree(cx).is_some_and(|(_, tree)| {
             tree.all_panes().iter().map(|p| p.tabs.len()).sum::<usize>() > 1
         });
+        let is_editor_tab = self.current_tree(cx).is_some_and(|(_, tree)| {
+            tree.find_pane(&menu.pane_id)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == menu.tab_id))
+                .is_some_and(|tab| self.is_builtin_editor(tab, cx))
+        });
+        let editor_for_tab = self.core.read(cx).editors.get(&menu.tab_id).cloned();
+        let (annotate_pane, annotate_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
         let (move_pane, move_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
         let (close_pane, close_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
-        let list = div()
+        let mut list = div()
             .min_w(px(190.))
             .py_1()
             .rounded_lg()
@@ -6451,7 +6460,41 @@ impl AppView {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.tab_menu = None;
                 cx.notify();
-            }))
+            }));
+        if is_editor_tab || editor_for_tab.is_some() {
+            let label = if editor_for_tab.as_ref().is_some_and(|e| e.read(cx).is_blame_open()) {
+                "Close Git Annotate"
+            } else {
+                "Annotate with Git Blame"
+            };
+            list = list
+                .child(
+                    div()
+                        .id("tab-menu-git-annotate")
+                        .px_3()
+                        .py_1p5()
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::surface1()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.tab_menu = None;
+                            if let Some(editor) = &editor_for_tab {
+                                editor.update(cx, |editor, cx| editor.toggle_git_annotate(cx));
+                            } else {
+                                this.select_tab(&annotate_pane, &annotate_tab, window, cx);
+                                if let Some(editor) =
+                                    this.core.read(cx).editors.get(&annotate_tab).cloned()
+                                {
+                                    editor.update(cx, |editor, cx| editor.toggle_git_annotate(cx));
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child(label),
+                )
+                .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+        }
+        let list = list
             .child(
                 div()
                     .id("tab-menu-move-new-window")

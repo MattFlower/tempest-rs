@@ -537,6 +537,7 @@ mod tests {
                 "Signature Help",
                 "Format Document",
                 "Format Selection",
+                "Toggle Git Annotate",
             ]
         );
         for id in [
@@ -548,6 +549,7 @@ mod tests {
             "editor.signature-help",
             "editor.format-document",
             "editor.format-selection",
+            "editor.git-annotate",
         ] {
             assert!(
                 tools.items.iter().any(|item| matches!(

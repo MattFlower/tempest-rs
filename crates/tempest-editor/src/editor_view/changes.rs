@@ -204,6 +204,9 @@ impl EditorView {
     /// Read the file's baseline off the main thread (from session insights when
     /// in session-change mode, else from git/jj), then mark what differs.
     pub(super) fn refresh_baseline(&mut self, cx: &mut Context<Self>) {
+        if self.blame.is_some() {
+            self.refresh_blame(cx);
+        }
         self.baseline_request = self.baseline_request.wrapping_add(1);
         let request_id = self.baseline_request;
         let path = self.path.clone();
@@ -463,19 +466,17 @@ impl EditorView {
             Some(bounds) => point(event.position.x + px(14.), bounds.bottom() + px(2.)),
             None => event.position + point(px(14.), px(4.)),
         };
+        let start_line = change.start_line;
+        let end_line = change.end_line;
+        let kind = change.kind;
         let hover = ChangeHover::for_change(change, source);
         let needs_highlight = !hover.old_lines.is_empty();
         let old_lines = if needs_highlight { hover.old_lines.clone() } else { Vec::new() };
+        self.clear_blame_hover(cx);
         self.hover_request = self.hover_request.wrapping_add(1);
         let request_id = self.hover_request;
-        self.gutter_hover = Some(GutterHover {
-            start_line: change.start_line,
-            end_line: change.end_line,
-            kind: change.kind,
-            hover,
-            anchor,
-            coloured: Vec::new(),
-        });
+        self.gutter_hover =
+            Some(GutterHover { start_line, end_line, kind, hover, anchor, coloured: Vec::new() });
         cx.notify();
 
         if needs_highlight {
@@ -521,6 +522,8 @@ impl EditorView {
         // O(1) rope snapshot; materialise and lay out the diff off the main thread.
         let rope = state.read(cx).text().clone();
         self.clear_gutter_hover(cx);
+        self.clear_blame_hover(cx);
+        self.clear_blame_pinned(cx);
         let file_path = self.path.to_string_lossy().into_owned();
         self.diff_request = self.diff_request.wrapping_add(1);
         let request = self.diff_request;
@@ -631,7 +634,13 @@ impl EditorView {
                     false,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_diff_view(cx)));
-                bar.child(prev).child(next).child(diff).into_any_element()
+                let annotate = header_button(
+                    "editor-toggle-annotate",
+                    if self.is_blame_open() { "Hide annotate" } else { "Annotate" },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_git_annotate(cx)));
+                bar.child(prev).child(next).child(annotate).child(diff).into_any_element()
             }
         };
         Some(

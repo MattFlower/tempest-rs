@@ -1650,6 +1650,159 @@ impl HostFs {
         )
     }
 
+    /// Resolve a remote path through symlinks for Git Annotate without
+    /// stripping trailing whitespace from filenames and working even on hosts
+    /// without `python3`.
+    fn resolve_remote_blame_path(pinned: &PinnedHostIdentity, remote_file: &str) -> String {
+        const RESOLVE_BLAME_TARGET_SCRIPT: &str = r#"
+target="$1"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c 'import os, sys; sys.stdout.write(os.path.realpath(sys.argv[1]) + "\n")' "$target"
+fi
+if command -v realpath >/dev/null 2>&1; then
+  if out=$(realpath -- "$target" 2>/dev/null); then
+    printf '%s\n' "$out"
+    exit 0
+  fi
+fi
+cur="$target"
+hops=0
+while [ -L "$cur" ] && [ "$hops" -lt 40 ]; do
+  link=$(readlink -- "$cur" 2>/dev/null) || break
+  case "$link" in
+    /*) cur="$link" ;;
+    *) cur="$(dirname -- "$cur")/$link" ;;
+  esac
+  hops=$((hops + 1))
+done
+if [ -d "$cur" ]; then
+  (cd -- "$cur" 2>/dev/null && pwd -P) && exit 0
+fi
+dir=$(dirname -- "$cur")
+base=$(basename -- "$cur")
+if [ -d "$dir" ]; then
+  real_dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || exit 1
+  if [ "$real_dir" = "/" ]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$real_dir" "$base"
+  fi
+  exit 0
+fi
+exit 1
+"#;
+        pinned
+            .exec_sh(RESOLVE_BLAME_TARGET_SCRIPT, &[remote_file], None)
+            .ok()
+            .filter(|out| out.succeeded() && !out.truncated)
+            .map(|out| {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                raw.strip_suffix('\n').unwrap_or(&raw).to_owned()
+            })
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| remote_file.to_owned())
+    }
+
+    /// Run `git blame --porcelain` on a file on this SSH host for Git Annotate.
+    pub fn git_blame(
+        &self,
+        remote_file: &str,
+        contents: Option<&[u8]>,
+    ) -> Result<vcs::git_blame::BlameFile, vcs::git_blame::BlameError> {
+        use vcs::git_blame::{BlameError, interpret_blame_error, parse_blame_porcelain};
+        if contents.is_some_and(|bytes| bytes.len() > MAX_REMOTE_BYTES) {
+            return Err(BlameError::TooLarge);
+        }
+        // Pin host identity across canonicalize -> blame so an alias rebinding
+        // or host replacement cannot receive unsaved buffer bytes.
+        let pinned = self.pin_identity().map_err(BlameError::Failed)?;
+        // Resolve tracked symlinks so git blame compares target text against
+        // the target file's history instead of the 1-line symlink blob.
+        let resolved = Self::resolve_remote_blame_path(&pinned, remote_file);
+        pinned.verify().map_err(BlameError::Failed)?;
+        let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
+        let dir = if slash == 0 { "/" } else { &resolved[..slash] };
+        let name = &resolved[slash + 1..];
+        if name.is_empty() {
+            return Err(BlameError::Failed("Invalid remote file path.".to_owned()));
+        }
+        let target = format!("./{name}");
+        let mut argv = vec!["git", "--literal-pathspecs", "blame", "--porcelain"];
+        if contents.is_some() {
+            argv.extend(["--contents", "-"]);
+        }
+        argv.extend(["--", &target]);
+        let out = pinned
+            .client
+            .exec_argv(
+                Some(&pinned.machine),
+                &argv,
+                Some(dir),
+                &BTreeMap::new(),
+                contents,
+                GIT_TIMEOUT,
+            )
+            .map_err(|err| BlameError::Failed(err.to_string()))?;
+        pinned.verify().map_err(BlameError::Failed)?;
+        if out.timed_out {
+            return Err(BlameError::Failed("git blame timed out on remote host.".to_owned()));
+        }
+        if out.truncated {
+            return Err(BlameError::TooLarge);
+        }
+        let code = out.code.unwrap_or(-1);
+        if code != 0 {
+            return Err(interpret_blame_error(code, &String::from_utf8_lossy(&out.stderr)));
+        }
+        parse_blame_porcelain(&out.stdout)
+    }
+
+    /// Fetch the full commit message for `hash` in the remote repository containing `remote_file`.
+    pub fn git_commit_message(
+        &self,
+        remote_file: &str,
+        hash: &str,
+    ) -> Result<String, vcs::git_blame::BlameError> {
+        use vcs::git_blame::{BlameError, MAX_COMMIT_MESSAGE_BYTES, is_full_blame_hash};
+        if !is_full_blame_hash(hash) || hash.bytes().all(|b| b == b'0') {
+            return Err(BlameError::Failed("Invalid commit hash.".to_owned()));
+        }
+        let pinned = self.pin_identity().map_err(BlameError::Failed)?;
+        let resolved = Self::resolve_remote_blame_path(&pinned, remote_file);
+        pinned.verify().map_err(BlameError::Failed)?;
+        let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
+        let dir = if slash == 0 { "/" } else { &resolved[..slash] };
+        let out = pinned
+            .client
+            .exec_argv(
+                Some(&pinned.machine),
+                &["git", "--literal-pathspecs", "show", "--no-patch", "--format=%B", hash, "--"],
+                Some(dir),
+                &BTreeMap::new(),
+                None,
+                FS_TIMEOUT,
+            )
+            .map_err(|err| BlameError::Failed(err.to_string()))?;
+        pinned.verify().map_err(BlameError::Failed)?;
+        if out.timed_out {
+            return Err(BlameError::Failed("git show timed out on remote host.".to_owned()));
+        }
+        if out.truncated || out.stdout.len() as u64 > MAX_COMMIT_MESSAGE_BYTES {
+            return Err(BlameError::TooLarge);
+        }
+        let code = out.code.unwrap_or(-1);
+        if code != 0 {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let msg = stderr.trim();
+            return Err(BlameError::Failed(if msg.is_empty() {
+                format!("git show failed (exit {code}).")
+            } else {
+                msg.to_owned()
+            }));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
     /// Relative paths of files under `remote_worktree` for "Go to File".
     pub fn list_files(&self, remote_worktree: &str) -> Vec<String> {
         let Ok(out) = self.exec_sh(LIST_FILES_SCRIPT, &[], Some(remote_worktree)) else {

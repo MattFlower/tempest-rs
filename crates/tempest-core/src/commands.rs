@@ -123,6 +123,7 @@ pub const COMMANDS: &[Command] = &[
     command("editor.signature-help", "Signature Help", Editor, Some("ctrl+shift+space"), false),
     command("editor.format-document", "Format Document", Editor, Some("alt+shift+f"), false),
     command("editor.format-selection", "Format Selection", Editor, Some("cmd+alt+shift+f"), false),
+    command("editor.git-annotate", "Toggle Git Annotate", Editor, Some("cmd+alt+g"), false),
     // This id and open-workspace-claude-settings predate the rename from
     // "Workspace" to "Worktree"; kept so custom keybindings survive.
     command("sidebar.workspaces", "Show Worktrees", View, Some("cmd+1"), false),
@@ -481,6 +482,7 @@ mod tests {
             ("ctrl+shift+space", "editor.signature-help"),
             ("alt+shift+f", "editor.format-document"),
             ("cmd+alt+shift+f", "editor.format-selection"),
+            ("cmd+alt+g", "editor.git-annotate"),
         ] {
             assert!(is_editor_command(id));
             assert_eq!(keymap.press_in(stroke, false), KeyOutcome::Unbound, "{stroke} outside");

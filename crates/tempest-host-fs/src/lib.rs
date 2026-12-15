@@ -1650,6 +1650,59 @@ impl HostFs {
         )
     }
 
+    /// Resolve a remote path through symlinks for Git Annotate without
+    /// stripping trailing whitespace from filenames and working even on hosts
+    /// without `python3`.
+    fn resolve_remote_blame_path(pinned: &PinnedHostIdentity, remote_file: &str) -> String {
+        const RESOLVE_BLAME_TARGET_SCRIPT: &str = r#"
+target="$1"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c 'import os, sys; sys.stdout.write(os.path.realpath(sys.argv[1]) + "\n")' "$target"
+fi
+if command -v realpath >/dev/null 2>&1; then
+  if out=$(realpath -- "$target" 2>/dev/null); then
+    printf '%s\n' "$out"
+    exit 0
+  fi
+fi
+cur="$target"
+hops=0
+while [ -L "$cur" ] && [ "$hops" -lt 40 ]; do
+  link=$(readlink -- "$cur" 2>/dev/null) || break
+  case "$link" in
+    /*) cur="$link" ;;
+    *) cur="$(dirname -- "$cur")/$link" ;;
+  esac
+  hops=$((hops + 1))
+done
+if [ -d "$cur" ]; then
+  (cd -- "$cur" 2>/dev/null && pwd -P) && exit 0
+fi
+dir=$(dirname -- "$cur")
+base=$(basename -- "$cur")
+if [ -d "$dir" ]; then
+  real_dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || exit 1
+  if [ "$real_dir" = "/" ]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$real_dir" "$base"
+  fi
+  exit 0
+fi
+exit 1
+"#;
+        pinned
+            .exec_sh(RESOLVE_BLAME_TARGET_SCRIPT, &[remote_file], None)
+            .ok()
+            .filter(|out| out.succeeded() && !out.truncated)
+            .map(|out| {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                raw.strip_suffix('\n').unwrap_or(&raw).to_owned()
+            })
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| remote_file.to_owned())
+    }
+
     /// Run `git blame --porcelain` on a file on this SSH host for Git Annotate.
     pub fn git_blame(
         &self,
@@ -1665,13 +1718,7 @@ impl HostFs {
         let pinned = self.pin_identity().map_err(BlameError::Failed)?;
         // Resolve tracked symlinks so git blame compares target text against
         // the target file's history instead of the 1-line symlink blob.
-        let resolved = pinned
-            .exec_sh(CANONICALIZE_ONE_SCRIPT, &[remote_file], None)
-            .ok()
-            .filter(|out| out.succeeded() && !out.truncated)
-            .map(|out| out.text())
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| remote_file.to_owned());
+        let resolved = Self::resolve_remote_blame_path(&pinned, remote_file);
         pinned.verify().map_err(BlameError::Failed)?;
         let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
         let dir = if slash == 0 { "/" } else { &resolved[..slash] };
@@ -1721,13 +1768,7 @@ impl HostFs {
             return Err(BlameError::Failed("Invalid commit hash.".to_owned()));
         }
         let pinned = self.pin_identity().map_err(BlameError::Failed)?;
-        let resolved = pinned
-            .exec_sh(CANONICALIZE_ONE_SCRIPT, &[remote_file], None)
-            .ok()
-            .filter(|out| out.succeeded() && !out.truncated)
-            .map(|out| out.text())
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| remote_file.to_owned());
+        let resolved = Self::resolve_remote_blame_path(&pinned, remote_file);
         pinned.verify().map_err(BlameError::Failed)?;
         let slash = resolved.rfind('/').ok_or(BlameError::NotAGitRepo)?;
         let dir = if slash == 0 { "/" } else { &resolved[..slash] };

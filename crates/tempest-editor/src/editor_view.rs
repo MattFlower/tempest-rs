@@ -3336,14 +3336,28 @@ impl EditorView {
                         cx.notify();
                     }
                     Err(error) => {
+                        let needs_immediate = std::mem::take(&mut blame_state.refresh_immediately);
+                        let dirty = blame_state.dirty;
                         // Never keep obsolete attribution attached to edited lines on error.
-                        this.blame = None;
                         this.blame_hover = None;
                         this.blame_pinned = None;
-                        this.blame_refresh_scheduled = false;
                         this.blame_detail_request = this.blame_detail_request.wrapping_add(1);
-                        this.said = None;
-                        this.notice = Some(format!("Git Annotate: {error}"));
+                        if needs_immediate || dirty || this.text_revision != revision {
+                            // A newer edit, save, or explicit refresh is already queued:
+                            // clear stale data and retry for the newer buffer state.
+                            blame_state.data = None;
+                            blame_state.loading = true;
+                            if needs_immediate {
+                                this.start_blame_request(cx);
+                            } else {
+                                this.schedule_blame_refresh(cx);
+                            }
+                        } else {
+                            this.blame = None;
+                            this.blame_refresh_scheduled = false;
+                            this.said = None;
+                            this.notice = Some(format!("Git Annotate: {error}"));
+                        }
                         cx.notify();
                     }
                 }

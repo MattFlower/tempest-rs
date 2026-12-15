@@ -6439,7 +6439,13 @@ impl AppView {
         let can_pop_out = self.current_tree(cx).is_some_and(|(_, tree)| {
             tree.all_panes().iter().map(|p| p.tabs.len()).sum::<usize>() > 1
         });
+        let is_editor_tab = self.current_tree(cx).is_some_and(|(_, tree)| {
+            tree.find_pane(&menu.pane_id)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == menu.tab_id))
+                .is_some_and(|tab| self.is_builtin_editor(tab, cx))
+        });
         let editor_for_tab = self.core.read(cx).editors.get(&menu.tab_id).cloned();
+        let (annotate_pane, annotate_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
         let (move_pane, move_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
         let (close_pane, close_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
         let mut list = div()
@@ -6455,8 +6461,8 @@ impl AppView {
                 this.tab_menu = None;
                 cx.notify();
             }));
-        if let Some(editor) = editor_for_tab {
-            let label = if editor.read(cx).is_blame_open() {
+        if is_editor_tab || editor_for_tab.is_some() {
+            let label = if editor_for_tab.as_ref().is_some_and(|e| e.read(cx).is_blame_open()) {
                 "Close Git Annotate"
             } else {
                 "Annotate with Git Blame"
@@ -6470,9 +6476,18 @@ impl AppView {
                         .text_size(px(12.))
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::surface1()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.tab_menu = None;
-                            editor.update(cx, |editor, cx| editor.toggle_git_annotate(cx));
+                            if let Some(editor) = &editor_for_tab {
+                                editor.update(cx, |editor, cx| editor.toggle_git_annotate(cx));
+                            } else {
+                                this.select_tab(&annotate_pane, &annotate_tab, window, cx);
+                                if let Some(editor) =
+                                    this.core.read(cx).editors.get(&annotate_tab).cloned()
+                                {
+                                    editor.update(cx, |editor, cx| editor.toggle_git_annotate(cx));
+                                }
+                            }
                             cx.notify();
                         }))
                         .child(label),

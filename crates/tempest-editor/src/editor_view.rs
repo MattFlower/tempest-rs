@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{
-    DefinitionProvider, Editor, EditorState, GutterDecorationCollection, InputEdit,
+    DefinitionProvider, Editor, EditorState, GutterColumn, GutterDecorationCollection, InputEdit,
     InputEditsEvent, InputEvent, InputHit, InputHitArea, LineDecorationCollection,
-    OverviewRulerDecorationCollection, Position, Rope, RopeExt,
+    OverviewRulerDecorationCollection, Position, Rope, RopeExt, default_context_menu,
+    spelling_context_menu,
 };
 use gpui_kit::component::input::{GoToDefinition, Redo, Search, Undo};
 use gpui_kit::{
@@ -36,6 +37,7 @@ use tempest_host_fs::{HostFs, RemoteReadError, RemoteStamp, RemoteWriteError};
 use tempest_ui::lsp::{DocumentSync, LspContext, LspFormat, Provider, file_uri, uri_path};
 use tempest_ui::theme;
 
+mod blame;
 mod changes;
 mod language;
 
@@ -625,6 +627,18 @@ pub struct EditorView {
     diff_view: Option<changes::DiffOverlay>,
     /// The marks are due to be recomputed.
     marks_scheduled: bool,
+    /// Active left-side Git Annotate (`git blame`) state.
+    blame: Option<blame::BlameState>,
+    /// Counts background `git blame` runs so stale results are dropped.
+    blame_request: u64,
+    /// A debounced `git blame` refresh is pending after buffer edits.
+    blame_refresh_scheduled: bool,
+    /// Lightweight hover card for the row under the pointer in the blame gutter.
+    blame_hover: Option<blame::BlameHover>,
+    /// Pinned interactive commit detail card opened by clicking a blame row.
+    blame_pinned: Option<blame::BlamePinned>,
+    /// Counts background `git show` fetches for the pinned commit card.
+    blame_detail_request: u64,
     /// Vim keys, when the settings ask for them.
     vim: Option<vim::Vim>,
     /// Where the file really is, links followed: what it is known by
@@ -889,6 +903,12 @@ impl EditorView {
             gutter_hover: None,
             diff_view: None,
             marks_scheduled: false,
+            blame: None,
+            blame_request: 0,
+            blame_refresh_scheduled: false,
+            blame_hover: None,
+            blame_pinned: None,
+            blame_detail_request: 0,
             canonical: None,
             picker: None,
             rename: None,
@@ -1078,6 +1098,12 @@ impl EditorView {
             gutter_hover: None,
             diff_view: None,
             marks_scheduled: false,
+            blame: None,
+            blame_request: 0,
+            blame_refresh_scheduled: false,
+            blame_hover: None,
+            blame_pinned: None,
+            blame_detail_request: 0,
             canonical: None,
             picker: None,
             rename: None,
@@ -1146,6 +1172,7 @@ impl EditorView {
             if matches!(event, InputEvent::Blur) {
                 this.hide_signature(cx);
                 this.clear_gutter_hover(cx);
+                this.clear_blame_hover(cx);
             }
             if !matches!(event, InputEvent::Change) {
                 return;
@@ -1162,6 +1189,7 @@ impl EditorView {
             this.schedule_sync(cx);
             this.signature_after_change(cx);
             this.schedule_marks(cx);
+            this.schedule_blame_refresh(cx);
             if !this.dirty {
                 this.dirty = true;
                 this.dirty_atom.store(true, Ordering::Release);
@@ -1182,6 +1210,9 @@ impl EditorView {
         // The cursor moving or viewport scrolling notifies the editor state.
         self._moves = Some(cx.observe(&state, |this, state, cx| {
             this.signature_after_move(cx);
+            if this.blame.is_some() {
+                cx.notify();
+            }
             if state.read(cx).line_height().is_some() {
                 let current = capture_view_state(state.read(cx));
                 if this.last_view_state.as_ref() != Some(&current) {
@@ -1952,6 +1983,7 @@ impl EditorView {
             "editor.signature-help" => self.trigger_signature_help(cx),
             "editor.format-document" => self.format_document(window, cx),
             "editor.format-selection" => self.format_selection(window, cx),
+            "editor.git-annotate" => self.toggle_git_annotate(cx),
             _ => return false,
         }
         true
@@ -2947,6 +2979,11 @@ impl EditorView {
             cx.stop_propagation();
             return;
         }
+        if self.blame_pinned.is_some() && keystroke.key == "escape" {
+            self.clear_blame_pinned(cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.language_key(event, window, cx) {
             cx.stop_propagation();
             return;
@@ -3074,6 +3111,7 @@ impl Render for EditorView {
                 .into_any_element()
         };
         let session_header = self.render_session_header(cx);
+        let blame_header = self.render_blame_header(cx);
         let diff_overlay = self.render_diff_overlay(cx);
         let body = match diff_overlay {
             Some(diff) => diff,
@@ -3114,34 +3152,97 @@ impl Render for EditorView {
                 }
                 Content::Ready(state) => {
                     let view = cx.weak_entity();
+                    let blame_gutter = self.render_blame_gutter(state, cx);
+                    let state_for_menu = state.clone();
+                    let blame_open = self.is_blame_open();
                     div()
                         .id("editor-body")
                         .size_full()
-                        .on_mouse_move(cx.listener(Self::editor_mouse_move))
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            if !hovered {
-                                this.clear_gutter_hover(cx);
-                            }
-                        }))
-                        .child(Editor::new(state).h_full().appearance(false).on_paste(
-                            move |clipboard, _, cx| {
-                                if clipboard.text().is_some_and(|text| !text.is_empty()) {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.pending_paste = true;
-                                        let weak = cx.weak_entity();
-                                        // Clear after the current effect cycle in case paste is a no-op.
-                                        cx.defer(move |cx| {
-                                            cx.defer(move |cx| {
-                                                let _ = weak.update(cx, |this, _| {
-                                                    this.pending_paste = false;
+                        .flex()
+                        .flex_row()
+                        .children(blame_gutter)
+                        .child(
+                            div()
+                                .id("editor-text-pane")
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                                    this.clear_blame_pinned(cx);
+                                }))
+                                .on_mouse_move(cx.listener(Self::editor_mouse_move))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if !hovered {
+                                        this.clear_gutter_hover(cx);
+                                    }
+                                }))
+                                .child(
+                                    Editor::new(state)
+                                        .h_full()
+                                        .appearance(false)
+                                        .context_menu(move |menu, _, cx| {
+                                            let state_ref = state_for_menu.read(cx);
+                                            let on_gutter = matches!(
+                                                state_ref.context_menu_hit(),
+                                                Some(InputHit {
+                                                    area: InputHitArea::Gutter {
+                                                        column: Some(
+                                                            GutterColumn::LineNumbers
+                                                                | GutterColumn::Decorations
+                                                        ),
+                                                        ..
+                                                    },
+                                                    ..
+                                                })
+                                            );
+                                            let label = if blame_open {
+                                                "Close Git Annotate"
+                                            } else {
+                                                "Annotate with Git Blame"
+                                            };
+                                            if on_gutter {
+                                                let menu = menu
+                                                    .menu(label, Box::new(blame::ToggleGitAnnotate))
+                                                    .separator();
+                                                default_context_menu(
+                                                    menu,
+                                                    state_ref.context_menu_capabilities(),
+                                                )
+                                            } else {
+                                                let misspelling =
+                                                    state_ref.context_menu_misspelling(cx);
+                                                let menu = spelling_context_menu(
+                                                    menu,
+                                                    misspelling.as_ref(),
+                                                );
+                                                default_context_menu(
+                                                    menu,
+                                                    state_ref.context_menu_capabilities(),
+                                                )
+                                                .separator()
+                                                .menu(label, Box::new(blame::ToggleGitAnnotate))
+                                            }
+                                        })
+                                        .on_paste(move |clipboard, _, cx| {
+                                            if clipboard.text().is_some_and(|text| !text.is_empty())
+                                            {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.pending_paste = true;
+                                                    let weak = cx.weak_entity();
+                                                    // Clear after the current effect cycle in case paste is a no-op.
+                                                    cx.defer(move |cx| {
+                                                        cx.defer(move |cx| {
+                                                            let _ = weak.update(cx, |this, _| {
+                                                                this.pending_paste = false;
+                                                            });
+                                                        });
+                                                    });
                                                 });
-                                            });
-                                        });
-                                    });
-                                }
-                                false
-                            },
-                        ))
+                                            }
+                                            false
+                                        }),
+                                ),
+                        )
                         .into_any_element()
                 }
             },
@@ -3150,6 +3251,7 @@ impl Render for EditorView {
         let rename = self.render_rename(cx);
         let signature = self.render_signature(cx);
         let gutter_hover = self.render_gutter_hover();
+        let blame_card = self.render_blame_card(cx);
         let mark_history_replay = |this: &mut Self, cx: &mut Context<Self>| {
             this.pending_history_replay = true;
             let weak = cx.weak_entity();
@@ -3170,9 +3272,16 @@ impl Render for EditorView {
             .capture_any_mouse_down(cx.listener(Self::mouse_down))
             .capture_action(cx.listener(move |this, _: &Undo, _, cx| mark_history_replay(this, cx)))
             .capture_action(cx.listener(move |this, _: &Redo, _, cx| mark_history_replay(this, cx)))
+            .on_action(cx.listener(|this, _: &blame::ToggleGitAnnotate, _, cx| {
+                this.toggle_git_annotate(cx);
+            }))
+            .on_action(cx.listener(|this, action: &blame::CopyBlameHash, _, cx| {
+                this.copy_blame_hash(&action.0, cx);
+            }))
             .capture_key_down(cx.listener(Self::key_down))
             .bg(theme::pane_background(false))
             .children(session_header)
+            .children(blame_header)
             .children(self.changed_on_disk.then(|| {
                 let choice = |id: &'static str, label: &'static str| {
                     div()
@@ -3246,6 +3355,7 @@ impl Render for EditorView {
             .children(rename)
             .children(signature)
             .children(gutter_hover)
+            .children(blame_card)
     }
 }
 

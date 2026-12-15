@@ -626,6 +626,7 @@ fn parse_editor_show(raw: &str) -> Option<(&'static str, Option<u32>, u64)> {
         "signature" => "signature",
         "code-actions" => "code-actions",
         "code-action-apply" => "code-action-apply",
+        "annotate" => "annotate",
         _ => return None,
     };
     Some((what, column, wait))
@@ -716,6 +717,10 @@ impl EditorView {
         let Some((what, column, wait)) = parse_editor_show(&wanted) else {
             return;
         };
+        if what == "annotate" {
+            self.toggle_git_annotate(cx);
+            return;
+        }
         if what == "code-action-apply" {
             static APPLIED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);

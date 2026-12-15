@@ -1650,6 +1650,82 @@ impl HostFs {
         )
     }
 
+    /// Run `git blame --porcelain` on a file on this SSH host for Git Annotate.
+    pub fn git_blame(
+        &self,
+        remote_file: &str,
+        contents: Option<&[u8]>,
+    ) -> Result<vcs::git_blame::BlameFile, vcs::git_blame::BlameError> {
+        use vcs::git_blame::{BlameError, interpret_blame_error, parse_blame_porcelain};
+        let slash = remote_file.rfind('/').ok_or(BlameError::NotAGitRepo)?;
+        let dir = if slash == 0 { "/" } else { &remote_file[..slash] };
+        let name = &remote_file[slash + 1..];
+        if name.is_empty() {
+            return Err(BlameError::Failed("Invalid remote file path.".to_owned()));
+        }
+        let target = format!("./{name}");
+        let stdin = contents.filter(|bytes| bytes.len() <= MAX_REMOTE_BYTES);
+        let mut argv = vec!["git", "--literal-pathspecs", "blame", "--porcelain"];
+        if stdin.is_some() {
+            argv.extend(["--contents", "-"]);
+        }
+        argv.extend(["--", &target]);
+        let out = self
+            .client()
+            .exec_argv(Some(&self.machine), &argv, Some(dir), &BTreeMap::new(), stdin, GIT_TIMEOUT)
+            .map_err(|err| BlameError::Failed(err.to_string()))?;
+        if out.timed_out {
+            return Err(BlameError::Failed("git blame timed out on remote host.".to_owned()));
+        }
+        if out.truncated {
+            return Err(BlameError::TooLarge);
+        }
+        let code = out.code.unwrap_or(-1);
+        if code != 0 {
+            return Err(interpret_blame_error(code, &String::from_utf8_lossy(&out.stderr)));
+        }
+        parse_blame_porcelain(&out.stdout)
+    }
+
+    /// Fetch the full commit message for `hash` in the remote repository containing `remote_file`.
+    pub fn git_commit_message(
+        &self,
+        remote_file: &str,
+        hash: &str,
+    ) -> Result<String, vcs::git_blame::BlameError> {
+        use vcs::git_blame::BlameError;
+        if !vcs::is_commit_id(hash) || hash.bytes().all(|b| b == b'0') {
+            return Err(BlameError::Failed("Invalid commit hash.".to_owned()));
+        }
+        let slash = remote_file.rfind('/').ok_or(BlameError::NotAGitRepo)?;
+        let dir = if slash == 0 { "/" } else { &remote_file[..slash] };
+        let out = self
+            .client()
+            .exec_argv(
+                Some(&self.machine),
+                &["git", "--literal-pathspecs", "show", "--no-patch", "--format=%B", hash, "--"],
+                Some(dir),
+                &BTreeMap::new(),
+                None,
+                FS_TIMEOUT,
+            )
+            .map_err(|err| BlameError::Failed(err.to_string()))?;
+        if out.timed_out {
+            return Err(BlameError::Failed("git show timed out on remote host.".to_owned()));
+        }
+        let code = out.code.unwrap_or(-1);
+        if code != 0 {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let msg = stderr.trim();
+            return Err(BlameError::Failed(if msg.is_empty() {
+                format!("git show failed (exit {code}).")
+            } else {
+                msg.to_owned()
+            }));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
     /// Relative paths of files under `remote_worktree` for "Go to File".
     pub fn list_files(&self, remote_worktree: &str) -> Vec<String> {
         let Ok(out) = self.exec_sh(LIST_FILES_SCRIPT, &[], Some(remote_worktree)) else {

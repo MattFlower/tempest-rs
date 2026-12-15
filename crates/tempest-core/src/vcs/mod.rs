@@ -6,6 +6,7 @@
 
 pub mod diff_filter;
 mod git;
+pub mod git_blame;
 pub mod git_changes;
 pub mod git_patch;
 mod jj;
@@ -612,7 +613,20 @@ impl Tool {
         cwd: &Path,
         max_bytes: u64,
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
-        use std::io::Read as _;
+        self.output_raw_bounded_with_stdin(args, cwd, None, max_bytes)
+    }
+
+    /// Run with optional stdin bytes and capture raw stdout up to `max_bytes`
+    /// (plus stderr up to 64 KiB) without lossy UTF-8 conversion. Kills the
+    /// child process and returns an error if stdout exceeds `max_bytes`.
+    pub fn output_raw_bounded_with_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        input: Option<&[u8]>,
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        use std::io::{Read as _, Write as _};
         const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
         let binary = self
@@ -624,15 +638,25 @@ impl Tool {
             .args(args)
             .current_dir(cwd)
             .env("PATH", self.resolver.search_path())
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
             VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
         })?;
+        let mut stdin_pipe = child.stdin.take();
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
-        let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let (write_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
+            let stdin_writer = input.map(|bytes| {
+                let mut pipe = stdin_pipe.take();
+                scope.spawn(move || -> std::io::Result<()> {
+                    if let Some(mut pipe) = pipe.take() {
+                        pipe.write_all(bytes)?;
+                    }
+                    Ok(())
+                })
+            });
             let err_reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
                 let mut buf = Vec::new();
                 if let Some(pipe) = stderr_pipe.take() {
@@ -648,10 +672,16 @@ impl Tool {
             if out_buf.len() as u64 > max_bytes {
                 let _ = child.kill();
             }
+            let write_res = match stdin_writer {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked"))),
+                None => Ok(()),
+            };
             let err_res = err_reader
                 .join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
-            (out_res.map(|_| out_buf), err_res)
+            (write_res, out_res.map(|_| out_buf), err_res)
         });
         let status = child.wait().map_err(|error| {
             VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
@@ -665,12 +695,18 @@ impl Tool {
                 max_bytes / (1024 * 1024)
             )));
         }
+        let code = status.code().unwrap_or(-1);
+        if code == 0
+            && let Err(error) = write_res
+        {
+            return Err(VcsError::new(format!(
+                "{} {}: failed writing stdin: {error}",
+                self.binary,
+                args.join(" ")
+            )));
+        }
         let stderr_bytes = stderr_res.unwrap_or_default();
-        Ok((
-            status.code().unwrap_or(-1),
-            stdout_bytes,
-            String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        ))
+        Ok((code, stdout_bytes, String::from_utf8_lossy(&stderr_bytes).into_owned()))
     }
 
     /// Run and capture up to `max_bytes` of raw stdout without buffering the

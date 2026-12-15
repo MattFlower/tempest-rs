@@ -9,7 +9,10 @@
 //! Opus at `high` too (2026-12-14), though the reading question measured
 //! slightly better at `xhigh` and pairing was not measured. The models are named
 //! by id, because an alias such as `haiku` can be pointed elsewhere in the
-//! user's settings. Codex runs at `medium` on its own default model.
+//! user's settings. Codex runs `gpt-6.2-astra` at `medium`: in two runs of
+//! each (2026-12-12 and 2026-12-15) it showed more of the known defects than
+//! `gpt-6.3-astra`, with Fix as clean (`AI_DOCS/change-review.md`). Pinning it
+//! keeps a new Codex default from changing reviews unmeasured.
 //!
 //! For measuring, `TEMPEST_REVIEW_CLAUDE_MODEL`, `TEMPEST_REVIEW_CLAUDE_EFFORT`,
 //! `TEMPEST_REVIEW_CODEX_MODEL` and `TEMPEST_REVIEW_CODEX_EFFORT` override
@@ -27,6 +30,7 @@ use std::time::Duration;
 use crate::pr::understanding::{AgentContext, AgentInvocation, ReviewAgentKind, agent_invocation};
 
 pub const CODEX_EFFORT: &str = "medium";
+pub const CODEX_MODEL: &str = "gpt-6.2-astra";
 const OPUS: &str = "claude-opus-5-5";
 const HAIKU: &str = "claude-haiku-5-5";
 
@@ -79,7 +83,7 @@ fn from(agent: ReviewAgentKind, stage: Stage, var: impl Fn(&str) -> Option<Strin
             let (model, effort) = stage.claude();
             ("CLAUDE", Some(model), effort, CLAUDE_EFFORTS)
         }
-        ReviewAgentKind::Codex => ("CODEX", None, CODEX_EFFORT, CODEX_EFFORTS),
+        ReviewAgentKind::Codex => ("CODEX", Some(CODEX_MODEL), CODEX_EFFORT, CODEX_EFFORTS),
         // Its models' names carry their effort.
         ReviewAgentKind::Antigravity => ("ANTIGRAVITY", None, "", &[][..]),
     };
@@ -202,20 +206,32 @@ mod tests {
             settings("claude-haiku-5-5", "high")
         );
         let codex = from(ReviewAgentKind::Codex, Stage::Check, none);
-        assert_eq!(codex, RunSettings { model: None, effort: Some("medium".to_owned()) });
+        assert_eq!(codex, settings("gpt-6.2-astra", "medium"));
+        assert_eq!(from(ReviewAgentKind::Codex, Stage::Review, none), codex);
         assert_eq!(from(ReviewAgentKind::Antigravity, Stage::Check, none), RunSettings::default());
 
         let ran = apply(invocation(ReviewAgentKind::Claude, &["claude", "-p"]), &claude);
         assert_eq!(ran.command, ["claude", "-p", "--model", "claude-opus-5-5", "--effort", "high"]);
         // Codex's prompt stays last.
         let ran = apply(invocation(ReviewAgentKind::Codex, &["codex", "exec", "-"]), &codex);
-        assert_eq!(ran.command, ["codex", "exec", "-c", "model_reasoning_effort=\"medium\"", "-"]);
+        assert_eq!(
+            ran.command,
+            [
+                "codex",
+                "exec",
+                "-m",
+                "gpt-6.2-astra",
+                "-c",
+                "model_reasoning_effort=\"medium\"",
+                "-"
+            ]
+        );
     }
 
     #[test]
     fn a_measurement_may_choose_the_model_and_effort() {
         let vars = |name: &str| match name {
-            "TEMPEST_REVIEW_CODEX_MODEL" => Some(" gpt-6.2-astra ".to_owned()),
+            "TEMPEST_REVIEW_CODEX_MODEL" => Some(" gpt-6.3-astra ".to_owned()),
             "TEMPEST_REVIEW_CODEX_EFFORT" => Some("high".to_owned()),
             "TEMPEST_REVIEW_CLAUDE_EFFORT" => Some("loud".to_owned()),
             "TEMPEST_REVIEW_CLAUDE_MODEL" => Some("--dangerous".to_owned()),
@@ -223,11 +239,11 @@ mod tests {
             _ => None,
         };
         let codex = from(ReviewAgentKind::Codex, Stage::Check, vars);
-        assert_eq!(codex.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(codex.model.as_deref(), Some("gpt-6.3-astra"));
         let ran = apply(invocation(ReviewAgentKind::Codex, &["codex", "exec", "-"]), &codex);
         assert_eq!(
             ran.command,
-            ["codex", "exec", "-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=\"high\"", "-"]
+            ["codex", "exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"high\"", "-"]
         );
         // An effort it does not know, or a model that would read as a flag,
         // is ignored.

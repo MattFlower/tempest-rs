@@ -7150,6 +7150,23 @@ impl PrReviewView {
         snapshot: PrAutoReviewSnapshot,
         cx: &mut Context<Self>,
     ) {
+        // F14: If the user has an open inline editor on the selected PR's current
+        // run and a newer run arrives, keep the edited run pinned until they save
+        // or cancel so the editor neither disappears nor blocks posting on another run.
+        if let Some((owner, repo, number)) = &self.selected
+            && let Some((edit_run_id, _, _)) = &self.auto_review.editing_comment
+        {
+            let key = auto_review_pr_key(owner, repo, *number);
+            if snapshot
+                .records
+                .get(&key)
+                .is_some_and(|rec| rec.runs.iter().any(|r| &r.id == edit_run_id))
+            {
+                self.auto_review.selected_run.entry(key).or_insert_with(|| edit_run_id.clone());
+            } else {
+                self.auto_review.editing_comment = None;
+            }
+        }
         self.auto_review.snapshot = snapshot;
         self.sync_auto_review_summary_if_needed(cx);
         cx.notify();
@@ -7175,14 +7192,29 @@ impl PrReviewView {
         }
     }
 
-    /// Reload PR detail and review threads if the posted PR is currently selected.
+    /// Reload PR detail and review threads if the posted PR is currently selected,
+    /// and consume/clear the posted run's summary draft so subsequent partial posts
+    /// do not resubmit the earlier summary.
     pub fn refresh_after_auto_review_post(
         &mut self,
         owner: &str,
         repo: &str,
         number: u64,
+        run_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let key = auto_review_pr_key(owner, repo, number);
+        let target = (key, run_id.to_owned());
+        self.auto_review.summary_drafts.insert(target.clone(), String::new());
+        if self.auto_review.summary_synced_for.as_ref() == Some(&target) {
+            let window = self.window;
+            let summary_input = self.auto_review.summary_input.clone();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    summary_input.update(cx, |input, cx| input.set_value("", window, cx));
+                });
+            });
+        }
         if let Some((o, r, n)) = &self.selected
             && o.eq_ignore_ascii_case(owner)
             && r.eq_ignore_ascii_case(repo)
@@ -7626,8 +7658,16 @@ impl PrReviewView {
                         is_selected,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        // F13: Do not silently discard an open inline comment edit on run switch.
+                        if this.auto_review.editing_comment.is_some() {
+                            this.show_toast(
+                                "Save or cancel your open comment edit before switching runs.",
+                                true,
+                                cx,
+                            );
+                            return;
+                        }
                         this.auto_review.selected_run.insert(pr_k.clone(), run_id.clone());
-                        this.auto_review.editing_comment = None;
                         this.sync_auto_review_summary_if_needed(cx);
                         cx.notify();
                     })),
@@ -7736,8 +7776,10 @@ impl PrReviewView {
             );
         }
 
-        // Surface any lookup warnings (e.g. failed GitHub feedback fetch) prominently.
-        for warn in run.notes.iter().filter(|n| n.starts_with("Warning:")) {
+        // Surface every review note (partial reviewer failure, checker failure,
+        // or incomplete feedback lookup) prominently so the user never mistakes
+        // an incomplete review for a clean approval.
+        for note in run.notes.iter().filter(|n| !n.trim().is_empty()) {
             container = container.child(
                 div()
                     .p_2()
@@ -7747,7 +7789,7 @@ impl PrReviewView {
                     .border_color(theme::yellow().opacity(0.35))
                     .text_size(px(12.))
                     .text_color(theme::yellow())
-                    .child(warn.clone()),
+                    .child(note.clone()),
             );
         }
 
@@ -7757,8 +7799,12 @@ impl PrReviewView {
             let (o, r, n, run_id) =
                 (detail.owner.clone(), detail.repo.clone(), detail.number, run.id.clone());
             let has_follow_ups = run.follow_up_count > 0;
-            let accent = if has_follow_ups { theme::yellow() } else { theme::green() };
-            let headline = if has_follow_ups {
+            let has_notes = run.notes.iter().any(|n| !n.trim().is_empty());
+            let caution = has_follow_ups || has_notes;
+            let accent = if caution { theme::yellow() } else { theme::green() };
+            let headline = if has_notes {
+                "Review completed with warnings — no defects reported (see notes above).".to_owned()
+            } else if has_follow_ups {
                 format!(
                     "No blocking PR comments to post ({} {} listed below).",
                     run.follow_up_count,
@@ -7791,7 +7837,7 @@ impl PrReviewView {
                                     .text_size(px(12.5))
                                     .text_color(accent)
                                     .child(
-                                        Icon::new(if has_follow_ups {
+                                        Icon::new(if caution {
                                             IconName::CircleAlert
                                         } else {
                                             IconName::CircleCheck
@@ -8164,6 +8210,7 @@ impl PrReviewView {
                     .child(format!("· {placement}")),
             )
             .when(!item.posted && !is_editing && !is_posting, |row| {
+                let another_edit_open = self.auto_review.editing_comment.is_some();
                 row.child(
                     Button::new(SharedString::from(format!(
                         "auto-review-edit-{}",
@@ -8173,7 +8220,16 @@ impl PrReviewView {
                     .xsmall()
                     .icon(IconName::Pencil)
                     .label("Edit")
+                    .disabled(another_edit_open)
+                    .tooltip(if another_edit_open {
+                        "Save or cancel your open comment edit first"
+                    } else {
+                        "Edit this comment before posting"
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.auto_review.editing_comment.is_some() {
+                            return;
+                        }
                         let initial = body_for_edit.clone();
                         let textarea = cx.new(|cx| {
                             let mut state = TextareaState::new(window, cx).rows(4);
@@ -8359,7 +8415,11 @@ impl PrReviewView {
             })
             .count();
         let selected_total = selected_inline + selected_summary;
-        let has_open_edit = self.auto_review.editing_comment.is_some();
+        let has_open_edit = self
+            .auto_review
+            .editing_comment
+            .as_ref()
+            .is_some_and(|(edit_run_id, _, _)| edit_run_id == &run.id);
 
         let count_text = if selected_total == 0 {
             "No comments selected".to_owned()

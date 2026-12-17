@@ -23,7 +23,8 @@ use tempest_core::pr_auto_review::{
     AutoReviewTrigger, Eligibility, PostedReviewRecord, SkipReason, build_post_payload,
     evaluate_eligibility, fetch_auto_review_candidates, fetch_auto_review_meta_batch,
     load_all_records as load_all_auto_review_records, pr_key as auto_review_pr_key,
-    run_pr_auto_review, save_record as save_auto_review_record, submit_auto_review_comments,
+    reconcile_posted_comments, run_pr_auto_review, save_record as save_auto_review_record,
+    submit_auto_review_comments,
 };
 use tempest_core::session_state::OpenPrState;
 use tempest_core::time::now_ms;
@@ -2349,6 +2350,9 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 for (key, record) in loaded {
+                    if let Some(cancelled) = record.cancelled_head_oid.clone() {
+                        this.pr_auto_review.cancelled_heads.entry(key.clone()).or_insert(cancelled);
+                    }
                     this.pr_auto_review.records.entry(key).or_insert(record);
                 }
                 this.pr_auto_review.records_loaded = true;
@@ -2376,24 +2380,71 @@ impl AppCore {
         self.pr_auto_review.in_progress.len()
     }
 
-    /// Cancel every in-flight auto-review task (called on app quit or when user
-    /// selects "Cancel In-Progress" after toggling auto-review off).
-    pub(super) fn cancel_all_pr_auto_reviews(&mut self, cx: &mut Context<Self>) {
+    /// Cancel every in-flight auto-review task. When `mark_cancelled` is true
+    /// (explicit user Cancel All / Cancel In-Progress), persists the cancelled
+    /// head SHA so automatic polling will not restart that commit even after restart.
+    pub(super) fn cancel_all_pr_auto_reviews(
+        &mut self,
+        mark_cancelled: bool,
+        cx: &mut Context<Self>,
+    ) {
         let cancelled = !self.pr_auto_review.in_progress.is_empty();
+        let mut to_save = Vec::new();
         for (key, run) in self.pr_auto_review.in_progress.drain() {
             run.cancel.store(true, Ordering::SeqCst);
-            if run.info.trigger == AutoReviewTrigger::Automatic
+            if mark_cancelled
+                && run.info.trigger == AutoReviewTrigger::Automatic
                 && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty())
             {
-                self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid);
+                self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid.clone());
                 self.pr_auto_review
                     .eligibility
-                    .insert(key, Eligibility::Ineligible(SkipReason::CancelledForHead));
+                    .insert(key.clone(), Eligibility::Ineligible(SkipReason::CancelledForHead));
+                let record = self
+                    .pr_auto_review
+                    .records
+                    .entry(key.clone())
+                    .or_insert_with(|| AutoReviewPrRecord::new(&key.0, &key.1, key.2));
+                record.cancelled_head_oid = Some(head_oid);
+                record.updated_at_ms = now_ms();
+                to_save.push(record.clone());
             }
+        }
+        for record in to_save {
+            self.save_auto_review_record_ordered(record, cx);
         }
         if cancelled {
             self.sync_pr_auto_review_to_views(cx);
             cx.notify();
+        }
+    }
+
+    /// Snapshot any PR auto-review records with in-flight detached disk writes
+    /// so the quit handler flushes them synchronously before the process exits.
+    pub(super) fn auto_review_records_for_quit(&self) -> impl FnOnce() + Send + 'static {
+        let paths = self.paths.clone();
+        let written_lock = self.pr_auto_review.record_written_seq.clone();
+        let pending: Vec<(AutoReviewPrKey, u64, AutoReviewPrRecord)> = self
+            .pr_auto_review
+            .record_save_seq
+            .iter()
+            .filter_map(|(key, &seq)| {
+                let record = self.pr_auto_review.records.get(key)?.clone();
+                Some((key.clone(), seq, record))
+            })
+            .collect();
+        move || {
+            let mut written = written_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, seq, record) in pending {
+                if written.get(&key).copied().unwrap_or(0) >= seq {
+                    continue;
+                }
+                if let Err(err) = save_auto_review_record(&paths, &record) {
+                    eprintln!("tempest: could not flush PR auto-review record on quit: {err}");
+                } else {
+                    written.insert(key, seq);
+                }
+            }
         }
     }
 
@@ -2448,7 +2499,7 @@ impl AppCore {
             cx,
         );
         if !enabled && cancel_in_progress {
-            self.cancel_all_pr_auto_reviews(cx);
+            self.cancel_all_pr_auto_reviews(true, cx);
         }
         if enabled {
             self.pr_auto_review.poll_due_now = true;
@@ -2490,7 +2541,7 @@ impl AppCore {
                         .map(|p| (p.owner.clone(), p.repo.clone(), p.number))
                         .collect();
                     let mut metas =
-                        fetch_auto_review_meta_batch(&tools, &pr_refs, viewer.as_deref());
+                        fetch_auto_review_meta_batch(&tools, &pr_refs, viewer.as_deref())?;
                     for meta in metas.values_mut() {
                         if meta.mergeable == Mergeable::Unknown
                             && !meta.is_draft
@@ -2698,14 +2749,20 @@ impl AppCore {
         if trigger != AutoReviewTrigger::Automatic {
             self.pr_auto_review.cancelled_heads.remove(&key);
             self.pr_auto_review.auto_retry_after.remove(&key);
+            if let Some(record) = self.pr_auto_review.records.get_mut(&key)
+                && record.cancelled_head_oid.take().is_some()
+            {
+                record.updated_at_ms = now_ms();
+                let to_save = record.clone();
+                self.save_auto_review_record_ordered(to_save, cx);
+            }
         }
         self.sync_pr_auto_review_to_views(cx);
         cx.notify();
 
-        let previous_run =
-            self.pr_auto_review.records.get(&key).and_then(|r| r.latest_run()).cloned();
-        let next_run_number =
-            self.pr_auto_review.records.get(&key).map_or(1, |r| r.run_count() as u32 + 1);
+        let prior_runs: Vec<AutoReviewRun> =
+            self.pr_auto_review.records.get(&key).map(|r| r.runs.clone()).unwrap_or_default();
+        let next_run_number = prior_runs.len() as u32 + 1;
         let tools = self.pr_tools();
         let paths = self.paths.clone();
         let config = self.config.clone();
@@ -2766,7 +2823,7 @@ impl AppCore {
                             mode,
                             expected_head_bg.as_deref(),
                             viewer_hint_bg.as_deref(),
-                            previous_run.as_ref(),
+                            &prior_runs,
                             next_run_number,
                             &auto_config,
                             cancel_bg,
@@ -2785,7 +2842,7 @@ impl AppCore {
                 }
                 this.pr_auto_review.eligibility.remove(&key);
                 match result {
-                    Ok(run) => {
+                    Ok(mut run) => {
                         if cancel.load(Ordering::Relaxed) {
                             this.sync_pr_auto_review_to_views(cx);
                             cx.notify();
@@ -2796,9 +2853,14 @@ impl AppCore {
                             .records
                             .entry(key.clone())
                             .or_insert_with(|| AutoReviewPrRecord::new(&owner, &repo, number));
+                        // F3: Reconcile against the live record runs in case the user posted
+                        // comments from an earlier run while this review was executing.
+                        reconcile_posted_comments(&mut run, &record.runs);
+                        record.cancelled_head_oid = None;
                         record.runs.push(run);
                         record.updated_at_ms = now_ms();
                         let to_save = record.clone();
+                        this.pr_auto_review.cancelled_heads.remove(&key);
                         this.pr_auto_review.last_errors.remove(&key);
                         this.pr_auto_review.auto_retry_after.remove(&key);
                         this.save_auto_review_record_ordered(to_save, cx);
@@ -2838,10 +2900,19 @@ impl AppCore {
             if run.info.trigger == AutoReviewTrigger::Automatic
                 && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty())
             {
-                self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid);
+                self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid.clone());
                 self.pr_auto_review
                     .eligibility
-                    .insert(key, Eligibility::Ineligible(SkipReason::CancelledForHead));
+                    .insert(key.clone(), Eligibility::Ineligible(SkipReason::CancelledForHead));
+                let record = self
+                    .pr_auto_review
+                    .records
+                    .entry(key)
+                    .or_insert_with(|| AutoReviewPrRecord::new(owner, repo, number));
+                record.cancelled_head_oid = Some(head_oid);
+                record.updated_at_ms = now_ms();
+                let to_save = record.clone();
+                self.save_auto_review_record_ordered(to_save, cx);
             }
             self.sync_pr_auto_review_to_views(cx);
             cx.notify();
@@ -3066,19 +3137,33 @@ impl AppCore {
                         let posted_ids: HashSet<String> =
                             payload.finding_ids.iter().cloned().collect();
                         if let Some(record) = this.pr_auto_review.records.get_mut(&key)
-                            && let Some(r) = record.run_by_id_mut(&run_id)
+                            && let Some(posted_idx) =
+                                record.runs.iter().position(|r| r.id == run_id)
                         {
-                            for c in &mut r.draft_comments {
-                                if posted_ids.contains(&c.finding_id) {
-                                    c.posted = true;
+                            {
+                                let r = &mut record.runs[posted_idx];
+                                for c in &mut r.draft_comments {
+                                    if posted_ids.contains(&c.finding_id) {
+                                        c.posted = true;
+                                        c.selected = false;
+                                    }
                                 }
+                                r.posted_reviews.push(PostedReviewRecord {
+                                    posted_at_ms: now_ms(),
+                                    event: event_label.to_owned(),
+                                    comment_count: payload.finding_ids.len(),
+                                    finding_ids: payload.finding_ids.clone(),
+                                });
                             }
-                            r.posted_reviews.push(PostedReviewRecord {
-                                posted_at_ms: now_ms(),
-                                event: event_label.to_owned(),
-                                comment_count: payload.finding_ids.len(),
-                                finding_ids: payload.finding_ids.clone(),
-                            });
+                            // F3: Propagate newly posted markers to any later runs that carried
+                            // or duplicated the same findings.
+                            let posted_snapshot = record.runs[posted_idx].clone();
+                            for later in record.runs.iter_mut().skip(posted_idx + 1) {
+                                reconcile_posted_comments(
+                                    later,
+                                    std::slice::from_ref(&posted_snapshot),
+                                );
+                            }
                             record.updated_at_ms = now_ms();
                             let to_save = record.clone();
                             this.save_auto_review_record_ordered(to_save, cx);
@@ -3094,7 +3179,9 @@ impl AppCore {
                         };
                         this.sync_pr_auto_review_to_views(cx);
                         this.notify_pr_review_toast(&owner, &repo, number, msg, false, cx);
-                        this.refresh_pr_views_after_auto_review_post(&owner, &repo, number, cx);
+                        this.refresh_pr_views_after_auto_review_post(
+                            &owner, &repo, number, &run_id, cx,
+                        );
                     }
                     Err(err) => {
                         this.sync_pr_auto_review_to_views(cx);
@@ -3136,17 +3223,21 @@ impl AppCore {
         owner: &str,
         repo: &str,
         number: u64,
+        run_id: &str,
         cx: &mut Context<Self>,
     ) {
         let owner = owner.to_owned();
         let repo = repo.to_owned();
+        let run_id = run_id.to_owned();
         let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
         cx.defer(move |cx| {
             for view in views {
                 let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
                 if let Some(review) = review {
-                    let (o, r) = (owner.clone(), repo.clone());
-                    review.update(cx, |v, cx| v.refresh_after_auto_review_post(&o, &r, number, cx));
+                    let (o, r, rid) = (owner.clone(), repo.clone(), run_id.clone());
+                    review.update(cx, |v, cx| {
+                        v.refresh_after_auto_review_post(&o, &r, number, &rid, cx);
+                    });
                 }
             }
         });

@@ -1874,7 +1874,8 @@ fn run_agent_process(
     )
     .ok_or_else(|| format!("Could not start {name}."))?;
     if ran.cancelled {
-        return Err(crate::change_review::CANCELLED_ERROR.to_owned());
+        // Matches `change_review::CANCELLED_ERROR` without adding an arch cycle edge.
+        return Err("Review cancelled.".to_owned());
     }
     if ran.timed_out {
         return Err(format!("{name} did not finish within {} minutes.", timeout.as_secs() / 60));

@@ -588,6 +588,12 @@ impl PrAutoReviewConfig {
         self.max_auto_reviews.unwrap_or(DEFAULT_MAX_AUTO_REVIEWS).clamp(1, 50)
     }
 
+    /// Whether `slug` is a valid GitHub `owner/repo` accepted by auto-review policies
+    /// (supports repositories like `acme/.github`).
+    pub fn is_valid_repo_slug(slug: &str) -> bool {
+        auto_review_repo_key(slug).is_some()
+    }
+
     /// Whether `owner/repo` is permitted by the configured repository policy
     /// (independent of the global master toggle).
     pub fn policy_allows_repo(&self, owner: &str, repo: &str) -> bool {

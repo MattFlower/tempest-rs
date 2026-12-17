@@ -1510,7 +1510,7 @@ impl AppView {
         if raw.is_empty() {
             return;
         }
-        if !tempest_core::pr::is_valid_repo_slug(&raw) {
+        if !tempest_core::config::PrAutoReviewConfig::is_valid_repo_slug(&raw) {
             inputs.error =
                 Some(format!("'{raw}' is not a valid GitHub repository (use owner/repo)."));
             cx.notify();
@@ -1711,7 +1711,7 @@ fn pr_auto_review_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage
                                     if let Some(app) = cancel_view.upgrade() {
                                         app.update(cx, |this, cx| {
                                             this.core.update(cx, |core, cx| {
-                                                core.cancel_all_pr_auto_reviews(cx);
+                                                core.cancel_all_pr_auto_reviews(true, cx);
                                             });
                                         });
                                     }

@@ -3129,7 +3129,8 @@ impl AppCore {
             let swap = this.update_swap_on_quit();
             let stop_forwards = this.take_port_forwards_for_quit();
             this.shutdown_pr_monitors();
-            this.cancel_all_pr_auto_reviews(cx);
+            this.cancel_all_pr_auto_reviews(false, cx);
+            let auto_review_save = this.auto_review_records_for_quit();
             // Scripts belong to the app, on a host as here: they end with it.
             let host_runs = this.host.clone().map(|host| (host, this.host_runs(None)));
             cx.background_executor().spawn(async move {
@@ -3159,6 +3160,7 @@ impl AppCore {
                 if let Some(write) = comments_save {
                     let _ = write();
                 }
+                auto_review_save();
                 if let Some(job) = scrollback {
                     job();
                 }

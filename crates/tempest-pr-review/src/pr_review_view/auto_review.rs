@@ -33,6 +33,9 @@ pub struct PrAutoReviewSnapshot {
     pub last_poll_error: Option<String>,
 }
 
+pub(super) type RunTarget = (AutoReviewPrKey, String);
+pub(super) type SelectionSignature = Vec<(String, bool, bool)>;
+
 /// Per-view UI state for the Auto-Review tab inside `PrReviewView`.
 pub(super) struct AutoReviewPanelState {
     pub snapshot: PrAutoReviewSnapshot,
@@ -46,7 +49,12 @@ pub(super) struct AutoReviewPanelState {
     /// Which `(pr_key, run_id)` `summary_input` was last synced from.
     pub summary_synced_for: Option<(AutoReviewPrKey, String)>,
     /// Preserved user-edited summary drafts keyed by `(pr_key, run_id)`.
-    pub summary_drafts: HashMap<(AutoReviewPrKey, String), String>,
+    pub summary_drafts: HashMap<RunTarget, String>,
+    /// Last auto-generated summary text for `(pr_key, run_id)` so selection changes
+    /// can refresh unmodified summaries without overwriting user edits.
+    pub summary_auto_text: HashMap<RunTarget, String>,
+    /// Last `(finding_id, selected, posted)` signature applied to `(pr_key, run_id)`.
+    pub summary_selection_sig: HashMap<RunTarget, SelectionSignature>,
     /// Whether the secondary follow-ups & withheld notes section is expanded.
     pub show_notes: bool,
 }
@@ -66,6 +74,8 @@ impl AutoReviewPanelState {
             summary_input,
             summary_synced_for: None,
             summary_drafts: HashMap::new(),
+            summary_auto_text: HashMap::new(),
+            summary_selection_sig: HashMap::new(),
             show_notes: false,
         }
     }

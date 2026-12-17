@@ -1750,7 +1750,7 @@ fn pr_auto_review_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage
         )
         .item(
             SettingItem::new("Cooldown period (minutes)", cooldown_field).description(format!(
-                "Wait at least this many minutes after creation, readiness, or a push before automatically reviewing. Default: {DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES} minutes."
+                "Wait at least this many minutes after creation, readiness, assignment, or a push before automatically reviewing. Default: {DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES} minutes (may be lowered down to 1 minute)."
             )),
         )
         .item(

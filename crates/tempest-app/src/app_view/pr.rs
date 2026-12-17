@@ -27,7 +27,7 @@ use tempest_core::pr_auto_review::{
     submit_auto_review_comments,
 };
 use tempest_core::session_state::OpenPrState;
-use tempest_core::time::now_ms;
+use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_core::types::PaneTabKind;
 use tempest_core::types::VcsType;
 use tempest_core::vcs::git_changes::GitChanges;
@@ -1065,9 +1065,9 @@ impl AppView {
                         PrReviewEvent::OpenTriage => {
                             this.set_pr_triage_open(true, window, cx);
                         }
-                        PrReviewEvent::StartAutoReview { owner, repo, number, mode } => {
-                            let (owner, repo, number, mode) =
-                                (owner.clone(), repo.clone(), *number, *mode);
+                        PrReviewEvent::StartAutoReview { owner, repo, number, mode, head_oid } => {
+                            let (owner, repo, number, mode, head_oid) =
+                                (owner.clone(), repo.clone(), *number, *mode, head_oid.clone());
                             let trigger = match mode {
                                 AutoReviewRequestMode::Fresh => AutoReviewTrigger::ManualFresh,
                                 AutoReviewRequestMode::Rereview => {
@@ -1082,7 +1082,7 @@ impl AppView {
                                     String::new(),
                                     trigger,
                                     mode,
-                                    None,
+                                    head_oid,
                                     None,
                                     cx,
                                 );
@@ -2392,10 +2392,7 @@ impl AppCore {
         let mut to_save = Vec::new();
         for (key, run) in self.pr_auto_review.in_progress.drain() {
             run.cancel.store(true, Ordering::SeqCst);
-            if mark_cancelled
-                && run.info.trigger == AutoReviewTrigger::Automatic
-                && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty())
-            {
+            if mark_cancelled && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty()) {
                 self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid.clone());
                 self.pr_auto_review
                     .eligibility
@@ -2614,10 +2611,18 @@ impl AppCore {
                     Some(now)
                 }
                 None => {
+                    // First time seeing this PR in this session: anchor cooldown at
+                    // `updated_at` so a push that happened while Tempest was closed
+                    // still respects the cooldown without later unrelated comments
+                    // resetting it.
+                    let first_seen_anchor = parse_iso8601(&meta.updated_at)
+                        .filter(|&ms| ms > 0)
+                        .map(|ms| ms as u64)
+                        .unwrap_or(0);
                     self.pr_auto_review
                         .head_seen_at
-                        .insert(key.clone(), (meta.head_ref_oid.clone(), 0));
-                    None
+                        .insert(key.clone(), (meta.head_ref_oid.clone(), first_seen_anchor));
+                    (first_seen_anchor > 0).then_some(first_seen_anchor)
                 }
             }
             .filter(|&ts| ts > 0);
@@ -2735,14 +2740,12 @@ impl AppCore {
             started_at_ms: now_ms(),
             stage: "Starting".to_owned(),
         };
+        let resolved_head_oid = expected_head_oid
+            .clone()
+            .or_else(|| self.pr_auto_review.head_seen_at.get(&key).map(|(oid, _)| oid.clone()));
         self.pr_auto_review.in_progress.insert(
             key.clone(),
-            InProgressRun {
-                info,
-                cancel: cancel.clone(),
-                seq,
-                head_oid: expected_head_oid.clone(),
-            },
+            InProgressRun { info, cancel: cancel.clone(), seq, head_oid: resolved_head_oid },
         );
         self.pr_auto_review.last_errors.remove(&key);
         self.pr_auto_review.eligibility.remove(&key);
@@ -2897,9 +2900,7 @@ impl AppCore {
         let key = auto_review_pr_key(owner, repo, number);
         if let Some(run) = self.pr_auto_review.in_progress.remove(&key) {
             run.cancel.store(true, Ordering::SeqCst);
-            if run.info.trigger == AutoReviewTrigger::Automatic
-                && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty())
-            {
+            if let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty()) {
                 self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid.clone());
                 self.pr_auto_review
                     .eligibility

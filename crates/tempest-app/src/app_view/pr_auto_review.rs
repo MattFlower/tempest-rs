@@ -36,9 +36,9 @@ pub(super) struct PrAutoReviewState {
     /// Tracks `(head_oid, first_seen_at_ms)` when Tempest observes a PR head SHA
     /// change during this session so cooldown respects newly pushed commits.
     pub head_seen_at: HashMap<AutoReviewPrKey, (String, u64)>,
-    /// Head SHAs where an automatic review was explicitly cancelled by the user
-    /// so polling will not restart it until a new commit is pushed or the user
-    /// triggers a manual review.
+    /// Head SHAs where a review (automatic or manual) was explicitly cancelled by
+    /// the user so polling will not automatically restart it until a new commit
+    /// is pushed or the user triggers another manual review.
     pub cancelled_heads: HashMap<AutoReviewPrKey, String>,
     /// Backoff deadline per PR `(head_oid, retry_after)` after an automatic
     /// review failure so a failing PR never starves the automatic review slot.

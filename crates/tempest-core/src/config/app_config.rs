@@ -557,7 +557,8 @@ pub struct PrAutoReviewConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_list: Vec<String>,
     /// Minimum minutes to wait after PR creation / readiness / push before auto-reviewing.
-    /// Defaults to [`DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES`] (10 minutes).
+    /// Defaults to [`DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES`] (10 minutes); users may
+    /// intentionally lower this in Settings or `config.json` down to 1 minute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_minutes: Option<u32>,
     /// Maximum automatic reviews per PR. Defaults to [`DEFAULT_MAX_AUTO_REVIEWS`] (1).

@@ -45,8 +45,8 @@ use tempest_core::pr::signals::{
 use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
 use tempest_core::pr_auto_review::{
     AutoReviewMode, AutoReviewPrKey, AutoReviewPrMeta, AutoReviewRequestMode, AutoReviewRun,
-    AutoReviewTrigger, DraftReviewComment, Eligibility, SkipReason, evaluate_eligibility,
-    pr_key as auto_review_pr_key,
+    AutoReviewTrigger, DraftReviewComment, Eligibility, SkipReason, default_summary_for_selected,
+    evaluate_eligibility, pr_key as auto_review_pr_key,
 };
 use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_core::types::PaneTabKind;
@@ -197,7 +197,13 @@ pub enum PrReviewEvent {
     /// Switch to the PR Triage screen.
     OpenTriage,
     /// Manually start an auto-review (fresh or incremental re-review) on a PR.
-    StartAutoReview { owner: String, repo: String, number: u64, mode: AutoReviewRequestMode },
+    StartAutoReview {
+        owner: String,
+        repo: String,
+        number: u64,
+        mode: AutoReviewRequestMode,
+        head_oid: Option<String>,
+    },
     /// Cancel an in-progress auto-review for a PR.
     CancelAutoReview { owner: String, repo: String, number: u64 },
     /// Toggle whether an auto-review finding (Fix or Ask Human) is selected to be posted.
@@ -7206,6 +7212,7 @@ impl PrReviewView {
         let key = auto_review_pr_key(owner, repo, number);
         let target = (key, run_id.to_owned());
         self.auto_review.summary_drafts.insert(target.clone(), String::new());
+        self.auto_review.summary_auto_text.insert(target.clone(), String::new());
         if self.auto_review.summary_synced_for.as_ref() == Some(&target) {
             let window = self.window;
             let summary_input = self.auto_review.summary_input.clone();
@@ -7238,7 +7245,36 @@ impl PrReviewView {
             return;
         };
         let target = (key, run.id.clone());
+        let selection_sig: Vec<(String, bool, bool)> = run
+            .draft_comments
+            .iter()
+            .map(|c| (c.finding_id.clone(), c.selected, c.posted))
+            .collect();
         if self.auto_review.summary_synced_for.as_ref() == Some(&target) {
+            // F34: If selection changed on this run and the user hasn't customized
+            // the summary text, update it so deselected findings are never disclosed.
+            if self.auto_review.summary_selection_sig.get(&target) != Some(&selection_sig) {
+                self.auto_review.summary_selection_sig.insert(target.clone(), selection_sig);
+                let current = self.auto_review.summary_input.read(cx).value().to_string();
+                let last_auto = self
+                    .auto_review
+                    .summary_auto_text
+                    .get(&target)
+                    .cloned()
+                    .unwrap_or_else(|| run.summary.clone());
+                if current == last_auto {
+                    let next = default_summary_for_selected(&run.draft_comments);
+                    self.auto_review.summary_auto_text.insert(target.clone(), next.clone());
+                    self.auto_review.summary_drafts.insert(target, next.clone());
+                    let window = self.window;
+                    let summary_input = self.auto_review.summary_input.clone();
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            summary_input.update(cx, |input, cx| input.set_value(next, window, cx));
+                        });
+                    });
+                }
+            }
             return;
         }
         // Preserve any unsaved user edits for the previous PR/run before switching.
@@ -7247,12 +7283,11 @@ impl PrReviewView {
             self.auto_review.summary_drafts.insert(prev_target, current);
         }
         self.auto_review.summary_synced_for = Some(target.clone());
-        let text = self
-            .auto_review
-            .summary_drafts
-            .get(&target)
-            .cloned()
-            .unwrap_or_else(|| run.summary.clone());
+        self.auto_review.summary_selection_sig.insert(target.clone(), selection_sig);
+        let text = self.auto_review.summary_drafts.get(&target).cloned().unwrap_or_else(|| {
+            self.auto_review.summary_auto_text.insert(target.clone(), run.summary.clone());
+            run.summary.clone()
+        });
         let window = self.window;
         let summary_input = self.auto_review.summary_input.clone();
         cx.defer(move |cx| {
@@ -7531,6 +7566,8 @@ impl PrReviewView {
         } else if has_prior_runs {
             let (o1, r1) = (owner.clone(), repo.clone());
             let (o2, r2) = (owner.clone(), repo.clone());
+            let head1 = (!detail.head_ref_oid.is_empty()).then(|| detail.head_ref_oid.clone());
+            let head2 = head1.clone();
             buttons = buttons
                 .child(
                     Button::new("auto-review-rereview")
@@ -7546,6 +7583,7 @@ impl PrReviewView {
                                 repo: r1.clone(),
                                 number,
                                 mode: AutoReviewRequestMode::Rereview,
+                                head_oid: head1.clone(),
                             });
                         })),
                 )
@@ -7563,11 +7601,13 @@ impl PrReviewView {
                                 repo: r2.clone(),
                                 number,
                                 mode: AutoReviewRequestMode::Fresh,
+                                head_oid: head2.clone(),
                             });
                         })),
                 );
         } else {
             let (o, r) = (owner.clone(), repo.clone());
+            let head = (!detail.head_ref_oid.is_empty()).then(|| detail.head_ref_oid.clone());
             buttons = buttons.child(
                 Button::new("auto-review-run-fresh")
                     .debug_selector(|| "auto-review-run-fresh".to_owned())
@@ -7582,6 +7622,7 @@ impl PrReviewView {
                             repo: r.clone(),
                             number,
                             mode: AutoReviewRequestMode::Fresh,
+                            head_oid: head.clone(),
                         });
                     })),
             );
@@ -7756,10 +7797,10 @@ impl PrReviewView {
         container = container.child(meta);
 
         // Stale head warning if new commits arrived after this review.
-        if !detail.head_ref_oid.is_empty()
+        let is_stale_head = !detail.head_ref_oid.is_empty()
             && !run.head_oid.is_empty()
-            && !detail.head_ref_oid.eq_ignore_ascii_case(&run.head_oid)
-        {
+            && !detail.head_ref_oid.eq_ignore_ascii_case(&run.head_oid);
+        if is_stale_head {
             container = container.child(
                 div()
                     .p_2()
@@ -7851,7 +7892,12 @@ impl PrReviewView {
                                     .small()
                                     .primary()
                                     .label("Approve PR")
-                                    .disabled(is_posting)
+                                    .disabled(is_posting || is_stale_head)
+                                    .tooltip(if is_stale_head {
+                                        "New commits were pushed since this review ran — run Re-review or Fresh Review before approving"
+                                    } else {
+                                        "Approve this pull request at the reviewed commit"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let summary = this
                                             .auto_review
@@ -8440,6 +8486,9 @@ impl PrReviewView {
         };
 
         let has_summary = !self.auto_review.summary_input.read(cx).value().trim().is_empty();
+        let is_stale_head = !detail.head_ref_oid.is_empty()
+            && !run.head_oid.is_empty()
+            && !detail.head_ref_oid.eq_ignore_ascii_case(&run.head_oid);
         let make_post_btn = |id: &'static str,
                              label: &'static str,
                              event: ReviewEvent,
@@ -8447,6 +8496,7 @@ impl PrReviewView {
                              danger: bool| {
             let (o, r, n, run_id) =
                 (detail.owner.clone(), detail.repo.clone(), detail.number, run.id.clone());
+            let stale_approval = event == ReviewEvent::Approve && is_stale_head;
             let mut btn = Button::new(id)
                 .debug_selector(move || id.to_owned())
                 .small()
@@ -8454,8 +8504,12 @@ impl PrReviewView {
                 .disabled(
                     is_posting
                         || has_open_edit
+                        || stale_approval
                         || (event != ReviewEvent::Approve && selected_total == 0 && !has_summary),
                 )
+                .when(stale_approval, |b| {
+                    b.tooltip("New commits were pushed since this review ran — run Re-review or Fresh Review before approving")
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let summary = this.auto_review.summary_input.read(cx).value().to_string();
                     cx.emit(PrReviewEvent::PostAutoReview {

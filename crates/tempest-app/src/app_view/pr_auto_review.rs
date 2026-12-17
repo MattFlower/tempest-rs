@@ -17,9 +17,9 @@ pub(super) struct InProgressRun {
     pub info: InProgressReviewInfo,
     pub cancel: Arc<AtomicBool>,
     pub seq: u64,
-    /// Head SHA that this run targeted (used to avoid immediately restarting a
-    /// cancelled automatic review on the same commit).
-    pub head_oid: Option<String>,
+    /// Head SHA that this run actually fetched/targeted (updated live as soon
+    /// as PR details are fetched so cancelling always suppresses the real head).
+    pub head_oid: Arc<Mutex<Option<String>>>,
 }
 
 /// Process-wide PR Auto-Review state held by `AppCore`.
@@ -31,6 +31,7 @@ pub(super) struct PrAutoReviewState {
     pub next_run_seq: u64,
     pub eligibility: HashMap<AutoReviewPrKey, Eligibility>,
     pub last_errors: HashMap<AutoReviewPrKey, String>,
+    pub last_post_errors: HashMap<AutoReviewPrKey, String>,
     pub last_poll_error: Option<String>,
     pub posting: HashSet<AutoReviewPrKey>,
     /// Tracks `(head_oid, first_seen_at_ms)` when Tempest observes a PR head SHA

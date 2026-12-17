@@ -28,7 +28,9 @@ pub struct PrAutoReviewSnapshot {
     pub records: HashMap<AutoReviewPrKey, AutoReviewPrRecord>,
     pub in_progress: HashMap<AutoReviewPrKey, InProgressReviewInfo>,
     pub eligibility: HashMap<AutoReviewPrKey, Eligibility>,
+    pub head_seen_at: HashMap<AutoReviewPrKey, (String, u64)>,
     pub last_errors: HashMap<AutoReviewPrKey, String>,
+    pub last_post_errors: HashMap<AutoReviewPrKey, String>,
     pub posting: HashSet<AutoReviewPrKey>,
     pub last_poll_error: Option<String>,
 }
@@ -42,8 +44,9 @@ pub(super) struct AutoReviewPanelState {
     pub scroll: ScrollHandle,
     /// Selected run ID per PR (defaults to latest run when absent).
     pub selected_run: HashMap<AutoReviewPrKey, String>,
-    /// Inline comment editor currently open: `(run_id, finding_id, textarea)`.
-    pub editing_comment: Option<(String, String, Entity<TextareaState>)>,
+    /// Inline comment editor currently open per PR: `(run_id, finding_id, textarea)`.
+    /// Keyed by PR so switching pull requests never silently discards an unfinished edit.
+    pub editing_comment: HashMap<AutoReviewPrKey, (String, String, Entity<TextareaState>)>,
     /// Editable overall summary box at the bottom of the Auto-Review tab.
     pub summary_input: Entity<TextareaState>,
     /// Which `(pr_key, run_id)` `summary_input` was last synced from.
@@ -70,7 +73,7 @@ impl AutoReviewPanelState {
             snapshot: PrAutoReviewSnapshot::default(),
             scroll: ScrollHandle::new(),
             selected_run: HashMap::new(),
-            editing_comment: None,
+            editing_comment: HashMap::new(),
             summary_input,
             summary_synced_for: None,
             summary_drafts: HashMap::new(),

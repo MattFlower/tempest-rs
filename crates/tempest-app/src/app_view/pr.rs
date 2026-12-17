@@ -21,10 +21,10 @@ use tempest_core::pr::{self, AgentContext, CancellableProcessRunner, NewPr, Tool
 use tempest_core::pr_auto_review::{
     AutoReviewPrKey, AutoReviewPrMeta, AutoReviewPrRecord, AutoReviewRequestMode, AutoReviewRun,
     AutoReviewTrigger, Eligibility, PostedReviewRecord, SkipReason, build_post_payload,
-    evaluate_eligibility, fetch_auto_review_candidates, fetch_auto_review_meta_batch,
-    load_all_records as load_all_auto_review_records, pr_key as auto_review_pr_key,
-    reconcile_posted_comments, run_pr_auto_review, save_record as save_auto_review_record,
-    submit_auto_review_comments,
+    default_summary_for_selected, evaluate_eligibility, fetch_auto_review_candidates,
+    fetch_auto_review_meta_batch, load_all_records as load_all_auto_review_records,
+    pr_key as auto_review_pr_key, propagate_posted_across_runs, reconcile_posted_comments,
+    run_pr_auto_review, save_record as save_auto_review_record, submit_auto_review_comments,
 };
 use tempest_core::session_state::OpenPrState;
 use tempest_core::time::{now_ms, parse_iso8601};
@@ -2392,7 +2392,13 @@ impl AppCore {
         let mut to_save = Vec::new();
         for (key, run) in self.pr_auto_review.in_progress.drain() {
             run.cancel.store(true, Ordering::SeqCst);
-            if mark_cancelled && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty()) {
+            let live_head = run
+                .head_oid
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|s| !s.is_empty());
+            if mark_cancelled && let Some(head_oid) = live_head {
                 self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid.clone());
                 self.pr_auto_review
                     .eligibility
@@ -2456,7 +2462,9 @@ impl AppCore {
                 .map(|(k, v)| (k.clone(), v.info.clone()))
                 .collect(),
             eligibility: self.pr_auto_review.eligibility.clone(),
+            head_seen_at: self.pr_auto_review.head_seen_at.clone(),
             last_errors: self.pr_auto_review.last_errors.clone(),
+            last_post_errors: self.pr_auto_review.last_post_errors.clone(),
             posting: self.pr_auto_review.posting.clone(),
             last_poll_error: self.pr_auto_review.last_poll_error.clone(),
         }
@@ -2743,9 +2751,10 @@ impl AppCore {
         let resolved_head_oid = expected_head_oid
             .clone()
             .or_else(|| self.pr_auto_review.head_seen_at.get(&key).map(|(oid, _)| oid.clone()));
+        let head_oid_slot = Arc::new(std::sync::Mutex::new(resolved_head_oid));
         self.pr_auto_review.in_progress.insert(
             key.clone(),
-            InProgressRun { info, cancel: cancel.clone(), seq, head_oid: resolved_head_oid },
+            InProgressRun { info, cancel: cancel.clone(), seq, head_oid: head_oid_slot.clone() },
         );
         self.pr_auto_review.last_errors.remove(&key);
         self.pr_auto_review.eligibility.remove(&key);
@@ -2807,6 +2816,11 @@ impl AppCore {
                     let on_stage = |label: &str| {
                         let _ = stage_tx.unbounded_send(label.to_owned());
                     };
+                    let head_oid_bg = head_oid_slot.clone();
+                    let on_head = |oid: &str| {
+                        let mut guard = head_oid_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(oid.to_owned());
+                    };
                     let run = AppCore::with_env_keychain_secrets(|secrets| {
                         let agent_context = AgentContext {
                             config: &config,
@@ -2830,6 +2844,7 @@ impl AppCore {
                             next_run_number,
                             &auto_config,
                             cancel_bg,
+                            &on_head,
                             &on_stage,
                         )
                     })?;
@@ -2900,7 +2915,13 @@ impl AppCore {
         let key = auto_review_pr_key(owner, repo, number);
         if let Some(run) = self.pr_auto_review.in_progress.remove(&key) {
             run.cancel.store(true, Ordering::SeqCst);
-            if let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty()) {
+            let live_head = run
+                .head_oid
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|s| !s.is_empty());
+            if let Some(head_oid) = live_head {
                 self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid.clone());
                 self.pr_auto_review
                     .eligibility
@@ -2977,6 +2998,7 @@ impl AppCore {
             return;
         }
         comment.selected = selected;
+        run.summary = default_summary_for_selected(&run.draft_comments);
         record.updated_at_ms = now_ms();
         let to_save = record.clone();
         self.save_auto_review_record_ordered(to_save, cx);
@@ -3016,6 +3038,7 @@ impl AppCore {
                 comment.selected = comment.tier == tempest_core::change_review::Tier::Fix;
             }
         }
+        run.summary = default_summary_for_selected(&run.draft_comments);
         record.updated_at_ms = now_ms();
         let to_save = record.clone();
         self.save_auto_review_record_ordered(to_save, cx);
@@ -3103,6 +3126,7 @@ impl AppCore {
         }
 
         self.pr_auto_review.posting.insert(key.clone());
+        self.pr_auto_review.last_post_errors.remove(&key);
         self.sync_pr_auto_review_to_views(cx);
 
         let tools = self.pr_tools();
@@ -3130,6 +3154,7 @@ impl AppCore {
                 this.pr_auto_review.posting.remove(&key);
                 match posted {
                     Ok(()) => {
+                        this.pr_auto_review.last_post_errors.remove(&key);
                         let event_label = match event {
                             ReviewEvent::Approve => "Approved",
                             ReviewEvent::RequestChanges => "Changes requested",
@@ -3149,6 +3174,7 @@ impl AppCore {
                                         c.selected = false;
                                     }
                                 }
+                                r.summary = default_summary_for_selected(&r.draft_comments);
                                 r.posted_reviews.push(PostedReviewRecord {
                                     posted_at_ms: now_ms(),
                                     event: event_label.to_owned(),
@@ -3156,15 +3182,8 @@ impl AppCore {
                                     finding_ids: payload.finding_ids.clone(),
                                 });
                             }
-                            // F3: Propagate newly posted markers to any later runs that carried
-                            // or duplicated the same findings.
-                            let posted_snapshot = record.runs[posted_idx].clone();
-                            for later in record.runs.iter_mut().skip(posted_idx + 1) {
-                                reconcile_posted_comments(
-                                    later,
-                                    std::slice::from_ref(&posted_snapshot),
-                                );
-                            }
+                            // F1 & F3: Propagate posted markers to both earlier and later runs.
+                            propagate_posted_across_runs(&mut record.runs, posted_idx);
                             record.updated_at_ms = now_ms();
                             let to_save = record.clone();
                             this.save_auto_review_record_ordered(to_save, cx);
@@ -3181,10 +3200,16 @@ impl AppCore {
                         this.sync_pr_auto_review_to_views(cx);
                         this.notify_pr_review_toast(&owner, &repo, number, msg, false, cx);
                         this.refresh_pr_views_after_auto_review_post(
-                            &owner, &repo, number, &run_id, cx,
+                            &owner,
+                            &repo,
+                            number,
+                            &run_id,
+                            &summary_body,
+                            cx,
                         );
                     }
                     Err(err) => {
+                        this.pr_auto_review.last_post_errors.insert(key.clone(), err.clone());
                         this.sync_pr_auto_review_to_views(cx);
                         this.notify_pr_review_toast(&owner, &repo, number, err, true, cx);
                     }
@@ -3225,19 +3250,22 @@ impl AppCore {
         repo: &str,
         number: u64,
         run_id: &str,
+        submitted_summary: &str,
         cx: &mut Context<Self>,
     ) {
         let owner = owner.to_owned();
         let repo = repo.to_owned();
         let run_id = run_id.to_owned();
+        let submitted_summary = submitted_summary.to_owned();
         let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
         cx.defer(move |cx| {
             for view in views {
                 let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
                 if let Some(review) = review {
-                    let (o, r, rid) = (owner.clone(), repo.clone(), run_id.clone());
+                    let (o, r, rid, sum) =
+                        (owner.clone(), repo.clone(), run_id.clone(), submitted_summary.clone());
                     review.update(cx, |v, cx| {
-                        v.refresh_after_auto_review_post(&o, &r, number, &rid, cx);
+                        v.refresh_after_auto_review_post(&o, &r, number, &rid, &sum, cx);
                     });
                 }
             }
@@ -5691,7 +5719,9 @@ esac
                     },
                     cancel: cancel_flag.clone(),
                     seq: 1,
-                    head_oid: Some("1111111111111111111111111111111111111111".to_owned()),
+                    head_oid: Arc::new(std::sync::Mutex::new(Some(
+                        "1111111111111111111111111111111111111111".to_owned(),
+                    ))),
                 },
             );
             cx.notify();

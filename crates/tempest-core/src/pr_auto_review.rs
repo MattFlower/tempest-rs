@@ -906,7 +906,7 @@ pub fn fetch_auto_review_meta_batch(
         let query = build_auto_review_meta_query(chunk);
         let query_arg = format!("query={query}");
         let output = pr_gh(tools, &["api", "graphql", "-f", &query_arg])?;
-        if output.code != 0 && output.stdout.trim().is_empty() {
+        if output.code != 0 {
             let err = output.stderr.trim();
             return Err(if err.is_empty() {
                 "GitHub GraphQL metadata query failed.".to_owned()
@@ -916,19 +916,22 @@ pub fn fetch_auto_review_meta_batch(
         }
         let root: Value = serde_json::from_str(&output.stdout)
             .map_err(|e| format!("Invalid GitHub GraphQL metadata response: {e}"))?;
+        if let Some(errs) = root.get("errors").and_then(Value::as_array)
+            && !errs.is_empty()
+        {
+            let msg = errs
+                .iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(if msg.is_empty() {
+                "GitHub GraphQL metadata query returned errors.".to_owned()
+            } else {
+                msg
+            });
+        }
         if root.get("data").and_then(Value::as_object).is_none() {
-            let msg = root
-                .get("errors")
-                .and_then(Value::as_array)
-                .map(|errs| {
-                    errs.iter()
-                        .filter_map(|e| e.get("message").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "GitHub GraphQL metadata response had no data.".to_owned());
-            return Err(msg);
+            return Err("GitHub GraphQL metadata response had no data.".to_owned());
         }
         out.extend(parse_auto_review_meta_batch(&output.stdout, chunk, viewer_login));
     }
@@ -1559,12 +1562,13 @@ pub fn build_draft_comments_prompt(
             existing_comments.iter().take(MAX_EXISTING_COMMENTS_IN_PROMPT).enumerate()
         {
             let loc = match (&comment.path, comment.line) {
-                (Some(path), Some(line)) => format!("{path}:{line}"),
-                (Some(path), None) => path.clone(),
+                (Some(path), Some(line)) => format!("{}:{line}", sanitize_markdown_inline(path)),
+                (Some(path), None) => sanitize_markdown_inline(path),
                 _ => "PR conversation".to_owned(),
             };
+            let author = sanitize_markdown_inline(&comment.author);
             let status = if comment.is_resolved { " (resolved)" } else { "" };
-            let _ = writeln!(prompt, "## C{} — @{} at `{}`{status}", idx + 1, comment.author, loc);
+            let _ = writeln!(prompt, "## C{} — @{author} at `{loc}`{status}", idx + 1);
             prompt.push_str(&quoted_block(&truncate_chars(
                 &comment.body,
                 MAX_EXISTING_COMMENT_CHARS,
@@ -1902,11 +1906,12 @@ fn collect_agent_secrets(agent: ReviewAgentKind, context: &AgentContext<'_>) -> 
     for name in names {
         if let Ok(Some(val)) = store.get(name) {
             let trimmed = val.trim();
-            if trimmed.len() >= 6 {
+            if trimmed.len() >= 4 {
                 values.push(trimmed.to_owned());
             }
         }
     }
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     values
 }
 
@@ -1962,26 +1967,26 @@ fn find_previously_posted<'a>(
     prior_runs: &'a [AutoReviewRun],
 ) -> Option<&'a DraftReviewComment> {
     if let Some(carried) = &candidate.carried {
-        for run in prior_runs.iter().rev() {
-            if !carried.review.is_empty() && run.id != carried.review {
-                continue;
-            }
-            if let Some(prev) = run
-                .draft_comments
-                .iter()
-                .find(|c| c.posted && c.finding_id.eq_ignore_ascii_case(&carried.id))
+        if !carried.review.is_empty() {
+            // Only match the exact source review when `carried.review` is set so
+            // reused finding IDs like F1 in unrelated earlier runs can never collide.
+            if let Some(run) = prior_runs.iter().rev().find(|r| r.id == carried.review)
+                && let Some(prev) = run
+                    .draft_comments
+                    .iter()
+                    .find(|c| c.posted && c.finding_id.eq_ignore_ascii_case(&carried.id))
             {
                 return Some(prev);
             }
-        }
-        // Fallback across any prior run if carried.review was empty.
-        for run in prior_runs.iter().rev() {
-            if let Some(prev) = run
-                .draft_comments
-                .iter()
-                .find(|c| c.posted && c.finding_id.eq_ignore_ascii_case(&carried.id))
-            {
-                return Some(prev);
+        } else {
+            for run in prior_runs.iter().rev() {
+                if let Some(prev) = run
+                    .draft_comments
+                    .iter()
+                    .find(|c| c.posted && c.finding_id.eq_ignore_ascii_case(&carried.id))
+                {
+                    return Some(prev);
+                }
             }
         }
     }
@@ -2021,6 +2026,62 @@ pub fn reconcile_posted_comments(run: &mut AutoReviewRun, prior_runs: &[AutoRevi
             comment.selected = false;
             comment.body = prev.body.clone();
             comment.existing_reference = prev.existing_reference.clone();
+        }
+    }
+}
+
+/// Propagate newly posted comments from `runs[posted_idx]` to BOTH earlier runs
+/// (reverse carried-ID or same-file/line/title match) and later runs so switching
+/// back to an older run can never double-post a finding already posted from a newer run.
+pub fn propagate_posted_across_runs(runs: &mut [AutoReviewRun], posted_idx: usize) {
+    let Some(posted_run) = runs.get(posted_idx).cloned() else {
+        return;
+    };
+    // Propagate forward to newer runs.
+    for later in runs.iter_mut().skip(posted_idx + 1) {
+        reconcile_posted_comments(later, std::slice::from_ref(&posted_run));
+        later.summary = default_summary_for_selected(&later.draft_comments);
+    }
+    // Propagate backward to earlier runs (reverse carried link or file+line+title).
+    let posted_comments: Vec<&DraftReviewComment> =
+        posted_run.draft_comments.iter().filter(|c| c.posted).collect();
+    if posted_comments.is_empty() {
+        return;
+    }
+    for earlier in runs.iter_mut().take(posted_idx) {
+        let mut changed = false;
+        for c in &mut earlier.draft_comments {
+            if c.posted {
+                continue;
+            }
+            let c_title = normalized_finding_title(&c.title);
+            let matched = posted_comments.iter().find(|p| {
+                if let Some(carried) = &p.carried
+                    && (carried.review.is_empty() || carried.review == earlier.id)
+                    && carried.id.eq_ignore_ascii_case(&c.finding_id)
+                {
+                    return true;
+                }
+                if p.file != c.file {
+                    return false;
+                }
+                let close_line = match (p.line, c.line) {
+                    (a, b) if a > 0 && b > 0 => a.abs_diff(b) <= 3,
+                    (0, 0) => true,
+                    _ => false,
+                };
+                let p_title = normalized_finding_title(&p.title);
+                close_line && !c_title.is_empty() && c_title == p_title
+            });
+            if let Some(p) = matched {
+                c.posted = true;
+                c.selected = false;
+                c.body = p.body.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            earlier.summary = default_summary_for_selected(&earlier.draft_comments);
         }
     }
 }
@@ -2120,8 +2181,9 @@ pub fn draft_pr_comments(
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Err(CANCELLED_ERROR.to_owned());
                     }
+                    let safe_err = redact_secrets(&err, &secret_values);
                     warnings.push(format!(
-                        "Warning: comment drafting agent failed ({err}); comments fell back to raw findings and may miss top-level reviewer references."
+                        "Warning: comment drafting agent failed ({safe_err}); comments fell back to raw findings and may miss top-level reviewer references."
                     ));
                     None
                 }
@@ -2356,6 +2418,7 @@ pub fn run_pr_auto_review(
     run_number: u32,
     auto_config: &PrAutoReviewConfig,
     cancel: Arc<AtomicBool>,
+    on_head: &(dyn Fn(&str) + Send + Sync),
     on_stage: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<AutoReviewRun, String> {
     let started = Instant::now();
@@ -2366,6 +2429,9 @@ pub fn run_pr_auto_review(
     check_cancel()?;
     on_stage("Fetching PR details");
     let detail = fetch_bare_detail(tools, owner, repo, number)?;
+    if !detail.head_ref_oid.is_empty() {
+        on_head(&detail.head_ref_oid);
+    }
     check_cancel()?;
 
     let viewer_login = detail
@@ -2414,9 +2480,8 @@ pub fn run_pr_auto_review(
     )?;
     check_cancel()?;
 
-    // F33: Re-verify eligibility right after checkout (before starting review agents)
-    // in case the PR became draft, CI restarted, or another reviewer requested changes
-    // while cloning/fetching.
+    // F33 & F7: Re-verify eligibility (including timeline cooldown from any new
+    // ready-for-review / assignment event) right after checkout before starting agents.
     if trigger == AutoReviewTrigger::Automatic {
         on_stage("Verifying PR eligibility");
         let fresh_detail = fetch_bare_detail(tools, owner, repo, number)?;
@@ -2428,6 +2493,22 @@ pub fn run_pr_auto_review(
             Some(&checkout.head_oid),
             auto_config,
         )?;
+        let pr_ref = [(owner.to_owned(), repo.to_owned(), number)];
+        if let Ok(fresh_metas) =
+            fetch_auto_review_meta_batch(tools, &pr_ref, viewer_login.as_deref())
+            && let Some(fresh_meta) = fresh_metas.get(&pr_key(owner, repo, number))
+        {
+            let cooldown_ms = auto_config.effective_cooldown_ms();
+            if let Some(anchor_ms) = fresh_meta.cooldown_anchor_ms(Some(0)) {
+                let elapsed = now_ms().saturating_sub(anchor_ms);
+                if elapsed < cooldown_ms {
+                    return Err(
+                        "Skipped: pull request was recently updated or reassigned (waiting for cooldown)."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
     }
 
     let pr_request_text = build_pr_request_context(&detail);
@@ -2553,6 +2634,21 @@ fn sanitize_markdown_inline(text: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Escape Markdown formatting/link syntax in addition to flattening control
+/// characters so an untrusted finding title cannot break out of a bold heading
+/// or inject clickable links into a GitHub review body.
+fn sanitize_markdown_heading_text(text: &str) -> String {
+    let flat = sanitize_markdown_inline(text);
+    let mut out = String::with_capacity(flat.len());
+    for ch in flat.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '~') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Build an atomic GitHub review submission payload from all selected, unposted
 /// findings in `run`. Comments anchored to a commentable line in `diff_files`
 /// (or pre-computed anchor when `diff_files` is empty) go into `inline_comments`;
@@ -2597,7 +2693,7 @@ pub fn build_post_payload(
             });
         } else {
             let safe_file = sanitize_markdown_inline(&comment.file);
-            let safe_title = sanitize_markdown_inline(&comment.title);
+            let safe_title = sanitize_markdown_heading_text(&comment.title);
             let loc =
                 if comment.line > 0 { format!("{safe_file}:{}", comment.line) } else { safe_file };
             summary_sections.push(format!("**`{loc}` — {safe_title}**\n\n{body_text}"));

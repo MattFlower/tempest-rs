@@ -1103,7 +1103,6 @@ impl PrReviewView {
         self.overview_scroll.set_offset(point(px(0.), px(0.)));
         self.guide_scroll.set_offset(point(px(0.), px(0.)));
         self.auto_review.scroll.set_offset(point(px(0.), px(0.)));
-        self.auto_review.editing_comment = None;
         self.orphaned_scroll.set_offset(point(px(0.), px(0.)));
         self.diff_list.reset(0);
         self.page = Page::Overview;
@@ -1173,7 +1172,6 @@ impl PrReviewView {
         self.threads_request += 1;
         self.familiarity_request += 1;
         self.review_state = None;
-        self.auto_review.editing_comment = None;
         self.ai.stale();
         self.workbench.reset();
     }
@@ -7156,22 +7154,25 @@ impl PrReviewView {
         snapshot: PrAutoReviewSnapshot,
         cx: &mut Context<Self>,
     ) {
-        // F14: If the user has an open inline editor on the selected PR's current
-        // run and a newer run arrives, keep the edited run pinned until they save
-        // or cancel so the editor neither disappears nor blocks posting on another run.
-        if let Some((owner, repo, number)) = &self.selected
-            && let Some((edit_run_id, _, _)) = &self.auto_review.editing_comment
-        {
-            let key = auto_review_pr_key(owner, repo, *number);
+        // F14: If the user has an open inline editor on a PR's current run and a
+        // newer run arrives, keep the edited run pinned until they save or cancel.
+        let mut stale_keys = Vec::new();
+        for (key, (edit_run_id, _, _)) in &self.auto_review.editing_comment {
             if snapshot
                 .records
-                .get(&key)
+                .get(key)
                 .is_some_and(|rec| rec.runs.iter().any(|r| &r.id == edit_run_id))
             {
-                self.auto_review.selected_run.entry(key).or_insert_with(|| edit_run_id.clone());
+                self.auto_review
+                    .selected_run
+                    .entry(key.clone())
+                    .or_insert_with(|| edit_run_id.clone());
             } else {
-                self.auto_review.editing_comment = None;
+                stale_keys.push(key.clone());
             }
+        }
+        for key in stale_keys {
+            self.auto_review.editing_comment.remove(&key);
         }
         self.auto_review.snapshot = snapshot;
         self.sync_auto_review_summary_if_needed(cx);
@@ -7199,28 +7200,43 @@ impl PrReviewView {
     }
 
     /// Reload PR detail and review threads if the posted PR is currently selected,
-    /// and consume/clear the posted run's summary draft so subsequent partial posts
-    /// do not resubmit the earlier summary.
+    /// and clear the posted run's summary draft ONLY if it still matches what was
+    /// submitted (preserving any newer edits typed while GitHub was responding or
+    /// in another window).
     pub fn refresh_after_auto_review_post(
         &mut self,
         owner: &str,
         repo: &str,
         number: u64,
         run_id: &str,
+        submitted_summary: &str,
         cx: &mut Context<Self>,
     ) {
         let key = auto_review_pr_key(owner, repo, number);
         let target = (key, run_id.to_owned());
-        self.auto_review.summary_drafts.insert(target.clone(), String::new());
-        self.auto_review.summary_auto_text.insert(target.clone(), String::new());
         if self.auto_review.summary_synced_for.as_ref() == Some(&target) {
-            let window = self.window;
-            let summary_input = self.auto_review.summary_input.clone();
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| {
-                    summary_input.update(cx, |input, cx| input.set_value("", window, cx));
+            let current = self.auto_review.summary_input.read(cx).value().to_string();
+            if current == submitted_summary {
+                self.auto_review.summary_drafts.insert(target.clone(), String::new());
+                self.auto_review.summary_auto_text.insert(target, String::new());
+                let window = self.window;
+                let summary_input = self.auto_review.summary_input.clone();
+                let expected = submitted_summary.to_owned();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        summary_input.update(cx, |input, cx| {
+                            if input.value() == expected {
+                                input.set_value("", window, cx);
+                            }
+                        });
+                    });
                 });
-            });
+            }
+        } else if self.auto_review.summary_drafts.get(&target).map(String::as_str)
+            == Some(submitted_summary)
+        {
+            self.auto_review.summary_drafts.insert(target.clone(), String::new());
+            self.auto_review.summary_auto_text.insert(target, String::new());
         }
         if let Some((o, r, n)) = &self.selected
             && o.eq_ignore_ascii_case(owner)
@@ -7446,6 +7462,7 @@ impl PrReviewView {
         let record = self.auto_review.snapshot.records.get(&key);
         let running = self.auto_review.snapshot.in_progress.get(&key);
         let last_error = self.auto_review.snapshot.last_errors.get(&key);
+        let last_post_error = self.auto_review.snapshot.last_post_errors.get(&key);
         let is_posting = self.auto_review.snapshot.posting.contains(&key);
         let active_run = self.active_auto_review_run(&key);
         let has_prior_runs = record.is_some_and(|r| !r.runs.is_empty());
@@ -7453,14 +7470,22 @@ impl PrReviewView {
         let (owner, repo, number) = (detail.owner.clone(), detail.repo.clone(), detail.number);
 
         // Evaluate live config, policy, draft, max-runs, and PR state on every render
-        // so changes take effect immediately rather than showing stale cached Eligible.
+        // so changes take effect immediately, reusing the scheduler's observed head
+        // timestamp so unrelated PR comments do not show a false cooldown reset.
         let meta = AutoReviewPrMeta::from_detail(detail, detail.viewer_login.as_deref());
+        let observed_head_at_ms = self
+            .auto_review
+            .snapshot
+            .head_seen_at
+            .get(&key)
+            .filter(|(oid, ts)| *ts > 0 && oid.eq_ignore_ascii_case(&detail.head_ref_oid))
+            .map(|(_, ts)| *ts);
         let live_eligibility = evaluate_eligibility(
             &self.auto_review.snapshot.config,
             &meta,
             record,
             running.is_some(),
-            None,
+            observed_head_at_ms,
             detail.viewer_login.as_deref(),
             now_ms(),
         );
@@ -7670,6 +7695,20 @@ impl PrReviewView {
             );
         }
 
+        if let Some(post_error) = last_post_error {
+            body = body.child(
+                div()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme::red().opacity(0.12))
+                    .border_1()
+                    .border_color(theme::red().opacity(0.35))
+                    .text_size(px(12.))
+                    .text_color(theme::red())
+                    .child(format!("Last review submission failed: {post_error}")),
+            );
+        }
+
         // Run switcher when multiple runs exist for this PR.
         if let Some(rec) = record
             && rec.runs.len() > 1
@@ -7700,7 +7739,7 @@ impl PrReviewView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // F13: Do not silently discard an open inline comment edit on run switch.
-                        if this.auto_review.editing_comment.is_some() {
+                        if this.auto_review.editing_comment.contains_key(&pr_k) {
                             this.show_toast(
                                 "Save or cancel your open comment edit before switching runs.",
                                 true,
@@ -8141,10 +8180,11 @@ impl PrReviewView {
         is_posting: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let pr_key = auto_review_pr_key(&detail.owner, &detail.repo, detail.number);
         let is_editing = self
             .auto_review
             .editing_comment
-            .as_ref()
+            .get(&pr_key)
             .is_some_and(|(r, f, _)| r == &run.id && f == &item.finding_id);
         let sev_color = match item.severity {
             Severity::Blocker => theme::red(),
@@ -8256,7 +8296,8 @@ impl PrReviewView {
                     .child(format!("· {placement}")),
             )
             .when(!item.posted && !is_editing && !is_posting, |row| {
-                let another_edit_open = self.auto_review.editing_comment.is_some();
+                let another_edit_open = self.auto_review.editing_comment.contains_key(&pr_key);
+                let pr_key_for_edit = pr_key.clone();
                 row.child(
                     Button::new(SharedString::from(format!(
                         "auto-review-edit-{}",
@@ -8273,7 +8314,7 @@ impl PrReviewView {
                         "Edit this comment before posting"
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.auto_review.editing_comment.is_some() {
+                        if this.auto_review.editing_comment.contains_key(&pr_key_for_edit) {
                             return;
                         }
                         let initial = body_for_edit.clone();
@@ -8283,8 +8324,10 @@ impl PrReviewView {
                             state
                         });
                         textarea.update(cx, |t, cx| t.focus(window, cx));
-                        this.auto_review.editing_comment =
-                            Some((run_id_for_edit.clone(), finding_id_for_edit.clone(), textarea));
+                        this.auto_review.editing_comment.insert(
+                            pr_key_for_edit.clone(),
+                            (run_id_for_edit.clone(), finding_id_for_edit.clone(), textarea),
+                        );
                         cx.notify();
                     })),
                 )
@@ -8365,9 +8408,11 @@ impl PrReviewView {
         // Comment body (preview or inline editor).
         if is_editing
             && let Some((edit_run_id, edit_finding_id, textarea)) =
-                self.auto_review.editing_comment.as_ref()
+                self.auto_review.editing_comment.get(&pr_key)
         {
             let (o, r, n) = (detail.owner.clone(), detail.repo.clone(), detail.number);
+            let cancel_key = pr_key.clone();
+            let save_key = pr_key.clone();
             let save_run_id = edit_run_id.clone();
             let save_finding_id = edit_finding_id.clone();
             let save_textarea = textarea.clone();
@@ -8395,8 +8440,8 @@ impl PrReviewView {
                             .xsmall()
                             .label("Cancel")
                             .on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.auto_review.editing_comment = None;
+                                move |this, _, _, cx| {
+                                    this.auto_review.editing_comment.remove(&cancel_key);
                                     cx.notify();
                                 },
                             )),
@@ -8416,7 +8461,7 @@ impl PrReviewView {
                                     if updated.trim().is_empty() {
                                         return;
                                     }
-                                    this.auto_review.editing_comment = None;
+                                    this.auto_review.editing_comment.remove(&save_key);
                                     cx.emit(PrReviewEvent::UpdateAutoReviewCommentBody {
                                         owner: o.clone(),
                                         repo: r.clone(),
@@ -8460,11 +8505,12 @@ impl PrReviewView {
                 c.selected && !c.posted && !c.body.trim().is_empty() && c.commentable_line.is_none()
             })
             .count();
+        let pr_key = auto_review_pr_key(&detail.owner, &detail.repo, detail.number);
         let selected_total = selected_inline + selected_summary;
         let has_open_edit = self
             .auto_review
             .editing_comment
-            .as_ref()
+            .get(&pr_key)
             .is_some_and(|(edit_run_id, _, _)| edit_run_id == &run.id);
 
         let count_text = if selected_total == 0 {

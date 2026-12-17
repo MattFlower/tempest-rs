@@ -13,6 +13,17 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.50.0] - 2026-12-17
+
+### Changed
+
+- **Change Review now picks Codex's model itself.** Codex reviews with GPT-6.2
+  Astra at medium effort, whatever model you have set in
+  `~/.codex/config.toml`, the same way Claude's model and effort are already
+  chosen for each step. A new Codex default no longer changes your reviews
+  before it has been measured.
+- **Reviewing a change again after fixing it now looks only at the fix.** A second `tempest review` (or Review Changes, or an agent's second review) used to be a whole new review: it raised fresh small findings all over the change. Now, when the worktree has an earlier review of the same change, reviewers look for new findings only in what was edited since, and each finding the earlier review put under Fix or Ask first comes back with an answer: resolved, still present, or could not be told. A finding in a file that was not edited is carried forward as it was. A new finding that turns out to be true of the code as it was last reviewed, not of the fix, is counted as not shown. The report says what the round did: the lines the fix added and removed, how many earlier findings are resolved and still open, and how many new ones there are. With nothing edited since the last review, no reviewer runs. The whole change is reviewed again, and the report says why, after a rebase or an amended commit, or when asked with `tempest review --full`.
+
 ## [0.49.0] - 2026-12-15
 
 ### Added

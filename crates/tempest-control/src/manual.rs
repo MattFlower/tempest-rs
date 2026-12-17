@@ -34,7 +34,7 @@ Usage:
   tempest arch move [--worktree <path>] <from> <to> [--dry-run]
 
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
-      [--agent <claude|codex|antigravity>]... [--all] [--json]
+      [--agent <claude|codex|antigravity>]... [--full] [--all] [--json]
   tempest review show <review-id> [--all] [--json]
   tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]
   tempest review stats [--unredacted] [--json]
@@ -183,11 +183,12 @@ targets your current worktree and attaches your agent ID automatically.
 - `tempest arch ratchet --freeze` records current exceptions. `--tighten` removes resolved exceptions. Check for unused allowances with `arch check --require-tight`.
 - `tempest arch move <from> <to> --dry-run` lists the files a source-file move would change. Omit `--dry-run` to move the file and rewrite imports. Paths are relative to the worktree.
 
-- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--all] [--json]`
+- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--full] [--all] [--json]`
   - Reviews everything the worktree has changed since it left trunk (or `--base`), committed or not. Two reviewers that have not seen your conversation look for defects independently; it takes a few minutes and blocks until done.
   - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.
   - After the reviewers, a checker reads the code for each finding: does it hold, did this change cause it, and does anything written (a comment, a test, the docs, the request) say the behaviour is meant. **Fix**: it holds, this change caused it and nothing says it is meant. Fix these, and only what each describes. **Ask first**: it holds and this change caused it, but something written says it is meant, or it is a defect only under one reading of the request, or the code that is wrong is older than the change, which only adds a new way to reach it, or the rules had withheld it as not the change's and the check says it is; the quotation is shown where there is one. Change nothing for these: tell the user and let them decide. Anything minor, pre-existing, not part of the change or not confirmed is counted and not shown: leave it alone unless the user asks.
   - "No findings" is a normal result. Do not re-run a review to look for more.
+  - **After fixing, the next review is a re-review.** When the worktree has an earlier review of the same change, the reviewers look for new findings only in what was edited since, and the checker says of each earlier finding under Fix or Ask first whether it is resolved or still present (one whose file was not edited is carried forward as it was, unasked). The report says what the round did: lines the fix added and removed, earlier findings resolved and still open, new findings. A resolved finding needs nothing further. The whole change is reviewed instead, and the report says why, when there is no earlier review, after a rebase or an amended commit, or with `--full`. Use `--full` only when the user asks: a whole review after fixing raises new small findings all over the change.
   - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity only when named). Refused on SSH host folders.
   - Run a review when the user asks for one (including `/tempest:change-review` in Claude Code, Antigravity, and Pi, or `tempest:change-review` in Codex), or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` (and MCP prompt `change-review`) run the same review without blocking for all of it.
 - `tempest review show <review-id> [--all] [--json]`

@@ -267,6 +267,21 @@ pub fn assess(
     }
 }
 
+/// In a re-review, where `assess` was given the edit since the earlier
+/// review as the change: a finding not tied to that edit is withheld as
+/// outside it, whatever else is true of it. The earlier review covered
+/// those lines, and a second opinion on them is how a change grows; so it
+/// is not offered as a follow-up either.
+pub fn outside_fix(assessed: &mut Assessed) {
+    if !assessed.in_change {
+        assessed.on_written_line = false;
+        assessed.withheld = Some((
+            WithheldAs::OutsideFix,
+            "not tied to a line written since the last review, which covered the rest".to_owned(),
+        ));
+    }
+}
+
 fn words(finding: &RawFinding) -> HashSet<String> {
     format!("{} {}", finding.title, finding.failure_scenario)
         .split(|c: char| !c.is_alphanumeric())
@@ -389,10 +404,11 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
         why,
         withheld_as,
         check: None,
+        carried: None,
     }
 }
 
-fn in_order(findings: &mut [Finding]) {
+pub(super) fn in_order(findings: &mut [Finding]) {
     findings.sort_by(|x, y| {
         // Within a tier: of what the user decides, what would be serious to leave,
         // then what both reviewers found, then the more severe, then what

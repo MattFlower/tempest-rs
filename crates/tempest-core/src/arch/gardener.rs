@@ -130,6 +130,7 @@ fn review(
             request: Some(request),
             reviewers: vec![ReviewAgentKind::Claude, ReviewAgentKind::Codex],
             invoked_by: Some("gardener"),
+            full: true,
             ..Default::default()
         },
     )?;

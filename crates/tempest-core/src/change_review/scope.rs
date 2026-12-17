@@ -32,6 +32,10 @@ pub struct ChangeScope {
     pub untracked: Vec<String>,
     /// The repository's written rules at `base`: file name and text.
     pub rules: Vec<(String, String)>,
+    /// For the part of a change edited since an earlier review
+    /// ([`ChangeScope::since`]): the tree that review was of. The diff, the
+    /// files and the lines are then that edit's alone.
+    pub since: Option<String>,
     lines: BTreeMap<String, Touched>,
 }
 
@@ -135,6 +139,44 @@ pub(super) fn repo_root(worktree: &Path, git_binary: &Path) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+/// The files git tracks in `worktree` as they are on disk now, as a tree in
+/// the repository: what a review is of, uncommitted work included, which a
+/// commit id alone does not name. Made with an index of its own, so neither
+/// the user's index nor any branch is touched; the tree is not referred to
+/// by anything, so git may prune it in time (two weeks, as git is set up).
+pub(super) fn reviewed_tree(worktree: &Path, git_binary: &Path) -> Option<String> {
+    let index =
+        git(worktree, git_binary, &["rev-parse", "--path-format=absolute", "--git-path", "index"])
+            .ok()?;
+    let scratch = tempfile::NamedTempFile::new().ok()?;
+    std::fs::copy(index.trim_end_matches(['\r', '\n']), scratch.path()).ok()?;
+    let mut env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    env.insert("GIT_INDEX_FILE".to_owned(), scratch.path().to_string_lossy().into_owned());
+    let run = |args: &[&str]| {
+        let command: Vec<String> = std::iter::once(git_binary.to_string_lossy().into_owned())
+            .chain(args.iter().map(|a| (*a).to_owned()))
+            .collect();
+        run_with_timeout(&command, Some(&env), Some(worktree), None, GIT_TIMEOUT)
+            .filter(|ran| !ran.timed_out && ran.exit_code == Some(0))
+            .map(|ran| ran.stdout)
+    };
+    run(&["add", "-u", "--", "."])?;
+    let tree = run(&["write-tree"])?.trim().to_owned();
+    (!tree.is_empty()).then_some(tree)
+}
+
+/// Whether `tree` is still in the repository.
+pub(super) fn has_tree(worktree: &Path, git_binary: &Path, tree: &str) -> bool {
+    git(worktree, git_binary, &["cat-file", "-e", &format!("{tree}^{{tree}}")]).is_ok()
+}
+
+/// Whether `commit` is `HEAD` or one of the commits it was built on.
+pub(super) fn in_history(worktree: &Path, git_binary: &Path, commit: &str) -> bool {
+    git(worktree, git_binary, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok()
+}
+
 impl ChangeScope {
     /// Read the change in `worktree` against `base` (trunk when `None`):
     /// everything since the two parted, committed or not.
@@ -213,8 +255,39 @@ impl ChangeScope {
             files,
             untracked,
             rules,
+            since: None,
             lines,
         })
+    }
+
+    /// The part of this change that was edited since `tree` (a review's
+    /// [`reviewed_tree`]): the same change, with the diff, the files and the
+    /// lines of that edit alone. It may be empty.
+    pub fn since(&self, git_binary: &Path, tree: &str) -> Result<ChangeScope, String> {
+        let diff_text = git(
+            &self.worktree,
+            git_binary,
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-M",
+                tree,
+            ],
+        )?;
+        let files = parse_unified_diff_raw(&diff_text);
+        let lines = files.iter().map(|file| (file.path.clone(), touched(file))).collect();
+        Ok(ChangeScope { diff_text, files, lines, since: Some(tree.to_owned()), ..self.clone() })
+    }
+
+    /// Whether the change has `path` among its files, under that name or as
+    /// the name of one it renamed.
+    pub fn has_file(&self, path: &str) -> bool {
+        self.lines.contains_key(path)
+            || self.files.iter().any(|file| file.old_path.as_deref() == Some(path))
     }
 
     /// Whether `path` (as [`relative_path`] gives it) at `line` is part

@@ -47,6 +47,7 @@ pub(super) fn finding(violation: Violation, id: String) -> Finding {
         why: "The dependency graph violates the architecture ratchet.".into(),
         withheld_as: None,
         check: None,
+        carried: None,
     }
 }
 

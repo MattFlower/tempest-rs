@@ -2101,6 +2101,8 @@ mod tests {
             checker: None,
             request: None,
             invoked_by: Some("mcp".to_owned()),
+            reviewed_tree: None,
+            round: None,
             findings: vec![tempest_core::change_review::Finding {
                 architecture: false,
                 id: "F1".to_owned(),
@@ -2123,6 +2125,7 @@ mod tests {
                 why: String::new(),
                 withheld_as: None,
                 check: None,
+                carried: None,
             }],
             notes: Vec::new(),
         };

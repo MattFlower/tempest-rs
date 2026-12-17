@@ -41,6 +41,7 @@ impl Agents {
             self.readings(name, &json!({ "findings": [] }));
             self.harms(name, &json!({ "findings": [] }));
             self.focused(name, &json!({ "findings": [] }));
+            self.standings(name, &json!({ "findings": [] }));
         }
         let script = format!(
             "#!/bin/sh\n\
@@ -50,6 +51,7 @@ impl Agents {
              'You are doing one focused pass'*) printf '%s' \"$prompt\" > '{root}/{name}.focused-prompt'; cat '{root}/{name}.focused' ;;\n\
              'You are deciding which review findings'*) printf '%s' \"$prompt\" >> '{root}/{name}.check-prompt'; if [ -f '{root}/{name}.check-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.check-when')\"; then cat '{root}/{name}.check-other'; else cat '{root}/{name}.check'; fi ;;\n\
              'You are helping order'*) cat '{root}/{name}.harm' ;;\n\
+             'You are checking whether an edit'*) printf '%s' \"$prompt\" >> '{root}/{name}.standing-prompt'; cat '{root}/{name}.standing' ;;\n\
              'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; if [ -f '{root}/{name}.reading-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.reading-when')\"; then cat '{root}/{name}.reading-other'; else cat '{root}/{name}.reading'; fi ;;\n\
              *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
              esac\n\
@@ -80,6 +82,12 @@ impl Agents {
         std::fs::write(format!("{root}/{name}.reading-other"), reply.to_string()).unwrap();
     }
 
+    /// What `name` answers when it is asked how an earlier review's findings stand.
+    fn standings(&self, name: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.standing"), reply.to_string()).unwrap();
+    }
+
     /// What `name` answers when it is asked for the focused pass.
     fn focused(&self, name: &str, reply: &Value) {
         let root = self.dir.path().display();
@@ -102,7 +110,17 @@ impl Agents {
         std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
     }
 
+    /// A review of the whole change, whatever was reviewed before.
     fn review(&self, worktree: &Path, request: &ReviewRequest<'_>) -> Result<ReviewReport, String> {
+        self.review_again(worktree, &ReviewRequest { full: true, ..request.clone() })
+    }
+
+    /// A review as it is asked for: a re-review where one has gone before.
+    fn review_again(
+        &self,
+        worktree: &Path,
+        request: &ReviewRequest<'_>,
+    ) -> Result<ReviewReport, String> {
         let context = AgentContext {
             config: &self.config,
             resolver: &self.resolver,
@@ -761,6 +779,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
         why: String::new(),
         withheld_as: Some(WithheldAs::OutOfScope),
         check: None,
+        carried: None,
     };
     let ask_policy = Finding {
         architecture: false,
@@ -792,6 +811,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
             quote_found: true,
             ..Default::default()
         }),
+        carried: None,
     };
     snap.files.remove("policy.md");
     snapshot::augment_snapshot_for_findings(repo.path(), &[withheld_env, ask_policy], &mut snap);
@@ -844,6 +864,8 @@ fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff(
         checker: None,
         request: None,
         invoked_by: None,
+        reviewed_tree: None,
+        round: None,
         findings: Vec::new(),
         notes: Vec::new(),
     };
@@ -1232,4 +1254,323 @@ fn when_the_check_of_what_may_be_a_follow_up_does_not_finish_the_report_says_so(
     agents.checks_when("claude", "Old bug", &json!({ "findings": [] }));
     let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
     assert!(report.notes.iter().all(|note| !note.contains("follow-ups")));
+}
+
+/// The fix an agent makes after a first review of [`repository`]: line 20
+/// rewritten and a line added at the end, left uncommitted.
+fn edit_after_review(repo: &Path) {
+    let path = repo.join("src/lib.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("line twenty\n", "line 20 (twenty)\n") + "line 41\n")
+        .unwrap();
+}
+
+#[test]
+fn a_review_after_fixing_looks_only_at_the_fix_and_answers_for_the_first() {
+    let agents = Agents::new();
+    let in_new = json!({
+        "title": "New is empty", "file": "src/new.rs", "line": 1,
+        "caused_by_file": "src/new.rs", "caused_by_line": 1,
+        "failure_scenario": "A caller of new gets nothing.",
+        "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+        "evidence": "fn new() {}", "rule": "", "security": false
+    });
+    let first = review(json!([
+        finding("Crash on empty", 3, "crash", "normal_use"),
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+        in_new,
+        finding("Old bug", 35, "data_loss", "normal_use"),
+    ]));
+    let all_paired = json!({ "pairs": [
+        { "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" },
+        { "a": "A3", "b": "B3" }, { "a": "A4", "b": "B4" },
+    ] });
+    agents.install("claude", &first, &all_paired, 0);
+    let holds = |key: &str, cause: &str| json!({ "key": key, "holds": "yes", "cause": cause, "intent": "none" });
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            holds("F1", "change"), holds("F2", "change"),
+            { "key": "F3", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request" },
+            holds("F4", "before"),
+        ] }),
+    );
+    let repo = repository();
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let one = agents.review_again(repo.path(), &request).unwrap();
+    let placed = |report: &ReviewReport| -> Vec<(String, Tier)> {
+        report.findings.iter().map(|f| (f.title.clone(), f.tier)).collect()
+    };
+    let named = |pairs: &[(&str, Tier)]| -> Vec<(String, Tier)> {
+        pairs.iter().map(|(title, tier)| ((*title).to_owned(), *tier)).collect()
+    };
+    assert_eq!(
+        placed(&one),
+        named(&[
+            ("Crash on empty", Tier::Fix),
+            ("Number lost", Tier::Fix),
+            ("New is empty", Tier::Ask),
+            ("Old bug", Tier::FollowUp),
+        ])
+    );
+    // The first review is of the whole change, says so, and records what it
+    // was of: the uncommitted edit is in no commit.
+    let round = one.round.clone().unwrap();
+    assert_eq!((round.number, round.new_findings, round.is_rereview()), (1, 3, false));
+    assert!(round.full_because.unwrap().contains("not been reviewed before"));
+    let tree = one.reviewed_tree.clone().unwrap();
+    let show = std::process::Command::new("git")
+        .args(["show", &format!("{tree}:src/lib.rs")])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&show.stdout).contains("line three\n"));
+    // Nothing of the user's was touched to record it.
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), " M src/lib.rs\n?? scratch.txt\n");
+
+    edit_after_review(repo.path());
+    // The reviewers now find one thing in the fix, and two things in what
+    // the first review already covered.
+    let second = review(json!([
+        {
+            "title": "The fix dropped the word", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "A reader of words gets digits again.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line 20 (twenty)", "rule": "", "security": false
+        },
+        finding("Line three is wrong too", 3, "data_loss", "normal_use"),
+        finding("Another old bug", 30, "data_loss", "normal_use"),
+    ]));
+    agents.install("claude", &second, &all_paired, 0);
+    agents.checks("claude", &json!({ "findings": [holds("F1", "change"), holds("F2", "change"), holds("F3", "change")] }));
+    agents.standings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "standing": "still_present", "why": "An empty file still crashes." },
+            { "key": "F2", "standing": "resolved", "quote": "line 20 (twenty)",
+              "source": "src/lib.rs:20", "why": "The number is back." },
+            // Nobody asked about this one: its file was not edited.
+            { "key": "F3", "standing": "resolved", "quote": "fn new() {}", "source": "src/new.rs:1" },
+        ] }),
+    );
+    std::fs::remove_file(agents.dir.path().join("claude.prompt")).unwrap();
+    // Asked for the same way, with no request: it is the same change.
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(two.request.as_deref(), Some("Spell out the numbers."));
+    assert_eq!(
+        placed(&two),
+        named(&[
+            ("Crash on empty", Tier::Fix),
+            ("The fix dropped the word", Tier::Fix),
+            ("New is empty", Tier::Ask),
+            ("Old bug", Tier::FollowUp),
+            ("Line three is wrong too", Tier::Withheld),
+            ("Another old bug", Tier::Withheld),
+            ("Number lost", Tier::Withheld),
+        ])
+    );
+    let standing = |report: &ReviewReport, title: &str| {
+        let found = report.findings.iter().find(|f| f.title == title).unwrap();
+        found.carried.as_ref().map(|carried| (carried.standing, carried.id.clone()))
+    };
+    assert_eq!(standing(&two, "Crash on empty"), Some((Standing::StillPresent, "F1".to_owned())));
+    assert_eq!(standing(&two, "Number lost"), Some((Standing::Resolved, "F2".to_owned())));
+    // Not asked about, so not resolved on anyone's word; and it keeps what
+    // the first check quoted.
+    assert_eq!(standing(&two, "New is empty"), Some((Standing::Unchanged, "F3".to_owned())));
+    assert_eq!(two.findings[2].check.as_ref().unwrap().quote, "Spell out the numbers.");
+    assert_eq!(standing(&two, "Old bug"), Some((Standing::Unchanged, "F4".to_owned())));
+    assert_eq!(standing(&two, "The fix dropped the word"), None);
+    assert_eq!(two.withheld_counts(), [(WithheldAs::Resolved, 1), (WithheldAs::OutsideFix, 2)]);
+    // What the round did: the growth of the change, in numbers.
+    assert_eq!(
+        two.round,
+        Some(Round {
+            number: 2,
+            full_because: None,
+            previous: Some(one.id.clone()),
+            fix_files: 1,
+            fix_additions: 2,
+            fix_deletions: 1,
+            resolved: 1,
+            still_open: 2,
+            new_findings: 1,
+        })
+    );
+    // The whole change is still what the report is of.
+    assert_eq!((two.files_changed, two.base.as_str()), (3, one.base.as_str()));
+
+    // Reviewers were shown the edit alone, and told what is already known.
+    let asked = agents.read("claude.prompt");
+    assert!(asked.starts_with("You are an adversarial code reviewer."));
+    assert!(asked.contains("# A re-review: only what was edited since the last review"), "{asked}");
+    assert!(asked.contains("   20 +line 20 (twenty)\n") && asked.contains("      -line twenty\n"));
+    assert!(!asked.contains("line three") && !asked.contains("fn new()"), "{asked}");
+    assert!(asked.contains("> - Crash on empty (src/lib.rs:3)\n"), "{asked}");
+    assert!(asked.contains(&format!("`git diff {}`", &tree[..12])), "{asked}");
+    assert!(asked.contains("> Spell out the numbers."));
+    // The checker was asked how the earlier findings stand only where the
+    // edit touched their file.
+    let stood = agents.read("claude.standing-prompt");
+    assert!(stood.contains("Crash on empty") && stood.contains("Number lost"), "{stood}");
+    assert!(!stood.contains("New is empty") && !stood.contains("Old bug"), "{stood}");
+    assert!(stood.contains("because the lines it names have changed"));
+    // Of the new findings only the one in the fix was checked: what is
+    // outside it is not offered as a follow-up either.
+    let checked = agents.read("claude.check-prompt");
+    assert!(checked.contains("The fix dropped the word"));
+    assert!(!checked.contains("Line three is wrong too") && !checked.contains("Another old bug"));
+
+    let text = page::report_markdown(&two);
+    assert!(text.contains(&format!("Re-review (round 2) of what was edited since review {}: 1 file, +2 -1. Of that review's findings, 1 resolved and 2 still open. 1 new finding.", one.id)), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Still present after the fix (F1 of review {}): An empty file still crashes. Found by",
+            one.id
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("src/new.rs has not been edited since, so it was not checked again."),
+        "{text}"
+    );
+    assert!(text.contains("## Resolved since the last review (1)\n\n- Number lost (`src/lib.rs`): The number is back."), "{text}");
+
+    // The user chooses for the follow-up, under the first review's id.
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let (report, found) = follow_ups::find(&paths, &one.id, "F4").unwrap();
+    follow_ups::decide(&paths, &report, &found, follow_ups::Action::Discard, None).unwrap();
+
+    // With nothing edited since, nobody is run: what was found is carried.
+    std::fs::remove_file(agents.dir.path().join("claude.prompt")).unwrap();
+    let three = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(agents.read("claude.prompt"), "");
+    assert!(three.reviewers.is_empty());
+    let round = three.round.clone().unwrap();
+    assert_eq!(
+        (round.number, round.fix_files, round.resolved, round.still_open, round.new_findings),
+        (3, 0, 0, 3, 0)
+    );
+    assert_eq!(
+        placed(&three),
+        named(&[
+            ("Crash on empty", Tier::Fix),
+            ("The fix dropped the word", Tier::Fix),
+            ("New is empty", Tier::Ask),
+            ("Old bug", Tier::Withheld),
+        ])
+    );
+    assert_eq!(three.findings[3].withheld_as, Some(WithheldAs::AlreadyDecided));
+    assert_eq!(three.findings[0].carried.as_ref().unwrap().rounds, 2);
+    assert!(three.notes.iter().any(|note| note.contains("Nothing has been edited since review")));
+    assert!(page::report_markdown(&three).contains("Reviewers: none ran."));
+}
+
+#[test]
+fn resolved_takes_the_code_that_makes_it_so_and_an_unanswered_finding_stays_open() {
+    let agents = Agents::new();
+    let first = review(json!([
+        finding("Crash on empty", 3, "crash", "normal_use"),
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+    ]));
+    let paired = json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" }] });
+    agents.install("claude", &first, &paired, 0);
+    let repo = repository();
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(one.in_tier(Tier::Fix).count(), 2);
+
+    edit_after_review(repo.path());
+    agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    // The lines it names changed, and the checker says resolved: without
+    // code that is there to show for it, that is not taken.
+    agents.standings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F2", "standing": "resolved", "quote": "numbers are parsed again",
+              "source": "src/lib.rs:20", "why": "Looks handled." },
+        ] }),
+    );
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    let fix: Vec<&Finding> = two.in_tier(Tier::Fix).collect();
+    assert_eq!(fix.len(), 2);
+    let standings: Vec<Standing> =
+        fix.iter().map(|f| f.carried.as_ref().unwrap().standing).collect();
+    assert_eq!(standings, [Standing::CannotTell, Standing::CannotTell]);
+    assert!(fix[1].carried.as_ref().unwrap().why.contains("was not found where it said"));
+    let round = two.round.clone().unwrap();
+    assert_eq!((round.resolved, round.still_open, round.new_findings), (0, 2, 0));
+    // The one nobody answered for is named in a note.
+    assert!(
+        two.notes
+            .iter()
+            .any(|note| note.contains("One finding from the earlier review was not checked again")),
+        "{:?}",
+        two.notes
+    );
+    assert_eq!(two.checker.as_deref(), Some("Claude"));
+}
+
+#[test]
+fn the_whole_change_is_reviewed_again_when_the_earlier_review_cannot_be_followed() {
+    let agents = Agents::new();
+    agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let repo = repository();
+    let because = |report: &ReviewReport| report.round.clone().unwrap().full_because;
+    let paths = Paths::new(agents.dir.path().join("data"));
+
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(because(&one).unwrap().contains("not been reviewed before"));
+    assert!(
+        agents.read("codex.focused-prompt").contains("The change is everything in this worktree")
+    );
+
+    // Followed, Codex's focused pass is of the edit too.
+    edit_after_review(repo.path());
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(because(&two), None);
+    let focused = agents.read("codex.focused-prompt");
+    let tree = one.reviewed_tree.clone().unwrap();
+    assert!(focused.starts_with("You are doing one focused pass"), "{focused}");
+    assert!(focused.contains(&format!("`git diff {}` shows it", &tree[..12])), "{focused}");
+    assert!(two.focused.is_some());
+
+    // Asked for.
+    let asked = ReviewRequest { full: true, ..Default::default() };
+    let mut three = agents.review_again(repo.path(), &asked).unwrap();
+    assert!(because(&three).unwrap().contains("was asked for"));
+    assert!(agents.read("claude.prompt").contains("# The change under review"));
+
+    // A review from before reviews recorded what they were of.
+    three.reviewed_tree = None;
+    three.created_at_ms += 1;
+    save_report(&paths, &three).unwrap();
+    let four = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(because(&four).unwrap().contains("did not record the state"));
+
+    // The commit it was of is gone from the branch (amended, rebased).
+    super::scope::tests::sh(repo.path(), "git commit -q --amend -m again");
+    let five = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(
+        because(&five).unwrap().contains("no longer in this branch's history"),
+        "{:?}",
+        because(&five)
+    );
+
+    // Measured against something else.
+    let other = ReviewRequest { base: Some("work"), ..Default::default() };
+    let six = agents.review_again(repo.path(), &other).unwrap();
+    assert!(because(&six).unwrap().contains("another commit"), "{:?}", because(&six));
+    assert!(
+        page::report_markdown(&six).contains(
+            "The whole change was reviewed: the change is measured against another commit"
+        )
+    );
 }

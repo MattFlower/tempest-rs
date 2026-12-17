@@ -275,6 +275,9 @@ pub(super) struct DiscoveredBranchPrs {
     pub head: Option<String>,
     pub scanned_at: Instant,
     pub prs: Vec<BranchPr>,
+    /// True when the PR was matched from a Tempest PR checkout (`tempest/pr-…`
+    /// branch or jj review workspace) rather than a branch the user pushes to.
+    pub is_review_checkout: bool,
 }
 
 /// An open pull request shown in the left sidebar for a worktree.
@@ -293,6 +296,40 @@ struct DiscoveredBranchWorktree {
     /// HEAD or a jj change without a bookmark.
     head: Option<String>,
     prs: Vec<BranchPr>,
+    is_review_checkout: bool,
+    /// For Jujutsu PR checkout workspaces (which sit on bookmarkless `@`
+    /// above the PR head commit, even if `@-` carries an untracked remote
+    /// bookmark), the commit OID that `@` must still contain on re-verification.
+    jj_review_head_oid: Option<String>,
+}
+
+/// Resolve an open PR by number for a PR checkout worktree, reusing `open`'s
+/// `by_number` map when `slug` matches `open.owner_repo` and falling back to
+/// `gh pr view` for non-origin remotes or truncated open-PR pages.
+///
+/// Returns `None` on transient `gh` errors so callers leave existing sidebar
+/// state intact instead of clearing an active badge.
+fn lookup_review_checkout_pr(
+    tools: &pr::Tools,
+    open: Option<&OpenBranchPrs>,
+    slug: &str,
+    number: u64,
+    cwd: &std::path::Path,
+) -> Option<Vec<BranchPr>> {
+    if let Some(open) = open
+        && open.owner_repo.eq_ignore_ascii_case(slug)
+    {
+        if let Some(pr) = open.by_number.get(&number) {
+            return Some(vec![pr.clone()]);
+        }
+        if !open.truncated {
+            return Some(Vec::new());
+        }
+    }
+    match detail::open_branch_pr_by_number(tools, slug, number, cwd) {
+        Ok(pr) => Some(pr.into_iter().collect()),
+        Err(_) => None,
+    }
 }
 
 /// The address a pull request is kept under, however it was written.
@@ -374,6 +411,51 @@ impl AppCore {
         self.poll_prs(cx);
     }
 
+    /// Nudge background PR discovery when a new worktree appears (for example
+    /// from the CLI or MCP `create_worktree --from-pr`).
+    pub(super) fn nudge_branch_pr_discovery(&mut self) {
+        self.pr_work.nudge_discovery = true;
+    }
+
+    /// Seed an open/draft PR immediately after checking out a PR into a new
+    /// worktree so the left sidebar shows its indicator right away without
+    /// storing a pushable `OpenPrState`.
+    pub(super) fn record_review_checkout_pr(
+        &mut self,
+        worktree_path: &str,
+        head: Option<String>,
+        pr: BranchPr,
+        cx: &mut Context<Self>,
+    ) {
+        let key = pr_key(&pr.url);
+        if key.is_empty() {
+            return;
+        }
+        self.discovered_branch_heads.insert(worktree_path.to_owned(), head.clone());
+        self.discovered_branch_prs.insert(
+            worktree_path.to_owned(),
+            DiscoveredBranchPrs {
+                head,
+                scanned_at: Instant::now(),
+                prs: vec![pr],
+                is_review_checkout: true,
+            },
+        );
+        if !self.pr_watch.get(&key).dismissed
+            && (!self.pr_statuses.contains_key(&key) || self.pr_is_done(&key))
+            && !self.pr_work.is_polling(&key)
+        {
+            self.poll_pr_or_queue(key, cx);
+        }
+    }
+
+    fn has_review_checkout_pr(&self, url: &str) -> bool {
+        let key = pr_key(url);
+        self.discovered_branch_prs.values().any(|discovered| {
+            discovered.is_review_checkout && discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
+        })
+    }
+
     /// Nudge background PR discovery when an agent finishes a turn in a worktree
     /// that does not yet have a known open pull request.
     pub(super) fn nudge_pr_discovery_for_worktree(&mut self, worktree: &str) {
@@ -434,6 +516,7 @@ impl AppCore {
         self.discovered_pr_states.remove(path);
         self.discovered_branch_prs.remove(path);
         self.discovered_branch_heads.remove(path);
+        self.pr_checkouts.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
     }
@@ -454,6 +537,9 @@ impl AppCore {
         }
         if let Some(head) = self.discovered_branch_heads.remove(old_path) {
             self.discovered_branch_heads.insert(new_path.to_owned(), head);
+        }
+        if let Some(link) = self.pr_checkouts.remove(old_path) {
+            self.pr_checkouts.insert(new_path.to_owned(), link);
         }
         if let Some(urls) = self.panel_prs.remove(old_path) {
             self.panel_prs.insert(new_path.to_owned(), urls);
@@ -788,7 +874,19 @@ impl AppCore {
         }
         self.pr_work.last_branch_scan = Some(Instant::now());
 
-        let mut local_batches: Vec<(PathBuf, VcsType, Vec<String>)> = Vec::new();
+        struct CheckoutMeta {
+            repo_slug: String,
+            number: u64,
+            branch: Option<String>,
+            head_oid: String,
+        }
+        struct LocalBranchScanBatch {
+            repo_path: PathBuf,
+            vcs: VcsType,
+            worktrees: Vec<String>,
+            pr_checkouts: HashMap<String, CheckoutMeta>,
+        }
+        let mut local_batches: Vec<LocalBranchScanBatch> = Vec::new();
         for repo in &self.repos {
             let candidates: Vec<String> = self
                 .worktrees
@@ -798,7 +896,29 @@ impl AppCore {
                 .map(|wt| wt.path.clone())
                 .collect();
             if !candidates.is_empty() {
-                local_batches.push((PathBuf::from(&repo.path), repo.vcs_type, candidates));
+                let mut pr_checkouts: HashMap<String, CheckoutMeta> = HashMap::new();
+                for wt in &candidates {
+                    if let Some(link) = self.pr_checkouts.get(wt)
+                        && pr::is_valid_repo_slug(&link.repo_slug)
+                        && link.number > 0
+                    {
+                        pr_checkouts.insert(
+                            wt.clone(),
+                            CheckoutMeta {
+                                repo_slug: link.repo_slug.clone(),
+                                number: link.number,
+                                branch: link.branch.clone(),
+                                head_oid: link.head_oid.clone(),
+                            },
+                        );
+                    }
+                }
+                local_batches.push(LocalBranchScanBatch {
+                    repo_path: PathBuf::from(&repo.path),
+                    vcs: repo.vcs_type,
+                    worktrees: candidates,
+                    pr_checkouts,
+                });
             }
         }
 
@@ -826,7 +946,7 @@ impl AppCore {
 
         let tools = self.pr_tools();
 
-        for (repo_path, vcs, worktrees) in local_batches {
+        for LocalBranchScanBatch { repo_path, vcs, worktrees, pr_checkouts } in local_batches {
             self.pr_work.scanning_branches += 1;
             let tools = tools.clone();
             cx.spawn(async move |this, cx| {
@@ -835,13 +955,58 @@ impl AppCore {
                     .spawn(async move {
                         let mut heads: Vec<(String, String)> = Vec::new();
                         let mut detached: Vec<String> = Vec::new();
+                        let mut jj_review_targets: Vec<(String, String, u64, String)> = Vec::new();
                         for wt in worktrees {
+                            if vcs == VcsType::Jj
+                                && let Some(link) = pr_checkouts.get(&wt)
+                            {
+                                let wt_path = PathBuf::from(&wt);
+                                match review::jj_working_copy_has_bookmarks(&tools, &wt_path) {
+                                    Some(false) => {
+                                        match review::worktree_contains_commit(
+                                            &tools,
+                                            &wt_path,
+                                            VcsType::Jj,
+                                            &link.head_oid,
+                                        ) {
+                                            Some(true) => {
+                                                jj_review_targets.push((
+                                                    wt,
+                                                    link.repo_slug.clone(),
+                                                    link.number,
+                                                    link.head_oid.clone(),
+                                                ));
+                                                continue;
+                                            }
+                                            Some(false) => {}
+                                            // Transient jj error: leave existing state intact.
+                                            None => continue,
+                                        }
+                                    }
+                                    Some(true) => {}
+                                    // Transient jj error: leave existing state intact.
+                                    None => continue,
+                                }
+                            }
                             match pr::current_head_checked(&tools, &PathBuf::from(&wt), vcs) {
                                 Ok(Some(head)) => heads.push((wt, head)),
                                 Ok(None) => detached.push(wt),
                                 Err(_) => {}
                             }
                         }
+                        let needs_open = !heads.is_empty() || !jj_review_targets.is_empty();
+                        let open = if needs_open {
+                            detail::open_branch_prs(&tools, &repo_path).ok()
+                        } else {
+                            None
+                        };
+                        let repo_snapshot = open.as_ref().and_then(|open| {
+                            (!open.truncated).then(|| {
+                                let numbers: HashSet<u64> =
+                                    open.prs.values().flatten().map(|pr| pr.number).collect();
+                                (open.owner_repo.clone(), numbers)
+                            })
+                        });
                         let mut scanned: Vec<DiscoveredBranchWorktree> = detached
                             .into_iter()
                             .map(|wt| DiscoveredBranchWorktree {
@@ -849,39 +1014,134 @@ impl AppCore {
                                 vcs,
                                 head: None,
                                 prs: Vec::new(),
+                                is_review_checkout: false,
+                                jj_review_head_oid: None,
                             })
                             .collect();
-                        let mut repo_snapshot = None;
-                        if !heads.is_empty()
-                            && let Ok(open) = detail::open_branch_prs(&tools, &repo_path)
-                        {
-                            repo_snapshot = (!open.truncated).then(|| {
-                                let numbers: HashSet<u64> =
-                                    open.prs.values().flatten().map(|pr| pr.number).collect();
-                                (open.owner_repo.clone(), numbers)
-                            });
-                            for (wt, head_before) in heads {
-                                let branch_prs = if open.truncated {
+                        for (wt, slug, number, head_oid) in jj_review_targets {
+                            if let Some(prs) = lookup_review_checkout_pr(
+                                &tools,
+                                open.as_ref(),
+                                &slug,
+                                number,
+                                &repo_path,
+                            ) {
+                                scanned.push(DiscoveredBranchWorktree {
+                                    worktree_path: wt,
+                                    vcs,
+                                    head: None,
+                                    prs,
+                                    is_review_checkout: true,
+                                    jj_review_head_oid: Some(head_oid),
+                                });
+                            }
+                        }
+                        let mut cached_remotes: Option<Vec<(String, String)>> = None;
+                        for (wt, head_before) in heads {
+                            // 1. Persisted Git PR checkout link matching the current branch.
+                            if let Some(link) = pr_checkouts.get(&wt)
+                                && link.branch.as_deref() == Some(head_before.as_str())
+                            {
+                                if let Some(prs) = lookup_review_checkout_pr(
+                                    &tools,
+                                    open.as_ref(),
+                                    &link.repo_slug,
+                                    link.number,
+                                    &repo_path,
+                                ) {
+                                    scanned.push(DiscoveredBranchWorktree {
+                                        worktree_path: wt,
+                                        vcs,
+                                        head: Some(head_before),
+                                        prs,
+                                        is_review_checkout: true,
+                                        jj_review_head_oid: None,
+                                    });
+                                }
+                                continue;
+                            }
+                            // 2. Ordinary same-repo PR(s) whose headRefName matches this branch.
+                            //    When the page is truncated, always run the per-head `--head`
+                            //    query so additional open PRs (and PRs on branches that look like
+                            //    `tempest/pr-…`) are never hidden by the 500-PR page cap.
+                            let ordinary_branch_prs = if let Some(open) = open.as_ref() {
+                                if open.truncated {
                                     match detail::open_branch_prs_for_head(
                                         &tools,
                                         &open.owner_repo,
                                         &head_before,
                                         &repo_path,
                                     ) {
-                                        Ok(prs) => prs,
-                                        Err(_) => match open.prs.get(&head_before).cloned() {
-                                            Some(prs) => prs,
-                                            None => continue,
-                                        },
+                                        Ok(prs) => Some(prs),
+                                        Err(_) => open.prs.get(&head_before).cloned(),
                                     }
                                 } else {
-                                    open.prs.get(&head_before).cloned().unwrap_or_default()
+                                    Some(open.prs.get(&head_before).cloned().unwrap_or_default())
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(prs) =
+                                ordinary_branch_prs.as_ref().filter(|prs| !prs.is_empty())
+                            {
+                                scanned.push(DiscoveredBranchWorktree {
+                                    worktree_path: wt,
+                                    vcs,
+                                    head: Some(head_before),
+                                    prs: prs.clone(),
+                                    is_review_checkout: false,
+                                    jj_review_head_oid: None,
+                                });
+                                continue;
+                            }
+                            // 3. Unlinked Git PR checkout branch (`tempest/pr-<n>` or
+                            //    `tempest/pr-<remote>-<n>`, e.g. created before
+                            //    `pr-checkouts.json` existed). If the branch does not resolve
+                            //    to a repository remote, fall through to ordinary lookup.
+                            if vcs == VcsType::Git
+                                && let Some((remote_hint, number)) =
+                                    review::parse_review_branch(&head_before)
+                            {
+                                let target = match remote_hint {
+                                    None => {
+                                        open.as_ref().map(|open| (open.owner_repo.clone(), number))
+                                    }
+                                    Some(_) => {
+                                        let remotes = cached_remotes.get_or_insert_with(|| {
+                                            pr::list_repo_remotes(&tools, &repo_path)
+                                                .unwrap_or_default()
+                                        });
+                                        review::resolve_review_branch_target(remotes, &head_before)
+                                    }
                                 };
+                                if let Some((slug, number)) = target {
+                                    if let Some(prs) = lookup_review_checkout_pr(
+                                        &tools,
+                                        open.as_ref(),
+                                        &slug,
+                                        number,
+                                        &repo_path,
+                                    ) {
+                                        scanned.push(DiscoveredBranchWorktree {
+                                            worktree_path: wt,
+                                            vcs,
+                                            head: Some(head_before),
+                                            prs,
+                                            is_review_checkout: true,
+                                            jj_review_head_oid: None,
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+                            if let Some(branch_prs) = ordinary_branch_prs {
                                 scanned.push(DiscoveredBranchWorktree {
                                     worktree_path: wt,
                                     vcs,
                                     head: Some(head_before),
                                     prs: branch_prs,
+                                    is_review_checkout: false,
+                                    jj_review_head_oid: None,
                                 });
                             }
                         }
@@ -891,13 +1151,27 @@ impl AppCore {
                         let verified = scanned
                             .into_iter()
                             .filter(|item| {
-                                pr::current_head_checked(
-                                    &tools,
-                                    &PathBuf::from(&item.worktree_path),
-                                    item.vcs,
-                                )
-                                .ok()
-                                    == Some(item.head.clone())
+                                if item.vcs == VcsType::Jj
+                                    && let Some(expected_oid) = item.jj_review_head_oid.as_deref()
+                                {
+                                    let wt_path = PathBuf::from(&item.worktree_path);
+                                    review::jj_working_copy_has_bookmarks(&tools, &wt_path)
+                                        == Some(false)
+                                        && review::worktree_contains_commit(
+                                            &tools,
+                                            &wt_path,
+                                            VcsType::Jj,
+                                            expected_oid,
+                                        ) == Some(true)
+                                } else {
+                                    pr::current_head_checked(
+                                        &tools,
+                                        &PathBuf::from(&item.worktree_path),
+                                        item.vcs,
+                                    )
+                                    .ok()
+                                        == Some(item.head.clone())
+                                }
                             })
                             .collect();
                         (verified, repo_snapshot)
@@ -928,6 +1202,7 @@ impl AppCore {
                             folder: String,
                             head: Option<String>,
                             prs: Vec<BranchPr>,
+                            is_review_checkout: bool,
                         }
                         let mut scanned: Vec<ScannedHostWorktree> = Vec::new();
                         for (wt_path, runner, folder) in candidates {
@@ -943,6 +1218,7 @@ impl AppCore {
                                     folder,
                                     head: None,
                                     prs: Vec::new(),
+                                    is_review_checkout: false,
                                 });
                                 continue;
                             };
@@ -971,12 +1247,36 @@ impl AppCore {
                             } else {
                                 open.prs.get(&head_before).cloned().unwrap_or_default()
                             };
+                            if branch_prs.is_empty()
+                                && let Some((None, number)) =
+                                    review::parse_review_branch(&head_before)
+                            {
+                                let Some(prs) = lookup_review_checkout_pr(
+                                    &tools,
+                                    Some(open),
+                                    &open.owner_repo,
+                                    number,
+                                    &gh_cwd_here(),
+                                ) else {
+                                    continue;
+                                };
+                                scanned.push(ScannedHostWorktree {
+                                    wt_path,
+                                    runner,
+                                    folder,
+                                    head: Some(head_before),
+                                    prs,
+                                    is_review_checkout: true,
+                                });
+                                continue;
+                            }
                             scanned.push(ScannedHostWorktree {
                                 wt_path,
                                 runner,
                                 folder,
                                 head: Some(head_before),
                                 prs: branch_prs,
+                                is_review_checkout: false,
                             });
                         }
                         let snapshots: Vec<(String, HashSet<u64>)> = host_open_cache
@@ -1000,6 +1300,8 @@ impl AppCore {
                                 vcs: VcsType::Git,
                                 head: item.head,
                                 prs: item.prs,
+                                is_review_checkout: item.is_review_checkout,
+                                jj_review_head_oid: None,
                             })
                             .collect();
                         (verified, snapshots)
@@ -1070,30 +1372,44 @@ impl AppCore {
                 continue;
             }
             let prev = self.discovered_branch_prs.get(&item.worktree_path);
-            let content_changed =
-                prev.is_none_or(|existing| existing.head != item.head || existing.prs != item.prs);
+            let content_changed = prev.is_none_or(|existing| {
+                existing.head != item.head
+                    || existing.prs != item.prs
+                    || existing.is_review_checkout != item.is_review_checkout
+            });
             self.discovered_branch_prs.insert(
                 item.worktree_path.clone(),
-                DiscoveredBranchPrs { head: item.head.clone(), scanned_at, prs: item.prs.clone() },
+                DiscoveredBranchPrs {
+                    head: item.head.clone(),
+                    scanned_at,
+                    prs: item.prs.clone(),
+                    is_review_checkout: item.is_review_checkout,
+                },
             );
             if content_changed {
                 changed = true;
             }
-            let primary = &item.prs[0];
-            let primary_key = pr_key(&primary.url);
-            let known = self.worktree_pr_state(&item.worktree_path).map(|k| pr_key(&k.pr_url));
-            // This open PR belongs to the worktree's current branch; update
-            // whenever no PR is remembered yet or the remembered PR differs
-            // (for example after an earlier PR merged or after switching branches).
-            if known.as_deref() != Some(primary_key.as_str()) {
-                let bookmark_name = (item.vcs == VcsType::Jj).then(|| item.head.clone()).flatten();
-                self.pr_details.remove(&item.worktree_path);
-                self.remember_pr(
-                    &item.worktree_path,
-                    OpenPrState { bookmark_name, pr_url: primary.url.clone() },
-                    cx,
-                );
-                changed = true;
+            // Do NOT store a review PR checkout (`tempest/pr-…` or jj review
+            // workspace) as a pushable `OpenPrState`: offering Push PR on a
+            // synthetic review checkout would push to the wrong remote/branch.
+            if !item.is_review_checkout {
+                let primary = &item.prs[0];
+                let primary_key = pr_key(&primary.url);
+                let known = self.worktree_pr_state(&item.worktree_path).map(|k| pr_key(&k.pr_url));
+                // This open PR belongs to the worktree's current branch; update
+                // whenever no PR is remembered yet or the remembered PR differs
+                // (for example after an earlier PR merged or after switching branches).
+                if known.as_deref() != Some(primary_key.as_str()) {
+                    let bookmark_name =
+                        (item.vcs == VcsType::Jj).then(|| item.head.clone()).flatten();
+                    self.pr_details.remove(&item.worktree_path);
+                    self.remember_pr(
+                        &item.worktree_path,
+                        OpenPrState { bookmark_name, pr_url: primary.url.clone() },
+                        cx,
+                    );
+                    changed = true;
+                }
             }
             for pr in &item.prs {
                 let key = pr_key(&pr.url);
@@ -1284,6 +1600,7 @@ impl AppCore {
         if let Some(discovered) = self.discovered_branch_prs.get(worktree_path) {
             let branch_matches = match (&discovered.head, has_branch_info) {
                 (Some(scanned_head), true) => current_branch == Some(scanned_head.as_str()),
+                (None, true) if discovered.is_review_checkout => current_branch.is_none(),
                 _ => true,
             };
             if branch_matches {
@@ -1693,7 +2010,8 @@ impl AppCore {
             return;
         }
         let is_watched = self.pr_watch.prs.get(&url).is_some_and(Watch::is_active);
-        let is_known_worktree_pr = self.pr_worktree_path(&url).is_some();
+        let is_known_worktree_pr =
+            self.pr_worktree_path(&url).is_some() || self.has_review_checkout_pr(&url);
         if !is_watched && !is_known_worktree_pr {
             return;
         }
@@ -1897,7 +2215,8 @@ impl AppCore {
         if let Some(found) = find_worktree(&|path| {
             self.worktree_pr_state(path).is_some_and(|known| pr_key(&known.pr_url) == key)
                 || self.discovered_branch_prs.get(path).is_some_and(|discovered| {
-                    discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
+                    !discovered.is_review_checkout
+                        && discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
                 })
         }) {
             return Some(found);
@@ -4457,6 +4776,408 @@ esac
         eventually(cx, "same-head merge retried and succeeded after transient conflict", |cx| {
             merged_done.exists()
                 && core.read_with(cx, |core, _| core.pr_watch.get(pr_retry).finished)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn discover_branch_prs_tracks_pr_checkouts_including_forks_non_origin_and_branch_switches(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::test_support::git;
+        use tempest_core::worktree::Worktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        git(
+            &scratch.repo,
+            &["remote", "add", "upstream", "https://github.com/org/upstream-repo.git"],
+        );
+
+        let root = scratch._dir.path().canonicalize().unwrap();
+        let fork_wt_dir = root.join("pr-42-fork-pr");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "tempest/pr-42", &fork_wt_dir.to_string_lossy()],
+        );
+        let fork_wt = fork_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let upstream_wt_dir = root.join("pr-88-upstream-draft");
+        git(
+            &scratch.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tempest/pr-upstream-88",
+                &upstream_wt_dir.to_string_lossy(),
+            ],
+        );
+        let upstream_wt = upstream_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let fork_url = "https://github.com/acme/demo/pull/42";
+        let upstream_url = "https://github.com/org/upstream-repo/pull/88";
+
+        let list_file = scratch.config.join("gh-list-pr-checkout.json");
+        std::fs::write(
+            &list_file,
+            format!(
+                r#"[{{"number": 42, "url": "{fork_url}", "title": "Fork PR checkout", "state": "OPEN", "isDraft": false, "headRefName": "main", "isCrossRepository": true}}]"#
+            ),
+        )
+        .unwrap();
+
+        let gh = scratch.config.join("fake-gh-pr-checkout");
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "pr list "*)
+    cat '{}'
+    ;;
+  "pr view 88 --repo org/upstream-repo --json number,url,title,state,isDraft")
+    printf '{{"number":88,"url":"{upstream_url}","title":"Upstream draft PR","state":"OPEN","isDraft":true}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                list_file.display()
+            ),
+        );
+
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            let list = core.worktrees.entry(repo_id).or_default();
+            list.push(Worktree {
+                id: "wt-pr-42".into(),
+                name: "pr-42-fork-pr".into(),
+                path: fork_wt.clone(),
+                repo_path: repo_path.clone(),
+                title: None,
+            });
+            list.push(Worktree {
+                id: "wt-pr-88".into(),
+                name: "pr-88-upstream-draft".into(),
+                path: upstream_wt.clone(),
+                repo_path,
+                title: None,
+            });
+            cx.notify();
+        });
+
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "both PR checkout worktrees discovered", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&fork_wt).len() == 1
+                    && core.sidebar_open_prs(&upstream_wt).len() == 1
+            })
+        });
+        cx.run_until_parked();
+
+        core.read_with(cx, |core, _| {
+            let fork_prs = core.sidebar_open_prs(&fork_wt);
+            assert_eq!(fork_prs[0].number, 42);
+            assert_eq!(fork_prs[0].url, fork_url);
+            assert_eq!(fork_prs[0].title, "Fork PR checkout");
+            assert!(!fork_prs[0].is_draft);
+
+            let upstream_prs = core.sidebar_open_prs(&upstream_wt);
+            assert_eq!(upstream_prs[0].number, 88);
+            assert_eq!(upstream_prs[0].url, upstream_url);
+            assert_eq!(upstream_prs[0].title, "Upstream draft PR");
+            assert!(upstream_prs[0].is_draft);
+
+            // Review PR checkouts must never be remembered as pushable OpenPrState
+            // or claimed as authoritative targets by pr_worktree_path.
+            assert!(core.worktree_pr_state(&fork_wt).is_none());
+            assert!(core.worktree_pr_state(&upstream_wt).is_none());
+            assert!(core.pr_worktree_path(fork_url).is_none());
+            assert!(core.pr_worktree_path(upstream_url).is_none());
+            // The default `main` worktree must not pick up the fork PR whose headRefName is `main`.
+            assert!(core.sidebar_open_prs(&scratch.worktree).is_empty());
+        });
+
+        // Sidebar actually renders both PR badges.
+        assert!(cx.debug_bounds("worktree-pr-wt-pr-42").is_some());
+        assert!(cx.debug_bounds("worktree-pr-wt-pr-88").is_some());
+
+        // Switching the PR checkout worktree to another branch immediately hides its badge.
+        core.update(cx, |core, cx| {
+            core.sidebar_info.entry(fork_wt.clone()).or_default().bookmark_name =
+                Some("my-other-branch".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.sidebar_open_prs(&fork_wt).is_empty()));
+        assert!(cx.debug_bounds("worktree-pr-wt-pr-42").is_none());
+
+        // Restore sidebar_info, then simulate PR #42 closing/merging so it disappears on scan.
+        core.update(cx, |core, _| {
+            core.sidebar_info.remove(&fork_wt);
+        });
+        std::fs::write(&list_file, "[]").unwrap();
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "closed fork PR checkout badge cleared", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&fork_wt).is_empty())
+        });
+
+        // F8: An ordinary branch named `tempest/pr-fix-42` (no `fix` remote) must keep
+        // its own open same-repository PR #91 instead of being skipped or hijacked.
+        let ordinary_wt_dir = root.join("ordinary-pr-fix-42");
+        git(
+            &scratch.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tempest/pr-fix-42",
+                &ordinary_wt_dir.to_string_lossy(),
+            ],
+        );
+        let ordinary_wt = ordinary_wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let pr91_url = "https://github.com/acme/demo/pull/91";
+        std::fs::write(
+            &list_file,
+            format!(
+                r#"[{{"number": 91, "url": "{pr91_url}", "title": "Real PR on tempest/pr-fix-42", "state": "OPEN", "isDraft": false, "headRefName": "tempest/pr-fix-42", "isCrossRepository": false}}]"#
+            ),
+        )
+        .unwrap();
+        core.update(cx, |core, cx| {
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "wt-pr-91".into(),
+                name: "ordinary-pr-fix-42".into(),
+                path: ordinary_wt.clone(),
+                repo_path,
+                title: None,
+            });
+            core.discover_branch_prs(cx);
+        });
+        eventually(cx, "ordinary tempest/pr-fix-42 branch discovers its real PR #91", |cx| {
+            core.read_with(cx, |core, _| {
+                core.sidebar_open_prs(&ordinary_wt)
+                    .first()
+                    .is_some_and(|p| p.number == 91 && p.url == pr91_url)
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn discover_branch_prs_tracks_jj_pr_checkouts_with_remote_bookmarks_upstream_and_custom_names(
+        cx: &mut TestAppContext,
+    ) {
+        use std::process::Command;
+
+        use tempest_core::worktree::{PrCheckoutLink, SourceRepo, Worktree};
+
+        let real_jj = match tempest_core::config::PathResolver::default().resolve("jj", None) {
+            Ok(path) => path,
+            Err(_) => {
+                eprintln!("skipped: jj is not installed");
+                return;
+            }
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let root = scratch._dir.path().canonicalize().unwrap();
+        let xdg_config = root.join("xdg-config");
+        std::fs::create_dir_all(&xdg_config).unwrap();
+        let jj_shim = scratch.config.join("jj-shim");
+        write_executable(
+            &jj_shim,
+            &format!(
+                "#!/bin/sh\nexec env HOME='{}' XDG_CONFIG_HOME='{}' JJ_USER=Test JJ_EMAIL=test@example.com '{}' \"$@\"\n",
+                root.display(),
+                xdg_config.display(),
+                real_jj.display()
+            ),
+        );
+        let bare = root.join("jj-origin.git");
+        let seed = root.join("jj-seed");
+        let jj_repo = root.join("jj-repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        let run = |cwd: &std::path::Path, cmd: &str, args: &[&str]| {
+            let bin =
+                if cmd == "jj" { jj_shim.to_string_lossy().into_owned() } else { cmd.to_owned() };
+            let out = Command::new(&bin).args(args).current_dir(cwd).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{cmd} {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&bare, "git", &["init", "--bare", "-q", "-b", "main"]);
+        run(&seed, "git", &["init", "-q", "-b", "main"]);
+        run(&seed, "git", &["config", "user.name", "Test"]);
+        run(&seed, "git", &["config", "user.email", "test@example.com"]);
+        std::fs::write(seed.join("base.txt"), "base\n").unwrap();
+        run(&seed, "git", &["add", "."]);
+        run(&seed, "git", &["commit", "-q", "-m", "base"]);
+        run(&seed, "git", &["remote", "add", "origin", &bare.to_string_lossy()]);
+        run(&seed, "git", &["push", "-q", "-u", "origin", "main"]);
+        // Create a remote branch `feature` (so `jj` imports `feature@origin` on the PR head commit).
+        run(&seed, "git", &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(seed.join("feat.txt"), "feat\n").unwrap();
+        run(&seed, "git", &["add", "."]);
+        run(&seed, "git", &["commit", "-q", "-m", "pr head"]);
+        let pr_oid = run(&seed, "git", &["rev-parse", "HEAD"]);
+        run(&seed, "git", &["push", "-q", "origin", "feature"]);
+
+        run(
+            &root,
+            "jj",
+            &["--quiet", "git", "clone", &bare.to_string_lossy(), &jj_repo.to_string_lossy()],
+        );
+        run(
+            &jj_repo,
+            "jj",
+            &["--quiet", "git", "remote", "set-url", "origin", "https://github.com/me/fork.git"],
+        );
+
+        // 1. Custom-named jj workspace checked out on `pr_oid` (whose @- has `feature@origin`)
+        //    for an upstream PR `org/upstream#88`.
+        let review_ws = root.join("review-login");
+        run(
+            &jj_repo,
+            "jj",
+            &[
+                "--quiet",
+                "workspace",
+                "add",
+                &review_ws.to_string_lossy(),
+                "--name",
+                "review-login",
+            ],
+        );
+        run(&review_ws, "jj", &["--quiet", "new", &pr_oid]);
+        let review_ws_str = review_ws.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        // 2. Ordinary bookmarkless jj workspace named `pr-12-cleanup` (NOT a PR checkout).
+        let ordinary_ws = root.join("pr-12-cleanup");
+        run(
+            &jj_repo,
+            "jj",
+            &[
+                "--quiet",
+                "workspace",
+                "add",
+                &ordinary_ws.to_string_lossy(),
+                "--name",
+                "pr-12-cleanup",
+            ],
+        );
+        let ordinary_ws_str = ordinary_ws.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let upstream_url = "https://github.com/org/upstream/pull/88";
+        let gh = scratch.config.join("fake-gh-jj-pr-checkout");
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "pr list --repo me/fork "*)
+    printf '[{{"number":12,"url":"https://github.com/me/fork/pull/12","title":"Unrelated origin 12","state":"OPEN","isDraft":false,"headRefName":"other","isCrossRepository":false}},{{"number":88,"url":"https://github.com/me/fork/pull/88","title":"Wrong origin 88","state":"OPEN","isDraft":false,"headRefName":"other88","isCrossRepository":false}}]\n'
+    ;;
+  "pr view 88 --repo org/upstream --json number,url,title,state,isDraft")
+    printf '{{"number":88,"url":"{upstream_url}","title":"Real upstream PR","state":"OPEN","isDraft":false}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#
+            ),
+        );
+
+        let jj_repo_str = jj_repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.config.jj_path = Some(jj_shim.to_string_lossy().into_owned());
+            core.repos = vec![SourceRepo {
+                id: "jj-repo".into(),
+                path: jj_repo_str.clone(),
+                name: "jj-repo".into(),
+                is_expanded: true,
+                vcs_type: tempest_core::types::VcsType::Jj,
+            }];
+            core.worktrees.clear();
+            core.worktrees.insert(
+                "jj-repo".into(),
+                vec![
+                    Worktree {
+                        id: "jj-review".into(),
+                        name: "review-login".into(),
+                        path: review_ws_str.clone(),
+                        repo_path: jj_repo_str.clone(),
+                        title: None,
+                    },
+                    Worktree {
+                        id: "jj-ordinary".into(),
+                        name: "pr-12-cleanup".into(),
+                        path: ordinary_ws_str.clone(),
+                        repo_path: jj_repo_str.clone(),
+                        title: None,
+                    },
+                ],
+            );
+            core.pr_checkouts.insert(
+                review_ws_str.clone(),
+                PrCheckoutLink {
+                    repo_slug: "org/upstream".into(),
+                    number: 88,
+                    url: upstream_url.into(),
+                    branch: None,
+                    head_oid: pr_oid.clone(),
+                },
+            );
+            cx.notify();
+        });
+
+        // F1, F2, F3, F4, F7: `review-login` resolves to `org/upstream#88` (NOT `me/fork#88`)
+        // even though @- has `feature@origin` and its folder name is custom, while
+        // `pr-12-cleanup` gets NO fake PR #12 badge.
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "jj PR checkout discovered from persisted link", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&review_ws_str).len() == 1)
+        });
+        core.read_with(cx, |core, _| {
+            let prs = core.sidebar_open_prs(&review_ws_str);
+            assert_eq!(prs[0].number, 88);
+            assert_eq!(prs[0].url, upstream_url);
+            assert_eq!(prs[0].title, "Real upstream PR");
+            assert!(
+                core.sidebar_open_prs(&ordinary_ws_str).is_empty(),
+                "ordinary bookmarkless jj workspace named pr-12-cleanup must not get a PR badge"
+            );
+            assert!(core.worktree_pr_state(&review_ws_str).is_none());
+        });
+
+        // Moving `@` to an unrelated revision (`main@origin`) clears the PR checkout badge.
+        run(&review_ws, "jj", &["--quiet", "new", "main@origin"]);
+        core.update(cx, |core, cx| core.discover_branch_prs(cx));
+        eventually(cx, "jj PR checkout badge cleared after moving off PR revision", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_open_prs(&review_ws_str).is_empty())
         });
     }
 }

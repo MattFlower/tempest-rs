@@ -9216,7 +9216,7 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  echo '{{"title":"Add health check","headRefName":"pr-7-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false}}'
+  echo '{{"title":"Add health check","headRefName":"pr-7-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false,"state":"OPEN","isDraft":false}}'
   exit 0
 fi
 exit 1
@@ -9338,7 +9338,7 @@ exit 1
                 app.selected.as_deref().is_some_and(|p| p.ends_with("pr-7-add-health-check"))
             })
         });
-        let pr_wt = view.read_with(cx, |app, cx| {
+        let (pr_wt, pr_wt_id) = view.read_with(cx, |app, cx| {
             let path = app.selected.clone().unwrap();
             let core = app.core.read(cx);
             assert_eq!(
@@ -9350,8 +9350,28 @@ exit 1
                 None,
                 "review PR checkout must not be stored as a pushable OpenPrState"
             );
-            path
+            let sidebar_prs = core.sidebar_open_prs(&path);
+            assert_eq!(sidebar_prs.len(), 1, "PR checkout must show sidebar PR indicator");
+            assert_eq!(sidebar_prs[0].number, 7);
+            assert_eq!(sidebar_prs[0].title, "Add health check");
+            assert_eq!(sidebar_prs[0].url, "https://github.com/owner/repo/pull/7");
+            assert!(!sidebar_prs[0].is_draft);
+            let id = core
+                .worktrees
+                .values()
+                .flatten()
+                .find(|w| w.path == path)
+                .expect("PR worktree listed")
+                .id
+                .clone();
+            (path, id)
         });
+        cx.run_until_parked();
+        let pr_badge_sel: &'static str = format!("worktree-pr-{pr_wt_id}").leak();
+        assert!(
+            cx.debug_bounds(pr_badge_sel).is_some(),
+            "PR checkout worktree must render the #7 PR badge in the left sidebar"
+        );
         assert!(std::path::Path::new(&pr_wt).join("pr-only.txt").exists());
         assert_eq!(
             std::fs::read_to_string(std::path::Path::new(&pr_wt).join(".env")).unwrap(),

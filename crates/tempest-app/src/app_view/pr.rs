@@ -462,10 +462,12 @@ impl AppView {
                                     head: head.clone(),
                                     scanned_at: std::time::Instant::now(),
                                     prs: Vec::new(),
+                                    is_review_checkout: false,
                                 });
-                            if entry.head != head {
+                            if entry.head != head || entry.is_review_checkout {
                                 entry.head = head;
                                 entry.prs.clear();
+                                entry.is_review_checkout = false;
                             }
                             entry.scanned_at = std::time::Instant::now();
                             entry
@@ -1384,6 +1386,7 @@ impl AppView {
             if !agreed {
                 return;
             }
+            let vcs_type = repo.vcs_type;
             let made = {
                 let repo_id = repo_id.clone();
                 let approved_prepare = prepare;
@@ -1408,7 +1411,7 @@ impl AppView {
                                 },
                             )
                             .map_err(|error| error.0)?;
-                        Ok::<_, String>((created, manager.worktrees(&repo_id)))
+                        Ok::<_, String>((created, manager.worktrees(&repo_id), review))
                     })
                     .await
             };
@@ -1417,7 +1420,7 @@ impl AppView {
             let nav_path = core.update(cx, |core, cx| {
                 core.checking_out.remove(&checking_out);
                 match made {
-                    Ok((created, worktrees)) => {
+                    Ok((created, worktrees, review)) => {
                         let path = created.worktree.path.clone();
                         let notice = created.notice().or_else(|| {
                             stay_in_review.then(|| format!("Checked out pull request #{number}."))
@@ -1428,6 +1431,44 @@ impl AppView {
                         // review checkouts sit on synthetic `tempest/pr-N` branches
                         // (and may be fork PRs), so offering Push PR would push to
                         // the wrong remote/branch.
+                        let checkout_head =
+                            (vcs_type == VcsType::Git).then(|| review.branch.clone());
+                        if !review.repo_slug.is_empty() && review.number > 0 {
+                            core.pr_checkouts.insert(
+                                path.clone(),
+                                tempest_core::worktree::PrCheckoutLink {
+                                    repo_slug: review.repo_slug,
+                                    number: review.number,
+                                    url: review.url.clone(),
+                                    branch: checkout_head.clone(),
+                                    head_oid: review.head_oid,
+                                },
+                            );
+                        }
+                        let initial_state = match review.state {
+                            Some(pr::review::DetailState::Open) => Some(pr::detail::PrState::Open),
+                            Some(pr::review::DetailState::Draft) => {
+                                Some(pr::detail::PrState::Draft)
+                            }
+                            _ => None,
+                        };
+                        if let Some(state) = initial_state
+                            && !review.url.is_empty()
+                        {
+                            core.record_review_checkout_pr(
+                                &path,
+                                checkout_head,
+                                pr::detail::BranchPr {
+                                    number: review.number,
+                                    url: review.url,
+                                    title: review.title,
+                                    state,
+                                },
+                                cx,
+                            );
+                        } else if review.state.is_none() {
+                            core.nudge_branch_pr_discovery();
+                        }
                         core.notice = notice;
                         cx.notify();
                         Some(path)

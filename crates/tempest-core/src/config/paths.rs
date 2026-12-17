@@ -124,6 +124,8 @@ paths! {
     session_state_file => "session-state.json";
     /// Links from worktree paths to the issues they were started from.
     issue_links_file => "issue-links.json";
+    /// Links from worktree paths to the pull requests they were checked out from.
+    pr_checkouts_file => "pr-checkouts.json";
     ccusage_state_file => "ccusage-state.json";
     subscription_usage_file => "subscription-usage.json";
     history_cache_file => "history-cache.json";

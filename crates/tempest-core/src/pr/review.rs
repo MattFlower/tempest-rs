@@ -1105,6 +1105,14 @@ pub fn viewer_login(tools: &Tools) -> Option<String> {
     (output.code == 0 && !login.is_empty()).then(|| login.to_owned())
 }
 
+/// Whether a Jujutsu workspace's working-copy commit `@` directly carries any
+/// bookmarks (ignoring `@-`). Returns `None` when `jj` cannot answer.
+pub fn jj_working_copy_has_bookmarks(tools: &Tools, worktree: &Path) -> Option<bool> {
+    let args = ["log", "-r", "@", "--no-graph", "-T", "bookmarks", "--ignore-working-copy"];
+    let output = tools.jj.output(&args, worktree).ok()?;
+    (output.code == 0).then(|| !output.stdout.trim().is_empty())
+}
+
 /// Whether a worktree has a commit among its ancestors. `None` when
 /// that cannot be told.
 pub fn worktree_contains_commit(
@@ -1512,7 +1520,71 @@ pub struct ReviewBranch {
     pub start_point: String,
     /// Verified commit OID of the fetched pull request head.
     pub head_oid: String,
+    /// Repository slug (`owner/repo`) the pull request belongs to.
+    pub repo_slug: String,
+    pub number: u64,
+    pub title: String,
+    /// Pull request state reported by GitHub (`None` if omitted or unrecognized).
+    pub state: Option<DetailState>,
     pub url: String,
+}
+
+fn parse_positive_pr_number(s: &str) -> Option<u64> {
+    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Parse a Tempest PR checkout branch (`tempest/pr-<number>` or
+/// `tempest/pr-<safe_remote>-<number>`) into `(remote_hint, pr_number)`.
+///
+/// `None` for the remote hint means `origin`; `Some(safe_remote)` is the
+/// sanitized name of a non-origin remote.
+pub fn parse_review_branch(branch: &str) -> Option<(Option<&str>, u64)> {
+    let rest = branch.strip_prefix("tempest/pr-")?;
+    if let Some(number) = parse_positive_pr_number(rest) {
+        return Some((None, number));
+    }
+    let (remote, digits) = rest.rsplit_once('-')?;
+    if remote.is_empty() {
+        return None;
+    }
+    let number = parse_positive_pr_number(digits)?;
+    Some((Some(remote), number))
+}
+
+/// Resolve a Tempest PR checkout branch against the repository's remotes
+/// (`(name, url)` pairs from [`super::list_repo_remotes`]) into `(owner/repo, pr_number)`.
+pub fn resolve_review_branch_target(
+    remotes: &[(String, String)],
+    branch: &str,
+) -> Option<(String, u64)> {
+    let (remote_hint, number) = parse_review_branch(branch)?;
+    match remote_hint {
+        None => {
+            let (_, url) = remotes.iter().find(|(name, _)| name == "origin")?;
+            let slug = parse_github_remote(url)?;
+            Some((slug, number))
+        }
+        Some(safe_remote) => {
+            let mut matched: Option<String> = None;
+            for (name, url) in remotes {
+                if name == "origin" || sanitize_ref_segment(name) != safe_remote {
+                    continue;
+                }
+                let Some(slug) = parse_github_remote(url) else {
+                    continue;
+                };
+                match &matched {
+                    None => matched = Some(slug),
+                    Some(prev) if prev.eq_ignore_ascii_case(&slug) => {}
+                    Some(_) => return None,
+                }
+            }
+            matched.map(|slug| (slug, number))
+        }
+    }
 }
 
 /// Sanitize a remote name into a safe single Git ref component.
@@ -1622,7 +1694,7 @@ pub fn fetch_review_branch(
             "--repo",
             &slug,
             "--json",
-            "title,headRefName,headRefOid,url,isCrossRepository",
+            "title,headRefName,headRefOid,url,isCrossRepository,state,isDraft",
         ],
     )?;
     if output.code != 0 {
@@ -1631,6 +1703,18 @@ pub fn fetch_review_branch(
     let info: Value = serde_json::from_str(&output.stdout)
         .map_err(|_| "Could not parse PR metadata from GitHub CLI output.".to_owned())?;
     let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
+    let title = text("title");
+    let state = match info["state"].as_str().map(str::to_ascii_uppercase).as_deref() {
+        Some("MERGED") => Some(DetailState::Merged),
+        Some("CLOSED") => Some(DetailState::Closed),
+        Some("OPEN") if info["isDraft"].as_bool() == Some(true) => Some(DetailState::Draft),
+        Some("OPEN") => Some(DetailState::Open),
+        _ => None,
+    };
+    let url = match text("url") {
+        raw if !raw.is_empty() => raw,
+        _ => format!("https://github.com/{slug}/pull/{number}"),
+    };
     let head_ref_name = text("headRefName");
     let expected_oid = text("headRefOid");
     let is_cross_repo = info["isCrossRepository"].as_bool();
@@ -1724,11 +1808,15 @@ pub fn fetch_review_branch(
     }
 
     Ok(ReviewBranch {
-        worktree_name: review_worktree_name(number, &text("title")),
+        worktree_name: review_worktree_name(number, &title),
         branch,
         start_point: private_ref,
         head_oid: fetched_oid,
-        url: text("url"),
+        repo_slug: slug,
+        number,
+        title,
+        state,
+        url,
     })
 }
 
@@ -4326,6 +4414,58 @@ esac
         assert!(
             !logged.contains("api repos/o/r/pulls/32"),
             "must not probe REST for merged PRs: {logged}"
+        );
+    }
+
+    #[test]
+    fn parse_review_branch_and_resolve_remotes() {
+        assert_eq!(parse_review_branch("tempest/pr-42"), Some((None, 42)));
+        assert_eq!(parse_review_branch("tempest/pr-upstream-42"), Some((Some("upstream"), 42)));
+        assert_eq!(parse_review_branch("tempest/pr-my-fork-7"), Some((Some("my-fork"), 7)));
+        for invalid in [
+            "tempest/pr-0",
+            "tempest/pr-007",
+            "tempest/pr-+7",
+            "tempest/pr--7",
+            "tempest/pr-7-fix",
+            "feature/tempest/pr-7",
+            "main",
+            "",
+        ] {
+            assert_eq!(parse_review_branch(invalid), None, "should reject {invalid:?}");
+        }
+
+        let remotes = vec![
+            ("origin".to_owned(), "https://github.com/me/fork.git".to_owned()),
+            ("upstream".to_owned(), "git@github.com:org/repo.git".to_owned()),
+            ("my.fork".to_owned(), "https://github.com/alice/repo.git".to_owned()),
+        ];
+        assert_eq!(
+            resolve_review_branch_target(&remotes, "tempest/pr-7"),
+            Some(("me/fork".to_owned(), 7))
+        );
+        assert_eq!(
+            resolve_review_branch_target(&remotes, "tempest/pr-upstream-42"),
+            Some(("org/repo".to_owned(), 42))
+        );
+        assert_eq!(
+            resolve_review_branch_target(&remotes, "tempest/pr-my_fork-9"),
+            Some(("alice/repo".to_owned(), 9))
+        );
+        assert_eq!(
+            resolve_review_branch_target(&remotes, "tempest/pr-origin-7"),
+            None,
+            "origin uses tempest/pr-<n>, not tempest/pr-origin-<n>"
+        );
+
+        let ambiguous = vec![
+            ("my.fork".to_owned(), "https://github.com/alice/repo.git".to_owned()),
+            ("my/fork".to_owned(), "https://github.com/bob/repo.git".to_owned()),
+        ];
+        assert_eq!(
+            resolve_review_branch_target(&ambiguous, "tempest/pr-my_fork-9"),
+            None,
+            "ambiguous sanitized remote names pointing to different repos must not guess"
         );
     }
 }

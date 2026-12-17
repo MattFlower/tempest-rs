@@ -1040,17 +1040,16 @@ fn run_review_inner(
     let has_request = request.request.is_some_and(|text| !text.trim().is_empty());
     let request_truncated =
         request.request.is_some_and(|text| text.trim().chars().count() > prompt::MAX_REQUEST_CHARS);
-    let prompt = match (&earlier, &owed) {
-        (Some(earlier), Some(owed)) => {
-            let known: Vec<&Finding> = owed
-                .asked
-                .iter()
-                .chain(&owed.kept)
-                .filter(|finding| finding.tier != Tier::Withheld)
-                .collect();
-            prompt::rereview_prompt(&scope, &earlier.fix, request.request, &known)
-        }
-        _ => prompt::review_prompt(&scope, request.request),
+    // What the earlier review found and this one still shows: reviewers of
+    // the edit are told, so as not to report it again in other words.
+    let known: Vec<&Finding> = owed
+        .iter()
+        .flat_map(|owed| owed.asked.iter().chain(&owed.kept))
+        .filter(|finding| finding.tier != Tier::Withheld)
+        .collect();
+    let prompt = match fix {
+        Some(fix) => prompt::rereview_prompt(&scope, fix, request.request, &known),
+        None => prompt::review_prompt(&scope, request.request),
     };
     // The repository's root, wherever in it the review was asked for.
     let worktree: &Path = &scope.worktree;
@@ -1075,7 +1074,7 @@ fn run_review_inner(
     let focused_for =
         agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex).filter(|_| !idle);
     let focused_prompt = focused_for.map(|_| match fix {
-        Some(fix) => prompt::focused_fix_prompt(&scope, fix),
+        Some(fix) => prompt::focused_fix_prompt(&scope, fix, &known),
         None => prompt::focused_prompt(&scope),
     });
     // How the earlier findings stand is asked of the checker while the

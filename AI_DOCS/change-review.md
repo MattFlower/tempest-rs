@@ -199,7 +199,18 @@ reading and the harm questions for the new findings alone. Models and effort
 are as pinned. It was not made one reviewer: the reviewers were measured as
 a pair, and there are no fix rounds to measure another arrangement on.
 
-Not measured: any of it. The eval cases have no fix rounds, so how often
+One real run (2026-12-17, Claude and Codex, a 28-line change and a 3-line
+fix that left some findings open and broke `tail(path, 0)`): the first
+review took 143 s; the re-review 162 s and, run again, 335 s. All twelve
+earlier findings were answered rightly (5 resolved, 7 still present) and the
+fix's own defect was found both times. So on a small change a re-review is
+**not** cheaper: every agent run has a floor of a minute or two whatever it
+is shown, and the re-review adds the standing check. What it saves grows
+with the change, and is unmeasured. In the first of those runs the focused
+pass, which was not yet told what the earlier review had found, reported
+three earlier findings again in other words; told, it reported none.
+
+Not measured otherwise. The eval cases have no fix rounds, so how often
 `resolved` is wrong, how often a fix's own defect is found from the edit
 alone, and what a re-review costs beside a whole review are all unknown. A
 reviewer may still report an earlier finding again in other words when the

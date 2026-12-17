@@ -493,6 +493,7 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
         ),
         format!("Reviewers: {}", page::reviewers_line(report, &reviewers)),
     ];
+    lines.extend(page::round_text(report));
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
     if fix.is_empty() && ask.is_empty() {
@@ -543,7 +544,7 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
             .any(|(kind, _)| matches!(kind, WithheldAs::Unconfirmed | WithheldAs::BesideChange));
         if all {
             lines.push(
-                "Withheld: minor, pre-existing, not part of this change, or not confirmed."
+                "Withheld: minor, pre-existing, not part of this change, not confirmed, or resolved since the last review."
                     .to_owned(),
             );
             report.in_tier(Tier::Withheld).for_each(|finding| review_finding(&mut lines, finding));

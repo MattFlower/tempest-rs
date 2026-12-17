@@ -496,7 +496,7 @@ fn execute(
                 }
             }
         }
-        Command::Review { base, worktree, request, request_file, agents, all } => {
+        Command::Review { base, worktree, request, request_file, agents, all, full } => {
             if schedule_env.on_host {
                 return Err(ControlError::bad_request(
                     "Change review is not available on SSH hosts yet.",
@@ -510,6 +510,7 @@ fn execute(
                 agents,
                 id: None,
                 source: tempest_core::review_stats::ReviewSource::Cli,
+                full,
             };
             let report = review::run(schedule_env.paths, &ask)
                 .map_err(|message| ControlError::new(422, "review_failed", message))?;

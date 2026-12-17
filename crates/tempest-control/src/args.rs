@@ -144,6 +144,9 @@ pub enum Command {
         agents: Vec<ReviewAgentKind>,
         /// Also list what the review withheld.
         all: bool,
+        /// Review the whole change, not only what was edited since the
+        /// last review of it.
+        full: bool,
     },
     /// Show a review that was run earlier.
     ReviewShow {
@@ -1229,6 +1232,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("request-file", None, true),
                 Flag("agent", Some('a'), true),
                 Flag("all", None, false),
+                Flag("full", None, false),
                 JSON,
             ];
             // No verb: everything after `review` is an option.
@@ -1272,6 +1276,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     request_file,
                     agents,
                     all: flags.has("all"),
+                    full: flags.has("full"),
                 },
                 json,
             )
@@ -2691,10 +2696,13 @@ mod tests {
                 request_file: None,
                 agents: vec![],
                 all: false,
+                full: false,
             }
         );
         assert_eq!(
-            command("review --base develop -w /repo --request-file - --agent codex -a agy --all"),
+            command(
+                "review --base develop -w /repo --request-file - --agent codex -a agy --all --full"
+            ),
             Command::Review {
                 base: Some("develop".into()),
                 worktree: Some("/repo".into()),
@@ -2702,6 +2710,7 @@ mod tests {
                 request_file: Some("-".into()),
                 agents: vec![ReviewAgentKind::Codex, ReviewAgentKind::Antigravity],
                 all: true,
+                full: true,
             }
         );
         assert_eq!(

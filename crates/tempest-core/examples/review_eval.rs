@@ -189,6 +189,8 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
         request: Some(case.input.prompt.as_str()).filter(|prompt| !prompt.trim().is_empty()),
         reviewers: options.agents.clone(),
         id: None,
+        // The cases have no fix rounds: every run is of the whole change.
+        full: true,
         ..Default::default()
     };
     let reviewed =

@@ -5,7 +5,10 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::{Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Tier, progress};
+use super::{
+    Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Standing, Tier, WithheldAs,
+    progress,
+};
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
@@ -70,8 +73,60 @@ pub fn serious_if_left(check: &Check) -> Option<String> {
     })
 }
 
+/// For a finding an earlier review made: where it comes from and how it
+/// stands now.
+pub fn carried_text(finding: &Finding) -> Option<String> {
+    let carried = finding.carried.as_ref()?;
+    let from = format!("{} of review {}", carried.id, carried.review);
+    let why = carried.why.trim();
+    let text = match carried.standing {
+        Standing::Resolved => format!("Resolved since the last review ({from}): {why}"),
+        Standing::StillPresent => format!("Still present after the fix ({from}): {why}"),
+        Standing::CannotTell => format!(
+            "Carried from the last review ({from}); whether it is resolved could not be told: {why}"
+        ),
+        Standing::Unchanged if matches!(finding.tier, Tier::Fix | Tier::Ask) => format!(
+            "Carried from the last review ({from}): {} has not been edited since, so it was not checked again.",
+            without_line_breaks(&finding.file)
+        ),
+        Standing::Unchanged => format!("Carried from the last review ({from})."),
+    };
+    let text = text.trim_end_matches(": ");
+    Some(if text.ends_with(['.', '!', '?']) { text.to_owned() } else { format!("{text}.") })
+}
+
+/// What kind of review a report is of, in a sentence: a re-review with what
+/// the round did, or the whole change and why.
+pub fn round_text(report: &ReviewReport) -> Option<String> {
+    let round = report.round.as_ref()?;
+    if let Some(because) = &round.full_because {
+        return Some(format!("The whole change was reviewed: {because}."));
+    }
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    Some(format!(
+        "Re-review (round {}) of what was edited since review {}: {}, +{} -{}. Of that review's findings, {} resolved and {} still open. {}.",
+        round.number,
+        round.previous.as_deref().unwrap_or("?"),
+        count(round.fix_files, "file", "files"),
+        round.fix_additions,
+        round.fix_deletions,
+        round.resolved,
+        round.still_open,
+        count(round.new_findings, "new finding", "new findings"),
+    ))
+}
+
 /// Who found it and what the check made of it, in a sentence or two.
 pub fn found_by(finding: &Finding, by: &str) -> String {
+    let found = found_by_alone(finding, by);
+    match carried_text(finding) {
+        Some(carried) => format!("{carried} {found}"),
+        None => found,
+    }
+}
+
+fn found_by_alone(finding: &Finding, by: &str) -> String {
     match (&finding.check, finding.tier) {
         (Some(check), Tier::Fix | Tier::Ask | Tier::FollowUp) if !check.why.trim().is_empty() => {
             format!("Found by {by}. Checked: {}", check.why.trim())
@@ -122,6 +177,9 @@ pub fn written_at(check: &Check) -> String {
 
 /// The reviewers by name, and the focused pass when it ran.
 pub fn reviewers_line(report: &ReviewReport, reviewers: &[String]) -> String {
+    if reviewers.is_empty() {
+        return "none ran".to_owned();
+    }
     let named = reviewers.join(", ");
     match &report.focused {
         Some(run) if run.error.is_none() => {
@@ -187,6 +245,9 @@ pub fn report_markdown(report: &ReviewReport) -> String {
         short(&report.base),
         reviewers_line(report, &reviewers),
     );
+    if let Some(round) = round_text(report) {
+        let _ = writeln!(page, "{}\n", inline(&round));
+    }
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
     if fix.is_empty() && ask.is_empty() {
@@ -205,6 +266,27 @@ pub fn report_markdown(report: &ReviewReport) -> String {
     if !follow_ups.is_empty() {
         let _ = writeln!(page, "## Follow-ups ({})\n\n{FOLLOW_UPS}\n", follow_ups.len());
         follow_ups.iter().for_each(|found| finding(&mut page, found));
+    }
+    // Named, for the reader to see what the fix settled. They need nothing done.
+    let resolved: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.withheld_as == Some(WithheldAs::Resolved))
+        .collect();
+    if !resolved.is_empty() {
+        let _ = writeln!(page, "## Resolved since the last review ({})\n", resolved.len());
+        for found in &resolved {
+            let why = found.carried.as_ref().map_or("", |carried| carried.why.trim());
+            let _ = writeln!(
+                page,
+                "- {} (`{}`){}{}",
+                inline(&found.title),
+                without_line_breaks(&found.file).replace('`', "'"),
+                if why.is_empty() { "" } else { ": " },
+                inline(why),
+            );
+        }
+        page.push('\n');
     }
     let counts = report.withheld_counts();
     if !counts.is_empty() {

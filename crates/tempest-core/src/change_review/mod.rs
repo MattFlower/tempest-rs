@@ -24,6 +24,7 @@ pub mod page;
 pub mod progress;
 pub mod prompt;
 pub mod replay;
+mod rereview;
 pub mod scope;
 pub mod settings;
 pub mod snapshot;
@@ -56,7 +57,7 @@ pub const COMMAND_NAME: &str = "tempest:change-review";
 /// Short description shown in agent slash-command pickers and `prompts/list`.
 pub const COMMAND_DESCRIPTION: &str = "Run Tempest Change Review on the current worktree";
 /// How to run a review and what to do with its report, whenever one is run.
-pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, or the rules had withheld it as not this change's and the check says it is, so tell the user the finding and the quotation and let them decide. Follow-ups are real problems this change did not cause: do not look into them or fix any of your own accord, and do not hold up a pull request for them. Once the rest is dealt with, list them to the user in one message, those marked serious first, and ask what to do with each: a new session, a ticket, a fix here in a commit of its own, or nothing. Then call handle_follow_up (or run `tempest review follow-up`) for each with what they chose. If they do not choose, leave it. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left.";
+pub const AGENT_HOW: &str = "How: stage new files first (git add), since untracked files are not reviewed. Call start_change_review with `request` set to what the user asked for, in their own words: the change is measured against it. It returns at once with a review_id, and the review takes several minutes. Call wait_for_change_review with that id, and again each time it answers that the review is still running. When it is done: fix every finding under Fix, and only what the finding describes: do not widen the change to code around it. A finding marked not checked was not verified: check it against the code first, and leave it alone if it is wrong, was there before this change, or is done on purpose. Change nothing for a finding under Ask first: something written (it is quoted) says the behaviour is meant, or the finding is a defect only under one reading of the request, or the code that is wrong is older than this change and fixing it would widen the change, or the rules had withheld it as not this change's and the check says it is, so tell the user the finding and the quotation and let them decide. Follow-ups are real problems this change did not cause: do not look into them or fix any of your own accord, and do not hold up a pull request for them. Once the rest is dealt with, list them to the user in one message, those marked serious first, and ask what to do with each: a new session, a ticket, a fix here in a commit of its own, or nothing. Then call handle_follow_up (or run `tempest review follow-up`) for each with what they chose. If they do not choose, leave it. Leave alone what the report counts as not shown: it is minor, was there before the change, is not part of it or could not be confirmed, and it is no reason to change anything. A report with nothing in it means the change is ready, and is not a reason to look for something to fix. Review one change at most twice (once, and once more after fixing what it found), then tell the user what is left. The second time is a re-review, and is started the same way: it looks for new findings only in what you edited since the first, and says of each earlier finding whether it is resolved or still present. A finding it counts as resolved needs nothing further. One still present is to be fixed as before when it is under Fix, and stays the user's to decide when it is under Ask first. One carried forward because its file was not edited, or because the check could not tell: if you have already dealt with it, tell the user so and change nothing more for it. Do not ask for a review of the whole change again (`full`, or `tempest review --full`) unless the user does: it raises new small findings all over the change, and fixing those is how a change grows.";
 
 /// Maximum characters forwarded from a `/tempest:change-review` argument,
 /// matching the reviewer prompt cap in [`prompt`].
@@ -204,6 +205,17 @@ lenient_enum! {
 }
 
 lenient_enum! {
+    /// In a re-review, whether the problem came with the edit since the
+    /// last review, or the code as it was reviewed had it already.
+    pub enum Since {
+        Edit => "edit" | "caused",
+        ThereBefore => "there_before" | "there before" | "before",
+        Unasked => "unasked",
+    }
+    default Unasked
+}
+
+lenient_enum! {
     /// What is written down about the behaviour a finding objects to:
     /// that it is meant (`stated`), nothing, or that it should be as the
     /// finding wants.
@@ -236,6 +248,71 @@ lenient_enum! {
     default Unrated
 }
 
+lenient_enum! {
+    /// How an earlier review's finding stands now that the change has been
+    /// edited. `unchanged` is never the checker's answer: it is what a
+    /// finding is when the edit did not touch its file, and nobody was asked.
+    pub enum Standing {
+        Resolved => "resolved" | "fixed",
+        StillPresent => "still_present" | "present" | "still_open",
+        CannotTell => "cannot_tell" | "unsure" | "unclear",
+        Unchanged => "unchanged",
+    }
+    default CannotTell
+}
+
+/// A finding an earlier review made, carried into a re-review as something
+/// still owed an answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Carried {
+    /// The review it is carried from, and its id there.
+    pub review: String,
+    pub id: String,
+    /// How many reviews in a row have carried it.
+    pub rounds: u32,
+    pub standing: Standing,
+    /// What the checker traced, when it was asked.
+    #[serde(deserialize_with = "lenient_text")]
+    pub why: String,
+    /// For `resolved`: the code that now prevents it, and where.
+    #[serde(deserialize_with = "lenient_text")]
+    pub quote: String,
+    #[serde(deserialize_with = "lenient_text")]
+    pub source: String,
+}
+
+/// What kind of review a report is of, and for a re-review what the round
+/// did: how much the fix changed, and what became of the earlier findings.
+/// Round over round, this is how much fixing grows a change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Round {
+    /// 1 for a review of the whole change, one more for each re-review after it.
+    pub number: u32,
+    /// Why the whole change was reviewed. `None` for a re-review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_because: Option<String>,
+    /// The review this one follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// What was edited since that review.
+    pub fix_files: usize,
+    pub fix_additions: usize,
+    pub fix_deletions: usize,
+    /// Of that review's findings under Fix and Ask first.
+    pub resolved: usize,
+    pub still_open: usize,
+    /// Findings under Fix and Ask first that this review made itself.
+    pub new_findings: usize,
+}
+
+impl Round {
+    pub fn is_rereview(&self) -> bool {
+        self.full_because.is_none()
+    }
+}
+
 /// What the checker made of a finding.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -265,6 +342,16 @@ pub struct Check {
     pub passage_found: bool,
     #[serde(deserialize_with = "lenient_text")]
     pub other_reading: String,
+    /// Asked only in a re-review. When the problem was there before the
+    /// edit: the code as it was reviewed that shows it, where it is, and
+    /// whether it was found there in the state that was reviewed.
+    #[serde(alias = "since_review")]
+    pub since_review: Since,
+    #[serde(alias = "reviewed_quote", deserialize_with = "lenient_text")]
+    pub reviewed_quote: String,
+    #[serde(alias = "reviewed_source", deserialize_with = "lenient_text")]
+    pub reviewed_source: String,
+    pub reviewed_found: bool,
     /// Asked only of what is headed for Ask first, with the reason.
     pub harm: Harm,
     #[serde(deserialize_with = "lenient_text")]
@@ -416,10 +503,17 @@ pub enum WithheldAs {
     BesideChange,
     /// A follow-up the user has already said what to do about.
     AlreadyDecided,
+    /// In a re-review: not tied to a line written since the earlier review,
+    /// which covered the rest.
+    OutsideFix,
+    /// In a re-review: an earlier review's finding that the code no longer
+    /// shows, by the checker's reading and the code it quotes.
+    Resolved,
 }
 
 impl WithheldAs {
-    pub const ALL: [WithheldAs; 7] = [
+    pub const ALL: [WithheldAs; 9] = [
+        Self::Resolved,
         Self::Unconfirmed,
         Self::BesideChange,
         Self::Minor,
@@ -427,6 +521,7 @@ impl WithheldAs {
         Self::PreExisting,
         Self::OutOfScope,
         Self::AlreadyDecided,
+        Self::OutsideFix,
     ];
 
     /// As a count is worded: "3 minor", "1 not tied to the change".
@@ -439,6 +534,8 @@ impl WithheldAs {
             Self::Unconfirmed => "not confirmed",
             Self::BesideChange => "from one reviewer, beside the change",
             Self::AlreadyDecided => "already decided as follow-ups",
+            Self::OutsideFix => "not about what changed since the last review",
+            Self::Resolved => "resolved since the last review",
         }
     }
 }
@@ -707,6 +804,9 @@ pub struct Finding {
     /// What the checker made of it, when it was checked.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub check: Option<Check>,
+    /// In a re-review: that an earlier review made it, and how it stands.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub carried: Option<Carried>,
 }
 
 /// How one reviewer's run went.
@@ -759,6 +859,14 @@ pub struct ReviewReport {
     /// How the review was invoked (`mcp`, `cli`, `app`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub invoked_by: Option<String>,
+    /// The tracked files as they were when reviewed, uncommitted work
+    /// included, as a git tree: what a later review measures the fix from.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reviewed_tree: Option<String>,
+    /// Whether the whole change was reviewed or only what was edited since
+    /// an earlier review, and what that round did. Older reports have none.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub round: Option<Round>,
     /// To fix first, then to ask about, then what is withheld.
     pub findings: Vec<Finding>,
     /// What a reader should know about how far the review reached.
@@ -799,6 +907,8 @@ pub struct ReviewRequest<'a> {
     pub invoked_by: Option<&'a str>,
     /// Where the review was started from (CLI, MCP, app), for opt-in statistics.
     pub source: ReviewSource,
+    /// Review the whole change even when an earlier review of it is saved.
+    pub full: bool,
 }
 
 /// Two reviewers: the ones named, else Claude and Codex if both are
@@ -929,11 +1039,39 @@ fn run_review_inner(
     )
     .map_err(|e| format!("Architecture check failed: {e}"))?;
     let mut review_snapshot = snapshot::capture_initial_snapshot(&review_id, &scope);
+    // What this review is of, for the next one to measure the fix from.
+    let reviewed_tree = scope::reviewed_tree(&scope.worktree, &git);
+    // A change reviewed before is reviewed again only where it was edited
+    // since (`rereview`); otherwise the report says why all of it was.
+    let (earlier, full_because) = match rereview::earlier(paths, &scope, &git, request.full) {
+        Ok(earlier) => (Some(earlier), None),
+        Err(why) => (None, Some(why)),
+    };
+    let fix = earlier.as_ref().map(|earlier| &earlier.fix);
+    // With nothing edited since, there is nothing to review again.
+    let idle = fix.is_some_and(|fix| fix.files.is_empty());
+    let mut owed = earlier.as_ref().map(|earlier| rereview::obligations(paths, earlier));
+    // A re-review is of the same change, for the same request.
+    let inherited = earlier.as_ref().and_then(|earlier| earlier.report.request.clone());
+    let request = &ReviewRequest {
+        request: request.request.filter(|text| !text.trim().is_empty()).or(inherited.as_deref()),
+        ..request.clone()
+    };
     let agents = choose_reviewers(context, &request.reviewers)?;
     let has_request = request.request.is_some_and(|text| !text.trim().is_empty());
     let request_truncated =
         request.request.is_some_and(|text| text.trim().chars().count() > prompt::MAX_REQUEST_CHARS);
-    let prompt = prompt::review_prompt(&scope, request.request);
+    // What the earlier review found and this one still shows: reviewers of
+    // the edit are told, so as not to report it again in other words.
+    let known: Vec<&Finding> = owed
+        .iter()
+        .flat_map(|owed| owed.asked.iter().chain(&owed.kept))
+        .filter(|finding| finding.tier != Tier::Withheld)
+        .collect();
+    let prompt = match fix {
+        Some(fix) => prompt::rereview_prompt(&scope, fix, request.request, &known),
+        None => prompt::review_prompt(&scope, request.request),
+    };
     // The repository's root, wherever in it the review was asked for.
     let worktree: &Path = &scope.worktree;
 
@@ -954,8 +1092,25 @@ fn run_review_inner(
     // only tries to get past the filters the change adds and to find an
     // output that skips one. Measured, general review misses those and
     // this finds most of them; Claude asked the same found none.
-    let focused_for = agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex);
-    let focused_prompt = focused_for.map(|_| prompt::focused_prompt(&scope));
+    let focused_for =
+        agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex).filter(|_| !idle);
+    let focused_prompt = focused_for.map(|_| match fix {
+        Some(fix) => prompt::focused_fix_prompt(&scope, fix, &known),
+        None => prompt::focused_prompt(&scope),
+    });
+    // How the earlier findings stand is asked of the checker while the
+    // reviewers run: neither needs the other's answer.
+    let checker_agent = choose_checker(context, &agents);
+    let standing_prompts: Vec<String> = match (fix, &owed) {
+        (Some(fix), Some(owed)) => owed
+            .asked
+            .chunks(CHECK_BATCH)
+            .map(|batch| {
+                prompt::standing_prompt(&scope, fix, &batch.iter().collect::<Vec<&Finding>>())
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let focused_task_index = focused_prompt.as_ref().map(|_| names.len());
     tracker.update(|p| {
         p.worktree = worktree.to_string_lossy().into_owned();
@@ -981,19 +1136,40 @@ fn run_review_inner(
                 error: None,
             });
         }
-        p.detail = Some(format!(
-            "{} files (+{} −{}) against {}",
-            scope.files.len(),
-            scope.additions(),
-            scope.deletions(),
-            scope.base_name,
-        ));
+        p.detail = Some(match (&earlier, fix) {
+            (Some(earlier), Some(fix)) => format!(
+                "Re-review: {} files (+{} −{}) edited since review {}",
+                fix.files.len(),
+                fix.additions(),
+                fix.deletions(),
+                earlier.report.id,
+            ),
+            _ => format!(
+                "{} files (+{} −{}) against {}",
+                scope.files.len(),
+                scope.additions(),
+                scope.deletions(),
+                scope.base_name,
+            ),
+        });
     });
 
     let tracker_ref = &tracker;
     let reviewers_started = Instant::now();
-    let (replies, focused): (Vec<(Result<RawReview, String>, u64)>, _) =
+    let (replies, focused, standings): (Vec<(Result<RawReview, String>, u64)>, _, _) =
         std::thread::scope(|threads| {
+            let standing_prompts = &standing_prompts;
+            let standings = threads.spawn(move || {
+                ask_checker(
+                    context,
+                    checker_agent,
+                    settings::Stage::Check,
+                    worktree,
+                    standing_prompts,
+                    rereview::parse_standings,
+                    &|| {},
+                )
+            });
             let focused = focused_prompt.as_deref().map(|prompt| {
                 threads.spawn(move || {
                     let t0 = Instant::now();
@@ -1031,11 +1207,15 @@ fn run_review_inner(
                 .map(|(idx, invocation)| {
                     threads.spawn(move || {
                         let t0 = Instant::now();
-                        let result = invocation
-                            .as_ref()
-                            .map_err(Clone::clone)
-                            .and_then(|inv| runner.run(inv, worktree, REVIEW_TIMEOUT))
-                            .and_then(|printed| parse_review(&printed));
+                        let result = if idle {
+                            Ok(RawReview::default())
+                        } else {
+                            invocation
+                                .as_ref()
+                                .map_err(Clone::clone)
+                                .and_then(|inv| runner.run(inv, worktree, REVIEW_TIMEOUT))
+                                .and_then(|printed| parse_review(&printed))
+                        };
                         tracker_ref.update(|p| {
                             if let Some(task) = p.reviewers.get_mut(idx) {
                                 match &result {
@@ -1065,7 +1245,8 @@ fn run_review_inner(
             let focused = focused.map(|thread| {
                 thread.join().unwrap_or_else(|_| (Err("The focused pass panicked.".to_owned()), 0))
             });
-            (replies, focused)
+            let standings = standings.join().unwrap_or_default();
+            (replies, focused, standings)
         });
     let reviewers_duration_ms = reviewers_started.elapsed().as_millis() as u64;
 
@@ -1180,13 +1361,41 @@ fn run_review_inner(
         if pairing_mode == "skipped" { 0 } else { pairing_started.elapsed().as_millis() as u64 };
     let pairs_found = pairs.len();
 
-    let mut sources = Sources::new(&scope);
+    // In a re-review a finding must be tied to the edit, as in a whole
+    // review it must be tied to the change.
+    let mut sources = Sources::new(fix.unwrap_or(&scope));
     let mut assessed: Vec<Vec<Assessed>> = Vec::new();
     for (reviewer, findings) in raw.into_iter().enumerate() {
         assessed.push(
-            findings.into_iter().map(|f| assess(&mut sources, f, reviewer, has_request)).collect(),
+            findings
+                .into_iter()
+                .map(|f| {
+                    let mut assessed = assess(&mut sources, f, reviewer, has_request);
+                    if fix.is_some() {
+                        decide::outside_fix(&mut assessed);
+                    }
+                    assessed
+                })
+                .collect(),
         );
     }
+    // How the earlier findings stand, by the checker's answers.
+    let mut standings_answered = false;
+    if let Some(owed) = &mut owed {
+        let unanswered = rereview::settle(&mut owed.asked, standings, &mut sources);
+        standings_answered = unanswered < owed.asked.len();
+        if unanswered > 0 {
+            notes.push(format!(
+                "{} from the earlier review {} not checked again, because that step did not finish for {}: {} carried forward as still open. Check each against the code before changing anything for it.",
+                if unanswered == 1 { "One finding".to_owned() } else { format!("{unanswered} findings") },
+                if unanswered == 1 { "was" } else { "were" },
+                if unanswered == 1 { "it" } else { "them" },
+                if unanswered == 1 { "it is" } else { "they are" },
+            ));
+        }
+    }
+    // What the checker quotes may be anywhere in the change.
+    let mut sources = Sources::new(&scope);
     let mut findings = decide::decide(&assessed[0], &assessed[1], &pairs, &names);
 
     let mut deterministic: Vec<_> = arch_violations
@@ -1226,12 +1435,12 @@ fn run_review_inner(
     let mut reading_batch_failures = 0usize;
     let mut harm_duration_ms = 0u64;
     if !asked_about.is_empty() {
-        let agent = choose_checker(context, &agents);
+        let agent = checker_agent;
         let batches: Vec<&[&Finding]> =
             to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
         let prompts: Vec<String> = batches
             .iter()
-            .map(|batch| prompt::check_prompt(&scope, request.request, batch))
+            .map(|batch| prompt::check_prompt(&scope, fix, request.request, batch))
             .collect();
         tracker.update(|p| {
             p.stage = progress::ReviewStage::Checking;
@@ -1283,6 +1492,16 @@ fn run_review_inner(
                 };
             if is_arch {
                 architecture::pin(&mut check);
+            }
+            // The checker's word that a problem is older than the edit
+            // counts only with the reviewed code that shows it.
+            check.reviewed_found = check.since_review == Since::ThereBefore
+                && !is_arch
+                && fix.is_some_and(|fix| {
+                    rereview::was_reviewed(fix, &git, &check.reviewed_source, &check.reviewed_quote)
+                });
+            if fix.is_none() {
+                check.since_review = Since::Unasked;
             }
             // Only the later questions may say how the request reads, or
             // how bad it would be to leave.
@@ -1418,6 +1637,42 @@ fn run_review_inner(
     }
     let checked_count = checks.len();
     let unchecked = decide::settle(&mut findings, checks, &decided);
+    // What the earlier review found joins what this one did.
+    let round = match (&earlier, owed) {
+        (Some(earlier), Some(owed)) => {
+            if standings_answered && checker.is_none() {
+                checker = Some(checker_agent.display_name().to_owned());
+            }
+            rereview::carry_architecture(&earlier.report, &mut findings);
+            findings.extend(owed.asked);
+            findings.extend(owed.kept);
+            decide::in_order(&mut findings);
+            let previous = &earlier.report.id;
+            notes.push(if idle {
+                format!(
+                    "Nothing has been edited since review {previous}, so nothing was reviewed again: what it found is carried forward as it was. `tempest review --full` reviews the whole change again."
+                )
+            } else {
+                format!(
+                    "This is a re-review: only what was edited since review {previous} was looked at for new findings, and that review's findings were checked again where the edit touched their file. `tempest review --full` reviews the whole change again."
+                )
+            });
+            rereview::round(earlier, &findings)
+        }
+        _ => Round {
+            number: 1,
+            full_because,
+            new_findings: findings
+                .iter()
+                .filter(|finding| matches!(finding.tier, Tier::Fix | Tier::Ask))
+                .count(),
+            ..Default::default()
+        },
+    };
+    if idle {
+        runs.clear();
+        reviewer_stats.clear();
+    }
     if unchecked > 0 {
         notes.push(format!(
             "{} under Fix {} not checked against the code, because that step did not finish for {}. Check that each is right, comes from this change and is not something done on purpose before fixing it.",
@@ -1469,6 +1724,8 @@ fn run_review_inner(
         checker,
         request: saved_request,
         invoked_by: invoked_by.map(str::to_owned),
+        reviewed_tree,
+        round: Some(round),
         findings,
         notes,
     };

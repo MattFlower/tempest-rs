@@ -59,6 +59,22 @@ fn run(tool: &Tool, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
     Ok(output.stdout.trim().to_owned())
 }
 
+/// Whether `slug` is a valid `owner/repo` GitHub repository slug (each part
+/// starts with an ASCII alphanumeric character and contains only ASCII
+/// alphanumeric characters, `.`, `_`, or `-`). Rejects URLs, credentials,
+/// leading dashes, whitespace, and extra path segments before passing to `gh`.
+pub fn is_valid_repo_slug(slug: &str) -> bool {
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    valid_part(owner) && valid_part(repo)
+}
+
 /// `owner/repo` from a GitHub remote, in either spelling:
 /// `git@github.com:owner/repo.git` or `https://github.com/owner/repo`.
 /// `None` for a remote that is not on github.com.
@@ -143,10 +159,7 @@ pub(crate) fn repo_git_dir(tools: &Tools, repo_path: &Path) -> Result<Option<Pat
 
 /// List `(remote_name, url)` pairs for a Git or Jujutsu repository (colocated
 /// or non-colocated).
-pub(crate) fn list_repo_remotes(
-    tools: &Tools,
-    repo_path: &Path,
-) -> Result<Vec<(String, String)>, String> {
+pub fn list_repo_remotes(tools: &Tools, repo_path: &Path) -> Result<Vec<(String, String)>, String> {
     if is_non_colocated_jj(repo_path) {
         let output = tools
             .jj

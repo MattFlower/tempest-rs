@@ -445,6 +445,7 @@ pub(crate) struct AppCore {
         Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     pub(super) issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
+    pub(super) pr_checkouts: BTreeMap<String, tempest_core::worktree::PrCheckoutLink>,
     /// Asks Linear about issues for New Worktree's From Linear; tests give
     /// a stand-in.
     pub(super) linear: tempest_linear::LinearIssueProvider,
@@ -845,6 +846,7 @@ impl AppCore {
             keep_phase2_gate: None,
             repo_settings: HashMap::new(),
             issue_links: BTreeMap::new(),
+            pr_checkouts: BTreeMap::new(),
             linear,
             linear_settings: Default::default(),
             cloud_client: tempest_claude_cloud::CloudClient::system(),
@@ -2770,6 +2772,7 @@ impl AppCore {
             cloud_worktrees,
             moved_worktrees,
             issue_links,
+            pr_checkouts,
             diff_comments,
             diff_comments_warning,
             review_sessions,
@@ -2792,6 +2795,7 @@ impl AppCore {
         self.moved_worktrees = moved_worktrees;
         self.fan_out_runs = fan_out_runs;
         self.issue_links = issue_links;
+        self.pr_checkouts = pr_checkouts;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
         if let Some(warning) = diff_comments_warning {
@@ -3023,7 +3027,7 @@ impl AppCore {
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
                 let paths = refresh_paths.clone();
-                let (changes, infos, issue_links) = cx
+                let (changes, infos, issue_links, pr_checkouts) = cx
                     .background_executor()
                     .spawn(async move {
                         trace.measure_sync("sidebar.refresh", None, || {
@@ -3052,7 +3056,9 @@ impl AppCore {
                             infos.extend(collect_host_worktree_timestamps(host_batches));
                             let issue_links =
                                 tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
-                            (changes, infos, issue_links)
+                            let pr_checkouts =
+                                tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
+                            (changes, infos, issue_links, pr_checkouts)
                         })
                     })
                     .await;
@@ -3066,6 +3072,10 @@ impl AppCore {
                     this.refresh_gardening(cx);
                     if this.issue_links != issue_links {
                         this.issue_links = issue_links;
+                    }
+                    if this.pr_checkouts != pr_checkouts {
+                        this.pr_checkouts = pr_checkouts;
+                        this.nudge_branch_pr_discovery();
                     }
                     cx.notify();
                 });
@@ -3385,18 +3395,31 @@ impl AppCore {
         };
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
-            let (changes, issue_links) = cx
+            let (changes, issue_links, pr_checkouts) = cx
                 .background_executor()
                 .spawn(async move {
                     let changes = manager.lock().check_for_worktree_changes();
                     let links = tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
-                    (changes, links)
+                    let pr_checkouts =
+                        tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
+                    (changes, links, pr_checkouts)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let mut changed = !changes.is_empty();
                 let had_changes = changed;
+                let mut added_worktree = false;
                 for (repo_id, worktrees) in changes {
+                    let prev_paths: HashSet<&str> = this
+                        .worktrees
+                        .get(&repo_id)
+                        .into_iter()
+                        .flatten()
+                        .map(|wt| wt.path.as_str())
+                        .collect();
+                    if worktrees.iter().any(|wt| !prev_paths.contains(wt.path.as_str())) {
+                        added_worktree = true;
+                    }
                     this.worktrees.insert(repo_id, worktrees);
                 }
                 this.reload_fan_out_runs(cx);
@@ -3404,8 +3427,17 @@ impl AppCore {
                     this.issue_links = issue_links;
                     changed = true;
                 }
+                let mut pr_checkouts_changed = false;
+                if this.pr_checkouts != pr_checkouts {
+                    this.pr_checkouts = pr_checkouts;
+                    pr_checkouts_changed = true;
+                    changed = true;
+                }
                 if had_changes {
                     this.refresh_sidebar_info(cx);
+                }
+                if added_worktree || pr_checkouts_changed {
+                    this.nudge_branch_pr_discovery();
                 }
                 if changed {
                     cx.notify();
@@ -3653,8 +3685,22 @@ impl AppCore {
         if changes.is_empty() {
             return;
         }
+        let mut added_worktree = false;
         for (repo_id, worktrees) in changes {
+            let prev_paths: HashSet<&str> = self
+                .worktrees
+                .get(&repo_id)
+                .into_iter()
+                .flatten()
+                .map(|wt| wt.path.as_str())
+                .collect();
+            if worktrees.iter().any(|wt| !prev_paths.contains(wt.path.as_str())) {
+                added_worktree = true;
+            }
             self.worktrees.insert(repo_id, worktrees);
+        }
+        if added_worktree {
+            self.nudge_branch_pr_discovery();
         }
         let known: HashSet<String> =
             self.worktrees.values().flatten().map(|worktree| worktree.path.clone()).collect();

@@ -7,18 +7,23 @@
 //! [`WorktreeManager::sidebar_targets`], then call
 //! [`SidebarTarget::info`] on each.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder, home_dir,
-    load_repo_paths, save_repo_paths,
+    load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
 use crate::types::VcsType;
 use crate::vcs::{
@@ -31,6 +36,171 @@ use crate::worktree_include::{
     snapshot_git_worktree_dirs,
 };
 use crate::worktree_titles::{self, TitleOutcome, TitleSource};
+
+/// A pull request that a worktree was checked out from, persisted in
+/// `pr-checkouts.json` keyed by worktree path so both Git and Jujutsu checkouts
+/// (including fork PRs, non-`origin` remotes, custom names, and CLI/MCP
+/// creations) retain their exact pull request target across restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrCheckoutLink {
+    /// Repository slug (`owner/repo`) the pull request belongs to.
+    pub repo_slug: String,
+    pub number: u64,
+    pub url: String,
+    /// Local branch checked out for the PR (Git: `tempest/pr-…`; Jujutsu: `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Verified commit OID of the fetched pull request head.
+    pub head_oid: String,
+}
+
+/// Persistent mapping from worktree paths to the pull request they were checked
+/// out from (`pr-checkouts.json`). Uses a locked, fail-closed read-modify-write
+/// cycle so CLI, MCP, and app processes never clobber each other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrCheckoutStore {
+    file: PathBuf,
+    links: BTreeMap<String, PrCheckoutLink>,
+}
+
+struct PrCheckoutFileLock {
+    _file: fs::File,
+}
+
+impl PrCheckoutFileLock {
+    fn acquire(target_file: &Path) -> io::Result<Self> {
+        if let Some(parent) = target_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut lock_name = target_file.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrCheckoutFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl PrCheckoutStore {
+    /// Load for read-only display. Returns an empty map if the file is missing
+    /// or unreadable; mutations must use [`Self::update`] / [`Self::update_if_changed`]
+    /// so a corrupt or unreadable file is never overwritten with an empty map.
+    pub fn load(paths: &Paths) -> Self {
+        Self::load_from(paths.pr_checkouts_file())
+    }
+
+    pub fn load_from(file: PathBuf) -> Self {
+        Self::try_load_from(file.clone()).unwrap_or_else(|_| Self { file, links: BTreeMap::new() })
+    }
+
+    pub fn try_load_from(file: PathBuf) -> Result<Self, String> {
+        let raw = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self { file, links: BTreeMap::new() });
+            }
+            Err(error) => return Err(format!("could not read {}: {error}", file.display())),
+        };
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("corrupt {}: {error}", file.display()))?;
+        let Some(map) = parsed.as_object() else {
+            return Err(format!("corrupt {}: expected JSON object", file.display()));
+        };
+        let mut links = BTreeMap::new();
+        for (path, value) in map {
+            let link =
+                serde_json::from_value::<PrCheckoutLink>(value.clone()).map_err(|error| {
+                    format!("corrupt entry for {path:?} in {}: {error}", file.display())
+                })?;
+            links.insert(path.clone(), link);
+        }
+        Ok(Self { file, links })
+    }
+
+    pub fn update_if_changed(
+        paths: &Paths,
+        f: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<bool, String> {
+        let file = paths.pr_checkouts_file();
+        let _lock = PrCheckoutFileLock::acquire(&file)
+            .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
+        let mut store = Self::try_load_from(file)?;
+        let changed = f(&mut store);
+        if changed {
+            store
+                .save()
+                .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
+        }
+        Ok(changed)
+    }
+
+    pub fn update<R>(paths: &Paths, f: impl FnOnce(&mut Self) -> R) -> Result<R, String> {
+        let file = paths.pr_checkouts_file();
+        let _lock = PrCheckoutFileLock::acquire(&file)
+            .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
+        let mut store = Self::try_load_from(file)?;
+        let out = f(&mut store);
+        store
+            .save()
+            .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
+        Ok(out)
+    }
+
+    pub fn get(&self, worktree_path: &str) -> Option<&PrCheckoutLink> {
+        self.links.get(worktree_path)
+    }
+
+    pub fn all(&self) -> &BTreeMap<String, PrCheckoutLink> {
+        &self.links
+    }
+
+    pub fn set(&mut self, worktree_path: &str, link: PrCheckoutLink) {
+        self.links.insert(worktree_path.to_owned(), link);
+    }
+
+    pub fn remove(&mut self, worktree_path: &str) -> bool {
+        self.links.remove(worktree_path).is_some()
+    }
+
+    pub fn migrate(&mut self, old_path: &str, new_path: &str) -> bool {
+        let Some(link) = self.links.remove(old_path) else {
+            return false;
+        };
+        self.links.insert(new_path.to_owned(), link);
+        true
+    }
+
+    fn save(&self) -> io::Result<()> {
+        write_atomic(&self.file, &to_pretty_json(&self.links))
+    }
+}
 
 /// A repository in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -944,7 +1114,8 @@ impl WorktreeManager {
                 .open_child(OsStr::new(name))
                 .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
         });
-        let created = self.finish_created_worktree(
+        let vcs_type = provider.vcs_type();
+        let mut created = self.finish_created_worktree(
             repo_id,
             &repo_path,
             provider,
@@ -957,6 +1128,20 @@ impl WorktreeManager {
             pre_existing_gitdirs,
             options,
         );
+        if !review.repo_slug.is_empty() && review.number > 0 {
+            let link = PrCheckoutLink {
+                repo_slug: review.repo_slug.clone(),
+                number: review.number,
+                url: review.url.clone(),
+                branch: (vcs_type == VcsType::Git).then(|| review.branch.clone()),
+                head_oid: review.head_oid.clone(),
+            };
+            if let Err(error) = PrCheckoutStore::update(&self.paths, |links| {
+                links.set(&created.worktree.path, link);
+            }) {
+                created.warnings.push(format!("Could not save PR checkout link: {error}"));
+            }
+        }
         drop(reserved_dst);
         Ok(created)
     }
@@ -978,9 +1163,9 @@ impl WorktreeManager {
     ) -> CreatedWorktree {
         let path = root.to_string_lossy().into_owned();
         // A worktree once at this path, removed without Tempest, may have
-        // left its title behind; it is not this one's. Should that fail the
-        // old title shows, which is not worth failing the worktree over.
+        // left its title or PR checkout link behind; it is not this one's.
         let _ = worktree_titles::remove(&self.paths, &path);
+        let _ = PrCheckoutStore::update_if_changed(&self.paths, |links| links.remove(&path));
         let worktree = Worktree {
             id: stable_id(&path),
             name: name.to_owned(),
@@ -1302,6 +1487,9 @@ impl WorktreeManager {
                     new_path, worktree.path
                 )
             });
+        let _ = PrCheckoutStore::update_if_changed(&self.paths, |links| {
+            links.migrate(&worktree.path, &new_path)
+        });
 
         let entry = &mut self.repos[repo_index];
         entry.worktrees[index] = renamed.clone();
@@ -1541,6 +1729,8 @@ impl WorktreeManager {
         // Should this fail, the entry is cleared when a worktree is next
         // made at this path.
         let _ = worktree_titles::remove(&self.paths, &worktree.path);
+        let _ =
+            PrCheckoutStore::update_if_changed(&self.paths, |links| links.remove(&worktree.path));
         self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
@@ -2844,6 +3034,10 @@ mod tests {
             branch: "tempest/pr-99".to_owned(),
             start_point: head_oid.clone(),
             head_oid,
+            repo_slug: "owner/app".to_owned(),
+            number: 99,
+            title: "Preexisting PR".to_owned(),
+            state: Some(crate::pr::review::DetailState::Open),
             url: "https://github.com/owner/app/pull/99".to_owned(),
         };
         let pr_created = manager
@@ -2986,5 +3180,72 @@ mod tests {
         let reloaded = crate::config::RepoSettingsStore::load(&paths);
         assert_eq!(reloaded.get("/repo/a"), initial_a);
         assert_eq!(reloaded.get("/repo/b"), settings_b);
+    }
+
+    #[test]
+    fn pr_checkout_store_persists_migrates_cleans_and_fails_closed() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let head_oid = git_rev_parse(&repo_path, "HEAD");
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let review = crate::pr::review::ReviewBranch {
+            worktree_name: "pr-58-indicator".to_owned(),
+            branch: "tempest/pr-upstream-58".to_owned(),
+            start_point: head_oid.clone(),
+            head_oid: head_oid.clone(),
+            repo_slug: "org/upstream".to_owned(),
+            number: 58,
+            title: "Indicator".to_owned(),
+            state: None,
+            url: "https://github.com/org/upstream/pull/58".to_owned(),
+        };
+
+        let created = manager
+            .create_worktree_from_pr(
+                &repo.id,
+                Some("custom-review"),
+                &review,
+                CreateWorktreeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(review.state, None);
+        let store = PrCheckoutStore::load(&fixture.paths);
+        let link = store.get(&created.worktree.path).expect("PR checkout link persisted");
+        assert_eq!(link.repo_slug, "org/upstream");
+        assert_eq!(link.number, 58);
+        assert_eq!(link.url, "https://github.com/org/upstream/pull/58");
+        assert_eq!(link.branch.as_deref(), Some("tempest/pr-upstream-58"));
+        assert_eq!(link.head_oid, head_oid);
+
+        let renamed = manager.rename_worktree(&created.worktree.id, "renamed-review").unwrap();
+        let store = PrCheckoutStore::load(&fixture.paths);
+        assert_eq!(store.get(&created.worktree.path), None);
+        assert_eq!(
+            store.get(&renamed.worktree.path).map(|l| (l.repo_slug.as_str(), l.number)),
+            Some(("org/upstream", 58))
+        );
+
+        manager.archive_worktree(&renamed.worktree.id, false).unwrap();
+        let store = PrCheckoutStore::load(&fixture.paths);
+        assert_eq!(store.get(&renamed.worktree.path), None);
+
+        // Corrupt JSON must fail closed on update instead of overwriting.
+        std::fs::write(fixture.paths.pr_checkouts_file(), "{corrupt").unwrap();
+        let err = PrCheckoutStore::update(&fixture.paths, |s| {
+            s.set(
+                "/wt/x",
+                PrCheckoutLink {
+                    repo_slug: "o/r".into(),
+                    number: 1,
+                    url: "https://github.com/o/r/pull/1".into(),
+                    branch: Some("tempest/pr-1".into()),
+                    head_oid: "0123456789abcdef0123".into(),
+                },
+            );
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(fixture.paths.pr_checkouts_file()).unwrap(), "{corrupt");
     }
 }

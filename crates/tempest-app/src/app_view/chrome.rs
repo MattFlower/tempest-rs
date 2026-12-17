@@ -189,8 +189,45 @@ impl AppView {
             .flex()
             .items_center()
             .justify_end()
+            .gap_1()
+            .child(self.render_pr_auto_review_toggle(cx))
             .child(self.render_notifications_toggle(cx));
         TitleBar::new().child(left).child(title).child(right).into_any_element()
+    }
+
+    /// The PR Auto-Review toggle in the upper-right of the title bar, next to
+    /// the notifications toggle: left-click enables or disables auto-review
+    /// globally (prompting if reviews are in progress); right-click opens
+    /// Settings → PR Auto-Review.
+    fn render_pr_auto_review_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (cfg, in_progress) = {
+            let core = self.core.read(cx);
+            (core.config.pr_auto_review_config(), core.in_progress_auto_review_count())
+        };
+        let (icon, color, toggled, tooltip) = pr_auto_review_toggle_presentation(&cfg, in_progress);
+        div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_settings_on_page("pr-auto-review", window, cx);
+                }),
+            )
+            .child(
+                Button::new("title-pr-auto-review")
+                    .debug_selector(|| "title-pr-auto-review".to_owned())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(icon).text_color(color))
+                    .tooltip(tooltip.clone())
+                    .accessibility_label(tooltip)
+                    .toggled(toggled)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run_command("pr-auto-review.toggle", window, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// The bell toggle in the upper-right of the title bar: left-click
@@ -724,6 +761,46 @@ fn notifications_toggle_presentation(
             IconName::Bell,
             theme::subtext(),
             "Notifications off in settings — click to silence all (right-click for settings)",
+        )
+    }
+}
+
+fn pr_auto_review_toggle_presentation(
+    config: &tempest_core::pr::auto_review::PrAutoReviewConfig,
+    in_progress: usize,
+) -> (IconName, Hsla, bool, SharedString) {
+    if !config.is_globally_enabled() {
+        let tip = if in_progress > 0 {
+            format!(
+                "PR Auto-Review disabled globally ({in_progress} finishing) — click to enable (right-click for settings)"
+            )
+        } else {
+            "PR Auto-Review disabled globally — click to enable (right-click for settings)"
+                .to_owned()
+        };
+        (IconName::Bot, theme::overlay(), false, SharedString::from(tip))
+    } else if in_progress > 0 {
+        let tip = format!(
+            "PR Auto-Review active ({in_progress} running) — click to disable globally (right-click for settings)"
+        );
+        (IconName::Bot, theme::green(), true, SharedString::from(tip))
+    } else if config.is_active() {
+        (
+            IconName::Bot,
+            theme::blue(),
+            true,
+            SharedString::from(
+                "PR Auto-Review enabled — click to disable globally (right-click for settings)",
+            ),
+        )
+    } else {
+        (
+            IconName::Bot,
+            theme::subtext(),
+            false,
+            SharedString::from(
+                "PR Auto-Review off in settings — click to disable globally (right-click for settings)",
+            ),
         )
     }
 }

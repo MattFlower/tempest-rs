@@ -62,11 +62,14 @@ use tempest_ui::markdown_diff_view;
 use tempest_ui::theme;
 use tempest_ui::widgets::{button, file_row, section};
 
+mod auto_review;
 mod checks;
 mod chrome;
 mod monitor;
 mod workbench;
 
+use auto_review::AutoReviewPanelState;
+pub use auto_review::{InProgressReviewInfo, PrAutoReviewSnapshot};
 use checks::ChecksPanelState;
 pub use checks::{CheckAgentTarget, UnconfirmedCheckLaunch};
 use monitor::MonitorPanelState;
@@ -187,6 +190,53 @@ pub enum PrReviewEvent {
     MergeConflict { owner: String, repo: String, number: u64 },
     /// Switch to the PR Triage screen.
     OpenTriage,
+    /// Manually start an auto-review (fresh or incremental re-review) on a PR.
+    StartAutoReview {
+        owner: String,
+        repo: String,
+        number: u64,
+        mode: tempest_core::pr::auto_review::AutoReviewRequestMode,
+    },
+    /// Cancel an in-progress auto-review for a PR.
+    CancelAutoReview { owner: String, repo: String, number: u64 },
+    /// Toggle whether an auto-review finding (Fix or Ask Human) is selected to be posted.
+    ToggleAutoReviewFinding {
+        owner: String,
+        repo: String,
+        number: u64,
+        run_id: String,
+        finding_id: String,
+        selected: bool,
+    },
+    /// Bulk select or deselect findings in an auto-review run.
+    SelectAutoReviewFindings {
+        owner: String,
+        repo: String,
+        number: u64,
+        run_id: String,
+        include_ask: bool,
+        select: bool,
+    },
+    /// Save an edited comment body for one finding before posting.
+    UpdateAutoReviewCommentBody {
+        owner: String,
+        repo: String,
+        number: u64,
+        run_id: String,
+        finding_id: String,
+        body: String,
+    },
+    /// Approve and post selected auto-review comments to GitHub.
+    PostAutoReview {
+        owner: String,
+        repo: String,
+        number: u64,
+        run_id: String,
+        event: ReviewEvent,
+        summary_body: String,
+    },
+    /// Open Settings → PR Auto-Review.
+    OpenAutoReviewSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,6 +244,7 @@ enum Page {
     Overview,
     Guide,
     Changes,
+    AutoReview,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -421,6 +472,7 @@ pub struct PrReviewView {
     checks_bar_open: bool,
     checks: ChecksPanelState,
     monitor: MonitorPanelState,
+    auto_review: AutoReviewPanelState,
     // --- Comprehension workbench: guide, Ask, blast radius, post-pass ---
     config: AppConfig,
     lsp: Option<tempest_lsp::registry::Registry>,
@@ -643,6 +695,7 @@ impl PrReviewView {
         .detach();
         let checks = ChecksPanelState::new(window, cx);
         let monitor = MonitorPanelState::new(window, cx);
+        let auto_review = AutoReviewPanelState::new(window, cx);
         let (html_open_url_tx, mut html_open_url_rx) =
             futures::channel::mpsc::unbounded::<String>();
         cx.spawn(async move |_this, cx| {
@@ -747,6 +800,7 @@ impl PrReviewView {
             checks_bar_open: false,
             checks,
             monitor,
+            auto_review,
             config: AppConfig::default(),
             lsp: None,
             agent_runner: Arc::new(ProcessRunner),
@@ -763,8 +817,10 @@ impl PrReviewView {
             .and_then(|text| review::parse_pr_reference(&text))
         {
             view.select(named, cx);
-            if std::env::var("TEMPEST_REVIEW_PAGE").as_deref() == Ok("changes") {
-                view.show_page(Page::Changes, cx);
+            match std::env::var("TEMPEST_REVIEW_PAGE").as_deref() {
+                Ok("changes") => view.show_page(Page::Changes, cx),
+                Ok("auto-review") => view.show_page(Page::AutoReview, cx),
+                _ => {}
             }
             view.review_bar_open = std::env::var_os("TEMPEST_REVIEW_BAR").is_some();
         }
@@ -1039,9 +1095,12 @@ impl PrReviewView {
         self.expanded_resolved = Rc::default();
         self.overview_scroll.set_offset(point(px(0.), px(0.)));
         self.guide_scroll.set_offset(point(px(0.), px(0.)));
+        self.auto_review.scroll.set_offset(point(px(0.), px(0.)));
+        self.auto_review.editing_comment = None;
         self.orphaned_scroll.set_offset(point(px(0.), px(0.)));
         self.diff_list.reset(0);
         self.page = Page::Overview;
+        self.sync_auto_review_summary_if_needed(cx);
         self.file_filter = FileFilter::All;
         self.category_filter = None;
         self.show_mechanical = false;
@@ -1107,6 +1166,7 @@ impl PrReviewView {
         self.threads_request += 1;
         self.familiarity_request += 1;
         self.review_state = None;
+        self.auto_review.editing_comment = None;
         self.ai.stale();
         self.workbench.reset();
     }
@@ -3561,6 +3621,10 @@ impl PrReviewView {
                 scroll_handle_by(&self.guide_scroll, delta_y);
                 cx.notify();
             }
+            Page::AutoReview => {
+                scroll_handle_by(&self.auto_review.scroll, delta_y);
+                cx.notify();
+            }
             Page::Changes if self.showing_orphaned => {
                 scroll_handle_by(&self.orphaned_scroll, delta_y);
                 cx.notify();
@@ -3578,6 +3642,7 @@ impl PrReviewView {
         let viewport = match self.active_page() {
             Page::Overview => f32::from(self.overview_scroll.bounds().size.height),
             Page::Guide => f32::from(self.guide_scroll.bounds().size.height),
+            Page::AutoReview => f32::from(self.auto_review.scroll.bounds().size.height),
             Page::Changes if self.showing_orphaned => {
                 f32::from(self.orphaned_scroll.bounds().size.height)
             }
@@ -3595,6 +3660,10 @@ impl PrReviewView {
             }
             Page::Guide => {
                 scroll_handle_to_edge(&self.guide_scroll, bottom);
+                cx.notify();
+            }
+            Page::AutoReview => {
+                scroll_handle_to_edge(&self.auto_review.scroll, bottom);
                 cx.notify();
             }
             Page::Changes if self.showing_orphaned => {
@@ -4576,6 +4645,11 @@ impl PrReviewView {
                 );
             } else if self.workbench.is_guide_ready(&named) {
                 pills.push(badge("✦ Guide".into(), theme::blue()));
+            }
+            if let Some(auto_pill) =
+                self.render_auto_review_sidebar_pill(&pr.owner, &pr.repo, pr.number)
+            {
+                pills.push(auto_pill);
             }
             (!pills.is_empty())
                 .then(|| div().pt_0p5().flex().flex_wrap().items_center().gap_1().children(pills))
@@ -6777,6 +6851,8 @@ impl PrReviewView {
                 })
                 .flatten();
 
+            let auto_review_pill = self.render_auto_review_header_status(detail, cx);
+
             div()
                 .id("review-triage-strip")
                 .debug_selector(|| "review-triage-strip".to_owned())
@@ -6789,6 +6865,7 @@ impl PrReviewView {
                 .child(checks_pill)
                 .children(merge_pill)
                 .children(reviewer_pills)
+                .children(auto_review_pill)
         };
         let branch = |name: String| {
             div()
@@ -7004,6 +7081,15 @@ impl PrReviewView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Changes, cx))),
             )
+            .child(
+                chrome::page_tab(
+                    "review-page-auto-review",
+                    "Auto-Review",
+                    self.auto_review_tab_badge(detail),
+                    active_page == Page::AutoReview,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::AutoReview, cx))),
+            )
             .child(div().w(px(6.)))
             .child(scope_toggle)
             .child(div().flex_1())
@@ -7022,6 +7108,7 @@ impl PrReviewView {
             Page::Overview => self.render_overview(detail, cx),
             Page::Guide => self.render_guide(cx),
             Page::Changes => self.render_changes(cx),
+            Page::AutoReview => self.render_auto_review(detail, cx),
         };
         let post_pass = self.render_post_pass_panel();
         div()

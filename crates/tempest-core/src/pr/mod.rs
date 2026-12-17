@@ -3,6 +3,7 @@
 //!
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
+pub mod auto_review;
 pub mod blast_radius;
 pub mod channel;
 pub mod checks;

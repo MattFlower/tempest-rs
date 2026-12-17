@@ -1046,6 +1046,150 @@ impl AppView {
                         PrReviewEvent::OpenTriage => {
                             this.set_pr_triage_open(true, window, cx);
                         }
+                        PrReviewEvent::StartAutoReview { owner, repo, number, mode } => {
+                            let (owner, repo, number, mode) =
+                                (owner.clone(), repo.clone(), *number, *mode);
+                            let trigger = match mode {
+                                tempest_core::pr::auto_review::AutoReviewRequestMode::Fresh => {
+                                    tempest_core::pr::auto_review::AutoReviewTrigger::ManualFresh
+                                }
+                                tempest_core::pr::auto_review::AutoReviewRequestMode::Rereview => {
+                                    tempest_core::pr::auto_review::AutoReviewTrigger::ManualRereview
+                                }
+                            };
+                            this.core.update(cx, |core, cx| {
+                                core.start_pr_auto_review_run(
+                                    owner,
+                                    repo,
+                                    number,
+                                    String::new(),
+                                    trigger,
+                                    mode,
+                                    cx,
+                                );
+                            });
+                        }
+                        PrReviewEvent::CancelAutoReview { owner, repo, number } => {
+                            let (owner, repo, number) = (owner.clone(), repo.clone(), *number);
+                            this.core.update(cx, |core, cx| {
+                                core.cancel_pr_auto_review_run(&owner, &repo, number, cx);
+                            });
+                        }
+                        PrReviewEvent::ToggleAutoReviewFinding {
+                            owner,
+                            repo,
+                            number,
+                            run_id,
+                            finding_id,
+                            selected,
+                        } => {
+                            let (owner, repo, number, run_id, finding_id, selected) = (
+                                owner.clone(),
+                                repo.clone(),
+                                *number,
+                                run_id.clone(),
+                                finding_id.clone(),
+                                *selected,
+                            );
+                            this.core.update(cx, |core, cx| {
+                                core.toggle_auto_review_finding(
+                                    &owner,
+                                    &repo,
+                                    number,
+                                    &run_id,
+                                    &finding_id,
+                                    selected,
+                                    cx,
+                                );
+                            });
+                        }
+                        PrReviewEvent::SelectAutoReviewFindings {
+                            owner,
+                            repo,
+                            number,
+                            run_id,
+                            include_ask,
+                            select,
+                        } => {
+                            let (owner, repo, number, run_id, include_ask, select) = (
+                                owner.clone(),
+                                repo.clone(),
+                                *number,
+                                run_id.clone(),
+                                *include_ask,
+                                *select,
+                            );
+                            this.core.update(cx, |core, cx| {
+                                core.select_auto_review_findings(
+                                    &owner,
+                                    &repo,
+                                    number,
+                                    &run_id,
+                                    include_ask,
+                                    select,
+                                    cx,
+                                );
+                            });
+                        }
+                        PrReviewEvent::UpdateAutoReviewCommentBody {
+                            owner,
+                            repo,
+                            number,
+                            run_id,
+                            finding_id,
+                            body,
+                        } => {
+                            let (owner, repo, number, run_id, finding_id, body) = (
+                                owner.clone(),
+                                repo.clone(),
+                                *number,
+                                run_id.clone(),
+                                finding_id.clone(),
+                                body.clone(),
+                            );
+                            this.core.update(cx, |core, cx| {
+                                core.update_auto_review_comment_body(
+                                    &owner,
+                                    &repo,
+                                    number,
+                                    &run_id,
+                                    &finding_id,
+                                    body,
+                                    cx,
+                                );
+                            });
+                        }
+                        PrReviewEvent::PostAutoReview {
+                            owner,
+                            repo,
+                            number,
+                            run_id,
+                            event,
+                            summary_body,
+                        } => {
+                            let (owner, repo, number, run_id, event, summary_body) = (
+                                owner.clone(),
+                                repo.clone(),
+                                *number,
+                                run_id.clone(),
+                                *event,
+                                summary_body.clone(),
+                            );
+                            this.core.update(cx, |core, cx| {
+                                core.post_auto_review_comments(
+                                    owner,
+                                    repo,
+                                    number,
+                                    run_id,
+                                    event,
+                                    summary_body,
+                                    cx,
+                                );
+                            });
+                        }
+                        PrReviewEvent::OpenAutoReviewSettings => {
+                            this.open_settings_on_page("pr-auto-review", window, cx);
+                        }
                     }
                 })
                 .detach();
@@ -1132,6 +1276,8 @@ impl AppView {
             );
         });
         self.sync_pr_review_monitor_context(cx);
+        let auto_snapshot = self.core.read(cx).pr_auto_review_snapshot();
+        view.update(cx, |view, cx| view.set_auto_review_snapshot(auto_snapshot, cx));
     }
 
     /// Push the current process-wide PR review-comment monitor state into the

@@ -31,6 +31,7 @@ pub mod snapshot;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -49,6 +50,8 @@ use decide::{Assessed, Sources, assess, pair_by_text};
 use scope::ChangeScope;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 2;
+/// Error message returned when a review is cancelled mid-flight.
+pub const CANCELLED_ERROR: &str = "Review cancelled.";
 /// MCP prompt name (exposed as `/tempest:change-review` in clients that mount
 /// MCP prompts as `/server:prompt`).
 pub const PROMPT_NAME: &str = "change-review";
@@ -891,7 +894,7 @@ impl ReviewReport {
 }
 
 /// What to review and how.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ReviewRequest<'a> {
     /// What the change is measured against. Trunk when `None`.
     pub base: Option<&'a str>,
@@ -909,6 +912,36 @@ pub struct ReviewRequest<'a> {
     pub source: ReviewSource,
     /// Review the whole change even when an earlier review of it is saved.
     pub full: bool,
+    /// Explicit earlier report to re-review against instead of looking up the
+    /// latest saved report for `worktree` (used by PR Auto-Review, which runs
+    /// inside an ephemeral detached worktree).
+    pub previous_report: Option<&'a ReviewReport>,
+    /// Optional cancellation flag checked between stages.
+    pub cancel: Option<&'a AtomicBool>,
+    /// When `true`, skip writing the report, snapshot, and in-progress file
+    /// under `change-reviews/` (used by PR Auto-Review, which stores its own
+    /// reports under `pr-auto-reviews/`).
+    pub skip_report_save: bool,
+    /// Optional callback invoked with a short human-readable stage label as
+    /// the review advances.
+    pub on_stage: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+}
+
+impl std::fmt::Debug for ReviewRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewRequest")
+            .field("base", &self.base)
+            .field("request", &self.request)
+            .field("reviewers", &self.reviewers)
+            .field("id", &self.id)
+            .field("invoked_by", &self.invoked_by)
+            .field("source", &self.source)
+            .field("full", &self.full)
+            .field("has_previous_report", &self.previous_report.is_some())
+            .field("has_cancel", &self.cancel.is_some())
+            .field("skip_report_save", &self.skip_report_save)
+            .finish()
+    }
 }
 
 /// Two reviewers: the ones named, else Claude and Codex if both are
@@ -1015,6 +1048,20 @@ fn run_review_inner(
     started: Instant,
     telemetry_enabled: bool,
 ) -> Result<ReviewReport, String> {
+    let check_cancelled = || -> Result<(), String> {
+        if request.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            Err(CANCELLED_ERROR.to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    let report_stage = |label: &str| {
+        if let Some(cb) = request.on_stage {
+            cb(label);
+        }
+    };
+    check_cancelled()?;
+    report_stage("Preparing diff");
     let review_id = request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned);
     let invoked_by = request.invoked_by.or(match request.source {
         ReviewSource::Cli => Some("cli"),
@@ -1027,10 +1074,17 @@ fn run_review_inner(
         .resolve("git", context.config.git_path.as_deref())
         .map_err(|e| format!("git is not available: {e}"))?;
     let tracker_root = scope::repo_root(worktree, &git).unwrap_or_else(|| worktree.to_path_buf());
-    let tracker =
-        progress::ProgressTracker::start(paths, review_id.clone(), &tracker_root, invoked_by);
+    let tracker = (!request.skip_report_save).then(|| {
+        progress::ProgressTracker::start(paths, review_id.clone(), &tracker_root, invoked_by)
+    });
+    let update_tracker = |f: &dyn Fn(&mut progress::ReviewProgress)| {
+        if let Some(t) = &tracker {
+            t.update(f);
+        }
+    };
 
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
+    check_cancelled()?;
     let arch_violations = crate::arch::check::review_diff(
         &scope.worktree,
         &scope.base,
@@ -1038,15 +1092,17 @@ fn run_review_inner(
         &git,
     )
     .map_err(|e| format!("Architecture check failed: {e}"))?;
-    let mut review_snapshot = snapshot::capture_initial_snapshot(&review_id, &scope);
+    let mut review_snapshot =
+        (!request.skip_report_save).then(|| snapshot::capture_initial_snapshot(&review_id, &scope));
     // What this review is of, for the next one to measure the fix from.
     let reviewed_tree = scope::reviewed_tree(&scope.worktree, &git);
     // A change reviewed before is reviewed again only where it was edited
     // since (`rereview`); otherwise the report says why all of it was.
-    let (earlier, full_because) = match rereview::earlier(paths, &scope, &git, request.full) {
-        Ok(earlier) => (Some(earlier), None),
-        Err(why) => (None, Some(why)),
-    };
+    let (earlier, full_because) =
+        match rereview::earlier(paths, &scope, &git, request.full, request.previous_report) {
+            Ok(earlier) => (Some(earlier), None),
+            Err(why) => (None, Some(why)),
+        };
     let fix = earlier.as_ref().map(|earlier| &earlier.fix);
     // With nothing edited since, there is nothing to review again.
     let idle = fix.is_some_and(|fix| fix.files.is_empty());
@@ -1112,7 +1168,7 @@ fn run_review_inner(
         _ => Vec::new(),
     };
     let focused_task_index = focused_prompt.as_ref().map(|_| names.len());
-    tracker.update(|p| {
+    update_tracker(&|p| {
         p.worktree = worktree.to_string_lossy().into_owned();
         p.base_name = Some(scope.base_name.clone());
         p.files_changed = scope.files.len();
@@ -1154,7 +1210,9 @@ fn run_review_inner(
         });
     });
 
-    let tracker_ref = &tracker;
+    check_cancelled()?;
+    report_stage(&format!("Reviewing ({})", names.join(" & ")));
+    let tracker_ref = tracker.as_ref();
     let reviewers_started = Instant::now();
     let (replies, focused, standings): (Vec<(Result<RawReview, String>, u64)>, _, _) =
         std::thread::scope(|threads| {
@@ -1182,8 +1240,8 @@ fn run_review_inner(
                         REVIEW_TIMEOUT,
                     )
                     .and_then(|printed| parse_focused(&printed));
-                    if let Some(idx) = focused_task_index {
-                        tracker_ref.update(|p| {
+                    if let (Some(idx), Some(t)) = (focused_task_index, tracker_ref) {
+                        t.update(|p| {
                             if let Some(task) = p.reviewers.get_mut(idx) {
                                 match &result {
                                     Ok(found) => {
@@ -1216,20 +1274,22 @@ fn run_review_inner(
                                 .and_then(|inv| runner.run(inv, worktree, REVIEW_TIMEOUT))
                                 .and_then(|printed| parse_review(&printed))
                         };
-                        tracker_ref.update(|p| {
-                            if let Some(task) = p.reviewers.get_mut(idx) {
-                                match &result {
-                                    Ok(review) => {
-                                        task.state = progress::TaskState::Done;
-                                        task.reported = review.findings.len();
-                                    }
-                                    Err(err) => {
-                                        task.state = progress::TaskState::Failed;
-                                        task.error = Some(err.clone());
+                        if let Some(t) = tracker_ref {
+                            t.update(|p| {
+                                if let Some(task) = p.reviewers.get_mut(idx) {
+                                    match &result {
+                                        Ok(review) => {
+                                            task.state = progress::TaskState::Done;
+                                            task.reported = review.findings.len();
+                                        }
+                                        Err(err) => {
+                                            task.state = progress::TaskState::Failed;
+                                            task.error = Some(err.clone());
+                                        }
                                     }
                                 }
-                            }
-                        });
+                            });
+                        }
                         (result, t0.elapsed().as_millis() as u64)
                     })
                 })
@@ -1249,6 +1309,7 @@ fn run_review_inner(
             (replies, focused, standings)
         });
     let reviewers_duration_ms = reviewers_started.elapsed().as_millis() as u64;
+    check_cancelled()?;
 
     if let [(Err(first), _), (Err(second), _)] = replies.as_slice() {
         return Err(if first == second {
@@ -1332,11 +1393,12 @@ fn run_review_inner(
         ));
         (pair_by_text(&raw[0], &raw[1]), "text_fallback_cap")
     } else {
-        tracker.update(|p| {
+        update_tracker(&|p| {
             p.stage = progress::ReviewStage::Pairing;
             p.findings_so_far = raw[0].len() + raw[1].len();
             p.detail = Some(format!("Comparing {} and {} findings", raw[0].len(), raw[1].len()));
         });
+        report_stage("Comparing reviewer findings");
         let asked = settings::run(
             context,
             agents[0],
@@ -1435,6 +1497,7 @@ fn run_review_inner(
     let mut reading_batch_failures = 0usize;
     let mut harm_duration_ms = 0u64;
     if !asked_about.is_empty() {
+        check_cancelled()?;
         let agent = checker_agent;
         let batches: Vec<&[&Finding]> =
             to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
@@ -1442,7 +1505,7 @@ fn run_review_inner(
             .iter()
             .map(|batch| prompt::check_prompt(&scope, fix, request.request, batch))
             .collect();
-        tracker.update(|p| {
+        update_tracker(&|p| {
             p.stage = progress::ReviewStage::Checking;
             p.findings_so_far = asked_about.len();
             p.check_total = prompts.len();
@@ -1454,9 +1517,18 @@ fn run_review_inner(
                 if asked_about.len() == 1 { "finding" } else { "findings" }
             ));
         });
+        report_stage(&format!(
+            "Verifying {} candidate {}",
+            asked_about.len(),
+            if asked_about.len() == 1 { "finding" } else { "findings" }
+        ));
         check_batches = prompts.len();
         let check_started = Instant::now();
-        let bump_check = || tracker.update(|p| p.check_completed += 1);
+        let bump_check = || {
+            if let Some(t) = &tracker {
+                t.update(|p| p.check_completed += 1);
+            }
+        };
         let answers = ask_checker(
             context,
             agent,
@@ -1526,8 +1598,9 @@ fn run_review_inner(
             .chunks(CHECK_BATCH)
             .map(|batch| prompt::reading_prompt(&scope, request.request, batch))
             .collect();
+        check_cancelled()?;
         if !prompts.is_empty() {
-            tracker.update(|p| {
+            update_tracker(&|p| {
                 p.stage = progress::ReviewStage::CheckingReading;
                 p.check_total = prompts.len();
                 p.check_completed = 0;
@@ -1537,6 +1610,7 @@ fn run_review_inner(
                     if to_read.len() == 1 { "finding" } else { "findings" }
                 ));
             });
+            report_stage("Checking findings against PR intent");
         }
         let reading_started = Instant::now();
         let answers = ask_checker(
@@ -1603,8 +1677,9 @@ fn run_review_inner(
             .collect();
         let prompts: Vec<String> =
             to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
+        check_cancelled()?;
         if !prompts.is_empty() {
-            tracker.update(|p| {
+            update_tracker(&|p| {
                 p.stage = progress::ReviewStage::WeighingHarm;
                 p.check_total = prompts.len();
                 p.check_completed = 0;
@@ -1614,6 +1689,7 @@ fn run_review_inner(
                     if to_weigh.len() == 1 { "finding" } else { "findings" }
                 ));
             });
+            report_stage("Ordering findings");
         }
         let harm_started = Instant::now();
         let answers = ask_checker(
@@ -1693,13 +1769,16 @@ fn run_review_inner(
         ));
     }
 
-    tracker.update(|p| {
+    check_cancelled()?;
+    update_tracker(&|p| {
         p.stage = progress::ReviewStage::Saving;
         p.detail = Some("Saving review report and file snapshots".to_owned());
     });
 
-    snapshot::augment_snapshot_for_findings(worktree, &findings, &mut review_snapshot);
-    let _ = snapshot::save_snapshot(paths, &review_snapshot);
+    if let Some(review_snapshot) = &mut review_snapshot {
+        snapshot::augment_snapshot_for_findings(worktree, &findings, review_snapshot);
+        let _ = snapshot::save_snapshot(paths, review_snapshot);
+    }
 
     let saved_request = request
         .request
@@ -1729,7 +1808,9 @@ fn run_review_inner(
         findings,
         notes,
     };
-    save_report(paths, &report)?;
+    if !request.skip_report_save {
+        save_report(paths, &report)?;
+    }
     drop(tracker);
 
     if telemetry_enabled {

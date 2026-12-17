@@ -575,6 +575,7 @@ pub(crate) struct AppCore {
     pub(super) pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     pub(super) pr_watch: tempest_core::pr::watch::WatchStore,
     pub(super) pr_work: pr_watch::PrWork,
+    pub(super) pr_auto_review: super::pr_auto_review::PrAutoReviewState,
     pub(super) pr_monitor: super::pr_monitor::PrMonitorWork,
     /// In-flight check-fix sends (shared by BOTH manual sends and PR Auto-fix)
     /// keyed by `"{pr_key}\0{run_key}"` so neither two windows nor Auto-fix
@@ -927,6 +928,7 @@ impl AppCore {
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
+            pr_auto_review: Default::default(),
             pr_monitor: Default::default(),
             pr_checks_sending: HashSet::new(),
             pending_check_fix_launches: HashMap::new(),
@@ -3089,6 +3091,7 @@ impl AppCore {
         self._tasks.push(autosave);
         self.watch_session_host(cx);
         self.start_pr_watch(cx);
+        self.start_pr_auto_review(cx);
         self.start_linear_auto(cx);
 
         // ONE app-quit handler for the whole process.
@@ -3116,6 +3119,7 @@ impl AppCore {
             let swap = this.update_swap_on_quit();
             let stop_forwards = this.take_port_forwards_for_quit();
             this.shutdown_pr_monitors();
+            this.cancel_all_pr_auto_reviews(cx);
             // Scripts belong to the app, on a host as here: they end with it.
             let host_runs = this.host.clone().map(|host| (host, this.host_runs(None)));
             cx.background_executor().spawn(async move {

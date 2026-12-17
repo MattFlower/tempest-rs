@@ -48,12 +48,16 @@ pub(super) fn earlier(
     scope: &ChangeScope,
     git: &Path,
     full: bool,
+    previous_report: Option<&ReviewReport>,
 ) -> Result<Earlier, String> {
     if full {
         return Err("a review of the whole change was asked for".to_owned());
     }
-    let report = page::latest_report(paths, &scope.worktree.to_string_lossy())
-        .ok_or_else(|| "this change has not been reviewed before".to_owned())?;
+    let report = match previous_report {
+        Some(report) => report.clone(),
+        None => page::latest_report(paths, &scope.worktree.to_string_lossy())
+            .ok_or_else(|| "this change has not been reviewed before".to_owned())?,
+    };
     let id = &report.id;
     let Some(tree) = report.reviewed_tree.clone() else {
         return Err(format!("the earlier review ({id}) did not record the state it reviewed"));

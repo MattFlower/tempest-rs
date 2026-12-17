@@ -61,9 +61,16 @@ impl AppCore {
         let browser_auto_was = self.config.browser_automation.clone();
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         let notifications_was = self.config.notifications.clone();
+        let pr_auto_review_was = self.config.pr_auto_review.clone();
         change(&mut self.config);
         if notifications_was != self.config.notifications {
             self.apply_notifications_config(cx);
+        }
+        if pr_auto_review_was != self.config.pr_auto_review {
+            if self.config.pr_auto_review_config().is_active() {
+                self.pr_auto_review.poll_due_now = true;
+            }
+            self.sync_pr_auto_review_to_views(cx);
         }
         if worktree_order_was != self.config.worktree_order.unwrap_or_default()
             && self.config.worktree_order.unwrap_or_default() != WorktreeOrder::Manual
@@ -1450,6 +1457,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         super::phone::phone_page(view),
         super::linear::linear_page(view),
         super::claude_cloud::claude_cloud_page(view),
+        super::pr_auto_review::pr_auto_review_page(view, app),
     ]
 }
 
@@ -1458,7 +1466,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 12).then_some(index);
+        return (index < 13).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -1473,6 +1481,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "phone" => Some(9),
         "linear" => Some(10),
         "claude-cloud" | "claude cloud" | "cloud" => Some(11),
+        "pr-auto-review" | "pr auto-review" | "auto-review" | "autoreview" => Some(12),
         _ => None,
     }
 }

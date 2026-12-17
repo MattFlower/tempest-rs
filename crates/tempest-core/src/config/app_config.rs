@@ -403,6 +403,11 @@ impl AppConfig {
     pub fn set_review_telemetry_enabled(&mut self, enabled: bool) {
         self.review_telemetry = Some(ReviewTelemetryConfig { enabled: Some(enabled) });
     }
+
+    /// Resolved PR Auto-Review configuration with defaults applied.
+    pub fn pr_auto_review_config(&self) -> crate::pr::auto_review::PrAutoReviewConfig {
+        self.pr_auto_review.clone().unwrap_or_default()
+    }
 }
 
 /// Opt-in local statistics for PR Review and Change Review (`reviewTelemetry` in `config.json`).
@@ -610,6 +615,10 @@ pub struct AppConfig {
     /// PR Triage setup: area of responsibility, extra criteria, containment limits, and agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_triage: Option<crate::pr::triage::PrTriageConfig>,
+    /// PR Auto-Review settings: global toggle, repository allow/block policy,
+    /// cooldown period, and automatic review limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_auto_review: Option<crate::pr::auto_review::PrAutoReviewConfig>,
     /// Global cap on concurrently active (not idle) agents when starting a
     /// multi-agent fan-out run or picking up a Linear ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -682,6 +691,7 @@ impl Default for AppConfig {
             pr_review_ignored_repos: None,
             pr_review_recent_only: None,
             pr_triage: None,
+            pr_auto_review: None,
             max_concurrent_agents: None,
             worktree_include_disabled: None,
             worktree_order: None,
@@ -744,6 +754,7 @@ const KNOWN_KEYS: &[&str] = &[
     "prReviewIgnoredRepos",
     "prReviewRecentOnly",
     "prTriage",
+    "prAutoReview",
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
     "worktreeOrder",
@@ -1016,6 +1027,12 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
             serde_json::from_value::<crate::pr::triage::PrTriageConfig>(value.clone()).ok()
         })
         .and_then(crate::pr::triage::PrTriageConfig::normalized);
+    config.pr_auto_review = raw
+        .get("prAutoReview")
+        .and_then(|value| {
+            serde_json::from_value::<crate::pr::auto_review::PrAutoReviewConfig>(value.clone()).ok()
+        })
+        .and_then(crate::pr::auto_review::PrAutoReviewConfig::normalized);
     config.max_concurrent_agents = raw
         .get("maxConcurrentAgents")
         .and_then(Value::as_u64)

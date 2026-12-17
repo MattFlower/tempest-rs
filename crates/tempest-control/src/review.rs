@@ -63,6 +63,7 @@ pub fn run(paths: &Paths, ask: &Ask) -> Result<ReviewReport, String> {
         invoked_by: None,
         source: ask.source,
         full: ask.full,
+        ..Default::default()
     };
     change_review::run_review(&context, paths, &ask.worktree, &request)
 }

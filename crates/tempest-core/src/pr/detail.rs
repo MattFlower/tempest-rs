@@ -226,6 +226,9 @@ pub struct OpenBranchPrs {
     /// Same-repository open (including draft) pull requests keyed by `headRefName`,
     /// newest first.
     pub prs: HashMap<String, Vec<BranchPr>>,
+    /// All open (including draft and cross-repository fork) pull requests
+    /// returned in the page, keyed by pull request number.
+    pub by_number: HashMap<u64, BranchPr>,
     /// Resolved `owner/repo` slug used for the query (for per-head fallback if truncated).
     pub owner_repo: String,
     /// `true` when GitHub returned a full page of [`OPEN_BRANCH_PR_LIMIT`] PRs
@@ -269,9 +272,57 @@ fn open_branch_prs_in_with_limit(
         list_branch_prs_raw(tools, owner_repo, "open", &limit_str, None, cwd)?;
     Ok(OpenBranchPrs {
         prs: parse_open_branch_prs(&listed),
+        by_number: parse_open_branch_prs_by_number(&listed),
         owner_repo: owner_repo.to_owned(),
         truncated: raw_count >= limit,
     })
+}
+
+/// Targeted lookup for a single pull request by number (for PR checkout
+/// worktrees on non-origin remotes or when [`open_branch_prs`] hit its page
+/// limit). Returns `Ok(Some(pr))` if open/draft, `Ok(None)` if merged/closed.
+pub fn open_branch_pr_by_number(
+    tools: &Tools,
+    owner_repo: &str,
+    number: u64,
+    cwd: &Path,
+) -> Result<Option<BranchPr>, String> {
+    if number == 0 {
+        return Ok(None);
+    }
+    if !super::is_valid_repo_slug(owner_repo) {
+        return Err("Invalid repository slug.".to_owned());
+    }
+    let number_str = number.to_string();
+    let args = [
+        "pr",
+        "view",
+        number_str.as_str(),
+        "--repo",
+        owner_repo,
+        "--json",
+        "number,url,title,state,isDraft",
+    ];
+    let viewed = run(&tools.gh, &args, cwd).map_err(|error| error.0)?;
+    let raw: Value = serde_json::from_str(&viewed)
+        .map_err(|_| "Could not parse PR metadata from GitHub CLI output.".to_owned())?;
+    let Some(state_str) = raw["state"].as_str().filter(|s| !s.is_empty()) else {
+        return Err("Missing PR state in GitHub CLI output.".to_owned());
+    };
+    if !state_str.eq_ignore_ascii_case("OPEN") {
+        return Ok(None);
+    }
+    let detail = transform(&raw, CommentCounts::default());
+    if !matches!(detail.state, PrState::Open | PrState::Draft) {
+        return Ok(None);
+    }
+    let resolved_number = if detail.number > 0 { detail.number } else { number };
+    let url = if detail.url.is_empty() {
+        format!("https://github.com/{owner_repo}/pull/{resolved_number}")
+    } else {
+        detail.url
+    };
+    Ok(Some(BranchPr { number: resolved_number, url, title: detail.title, state: detail.state }))
 }
 
 /// Targeted fallback lookup for a single branch `head` when [`open_branch_prs`]
@@ -318,6 +369,32 @@ fn list_branch_prs_raw(
         .and_then(|v| v.as_array().map(Vec::len))
         .unwrap_or(0);
     Ok((listed, raw_count))
+}
+
+/// Read the answer to the `gh pr list --state open` of [`open_branch_prs`],
+/// keeping every open (or draft) pull request — including cross-repository
+/// fork pull requests — keyed by pull request number.
+pub fn parse_open_branch_prs_by_number(listed: &str) -> HashMap<u64, BranchPr> {
+    let mut prs: HashMap<u64, BranchPr> = HashMap::new();
+    let Ok(Value::Array(listed)) = serde_json::from_str::<Value>(listed) else {
+        return prs;
+    };
+    for raw in &listed {
+        if !raw["state"].as_str().is_some_and(|state| state.eq_ignore_ascii_case("OPEN")) {
+            continue;
+        }
+        let detail = transform(raw, CommentCounts::default());
+        if detail.number == 0 || !matches!(detail.state, PrState::Open | PrState::Draft) {
+            continue;
+        }
+        prs.entry(detail.number).or_insert(BranchPr {
+            number: detail.number,
+            url: detail.url,
+            title: detail.title,
+            state: detail.state,
+        });
+    }
+    prs
 }
 
 /// Read the answer to the `gh pr list --state open` of [`open_branch_prs`],
@@ -596,5 +673,100 @@ JSON
         assert_eq!((feature[0].number, feature[0].state), (21, PrState::Open));
         assert_eq!((feature[1].number, feature[1].state), (20, PrState::Draft));
         assert!(!prs.contains_key("done"));
+
+        // `by_number` indexes all open/draft PRs including cross-repository fork PRs.
+        let by_number = parse_open_branch_prs_by_number(&listed);
+        assert_eq!(by_number.len(), 3);
+        assert_eq!(by_number[&21].state, PrState::Open);
+        assert_eq!(by_number[&20].state, PrState::Draft);
+        assert_eq!(by_number[&18].title, "Fork one");
+        assert!(!by_number.contains_key(&19));
+        assert!(!by_number.contains_key(&17));
+    }
+
+    #[test]
+    fn open_branch_pr_by_number_handles_open_draft_closed_and_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let gh = dir.path().join("fake-gh-by-number");
+        let log = dir.path().join("gh-by-number.log");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$3" in
+  "10")
+    echo '{{"number": 10, "url": "https://github.com/org/repo/pull/10", "title": "Open PR", "state": "OPEN", "isDraft": false}}'
+    ;;
+  "11")
+    echo '{{"number": 11, "url": "", "title": "Draft PR", "state": "OPEN", "isDraft": true}}'
+    ;;
+  "12")
+    echo '{{"number": 12, "url": "https://github.com/org/repo/pull/12", "title": "Merged PR", "state": "MERGED", "isDraft": false}}'
+    ;;
+  "13")
+    echo '{{"number": 13, "title": "Missing state"}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = Tools {
+            git: crate::vcs::Tool::new("git", None, Default::default()),
+            jj: crate::vcs::Tool::new("jj", None, Default::default()),
+            gh: crate::vcs::Tool::new(
+                "gh",
+                Some(gh.to_string_lossy().into_owned()),
+                Default::default(),
+            ),
+        };
+
+        let open = open_branch_pr_by_number(&tools, "org/repo", 10, &repo).unwrap().unwrap();
+        assert_eq!(
+            (open.number, open.url.as_str(), open.title.as_str(), open.state),
+            (10, "https://github.com/org/repo/pull/10", "Open PR", PrState::Open)
+        );
+
+        let draft = open_branch_pr_by_number(&tools, "org/repo", 11, &repo).unwrap().unwrap();
+        assert_eq!(
+            (draft.number, draft.url.as_str(), draft.state),
+            (11, "https://github.com/org/repo/pull/11", PrState::Draft)
+        );
+
+        assert_eq!(open_branch_pr_by_number(&tools, "org/repo", 12, &repo).unwrap(), None);
+        assert!(open_branch_pr_by_number(&tools, "org/repo", 13, &repo).is_err());
+        assert!(open_branch_pr_by_number(&tools, "org/repo", 99, &repo).is_err());
+        assert_eq!(open_branch_pr_by_number(&tools, "org/repo", 0, &repo).unwrap(), None);
+
+        // Malformed or credential-bearing slugs must be rejected before invoking `gh`.
+        for bad in [
+            "https://alice:secret123@github.com/org/repo",
+            "-flag/repo",
+            "org/-flag",
+            "org/repo/extra",
+            "org",
+            "",
+        ] {
+            assert!(
+                open_branch_pr_by_number(&tools, bad, 10, &repo).is_err(),
+                "must reject invalid slug {bad:?}"
+            );
+        }
+        let called = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !called.contains("secret123") && !called.contains("-flag"),
+            "invalid slugs must never reach gh argv: {called}"
+        );
     }
 }

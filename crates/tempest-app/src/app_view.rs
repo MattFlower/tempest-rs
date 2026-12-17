@@ -328,6 +328,7 @@ pub(crate) struct Loaded {
     cloud_worktrees: tempest_core::cloud_worktrees::CloudWorktrees,
     moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
     issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
+    pr_checkouts: BTreeMap<String, tempest_core::worktree::PrCheckoutLink>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
     review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
@@ -396,6 +397,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     let moved_worktrees = tempest_core::move_to_host::MovedWorktreesStore::load(&load_paths);
     let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
     let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
+    let pr_checkouts = tempest_core::worktree::PrCheckoutStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =
         tempest_core::diff_comments::DiffCommentStore::load_checked(
             tempest_core::diff_comments::DiffCommentStore::file(&load_paths),
@@ -420,6 +422,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         cloud_worktrees,
         moved_worktrees,
         issue_links,
+        pr_checkouts,
         diff_comments,
         diff_comments_warning,
         review_sessions,
@@ -8389,6 +8392,7 @@ mod tests {
                         title: "Fix sidebar PR indicator".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             cx.notify();
@@ -8592,6 +8596,7 @@ mod tests {
                         title: "Main open PR".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             core.panel_prs.insert(wt.clone(), vec![url_102.into(), url_99.into()]);
@@ -8704,6 +8709,7 @@ mod tests {
                         title: "Multi-window PR".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             cx.notify();
@@ -8833,6 +8839,7 @@ mod tests {
                             title: "Add worktree search".into(),
                             state: PrState::Open,
                         }],
+                        is_review_checkout: false,
                     },
                 );
                 core.discovered_branch_prs.insert(
@@ -8846,6 +8853,7 @@ mod tests {
                             title: "OAuth".into(),
                             state: PrState::Open,
                         }],
+                        is_review_checkout: false,
                     },
                 );
                 cx.notify();
@@ -9095,6 +9103,7 @@ mod tests {
                             title: "WIP draft".into(),
                             state: PrState::Draft,
                         }],
+                        is_review_checkout: false,
                     },
                 );
                 // Plain SSH folders with identical basenames, one with a discovered branch.
@@ -9202,6 +9211,7 @@ mod tests {
                         title: "Live PR".into(),
                         state: PrState::Open,
                     }],
+                    is_review_checkout: false,
                 },
             );
             cx.notify();

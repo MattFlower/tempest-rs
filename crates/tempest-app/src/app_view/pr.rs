@@ -38,7 +38,7 @@ use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::diff_comments::hosted_matches_worktree_agent;
 use super::host_repos::HcRunner;
-use super::pr_auto_review::InProgressRun;
+use super::pr_auto_review::{InProgressRun, QueuedAutoReview};
 use crate::browser_view::PickAgent;
 use crate::pr_review_view::{
     CheckAgentTarget, InProgressReviewInfo, PrAutoReviewSnapshot, PrReviewView,
@@ -2333,10 +2333,10 @@ fn for_head_still_there<T>(
 const AUTO_REVIEW_TICK: Duration = Duration::from_secs(10);
 /// Minimum interval between automatic GitHub candidate polls.
 const AUTO_REVIEW_POLL_INTERVAL: Duration = Duration::from_secs(90);
-/// Maximum number of automatically triggered PR reviews running concurrently.
-const MAX_CONCURRENT_AUTO_REVIEWS: usize = 1;
 /// Backoff before retrying a failed automatic review on the same commit.
 const AUTO_REVIEW_FAILURE_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// Stage label shown while a PR review is waiting for a free concurrency slot.
+const QUEUED_REVIEW_STAGE: &str = "Queued (waiting for review slot)";
 
 impl AppCore {
     /// Start loading saved PR auto-review records and, in live runs, start the
@@ -2388,7 +2388,9 @@ impl AppCore {
         mark_cancelled: bool,
         cx: &mut Context<Self>,
     ) {
-        let cancelled = !self.pr_auto_review.in_progress.is_empty();
+        let cancelled = !self.pr_auto_review.in_progress.is_empty()
+            || !self.pr_auto_review.pending_queue.is_empty();
+        self.pr_auto_review.pending_queue.clear();
         let mut to_save = Vec::new();
         for (key, run) in self.pr_auto_review.in_progress.drain() {
             run.cancel.store(true, Ordering::SeqCst);
@@ -2514,7 +2516,7 @@ impl AppCore {
     }
 
     /// Poll GitHub for directly assigned / direct review-requested PRs and kick
-    /// off eligible automatic reviews up to [`MAX_CONCURRENT_AUTO_REVIEWS`].
+    /// off eligible automatic reviews up to the configured concurrency limit.
     pub(super) fn poll_pr_auto_review_if_due(&mut self, cx: &mut Context<Self>) {
         if !self.pr_auto_review.records_loaded || self.pr_auto_review.polling {
             return;
@@ -2687,13 +2689,8 @@ impl AppCore {
         }
         self.pr_auto_review.eligibility = fresh_eligibility;
 
-        let active_auto = self
-            .pr_auto_review
-            .in_progress
-            .values()
-            .filter(|r| r.info.trigger == AutoReviewTrigger::Automatic)
-            .count();
-        let slots = MAX_CONCURRENT_AUTO_REVIEWS.saturating_sub(active_auto);
+        let limit = cfg.effective_max_concurrent_reviews();
+        let slots = limit.saturating_sub(self.pr_auto_review.in_progress.len());
         for meta in eligible_queue.into_iter().take(slots) {
             let key = auto_review_pr_key(&meta.owner, &meta.repo, meta.number);
             let mode = if self.pr_auto_review.records.get(&key).is_some_and(|r| !r.runs.is_empty())
@@ -2719,8 +2716,8 @@ impl AppCore {
         cx.notify();
     }
 
-    /// Launch one PR auto-review (automatic or manual fresh / re-review) off
-    /// the main thread with live stage reporting and cancellation support.
+    /// Enqueue one PR auto-review (automatic or manual fresh / re-review) and
+    /// immediately start it if a concurrency slot is available.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_pr_auto_review_run(
         &mut self,
@@ -2746,7 +2743,7 @@ impl AppCore {
             mode,
             trigger,
             started_at_ms: now_ms(),
-            stage: "Starting".to_owned(),
+            stage: QUEUED_REVIEW_STAGE.to_owned(),
         };
         let resolved_head_oid = expected_head_oid
             .clone()
@@ -2754,8 +2751,19 @@ impl AppCore {
         let head_oid_slot = Arc::new(std::sync::Mutex::new(resolved_head_oid));
         self.pr_auto_review.in_progress.insert(
             key.clone(),
-            InProgressRun { info, cancel: cancel.clone(), seq, head_oid: head_oid_slot.clone() },
+            InProgressRun { info, cancel, seq, active: false, head_oid: head_oid_slot },
         );
+        self.pr_auto_review.pending_queue.push_back(QueuedAutoReview {
+            key: key.clone(),
+            owner,
+            repo,
+            number,
+            trigger,
+            mode,
+            expected_head_oid,
+            viewer_login_hint,
+            seq,
+        });
         self.pr_auto_review.last_errors.remove(&key);
         self.pr_auto_review.eligibility.remove(&key);
         if trigger != AutoReviewTrigger::Automatic {
@@ -2769,8 +2777,58 @@ impl AppCore {
                 self.save_auto_review_record_ordered(to_save, cx);
             }
         }
+        self.pump_pr_auto_review_queue(cx);
         self.sync_pr_auto_review_to_views(cx);
         cx.notify();
+    }
+
+    /// Promote queued PR reviews to active background tasks up to the
+    /// configured concurrent review limit.
+    pub(super) fn pump_pr_auto_review_queue(&mut self, cx: &mut Context<Self>) {
+        let limit = self.config.pr_auto_review_config().effective_max_concurrent_reviews();
+        let mut active_count =
+            self.pr_auto_review.in_progress.values().filter(|run| run.active).count();
+        while active_count < limit {
+            let Some(queued) = self.pr_auto_review.pending_queue.pop_front() else {
+                break;
+            };
+            let Some((cancel, head_oid_slot)) = self
+                .pr_auto_review
+                .in_progress
+                .get_mut(&queued.key)
+                .filter(|entry| entry.seq == queued.seq && !entry.active)
+                .map(|entry| {
+                    entry.active = true;
+                    entry.info.started_at_ms = now_ms();
+                    entry.info.stage = "Starting".to_owned();
+                    (entry.cancel.clone(), entry.head_oid.clone())
+                })
+            else {
+                continue;
+            };
+            active_count += 1;
+            self.spawn_pr_auto_review_task(queued, cancel, head_oid_slot, cx);
+        }
+    }
+
+    fn spawn_pr_auto_review_task(
+        &mut self,
+        queued: QueuedAutoReview,
+        cancel: Arc<AtomicBool>,
+        head_oid_slot: Arc<std::sync::Mutex<Option<String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let QueuedAutoReview {
+            key,
+            owner,
+            repo,
+            number,
+            trigger,
+            mode,
+            expected_head_oid,
+            viewer_login_hint,
+            seq,
+        } = queued;
 
         let prior_runs: Vec<AutoReviewRun> =
             self.pr_auto_review.records.get(&key).map(|r| r.runs.clone()).unwrap_or_default();
@@ -2862,6 +2920,7 @@ impl AppCore {
                 match result {
                     Ok(mut run) => {
                         if cancel.load(Ordering::Relaxed) {
+                            this.pump_pr_auto_review_queue(cx);
                             this.sync_pr_auto_review_to_views(cx);
                             cx.notify();
                             return;
@@ -2882,6 +2941,7 @@ impl AppCore {
                         this.pr_auto_review.last_errors.remove(&key);
                         this.pr_auto_review.auto_retry_after.remove(&key);
                         this.save_auto_review_record_ordered(to_save, cx);
+                        this.pump_pr_auto_review_queue(cx);
                         this.sync_pr_auto_review_to_views(cx);
                         cx.notify();
                     }
@@ -2896,6 +2956,7 @@ impl AppCore {
                                     .insert(key.clone(), (head, until));
                             }
                         }
+                        this.pump_pr_auto_review_queue(cx);
                         this.sync_pr_auto_review_to_views(cx);
                         cx.notify();
                     }
@@ -2913,6 +2974,7 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         let key = auto_review_pr_key(owner, repo, number);
+        self.pr_auto_review.pending_queue.retain(|q| q.key != key);
         if let Some(run) = self.pr_auto_review.in_progress.remove(&key) {
             run.cancel.store(true, Ordering::SeqCst);
             let live_head = run
@@ -2936,6 +2998,7 @@ impl AppCore {
                 let to_save = record.clone();
                 self.save_auto_review_record_ordered(to_save, cx);
             }
+            self.pump_pr_auto_review_queue(cx);
             self.sync_pr_auto_review_to_views(cx);
             cx.notify();
         }
@@ -5719,6 +5782,7 @@ esac
                     },
                     cancel: cancel_flag.clone(),
                     seq: 1,
+                    active: true,
                     head_oid: Arc::new(std::sync::Mutex::new(Some(
                         "1111111111111111111111111111111111111111".to_owned(),
                     ))),
@@ -5875,5 +5939,103 @@ esac
             gh_log.contains("log_done()"),
             "expected selected Ask Human finding in posted body: {gh_log}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn auto_review_concurrency_limit_queues_excess_reviews_and_promotes_on_cancel_or_limit_increase(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_core::config::{AutoReviewRepoPolicy, PrAutoReviewConfig};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // Slow `gh` stub so active review tasks stay in flight until cancelled.
+        // `exec` ensures cancelling kills `sleep` directly without waiting 30s.
+        let slow_gh = scratch._dir.path().join("slow-gh");
+        std::fs::write(&slow_gh, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&slow_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key1 = auto_review_pr_key("acme", "web", 1);
+        let key2 = auto_review_pr_key("acme", "web", 2);
+        let key3 = auto_review_pr_key("acme", "web", 3);
+
+        core.update(cx, |core, cx| {
+            core.change_config(
+                |c| {
+                    c.gh_path = Some(slow_gh.to_string_lossy().into_owned());
+                    c.pr_auto_review = PrAutoReviewConfig {
+                        policy: AutoReviewRepoPolicy::AllExceptBlocked,
+                        // Default concurrency limit is 1.
+                        ..Default::default()
+                    }
+                    .normalized();
+                },
+                cx,
+            );
+            assert_eq!(core.config.pr_auto_review_config().effective_max_concurrent_reviews(), 1);
+
+            for (num, title) in [(1, "First PR"), (2, "Second PR"), (3, "Third PR")] {
+                core.start_pr_auto_review_run(
+                    "acme".to_owned(),
+                    "web".to_owned(),
+                    num,
+                    title.to_owned(),
+                    AutoReviewTrigger::ManualFresh,
+                    AutoReviewRequestMode::Fresh,
+                    Some(format!("{num:040x}")),
+                    None,
+                    cx,
+                );
+            }
+        });
+
+        // Only PR #1 is active; PR #2 and PR #3 wait in the FIFO queue.
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.pr_auto_review.in_progress.len(), 3);
+            assert!(core.pr_auto_review.in_progress[&key1].active);
+            assert!(!core.pr_auto_review.in_progress[&key2].active);
+            assert_eq!(core.pr_auto_review.in_progress[&key2].info.stage, QUEUED_REVIEW_STAGE);
+            assert!(!core.pr_auto_review.in_progress[&key3].active);
+            assert_eq!(core.pr_auto_review.in_progress[&key3].info.stage, QUEUED_REVIEW_STAGE);
+            assert_eq!(core.pr_auto_review.pending_queue.len(), 2);
+        });
+
+        // Cancelling PR #1 immediately promotes PR #2, while PR #3 remains queued.
+        core.update(cx, |core, cx| {
+            core.cancel_pr_auto_review_run("acme", "web", 1, cx);
+        });
+
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_auto_review.in_progress.contains_key(&key1));
+            assert!(core.pr_auto_review.in_progress[&key2].active);
+            assert!(!core.pr_auto_review.in_progress[&key3].active);
+            assert_eq!(core.pr_auto_review.pending_queue.len(), 1);
+        });
+
+        // Raising max_concurrent_reviews to 2 immediately promotes PR #3.
+        core.update(cx, |core, cx| {
+            core.change_config(
+                |c| {
+                    let mut auto = c.pr_auto_review_config();
+                    auto.max_concurrent_reviews = Some(2);
+                    c.pr_auto_review = auto.normalized();
+                },
+                cx,
+            );
+        });
+
+        core.read_with(cx, |core, _| {
+            assert!(core.pr_auto_review.in_progress[&key2].active);
+            assert!(core.pr_auto_review.in_progress[&key3].active);
+            assert!(core.pr_auto_review.pending_queue.is_empty());
+        });
+
+        // Clean up active background tasks before dropping scratch.
+        core.update(cx, |core, cx| {
+            core.cancel_all_pr_auto_reviews(false, cx);
+        });
+        cx.run_until_parked();
     }
 }

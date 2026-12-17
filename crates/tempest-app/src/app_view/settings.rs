@@ -16,9 +16,10 @@ use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{
     AppConfig, AutoReviewRepoPolicy, ChangeReviewMode, DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES,
-    DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_MAX_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS,
-    MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig, PerformanceLoggingConfig,
-    PrDefaultsConfig, SessionsOnQuit, WorktreeOrder,
+    DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_MAX_AUTO_REVIEWS,
+    DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS, MAX_PERF_THRESHOLD_MS,
+    McpToolConfig, NotificationsConfig, PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit,
+    WorktreeOrder,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -74,6 +75,7 @@ impl AppCore {
             } else {
                 self.pr_auto_review.last_poll_error = None;
             }
+            self.pump_pr_auto_review_queue(cx);
             self.sync_pr_auto_review_to_views(cx);
         }
         if worktree_order_was != self.config.worktree_order.unwrap_or_default()
@@ -1653,6 +1655,17 @@ fn pr_auto_review_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage
         },
     );
 
+    let max_concurrent_field = number(
+        view,
+        NumberFieldOptions { min: 1.0, max: 10.0, step: 1.0 },
+        |config| config.pr_auto_review_config().effective_max_concurrent_reviews() as f64,
+        |config, val| {
+            let mut auto = config.pr_auto_review_config();
+            auto.max_concurrent_reviews = Some((val.round() as u32).clamp(1, 10));
+            config.pr_auto_review = auto.normalized();
+        },
+    );
+
     let global_group = SettingGroup::new()
         .title("Global control")
         .description(
@@ -1757,6 +1770,19 @@ fn pr_auto_review_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage
             SettingItem::new("Automatic reviews per PR", max_runs_field).description(format!(
                 "Maximum number of automatic reviews per pull request. Default: {DEFAULT_MAX_AUTO_REVIEWS}. You can always run a manual Fresh Review or Re-review from the Auto-Review tab."
             )),
+        )
+        .item(
+            SettingItem::new("Max concurrent reviews", max_concurrent_field)
+                .description(format!(
+                    "Maximum number of Tempest PR reviews allowed to run at the same time. Additional reviews wait in a queue. Default: {DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS}."
+                ))
+                .keywords([
+                    "prAutoReview",
+                    "maxConcurrentReviews",
+                    "concurrency",
+                    "throttle",
+                    "parallel",
+                ]),
         );
 
     SettingPage::new("PR Auto-Review")

@@ -2,24 +2,43 @@
 //! Kept as a leaf module (no `super::` imports) so it never joins the
 //! `app_view` dependency cycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui_kit::Entity;
 use gpui_kit::component::input::InputState;
-use tempest_core::pr_auto_review::{AutoReviewPrKey, AutoReviewPrRecord, Eligibility};
+use tempest_core::pr_auto_review::{
+    AutoReviewPrKey, AutoReviewPrRecord, AutoReviewRequestMode, AutoReviewTrigger, Eligibility,
+};
 use tempest_pr_review::pr_review_view::InProgressReviewInfo;
 
-/// One active PR auto-review task in flight.
+/// One active or queued PR auto-review task in flight.
 pub(super) struct InProgressRun {
     pub info: InProgressReviewInfo,
     pub cancel: Arc<AtomicBool>,
     pub seq: u64,
+    /// `true` once a concurrency slot has been acquired and the background task
+    /// has been spawned; `false` while waiting in `pending_queue`.
+    pub active: bool,
     /// Head SHA that this run actually fetched/targeted (updated live as soon
     /// as PR details are fetched so cancelling always suppresses the real head).
     pub head_oid: Arc<Mutex<Option<String>>>,
+}
+
+/// Parameters for a PR review waiting in the FIFO concurrency queue until a
+/// slot opens.
+pub(super) struct QueuedAutoReview {
+    pub key: AutoReviewPrKey,
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+    pub trigger: AutoReviewTrigger,
+    pub mode: AutoReviewRequestMode,
+    pub expected_head_oid: Option<String>,
+    pub viewer_login_hint: Option<String>,
+    pub seq: u64,
 }
 
 /// Process-wide PR Auto-Review state held by `AppCore`.
@@ -28,6 +47,7 @@ pub(super) struct PrAutoReviewState {
     pub records: HashMap<AutoReviewPrKey, AutoReviewPrRecord>,
     pub records_loaded: bool,
     pub in_progress: HashMap<AutoReviewPrKey, InProgressRun>,
+    pub pending_queue: VecDeque<QueuedAutoReview>,
     pub next_run_seq: u64,
     pub eligibility: HashMap<AutoReviewPrKey, Eligibility>,
     pub last_errors: HashMap<AutoReviewPrKey, String>,

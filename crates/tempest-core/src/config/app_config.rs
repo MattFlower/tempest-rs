@@ -488,6 +488,8 @@ impl NotificationsConfig {
 pub const DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES: u32 = 10;
 /// Default maximum number of automatic reviews per PR.
 pub const DEFAULT_MAX_AUTO_REVIEWS: u32 = 1;
+/// Default maximum number of concurrent PR reviews running at the same time.
+pub const DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS: u32 = 1;
 
 /// Which repositories PR Auto-Review applies to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -564,6 +566,10 @@ pub struct PrAutoReviewConfig {
     /// Maximum automatic reviews per PR. Defaults to [`DEFAULT_MAX_AUTO_REVIEWS`] (1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_auto_reviews: Option<u32>,
+    /// Maximum number of Tempest PR reviews allowed to run concurrently.
+    /// Defaults to [`DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS`] (1); extra reviews queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_reviews: Option<u32>,
 }
 
 impl PrAutoReviewConfig {
@@ -587,6 +593,11 @@ impl PrAutoReviewConfig {
 
     pub fn effective_max_auto_reviews(&self) -> u32 {
         self.max_auto_reviews.unwrap_or(DEFAULT_MAX_AUTO_REVIEWS).clamp(1, 50)
+    }
+
+    pub fn effective_max_concurrent_reviews(&self) -> usize {
+        self.max_concurrent_reviews.unwrap_or(DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS).clamp(1, 10)
+            as usize
     }
 
     /// Whether `slug` is a valid GitHub `owner/repo` accepted by auto-review policies
@@ -626,6 +637,7 @@ impl PrAutoReviewConfig {
             && self.allow_list.is_empty()
             && self.cooldown_minutes.is_none()
             && self.max_auto_reviews.is_none()
+            && self.max_concurrent_reviews.is_none()
     }
 
     /// Deduplicate and validate repo slugs, clamp numeric limits, and return
@@ -657,6 +669,10 @@ impl PrAutoReviewConfig {
         self.max_auto_reviews = self.max_auto_reviews.map(|n| n.clamp(1, 50));
         if self.max_auto_reviews == Some(DEFAULT_MAX_AUTO_REVIEWS) {
             self.max_auto_reviews = None;
+        }
+        self.max_concurrent_reviews = self.max_concurrent_reviews.map(|n| n.clamp(1, 10));
+        if self.max_concurrent_reviews == Some(DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS) {
+            self.max_concurrent_reviews = None;
         }
         (!self.is_empty()).then_some(self)
     }

@@ -3689,6 +3689,7 @@ mod tests {
                 block_list: vec!["acme/ignored".to_owned()],
                 cooldown_minutes: Some(15),
                 max_auto_reviews: Some(2),
+                max_concurrent_reviews: Some(3),
             }
             .normalized(),
             ..Default::default()
@@ -3702,6 +3703,8 @@ mod tests {
         assert_eq!(ar.block_list, vec!["acme/ignored".to_owned()]);
         assert_eq!(ar.effective_cooldown_minutes(), 15);
         assert_eq!(ar.effective_max_auto_reviews(), 2);
+        assert_eq!(ar.effective_max_concurrent_reviews(), 3);
+        assert_eq!(PrAutoReviewConfig::default().effective_max_concurrent_reviews(), 1);
     }
 
     #[test]

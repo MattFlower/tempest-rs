@@ -205,6 +205,17 @@ lenient_enum! {
 }
 
 lenient_enum! {
+    /// In a re-review, whether the problem came with the edit since the
+    /// last review, or the code as it was reviewed had it already.
+    pub enum Since {
+        Edit => "edit" | "caused",
+        ThereBefore => "there_before" | "there before" | "before",
+        Unasked => "unasked",
+    }
+    default Unasked
+}
+
+lenient_enum! {
     /// What is written down about the behaviour a finding objects to:
     /// that it is meant (`stated`), nothing, or that it should be as the
     /// finding wants.
@@ -331,6 +342,16 @@ pub struct Check {
     pub passage_found: bool,
     #[serde(deserialize_with = "lenient_text")]
     pub other_reading: String,
+    /// Asked only in a re-review. When the problem was there before the
+    /// edit: the code as it was reviewed that shows it, where it is, and
+    /// whether it was found there in the state that was reviewed.
+    #[serde(alias = "since_review")]
+    pub since_review: Since,
+    #[serde(alias = "reviewed_quote", deserialize_with = "lenient_text")]
+    pub reviewed_quote: String,
+    #[serde(alias = "reviewed_source", deserialize_with = "lenient_text")]
+    pub reviewed_source: String,
+    pub reviewed_found: bool,
     /// Asked only of what is headed for Ask first, with the reason.
     pub harm: Harm,
     #[serde(deserialize_with = "lenient_text")]
@@ -1419,7 +1440,7 @@ fn run_review_inner(
             to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
         let prompts: Vec<String> = batches
             .iter()
-            .map(|batch| prompt::check_prompt(&scope, request.request, batch))
+            .map(|batch| prompt::check_prompt(&scope, fix, request.request, batch))
             .collect();
         tracker.update(|p| {
             p.stage = progress::ReviewStage::Checking;
@@ -1471,6 +1492,16 @@ fn run_review_inner(
                 };
             if is_arch {
                 architecture::pin(&mut check);
+            }
+            // The checker's word that a problem is older than the edit
+            // counts only with the reviewed code that shows it.
+            check.reviewed_found = check.since_review == Since::ThereBefore
+                && !is_arch
+                && fix.is_some_and(|fix| {
+                    rereview::was_reviewed(fix, &git, &check.reviewed_source, &check.reviewed_quote)
+                });
+            if fix.is_none() {
+                check.since_review = Since::Unasked;
             }
             // Only the later questions may say how the request reads, or
             // how bad it would be to leave.

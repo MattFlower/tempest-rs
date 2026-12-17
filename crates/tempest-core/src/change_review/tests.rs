@@ -1574,3 +1574,67 @@ fn the_whole_change_is_reviewed_again_when_the_earlier_review_cannot_be_followed
         )
     );
 }
+
+#[test]
+fn an_old_concern_restated_against_the_fix_is_withheld_on_the_reviewed_code() {
+    let agents = Agents::new();
+    let first = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    let paired = json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" }] });
+    agents.install("claude", &first, &paired, 0);
+    let holds =
+        |key: &str| json!({ "key": key, "holds": "yes", "cause": "change", "intent": "none" });
+    agents.checks("claude", &json!({ "findings": [holds("F1")] }));
+    let repo = repository();
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(one.findings[0].tier, Tier::Fix);
+    let asked = || std::fs::read_to_string(agents.dir.path().join("claude.check-prompt")).unwrap();
+    // A review of the whole change is not asked what the edit brought.
+    assert!(!asked().contains("since_review"));
+    std::fs::remove_file(agents.dir.path().join("claude.check-prompt")).unwrap();
+
+    edit_after_review(repo.path());
+    // Both are pinned to the line the fix rewrote. One was true of that
+    // line as it was reviewed; the other is claimed to be, on code the
+    // reviewed file did not have.
+    let on_the_fix = |title: &str| {
+        json!({
+            "title": title, "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": format!("{title}: a reader gets the wrong thing."),
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line 20 (twenty)", "rule": "", "security": false
+        })
+    };
+    let second =
+        review(json!([on_the_fix("Twenty has no unit"), on_the_fix("Digits and words mixed")]));
+    agents.install("claude", &second, &paired, 0);
+    let before = |key: &str, quote: &str| {
+        json!({ "key": key, "holds": "yes", "cause": "change", "intent": "none",
+                "since_review": "there_before", "reviewed_quote": quote,
+                "reviewed_source": "src/lib.rs:20" })
+    };
+    agents.checks(
+        "claude",
+        &json!({ "findings": [before("F1", "line 19\nline twenty\nline 21"), before("F2", "line 20 (twenty)")] }),
+    );
+    agents.standings(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "standing": "still_present", "why": "Still lost." }] }),
+    );
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    let tree = one.reviewed_tree.unwrap();
+    assert!(asked().contains(&format!("`git show {}:<path>`", &tree[..12])));
+    let found = |title: &str| two.findings.iter().find(|f| f.title == title).unwrap();
+    let restated = found("Twenty has no unit");
+    assert_eq!(
+        (restated.tier, restated.withheld_as),
+        (Tier::Withheld, Some(WithheldAs::OutsideFix))
+    );
+    assert!(restated.why.contains("when it was last reviewed"));
+    assert!(restated.check.as_ref().unwrap().reviewed_found);
+    // Said to be older, on code the reviewed file never had: it stays.
+    let new = found("Digits and words mixed");
+    assert_eq!(new.tier, Tier::Fix);
+    assert!(!new.check.as_ref().unwrap().reviewed_found);
+    assert_eq!(two.round.unwrap().new_findings, 1);
+}

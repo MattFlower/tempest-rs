@@ -148,8 +148,21 @@ money of the first review again. Easy to get wrong:
   would send it to Ask first when the checker says the change caused it,
   which is the second opinion on reviewed lines this exists to stop.
   A fix that broke something is a finding like any other and goes through
-  the check, the reading and the harm questions unchanged; those prompts
-  still describe the whole change, as measured.
+  the check, the reading and the harm questions; the reading and harm
+  prompts still describe the whole change, as measured.
+- **A line of the edit named as the cause is not proof the edit caused it.**
+  `assess` checks where the named line is, not that it causes anything, so a
+  reviewer can restate an old concern against a line the fix happened to
+  touch (the focused pass did, three times, in the first real run). So in a
+  re-review the check prompt has a fourth question (`CHECK_SINCE`,
+  `since_review`): would the problem be there if the edit were undone? An
+  answer of `there_before` is a withholding, so it takes a quotation: the
+  lines of the file **as it was reviewed** that do it, found in
+  `git show <tree>:<path>` (`rereview::was_reviewed`). Then the finding is
+  withheld as `outside_fix`. Without the quotation found, it is placed as if
+  the question had not been asked. A finding the checker dates before the
+  whole change (`cause: before`) is still a follow-up. The first three
+  questions keep their measured wording; the fourth is unmeasured.
 - **Earlier findings are obligations.** Each one the earlier review put under
   Fix or Ask first is carried into the new report (`Finding::carried`) in the
   tier it had, with its check, and an answer: `resolved`, `still_present`,

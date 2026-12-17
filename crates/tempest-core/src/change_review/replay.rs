@@ -142,7 +142,7 @@ pub fn check(
 ) -> Vec<BatchRun> {
     let prompts = findings
         .chunks(CHECK_BATCH)
-        .map(|batch| (ids(batch), prompt::check_prompt(scope, request, batch)))
+        .map(|batch| (ids(batch), prompt::check_prompt(scope, None, request, batch)))
         .collect();
     batches(context, &scope.worktree, agent, settings, prompts)
 }

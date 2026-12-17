@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use super::decide::Sources;
+use super::decide::{self, Sources};
 use super::scope::{self, ChangeScope};
 use super::{
     CHECK_BATCH, Carried, Finding, MAX_CHECKED, ReviewReport, Round, Standing, Tier, WithheldAs,
@@ -280,4 +280,21 @@ pub(super) fn round(earlier: &Earlier, findings: &[Finding]) -> Round {
         still_open: findings.iter().filter(shown).filter(|f| f.carried.is_some()).count(),
         new_findings: findings.iter().filter(shown).filter(|f| f.carried.is_none()).count(),
     }
+}
+
+/// Whether `quote` is in the file `source` names as that file stood in the
+/// state the earlier review covered: what makes a checker's "this was
+/// there before the edit" count.
+pub(super) fn was_reviewed(fix: &ChangeScope, git: &Path, source: &str, quote: &str) -> bool {
+    let Some(tree) = fix.since.as_deref() else {
+        return false;
+    };
+    // `src/a.rs:12-14`, `src/a.rs (some_function)`.
+    let path = source.split_whitespace().next().unwrap_or_default();
+    let path = path.split(':').next().unwrap_or_default();
+    let Some(path) = scope::relative_path(&fix.worktree, path) else {
+        return false;
+    };
+    scope::git(&fix.worktree, git, &["show", &format!("{tree}:{path}")])
+        .is_ok_and(|text| decide::quoted_in_text(quote, &text))
 }

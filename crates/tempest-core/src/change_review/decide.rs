@@ -21,7 +21,7 @@ use std::path::Path;
 use super::scope::{ChangeScope, relative_path};
 use super::{
     Cause, Check, Consequence, Finding, Harm, Holds, Intent, Origin, RawFinding, Reading, Severity,
-    Tier, Trigger, WithheldAs,
+    Since, Tier, Trigger, WithheldAs,
 };
 use crate::pr::understanding::{normalize_ws, strip_quote_marks};
 
@@ -103,17 +103,25 @@ impl Sources<'_> {
             relative_path(&self.scope.worktree, path)
                 .and_then(|path| self.text(&path).map(without_comment_marks))
         };
-        let Some(haystack) = haystack else {
-            return false;
-        };
-        let quote = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
-        let pieces: Vec<&str> = quote
-            .split("...")
-            .map(str::trim)
-            .filter(|piece| piece.chars().count() >= MIN_QUOTE_CHARS)
-            .collect();
-        !pieces.is_empty() && pieces.iter().all(|piece| haystack.contains(piece))
+        haystack.is_some_and(|haystack| quote_is_in(quote, &haystack))
     }
+}
+
+/// Whether `quote` is in `haystack`, which has had its comment marks taken
+/// out. An ellipsis in the quotation stands for words left out.
+fn quote_is_in(quote: &str, haystack: &str) -> bool {
+    let quote = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
+    let pieces: Vec<&str> = quote
+        .split("...")
+        .map(str::trim)
+        .filter(|piece| piece.chars().count() >= MIN_QUOTE_CHARS)
+        .collect();
+    !pieces.is_empty() && pieces.iter().all(|piece| haystack.contains(piece))
+}
+
+/// Whether `quote` is written in `text`, a file's contents.
+pub fn quoted_in_text(quote: &str, text: &str) -> bool {
+    quote_is_in(quote, &without_comment_marks(&normalize_ws(text)))
 }
 
 /// A quoted line as the file would have it: without the line number and
@@ -462,6 +470,19 @@ pub fn decide(
 /// Where a checked finding goes, and why.
 fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
     match (check.holds, check.cause) {
+        // A re-review is of the edit. What the reviewed code already did,
+        // shown by that code, is not raised again. One older than the whole
+        // change is still offered as a follow-up, below.
+        (Holds::Yes, Cause::Change | Cause::NewPath | Cause::Unclear)
+            if check.since_review == Since::ThereBefore && check.reviewed_found =>
+        {
+            Some((
+                Tier::Withheld,
+                Some(WithheldAs::OutsideFix),
+                "the code did this when it was last reviewed, and the edit since did not bring it"
+                    .to_owned(),
+            ))
+        }
         (Holds::Yes, Cause::Unclear) => None,
         (Holds::Yes, Cause::Change) if check.intent == Intent::Stated => Some((
             Tier::Ask,

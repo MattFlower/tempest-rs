@@ -3,8 +3,11 @@
 A review of a worktree's change before a pull request: `tempest review`, and
 the MCP tools `start_change_review` / `wait_for_change_review`. This page is
 about what is easy to get wrong when changing it. The research behind the
-design is in `~/code/accelerate-docs` (code-review notes) and Limitless's
-review evals.
+design is in the research repository (`MattFlower/agentic-dev-research`, once
+named accelerate-docs): `research/automated-code-review` for the sources, and
+`research/change-review-measurement` for what was measured here, with a table
+of which source each decision came from. Limitless's review evals are the
+cases it was measured on.
 
 ## What it is for, and what it must not become
 

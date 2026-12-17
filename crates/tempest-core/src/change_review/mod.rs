@@ -42,10 +42,23 @@ use crate::pr::understanding::{
     AgentContext, AgentInvocation, ReviewAgentKind, extract_json_object, lenient_enum,
     lenient_usize, loose_key, strip_nulls,
 };
+pub use crate::review_stats::ReviewSource;
 use crate::review_stats::{
-    self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewSource,
-    ReviewTelemetryEvent,
+    self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewTelemetryEvent,
 };
+pub use page::{asked_about, round_text};
+
+/// Run a single headless checker/drafting prompt with Change Review's pinned
+/// check-stage model and effort.
+pub fn run_check_prompt(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    cwd: &Path,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    settings::run(context, agent, settings::Stage::Check, cwd, prompt, timeout)
+}
 use decide::{Assessed, Sources, assess, pair_by_text};
 use scope::ChangeScope;
 

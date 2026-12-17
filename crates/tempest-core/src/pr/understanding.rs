@@ -29,7 +29,18 @@ use super::signals::DiffSignals;
 use super::unified_diff::{DiffFile, parse_diff_git_header};
 use crate::config::{AppConfig, PathResolver, Paths, write_atomic};
 use crate::diff::{CONTEXT, RowKind};
-use crate::process::run_with_timeout_cancel;
+use crate::process::{Ran, run_with_timeout_cancel};
+
+pub(crate) fn run_process_cancellable(
+    command: &[String],
+    env: Option<&BTreeMap<String, String>>,
+    cwd: Option<&Path>,
+    stdin: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<Ran> {
+    run_with_timeout_cancel(command, env, cwd, stdin, timeout, cancel)
+}
 use crate::secrets::SecretStore;
 
 pub const GUIDE_SCHEMA_VERSION: u32 = 1;

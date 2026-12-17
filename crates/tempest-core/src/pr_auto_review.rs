@@ -22,31 +22,27 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::review::{
-    self, CheckState, ChecksRollup, Detail, DetailState, DiffSide, ListScope, ListedPr, LocalRepo,
-    Mergeable, PendingReviewComment, ReviewEvent, ReviewerState,
-};
-use super::review_state::sanitize_part;
-use super::understanding::{
-    AgentContext, CancellableProcessRunner, ReviewAgentKind, extract_json_object, strip_nulls,
-};
-use super::unified_diff::{DiffFile, parse_unified_diff_raw};
-use super::{Tools, parse_github_remote};
 use crate::change_review::{
-    self, CANCELLED_ERROR, Carried, Finding, ReviewReport, ReviewRequest, Round, Severity, Tier,
-    page, settings as cr_settings,
+    self, CANCELLED_ERROR, Carried, Finding, ReviewReport, ReviewRequest, ReviewSource, Round,
+    Severity, Tier, asked_about, run_check_prompt,
 };
-use crate::config::{Paths, write_atomic_private_under};
-use crate::process::run_with_timeout_cancel;
-use crate::review_stats::ReviewSource;
-use crate::time::{now_ms, parse_iso8601};
+pub use crate::config::{
+    AutoReviewRepoPolicy, DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES as DEFAULT_COOLDOWN_MINUTES,
+    DEFAULT_MAX_AUTO_REVIEWS, Paths, PrAutoReviewConfig, write_atomic_private_under,
+};
+use crate::pr::{
+    AgentContext, CheckState, ChecksRollup, Detail, DetailState, DiffFile, DiffSide, ListScope,
+    ListedPr, LocalRepo, Mergeable, PendingReviewComment, ReviewAgentKind, ReviewEvent,
+    ReviewerState, Tools, critique_comment_line, extract_json_object, fetch_bare_detail,
+    fetch_diff, fetch_review_threads, invalid_comment_path, invalid_ref, is_commit_oid,
+    list_repo_remotes, parse_github_remote, parse_mergeable_fields, parse_unified_diff_raw, pr_gh,
+    pr_now_ms as now_ms, pr_parse_iso8601 as parse_iso8601, pr_search, probe_rest_mergeable,
+    run_process_cancellable, sanitize_part, strip_nulls, submit_batched_review, summarize_checks,
+    viewer_login,
+};
 
 /// Schema version for persisted per-PR auto-review records.
 pub const AUTO_REVIEW_SCHEMA_VERSION: u32 = 1;
-/// Default cooldown period (minutes) before a PR is automatically reviewed.
-pub const DEFAULT_COOLDOWN_MINUTES: u32 = 10;
-/// Default maximum number of automatic reviews per PR.
-pub const DEFAULT_MAX_AUTO_REVIEWS: u32 = 1;
 /// Timeout for git fetch / checkout operations in the bare cache.
 const GIT_OP_TIMEOUT: Duration = Duration::from_secs(180);
 /// Timeout for the comment drafting & cross-reference pass.
@@ -55,6 +51,8 @@ const DRAFT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_EXISTING_COMMENT_CHARS: usize = 600;
 /// Maximum number of existing comments sent to the drafting prompt.
 const MAX_EXISTING_COMMENTS_IN_PROMPT: usize = 60;
+/// Maximum GraphQL pages when fetching top-level reviews and conversation comments.
+const MAX_FEEDBACK_PAGES: usize = 10;
 /// Directory under `paths.root()` for per-PR auto-review records.
 const AUTO_REVIEWS_DIR: &str = "pr-auto-reviews";
 /// Directory under `paths.root()` for bare git mirrors used during PR reviews.
@@ -75,161 +73,6 @@ pub type AutoReviewPrKey = (String, String, u64);
 
 pub fn pr_key(owner: &str, repo: &str, number: u64) -> AutoReviewPrKey {
     (owner.to_ascii_lowercase(), repo.to_ascii_lowercase(), number)
-}
-
-// --- Configuration ---
-
-/// Which repositories PR Auto-Review applies to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AutoReviewRepoPolicy {
-    /// Turned off entirely.
-    #[default]
-    Off,
-    /// Apply to all repositories unless listed in `block_list`.
-    AllExceptBlocked,
-    /// Apply to no repositories unless listed in `allow_list`.
-    AllowListOnly,
-}
-
-impl AutoReviewRepoPolicy {
-    pub const ALL: [Self; 3] = [Self::AllExceptBlocked, Self::AllowListOnly, Self::Off];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::AllExceptBlocked => "allExceptBlocked",
-            Self::AllowListOnly => "allowListOnly",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.key() == key)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AllExceptBlocked => "All repositories (except block list)",
-            Self::AllowListOnly => "Only repositories on allow list",
-            Self::Off => "Turn off entirely",
-        }
-    }
-}
-
-/// User configuration for PR Auto-Review, persisted under `prAutoReview` in `config.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PrAutoReviewConfig {
-    /// Global master toggle shown on the top toolbar next to Notifications.
-    /// `Some(false)` disables all automatic reviews regardless of `policy`.
-    /// `None` or `Some(true)` defers to `policy`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub globally_enabled: Option<bool>,
-    /// Repository inclusion policy.
-    #[serde(default)]
-    pub policy: AutoReviewRepoPolicy,
-    /// Repositories (`owner/repo`) excluded when `policy == AllExceptBlocked`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub block_list: Vec<String>,
-    /// Repositories (`owner/repo`) included when `policy == AllowListOnly`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allow_list: Vec<String>,
-    /// Minimum minutes to wait after PR creation / readiness / push before auto-reviewing.
-    /// Defaults to [`DEFAULT_COOLDOWN_MINUTES`] (10 minutes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cooldown_minutes: Option<u32>,
-    /// Maximum automatic reviews per PR. Defaults to [`DEFAULT_MAX_AUTO_REVIEWS`] (1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_auto_reviews: Option<u32>,
-}
-
-impl PrAutoReviewConfig {
-    /// Whether the global master switch is enabled (not toggled off on the toolbar).
-    pub fn is_globally_enabled(&self) -> bool {
-        self.globally_enabled != Some(false)
-    }
-
-    /// Whether automatic reviews will actively run for at least some repositories.
-    pub fn is_active(&self) -> bool {
-        self.is_globally_enabled() && self.policy != AutoReviewRepoPolicy::Off
-    }
-
-    pub fn effective_cooldown_minutes(&self) -> u32 {
-        self.cooldown_minutes.unwrap_or(DEFAULT_COOLDOWN_MINUTES).clamp(1, 24 * 60)
-    }
-
-    pub fn effective_cooldown_ms(&self) -> u64 {
-        u64::from(self.effective_cooldown_minutes()) * 60_000
-    }
-
-    pub fn effective_max_auto_reviews(&self) -> u32 {
-        self.max_auto_reviews.unwrap_or(DEFAULT_MAX_AUTO_REVIEWS).clamp(1, 50)
-    }
-
-    /// Whether `owner/repo` is permitted by the configured repository policy
-    /// (independent of the global master toggle).
-    pub fn policy_allows_repo(&self, owner: &str, repo: &str) -> bool {
-        let Some(key) = review::repo_key(&format!("{owner}/{repo}")) else {
-            return false;
-        };
-        match self.policy {
-            AutoReviewRepoPolicy::Off => false,
-            AutoReviewRepoPolicy::AllExceptBlocked => !self
-                .block_list
-                .iter()
-                .any(|s| review::repo_key(s).as_deref() == Some(key.as_str())),
-            AutoReviewRepoPolicy::AllowListOnly => {
-                self.allow_list.iter().any(|s| review::repo_key(s).as_deref() == Some(key.as_str()))
-            }
-        }
-    }
-
-    /// Whether `owner/repo` is allowed when BOTH the global toggle and repo policy are checked.
-    pub fn allows_repo(&self, owner: &str, repo: &str) -> bool {
-        self.is_globally_enabled() && self.policy_allows_repo(owner, repo)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.globally_enabled.is_none()
-            && self.policy == AutoReviewRepoPolicy::Off
-            && self.block_list.is_empty()
-            && self.allow_list.is_empty()
-            && self.cooldown_minutes.is_none()
-            && self.max_auto_reviews.is_none()
-    }
-
-    /// Deduplicate and validate repo slugs, clamp numeric limits, and return
-    /// `None` when everything is at defaults so `config.json` stays tidy.
-    pub fn normalized(mut self) -> Option<Self> {
-        let dedup_repos = |list: Vec<String>| {
-            let mut out: Vec<String> = Vec::new();
-            for slug in list {
-                let trimmed = slug.trim();
-                if let Some(key) = review::repo_key(trimmed)
-                    && !out
-                        .iter()
-                        .any(|seen| review::repo_key(seen).as_deref() == Some(key.as_str()))
-                {
-                    out.push(trimmed.to_owned());
-                }
-            }
-            out
-        };
-        self.block_list = dedup_repos(self.block_list);
-        self.allow_list = dedup_repos(self.allow_list);
-        if self.globally_enabled == Some(true) {
-            self.globally_enabled = None;
-        }
-        self.cooldown_minutes = self.cooldown_minutes.map(|m| m.clamp(1, 24 * 60));
-        if self.cooldown_minutes == Some(DEFAULT_COOLDOWN_MINUTES) {
-            self.cooldown_minutes = None;
-        }
-        self.max_auto_reviews = self.max_auto_reviews.map(|n| n.clamp(1, 50));
-        if self.max_auto_reviews == Some(DEFAULT_MAX_AUTO_REVIEWS) {
-            self.max_auto_reviews = None;
-        }
-        (!self.is_empty()).then_some(self)
-    }
 }
 
 // --- Eligibility Metadata & Guardrails ---
@@ -266,7 +109,7 @@ impl AutoReviewPrMeta {
     /// Build metadata from a fetched [`Detail`] (used for UI eligibility display
     /// when a PR is already open in PR Review).
     pub fn from_detail(detail: &Detail, viewer_login: Option<&str>) -> Self {
-        let checks = review::summarize_checks(&detail.checks);
+        let checks = summarize_checks(&detail.checks);
         let has_pending_checks = detail.checks.iter().any(|c| c.state == CheckState::Pending);
         let changes_requested_by_humans = detail
             .reviewers
@@ -353,6 +196,9 @@ pub enum SkipReason {
     MergeabilityUnknown,
     ChangesRequestedByHuman(Vec<String>),
     Cooldown { remaining_ms: u64 },
+    CancelledForHead,
+    RetryBackoff { remaining_ms: u64 },
+    NotAssignedDirectly,
 }
 
 impl SkipReason {
@@ -394,6 +240,20 @@ impl SkipReason {
                     "Waiting for cooldown period ({mins} {} remaining).",
                     if mins == 1 { "minute" } else { "minutes" }
                 )
+            }
+            Self::CancelledForHead => {
+                "Cancelled for this commit. Push a new commit or run manually to review.".to_owned()
+            }
+            Self::RetryBackoff { remaining_ms } => {
+                let mins = (*remaining_ms / 60_000).max(1);
+                format!(
+                    "Last automatic review failed; retrying in {mins} {} (or run manually).",
+                    if mins == 1 { "minute" } else { "minutes" }
+                )
+            }
+            Self::NotAssignedDirectly => {
+                "Only pull requests assigned directly to you are auto-reviewed (not team review requests)."
+                    .to_owned()
             }
         }
     }
@@ -447,7 +307,7 @@ pub fn evaluate_eligibility(
     }
     let max = config.effective_max_auto_reviews();
     if let Some(rec) = record {
-        let runs = rec.runs.len() as u32;
+        let runs = rec.auto_run_count();
         if runs >= max {
             return Eligibility::Ineligible(SkipReason::MaxAutoReviewsReached { runs, max });
         }
@@ -633,7 +493,10 @@ impl AutoReviewRun {
     }
 
     pub fn selected_unposted_count(&self) -> usize {
-        self.draft_comments.iter().filter(|c| c.selected && !c.posted).count()
+        self.draft_comments
+            .iter()
+            .filter(|c| c.selected && !c.posted && !c.body.trim().is_empty())
+            .count()
     }
 }
 
@@ -668,6 +531,12 @@ impl AutoReviewPrRecord {
 
     pub fn run_count(&self) -> usize {
         self.runs.len()
+    }
+
+    /// Number of runs that were triggered automatically (manual Fresh / Re-review
+    /// runs do not consume the automatic review allowance).
+    pub fn auto_run_count(&self) -> u32 {
+        self.runs.iter().filter(|r| r.trigger == AutoReviewTrigger::Automatic).count() as u32
     }
 
     pub fn latest_run(&self) -> Option<&AutoReviewRun> {
@@ -744,9 +613,9 @@ pub fn fetch_auto_review_candidates(
     config: &PrAutoReviewConfig,
 ) -> Result<(Vec<ListedPr>, Option<String>), String> {
     let scope = ListScope::default();
-    let review_requested = review::search(tools, &["user-review-requested:@me"], &scope)?;
-    let assigned = review::search(tools, &["assignee:@me", "-author:@me"], &scope)?;
-    let viewer_login = review::viewer_login(tools);
+    let review_requested = pr_search(tools, &["user-review-requested:@me"], &scope)?;
+    let assigned = pr_search(tools, &["assignee:@me", "-author:@me"], &scope)?;
+    let viewer_login = viewer_login(tools);
 
     let mut by_key: HashMap<AutoReviewPrKey, ListedPr> = HashMap::new();
     for pr in review_requested.into_iter().chain(assigned) {
@@ -861,10 +730,8 @@ pub fn parse_auto_review_meta_batch(
             _ if is_draft => DetailState::Draft,
             _ => DetailState::Open,
         };
-        let mergeable = review::parse_mergeable_fields(
-            pr["mergeable"].as_str(),
-            pr["mergeStateStatus"].as_str(),
-        );
+        let mergeable =
+            parse_mergeable_fields(pr["mergeable"].as_str(), pr["mergeStateStatus"].as_str());
         let mut changes_requested_by_humans = Vec::new();
         for node in pr["latestReviews"]["nodes"].as_array().into_iter().flatten() {
             let review_state = node["state"].as_str().unwrap_or_default().to_ascii_uppercase();
@@ -1009,7 +876,7 @@ pub fn fetch_auto_review_meta_batch(
     }
     let query = build_auto_review_meta_query(&unique);
     let query_arg = format!("query={query}");
-    let Ok(output) = review::gh(tools, &["api", "graphql", "-f", &query_arg]) else {
+    let Ok(output) = pr_gh(tools, &["api", "graphql", "-f", &query_arg]) else {
         return HashMap::new();
     };
     if output.code != 0 && output.stdout.trim().is_empty() {
@@ -1018,17 +885,52 @@ pub fn fetch_auto_review_meta_batch(
     parse_auto_review_meta_batch(&output.stdout, &unique, viewer_login)
 }
 
-fn build_existing_feedback_query(owner: &str, repo: &str, number: u64) -> String {
+/// Result of fetching existing reviewer feedback on a PR.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExistingFeedbackResult {
+    pub comments: Vec<ExistingReviewerComment>,
+    pub warnings: Vec<String>,
+}
+
+fn build_existing_feedback_page_query(
+    owner: &str,
+    repo: &str,
+    number: u64,
+    reviews_after: Option<&str>,
+    comments_after: Option<&str>,
+    fetch_reviews: bool,
+    fetch_comments: bool,
+) -> String {
+    let mut sections = String::new();
+    if fetch_reviews {
+        let after = reviews_after
+            .map(|c| format!(", after: {}", Value::String(c.to_owned())))
+            .unwrap_or_default();
+        let _ = write!(
+            sections,
+            "      reviews(first: 100{after}) {{\n\
+             \x20       pageInfo {{ hasNextPage endCursor }}\n\
+             \x20       nodes {{ id author {{ __typename login }} body createdAt }}\n\
+             \x20     }}\n"
+        );
+    }
+    if fetch_comments {
+        let after = comments_after
+            .map(|c| format!(", after: {}", Value::String(c.to_owned())))
+            .unwrap_or_default();
+        let _ = write!(
+            sections,
+            "      comments(first: 100{after}) {{\n\
+             \x20       pageInfo {{ hasNextPage endCursor }}\n\
+             \x20       nodes {{ id author {{ __typename login }} body createdAt }}\n\
+             \x20     }}\n"
+        );
+    }
     format!(
         "query {{\n\
          \x20 repository(owner: {}, name: {}) {{\n\
          \x20   pullRequest(number: {number}) {{\n\
-         \x20     reviews(last: 50) {{\n\
-         \x20       nodes {{ id author {{ __typename login }} body createdAt }}\n\
-         \x20     }}\n\
-         \x20     comments(last: 50) {{\n\
-         \x20       nodes {{ id author {{ __typename login }} body createdAt }}\n\
-         \x20     }}\n\
+         {sections}\
          \x20   }}\n\
          \x20 }}\n\
          }}",
@@ -1037,17 +939,39 @@ fn build_existing_feedback_query(owner: &str, repo: &str, number: u64) -> String
     )
 }
 
-/// Parse top-level PR reviews and conversation comments from [`build_existing_feedback_query`],
-/// excluding the signed-in user and the PR author so only other reviewers are referenced.
-pub fn parse_top_level_feedback(
+#[derive(Clone, Debug, Default)]
+struct TopLevelFeedbackPage {
+    comments: Vec<ExistingReviewerComment>,
+    reviews_next: Option<String>,
+    comments_next: Option<String>,
+}
+
+fn parse_top_level_feedback_page(
     stdout: &str,
     viewer_login: Option<&str>,
     pr_author: Option<&str>,
-) -> Vec<ExistingReviewerComment> {
-    let Ok(root) = serde_json::from_str::<Value>(stdout) else {
-        return Vec::new();
-    };
+    page_index: usize,
+) -> Result<TopLevelFeedbackPage, String> {
+    let root: Value =
+        serde_json::from_str(stdout).map_err(|e| format!("Invalid GitHub GraphQL JSON: {e}"))?;
+    if let Some(errors) = root.get("errors").and_then(Value::as_array)
+        && !errors.is_empty()
+    {
+        let msg = errors
+            .iter()
+            .filter_map(|e| e.get("message").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(if msg.is_empty() {
+            "GitHub GraphQL returned errors.".to_owned()
+        } else {
+            msg
+        });
+    }
     let pr = &root["data"]["repository"]["pullRequest"];
+    if pr.is_null() {
+        return Err("Pull request not found in GitHub GraphQL response.".to_owned());
+    }
     let mut out = Vec::new();
     for (section, prefix) in [("reviews", "review"), ("comments", "comment")] {
         for (idx, node) in pr[section]["nodes"].as_array().into_iter().flatten().enumerate() {
@@ -1067,7 +991,7 @@ pub fn parse_top_level_feedback(
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("{prefix}-{idx}"));
+                .unwrap_or_else(|| format!("{prefix}-p{page_index}-{idx}"));
             out.push(ExistingReviewerComment {
                 id,
                 author: author.to_owned(),
@@ -1080,11 +1004,36 @@ pub fn parse_top_level_feedback(
             });
         }
     }
-    out
+    let next_cursor = |section: &str| -> Option<String> {
+        let info = &pr[section]["pageInfo"];
+        if info["hasNextPage"].as_bool() == Some(true) {
+            info["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+        } else {
+            None
+        }
+    };
+    Ok(TopLevelFeedbackPage {
+        comments: out,
+        reviews_next: next_cursor("reviews"),
+        comments_next: next_cursor("comments"),
+    })
+}
+
+/// Parse top-level PR reviews and conversation comments from a GraphQL response,
+/// excluding the signed-in user and the PR author so only other reviewers are referenced.
+pub fn parse_top_level_feedback(
+    stdout: &str,
+    viewer_login: Option<&str>,
+    pr_author: Option<&str>,
+) -> Vec<ExistingReviewerComment> {
+    parse_top_level_feedback_page(stdout, viewer_login, pr_author, 0)
+        .map(|p| p.comments)
+        .unwrap_or_default()
 }
 
 /// Fetch all existing feedback posted by other reviewers on a PR: inline review
-/// threads plus top-level PR review bodies and conversation comments.
+/// threads plus paginated top-level PR review bodies and conversation comments.
+/// Records warnings instead of silently hiding lookup failures.
 pub fn fetch_existing_reviewer_comments(
     tools: &Tools,
     owner: &str,
@@ -1092,53 +1041,122 @@ pub fn fetch_existing_reviewer_comments(
     number: u64,
     viewer_login: Option<&str>,
     pr_author: Option<&str>,
-) -> Vec<ExistingReviewerComment> {
+) -> ExistingFeedbackResult {
     let mut comments = Vec::new();
-    if let Ok(threads) = review::fetch_review_threads(tools, owner, repo, number) {
-        for thread in threads {
-            let display_line = thread.display_line();
-            let thread_path = (!thread.path.is_empty()).then(|| thread.path.clone());
-            let is_resolved = thread.is_resolved;
-            let thread_id = thread.id;
-            for comment in thread.comments {
-                let body = comment.body.trim();
-                if body.is_empty() {
-                    continue;
+    let mut warnings = Vec::new();
+
+    match fetch_review_threads(tools, owner, repo, number) {
+        Ok(threads) => {
+            for thread in threads {
+                let display_line = thread.display_line();
+                let thread_path = (!thread.path.is_empty()).then(|| thread.path.clone());
+                let is_resolved = thread.is_resolved;
+                let thread_id = thread.id;
+                for comment in thread.comments {
+                    let body = comment.body.trim();
+                    if body.is_empty() {
+                        continue;
+                    }
+                    if viewer_login
+                        .is_some_and(|me| !me.is_empty() && comment.author.eq_ignore_ascii_case(me))
+                    {
+                        continue;
+                    }
+                    if pr_author
+                        .is_some_and(|pa| !pa.is_empty() && comment.author.eq_ignore_ascii_case(pa))
+                    {
+                        continue;
+                    }
+                    comments.push(ExistingReviewerComment {
+                        id: if comment.id.is_empty() {
+                            format!("thread-{thread_id}-{}", comments.len())
+                        } else {
+                            comment.id
+                        },
+                        is_bot: is_bot_login(&comment.author, None),
+                        author: comment.author,
+                        path: thread_path.clone(),
+                        line: display_line,
+                        is_resolved,
+                        body: body.to_owned(),
+                        created_at: comment.created_at,
+                    });
                 }
-                if viewer_login
-                    .is_some_and(|me| !me.is_empty() && comment.author.eq_ignore_ascii_case(me))
-                {
-                    continue;
+            }
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "Warning: could not fetch inline review threads from GitHub ({err}); existing reviewer references may be incomplete."
+            ));
+        }
+    }
+
+    let mut fetch_reviews = true;
+    let mut fetch_comments = true;
+    let mut reviews_after: Option<String> = None;
+    let mut comments_after: Option<String> = None;
+    for page_idx in 0..MAX_FEEDBACK_PAGES {
+        if !fetch_reviews && !fetch_comments {
+            break;
+        }
+        let query = format!(
+            "query={}",
+            build_existing_feedback_page_query(
+                owner,
+                repo,
+                number,
+                reviews_after.as_deref(),
+                comments_after.as_deref(),
+                fetch_reviews,
+                fetch_comments,
+            )
+        );
+        match pr_gh(tools, &["api", "graphql", "-f", &query]) {
+            Ok(output) if output.code == 0 => {
+                match parse_top_level_feedback_page(
+                    &output.stdout,
+                    viewer_login,
+                    pr_author,
+                    page_idx,
+                ) {
+                    Ok(page) => {
+                        comments.extend(page.comments);
+                        reviews_after = page.reviews_next;
+                        comments_after = page.comments_next;
+                        fetch_reviews = reviews_after.is_some();
+                        fetch_comments = comments_after.is_some();
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Warning: could not parse top-level PR comments from GitHub ({err}); existing reviewer references may be incomplete."
+                        ));
+                        break;
+                    }
                 }
-                if pr_author
-                    .is_some_and(|pa| !pa.is_empty() && comment.author.eq_ignore_ascii_case(pa))
-                {
-                    continue;
-                }
-                comments.push(ExistingReviewerComment {
-                    id: if comment.id.is_empty() {
-                        format!("thread-{thread_id}-{}", comments.len())
-                    } else {
-                        comment.id
-                    },
-                    is_bot: is_bot_login(&comment.author, None),
-                    author: comment.author,
-                    path: thread_path.clone(),
-                    line: display_line,
-                    is_resolved,
-                    body: body.to_owned(),
-                    created_at: comment.created_at,
-                });
+            }
+            Ok(output) => {
+                let err = output.stderr.trim();
+                let detail = if err.is_empty() { "gh api graphql failed" } else { err };
+                warnings.push(format!(
+                    "Warning: could not fetch top-level PR comments from GitHub ({detail}); existing reviewer references may be incomplete."
+                ));
+                break;
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Warning: could not fetch top-level PR comments from GitHub ({err}); existing reviewer references may be incomplete."
+                ));
+                break;
             }
         }
     }
-    let query = format!("query={}", build_existing_feedback_query(owner, repo, number));
-    if let Ok(output) = review::gh(tools, &["api", "graphql", "-f", &query])
-        && output.code == 0
-    {
-        comments.extend(parse_top_level_feedback(&output.stdout, viewer_login, pr_author));
+    if fetch_reviews || fetch_comments {
+        warnings.push(
+            "Warning: pull request has more top-level reviews/comments than the pagination limit; oldest reviewer references may be incomplete.".to_owned(),
+        );
     }
-    comments
+
+    ExistingFeedbackResult { comments, warnings }
 }
 
 // --- Ephemeral PR Checkout ---
@@ -1176,7 +1194,7 @@ impl Drop for PrCheckoutGuard {
             "--force".to_owned(),
             wt_str,
         ];
-        let _ = run_with_timeout_cancel(&cmd, None, None, None, Duration::from_secs(15), None);
+        let _ = run_process_cancellable(&cmd, None, None, None, Duration::from_secs(15), None);
         let _ = std::fs::remove_dir_all(&self.worktree_dir);
     }
 }
@@ -1194,7 +1212,7 @@ fn run_git_op(
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
-    let ran = run_with_timeout_cancel(&cmd, Some(&env), cwd, None, GIT_OP_TIMEOUT, cancel)
+    let ran = run_process_cancellable(&cmd, Some(&env), cwd, None, GIT_OP_TIMEOUT, cancel)
         .ok_or_else(|| "Could not start git.".to_owned())?;
     if ran.cancelled {
         return Err(CANCELLED_ERROR.to_owned());
@@ -1219,7 +1237,7 @@ fn find_remote_url_from_local_repos(
     slug: &str,
 ) -> Option<String> {
     for repo in local_repos {
-        let Ok(remotes) = super::list_repo_remotes(tools, Path::new(&repo.path)) else {
+        let Ok(remotes) = list_repo_remotes(tools, Path::new(&repo.path)) else {
             continue;
         };
         if let Some((_, url)) = remotes.into_iter().find(|(_, url)| {
@@ -1253,10 +1271,10 @@ pub fn prepare_pr_checkout(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(CANCELLED_ERROR.to_owned());
     }
-    if let Some(invalid) = review::invalid_ref(&detail.owner, &detail.repo, detail.number) {
+    if let Some(invalid) = invalid_ref(&detail.owner, &detail.repo, detail.number) {
         return Err(invalid.to_owned());
     }
-    if !review::is_commit_oid(&detail.head_ref_oid) {
+    if !is_commit_oid(&detail.head_ref_oid) {
         return Err(format!("PR #{} has an invalid head commit SHA.", detail.number));
     }
     if !is_safe_git_ref_name(&detail.base_ref_name) {
@@ -1347,7 +1365,7 @@ pub fn prepare_pr_checkout(
     }
 
     // Pin the previously reviewed commit if available so re-review diffs always find it.
-    if let Some(prev) = previous_head_oid.filter(|oid| review::is_commit_oid(oid)) {
+    if let Some(prev) = previous_head_oid.filter(|oid| is_commit_oid(oid)) {
         let prev_spec = format!("{prev}^{{commit}}");
         if run_git_op(
             git_binary,
@@ -1435,6 +1453,7 @@ pub fn build_draft_comments_prompt(
     detail: &Detail,
     findings: &[&Finding],
     existing_comments: &[ExistingReviewerComment],
+    feedback_incomplete: bool,
 ) -> String {
     let mut prompt = String::from(
         "You are drafting pull request review comments for a human engineer to approve and post on GitHub.\n\n\
@@ -1458,8 +1477,20 @@ pub fn build_draft_comments_prompt(
 
     prompt.push_str("# Existing comments from other reviewers\n\n");
     if existing_comments.is_empty() {
-        prompt.push_str("No existing comments from other reviewers.\n\n");
+        if feedback_incomplete {
+            prompt.push_str(
+                "Existing reviewer comments could not be fetched completely (GitHub lookup failed). \
+                 Do not claim that no other reviewer has commented.\n\n",
+            );
+        } else {
+            prompt.push_str("No existing comments from other reviewers.\n\n");
+        }
     } else {
+        if feedback_incomplete {
+            prompt.push_str(
+                "Note: some existing reviewer comments could not be fetched from GitHub; the list below may be incomplete.\n\n",
+            );
+        }
         for (idx, comment) in
             existing_comments.iter().take(MAX_EXISTING_COMMENTS_IN_PROMPT).enumerate()
         {
@@ -1578,8 +1609,76 @@ fn resolve_existing_comment_label<'a>(
     existing.get(idx)
 }
 
-/// Deterministic fallback matcher: finds an existing reviewer comment on the
-/// same file (within 15 lines or sharing meaningful terms with the finding).
+fn is_stop_word(word: &str) -> bool {
+    matches!(
+        word,
+        "this"
+            | "that"
+            | "with"
+            | "from"
+            | "when"
+            | "what"
+            | "where"
+            | "which"
+            | "should"
+            | "would"
+            | "could"
+            | "have"
+            | "been"
+            | "does"
+            | "into"
+            | "also"
+            | "only"
+            | "more"
+            | "some"
+            | "than"
+            | "then"
+            | "them"
+            | "they"
+            | "there"
+            | "their"
+            | "about"
+            | "after"
+            | "before"
+            | "because"
+            | "while"
+            | "error"
+            | "errors"
+            | "function"
+            | "method"
+            | "return"
+            | "returns"
+            | "value"
+            | "values"
+            | "check"
+            | "checks"
+            | "code"
+            | "file"
+            | "line"
+            | "lines"
+            | "change"
+            | "changes"
+            | "review"
+            | "comment"
+            | "issue"
+            | "issues"
+            | "here"
+            | "will"
+            | "make"
+            | "need"
+            | "needs"
+            | "using"
+            | "used"
+            | "true"
+            | "false"
+            | "none"
+            | "null"
+    )
+}
+
+/// Deterministic fallback matcher: finds a human reviewer's existing comment on
+/// the same file (within 15 lines or sharing meaningful non-stop-word terms).
+/// Never matches bot comments or unrelated files.
 pub fn find_overlapping_existing_comment<'a>(
     finding: &Finding,
     existing: &'a [ExistingReviewerComment],
@@ -1587,29 +1686,33 @@ pub fn find_overlapping_existing_comment<'a>(
     let finding_tokens: HashSet<String> = format!("{} {}", finding.title, finding.failure_scenario)
         .split(|c: char| !c.is_ascii_alphanumeric())
         .map(str::to_ascii_lowercase)
-        .filter(|w| w.len() >= 4)
+        .filter(|w| w.len() >= 4 && !is_stop_word(w))
         .collect();
 
     let mut best: Option<(usize, &ExistingReviewerComment)> = None;
     for comment in existing {
+        if comment.is_bot {
+            continue;
+        }
         let same_file = comment.path.as_deref().is_some_and(|p| p == finding.file);
-        let near_line = match (same_file, comment.line, finding.line) {
-            (true, Some(c_line), f_line) if f_line > 0 => c_line.abs_diff(f_line as u64) <= 15,
+        if !same_file {
+            continue;
+        }
+        let near_line = match (comment.line, finding.line) {
+            (Some(c_line), f_line) if f_line > 0 => c_line.abs_diff(f_line as u64) <= 15,
             _ => false,
         };
         let comment_tokens: HashSet<String> = comment
             .body
             .split(|c: char| !c.is_ascii_alphanumeric())
             .map(str::to_ascii_lowercase)
-            .filter(|w| w.len() >= 4)
+            .filter(|w| w.len() >= 4 && !is_stop_word(w))
             .collect();
         let shared = finding_tokens.intersection(&comment_tokens).count();
         let score = if near_line && shared >= 2 {
             100 + shared
-        } else if same_file && shared >= 4 {
+        } else if shared >= 4 {
             50 + shared
-        } else if shared >= 6 {
-            20 + shared
         } else {
             0
         };
@@ -1641,7 +1744,7 @@ pub fn format_finding_comment_fallback(
     if finding.tier == Tier::Ask
         && let Some(check) = &finding.check
     {
-        let (quote, is_open) = page::asked_about(check);
+        let (quote, is_open) = asked_about(check);
         if !quote.is_empty() {
             let label =
                 if is_open { "Relevant requirement/context" } else { "Existing intent note" };
@@ -1684,11 +1787,12 @@ fn anchor_finding_in_diff(finding: &Finding, diff_files: &[DiffFile]) -> Option<
         return None;
     }
     let file = diff_files.iter().find(|f| f.path == finding.file)?;
-    review::critique_comment_line(file, finding.line)
+    critique_comment_line(file, finding.line)
 }
 
 /// Draft clear, actionable review comments for all `Fix` and `Ask` findings in
 /// `report`, cross-referencing `existing_comments` from other reviewers.
+#[allow(clippy::too_many_arguments)]
 pub fn draft_pr_comments(
     context: &AgentContext<'_>,
     worktree: &Path,
@@ -1696,6 +1800,8 @@ pub fn draft_pr_comments(
     diff_files: &[DiffFile],
     report: &ReviewReport,
     existing_comments: &[ExistingReviewerComment],
+    feedback_incomplete: bool,
+    previous_run: Option<&AutoReviewRun>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(String, Vec<DraftReviewComment>), String> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1707,7 +1813,8 @@ pub fn draft_pr_comments(
         return Ok(("No actionable issues found in this review.".to_owned(), Vec::new()));
     }
 
-    let prompt = build_draft_comments_prompt(detail, &actionable, existing_comments);
+    let prompt =
+        build_draft_comments_prompt(detail, &actionable, existing_comments, feedback_incomplete);
     let drafter = ReviewAgentKind::available_agents(context.config, context.resolver)
         .into_iter()
         .find(|a| *a == ReviewAgentKind::Claude)
@@ -1718,16 +1825,9 @@ pub fn draft_pr_comments(
         });
 
     let drafted = drafter.and_then(|agent| {
-        cr_settings::run(
-            context,
-            agent,
-            cr_settings::Stage::Check,
-            worktree,
-            &prompt,
-            DRAFT_TIMEOUT,
-        )
-        .and_then(|out| parse_drafted_output(&out))
-        .ok()
+        run_check_prompt(context, agent, worktree, &prompt, DRAFT_TIMEOUT)
+            .and_then(|out| parse_drafted_output(&out))
+            .ok()
     });
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(CANCELLED_ERROR.to_owned());
@@ -1744,22 +1844,35 @@ pub fn draft_pr_comments(
         }
     }
 
+    let previously_posted_ids: HashSet<String> = previous_run
+        .map(|prev| {
+            prev.draft_comments
+                .iter()
+                .filter(|c| c.posted)
+                .map(|c| c.finding_id.to_uppercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut comments = Vec::with_capacity(actionable.len());
     for finding in &actionable {
         let drafted_item = by_id.get(&finding.id.to_uppercase());
-        let matched_existing = drafted_item
-            .and_then(|item| {
+        // Respect the drafting model's explicit `existing_comment_id: ""` ("no match");
+        // only fall back to deterministic matching when the drafter did not emit this finding.
+        let matched_existing = match drafted_item {
+            Some(item) => {
                 resolve_existing_comment_label(&item.existing_comment_id, existing_comments)
-            })
-            .or_else(|| find_overlapping_existing_comment(finding, existing_comments));
+            }
+            None => find_overlapping_existing_comment(finding, existing_comments),
+        };
 
         let mut body = drafted_item
             .map(|item| item.body.trim().to_owned())
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| format_finding_comment_fallback(finding, matched_existing));
 
-        // If we deterministically matched an existing reviewer comment and the
-        // drafted text did not mention that reviewer yet, prepend a brief reference.
+        // If we matched an existing reviewer comment and the drafted text did not
+        // mention that reviewer yet, prepend a brief reference.
         if let Some(prev) = matched_existing
             && !body.to_ascii_lowercase().contains(&prev.author.to_ascii_lowercase())
         {
@@ -1769,7 +1882,7 @@ pub fn draft_pr_comments(
         let anchor = anchor_finding_in_diff(finding, diff_files);
         let (check_quote, check_source, check_why) = match &finding.check {
             Some(check) => {
-                let (q, open) = page::asked_about(check);
+                let (q, open) = asked_about(check);
                 let src = if open { check.passage_source.trim() } else { check.source.trim() };
                 (
                     (!q.is_empty()).then(|| q.to_owned()),
@@ -1779,6 +1892,14 @@ pub fn draft_pr_comments(
             }
             None => (None, None, None),
         };
+
+        // If this finding was carried forward from an earlier run where the user
+        // already posted it to GitHub, mark it already posted and unselected so
+        // clicking Post will never double-post it.
+        let already_posted = finding
+            .carried
+            .as_ref()
+            .is_some_and(|c| previously_posted_ids.contains(&c.id.to_uppercase()));
 
         comments.push(DraftReviewComment {
             finding_id: finding.id.clone(),
@@ -1790,14 +1911,15 @@ pub fn draft_pr_comments(
             commentable_side: anchor.map(|(s, _)| s),
             commentable_line: anchor.map(|(_, l)| l),
             body,
-            // Fix findings are selected by default; Ask Human findings are selectable!
-            selected: finding.tier == Tier::Fix,
+            // Fix findings are selected by default (unless already posted);
+            // Ask Human findings are unselected by default and selectable by the user.
+            selected: !already_posted && finding.tier == Tier::Fix,
             existing_reference: matched_existing.map(to_existing_ref),
             carried: finding.carried.clone(),
             check_quote,
             check_source,
             check_why,
-            posted: false,
+            posted: already_posted,
         });
     }
 
@@ -1825,21 +1947,52 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 // --- Full End-to-End PR Auto-Review Runner ---
 
+fn is_directly_assigned_or_requested(tools: &Tools, detail: &Detail, viewer_login: &str) -> bool {
+    if detail.author.eq_ignore_ascii_case(viewer_login) {
+        return false;
+    }
+    if detail.reviewers.iter().any(|r| {
+        !r.is_team
+            && r.state == ReviewerState::Requested
+            && r.login.eq_ignore_ascii_case(viewer_login)
+    }) {
+        return true;
+    }
+    let slug = format!("{}/{}", detail.owner, detail.repo);
+    let num = detail.number.to_string();
+    let Ok(output) = pr_gh(tools, &["pr", "view", &num, "--repo", &slug, "--json", "assignees"])
+    else {
+        return false;
+    };
+    if output.code != 0 {
+        return false;
+    }
+    let Ok(root) = serde_json::from_str::<Value>(&output.stdout) else {
+        return false;
+    };
+    root["assignees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["login"].as_str())
+        .any(|login| login.eq_ignore_ascii_case(viewer_login))
+}
+
 /// Run a full or incremental Tempest code review against a GitHub PR and draft
 /// clear, actionable comments referencing any existing reviewer feedback.
 #[allow(clippy::too_many_arguments)]
 pub fn run_pr_auto_review(
     tools: &Tools,
     paths: &Paths,
-    config: &crate::config::AppConfig,
-    resolver: &crate::config::PathResolver,
-    secrets: Option<&dyn crate::secrets::SecretStore>,
+    agent_context: &AgentContext<'_>,
     local_repos: &[LocalRepo],
     owner: &str,
     repo: &str,
     number: u64,
     trigger: AutoReviewTrigger,
     requested_mode: AutoReviewRequestMode,
+    expected_head_oid: Option<&str>,
+    viewer_login_hint: Option<&str>,
     previous_run: Option<&AutoReviewRun>,
     run_number: u32,
     auto_config: &PrAutoReviewConfig,
@@ -1853,13 +2006,28 @@ pub fn run_pr_auto_review(
 
     check_cancel()?;
     on_stage("Fetching PR details");
-    let detail = review::fetch_bare_detail(tools, owner, repo, number)?;
+    let detail = fetch_bare_detail(tools, owner, repo, number)?;
     check_cancel()?;
 
+    let viewer_login = detail
+        .viewer_login
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| viewer_login_hint.filter(|s| !s.is_empty()).map(str::to_owned))
+        .or_else(|| viewer_login(tools));
+
     // Defense in depth for automatic triggers: never review drafts, non-open,
-    // conflicts, pending checks, or PRs where another human requested changes.
+    // head changes that occurred after polling, unassigned PRs, conflicts,
+    // unknown mergeability, pending checks, or PRs where another human requested changes.
     if trigger == AutoReviewTrigger::Automatic {
-        let meta = AutoReviewPrMeta::from_detail(&detail, detail.viewer_login.as_deref());
+        if expected_head_oid
+            .is_some_and(|exp| !exp.is_empty() && !detail.head_ref_oid.eq_ignore_ascii_case(exp))
+        {
+            return Err(
+                "Skipped: new commits were pushed while queued (waiting for cooldown).".to_owned()
+            );
+        }
+        let meta = AutoReviewPrMeta::from_detail(&detail, viewer_login.as_deref());
         if meta.is_draft || meta.state == DetailState::Draft {
             return Err("Skipped: draft pull requests are never auto-reviewed.".to_owned());
         }
@@ -1869,11 +2037,31 @@ pub fn run_pr_auto_review(
         if !auto_config.allows_repo(owner, repo) {
             return Err("Skipped: auto-review is disabled for this repository.".to_owned());
         }
+        if let Some(me) = viewer_login.as_deref()
+            && !is_directly_assigned_or_requested(tools, &detail, me)
+        {
+            return Err("Skipped: pull request is no longer assigned directly to you.".to_owned());
+        }
         if meta.has_pending_checks {
             return Err("Skipped: CI checks are still in progress.".to_owned());
         }
-        if meta.mergeable == Mergeable::Conflicting {
+        let mergeable = if meta.mergeable == Mergeable::Unknown {
+            probe_rest_mergeable(
+                tools,
+                owner,
+                repo,
+                number,
+                Some(&detail.head_ref_oid),
+                Some(&detail.base_ref_name),
+            )
+        } else {
+            meta.mergeable
+        };
+        if mergeable == Mergeable::Conflicting {
             return Err("Skipped: pull request has merge conflicts.".to_owned());
+        }
+        if mergeable == Mergeable::Unknown {
+            return Err("Skipped: waiting for GitHub to finish computing mergeability.".to_owned());
         }
         if !meta.changes_requested_by_humans.is_empty() {
             return Err(
@@ -1883,22 +2071,23 @@ pub fn run_pr_auto_review(
     }
 
     on_stage("Fetching PR diff and existing comments");
-    let diff_text = review::fetch_diff(tools, owner, repo, number)?;
+    let diff_text = fetch_diff(tools, owner, repo, number)?;
     let diff_files = parse_unified_diff_raw(&diff_text);
     check_cancel()?;
-    let existing_comments = fetch_existing_reviewer_comments(
+    let existing_feedback = fetch_existing_reviewer_comments(
         tools,
         owner,
         repo,
         number,
-        detail.viewer_login.as_deref(),
+        viewer_login.as_deref(),
         Some(detail.author.as_str()),
     );
     check_cancel()?;
 
     on_stage("Checking out PR snapshot");
-    let git_binary = resolver
-        .resolve("git", config.git_path.as_deref())
+    let git_binary = agent_context
+        .resolver
+        .resolve("git", agent_context.config.git_path.as_deref())
         .map_err(|e| format!("git is not available: {e}"))?;
     let previous_report = if requested_mode == AutoReviewRequestMode::Rereview {
         previous_run.and_then(|r| r.report.as_ref())
@@ -1917,8 +2106,6 @@ pub fn run_pr_auto_review(
     )?;
     check_cancel()?;
 
-    let runner = CancellableProcessRunner { cancel: cancel.clone() };
-    let agent_context = AgentContext { config, resolver, secrets, runner: &runner };
     let pr_request_text = build_pr_request_context(&detail);
     let review_id = change_review::new_review_id();
     let review_req = ReviewRequest {
@@ -1935,17 +2122,20 @@ pub fn run_pr_auto_review(
         on_stage: Some(on_stage),
     };
     let report =
-        change_review::run_review(&agent_context, paths, checkout.worktree_path(), &review_req)?;
+        change_review::run_review(agent_context, paths, checkout.worktree_path(), &review_req)?;
     check_cancel()?;
 
     on_stage("Drafting clear review comments");
+    let feedback_incomplete = !existing_feedback.warnings.is_empty();
     let (summary, draft_comments) = draft_pr_comments(
-        &agent_context,
+        agent_context,
         checkout.worktree_path(),
         &detail,
         &diff_files,
         &report,
-        &existing_comments,
+        &existing_feedback.comments,
+        feedback_incomplete,
+        previous_run,
         Some(cancel.as_ref()),
     )?;
 
@@ -1958,6 +2148,8 @@ pub fn run_pr_auto_review(
     let ask_count = report.in_tier(Tier::Ask).count();
     let follow_up_count = report.in_tier(Tier::FollowUp).count();
     let withheld_count = report.in_tier(Tier::Withheld).count();
+    let mut notes = report.notes.clone();
+    notes.extend(existing_feedback.warnings);
 
     Ok(AutoReviewRun {
         id: report.id.clone(),
@@ -1975,7 +2167,7 @@ pub fn run_pr_auto_review(
         follow_up_count,
         withheld_count,
         round: report.round.clone(),
-        notes: report.notes.clone(),
+        notes,
         posted_reviews: Vec::new(),
         report: Some(report),
     })
@@ -2027,13 +2219,13 @@ pub fn build_post_payload(
             diff_files
                 .iter()
                 .find(|f| f.path == comment.file)
-                .and_then(|f| review::critique_comment_line(f, comment.line))
+                .and_then(|f| critique_comment_line(f, comment.line))
         } else {
             comment.commentable_side.zip(comment.commentable_line)
         };
 
         if let Some((side, line)) = anchor
-            && review::invalid_comment_path(&comment.file).is_none()
+            && invalid_comment_path(&comment.file).is_none()
         {
             inline_comments.push(PendingReviewComment {
                 id: format!("ar-{}-{}", run.id, comment.finding_id),
@@ -2079,7 +2271,7 @@ pub fn submit_auto_review_comments(
     {
         return Err("Select at least one comment or enter a review summary.".to_owned());
     }
-    review::submit_batched_review(
+    submit_batched_review(
         tools,
         owner,
         repo,
@@ -2230,7 +2422,43 @@ mod tests {
             Eligibility::Ineligible(SkipReason::ChangesRequestedByHuman(vec!["bob".to_owned()])),
         );
 
-        // Default max 1 auto-review: once 1 run exists, automatic review stops.
+        // Manual runs do NOT consume the automatic review allowance (F5).
+        let mut manual_rec = AutoReviewPrRecord::new("acme", "web", 42);
+        manual_rec.runs.push(AutoReviewRun {
+            id: "cr-manual".to_owned(),
+            run_number: 1,
+            trigger: AutoReviewTrigger::ManualFresh,
+            mode: AutoReviewMode::Full,
+            base_oid: "0000000".to_owned(),
+            head_oid: "3333333333333333333333333333333333333333".to_owned(),
+            created_at_ms: ready_now,
+            duration_ms: 1000,
+            summary: String::new(),
+            draft_comments: Vec::new(),
+            fix_count: 0,
+            ask_count: 0,
+            follow_up_count: 0,
+            withheld_count: 0,
+            round: None,
+            notes: Vec::new(),
+            posted_reviews: Vec::new(),
+            report: None,
+        });
+        assert_eq!(manual_rec.auto_run_count(), 0);
+        assert_eq!(
+            evaluate_eligibility(
+                &cfg,
+                &meta,
+                Some(&manual_rec),
+                false,
+                None,
+                Some("reviewer"),
+                ready_now
+            ),
+            Eligibility::Eligible,
+        );
+
+        // Default max 1 auto-review: once 1 automatic run exists, automatic review stops.
         let mut rec = AutoReviewPrRecord::new("acme", "web", 42);
         rec.runs.push(AutoReviewRun {
             id: "cr-1".to_owned(),
@@ -2505,10 +2733,10 @@ mod tests {
     #[test]
     fn draft_pr_comments_selects_fix_leaves_ask_selectable_and_validates_existing_refs() {
         struct FakeDrafter(String);
-        impl super::super::understanding::CommandRunner for FakeDrafter {
+        impl crate::pr::CommandRunner for FakeDrafter {
             fn run(
                 &self,
-                _invocation: &super::super::understanding::AgentInvocation,
+                _invocation: &crate::pr::AgentInvocation,
                 _cwd: &Path,
                 _timeout: Duration,
             ) -> Result<String, String> {
@@ -2644,8 +2872,18 @@ mod tests {
              +    let retries = 0;\n\
               }\n",
         );
-        let (summary, drafts) =
-            draft_pr_comments(&ctx, dir.path(), &detail, &diff, &report, &existing, None).unwrap();
+        let (summary, drafts) = draft_pr_comments(
+            &ctx,
+            dir.path(),
+            &detail,
+            &diff,
+            &report,
+            &existing,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(summary, "One bug to fix and one question to confirm.");
         assert_eq!(drafts.len(), 2);
         // Fix is selected by default and references @bob (valid C1).
@@ -2656,6 +2894,138 @@ mod tests {
         assert!(!drafts[1].selected);
         assert_eq!(drafts[1].tier, Tier::Ask);
         assert!(drafts[1].existing_reference.is_none());
+
+        // F6: Bot comments and unrelated files are ignored by the deterministic fallback,
+        // and an explicit "" from the drafter is never overridden.
+        let bot_and_other = vec![
+            ExistingReviewerComment {
+                id: "bot-1".to_owned(),
+                author: "coderabbitai[bot]".to_owned(),
+                is_bot: true,
+                path: Some("src/client.rs".to_owned()),
+                line: Some(2),
+                is_resolved: false,
+                body: "Missing timeout stalls without timeout on client request".to_owned(),
+                created_at: String::new(),
+            },
+            ExistingReviewerComment {
+                id: "other-file".to_owned(),
+                author: "carol".to_owned(),
+                is_bot: false,
+                path: Some("src/unrelated.rs".to_owned()),
+                line: Some(2),
+                is_resolved: false,
+                body: "Missing timeout stalls without timeout on client request".to_owned(),
+                created_at: String::new(),
+            },
+        ];
+        assert!(find_overlapping_existing_comment(&report.findings[0], &bot_and_other).is_none());
+
+        // F7: Carried finding that was already posted in the previous run stays posted & unselected.
+        let mut prev_run = AutoReviewRun {
+            id: "cr-0".to_owned(),
+            run_number: 1,
+            trigger: AutoReviewTrigger::Automatic,
+            mode: AutoReviewMode::Full,
+            base_oid: "0000000".to_owned(),
+            head_oid: "0000001".to_owned(),
+            created_at_ms: 1,
+            duration_ms: 1,
+            summary: String::new(),
+            draft_comments: drafts.clone(),
+            fix_count: 1,
+            ask_count: 1,
+            follow_up_count: 0,
+            withheld_count: 0,
+            round: None,
+            notes: Vec::new(),
+            posted_reviews: Vec::new(),
+            report: None,
+        };
+        prev_run.draft_comments[0].posted = true;
+        let mut carried_report = report.clone();
+        carried_report.findings[0].carried = Some(Carried {
+            review: "cr-0".to_owned(),
+            id: "F1".to_owned(),
+            rounds: 2,
+            standing: crate::change_review::Standing::Unchanged,
+            why: "Still present".to_owned(),
+            quote: String::new(),
+            source: String::new(),
+        });
+        let (_, rereview_drafts) = draft_pr_comments(
+            &ctx,
+            dir.path(),
+            &detail,
+            &diff,
+            &carried_report,
+            &existing,
+            false,
+            Some(&prev_run),
+            None,
+        )
+        .unwrap();
+        assert!(rereview_drafts[0].posted, "already-posted carried finding must stay posted");
+        assert!(
+            !rereview_drafts[0].selected,
+            "already-posted carried finding must not be pre-selected"
+        );
+    }
+
+    #[test]
+    fn top_level_feedback_pagination_and_incomplete_prompt_warning() {
+        let page1 = r#"{
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": { "hasNextPage": true, "endCursor": "cursor-r1" },
+                  "nodes": [
+                    { "id": "r1", "author": { "__typename": "User", "login": "bob" }, "body": "Older note", "createdAt": "2026-12-17T08:00:00Z" }
+                  ]
+                },
+                "comments": {
+                  "pageInfo": { "hasNextPage": false, "endCursor": null },
+                  "nodes": []
+                }
+              }
+            }
+          }
+        }"#;
+        let parsed = parse_top_level_feedback_page(page1, Some("me"), Some("alice"), 0).unwrap();
+        assert_eq!(parsed.comments.len(), 1);
+        assert_eq!(parsed.reviews_next.as_deref(), Some("cursor-r1"));
+        assert!(parsed.comments_next.is_none());
+
+        let detail = Detail {
+            owner: "acme".to_owned(),
+            repo: "web".to_owned(),
+            number: 1,
+            title: "PR".to_owned(),
+            body: String::new(),
+            url: String::new(),
+            state: DetailState::Open,
+            author: "alice".to_owned(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            head_ref_name: "feat".to_owned(),
+            base_ref_name: "main".to_owned(),
+            head_ref_oid: "111".to_owned(),
+            is_cross_repository: false,
+            additions: 1,
+            deletions: 0,
+            changed_files: 1,
+            mergeable: Mergeable::Mergeable,
+            review_decision: None,
+            reviewers: Vec::new(),
+            checks: Vec::new(),
+            labels: Vec::new(),
+            viewer_login: None,
+            local: None,
+        };
+        let prompt = build_draft_comments_prompt(&detail, &[], &[], true);
+        assert!(prompt.contains("could not be fetched completely"));
+        assert!(!prompt.contains("No existing comments from other reviewers."));
     }
 
     #[test]
@@ -2707,7 +3077,7 @@ mod tests {
             cancel_bg.store(true, Ordering::SeqCst);
         });
         let started = Instant::now();
-        let ran = run_with_timeout_cancel(
+        let ran = run_process_cancellable(
             &["sh".to_owned(), "-c".to_owned(), "sleep 10".to_owned()],
             None,
             None,

@@ -470,7 +470,7 @@ fn map_gh_error(error: VcsError) -> String {
     }
 }
 
-pub(super) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
+pub(crate) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
     tools
         .gh
         .output_with_env(args, &home_dir(), &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")])

@@ -200,11 +200,16 @@ impl AppView {
     /// globally (prompting if reviews are in progress); right-click opens
     /// Settings → PR Auto-Review.
     fn render_pr_auto_review_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (cfg, in_progress) = {
+        let (cfg, in_progress, last_poll_error) = {
             let core = self.core.read(cx);
-            (core.config.pr_auto_review_config(), core.in_progress_auto_review_count())
+            (
+                core.config.pr_auto_review_config(),
+                core.in_progress_auto_review_count(),
+                core.pr_auto_review.last_poll_error.clone(),
+            )
         };
-        let (icon, color, toggled, tooltip) = pr_auto_review_toggle_presentation(&cfg, in_progress);
+        let (icon, color, toggled, tooltip) =
+            pr_auto_review_toggle_presentation(&cfg, in_progress, last_poll_error.as_deref());
         div()
             .on_mouse_down(
                 MouseButton::Right,
@@ -766,8 +771,9 @@ fn notifications_toggle_presentation(
 }
 
 fn pr_auto_review_toggle_presentation(
-    config: &tempest_core::pr::auto_review::PrAutoReviewConfig,
+    config: &tempest_core::config::PrAutoReviewConfig,
     in_progress: usize,
+    last_poll_error: Option<&str>,
 ) -> (IconName, Hsla, bool, SharedString) {
     if !config.is_globally_enabled() {
         let tip = if in_progress > 0 {
@@ -785,14 +791,21 @@ fn pr_auto_review_toggle_presentation(
         );
         (IconName::Bot, theme::green(), true, SharedString::from(tip))
     } else if config.is_active() {
-        (
-            IconName::Bot,
-            theme::blue(),
-            true,
-            SharedString::from(
-                "PR Auto-Review enabled — click to disable globally (right-click for settings)",
-            ),
-        )
+        if let Some(err) = last_poll_error {
+            let tip = format!(
+                "PR Auto-Review polling error: {err} — click to disable globally (right-click for settings)"
+            );
+            (IconName::Bot, theme::red(), true, SharedString::from(tip))
+        } else {
+            (
+                IconName::Bot,
+                theme::blue(),
+                true,
+                SharedString::from(
+                    "PR Auto-Review enabled — click to disable globally (right-click for settings)",
+                ),
+            )
+        }
     } else {
         (
             IconName::Bot,

@@ -2211,7 +2211,7 @@ impl AppView {
                             Some(linear::instructions_input(&config, window, cx));
                         self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
                         self.pr_auto_review_inputs =
-                            Some(pr_auto_review::PrAutoReviewSettingsInputs::new(window, cx));
+                            Some(settings::new_pr_auto_review_inputs(window, cx));
                     } else if let Some(input) = self.linear_instructions_input.clone() {
                         let expected = self
                             .core

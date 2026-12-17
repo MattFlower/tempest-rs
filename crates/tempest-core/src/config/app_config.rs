@@ -405,7 +405,7 @@ impl AppConfig {
     }
 
     /// Resolved PR Auto-Review configuration with defaults applied.
-    pub fn pr_auto_review_config(&self) -> crate::pr::auto_review::PrAutoReviewConfig {
+    pub fn pr_auto_review_config(&self) -> PrAutoReviewConfig {
         self.pr_auto_review.clone().unwrap_or_default()
     }
 }
@@ -481,6 +481,177 @@ impl NotificationsConfig {
             show_dock_badge: config.show_dock_badge != Some(false),
             muted_worktree_paths: config.muted_worktree_paths.clone().unwrap_or_default(),
         }
+    }
+}
+
+/// Default cooldown period (minutes) before a PR is automatically reviewed.
+pub const DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES: u32 = 10;
+/// Default maximum number of automatic reviews per PR.
+pub const DEFAULT_MAX_AUTO_REVIEWS: u32 = 1;
+
+/// Which repositories PR Auto-Review applies to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoReviewRepoPolicy {
+    /// Turned off entirely.
+    #[default]
+    Off,
+    /// Apply to all repositories unless listed in `block_list`.
+    AllExceptBlocked,
+    /// Apply to no repositories unless listed in `allow_list`.
+    AllowListOnly,
+}
+
+impl AutoReviewRepoPolicy {
+    pub const ALL: [Self; 3] = [Self::AllExceptBlocked, Self::AllowListOnly, Self::Off];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AllExceptBlocked => "allExceptBlocked",
+            Self::AllowListOnly => "allowListOnly",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllExceptBlocked => "All repositories (except block list)",
+            Self::AllowListOnly => "Only repositories on allow list",
+            Self::Off => "Turn off entirely",
+        }
+    }
+}
+
+fn auto_review_repo_key(slug: &str) -> Option<String> {
+    let (owner, repo) = slug.trim().split_once('/')?;
+    let mut owner_chars = owner.chars();
+    let owner_ok = owner_chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && owner_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let repo_ok = !repo.is_empty()
+        && repo != "."
+        && repo != ".."
+        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (owner_ok && repo_ok).then(|| format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
+/// User configuration for PR Auto-Review, persisted under `prAutoReview` in `config.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PrAutoReviewConfig {
+    /// Global master toggle shown on the top toolbar next to Notifications.
+    /// `Some(false)` disables all automatic reviews regardless of `policy`.
+    /// `None` or `Some(true)` defers to `policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub globally_enabled: Option<bool>,
+    /// Repository inclusion policy.
+    #[serde(default)]
+    pub policy: AutoReviewRepoPolicy,
+    /// Repositories (`owner/repo`) excluded when `policy == AllExceptBlocked`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_list: Vec<String>,
+    /// Repositories (`owner/repo`) included when `policy == AllowListOnly`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_list: Vec<String>,
+    /// Minimum minutes to wait after PR creation / readiness / push before auto-reviewing.
+    /// Defaults to [`DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES`] (10 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_minutes: Option<u32>,
+    /// Maximum automatic reviews per PR. Defaults to [`DEFAULT_MAX_AUTO_REVIEWS`] (1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_auto_reviews: Option<u32>,
+}
+
+impl PrAutoReviewConfig {
+    /// Whether the global master switch is enabled (not toggled off on the toolbar).
+    pub fn is_globally_enabled(&self) -> bool {
+        self.globally_enabled != Some(false)
+    }
+
+    /// Whether automatic reviews will actively run for at least some repositories.
+    pub fn is_active(&self) -> bool {
+        self.is_globally_enabled() && self.policy != AutoReviewRepoPolicy::Off
+    }
+
+    pub fn effective_cooldown_minutes(&self) -> u32 {
+        self.cooldown_minutes.unwrap_or(DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES).clamp(1, 24 * 60)
+    }
+
+    pub fn effective_cooldown_ms(&self) -> u64 {
+        u64::from(self.effective_cooldown_minutes()) * 60_000
+    }
+
+    pub fn effective_max_auto_reviews(&self) -> u32 {
+        self.max_auto_reviews.unwrap_or(DEFAULT_MAX_AUTO_REVIEWS).clamp(1, 50)
+    }
+
+    /// Whether `owner/repo` is permitted by the configured repository policy
+    /// (independent of the global master toggle).
+    pub fn policy_allows_repo(&self, owner: &str, repo: &str) -> bool {
+        let Some(key) = auto_review_repo_key(&format!("{owner}/{repo}")) else {
+            return false;
+        };
+        match self.policy {
+            AutoReviewRepoPolicy::Off => false,
+            AutoReviewRepoPolicy::AllExceptBlocked => !self
+                .block_list
+                .iter()
+                .any(|s| auto_review_repo_key(s).as_deref() == Some(key.as_str())),
+            AutoReviewRepoPolicy::AllowListOnly => self
+                .allow_list
+                .iter()
+                .any(|s| auto_review_repo_key(s).as_deref() == Some(key.as_str())),
+        }
+    }
+
+    /// Whether `owner/repo` is allowed when BOTH the global toggle and repo policy are checked.
+    pub fn allows_repo(&self, owner: &str, repo: &str) -> bool {
+        self.is_globally_enabled() && self.policy_allows_repo(owner, repo)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.globally_enabled.is_none()
+            && self.policy == AutoReviewRepoPolicy::Off
+            && self.block_list.is_empty()
+            && self.allow_list.is_empty()
+            && self.cooldown_minutes.is_none()
+            && self.max_auto_reviews.is_none()
+    }
+
+    /// Deduplicate and validate repo slugs, clamp numeric limits, and return
+    /// `None` when everything is at defaults so `config.json` stays tidy.
+    pub fn normalized(mut self) -> Option<Self> {
+        let dedup_repos = |list: Vec<String>| {
+            let mut out: Vec<String> = Vec::new();
+            for slug in list {
+                let trimmed = slug.trim();
+                if let Some(key) = auto_review_repo_key(trimmed)
+                    && !out
+                        .iter()
+                        .any(|seen| auto_review_repo_key(seen).as_deref() == Some(key.as_str()))
+                {
+                    out.push(trimmed.to_owned());
+                }
+            }
+            out
+        };
+        self.block_list = dedup_repos(self.block_list);
+        self.allow_list = dedup_repos(self.allow_list);
+        if self.globally_enabled == Some(true) {
+            self.globally_enabled = None;
+        }
+        self.cooldown_minutes = self.cooldown_minutes.map(|m| m.clamp(1, 24 * 60));
+        if self.cooldown_minutes == Some(DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES) {
+            self.cooldown_minutes = None;
+        }
+        self.max_auto_reviews = self.max_auto_reviews.map(|n| n.clamp(1, 50));
+        if self.max_auto_reviews == Some(DEFAULT_MAX_AUTO_REVIEWS) {
+            self.max_auto_reviews = None;
+        }
+        (!self.is_empty()).then_some(self)
     }
 }
 
@@ -618,7 +789,7 @@ pub struct AppConfig {
     /// PR Auto-Review settings: global toggle, repository allow/block policy,
     /// cooldown period, and automatic review limit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pr_auto_review: Option<crate::pr::auto_review::PrAutoReviewConfig>,
+    pub pr_auto_review: Option<PrAutoReviewConfig>,
     /// Global cap on concurrently active (not idle) agents when starting a
     /// multi-agent fan-out run or picking up a Linear ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1029,10 +1200,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .and_then(crate::pr::triage::PrTriageConfig::normalized);
     config.pr_auto_review = raw
         .get("prAutoReview")
-        .and_then(|value| {
-            serde_json::from_value::<crate::pr::auto_review::PrAutoReviewConfig>(value.clone()).ok()
-        })
-        .and_then(crate::pr::auto_review::PrAutoReviewConfig::normalized);
+        .and_then(|value| serde_json::from_value::<PrAutoReviewConfig>(value.clone()).ok())
+        .and_then(PrAutoReviewConfig::normalized);
     config.max_concurrent_agents = raw
         .get("maxConcurrentAgents")
         .and_then(Value::as_u64)

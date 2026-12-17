@@ -1,17 +1,30 @@
 //! Pull requests for the selected worktree: opening one, pushing more
 //! to it, and showing it in the browser.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, Focusable, Window};
+use gpui_kit::{Context, Entity, Focusable, PromptLevel, Window};
+use tempest_core::change_review::CANCELLED_ERROR;
 use tempest_core::config::PathResolver;
 use tempest_core::hosts;
 use tempest_core::pane::{PaneTab, default_worktree_tab};
+use tempest_core::pr::review::{self, Mergeable, ReviewEvent};
 use tempest_core::pr::review_sessions::ReviewSessions;
-use tempest_core::pr::{self, NewPr, Tools};
+use tempest_core::pr::{self, AgentContext, CancellableProcessRunner, NewPr, Tools};
+use tempest_core::pr_auto_review::{
+    AutoReviewPrKey, AutoReviewPrMeta, AutoReviewPrRecord, AutoReviewRequestMode, AutoReviewRun,
+    AutoReviewTrigger, Eligibility, PostedReviewRecord, SkipReason, build_post_payload,
+    evaluate_eligibility, fetch_auto_review_candidates, fetch_auto_review_meta_batch,
+    load_all_records as load_all_auto_review_records, pr_key as auto_review_pr_key,
+    run_pr_auto_review, save_record as save_auto_review_record, submit_auto_review_comments,
+};
 use tempest_core::session_state::OpenPrState;
 use tempest_core::time::now_ms;
 use tempest_core::types::PaneTabKind;
@@ -24,8 +37,11 @@ use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::diff_comments::hosted_matches_worktree_agent;
 use super::host_repos::HcRunner;
+use super::pr_auto_review::InProgressRun;
 use crate::browser_view::PickAgent;
-use crate::pr_review_view::{CheckAgentTarget, PrReviewView};
+use crate::pr_review_view::{
+    CheckAgentTarget, InProgressReviewInfo, PrAutoReviewSnapshot, PrReviewView,
+};
 
 /// Where a worktree's own git is asked about its pull request: here, or
 /// on the host its folder is on. `gh` always runs here, told which
@@ -1052,11 +1068,9 @@ impl AppView {
                             let (owner, repo, number, mode) =
                                 (owner.clone(), repo.clone(), *number, *mode);
                             let trigger = match mode {
-                                tempest_core::pr::auto_review::AutoReviewRequestMode::Fresh => {
-                                    tempest_core::pr::auto_review::AutoReviewTrigger::ManualFresh
-                                }
-                                tempest_core::pr::auto_review::AutoReviewRequestMode::Rereview => {
-                                    tempest_core::pr::auto_review::AutoReviewTrigger::ManualRereview
+                                AutoReviewRequestMode::Fresh => AutoReviewTrigger::ManualFresh,
+                                AutoReviewRequestMode::Rereview => {
+                                    AutoReviewTrigger::ManualRereview
                                 }
                             };
                             this.core.update(cx, |core, cx| {
@@ -1067,6 +1081,8 @@ impl AppView {
                                     String::new(),
                                     trigger,
                                     mode,
+                                    None,
+                                    None,
                                     cx,
                                 );
                             });
@@ -2308,6 +2324,899 @@ fn for_head_still_there<T>(
         return Err(HeadMoved);
     }
     Ok(found.map(|found| (found, before)))
+}
+
+// --- PR Auto-Reviewer Orchestration ---
+
+/// How often the background loop wakes up to check whether a poll is due.
+const AUTO_REVIEW_TICK: Duration = Duration::from_secs(10);
+/// Minimum interval between automatic GitHub candidate polls.
+const AUTO_REVIEW_POLL_INTERVAL: Duration = Duration::from_secs(90);
+/// Maximum number of automatically triggered PR reviews running concurrently.
+const MAX_CONCURRENT_AUTO_REVIEWS: usize = 1;
+/// Backoff before retrying a failed automatic review on the same commit.
+const AUTO_REVIEW_FAILURE_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+impl AppCore {
+    /// Start loading saved PR auto-review records and, in live runs, start the
+    /// background candidate polling loop.
+    pub(super) fn start_pr_auto_review(&mut self, cx: &mut Context<Self>) {
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_all_auto_review_records(&paths) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for (key, record) in loaded {
+                    this.pr_auto_review.records.entry(key).or_insert(record);
+                }
+                this.pr_auto_review.records_loaded = true;
+                this.sync_pr_auto_review_to_views(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+
+        if !self.live {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTO_REVIEW_TICK).await;
+                if this.update(cx, |this, cx| this.poll_pr_auto_review_if_due(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    pub(super) fn in_progress_auto_review_count(&self) -> usize {
+        self.pr_auto_review.in_progress.len()
+    }
+
+    /// Cancel every in-flight auto-review task (called on app quit or when user
+    /// selects "Cancel In-Progress" after toggling auto-review off).
+    pub(super) fn cancel_all_pr_auto_reviews(&mut self, cx: &mut Context<Self>) {
+        let cancelled = !self.pr_auto_review.in_progress.is_empty();
+        for (key, run) in self.pr_auto_review.in_progress.drain() {
+            run.cancel.store(true, Ordering::SeqCst);
+            if run.info.trigger == AutoReviewTrigger::Automatic
+                && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty())
+            {
+                self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid);
+                self.pr_auto_review
+                    .eligibility
+                    .insert(key, Eligibility::Ineligible(SkipReason::CancelledForHead));
+            }
+        }
+        if cancelled {
+            self.sync_pr_auto_review_to_views(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn pr_auto_review_snapshot(&self) -> PrAutoReviewSnapshot {
+        PrAutoReviewSnapshot {
+            config: self.config.pr_auto_review_config(),
+            records: self.pr_auto_review.records.clone(),
+            in_progress: self
+                .pr_auto_review
+                .in_progress
+                .iter()
+                .map(|(k, v)| (k.clone(), v.info.clone()))
+                .collect(),
+            eligibility: self.pr_auto_review.eligibility.clone(),
+            last_errors: self.pr_auto_review.last_errors.clone(),
+            posting: self.pr_auto_review.posting.clone(),
+            last_poll_error: self.pr_auto_review.last_poll_error.clone(),
+        }
+    }
+
+    /// Push the latest PR Auto-Review snapshot to every open PR Review view across
+    /// all windows.
+    pub(super) fn sync_pr_auto_review_to_views(&self, cx: &mut Context<Self>) {
+        let snapshot = self.pr_auto_review_snapshot();
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        cx.defer(move |cx| {
+            for view in views {
+                let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
+                if let Some(review) = review {
+                    let snap = snapshot.clone();
+                    review.update(cx, |view, cx| view.set_auto_review_snapshot(snap, cx));
+                }
+            }
+        });
+    }
+
+    /// Enable or disable PR Auto-Review globally (from the top toolbar or Settings).
+    /// When disabled with `cancel_in_progress == true`, every running auto-review
+    /// is cancelled immediately.
+    pub(super) fn set_pr_auto_review_globally_enabled(
+        &mut self,
+        enabled: bool,
+        cancel_in_progress: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_config(
+            move |config| {
+                let mut auto = config.pr_auto_review_config();
+                auto.globally_enabled = if enabled { None } else { Some(false) };
+                config.pr_auto_review = auto.normalized();
+            },
+            cx,
+        );
+        if !enabled && cancel_in_progress {
+            self.cancel_all_pr_auto_reviews(cx);
+        }
+        if enabled {
+            self.pr_auto_review.poll_due_now = true;
+        }
+        self.sync_pr_auto_review_to_views(cx);
+        cx.notify();
+    }
+
+    /// Poll GitHub for directly assigned / direct review-requested PRs and kick
+    /// off eligible automatic reviews up to [`MAX_CONCURRENT_AUTO_REVIEWS`].
+    pub(super) fn poll_pr_auto_review_if_due(&mut self, cx: &mut Context<Self>) {
+        if !self.pr_auto_review.records_loaded || self.pr_auto_review.polling {
+            return;
+        }
+        let cfg = self.config.pr_auto_review_config();
+        if !cfg.is_active() {
+            return;
+        }
+        let due = self.pr_auto_review.poll_due_now
+            || self
+                .pr_auto_review
+                .last_poll
+                .is_none_or(|at| at.elapsed() >= AUTO_REVIEW_POLL_INTERVAL);
+        if !due {
+            return;
+        }
+        self.pr_auto_review.polling = true;
+        self.pr_auto_review.poll_due_now = false;
+        self.pr_auto_review.last_poll = Some(Instant::now());
+
+        let tools = self.pr_tools();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let (candidates, viewer) = fetch_auto_review_candidates(&tools, &cfg)?;
+                    let pr_refs: Vec<(String, String, u64)> = candidates
+                        .iter()
+                        .map(|p| (p.owner.clone(), p.repo.clone(), p.number))
+                        .collect();
+                    let mut metas =
+                        fetch_auto_review_meta_batch(&tools, &pr_refs, viewer.as_deref());
+                    for meta in metas.values_mut() {
+                        if meta.mergeable == Mergeable::Unknown
+                            && !meta.is_draft
+                            && !meta.has_pending_checks
+                        {
+                            let probed = review::probe_rest_mergeable(
+                                &tools,
+                                &meta.owner,
+                                &meta.repo,
+                                meta.number,
+                                Some(&meta.head_ref_oid),
+                                Some(&meta.base_ref_name),
+                            );
+                            if probed != Mergeable::Unknown {
+                                meta.mergeable = probed;
+                            }
+                        }
+                    }
+                    Ok::<_, String>((candidates, metas, viewer))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.pr_auto_review.polling = false;
+                match fetched {
+                    Ok((candidates, metas, viewer)) => {
+                        this.pr_auto_review.last_poll_error = None;
+                        this.process_auto_review_poll(candidates, metas, viewer.as_deref(), cx);
+                    }
+                    Err(err) => {
+                        this.pr_auto_review.last_poll_error = Some(err);
+                        this.sync_pr_auto_review_to_views(cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn process_auto_review_poll(
+        &mut self,
+        candidates: Vec<review::ListedPr>,
+        metas: HashMap<AutoReviewPrKey, AutoReviewPrMeta>,
+        viewer_login: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = now_ms();
+        let now_instant = Instant::now();
+        let cfg = self.config.pr_auto_review_config();
+        let mut eligible_queue: Vec<AutoReviewPrMeta> = Vec::new();
+        let mut fresh_eligibility: HashMap<AutoReviewPrKey, Eligibility> = HashMap::new();
+
+        for pr in candidates {
+            let key = auto_review_pr_key(&pr.owner, &pr.repo, pr.number);
+            let Some(meta) = metas.get(&key) else {
+                continue;
+            };
+            // Track when we observed a head SHA change during this session so
+            // cooldown waits after newly pushed commits even if local commit
+            // author/committer dates are older.
+            let observed_head_at_ms = match self.pr_auto_review.head_seen_at.get(&key) {
+                Some((prev_oid, seen_at)) if prev_oid.eq_ignore_ascii_case(&meta.head_ref_oid) => {
+                    Some(*seen_at)
+                }
+                Some(_) => {
+                    self.pr_auto_review
+                        .head_seen_at
+                        .insert(key.clone(), (meta.head_ref_oid.clone(), now));
+                    Some(now)
+                }
+                None => {
+                    self.pr_auto_review
+                        .head_seen_at
+                        .insert(key.clone(), (meta.head_ref_oid.clone(), 0));
+                    None
+                }
+            }
+            .filter(|&ts| ts > 0);
+
+            // Clear cancellation / failure backoff if a new commit was pushed.
+            if self
+                .pr_auto_review
+                .cancelled_heads
+                .get(&key)
+                .is_some_and(|oid| !oid.eq_ignore_ascii_case(&meta.head_ref_oid))
+            {
+                self.pr_auto_review.cancelled_heads.remove(&key);
+            }
+            if self.pr_auto_review.auto_retry_after.get(&key).is_some_and(|(oid, until)| {
+                !oid.eq_ignore_ascii_case(&meta.head_ref_oid) || now_instant >= *until
+            }) {
+                self.pr_auto_review.auto_retry_after.remove(&key);
+            }
+
+            let record = self.pr_auto_review.records.get(&key);
+            let is_running = self.pr_auto_review.in_progress.contains_key(&key);
+            let mut eligibility = evaluate_eligibility(
+                &cfg,
+                meta,
+                record,
+                is_running,
+                observed_head_at_ms,
+                viewer_login,
+                now,
+            );
+            if eligibility == Eligibility::Eligible {
+                if self
+                    .pr_auto_review
+                    .cancelled_heads
+                    .get(&key)
+                    .is_some_and(|oid| oid.eq_ignore_ascii_case(&meta.head_ref_oid))
+                {
+                    eligibility = Eligibility::Ineligible(SkipReason::CancelledForHead);
+                } else if let Some((_, until)) = self.pr_auto_review.auto_retry_after.get(&key)
+                    && now_instant < *until
+                {
+                    eligibility = Eligibility::Ineligible(SkipReason::RetryBackoff {
+                        remaining_ms: until.saturating_duration_since(now_instant).as_millis()
+                            as u64,
+                    });
+                }
+            }
+
+            let is_eligible = eligibility == Eligibility::Eligible;
+            fresh_eligibility.insert(key, eligibility);
+            if is_eligible {
+                eligible_queue.push(meta.clone());
+            }
+        }
+        self.pr_auto_review.eligibility = fresh_eligibility;
+
+        let active_auto = self
+            .pr_auto_review
+            .in_progress
+            .values()
+            .filter(|r| r.info.trigger == AutoReviewTrigger::Automatic)
+            .count();
+        let slots = MAX_CONCURRENT_AUTO_REVIEWS.saturating_sub(active_auto);
+        for meta in eligible_queue.into_iter().take(slots) {
+            let key = auto_review_pr_key(&meta.owner, &meta.repo, meta.number);
+            let mode = if self.pr_auto_review.records.get(&key).is_some_and(|r| !r.runs.is_empty())
+            {
+                AutoReviewRequestMode::Rereview
+            } else {
+                AutoReviewRequestMode::Fresh
+            };
+            self.start_pr_auto_review_run(
+                meta.owner,
+                meta.repo,
+                meta.number,
+                meta.title,
+                AutoReviewTrigger::Automatic,
+                mode,
+                Some(meta.head_ref_oid),
+                viewer_login.map(str::to_owned),
+                cx,
+            );
+        }
+
+        self.sync_pr_auto_review_to_views(cx);
+        cx.notify();
+    }
+
+    /// Launch one PR auto-review (automatic or manual fresh / re-review) off
+    /// the main thread with live stage reporting and cancellation support.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_pr_auto_review_run(
+        &mut self,
+        owner: String,
+        repo: String,
+        number: u64,
+        pr_title: String,
+        trigger: AutoReviewTrigger,
+        mode: AutoReviewRequestMode,
+        expected_head_oid: Option<String>,
+        viewer_login_hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = auto_review_pr_key(&owner, &repo, number);
+        if self.pr_auto_review.in_progress.contains_key(&key) {
+            return;
+        }
+        self.pr_auto_review.next_run_seq += 1;
+        let seq = self.pr_auto_review.next_run_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let info = InProgressReviewInfo {
+            pr_title,
+            mode,
+            trigger,
+            started_at_ms: now_ms(),
+            stage: "Starting".to_owned(),
+        };
+        self.pr_auto_review.in_progress.insert(
+            key.clone(),
+            InProgressRun {
+                info,
+                cancel: cancel.clone(),
+                seq,
+                head_oid: expected_head_oid.clone(),
+            },
+        );
+        self.pr_auto_review.last_errors.remove(&key);
+        self.pr_auto_review.eligibility.remove(&key);
+        if trigger != AutoReviewTrigger::Automatic {
+            self.pr_auto_review.cancelled_heads.remove(&key);
+            self.pr_auto_review.auto_retry_after.remove(&key);
+        }
+        self.sync_pr_auto_review_to_views(cx);
+        cx.notify();
+
+        let previous_run =
+            self.pr_auto_review.records.get(&key).and_then(|r| r.latest_run()).cloned();
+        let next_run_number =
+            self.pr_auto_review.records.get(&key).map_or(1, |r| r.run_count() as u32 + 1);
+        let tools = self.pr_tools();
+        let paths = self.paths.clone();
+        let config = self.config.clone();
+        let auto_config = self.config.pr_auto_review_config();
+        let local_repos = self.local_repos();
+
+        let (stage_tx, mut stage_rx) = futures::channel::mpsc::unbounded::<String>();
+        let key_for_stage = key.clone();
+        cx.spawn(async move |this, cx| {
+            while let Some(stage) = stage_rx.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    if let Some(entry) = this.pr_auto_review.in_progress.get_mut(&key_for_stage)
+                        && entry.seq == seq
+                    {
+                        entry.info.stage = stage;
+                        this.sync_pr_auto_review_to_views(cx);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let owner_bg = owner.clone();
+        let repo_bg = repo.clone();
+        let paths_bg = paths.clone();
+        let cancel_bg = cancel.clone();
+        let expected_head_bg = expected_head_oid.clone();
+        let viewer_hint_bg = viewer_login_hint.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolver = PathResolver::default();
+                    let runner = CancellableProcessRunner { cancel: cancel_bg.clone() };
+                    let on_stage = |label: &str| {
+                        let _ = stage_tx.unbounded_send(label.to_owned());
+                    };
+                    let run = AppCore::with_env_keychain_secrets(|secrets| {
+                        let agent_context = AgentContext {
+                            config: &config,
+                            resolver: &resolver,
+                            secrets,
+                            runner: &runner,
+                        };
+                        run_pr_auto_review(
+                            &tools,
+                            &paths_bg,
+                            &agent_context,
+                            &local_repos,
+                            &owner_bg,
+                            &repo_bg,
+                            number,
+                            trigger,
+                            mode,
+                            expected_head_bg.as_deref(),
+                            viewer_hint_bg.as_deref(),
+                            previous_run.as_ref(),
+                            next_run_number,
+                            &auto_config,
+                            cancel_bg,
+                            &on_stage,
+                        )
+                    })?;
+                    Ok::<AutoReviewRun, String>(run)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let still_mine =
+                    this.pr_auto_review.in_progress.get(&key).is_some_and(|r| r.seq == seq);
+                if still_mine {
+                    this.pr_auto_review.in_progress.remove(&key);
+                }
+                this.pr_auto_review.eligibility.remove(&key);
+                match result {
+                    Ok(run) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            this.sync_pr_auto_review_to_views(cx);
+                            cx.notify();
+                            return;
+                        }
+                        let record = this
+                            .pr_auto_review
+                            .records
+                            .entry(key.clone())
+                            .or_insert_with(|| AutoReviewPrRecord::new(&owner, &repo, number));
+                        record.runs.push(run);
+                        record.updated_at_ms = now_ms();
+                        let to_save = record.clone();
+                        this.pr_auto_review.last_errors.remove(&key);
+                        this.pr_auto_review.auto_retry_after.remove(&key);
+                        this.save_auto_review_record_ordered(to_save, cx);
+                        this.sync_pr_auto_review_to_views(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if err != CANCELLED_ERROR && !cancel.load(Ordering::Relaxed) {
+                            this.pr_auto_review.last_errors.insert(key.clone(), err);
+                            if trigger == AutoReviewTrigger::Automatic {
+                                let head = expected_head_oid.unwrap_or_default();
+                                let until = Instant::now() + AUTO_REVIEW_FAILURE_BACKOFF;
+                                this.pr_auto_review
+                                    .auto_retry_after
+                                    .insert(key.clone(), (head, until));
+                            }
+                        }
+                        this.sync_pr_auto_review_to_views(cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_pr_auto_review_run(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let key = auto_review_pr_key(owner, repo, number);
+        if let Some(run) = self.pr_auto_review.in_progress.remove(&key) {
+            run.cancel.store(true, Ordering::SeqCst);
+            if run.info.trigger == AutoReviewTrigger::Automatic
+                && let Some(head_oid) = run.head_oid.filter(|s| !s.is_empty())
+            {
+                self.pr_auto_review.cancelled_heads.insert(key.clone(), head_oid);
+                self.pr_auto_review
+                    .eligibility
+                    .insert(key, Eligibility::Ineligible(SkipReason::CancelledForHead));
+            }
+            self.sync_pr_auto_review_to_views(cx);
+            cx.notify();
+        }
+    }
+
+    /// Persist a PR auto-review record in strict monotonic order per PR so an
+    /// earlier background write can never overwrite a newer edit or posted state.
+    fn save_auto_review_record_ordered(
+        &mut self,
+        record: AutoReviewPrRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let key = record.key();
+        let entry = self.pr_auto_review.record_save_seq.entry(key.clone()).or_insert(0);
+        *entry += 1;
+        let seq = *entry;
+        let written_lock = self.pr_auto_review.record_written_seq.clone();
+        let paths = self.paths.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut written = written_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if written.get(&key).copied().unwrap_or(0) > seq {
+                    return;
+                }
+                if let Err(err) = save_auto_review_record(&paths, &record) {
+                    eprintln!("tempest: could not save PR auto-review record: {err}");
+                } else {
+                    written.insert(key, seq);
+                }
+            })
+            .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn toggle_auto_review_finding(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        run_id: &str,
+        finding_id: &str,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = auto_review_pr_key(owner, repo, number);
+        if self.pr_auto_review.posting.contains(&key) {
+            return;
+        }
+        let Some(record) = self.pr_auto_review.records.get_mut(&key) else {
+            return;
+        };
+        let Some(run) = record.run_by_id_mut(run_id) else {
+            return;
+        };
+        let Some(comment) = run.draft_comments.iter_mut().find(|c| c.finding_id == finding_id)
+        else {
+            return;
+        };
+        if comment.posted {
+            return;
+        }
+        comment.selected = selected;
+        record.updated_at_ms = now_ms();
+        let to_save = record.clone();
+        self.save_auto_review_record_ordered(to_save, cx);
+        self.sync_pr_auto_review_to_views(cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_auto_review_findings(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        run_id: &str,
+        include_ask: bool,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = auto_review_pr_key(owner, repo, number);
+        if self.pr_auto_review.posting.contains(&key) {
+            return;
+        }
+        let Some(record) = self.pr_auto_review.records.get_mut(&key) else {
+            return;
+        };
+        let Some(run) = record.run_by_id_mut(run_id) else {
+            return;
+        };
+        for comment in &mut run.draft_comments {
+            if comment.posted {
+                continue;
+            }
+            if !select {
+                comment.selected = false;
+            } else if include_ask {
+                comment.selected = true;
+            } else {
+                comment.selected = comment.tier == tempest_core::change_review::Tier::Fix;
+            }
+        }
+        record.updated_at_ms = now_ms();
+        let to_save = record.clone();
+        self.save_auto_review_record_ordered(to_save, cx);
+        self.sync_pr_auto_review_to_views(cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update_auto_review_comment_body(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        run_id: &str,
+        finding_id: &str,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        if body.trim().is_empty() {
+            return;
+        }
+        let key = auto_review_pr_key(owner, repo, number);
+        if self.pr_auto_review.posting.contains(&key) {
+            return;
+        }
+        let Some(record) = self.pr_auto_review.records.get_mut(&key) else {
+            return;
+        };
+        let Some(run) = record.run_by_id_mut(run_id) else {
+            return;
+        };
+        let Some(comment) = run.draft_comments.iter_mut().find(|c| c.finding_id == finding_id)
+        else {
+            return;
+        };
+        if comment.posted {
+            return;
+        }
+        comment.body = body;
+        record.updated_at_ms = now_ms();
+        let to_save = record.clone();
+        self.save_auto_review_record_ordered(to_save, cx);
+        self.sync_pr_auto_review_to_views(cx);
+    }
+
+    /// Approve and post selected auto-review comments to GitHub in one batched review.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn post_auto_review_comments(
+        &mut self,
+        owner: String,
+        repo: String,
+        number: u64,
+        run_id: String,
+        event: ReviewEvent,
+        summary_body: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = auto_review_pr_key(&owner, &repo, number);
+        if self.pr_auto_review.posting.contains(&key) {
+            return;
+        }
+        let Some(run) = self
+            .pr_auto_review
+            .records
+            .get(&key)
+            .and_then(|r| r.runs.iter().find(|run| run.id == run_id))
+            .cloned()
+        else {
+            return;
+        };
+
+        let payload = build_post_payload(&run, &[], &summary_body);
+        if event != ReviewEvent::Approve
+            && payload.inline_comments.is_empty()
+            && payload.body.trim().is_empty()
+        {
+            self.notify_pr_review_toast(
+                &owner,
+                &repo,
+                number,
+                "Select at least one comment or enter a review summary.".to_owned(),
+                true,
+                cx,
+            );
+            return;
+        }
+
+        self.pr_auto_review.posting.insert(key.clone());
+        self.sync_pr_auto_review_to_views(cx);
+
+        let tools = self.pr_tools();
+        let head_oid = run.head_oid.clone();
+        let owner_bg = owner.clone();
+        let repo_bg = repo.clone();
+        let payload_bg = payload.clone();
+        cx.spawn(async move |this, cx| {
+            let posted = cx
+                .background_executor()
+                .spawn(async move {
+                    submit_auto_review_comments(
+                        &tools,
+                        &owner_bg,
+                        &repo_bg,
+                        number,
+                        &head_oid,
+                        event,
+                        &payload_bg,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.pr_auto_review.posting.remove(&key);
+                match posted {
+                    Ok(()) => {
+                        let event_label = match event {
+                            ReviewEvent::Approve => "Approved",
+                            ReviewEvent::RequestChanges => "Changes requested",
+                            ReviewEvent::Comment => "Commented",
+                        };
+                        let posted_ids: HashSet<String> =
+                            payload.finding_ids.iter().cloned().collect();
+                        if let Some(record) = this.pr_auto_review.records.get_mut(&key)
+                            && let Some(r) = record.run_by_id_mut(&run_id)
+                        {
+                            for c in &mut r.draft_comments {
+                                if posted_ids.contains(&c.finding_id) {
+                                    c.posted = true;
+                                }
+                            }
+                            r.posted_reviews.push(PostedReviewRecord {
+                                posted_at_ms: now_ms(),
+                                event: event_label.to_owned(),
+                                comment_count: payload.finding_ids.len(),
+                                finding_ids: payload.finding_ids.clone(),
+                            });
+                            record.updated_at_ms = now_ms();
+                            let to_save = record.clone();
+                            this.save_auto_review_record_ordered(to_save, cx);
+                        }
+                        let msg = if payload.finding_ids.is_empty() {
+                            event_label.to_owned()
+                        } else {
+                            format!(
+                                "{event_label} with {} {}",
+                                payload.finding_ids.len(),
+                                if payload.finding_ids.len() == 1 { "comment" } else { "comments" }
+                            )
+                        };
+                        this.sync_pr_auto_review_to_views(cx);
+                        this.notify_pr_review_toast(&owner, &repo, number, msg, false, cx);
+                        this.refresh_pr_views_after_auto_review_post(&owner, &repo, number, cx);
+                    }
+                    Err(err) => {
+                        this.sync_pr_auto_review_to_views(cx);
+                        this.notify_pr_review_toast(&owner, &repo, number, err, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn notify_pr_review_toast(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        message: String,
+        error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = owner.to_owned();
+        let repo = repo.to_owned();
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        cx.defer(move |cx| {
+            for view in views {
+                let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
+                if let Some(review) = review {
+                    let (o, r, msg) = (owner.clone(), repo.clone(), message.clone());
+                    review.update(cx, |v, cx| {
+                        v.show_auto_review_toast_for_pr(&o, &r, number, msg, error, cx);
+                    });
+                }
+            }
+        });
+    }
+
+    fn refresh_pr_views_after_auto_review_post(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = owner.to_owned();
+        let repo = repo.to_owned();
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        cx.defer(move |cx| {
+            for view in views {
+                let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
+                if let Some(review) = review {
+                    let (o, r) = (owner.clone(), repo.clone());
+                    review.update(cx, |v, cx| v.refresh_after_auto_review_post(&o, &r, number, cx));
+                }
+            }
+        });
+    }
+}
+
+impl AppView {
+    /// Toggle PR Auto-Review globally from the top toolbar or command palette.
+    /// If toggling off while reviews are in progress, raises a confirmation
+    /// dialog asking whether to let existing reviews complete or cancel them.
+    pub(super) fn toggle_pr_auto_review_global(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let currently_enabled =
+            self.core.read(cx).config.pr_auto_review_config().is_globally_enabled();
+        self.set_pr_auto_review_global_with_prompt(!currently_enabled, window, cx);
+    }
+
+    pub(super) fn set_pr_auto_review_global_with_prompt(
+        &mut self,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if enable {
+            self.core.update(cx, |core, cx| {
+                core.set_pr_auto_review_globally_enabled(true, false, cx);
+            });
+            return;
+        }
+        let in_progress = self.core.read(cx).in_progress_auto_review_count();
+        if in_progress == 0 {
+            self.core.update(cx, |core, cx| {
+                core.set_pr_auto_review_globally_enabled(false, false, cx);
+            });
+            return;
+        }
+        let detail = if in_progress == 1 {
+            "1 auto-review is currently in progress. Would you like to let it finish or cancel it now?"
+                .to_owned()
+        } else {
+            format!(
+                "{in_progress} auto-reviews are currently in progress. Would you like to let them finish or cancel them now?"
+            )
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Disable PR Auto-Review?",
+            Some(&detail),
+            &["Let Finish", "Cancel In-Progress", "Keep Enabled"],
+            cx,
+        );
+        let core = self.core.clone();
+        cx.spawn(async move |_, cx| match answer.await {
+            Ok(0) => {
+                core.update(cx, |core, cx| {
+                    core.set_pr_auto_review_globally_enabled(false, false, cx);
+                });
+            }
+            Ok(1) => {
+                core.update(cx, |core, cx| {
+                    core.set_pr_auto_review_globally_enabled(false, true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]
@@ -4539,5 +5448,310 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
 
         // Clean up the spawned `sleep 30` terminal before dropping scratch.
         core.update(cx, |c, _| c.terminals.clear());
+    }
+
+    fn make_auto_review_stub_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = dir.join("gh");
+        let log = dir.join("gh.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s|' "$@" >> '{0}'
+echo >> '{0}'
+case "$1 $2" in
+"search prs")
+  case "$*" in
+    *"user-review-requested:@me"*)
+      echo '[{{"number":42,"title":"Add retry logic","url":"https://github.com/acme/web/pull/42","repository":{{"nameWithOwner":"acme/web"}},"author":{{"login":"alice"}},"isDraft":false,"createdAt":"2026-12-17T08:00:00Z","updatedAt":"2026-12-17T09:00:00Z"}}]'
+      ;;
+    *) echo '[]' ;;
+  esac
+  ;;
+"api user") echo 'reviewer' ;;
+"api graphql") echo '{{"data":{{}}}}' ;;
+"api --method")
+  body=$(cat)
+  printf 'BODY:%s\n' "$body" >> '{0}'
+  echo '{{}}'
+  ;;
+"pr review") exit 0 ;;
+"pr view")
+  echo '{{"number":42,"title":"Add retry logic","body":"Adds retries","url":"https://github.com/acme/web/pull/42","state":"OPEN","isDraft":false,"author":{{"login":"alice"}},"createdAt":"2026-12-17T08:00:00Z","updatedAt":"2026-12-17T09:00:00Z","headRefName":"retry-logic","baseRefName":"main","headRefOid":"1111111111111111111111111111111111111111","isCrossRepository":false,"additions":12,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"reviewRequests":[],"latestReviews":[],"statusCheckRollup":[],"labels":[]}}'
+  ;;
+"pr diff")
+  printf 'diff --git a/src/retry.rs b/src/retry.rs\n--- a/src/retry.rs\n+++ b/src/retry.rs\n@@ -1,1 +1,3 @@\n fn run() {{\n+    retry_forever();\n+    log_done();\n }}\n'
+  ;;
+esac
+"#,
+            log.display()
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (gh, log)
+    }
+
+    fn seed_auto_review_record() -> AutoReviewPrRecord {
+        use tempest_core::change_review::{Severity, Tier};
+        use tempest_core::pr::review::DiffSide;
+        use tempest_core::pr_auto_review::{
+            AutoReviewMode, DraftReviewComment, ExistingCommentRef,
+        };
+
+        let mut rec = AutoReviewPrRecord::new("acme", "web", 42);
+        rec.runs.push(AutoReviewRun {
+            id: "cr-run-1".to_owned(),
+            run_number: 1,
+            trigger: AutoReviewTrigger::Automatic,
+            mode: AutoReviewMode::Full,
+            base_oid: "0000000000000000000000000000000000000000".to_owned(),
+            head_oid: "1111111111111111111111111111111111111111".to_owned(),
+            created_at_ms: 1000,
+            duration_ms: 15_000,
+            summary: "Found 1 bug to fix and 1 question to clarify.".to_owned(),
+            draft_comments: vec![
+                DraftReviewComment {
+                    finding_id: "F1".to_owned(),
+                    tier: Tier::Fix,
+                    severity: Severity::Major,
+                    title: "Unbounded retry loop".to_owned(),
+                    file: "src/retry.rs".to_owned(),
+                    line: 2,
+                    commentable_side: Some(DiffSide::Right),
+                    commentable_line: Some(2),
+                    body: "As @bob pointed out earlier, `retry_forever()` has no max attempt cap and will hang callers.".to_owned(),
+                    selected: true,
+                    existing_reference: Some(ExistingCommentRef {
+                        comment_id: "c-1".to_owned(),
+                        author: "bob".to_owned(),
+                        path: Some("src/retry.rs".to_owned()),
+                        line: Some(2),
+                        is_resolved: false,
+                        excerpt: "Should we cap retries here?".to_owned(),
+                    }),
+                    carried: None,
+                    check_quote: None,
+                    check_source: None,
+                    check_why: None,
+                    posted: false,
+                },
+                DraftReviewComment {
+                    finding_id: "F2".to_owned(),
+                    tier: Tier::Ask,
+                    severity: Severity::Major,
+                    title: "Missing error log on abort".to_owned(),
+                    file: "src/retry.rs".to_owned(),
+                    line: 3,
+                    commentable_side: Some(DiffSide::Right),
+                    commentable_line: Some(3),
+                    body: "Should `log_done()` also log when retries abort early?".to_owned(),
+                    selected: false,
+                    existing_reference: None,
+                    carried: None,
+                    check_quote: Some("silent abort is expected".to_owned()),
+                    check_source: Some("src/retry.rs:3".to_owned()),
+                    check_why: None,
+                    posted: false,
+                },
+            ],
+            fix_count: 1,
+            ask_count: 1,
+            follow_up_count: 0,
+            withheld_count: 2,
+            round: None,
+            notes: Vec::new(),
+            posted_reviews: Vec::new(),
+            report: None,
+        });
+        rec
+    }
+
+    #[gpui_kit::test]
+    fn disabling_auto_review_with_in_progress_prompts_let_finish_cancel_or_keep(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_core::config::{AutoReviewRepoPolicy, PrAutoReviewConfig};
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        core.update(cx, |core, cx| {
+            core.change_config(
+                |c| {
+                    c.pr_auto_review = PrAutoReviewConfig {
+                        policy: AutoReviewRepoPolicy::AllExceptBlocked,
+                        ..Default::default()
+                    }
+                    .normalized();
+                },
+                cx,
+            );
+            core.pr_auto_review.in_progress.insert(
+                auto_review_pr_key("acme", "web", 42),
+                InProgressRun {
+                    info: InProgressReviewInfo {
+                        pr_title: "Add retry logic".to_owned(),
+                        mode: AutoReviewRequestMode::Fresh,
+                        trigger: AutoReviewTrigger::Automatic,
+                        started_at_ms: 1000,
+                        stage: "Reviewing".to_owned(),
+                    },
+                    cancel: cancel_flag.clone(),
+                    seq: 1,
+                    head_oid: Some("1111111111111111111111111111111111111111".to_owned()),
+                },
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let auto_bounds =
+            cx.debug_bounds("title-pr-auto-review").expect("auto-review toggle is drawn");
+
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.simulate_prompt_answer("Keep Enabled");
+        cx.run_until_parked();
+        assert!(
+            core.read_with(cx, |core, _| core.config.pr_auto_review_config().is_globally_enabled())
+        );
+        assert!(!cancel_flag.load(Ordering::SeqCst));
+        assert_eq!(core.read_with(cx, |core, _| core.in_progress_auto_review_count()), 1);
+
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.simulate_prompt_answer("Let Finish");
+        cx.run_until_parked();
+        assert!(
+            !core
+                .read_with(cx, |core, _| core.config.pr_auto_review_config().is_globally_enabled())
+        );
+        assert!(!cancel_flag.load(Ordering::SeqCst));
+        assert_eq!(core.read_with(cx, |core, _| core.in_progress_auto_review_count()), 1);
+
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            core.read_with(cx, |core, _| core.config.pr_auto_review_config().is_globally_enabled())
+        );
+
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.simulate_prompt_answer("Cancel In-Progress");
+        cx.run_until_parked();
+        assert!(
+            !core
+                .read_with(cx, |core, _| core.config.pr_auto_review_config().is_globally_enabled())
+        );
+        assert!(cancel_flag.load(Ordering::SeqCst));
+        assert_eq!(core.read_with(cx, |core, _| core.in_progress_auto_review_count()), 0);
+        // F4: cancelled head is remembered so polling won't restart on the same head.
+        assert_eq!(
+            core.read_with(cx, |core, _| core
+                .pr_auto_review
+                .cancelled_heads
+                .get(&auto_review_pr_key("acme", "web", 42))
+                .cloned()),
+            Some("1111111111111111111111111111111111111111".to_owned()),
+        );
+    }
+
+    #[gpui_kit::test]
+    fn pr_review_auto_review_tab_shows_indicators_allows_selecting_ask_human_and_posts(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (gh, log) = make_auto_review_stub_gh(scratch._dir.path());
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        core.update(cx, |core, cx| {
+            core.change_config(|c| c.gh_path = Some(gh.to_string_lossy().into_owned()), cx);
+            let rec = seed_auto_review_record();
+            core.pr_auto_review.records.insert(rec.key(), rec);
+            core.pr_auto_review.records_loaded = true;
+            core.sync_pr_auto_review_to_views(cx);
+        });
+
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("pr-dashboard", window, cx);
+        });
+        eventually(cx, "sidebar auto-review pill rendered", |cx| {
+            cx.debug_bounds("review-pr-auto-acme/web#42").is_some()
+        });
+
+        let pr_review = view.read_with(cx, |app, _| app.pr_review.clone().expect("pr_review"));
+        pr_review.update(cx, |v, cx| {
+            v.open_pr(("acme".to_owned(), "web".to_owned(), 42), cx);
+        });
+        eventually(cx, "auto-review tab button rendered", |cx| {
+            cx.debug_bounds("review-page-auto-review").is_some()
+        });
+
+        let tab_bounds = cx.debug_bounds("review-page-auto-review").unwrap();
+        cx.simulate_click(tab_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("auto-review-rereview").is_some());
+        assert!(cx.debug_bounds("auto-review-fresh").is_some());
+
+        let key = auto_review_pr_key("acme", "web", 42);
+        let initial_sel = core.read_with(cx, |core, _| {
+            let run = core.pr_auto_review.records[&key].latest_run().unwrap();
+            (run.draft_comments[0].selected, run.draft_comments[1].selected)
+        });
+        assert_eq!(initial_sel, (true, false));
+
+        // F29: blank body updates are ignored.
+        core.update(cx, |core, cx| {
+            core.update_auto_review_comment_body(
+                "acme",
+                "web",
+                42,
+                "cr-run-1",
+                "F1",
+                "   ".to_owned(),
+                cx,
+            );
+        });
+        assert!(core.read_with(cx, |core, _| {
+            !core.pr_auto_review.records[&key].latest_run().unwrap().draft_comments[0]
+                .body
+                .trim()
+                .is_empty()
+        }));
+
+        core.update(cx, |core, cx| {
+            core.toggle_auto_review_finding("acme", "web", 42, "cr-run-1", "F2", true, cx);
+        });
+        cx.run_until_parked();
+
+        core.update(cx, |core, cx| {
+            core.post_auto_review_comments(
+                "acme".to_owned(),
+                "web".to_owned(),
+                42,
+                "cr-run-1".to_owned(),
+                ReviewEvent::Comment,
+                "Please take a look at these two points.".to_owned(),
+                cx,
+            );
+        });
+        eventually(cx, "both findings marked posted and sent to gh", |cx| {
+            core.read_with(cx, |core, _| {
+                let run = core.pr_auto_review.records[&key].latest_run().unwrap();
+                run.draft_comments.iter().all(|c| c.posted) && run.posted_reviews.len() == 1
+            })
+        });
+
+        let gh_log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            gh_log.contains("repos/acme/web/pulls/42/reviews"),
+            "expected batched review POST: {gh_log}"
+        );
+        assert!(gh_log.contains("@bob"), "expected reference to @bob in posted body: {gh_log}");
+        assert!(
+            gh_log.contains("log_done()"),
+            "expected selected Ask Human finding in posted body: {gh_log}"
+        );
     }
 }

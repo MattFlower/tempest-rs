@@ -41,6 +41,7 @@ mod multi_window_tests;
 mod phone;
 mod port_forwards;
 mod pr;
+mod pr_auto_review;
 mod pr_monitor;
 mod pr_triage;
 mod pr_watch;
@@ -202,6 +203,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-with-monaco",
     "attention.next",
     "notifications.toggle-silence",
+    "pr-auto-review.toggle",
     "new-claude",
     "new-pi",
     "new-codex",
@@ -592,6 +594,7 @@ pub struct AppView {
     claude_cloud_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Where each agent's extra arguments are typed.
     argument_inputs: Option<settings::ArgumentInputs>,
+    pr_auto_review_inputs: Option<pr_auto_review::PrAutoReviewSettingsInputs>,
     /// The command whose shortcut the next key press sets.
     recording_key: Option<&'static str>,
     /// The agent tab the panel was last about, by worktree.
@@ -837,6 +840,7 @@ impl AppView {
             linear_instructions_input: None,
             claude_cloud_key_input: None,
             argument_inputs: None,
+            pr_auto_review_inputs: None,
             recording_key: None,
             session_panel_tabs: HashMap::new(),
             pending_review: None,
@@ -2206,6 +2210,8 @@ impl AppView {
                         self.linear_instructions_input =
                             Some(linear::instructions_input(&config, window, cx));
                         self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
+                        self.pr_auto_review_inputs =
+                            Some(settings::new_pr_auto_review_inputs(window, cx));
                     } else if let Some(input) = self.linear_instructions_input.clone() {
                         let expected = self
                             .core
@@ -2279,6 +2285,9 @@ impl AppView {
             "attention.next" => self.go_to_next_waiting(window, cx),
             "notifications.toggle-silence" => {
                 self.core.update(cx, |core, cx| core.toggle_silence(cx));
+            }
+            "pr-auto-review.toggle" => {
+                self.toggle_pr_auto_review_global(window, cx);
             }
             "new-shell" => {
                 if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {

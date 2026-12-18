@@ -42,6 +42,7 @@ pub mod perf_trace;
 pub mod placement;
 pub mod port_forward;
 pub mod pr;
+pub mod pr_auto_review;
 pub mod previous_sessions;
 pub mod process;
 pub mod review_stats;

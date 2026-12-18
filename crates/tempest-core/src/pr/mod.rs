@@ -3,6 +3,22 @@
 //!
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
+pub(crate) use crate::time::{now_ms as pr_now_ms, parse_iso8601 as pr_parse_iso8601};
+pub(crate) use review::{
+    CheckState, ChecksRollup, Detail, DetailState, DiffSide, ListScope, ListedPr, LocalRepo,
+    Mergeable, PendingReviewComment, ReviewEvent, ReviewerState, critique_comment_line,
+    fetch_bare_detail, fetch_diff, fetch_head_oid, fetch_review_threads, gh as pr_gh,
+    invalid_comment_path, invalid_ref, is_commit_oid, parse_mergeable_fields, probe_rest_mergeable,
+    search as pr_search, submit_pinned_review, summarize_checks, viewer_login,
+};
+pub(crate) use review_state::sanitize_part;
+pub use understanding::{AgentContext, CancellableProcessRunner};
+#[cfg(test)]
+pub(crate) use understanding::{AgentInvocation, CommandRunner};
+pub(crate) use understanding::{
+    ReviewAgentKind, extract_json_object, run_process_cancellable, strip_nulls,
+};
+pub(crate) use unified_diff::{DiffFile, parse_unified_diff_raw};
 pub mod blast_radius;
 pub mod channel;
 pub mod checks;

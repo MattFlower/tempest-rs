@@ -325,6 +325,40 @@ impl ChangeScope {
     pub fn deletions(&self) -> usize {
         self.files.iter().map(|file| file.deletions).sum()
     }
+
+    /// Contiguous runs of removed lines across the diff's files.
+    /// Keeping each run separate prevents deletions separated by context or
+    /// hunks from being joined into a passage that never existed at base.
+    pub(super) fn removed_blocks(&self) -> Vec<String> {
+        let mut blocks = Vec::new();
+        for file in &self.files {
+            let mut current: Vec<&str> = Vec::new();
+            for row in &file.rows {
+                if row.kind == RowKind::Removed {
+                    current.push(row.text.as_str());
+                } else if !current.is_empty() {
+                    blocks.push(current.join("\n"));
+                    current.clear();
+                }
+            }
+            if !current.is_empty() {
+                blocks.push(current.join("\n"));
+            }
+        }
+        blocks
+    }
+
+    /// Non-removed (`Context` or `Added`) diff rows for `path`, if present.
+    pub(super) fn present_diff_text(&self, path: &str) -> Option<String> {
+        let file = self.files.iter().find(|file| file.path == path)?;
+        let rows: Vec<&str> = file
+            .rows
+            .iter()
+            .filter(|row| row.kind != RowKind::Removed && row.kind != RowKind::Gap)
+            .map(|row| row.text.as_str())
+            .collect();
+        (!rows.is_empty()).then(|| rows.join("\n"))
+    }
 }
 
 #[cfg(test)]

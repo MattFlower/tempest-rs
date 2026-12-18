@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use super::{
-    Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Standing, Tier, WithheldAs,
-    progress,
+    Cause, Check, CitationProvenance, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Standing,
+    Tier, WithheldAs, progress,
 };
 use crate::config::{Paths, write_atomic_private_under};
 
@@ -69,7 +69,12 @@ fn finding(page: &mut String, finding: &Finding) {
 /// The line that says leaving a finding the user decides would be serious.
 pub fn serious_if_left(check: &Check) -> Option<String> {
     (check.harm == Harm::Serious).then(|| {
-        format!("Serious if left: {}", check.harm_why.trim()).trim_end_matches(": ").to_owned()
+        let why = check.harm_why.trim();
+        if why.is_empty() {
+            "Serious if left".to_owned()
+        } else {
+            format!("Serious if left: {why}")
+        }
     })
 }
 
@@ -147,8 +152,9 @@ pub fn asked_about(check: &Check) -> (&str, bool) {
     }
 }
 
-/// Where what the checker quotes is written, and whether it was found
-/// there; for an open reading, the reading under which the code is right.
+/// Where what the checker quotes is written, whether it was found there,
+/// and its informational provenance when recorded; for an open reading, the
+/// reading under which the code is right.
 pub fn written_at(check: &Check) -> String {
     let (quote, open) = asked_about(check);
     if quote.is_empty() && check.cause == Cause::NewPath {
@@ -157,16 +163,48 @@ pub fn written_at(check: &Check) -> String {
     if quote.is_empty() && check.intent != Intent::Stated && check.reading == super::Reading::One {
         return "The rules had withheld it as not this change's, but the check says this change caused it.".to_owned();
     }
-    let (source, found) = if open {
-        (check.passage_source.trim(), check.passage_found)
+    let (source, found, provenance) = if open {
+        (check.passage_source.trim(), check.passage_found, check.passage_provenance)
     } else {
-        (check.source.trim(), check.quote_found)
+        (check.source.trim(), check.quote_found, check.quote_provenance)
     };
     let place = if source.is_empty() { "somewhere" } else { source };
-    let written = if found {
-        format!("Written in {place}.")
-    } else {
-        format!("Said to be written in {place}; the quotation was not found there, so check it.")
+    let written = match (found, provenance) {
+        (true, Some(CitationProvenance::Request)) => {
+            if super::is_request_source(place) {
+                format!("Written in {place}.")
+            } else {
+                format!("Written in the request ({place}).")
+            }
+        }
+        (true, Some(CitationProvenance::Base)) => {
+            format!("Written in {place} (already present at base).")
+        }
+        (true, Some(CitationProvenance::BaseRemoved)) => {
+            format!("Written in {place} (present at base; removed in the reviewed version).")
+        }
+        (true, Some(CitationProvenance::ReviewedOnly)) => {
+            format!("Written in {place} (only found in the reviewed version at this path).")
+        }
+        (true, Some(CitationProvenance::DiffSpan)) => {
+            format!(
+                "Matched across diff lines in {place} (not found intact in base or the reviewed file alone)."
+            )
+        }
+        (true, Some(CitationProvenance::BaseUnavailable)) => {
+            format!("Written in {place} (could not compare with base).")
+        }
+        (true, _) => format!("Written in {place}."),
+        (false, Some(CitationProvenance::Unavailable)) => {
+            format!(
+                "Said to be written in {place}; that source was unavailable here, so it could not be checked."
+            )
+        }
+        (false, _) => {
+            format!(
+                "Said to be written in {place}; the quotation was not found there, so check it."
+            )
+        }
     };
     if open && !check.other_reading.trim().is_empty() {
         format!("{written} Read another way, the code is right: {}", check.other_reading.trim())

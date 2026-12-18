@@ -330,6 +330,47 @@ impl Round {
     }
 }
 
+/// Whether `source` labels the review request rather than a file path whose
+/// name happens to begin with `request` (such as `request-policy.md:1`).
+pub(super) fn is_request_source(source: &str) -> bool {
+    let lower = source.trim().to_ascii_lowercase();
+    lower == "request"
+        || lower.strip_prefix("request").is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | ':' | ','))
+        })
+}
+
+/// Informational provenance for a checker's intent quotation or
+/// alternative-reading passage. Never alters tier placement, Fix eligibility,
+/// or verification semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CitationProvenance {
+    /// Found in the request passed to the review.
+    Request,
+    /// Found in the base revision (at the cited path, its pre-rename path, or
+    /// lines removed in the diff) and still present in the reviewed version.
+    Base,
+    /// Found in the base revision (or removed diff lines) and no longer present
+    /// in the reviewed version at the cited path.
+    BaseRemoved,
+    /// Found only in the reviewed version at the cited path (not at that path
+    /// in base; may be new, moved, or reworded — not an authorship claim).
+    ReviewedOnly,
+    /// Matched only across combined diff rows (for example a removed line and
+    /// its replacement), not found intact in base or the reviewed file alone.
+    DiffSpan,
+    /// Found in the reviewed worktree or diff, but the base revision (or the
+    /// full reviewed file) could not be compared.
+    BaseUnavailable,
+    /// The cited source could not be inspected inside this worktree (external
+    /// path, missing or unreadable file, or missing request).
+    Unavailable,
+    /// The cited source was inspected inside this worktree (or the request),
+    /// and the quotation was not found there.
+    Unverified,
+}
+
 /// What the checker made of a finding.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -345,6 +386,9 @@ pub struct Check {
     pub source: String,
     /// The quotation is where the checker says it is.
     pub quote_found: bool,
+    /// Informational provenance of the intent quotation, when checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_provenance: Option<CitationProvenance>,
     #[serde(deserialize_with = "lenient_text")]
     pub why: String,
     /// Asked only of what would otherwise be fixed.
@@ -357,6 +401,9 @@ pub struct Check {
     #[serde(deserialize_with = "lenient_text")]
     pub passage_source: String,
     pub passage_found: bool,
+    /// Informational provenance of the alternative-reading passage, when checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage_provenance: Option<CitationProvenance>,
     #[serde(deserialize_with = "lenient_text")]
     pub other_reading: String,
     /// Asked only in a re-review. When the problem was there before the
@@ -1575,12 +1622,36 @@ fn run_review_inner(
             // slip, and must not replace that run's.
             let Some(finding) = batch.iter().find(|f| f.id == id) else { continue };
             let is_arch = finding.architecture;
-            check.quote_found = check.intent != Intent::None
-                && if is_arch {
-                    architecture::verified(worktree, &check.source, &check.quote, request.request)
+            if check.intent != Intent::None {
+                let (found, provenance) = if is_arch {
+                    let found = architecture::verified(
+                        worktree,
+                        &check.source,
+                        &check.quote,
+                        request.request,
+                    );
+                    let provenance = sources.provenance_for_verified(
+                        Some(&git),
+                        &check.source,
+                        &check.quote,
+                        request.request,
+                        found,
+                    );
+                    (found, provenance)
                 } else {
-                    sources.has_quote(&check.source, &check.quote, request.request)
+                    sources.verify_citation(
+                        Some(&git),
+                        &check.source,
+                        &check.quote,
+                        request.request,
+                    )
                 };
+                check.quote_found = found;
+                check.quote_provenance = Some(provenance);
+            } else {
+                check.quote_found = false;
+                check.quote_provenance = None;
+            }
             if is_arch {
                 architecture::pin(&mut check);
             }
@@ -1597,6 +1668,11 @@ fn run_review_inner(
             // Only the later questions may say how the request reads, or
             // how bad it would be to leave.
             check.reading = Reading::One;
+            check.passage.clear();
+            check.passage_source.clear();
+            check.passage_found = false;
+            check.passage_provenance = None;
+            check.other_reading.clear();
             check.harm = Harm::Unrated;
             check.harm_why.clear();
             checks.insert(id, check);
@@ -1664,17 +1740,43 @@ fn run_review_inner(
             check.reading = answer.reading;
             if answer.reading == Reading::Open {
                 let is_arch = finding.architecture;
-                check.passage_found = if is_arch {
-                    architecture::verified(worktree, &answer.source, &answer.quote, request.request)
+                let (found, provenance) = if is_arch {
+                    let found = architecture::verified(
+                        worktree,
+                        &answer.source,
+                        &answer.quote,
+                        request.request,
+                    );
+                    let provenance = sources.provenance_for_verified(
+                        Some(&git),
+                        &answer.source,
+                        &answer.quote,
+                        request.request,
+                        found,
+                    );
+                    (found, provenance)
                 } else {
-                    sources.has_quote(&answer.source, &answer.quote, request.request)
+                    sources.verify_citation(
+                        Some(&git),
+                        &answer.source,
+                        &answer.quote,
+                        request.request,
+                    )
                 };
+                check.passage_found = found;
+                check.passage_provenance = Some(provenance);
                 if is_arch {
                     architecture::pin(check);
                 }
                 check.passage = answer.quote;
                 check.passage_source = answer.source;
                 check.other_reading = answer.other_reading;
+            } else {
+                check.passage.clear();
+                check.passage_source.clear();
+                check.passage_found = false;
+                check.passage_provenance = None;
+                check.other_reading.clear();
             }
         }
         reading_answered_count = reading_answered_ids.len();
@@ -1696,6 +1798,10 @@ fn run_review_inner(
                     .filter(|check| decide::would_be_weighed(finding, check))?;
                 Some((*finding, check.why.as_str()))
             })
+            .collect();
+        let weigh_batches: Vec<Vec<String>> = to_weigh
+            .chunks(CHECK_BATCH)
+            .map(|batch| batch.iter().map(|(finding, _)| finding.id.clone()).collect())
             .collect();
         let prompts: Vec<String> =
             to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
@@ -1726,10 +1832,18 @@ fn run_review_inner(
         if !prompts.is_empty() {
             harm_duration_ms = harm_started.elapsed().as_millis() as u64;
         }
-        for answer in answers.into_iter().flatten().flatten() {
-            if let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) {
+        let answered = weigh_batches.iter().zip(answers).flat_map(|(batch, answers)| {
+            answers.into_iter().flatten().map(move |answer| (batch, answer))
+        });
+        for (batch, answer) in answered {
+            let Some(finding_id) =
+                batch.iter().find(|id| id.eq_ignore_ascii_case(answer.key.trim()))
+            else {
+                continue;
+            };
+            if let Some(check) = checks.get_mut(finding_id) {
                 check.harm = answer.harm;
-                check.harm_why = answer.because;
+                check.harm_why = decide::standalone_harm_why(&answer.because);
             }
         }
     }

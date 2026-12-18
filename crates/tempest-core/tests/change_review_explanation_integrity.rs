@@ -12,7 +12,7 @@ use tempest_core::change_review::decide::{
 use tempest_core::change_review::scope::ChangeScope;
 use tempest_core::change_review::{
     CitationProvenance, Consequence, Finding, Harm, Origin, ReviewReport, ReviewRequest, Severity,
-    Tier, Trigger, page, prompt, run_review, save_report,
+    Tier, Trigger, load_report, page, progress, prompt, run_review, save_report,
 };
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner};
@@ -1005,4 +1005,127 @@ fn provenance_handles_request_filenames_spaced_arch_paths_short_arch_quotes_spli
         ),
         (true, CitationProvenance::Base)
     );
+}
+
+#[test]
+fn opening_a_saved_report_filters_stale_peer_ids_without_modifying_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("data"));
+    let legacy_json = r#"{
+        "schemaVersion": 2,
+        "id": "cr-saved-stale",
+        "worktree": "/tmp/demo",
+        "baseName": "main",
+        "base": "0123456789abcdef0123456789abcdef01234567",
+        "head": "fedcba9876543210fedcba9876543210fedcba98",
+        "createdAtMs": 1700000000000,
+        "filesChanged": 1,
+        "additions": 2,
+        "deletions": 1,
+        "reviewers": [{ "agent": "Claude", "summary": "Checked.", "reported": 2 }],
+        "findings": [
+            {
+                "id": "F1",
+                "tier": "ask",
+                "severity": "major",
+                "title": "Stale peer reference",
+                "file": "src/lib.rs",
+                "line": 10,
+                "failureScenario": "Leaks token.",
+                "consequence": "secret_leak",
+                "trigger": "normal_use",
+                "origin": "introduced",
+                "evidence": "fn f() {}",
+                "rule": "",
+                "security": true,
+                "reviewers": ["Claude"],
+                "corroborated": false,
+                "grounded": true,
+                "why": "Intent stated.",
+                "check": {
+                    "holds": "yes",
+                    "cause": "change",
+                    "intent": "stated",
+                    "quote": "Keep legacy format.",
+                    "source": "src/lib.rs:2",
+                    "quoteFound": true,
+                    "why": "Comment matches.",
+                    "harm": "serious",
+                    "harmWhy": "Same exposure as F10."
+                }
+            },
+            {
+                "id": "F2",
+                "tier": "ask",
+                "severity": "major",
+                "title": "Standalone saved reason",
+                "file": "src/lib.rs",
+                "line": 20,
+                "failureScenario": "Drops writes.",
+                "consequence": "data_loss",
+                "trigger": "normal_use",
+                "origin": "introduced",
+                "evidence": "fn g() {}",
+                "rule": "",
+                "security": false,
+                "reviewers": ["Claude"],
+                "corroborated": false,
+                "grounded": true,
+                "why": "Intent stated.",
+                "check": {
+                    "holds": "yes",
+                    "cause": "change",
+                    "intent": "stated",
+                    "quote": "Skip fsync.",
+                    "source": "src/lib.rs:20",
+                    "quoteFound": true,
+                    "why": "Comment matches.",
+                    "harm": "serious",
+                    "harmWhy": "Persisted writes can be lost on power loss."
+                }
+            }
+        ],
+        "notes": []
+    }"#;
+
+    let raw: ReviewReport = serde_json::from_str(legacy_json).unwrap();
+    // Even before load_report, page::serious_if_left and report_markdown filter stale peer IDs.
+    assert_eq!(
+        page::serious_if_left(raw.findings[0].check.as_ref().unwrap()).as_deref(),
+        Some("Serious if left")
+    );
+    let raw_md = page::report_markdown(&raw);
+    assert!(!raw_md.contains("Same exposure as F10"), "{raw_md}");
+    assert!(raw_md.contains("Serious if left\n"), "{raw_md}");
+    assert!(
+        raw_md.contains("Serious if left: Persisted writes can be lost on power loss."),
+        "{raw_md}"
+    );
+
+    save_report(&paths, &raw).unwrap();
+    let on_disk_before =
+        std::fs::read_to_string(paths.root().join("change-reviews/cr-saved-stale.json")).unwrap();
+    assert!(on_disk_before.contains("Same exposure as F10."));
+
+    // Opening via load_report and list_reports strips the stale ID while keeping harm & standalone text.
+    let loaded = load_report(&paths, "cr-saved-stale").unwrap();
+    assert_eq!(loaded.findings[0].check.as_ref().unwrap().harm, Harm::Serious);
+    assert_eq!(loaded.findings[0].check.as_ref().unwrap().harm_why, "");
+    assert_eq!(
+        loaded.findings[1].check.as_ref().unwrap().harm_why,
+        "Persisted writes can be lost on power loss."
+    );
+
+    let listed = progress::list_reports(&paths, Some("/tmp/demo"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].findings[0].check.as_ref().unwrap().harm_why, "");
+    assert_eq!(
+        listed[0].findings[1].check.as_ref().unwrap().harm_why,
+        "Persisted writes can be lost on power loss."
+    );
+
+    // Loading never rewrites the saved JSON file on disk.
+    let on_disk_after =
+        std::fs::read_to_string(paths.root().join("change-reviews/cr-saved-stale.json")).unwrap();
+    assert_eq!(on_disk_before, on_disk_after);
 }

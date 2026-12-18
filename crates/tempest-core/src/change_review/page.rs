@@ -69,7 +69,7 @@ fn finding(page: &mut String, finding: &Finding) {
 /// The line that says leaving a finding the user decides would be serious.
 pub fn serious_if_left(check: &Check) -> Option<String> {
     (check.harm == Harm::Serious).then(|| {
-        let why = check.harm_why.trim();
+        let why = super::standalone_harm_why(&check.harm_why);
         if why.is_empty() {
             "Serious if left".to_owned()
         } else {

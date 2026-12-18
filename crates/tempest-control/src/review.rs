@@ -75,6 +75,11 @@ pub fn run(paths: &Paths, ask: &Ask) -> Result<ReviewReport, String> {
 /// more: what it says in full is for when the user has chosen.
 pub fn report_json(report: &ReviewReport, all: bool) -> Value {
     let mut shown = report.clone();
+    for finding in &mut shown.findings {
+        if let Some(check) = &mut finding.check {
+            check.harm_why = change_review::standalone_harm_why(&check.harm_why);
+        }
+    }
     if !all {
         shown.findings.retain(|finding| matches!(finding.tier, Tier::Fix | Tier::Ask));
         shown.reviewers.iter_mut().for_each(|reviewer| reviewer.summary.clear());

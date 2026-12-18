@@ -333,3 +333,32 @@ fn cli_and_json_handle_legacy_saved_report_without_provenance_fields() {
     let out = review::report_json(&legacy, false);
     assert_eq!(out["review"]["findings"][0]["check"].get("quoteProvenance"), None::<&Value>);
 }
+
+#[test]
+fn cli_and_json_filter_stale_peer_ids_when_showing_an_unsanitized_saved_report() {
+    let report = base_report(vec![ask_finding(
+        "F1",
+        "Saved legacy ask with stale peer ID",
+        Check {
+            holds: Holds::Yes,
+            cause: Cause::Change,
+            intent: Intent::Stated,
+            quote: "Keep behavior.".to_owned(),
+            source: "src/lib.rs:1".to_owned(),
+            quote_found: true,
+            why: "Comment says so.".to_owned(),
+            harm: Harm::Serious,
+            harm_why: "Same exposure as F10.".to_owned(),
+            ..Default::default()
+        },
+    )]);
+
+    let cli = format::change_review(&report, false);
+    assert!(cli.lines().any(|line| line == "     Serious if left"), "{cli}");
+    assert!(!cli.contains("Serious if left:"), "{cli}");
+    assert!(!cli.contains("Same exposure as F10"), "{cli}");
+
+    let out = review::report_json(&report, false);
+    assert_eq!(out["review"]["findings"][0]["check"]["harm"], "serious");
+    assert_eq!(out["review"]["findings"][0]["check"]["harmWhy"], "");
+}

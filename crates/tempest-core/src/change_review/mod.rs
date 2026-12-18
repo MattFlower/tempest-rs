@@ -47,6 +47,7 @@ pub use crate::review_stats::ReviewSource;
 use crate::review_stats::{
     self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewTelemetryEvent,
 };
+pub use decide::standalone_harm_why;
 pub use page::{asked_about, round_text};
 
 /// Run a single headless checker/drafting prompt with Change Review's pinned
@@ -1055,13 +1056,26 @@ pub fn save_report(paths: &Paths, report: &ReviewReport) -> Result<(), String> {
         .map_err(|e| format!("The review could not be saved: {e}"))
 }
 
+/// Strip any peer finding-ID references from saved harm explanations on load
+/// without rewriting files on disk or altering tier/harm decisions.
+pub(super) fn sanitize_report_harm_why(report: &mut ReviewReport) {
+    for finding in &mut report.findings {
+        if let Some(check) = &mut finding.check {
+            check.harm_why = decide::standalone_harm_why(&check.harm_why);
+        }
+    }
+}
+
 pub fn load_report(paths: &Paths, id: &str) -> Result<ReviewReport, String> {
     if !valid_id(id) {
         return Err(format!("'{id}' is not a review's id."));
     }
     let bytes = std::fs::read(reviews_dir(paths).join(format!("{id}.json")))
         .map_err(|_| format!("There is no review {id}."))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("Review {id} could not be read: {e}"))
+    let mut report: ReviewReport = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Review {id} could not be read: {e}"))?;
+    sanitize_report_harm_why(&mut report);
+    Ok(report)
 }
 
 /// A new report's id. One process can start several in a millisecond.

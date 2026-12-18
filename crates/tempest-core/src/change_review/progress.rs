@@ -330,7 +330,7 @@ pub fn list_reports(paths: &Paths, worktree: Option<&str>) -> Vec<ReviewReport> 
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(report) = serde_json::from_slice::<ReviewReport>(&bytes) else {
+        let Ok(mut report) = serde_json::from_slice::<ReviewReport>(&bytes) else {
             continue;
         };
         if let (Some(raw), Some(key)) = (filter_raw, &filter_key) {
@@ -339,6 +339,7 @@ pub fn list_reports(paths: &Paths, worktree: Option<&str>) -> Vec<ReviewReport> 
                 continue;
             }
         }
+        super::sanitize_report_harm_why(&mut report);
         reports.push(report);
     }
     reports.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| b.id.cmp(&a.id)));

@@ -18,6 +18,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
 use super::scope::{self, ChangeScope, relative_path};
 use super::{
     Cause, Check, CitationProvenance, Consequence, Finding, Harm, Holds, Intent, Origin,
@@ -125,7 +127,11 @@ enum BaseMatch {
 enum WorktreeFile {
     Present(String),
     Missing,
+    /// Regular file inside the worktree whose full contents could not be read
+    /// (for example, larger than `MAX_FILE_BYTES`, non-UTF-8, or unreadable).
     Unavailable,
+    /// Non-plain path or path escaping the worktree boundary (symlink, dir, FIFO).
+    Refused,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,7 +141,15 @@ enum ReviewedMatch {
     Unavailable,
 }
 
+/// Whether any component of `path` is `.git` (case-insensitive for macOS volumes).
+fn has_git_metadata_component(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+}
+
 fn read_worktree_file(worktree: &Path, worktree_root: Option<&Path>, rel: &str) -> WorktreeFile {
+    if has_git_metadata_component(Path::new(rel)) {
+        return WorktreeFile::Refused;
+    }
     let on_disk = worktree.join(rel);
     // A plain file only: a link could lead out of the worktree,
     // and a pipe would never finish being read.
@@ -146,8 +160,8 @@ fn read_worktree_file(worktree: &Path, worktree_root: Option<&Path>, rel: &str) 
         }
         Err(_) => return WorktreeFile::Unavailable,
     };
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return WorktreeFile::Unavailable;
+    if !meta.is_file() {
+        return WorktreeFile::Refused;
     }
     let Some(root) = worktree_root else {
         return WorktreeFile::Unavailable;
@@ -155,7 +169,13 @@ fn read_worktree_file(worktree: &Path, worktree_root: Option<&Path>, rel: &str) 
     let Ok(real) = on_disk.canonicalize() else {
         return WorktreeFile::Unavailable;
     };
-    if !real.starts_with(root) {
+    let Ok(rel_real) = real.strip_prefix(root) else {
+        return WorktreeFile::Refused;
+    };
+    if has_git_metadata_component(rel_real) {
+        return WorktreeFile::Refused;
+    }
+    if meta.len() > MAX_FILE_BYTES {
         return WorktreeFile::Unavailable;
     }
     match std::fs::read_to_string(&real) {
@@ -172,7 +192,7 @@ fn read_base_blob(worktree: &Path, base: &str, git: Option<&Path>, rel: &str) ->
     if base.is_empty()
         || base.starts_with('-')
         || !base.bytes().all(|b| b.is_ascii_hexdigit())
-        || Path::new(rel).components().any(|c| c.as_os_str() == ".git")
+        || has_git_metadata_component(Path::new(rel))
     {
         return BaseBlob::Unavailable;
     }
@@ -222,12 +242,61 @@ fn extract_arch_source_path(source: &str) -> Option<&str> {
     source.trim().rsplit_once(':').map(|(file, _)| file)
 }
 
+/// Cached per-file search haystacks keeping versions and diff hunks separate.
+struct FileSearch {
+    /// Whether the full file (or full deleted text file diff) was inspected.
+    /// When `false`, a miss reports [`CitationProvenance::Unavailable`] rather
+    /// than [`CitationProvenance::Unverified`].
+    complete: bool,
+    /// Self-contained version or single-hunk haystacks (normalized whitespace,
+    /// comment marks removed), searched independently so matches never stitch
+    /// incompatible versions or separate diff hunks.
+    version_haystacks: Vec<String>,
+    /// Single-hunk combined (`Context` + `Removed` + `Added`) haystacks for
+    /// hunks that both removed and added lines. Searched only for contiguous
+    /// single-fragment quotes to preserve legitimate `DiffSpan` evidence
+    /// without stitching ellipsis fragments across incompatible versions.
+    combined_hunk_haystacks: Vec<String>,
+    /// Whitespace-normalized file and hunk texts (keeping comment marks) for
+    /// code-evidence grounding in [`assess`].
+    evidence_haystacks: Vec<String>,
+}
+
+impl FileSearch {
+    fn matches_quote(&self, quote: &str, min_chars: usize) -> bool {
+        let normalized = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
+        let pieces: Vec<&str> =
+            normalized.split("...").map(str::trim).filter(|piece| !piece.is_empty()).collect();
+        if pieces.is_empty() || !pieces.iter().any(|piece| piece.chars().count() >= min_chars) {
+            return false;
+        }
+        if self
+            .version_haystacks
+            .iter()
+            .any(|haystack| quote_matches_pieces(&pieces, haystack, min_chars))
+        {
+            return true;
+        }
+        pieces.len() == 1
+            && self
+                .combined_hunk_haystacks
+                .iter()
+                .any(|haystack| quote_matches_pieces(&pieces, haystack, min_chars))
+    }
+}
+
+enum QuoteLookup {
+    MatchedRequest,
+    MatchedFile(String),
+    Missed { complete: bool },
+}
+
 /// The worktree's files as the checks read them, each read once.
 pub struct Sources<'a> {
     scope: &'a ChangeScope,
     worktree_root: Option<PathBuf>,
     worktree_files: HashMap<String, WorktreeFile>,
-    files: HashMap<String, Option<String>>,
+    file_searches: HashMap<String, FileSearch>,
     base_files: HashMap<String, BaseBlob>,
     rules: String,
 }
@@ -241,14 +310,14 @@ impl<'a> Sources<'a> {
             scope,
             worktree_root,
             worktree_files: HashMap::new(),
-            files: HashMap::new(),
+            file_searches: HashMap::new(),
             base_files: HashMap::new(),
             rules,
         }
     }
 
     /// `path` as a plain file on disk in the worktree (without diff rows),
-    /// whitespace made uniform, distinguishing missing files from unreadable ones.
+    /// whitespace made uniform, distinguishing missing, unreadable, and refused paths.
     fn worktree_file(&mut self, path: &str) -> &WorktreeFile {
         let scope = self.scope;
         let worktree_root = self.worktree_root.as_deref();
@@ -257,22 +326,78 @@ impl<'a> Sources<'a> {
             .or_insert_with(|| read_worktree_file(&scope.worktree, worktree_root, path))
     }
 
-    /// `path` as it is now and every line the diff shows for it (so that
-    /// a removed line can be quoted), whitespace made uniform.
-    fn text(&mut self, path: &str) -> Option<&str> {
-        if !self.files.contains_key(path) {
-            let mut text = match self.worktree_file(path) {
-                WorktreeFile::Present(text) => Some(text.clone()),
-                WorktreeFile::Missing | WorktreeFile::Unavailable => None,
+    /// Build and cache separate version and per-hunk search haystacks for `path`.
+    fn file_search(&mut self, path: &str) -> &FileSearch {
+        if !self.file_searches.contains_key(path) {
+            let mut version_haystacks = Vec::new();
+            let mut combined_hunk_haystacks = Vec::new();
+            let mut evidence_haystacks = Vec::new();
+
+            let (worktree_present, worktree_missing, worktree_refused) =
+                match self.worktree_file(path) {
+                    WorktreeFile::Present(text) => {
+                        evidence_haystacks.push(text.clone());
+                        version_haystacks.push(without_comment_marks(text));
+                        (true, false, false)
+                    }
+                    WorktreeFile::Missing => (false, true, false),
+                    WorktreeFile::Unavailable => (false, false, false),
+                    WorktreeFile::Refused => (false, false, true),
+                };
+
+            let diff_file = if worktree_refused {
+                None
+            } else {
+                self.scope.files.iter().find(|file| file.path == path)
             };
-            if let Some(file) = self.scope.files.iter().find(|file| file.path == path) {
-                let rows: Vec<&str> = file.rows.iter().map(|row| row.text.as_str()).collect();
-                let rows = normalize_ws(&rows.join("\n"));
-                text = Some(text.map_or(rows.clone(), |text| format!("{text} {rows}")));
+            let complete =
+                worktree_present || (worktree_missing && self.scope.is_deleted_text_file(path));
+
+            if let Some(file) = diff_file.filter(|file| !file.binary) {
+                for hunk in self.scope.hunk_blocks(&file.path) {
+                    let combined_norm = normalize_ws(&hunk.combined);
+                    if !combined_norm.is_empty() {
+                        evidence_haystacks.push(combined_norm.clone());
+                    }
+                    if let Some(base) = hunk.base_side {
+                        let norm = without_comment_marks(&normalize_ws(&base));
+                        if !norm.is_empty() {
+                            version_haystacks.push(norm);
+                        }
+                    }
+                    if let Some(reviewed) = hunk.reviewed_side {
+                        let norm = without_comment_marks(&normalize_ws(&reviewed));
+                        if !norm.is_empty() {
+                            version_haystacks.push(norm);
+                        }
+                    }
+                    let combined_clean = without_comment_marks(&combined_norm);
+                    if !combined_clean.is_empty() {
+                        if hunk.has_removed && hunk.has_added {
+                            combined_hunk_haystacks.push(combined_clean);
+                        } else {
+                            version_haystacks.push(combined_clean);
+                        }
+                    }
+                }
             }
-            self.files.insert(path.to_owned(), text);
+
+            self.file_searches.insert(
+                path.to_owned(),
+                FileSearch {
+                    complete,
+                    version_haystacks,
+                    combined_hunk_haystacks,
+                    evidence_haystacks,
+                },
+            );
         }
-        self.files.get(path).and_then(Option::as_deref)
+        self.file_searches.get(path).expect("file search inserted above")
+    }
+
+    fn has_evidence(&mut self, path: &str, evidence: &str) -> bool {
+        let search = self.file_search(path);
+        quoted_code_is_there_in(evidence, &search.evidence_haystacks)
     }
 
     fn base_match(
@@ -312,7 +437,15 @@ impl<'a> Sources<'a> {
     fn reviewed_match(&mut self, rel: &str, quote: &str, min_chars: usize) -> ReviewedMatch {
         match self.worktree_file(rel) {
             WorktreeFile::Present(text) => {
-                if quote_matches(quote, &without_comment_marks(text), min_chars) {
+                if quote_matches(quote, &without_comment_marks(text), min_chars)
+                    || self.scope.present_diff_blocks(rel).iter().any(|block| {
+                        quote_matches(
+                            quote,
+                            &without_comment_marks(&normalize_ws(block)),
+                            min_chars,
+                        )
+                    })
+                {
                     ReviewedMatch::Matched
                 } else {
                     ReviewedMatch::NotMatched
@@ -320,14 +453,15 @@ impl<'a> Sources<'a> {
             }
             WorktreeFile::Missing => ReviewedMatch::NotMatched,
             WorktreeFile::Unavailable => {
-                if self.scope.present_diff_text(rel).is_some_and(|present| {
-                    quote_matches(quote, &without_comment_marks(&normalize_ws(&present)), min_chars)
+                if self.scope.present_diff_blocks(rel).iter().any(|block| {
+                    quote_matches(quote, &without_comment_marks(&normalize_ws(block)), min_chars)
                 }) {
                     ReviewedMatch::Matched
                 } else {
                     ReviewedMatch::Unavailable
                 }
             }
+            WorktreeFile::Refused => ReviewedMatch::Unavailable,
         }
     }
 
@@ -393,23 +527,53 @@ fn without_comment_marks(text: &str) -> String {
 }
 
 impl Sources<'_> {
-    /// Whether `quote` is written where `source` says: a file of the
-    /// worktree (`src/a.rs:12`), or the request. An ellipsis in the
-    /// quotation stands for words left out.
-    pub fn has_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> bool {
+    fn check_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> QuoteLookup {
         let source = source.trim();
-        let haystack = if is_request_source(source) {
-            request.map(without_comment_marks)
-        } else {
-            let path = extract_source_path(source);
-            relative_path(&self.scope.worktree, path)
-                .and_then(|path| self.text(&path).map(without_comment_marks))
+        if source.is_empty() {
+            return QuoteLookup::Missed { complete: false };
+        }
+        if is_request_source(source) {
+            let Some(request) = request.filter(|text| !text.trim().is_empty()) else {
+                return QuoteLookup::Missed { complete: false };
+            };
+            return if quote_is_in(quote, &without_comment_marks(request)) {
+                QuoteLookup::MatchedRequest
+            } else {
+                QuoteLookup::Missed { complete: true }
+            };
+        }
+        let path = extract_source_path(source);
+        let Some(rel) = relative_path(&self.scope.worktree, path) else {
+            return QuoteLookup::Missed { complete: false };
         };
-        haystack.is_some_and(|haystack| quote_is_in(quote, &haystack))
+        let search = self.file_search(&rel);
+        if search.matches_quote(quote, MIN_QUOTE_CHARS) {
+            QuoteLookup::MatchedFile(rel)
+        } else {
+            QuoteLookup::Missed { complete: search.complete }
+        }
+    }
+
+    /// Whether `quote` is written where `source` says: a file of the
+    /// worktree (`src/a.rs:12`), or the review request (`request`). Bare
+    /// `request` (and request-prefixed labels such as `request: ...` or
+    /// `request (paragraph 2)`) always inspects only the review request; a
+    /// root file named `request` must be cited explicitly as `./request:12`.
+    /// Neither side falls back to the other on a miss. An ellipsis (`...` or
+    /// `…`) stands for words left out while requiring at least one substantial
+    /// fragment and every nonempty fragment in order without overlap.
+    pub fn has_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> bool {
+        matches!(
+            self.check_quote(source, quote, request),
+            QuoteLookup::MatchedRequest | QuoteLookup::MatchedFile(_)
+        )
     }
 
     /// Verify `quote` at `source` with the exact same semantics as
     /// [`Self::has_quote`], and classify informational provenance for the owner.
+    /// A miss when only partial diff rows could be inspected (such as an
+    /// oversized file on disk) reports [`CitationProvenance::Unavailable`],
+    /// preserving the distinction from fully inspected or deleted text files.
     pub fn verify_citation(
         &mut self,
         git: Option<&Path>,
@@ -417,32 +581,15 @@ impl Sources<'_> {
         quote: &str,
         request: Option<&str>,
     ) -> (bool, CitationProvenance) {
-        let source = source.trim();
-        if source.is_empty() {
-            return (false, CitationProvenance::Unavailable);
+        match self.check_quote(source, quote, request) {
+            QuoteLookup::MatchedRequest => (true, CitationProvenance::Request),
+            QuoteLookup::MatchedFile(rel) => {
+                let provenance = self.classify_file_provenance(git, &rel, quote, MIN_QUOTE_CHARS);
+                (true, provenance)
+            }
+            QuoteLookup::Missed { complete: true } => (false, CitationProvenance::Unverified),
+            QuoteLookup::Missed { complete: false } => (false, CitationProvenance::Unavailable),
         }
-        if is_request_source(source) {
-            let Some(request) = request.filter(|text| !text.trim().is_empty()) else {
-                return (false, CitationProvenance::Unavailable);
-            };
-            let found = quote_is_in(quote, &without_comment_marks(request));
-            return (
-                found,
-                if found { CitationProvenance::Request } else { CitationProvenance::Unverified },
-            );
-        }
-        let path = extract_source_path(source);
-        let Some(rel) = relative_path(&self.scope.worktree, path) else {
-            return (false, CitationProvenance::Unavailable);
-        };
-        let Some(haystack) = self.text(&rel).map(without_comment_marks) else {
-            return (false, CitationProvenance::Unavailable);
-        };
-        if !quote_is_in(quote, &haystack) {
-            return (false, CitationProvenance::Unverified);
-        }
-        let provenance = self.classify_file_provenance(git, &rel, quote, MIN_QUOTE_CHARS);
-        (true, provenance)
     }
 
     /// Classify informational provenance for an architecture citation whose
@@ -477,16 +624,174 @@ impl Sources<'_> {
             return CitationProvenance::Unavailable;
         };
         if !found {
-            return if self.text(&rel).is_some() {
-                CitationProvenance::Unverified
-            } else {
-                CitationProvenance::Unavailable
+            return match self.worktree_file(&rel) {
+                WorktreeFile::Present(_) => CitationProvenance::Unverified,
+                WorktreeFile::Missing | WorktreeFile::Unavailable | WorktreeFile::Refused => {
+                    CitationProvenance::Unavailable
+                }
             };
         }
         // `architecture::verified` accepts short verbatim doc/comment quotes
         // without the 12-character minimum used by ordinary findings.
         self.classify_file_provenance(git, &rel, quote, 1)
     }
+}
+
+/// Scripts that do not separate words with whitespace, where adjacent letters
+/// should not block boundary checks on quoted fragments.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0E7F // Thai
+            | 0x0E80..=0x0EFF // Lao
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF66..=0xFF9F // Halfwidth Katakana
+            | 0x20000..=0x3FFFF // CJK Unified Ideographs Extensions B-I & Compat
+    )
+}
+
+fn is_spaced_word_char(c: char) -> bool {
+    c.is_alphanumeric() && !is_unspaced_script(c)
+}
+
+/// Whether byte offset `idx` cuts through a single extended grapheme cluster
+/// (for example between a base letter and a combining mark, or inside a
+/// ZWJ emoji sequence such as `👩‍💻`).
+fn splits_grapheme(haystack: &str, idx: usize) -> bool {
+    if idx == 0 || idx == haystack.len() {
+        return false;
+    }
+    let Some(prev) = haystack[..idx].chars().next_back() else {
+        return false;
+    };
+    let Some(next) = haystack[idx..].chars().next() else {
+        return false;
+    };
+    if prev.is_ascii() && next.is_ascii() && !(prev == '\r' && next == '\n') {
+        return false;
+    }
+    matches!(GraphemeCursor::new(idx, haystack.len(), true).is_boundary(haystack, 0), Ok(false))
+}
+
+fn prev_grapheme(s: &str) -> Option<&str> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut cursor = GraphemeCursor::new(s.len(), s.len(), true);
+    let start = cursor.prev_boundary(s, 0).ok()??;
+    Some(&s[start..])
+}
+
+fn next_grapheme(s: &str) -> Option<&str> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut cursor = GraphemeCursor::new(0, s.len(), true);
+    let end = cursor.next_boundary(s, 0).ok()??;
+    Some(&s[..end])
+}
+
+fn is_spaced_word_grapheme(grapheme: &str) -> bool {
+    // Keycap emoji sequences (`1️⃣`, `#️⃣`) contain an ASCII digit/symbol plus
+    // U+20E3 (combining enclosing keycap) and act as list/symbol markers, not word chars.
+    !grapheme.contains('\u{20E3}') && grapheme.chars().any(is_spaced_word_char)
+}
+
+fn is_left_boundary(haystack: &str, start: usize, piece_starts_word: bool) -> bool {
+    if splits_grapheme(haystack, start) {
+        return false;
+    }
+    if !piece_starts_word {
+        return true;
+    }
+    let prefix = &haystack[..start];
+    let Some(prev) = prev_grapheme(prefix) else {
+        return true;
+    };
+    if is_spaced_word_grapheme(prev) {
+        return false;
+    }
+    if prev != "_" {
+        return true;
+    }
+    // Leading emphasis underscores (`_not_`, `__not__`) are a boundary unless
+    // preceded by an identifier word character (`foo_not`).
+    let before = prefix.trim_end_matches('_');
+    prev_grapheme(before).is_none_or(|g| !is_spaced_word_grapheme(g))
+}
+
+fn is_right_boundary(haystack: &str, end: usize, piece_ends_word: bool) -> bool {
+    if splits_grapheme(haystack, end) {
+        return false;
+    }
+    if !piece_ends_word {
+        return true;
+    }
+    let suffix = &haystack[end..];
+    let Some(next) = next_grapheme(suffix) else {
+        return true;
+    };
+    if is_spaced_word_grapheme(next) {
+        return false;
+    }
+    if next != "_" {
+        return true;
+    }
+    // Trailing emphasis underscores (`_not_`, `__not__`) are a boundary unless
+    // followed by an identifier word character (`not_found`).
+    let after = suffix.trim_start_matches('_');
+    next_grapheme(after).is_none_or(|g| !is_spaced_word_grapheme(g))
+}
+
+/// Find the earliest valid occurrence of `piece` in `haystack` starting at or
+/// after byte offset `from`, returning the byte offset immediately after the
+/// match so later fragments cannot overlap it. Short fragments enforce word
+/// boundaries so e.g. `"not"` is not matched inside `"nothing"`.
+fn find_piece(
+    haystack: &str,
+    piece: &str,
+    from: usize,
+    enforce_word_bounds: bool,
+) -> Option<usize> {
+    if !enforce_word_bounds {
+        let rel = haystack[from..].find(piece)?;
+        return Some(from + rel + piece.len());
+    }
+    let piece_starts_word = piece.graphemes(true).next().is_some_and(is_spaced_word_grapheme);
+    let piece_ends_word = piece.graphemes(true).next_back().is_some_and(is_spaced_word_grapheme);
+    let mut search_from = from;
+    while search_from <= haystack.len() {
+        let rel = haystack[search_from..].find(piece)?;
+        let start = search_from + rel;
+        let end = start + piece.len();
+        if is_left_boundary(haystack, start, piece_starts_word)
+            && is_right_boundary(haystack, end, piece_ends_word)
+        {
+            return Some(end);
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    None
+}
+
+fn quote_matches_pieces(pieces: &[&str], haystack: &str, min_chars: usize) -> bool {
+    let mut cursor = 0;
+    for piece in pieces {
+        let enforce_word_bounds = piece.chars().count() < min_chars;
+        let Some(next_cursor) = find_piece(haystack, piece, cursor, enforce_word_bounds) else {
+            return false;
+        };
+        cursor = next_cursor;
+    }
+    true
 }
 
 /// Whether `quote` is in `haystack`, which has had its comment marks taken
@@ -497,12 +802,12 @@ fn quote_is_in(quote: &str, haystack: &str) -> bool {
 
 fn quote_matches(quote: &str, haystack: &str, min_chars: usize) -> bool {
     let quote = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
-    let pieces: Vec<&str> = quote
-        .split("...")
-        .map(str::trim)
-        .filter(|piece| !piece.is_empty() && piece.chars().count() >= min_chars)
-        .collect();
-    !pieces.is_empty() && pieces.iter().all(|piece| haystack.contains(piece))
+    let pieces: Vec<&str> =
+        quote.split("...").map(str::trim).filter(|piece| !piece.is_empty()).collect();
+    if pieces.is_empty() || !pieces.iter().any(|piece| piece.chars().count() >= min_chars) {
+        return false;
+    }
+    quote_matches_pieces(&pieces, haystack, min_chars)
 }
 
 /// Whether `quote` is written in `text`, a file's contents.
@@ -520,7 +825,10 @@ fn without_diff_margin(line: &str) -> &str {
 
 /// Whether the code a finding quotes is really in the file it names: at
 /// least one telling line, and at least half of those quoted.
-fn quoted_code_is_there(evidence: &str, haystack: &str) -> bool {
+fn quoted_code_is_there_in(evidence: &str, haystacks: &[String]) -> bool {
+    if haystacks.is_empty() {
+        return false;
+    }
     let lines: Vec<String> = evidence
         .lines()
         .filter(|line| !line.trim_start().starts_with("```"))
@@ -530,10 +838,12 @@ fn quoted_code_is_there(evidence: &str, haystack: &str) -> bool {
     let found = lines
         .iter()
         .filter(|line| {
-            haystack.contains(line.as_str())
-                || Some(normalize_ws(without_diff_margin(line)))
-                    .filter(|bare| bare.chars().count() >= MIN_EVIDENCE_CHARS)
-                    .is_some_and(|bare| haystack.contains(&bare))
+            let bare = Some(normalize_ws(without_diff_margin(line)))
+                .filter(|bare| bare.chars().count() >= MIN_EVIDENCE_CHARS);
+            haystacks.iter().any(|haystack| {
+                haystack.contains(line.as_str())
+                    || bare.as_deref().is_some_and(|bare| haystack.contains(bare))
+            })
         })
         .count();
     found > 0 && found * 2 >= lines.len()
@@ -621,9 +931,10 @@ pub fn assess(
         || file.as_deref().is_some_and(|path| scope.touches(path, raw.line));
     let written = cause.as_deref().is_some_and(|path| scope.writes(path, raw.caused_by_line))
         || file.as_deref().is_some_and(|path| scope.writes(path, raw.line));
-    let grounded = [file.as_deref(), cause.as_deref()].into_iter().flatten().any(|path| {
-        sources.text(path).is_some_and(|text| quoted_code_is_there(&raw.evidence, text))
-    });
+    let grounded = [file.as_deref(), cause.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|path| sources.has_evidence(path, &raw.evidence));
     // Reviewers are shown the rules as a quotation, and may copy its `>`.
     let rule: Vec<&str> =
         strip_quote_marks(&raw.rule).split_whitespace().filter(|word| *word != ">").collect();
@@ -1354,6 +1665,298 @@ mod tests {
         assert!(!sources.has_quote("src/notes.rs:1", "on purpose", request));
         assert!(sources.has_quote("request", "Leave the headings as they are.", request));
         assert!(!sources.has_quote("request", "Leave the headings as they are.", None));
+    }
+
+    #[test]
+    fn quote_matcher_requires_all_ellipsis_fragments_in_order_with_short_word_boundaries() {
+        // Short negation qualifier is required and ordered.
+        assert!(quoted_in_text(
+            "Never ... publish private reports",
+            "Never publish private reports"
+        ));
+        assert!(!quoted_in_text("Never ... publish private reports", "publish private reports"));
+        assert!(!quoted_in_text(
+            "Never ... publish private reports",
+            "publish private reports Never"
+        ));
+        assert!(!quoted_in_text(
+            "publish private reports ... Never",
+            "Never publish private reports"
+        ));
+
+        // Repeated fragments require distinct nonoverlapping occurrences.
+        assert!(!quoted_in_text(
+            "keep ... keep ... publish private reports",
+            "keep publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "keep ... keep ... publish private reports",
+            "keep calm and keep going to publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "publish private reports ... publish private reports",
+            "publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "publish private reports ... publish private reports",
+            "publish private reports and publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "--- ... --- ... publish private reports",
+            "---- publish private reports"
+        ));
+
+        // Both ASCII and Unicode ellipsis spellings, with or without spaces, and comments.
+        assert!(quoted_in_text(
+            "Never … publish private reports",
+            "Never ever publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "Never...publish private reports",
+            "Never ever publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "Never…publish private reports",
+            "Never ever publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "// Never ...\n// publish private reports",
+            "// Never\n// publish private reports\n"
+        ));
+        assert!(quoted_in_text(
+            "/* Never … */\n* publish private reports",
+            "/* Never */\n* publish private reports\n"
+        ));
+        assert!(quoted_in_text(
+            "# Never ...\n# publish private reports",
+            "# Never\n# publish private reports\n"
+        ));
+        assert!(quoted_in_text(
+            "> Never ...\n> publish private reports",
+            "> Never\n> publish private reports\n"
+        ));
+
+        // Short-word boundaries stop "not" matching inside "nothing", "cannot", or "not_found".
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "nothing prevents us from choosing to publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "cannot publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "annotated: publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "handle not_found then publish private reports"
+        ));
+        // Normal punctuation, Markdown emphasis, and later standalone occurrence still match.
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "Do not, ever, publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "Do _not_ publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "Do **not** publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "not ... publish private reports",
+            "nothing here; do not publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "don't ... publish private reports",
+            "Please don't publish private reports!"
+        ));
+        // Boundary scan advances by one char so an overlapping valid match is not skipped.
+        assert!(quoted_in_text(
+            "a-a ... publish private reports",
+            "xa-a-a publish private reports"
+        ));
+
+        // Substantial anchors (>= 12 chars) keep legacy substring matching, such as a
+        // passage starting right after an escaped `\n` inside a raw string literal.
+        assert!(quoted_in_text(
+            "CONFIG_URL = example",
+            r##"let doc = r#"intro\nCONFIG_URL = example"#;"##
+        ));
+        assert!(quoted_in_text(
+            "Never ... CONFIG_URL = example",
+            r##"let doc = r#"Never use\nCONFIG_URL = example"#;"##
+        ));
+
+        // Unicode: spaced scripts enforce boundaries and grapheme integrity; unspaced CJK matches.
+        assert!(quoted_in_text(
+            "nicht ... private Berichte veröffentlichen",
+            "Bitte nicht private Berichte veröffentlichen."
+        ));
+        assert!(!quoted_in_text(
+            "nicht ... private Berichte veröffentlichen",
+            "nichts gegen private Berichte veröffentlichen."
+        ));
+        assert!(quoted_in_text(
+            "café ... publish private reports",
+            "At café, publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "café ... publish private reports",
+            "At cafés, publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "cafe ... publish private reports",
+            "At cafe\u{0301}, publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "cafe\u{0301} ... publish private reports",
+            "At cafe\u{0301}, publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "cafe\u{0301} ... publish private reports",
+            "At cafe\u{0301}s, publish private reports."
+        ));
+        // A combining mark on a preceding letter must not create a false left boundary.
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "cafe\u{0301}not publish private reports"
+        ));
+        assert!(!quoted_in_text(
+            "not ... publish private reports",
+            "cafe\u{0301}_not publish private reports"
+        ));
+        // A component inside a ZWJ emoji grapheme cluster must not match standalone.
+        assert!(!quoted_in_text(
+            "💻 ... publish private reports",
+            "👩\u{200d}💻 publish private reports"
+        ));
+        assert!(quoted_in_text(
+            "👩\u{200d}💻 ... publish private reports",
+            "👩\u{200d}💻 publish private reports"
+        ));
+        // Keycap emoji list markers act as separators while plain digits stay word chars.
+        assert!(quoted_in_text(
+            "Never ... publish private reports.",
+            "1\u{fe0f}\u{20e3}Never publish private reports."
+        ));
+        assert!(!quoted_in_text(
+            "Never ... publish private reports.",
+            "1Never publish private reports."
+        ));
+        assert!(quoted_in_text(
+            "не ... публиковать приватные отчёты",
+            "Никогда не публиковать приватные отчёты."
+        ));
+        assert!(!quoted_in_text(
+            "не ... публиковать приватные отчёты",
+            "нет причин публиковать приватные отчёты."
+        ));
+        assert!(quoted_in_text(
+            "不要 ... 发布私密报告并保留审计日志",
+            "注意：不要发布私密报告并保留审计日志。"
+        ));
+        assert!(!quoted_in_text(
+            "不要 ... 发布私密报告并保留审计日志",
+            "注意：发布私密报告并保留审计日志。"
+        ));
+
+        // At least one substantial fragment (>= MIN_QUOTE_CHARS) is still required.
+        assert!(!quoted_in_text("Never ... do it", "Never do it"));
+        assert!(!quoted_in_text("...", "publish private reports"));
+        assert!(!quoted_in_text("…", "publish private reports"));
+    }
+
+    #[test]
+    fn reviewed_match_fallback_never_joins_across_hunk_boundaries() {
+        let dir = repository();
+        let root = dir.path();
+        super::super::scope::tests::sh(root, "git checkout -q -f main");
+        let mut lines: Vec<String> = (0..100).map(|i| format!("policy line {i}")).collect();
+        std::fs::write(root.join("large"), format!("{}\n", lines.join("\n"))).unwrap();
+        super::super::scope::tests::sh(root, "git add large && git commit -q -m add_large");
+        super::super::scope::tests::sh(root, "git checkout -q -b oversized-hunks");
+        lines[0] = "x".repeat(MAX_FILE_BYTES as usize + 1);
+        lines[99] = "last line changed".to_owned();
+        std::fs::write(root.join("large"), format!("{}\n", lines.join("\n"))).unwrap();
+
+        let sc = scope(root);
+        let mut sources = Sources::new(&sc);
+        let across_hunks = format!("{} {}", lines[3], lines[96]);
+        assert!(
+            sources.reviewed_match("large", &across_hunks, MIN_QUOTE_CHARS)
+                == ReviewedMatch::Unavailable
+        );
+        assert!(
+            sources.reviewed_match("large", &lines[2], MIN_QUOTE_CHARS) == ReviewedMatch::Matched
+        );
+        assert!(
+            sources.reviewed_match("large", "last line changed", MIN_QUOTE_CHARS)
+                == ReviewedMatch::Matched
+        );
+        assert!(
+            sources.reviewed_match("large", &lines[50], MIN_QUOTE_CHARS)
+                == ReviewedMatch::Unavailable
+        );
+    }
+
+    #[test]
+    fn captured_added_diff_lines_still_verify_if_edited_on_disk_during_review() {
+        let dir = repository();
+        let root = dir.path();
+        super::super::scope::tests::sh(root, "git checkout -q -f main");
+        std::fs::write(root.join("src/replace.rs"), "// Old policy line.\nfn f() {}\n").unwrap();
+        std::fs::write(root.join("src/append.rs"), "fn g() {}\n").unwrap();
+        super::super::scope::tests::sh(
+            root,
+            "git add src/replace.rs src/append.rs && git commit -q -m add_mid_review_files",
+        );
+        super::super::scope::tests::sh(root, "git checkout -q -b mid-review-edit");
+        std::fs::write(
+            root.join("src/replace.rs"),
+            "// Never skip audit logging.\n// Always publish private reports safely.\nfn f() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/append.rs"),
+            "fn g() {}\n// Added policy line seen by reviewer.\n",
+        )
+        .unwrap();
+        let sc = scope(root);
+
+        // Simulate the worktree being edited again after the diff was captured.
+        std::fs::write(root.join("src/replace.rs"), "fn f() {}\n").unwrap();
+        std::fs::write(root.join("src/append.rs"), "fn g() {}\n").unwrap();
+
+        let git = Path::new("git");
+        let mut sources = Sources::new(&sc);
+        assert!(sources.has_quote(
+            "src/replace.rs:1-2",
+            "Never ... publish private reports safely.",
+            None
+        ));
+        assert_eq!(
+            sources.verify_citation(
+                Some(git),
+                "src/replace.rs:1-2",
+                "Never ... publish private reports safely.",
+                None
+            ),
+            (true, CitationProvenance::ReviewedOnly)
+        );
+        assert!(sources.has_quote("src/append.rs:2", "Added policy line seen by reviewer.", None));
+        assert_eq!(
+            sources.verify_citation(
+                Some(git),
+                "src/append.rs:2",
+                "Added policy line seen by reviewer.",
+                None
+            ),
+            (true, CitationProvenance::ReviewedOnly)
+        );
     }
 
     #[test]

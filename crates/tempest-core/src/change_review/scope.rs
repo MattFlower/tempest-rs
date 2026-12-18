@@ -348,17 +348,115 @@ impl ChangeScope {
         blocks
     }
 
-    /// Non-removed (`Context` or `Added`) diff rows for `path`, if present.
-    pub(super) fn present_diff_text(&self, path: &str) -> Option<String> {
-        let file = self.files.iter().find(|file| file.path == path)?;
-        let rows: Vec<&str> = file
-            .rows
+    /// Whether `path` is a non-binary deleted file in this change's diff.
+    pub(super) fn is_deleted_text_file(&self, path: &str) -> bool {
+        self.files
             .iter()
-            .filter(|row| row.kind != RowKind::Removed && row.kind != RowKind::Gap)
-            .map(|row| row.text.as_str())
-            .collect();
-        (!rows.is_empty()).then(|| rows.join("\n"))
+            .any(|file| file.path == path && file.status == ChangeType::Deleted && !file.binary)
     }
+
+    /// Contiguous blocks of non-removed (`Context` or `Added`) diff rows for
+    /// `path`, split at hunk boundaries so separate hunks are never joined.
+    pub(super) fn present_diff_blocks(&self, path: &str) -> Vec<String> {
+        self.hunk_blocks(path)
+            .into_iter()
+            .filter_map(|hunk| {
+                if hunk.has_removed {
+                    hunk.reviewed_side
+                } else {
+                    (!hunk.combined.is_empty()).then_some(hunk.combined)
+                }
+            })
+            .collect()
+    }
+
+    /// Per-hunk row projections for `path`, split at hunk-header (`@@`) gaps
+    /// while skipping trailing-newline metadata markers (`\ No newline...`).
+    pub(super) fn hunk_blocks(&self, path: &str) -> Vec<DiffHunkBlocks> {
+        let Some(file) = self.files.iter().find(|file| file.path == path && !file.binary) else {
+            return Vec::new();
+        };
+        let mut hunks = Vec::new();
+        let mut combined: Vec<&str> = Vec::new();
+        let mut base: Vec<&str> = Vec::new();
+        let mut reviewed: Vec<&str> = Vec::new();
+        let mut has_removed = false;
+        let mut has_added = false;
+
+        let flush = |hunks: &mut Vec<DiffHunkBlocks>,
+                     combined: &mut Vec<&str>,
+                     base: &mut Vec<&str>,
+                     reviewed: &mut Vec<&str>,
+                     has_removed: &mut bool,
+                     has_added: &mut bool| {
+            if !combined.is_empty() {
+                hunks.push(DiffHunkBlocks {
+                    combined: combined.join("\n"),
+                    base_side: (*has_added && !base.is_empty()).then(|| base.join("\n")),
+                    reviewed_side: (*has_removed && !reviewed.is_empty())
+                        .then(|| reviewed.join("\n")),
+                    has_removed: *has_removed,
+                    has_added: *has_added,
+                });
+                combined.clear();
+                base.clear();
+                reviewed.clear();
+                *has_removed = false;
+                *has_added = false;
+            }
+        };
+
+        for row in &file.rows {
+            match row.kind {
+                RowKind::Gap if !row.text.starts_with('\\') => {
+                    flush(
+                        &mut hunks,
+                        &mut combined,
+                        &mut base,
+                        &mut reviewed,
+                        &mut has_removed,
+                        &mut has_added,
+                    );
+                }
+                RowKind::Gap => {}
+                RowKind::Context => {
+                    combined.push(row.text.as_str());
+                    base.push(row.text.as_str());
+                    reviewed.push(row.text.as_str());
+                }
+                RowKind::Removed => {
+                    has_removed = true;
+                    combined.push(row.text.as_str());
+                    base.push(row.text.as_str());
+                }
+                RowKind::Added => {
+                    has_added = true;
+                    combined.push(row.text.as_str());
+                    reviewed.push(row.text.as_str());
+                }
+            }
+        }
+        flush(
+            &mut hunks,
+            &mut combined,
+            &mut base,
+            &mut reviewed,
+            &mut has_removed,
+            &mut has_added,
+        );
+        hunks
+    }
+}
+
+/// One diff hunk projected into its combined, base-side, and reviewed-side rows.
+pub(super) struct DiffHunkBlocks {
+    pub combined: String,
+    /// `Context` + `Removed` rows when the hunk also has `Added` rows.
+    pub base_side: Option<String>,
+    /// `Context` + `Added` rows when the hunk also has `Removed` rows.
+    pub reviewed_side: Option<String>,
+    pub has_removed: bool,
+    pub has_added: bool,
 }
 
 #[cfg(test)]

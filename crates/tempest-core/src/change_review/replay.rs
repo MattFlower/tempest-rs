@@ -145,6 +145,20 @@ pub struct SavedStageRun<'a> {
     pub placed: &'a BTreeMap<String, String>,
 }
 
+/// Overall status of comparing two saved stage-eval outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComparisonStatus {
+    /// Both runs matched with recorded expectations and zero mismatches.
+    Complete,
+    /// Both runs matched internally with zero mismatches, but at least one
+    /// report lacked recorded `expected_ids` on both sides so completeness
+    /// requires validating both runs against the source reports.
+    LegacyUnverified,
+    /// Validation or alignment failed; `same`/`both` count only overlapping
+    /// keys and must not be reported as unqualified agreement.
+    Incomplete,
+}
+
 /// Result of comparing two saved stage-eval outputs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComparisonResult {
@@ -152,6 +166,52 @@ pub struct ComparisonResult {
     pub both: usize,
     pub moves: BTreeMap<(String, String), usize>,
     pub mismatches: Vec<String>,
+    /// Reports where neither run recorded `expected_ids` for non-empty
+    /// placements/batches or untagged legacy runs, so matching keys alone
+    /// cannot establish completeness without the source reports. Stage-tagged
+    /// empty runs (`runs = []`, `placed = {}`) represent empty stages and are
+    /// validated against source reports by `stage_eval`.
+    pub unverified_reports: Vec<String>,
+}
+
+impl ComparisonResult {
+    /// Whether this comparison is complete, legacy-unverified, or incomplete.
+    pub fn status(&self) -> ComparisonStatus {
+        if !self.mismatches.is_empty() {
+            ComparisonStatus::Incomplete
+        } else if !self.unverified_reports.is_empty() {
+            ComparisonStatus::LegacyUnverified
+        } else {
+            ComparisonStatus::Complete
+        }
+    }
+
+    /// True only when there are zero mismatches and no unverified legacy reports.
+    pub fn is_complete(&self) -> bool {
+        self.status() == ComparisonStatus::Complete
+    }
+
+    /// Format a summary line that avoids presenting incomplete or unverified
+    /// overlap as unqualified agreement.
+    pub fn summary(&self, label: &str) -> String {
+        match self.status() {
+            ComparisonStatus::Complete => {
+                format!("Against {label}: same place for {} of {}", self.same, self.both)
+            }
+            ComparisonStatus::LegacyUnverified => format!(
+                "Against {label}: same place for {} of {} (completeness unverified: {} legacy report(s) lack expected_ids)",
+                self.same,
+                self.both,
+                self.unverified_reports.len()
+            ),
+            ComparisonStatus::Incomplete => format!(
+                "Against {label}: MISMATCH ({} issue(s); overlapping agreement {}/{} is incomplete)",
+                self.mismatches.len(),
+                self.same,
+                self.both
+            ),
+        }
+    }
 }
 
 /// What one agent run cost, as far as the agent says. Claude's envelope
@@ -872,12 +932,281 @@ pub fn validate_harm_saved(plan: &HarmReplayPlan<'_>, saved: &SavedStageRun<'_>)
             }
         }
     }
+    let prefix = format!("{report}: ");
+    validate_failed_batch_placements(&prefix, saved, &mut mismatches);
 
     mismatches
 }
 
+fn find_duplicates(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut dup_seen = HashSet::new();
+    let mut duplicates = Vec::new();
+    for id in ids {
+        if !seen.insert(id.as_str()) && dup_seen.insert(id.as_str()) {
+            duplicates.push(id.clone());
+        }
+    }
+    duplicates
+}
+
+fn validate_sequence_against_expected(
+    prefix: &str,
+    label: &str,
+    actual: &[String],
+    expected: &[String],
+    mismatches: &mut Vec<String>,
+) {
+    let before = mismatches.len();
+    let duplicates = find_duplicates(actual);
+    if !duplicates.is_empty() {
+        mismatches.push(format!(
+            "{prefix}{label} contain duplicate finding(s): {}",
+            duplicates.join(", ")
+        ));
+    }
+    let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+    let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    let missing: Vec<&str> = expected_set.difference(&actual_set).copied().collect();
+    let extra: Vec<&str> = actual_set.difference(&expected_set).copied().collect();
+    if !missing.is_empty() {
+        mismatches.push(format!(
+            "{prefix}{label} are missing {} expected finding(s): {}",
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
+    if !extra.is_empty() {
+        mismatches.push(format!(
+            "{prefix}{label} contain {} unexpected finding(s): {}",
+            extra.len(),
+            extra.join(", ")
+        ));
+    }
+    if mismatches.len() == before && actual != expected {
+        mismatches.push(format!(
+            "{prefix}{label} order ({actual:?}) differs from expected ({expected:?})"
+        ));
+    }
+}
+
+/// Validate that check or reading batches cover `expected_ids` once, in order,
+/// using final finding ids directly as both `asked` keys and effective ids.
+/// Failed batches (`run.error.is_some()`) remain valid as long as their asked
+/// keys and effective ids cover the expected sequence.
+fn validate_direct_stage_batches(
+    prefix: &str,
+    expected_ids: &[String],
+    runs: &[BatchRun],
+    mismatches: &mut Vec<String>,
+) {
+    let mut flattened_asked = Vec::new();
+    let mut flattened_effective = Vec::new();
+    let mut effective_err = false;
+    let mut effective_differs_from_asked = false;
+
+    for (batch_idx, run) in runs.iter().enumerate() {
+        if run.asked.is_empty() {
+            mismatches.push(format!("{prefix}batch {batch_idx} asked no findings"));
+        }
+        flattened_asked.extend(run.asked.iter().cloned());
+        match run.effective_finding_ids() {
+            Ok(actual_ids) => {
+                if actual_ids != run.asked.as_slice() {
+                    effective_differs_from_asked = true;
+                    mismatches.push(format!(
+                        "{prefix}batch {batch_idx} findingIds ({actual_ids:?}) differ from asked keys ({:?})",
+                        run.asked
+                    ));
+                }
+                flattened_effective.extend(actual_ids.iter().cloned());
+            }
+            Err(error) => {
+                effective_err = true;
+                mismatches.push(format!("{prefix}batch {batch_idx}: {error}"));
+            }
+        }
+    }
+
+    validate_sequence_against_expected(
+        prefix,
+        "batch asked keys",
+        &flattened_asked,
+        expected_ids,
+        mismatches,
+    );
+    if !effective_err && effective_differs_from_asked && flattened_effective != expected_ids {
+        validate_sequence_against_expected(
+            prefix,
+            "batch effective findingIds",
+            &flattened_effective,
+            expected_ids,
+            mismatches,
+        );
+    }
+}
+
+fn uses_direct_batch_keys(stage: Option<&str>) -> bool {
+    matches!(stage, Some("check" | "reading"))
+}
+
+fn validate_failed_batch_placements(
+    prefix: &str,
+    saved: &SavedStageRun<'_>,
+    mismatches: &mut Vec<String>,
+) {
+    for (batch_idx, run) in saved.runs.iter().enumerate() {
+        if run.error.is_none() {
+            continue;
+        }
+        let Ok(effective_ids) = run.effective_finding_ids() else { continue };
+        for id in effective_ids {
+            if let Some(place) = saved.placed.get(id)
+                && place != "unanswered"
+            {
+                mismatches.push(format!(
+                    "{prefix}failed batch {batch_idx} has non-unanswered placement '{place}' for '{id}'"
+                ));
+            }
+        }
+    }
+}
+
+fn validate_side_in_comparison(
+    name: &str,
+    side: &str,
+    saved: &SavedStageRun<'_>,
+    expected_ids: Option<&[String]>,
+    direct_batch_keys: bool,
+    mismatches: &mut Vec<String>,
+) {
+    let prefix = format!("{name}: {side} ");
+    if direct_batch_keys && let Some(mode) = saved.mode {
+        mismatches
+            .push(format!("{prefix}has harm replay mode '{}' on non-harm stage", mode.as_str()));
+    }
+    validate_failed_batch_placements(&prefix, saved, mismatches);
+    if let Some(expected) = expected_ids {
+        let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+        let actual_set: BTreeSet<&str> = saved.placed.keys().map(String::as_str).collect();
+        let missing: Vec<&str> = expected_set.difference(&actual_set).copied().collect();
+        let extra: Vec<&str> = actual_set.difference(&expected_set).copied().collect();
+        if !missing.is_empty() {
+            mismatches.push(format!(
+                "{name}: {side} is missing {} expected finding(s): {}",
+                missing.len(),
+                missing.join(", ")
+            ));
+        }
+        if !extra.is_empty() {
+            mismatches.push(format!(
+                "{name}: {side} has {} unexpected finding(s): {}",
+                extra.len(),
+                extra.join(", ")
+            ));
+        }
+        if direct_batch_keys {
+            validate_direct_stage_batches(&prefix, expected, saved.runs, mismatches);
+        } else {
+            let mut flattened_asked = Vec::new();
+            let mut flattened_effective = Vec::new();
+            let mut effective_err = false;
+            for (batch_idx, run) in saved.runs.iter().enumerate() {
+                if run.asked.is_empty() {
+                    mismatches.push(format!("{prefix}batch {batch_idx} asked no findings"));
+                }
+                flattened_asked.extend(run.asked.iter().cloned());
+                match run.effective_finding_ids() {
+                    Ok(actual_ids) => flattened_effective.extend(actual_ids.iter().cloned()),
+                    Err(error) => {
+                        effective_err = true;
+                        mismatches.push(format!("{prefix}batch {batch_idx}: {error}"));
+                    }
+                }
+            }
+            let asked_duplicates = find_duplicates(&flattened_asked);
+            if !asked_duplicates.is_empty() {
+                mismatches.push(format!(
+                    "{prefix}batch asked keys contain duplicate finding(s): {}",
+                    asked_duplicates.join(", ")
+                ));
+            }
+            if !effective_err {
+                validate_sequence_against_expected(
+                    &prefix,
+                    "batch effective findingIds",
+                    &flattened_effective,
+                    expected,
+                    mismatches,
+                );
+            }
+        }
+        return;
+    }
+
+    // Neither side recorded expected_ids (for example legacy runs). Still verify
+    // internal consistency between each side's batches and its placed map.
+    let mut flattened_asked = Vec::new();
+    let mut flattened_effective = Vec::new();
+    let mut effective_err = false;
+    for (batch_idx, run) in saved.runs.iter().enumerate() {
+        if run.asked.is_empty() {
+            mismatches.push(format!("{prefix}batch {batch_idx} asked no findings"));
+        }
+        flattened_asked.extend(run.asked.iter().cloned());
+        match run.effective_finding_ids() {
+            Ok(actual_ids) => {
+                if direct_batch_keys && actual_ids != run.asked.as_slice() {
+                    mismatches.push(format!(
+                        "{prefix}batch {batch_idx} findingIds ({actual_ids:?}) differ from asked keys ({:?})",
+                        run.asked
+                    ));
+                }
+                flattened_effective.extend(actual_ids.iter().cloned());
+            }
+            Err(error) => {
+                effective_err = true;
+                mismatches.push(format!("{prefix}batch {batch_idx}: {error}"));
+            }
+        }
+    }
+    let asked_duplicates = find_duplicates(&flattened_asked);
+    if !asked_duplicates.is_empty() {
+        mismatches.push(format!(
+            "{prefix}batch asked keys contain duplicate finding(s): {}",
+            asked_duplicates.join(", ")
+        ));
+    }
+    if !effective_err {
+        let effective_duplicates = find_duplicates(&flattened_effective);
+        if !effective_duplicates.is_empty() && flattened_effective != flattened_asked {
+            mismatches.push(format!(
+                "{prefix}batch effective findingIds contain duplicate finding(s): {}",
+                effective_duplicates.join(", ")
+            ));
+        }
+        let batch_set: BTreeSet<&str> = flattened_effective.iter().map(String::as_str).collect();
+        let placed_set: BTreeSet<&str> = saved.placed.keys().map(String::as_str).collect();
+        let placed_only: Vec<&str> = placed_set.difference(&batch_set).copied().collect();
+        let batch_only: Vec<&str> = batch_set.difference(&placed_set).copied().collect();
+        if !placed_only.is_empty() {
+            mismatches.push(format!(
+                "{prefix}placed finding(s) never asked in batches: {}",
+                placed_only.join(", ")
+            ));
+        }
+        if !batch_only.is_empty() {
+            mismatches.push(format!(
+                "{prefix}batch finding(s) missing from placed: {}",
+                batch_only.join(", ")
+            ));
+        }
+    }
+}
+
 /// Validate that a saved non-harm stage run covers the exact expected finding
-/// ids without silent omissions or extras.
+/// ids in both placements and flattened batch keys/effective ids, in order and
+/// without omissions, extras, duplicates or reordering.
 pub fn validate_stage_placed(
     expected_stage: &str,
     expected_ids: &[String],
@@ -893,6 +1222,12 @@ pub fn validate_stage_placed(
         && stage != expected_stage
     {
         mismatches.push(format!("{report}: saved stage is '{stage}', expected '{expected_stage}'"));
+    }
+    if let Some(mode) = saved.mode {
+        mismatches.push(format!(
+            "{report}: saved replay mode '{}' is not valid for stage '{expected_stage}'",
+            mode.as_str()
+        ));
     }
     if !saved.expected_ids.is_empty() && saved.expected_ids != expected_ids {
         mismatches.push(format!(
@@ -918,17 +1253,16 @@ pub fn validate_stage_placed(
             extra.join(", ")
         ));
     }
-    for (batch_idx, run) in saved.runs.iter().enumerate() {
-        if let Err(error) = run.effective_finding_ids() {
-            mismatches.push(format!("{report}: batch {batch_idx}: {error}"));
-        }
-    }
+    let prefix = format!("{report}: ");
+    validate_direct_stage_batches(&prefix, expected_ids, saved.runs, &mut mismatches);
+    validate_failed_batch_placements(&prefix, saved, &mut mismatches);
     mismatches
 }
 
-/// Compare two saved stage-eval runs, checking report sets, stages, replay
-/// modes, finding sets and batch structure so incomplete comparisons are never
-/// scored silently.
+/// Compare two saved stage-eval runs, checking report sets, saved mismatches,
+/// stages, replay modes, expected id sets, finding sets and batch structure so
+/// incomplete or corrupt comparisons are never scored silently as unqualified
+/// agreement.
 pub fn compare_stage_runs(
     here: &BTreeMap<String, SavedStageRun<'_>>,
     there: &BTreeMap<String, SavedStageRun<'_>>,
@@ -954,13 +1288,30 @@ pub fn compare_stage_runs(
     }
 
     for (name, run) in here {
+        for issue in run.mismatches {
+            result.mismatches.push(format!("{name}: this run has saved mismatch: {issue}"));
+        }
+    }
+    for (name, other) in there {
+        for issue in other.mismatches {
+            result.mismatches.push(format!("{name}: other run has saved mismatch: {issue}"));
+        }
+    }
+
+    for (name, run) in here {
         let Some(other) = there.get(name) else { continue };
         if let (Some(a), Some(b)) = (run.stage, other.stage)
             && a != b
         {
             result.mismatches.push(format!("{name}: stage mismatch ('{a}' here vs '{b}' there)"));
         }
-        if run.mode != other.mode {
+        let modes_compatible = match (run.mode, other.mode) {
+            (a, b) if a == b => true,
+            (Some(HarmReplayMode::Reconstructed), None)
+            | (None, Some(HarmReplayMode::Reconstructed)) => true,
+            _ => false,
+        };
+        if !modes_compatible {
             let fmt =
                 |mode: Option<HarmReplayMode>| mode.map_or("unspecified", HarmReplayMode::as_str);
             result.mismatches.push(format!(
@@ -969,6 +1320,52 @@ pub fn compare_stage_runs(
                 fmt(other.mode)
             ));
         }
+
+        if !run.expected_ids.is_empty()
+            && !other.expected_ids.is_empty()
+            && run.expected_ids != other.expected_ids
+        {
+            result.mismatches.push(format!(
+                "{name}: expected_ids mismatch ({:?} here vs {:?} there)",
+                run.expected_ids, other.expected_ids
+            ));
+        }
+
+        let here_expected = (!run.expected_ids.is_empty())
+            .then_some(run.expected_ids)
+            .or_else(|| (!other.expected_ids.is_empty()).then_some(other.expected_ids));
+        let there_expected = (!other.expected_ids.is_empty())
+            .then_some(other.expected_ids)
+            .or_else(|| (!run.expected_ids.is_empty()).then_some(run.expected_ids));
+
+        if here_expected.is_none()
+            && ((run.stage.is_none() && other.stage.is_none())
+                || !run.placed.is_empty()
+                || !other.placed.is_empty()
+                || !run.runs.is_empty()
+                || !other.runs.is_empty())
+        {
+            result.unverified_reports.push(name.clone());
+        }
+
+        let here_direct = uses_direct_batch_keys(run.stage.or(other.stage));
+        let there_direct = uses_direct_batch_keys(other.stage.or(run.stage));
+        validate_side_in_comparison(
+            name,
+            "this run",
+            run,
+            here_expected,
+            here_direct,
+            &mut result.mismatches,
+        );
+        validate_side_in_comparison(
+            name,
+            "other run",
+            other,
+            there_expected,
+            there_direct,
+            &mut result.mismatches,
+        );
 
         let a_ids: BTreeSet<&str> = run.placed.keys().map(String::as_str).collect();
         let b_ids: BTreeSet<&str> = other.placed.keys().map(String::as_str).collect();
@@ -1005,21 +1402,14 @@ pub fn compare_stage_runs(
                         a_batch.asked, b_batch.asked
                     ));
                 }
-                match (a_batch.effective_finding_ids(), b_batch.effective_finding_ids()) {
-                    (Ok(a_fids), Ok(b_fids)) => {
-                        if a_fids != b_fids {
-                            result.mismatches.push(format!(
-                                "{name}: batch {batch_idx} findingIds differ ({:?} here vs {:?} there)",
-                                a_fids, b_fids
-                            ));
-                        }
-                    }
-                    (Err(err), _) => {
-                        result.mismatches.push(format!("{name}: batch {batch_idx} here: {err}"))
-                    }
-                    (_, Err(err)) => {
-                        result.mismatches.push(format!("{name}: batch {batch_idx} there: {err}"))
-                    }
+                if let (Ok(a_fids), Ok(b_fids)) =
+                    (a_batch.effective_finding_ids(), b_batch.effective_finding_ids())
+                    && a_fids != b_fids
+                {
+                    result.mismatches.push(format!(
+                        "{name}: batch {batch_idx} findingIds differ ({:?} here vs {:?} there)",
+                        a_fids, b_fids
+                    ));
                 }
             }
         }
@@ -1775,7 +2165,650 @@ mod tests {
         let aligned =
             compare_stage_runs(&BTreeMap::from([("case-1.1".to_owned(), repeat_view)]), &here);
         assert!(aligned.mismatches.is_empty(), "unexpected mismatches: {:?}", aligned.mismatches);
+        assert_eq!(aligned.status(), ComparisonStatus::Complete);
+        assert!(aligned.is_complete());
         assert_eq!((aligned.same, aligned.both), (2, 3));
         assert_eq!(aligned.moves.get(&("limited".to_owned(), "serious".to_owned())), Some(&1));
+    }
+
+    #[test]
+    fn validate_stage_placed_enforces_check_and_reading_batch_coverage_order_and_keys() {
+        let one_expected = vec!["F1".to_owned()];
+        let two_expected = vec!["F1".to_owned(), "F2".to_owned()];
+        let three_expected = vec!["F1".to_owned(), "F2".to_owned(), "F3".to_owned()];
+        let placed_one = BTreeMap::from([("F1".to_owned(), "fix".to_owned())]);
+        let placed_two = BTreeMap::from([
+            ("F1".to_owned(), "fix".to_owned()),
+            ("F2".to_owned(), "ask".to_owned()),
+        ]);
+        let placed_three_reading = BTreeMap::from([
+            ("F1".to_owned(), "one".to_owned()),
+            ("F2".to_owned(), "open".to_owned()),
+            ("F3".to_owned(), "unanswered".to_owned()),
+        ]);
+
+        // Valid multi-batch reading run, including a model-omitted unanswered item.
+        let valid_multi_runs = vec![
+            BatchRun { asked: vec!["F1".into(), "F2".into()], ..Default::default() },
+            BatchRun {
+                asked: vec!["F3".into()],
+                finding_ids: vec!["F3".into()], // redundant identical mapping is valid
+                ..Default::default()
+            },
+        ];
+        let valid_multi = SavedStageRun {
+            report: "alpha.1",
+            stage: Some("reading"),
+            mode: None,
+            expected_ids: &three_expected,
+            mismatches: &[],
+            runs: &valid_multi_runs,
+            placed: &placed_three_reading,
+        };
+        assert!(
+            validate_stage_placed("reading", &three_expected, &valid_multi).is_empty(),
+            "valid multi-batch reading run should pass"
+        );
+
+        // Valid legacy run with absent optional fields (`stage: None`, `expected_ids: []`).
+        let legacy_runs =
+            vec![BatchRun { asked: vec!["F1".into(), "F2".into()], ..Default::default() }];
+        let legacy_view = SavedStageRun {
+            report: "legacy.1",
+            stage: None,
+            mode: None,
+            expected_ids: &[],
+            mismatches: &[],
+            runs: &legacy_runs,
+            placed: &placed_two,
+        };
+        assert!(
+            validate_stage_placed("check", &two_expected, &legacy_view).is_empty(),
+            "valid legacy check run without optional fields should pass"
+        );
+
+        // Valid empty stage (0 expected findings, 0 batches, empty placed).
+        let empty_placed = BTreeMap::new();
+        let empty_view = SavedStageRun {
+            report: "empty.1",
+            stage: Some("reading"),
+            mode: None,
+            expected_ids: &[],
+            mismatches: &[],
+            runs: &[],
+            placed: &empty_placed,
+        };
+        assert!(validate_stage_placed("reading", &[], &empty_view).is_empty());
+
+        // Failed batch with expected asked keys and unanswered placements is valid,
+        // while an unanswered item that was never asked in any batch is rejected.
+        let failed_runs = vec![BatchRun {
+            asked: vec!["F1".into(), "F2".into()],
+            error: Some("timed out".into()),
+            ..Default::default()
+        }];
+        let unanswered_two = BTreeMap::from([
+            ("F1".to_owned(), "unanswered".to_owned()),
+            ("F2".to_owned(), "unanswered".to_owned()),
+        ]);
+        let failed_batch_view = SavedStageRun {
+            report: "failed-batch.1",
+            stage: Some("check"),
+            mode: None,
+            expected_ids: &two_expected,
+            mismatches: &[],
+            runs: &failed_runs,
+            placed: &unanswered_two,
+        };
+        assert!(
+            validate_stage_placed("check", &two_expected, &failed_batch_view).is_empty(),
+            "failed batch that still asked expected IDs must be preserved as valid"
+        );
+
+        let never_asked_runs = vec![BatchRun { asked: vec!["F1".into()], ..Default::default() }];
+        let never_asked_view = SavedStageRun {
+            report: "never-asked.1",
+            runs: &never_asked_runs,
+            ..failed_batch_view.clone()
+        };
+        let never_asked_errs = validate_stage_placed("check", &two_expected, &never_asked_view);
+        assert!(
+            never_asked_errs
+                .iter()
+                .any(|e| e.contains("batch asked keys are missing 1") && e.contains("F2")),
+            "unanswered item never asked in any batch must fail: {never_asked_errs:?}"
+        );
+
+        // Wrong batch key (expecting and placing F1, batch asked F2).
+        let wrong_key_runs = vec![BatchRun { asked: vec!["F2".into()], ..Default::default() }];
+        let wrong_key = SavedStageRun {
+            report: "wrong-key.1",
+            stage: Some("check"),
+            mode: None,
+            expected_ids: &one_expected,
+            mismatches: &[],
+            runs: &wrong_key_runs,
+            placed: &placed_one,
+        };
+        let wrong_key_errs = validate_stage_placed("check", &one_expected, &wrong_key);
+        assert!(
+            wrong_key_errs.iter().any(|e| e.contains("missing 1 expected finding(s): F1")),
+            "expected missing F1 diagnostic: {wrong_key_errs:?}"
+        );
+        assert!(
+            wrong_key_errs.iter().any(|e| e.contains("unexpected finding(s): F2")),
+            "expected unexpected F2 diagnostic: {wrong_key_errs:?}"
+        );
+
+        // Duplicate ID within a batch and across batches.
+        let dup_in_batch = vec![BatchRun {
+            asked: vec!["F1".into(), "F1".into(), "F2".into()],
+            ..Default::default()
+        }];
+        let dup_errs = validate_stage_placed(
+            "check",
+            &two_expected,
+            &SavedStageRun { runs: &dup_in_batch, ..legacy_view.clone() },
+        );
+        assert!(
+            dup_errs.iter().any(|e| e.contains("duplicate finding(s): F1")),
+            "expected duplicate diagnostic: {dup_errs:?}"
+        );
+
+        let dup_across_batches = vec![
+            BatchRun { asked: vec!["F1".into()], ..Default::default() },
+            BatchRun { asked: vec!["F1".into(), "F2".into()], ..Default::default() },
+        ];
+        let dup_across_errs = validate_stage_placed(
+            "reading",
+            &two_expected,
+            &SavedStageRun {
+                stage: Some("reading"),
+                runs: &dup_across_batches,
+                ..legacy_view.clone()
+            },
+        );
+        assert!(
+            dup_across_errs.iter().any(|e| e.contains("duplicate finding(s): F1")),
+            "expected cross-batch duplicate diagnostic: {dup_across_errs:?}"
+        );
+
+        // Reordered within a batch and across batches.
+        let reordered_single =
+            vec![BatchRun { asked: vec!["F2".into(), "F1".into()], ..Default::default() }];
+        let reordered_errs = validate_stage_placed(
+            "check",
+            &two_expected,
+            &SavedStageRun { runs: &reordered_single, ..legacy_view.clone() },
+        );
+        assert!(
+            reordered_errs.iter().any(|e| e.contains("order") && e.contains("differs")),
+            "expected reorder diagnostic: {reordered_errs:?}"
+        );
+
+        let reordered_multi = vec![
+            BatchRun { asked: vec!["F2".into()], ..Default::default() },
+            BatchRun { asked: vec!["F1".into()], ..Default::default() },
+        ];
+        let reordered_multi_errs = validate_stage_placed(
+            "reading",
+            &two_expected,
+            &SavedStageRun {
+                stage: Some("reading"),
+                runs: &reordered_multi,
+                ..legacy_view.clone()
+            },
+        );
+        assert!(
+            reordered_multi_errs.iter().any(|e| e.contains("order") && e.contains("differs")),
+            "expected cross-batch reorder diagnostic: {reordered_multi_errs:?}"
+        );
+
+        // Wrong effective findingIds (both wrong mapping and masked asked key).
+        let wrong_effective = vec![BatchRun {
+            asked: vec!["F1".into()],
+            finding_ids: vec!["F2".into()],
+            ..Default::default()
+        }];
+        let wrong_eff_errs = validate_stage_placed(
+            "check",
+            &one_expected,
+            &SavedStageRun { runs: &wrong_effective, ..wrong_key.clone() },
+        );
+        assert!(
+            wrong_eff_errs.iter().any(|e| e.contains("findingIds") && e.contains("asked keys")),
+            "expected findingIds vs asked mismatch: {wrong_eff_errs:?}"
+        );
+
+        let masked_asked = vec![BatchRun {
+            asked: vec!["F9".into()],
+            finding_ids: vec!["F1".into()],
+            ..Default::default()
+        }];
+        let masked_errs = validate_stage_placed(
+            "reading",
+            &one_expected,
+            &SavedStageRun { stage: Some("reading"), runs: &masked_asked, ..wrong_key.clone() },
+        );
+        assert!(
+            masked_errs.iter().any(|e| e.contains("findingIds") && e.contains("asked keys")),
+            "expected masked asked key mismatch: {masked_errs:?}"
+        );
+        assert!(
+            masked_errs.iter().any(|e| e.contains("batch asked keys are missing 1")),
+            "expected missing asked key diagnostic: {masked_errs:?}"
+        );
+
+        // Length mismatch in findingIds and stray empty batch.
+        let bad_len = vec![BatchRun {
+            asked: vec!["F1".into()],
+            finding_ids: vec!["F1".into(), "F2".into()],
+            ..Default::default()
+        }];
+        let bad_len_errs = validate_stage_placed(
+            "check",
+            &one_expected,
+            &SavedStageRun { runs: &bad_len, ..wrong_key.clone() },
+        );
+        assert!(bad_len_errs.iter().any(|e| e.contains("does not match asked length")));
+
+        let stray_empty = vec![
+            BatchRun { asked: vec!["F1".into()], ..Default::default() },
+            BatchRun { asked: Vec::new(), ..Default::default() },
+        ];
+        let stray_errs = validate_stage_placed(
+            "check",
+            &one_expected,
+            &SavedStageRun { runs: &stray_empty, ..wrong_key },
+        );
+        assert!(stray_errs.iter().any(|e| e.contains("asked no findings")));
+    }
+
+    #[test]
+    fn validate_harm_saved_keeps_exact_reconstructed_and_failed_batch_semantics() {
+        // Exact report with pre-sort keys and a failed replay batch.
+        let exact_report = synthetic_report(
+            vec![
+                synthetic_finding("F1", Tier::Ask, Some(stated_ask_check("s1"))),
+                synthetic_finding("F2", Tier::FollowUp, Some(follow_up_check("f2"))),
+            ],
+            Some(HarmStageRecord {
+                inputs: vec![
+                    HarmInputRecord {
+                        input_key: "F9".into(),
+                        finding_id: "F1".into(),
+                        batch: 0,
+                        answered: true,
+                    },
+                    HarmInputRecord {
+                        input_key: "F10".into(),
+                        finding_id: "F2".into(),
+                        batch: 0,
+                        answered: false,
+                    },
+                ],
+                batch_size: Some(CHECK_BATCH),
+                failed_batches: Vec::new(),
+            }),
+        );
+        let exact_plan = harm_plan(&exact_report);
+        assert_eq!(exact_plan.mode, HarmReplayMode::Exact);
+
+        let failed_harm_runs = vec![BatchRun {
+            asked: vec!["F9".into(), "F10".into()],
+            finding_ids: vec!["F1".into(), "F2".into()],
+            error: Some("provider 503".into()),
+            ..Default::default()
+        }];
+        let unanswered = BTreeMap::from([
+            ("F1".to_owned(), "unanswered".to_owned()),
+            ("F2".to_owned(), "unanswered".to_owned()),
+        ]);
+        let expected = vec!["F1".to_owned(), "F2".to_owned()];
+        let exact_saved = SavedStageRun {
+            report: "harm-exact.1",
+            stage: Some("harm"),
+            mode: Some(HarmReplayMode::Exact),
+            expected_ids: &expected,
+            mismatches: &[],
+            runs: &failed_harm_runs,
+            placed: &unanswered,
+        };
+        assert!(
+            validate_harm_saved(&exact_plan, &exact_saved).is_empty(),
+            "exact harm replay with pre-sort keys and failed batch should validate cleanly"
+        );
+
+        // Reconstructed legacy harm report with legacy saved run (optional fields absent).
+        let mut legacy_report = exact_report;
+        legacy_report.harm_stage = None;
+        let legacy_plan = harm_plan(&legacy_report);
+        assert_eq!(legacy_plan.mode, HarmReplayMode::Reconstructed);
+        let legacy_harm_runs =
+            vec![BatchRun { asked: vec!["F1".into(), "F2".into()], ..Default::default() }];
+        let legacy_saved = SavedStageRun {
+            report: "harm-legacy.1",
+            stage: None,
+            mode: None,
+            expected_ids: &[],
+            mismatches: &[],
+            runs: &legacy_harm_runs,
+            placed: &unanswered,
+        };
+        assert!(
+            validate_harm_saved(&legacy_plan, &legacy_saved).is_empty(),
+            "reconstructed legacy harm run with absent optional fields should validate cleanly"
+        );
+    }
+
+    #[test]
+    fn compare_stage_runs_surfaces_saved_mismatches_contradictions_and_shared_omissions() {
+        let f1_f2 = vec!["F1".to_owned(), "F2".to_owned()];
+        let f1_f3 = vec!["F1".to_owned(), "F3".to_owned()];
+        let f2_f1 = vec!["F2".to_owned(), "F1".to_owned()];
+        let f1_only = vec!["F1".to_owned()];
+
+        // 1. Two identical partial runs expecting F1 and F2 but placing/asking only F1.
+        let partial_runs = vec![BatchRun { asked: vec!["F1".into()], ..Default::default() }];
+        let partial_placed = BTreeMap::from([("F1".to_owned(), "fix".to_owned())]);
+        let partial = SavedStageRun {
+            report: "partial.1",
+            stage: Some("check"),
+            mode: None,
+            expected_ids: &f1_f2,
+            mismatches: &[],
+            runs: &partial_runs,
+            placed: &partial_placed,
+        };
+        let identical_partial = compare_stage_runs(
+            &BTreeMap::from([("partial.1".to_owned(), partial.clone())]),
+            &BTreeMap::from([("partial.1".to_owned(), partial)]),
+        );
+        assert_eq!(identical_partial.status(), ComparisonStatus::Incomplete);
+        assert!(!identical_partial.is_complete());
+        assert_eq!((identical_partial.same, identical_partial.both), (1, 1));
+        assert!(
+            identical_partial
+                .mismatches
+                .iter()
+                .any(|m| m.contains("this run is missing 1 expected finding(s): F2")),
+            "expected shared omission on primary side: {:?}",
+            identical_partial.mismatches
+        );
+        assert!(
+            identical_partial
+                .mismatches
+                .iter()
+                .any(|m| m.contains("other run is missing 1 expected finding(s): F2")),
+            "expected shared omission on other side: {:?}",
+            identical_partial.mismatches
+        );
+        let summary = identical_partial.summary("baseline");
+        assert!(summary.contains("MISMATCH") && summary.contains("is incomplete"), "{summary}");
+
+        // 2. Complete run compared to a run with only a saved mismatch (baseline-only corruption).
+        let clean = SavedStageRun {
+            report: "clean.1",
+            stage: Some("check"),
+            mode: None,
+            expected_ids: &f1_only,
+            mismatches: &[],
+            runs: &partial_runs,
+            placed: &partial_placed,
+        };
+        let saved_err = vec!["wrong input".to_owned()];
+        let flagged = SavedStageRun { mismatches: &saved_err, ..clean.clone() };
+        let baseline_corrupt = compare_stage_runs(
+            &BTreeMap::from([("clean.1".to_owned(), clean.clone())]),
+            &BTreeMap::from([("clean.1".to_owned(), flagged)]),
+        );
+        assert_eq!(baseline_corrupt.status(), ComparisonStatus::Incomplete);
+        assert!(
+            baseline_corrupt
+                .mismatches
+                .iter()
+                .any(|m| m.contains("other run has saved mismatch: wrong input")),
+            "expected baseline saved mismatch: {:?}",
+            baseline_corrupt.mismatches
+        );
+        assert!(baseline_corrupt.summary("baseline").contains("MISMATCH"));
+
+        // 3. Contradictory expected_ids (both different set and different order).
+        let runs_12 =
+            vec![BatchRun { asked: vec!["F1".into(), "F2".into()], ..Default::default() }];
+        let runs_21 =
+            vec![BatchRun { asked: vec!["F2".into(), "F1".into()], ..Default::default() }];
+        let placed_12 = BTreeMap::from([
+            ("F1".to_owned(), "fix".to_owned()),
+            ("F2".to_owned(), "ask".to_owned()),
+        ]);
+        let run_12 = SavedStageRun {
+            report: "order.1",
+            stage: Some("check"),
+            mode: None,
+            expected_ids: &f1_f2,
+            mismatches: &[],
+            runs: &runs_12,
+            placed: &placed_12,
+        };
+        let run_21 = SavedStageRun { expected_ids: &f2_f1, runs: &runs_21, ..run_12.clone() };
+        let contradictory = compare_stage_runs(
+            &BTreeMap::from([("order.1".to_owned(), run_12.clone())]),
+            &BTreeMap::from([("order.1".to_owned(), run_21)]),
+        );
+        assert_eq!(contradictory.status(), ComparisonStatus::Incomplete);
+        assert!(
+            contradictory.mismatches.iter().any(|m| m.contains("expected_ids mismatch")),
+            "expected expected_ids contradiction: {:?}",
+            contradictory.mismatches
+        );
+
+        let runs_13 =
+            vec![BatchRun { asked: vec!["F1".into(), "F3".into()], ..Default::default() }];
+        let placed_13 = BTreeMap::from([
+            ("F1".to_owned(), "fix".to_owned()),
+            ("F3".to_owned(), "ask".to_owned()),
+        ]);
+        let run_13 = SavedStageRun {
+            expected_ids: &f1_f3,
+            runs: &runs_13,
+            placed: &placed_13,
+            ..run_12.clone()
+        };
+        let diff_set = compare_stage_runs(
+            &BTreeMap::from([("order.1".to_owned(), run_12.clone())]),
+            &BTreeMap::from([("order.1".to_owned(), run_13)]),
+        );
+        assert_eq!(diff_set.status(), ComparisonStatus::Incomplete);
+        assert!(diff_set.mismatches.iter().any(|m| m.contains("expected_ids mismatch")));
+
+        // 4. Valid legacy comparison (absent optional fields on both sides): zero mismatches,
+        //    but marked LegacyUnverified because matching keys alone cannot prove completeness.
+        let legacy_a = SavedStageRun {
+            report: "hist.1",
+            stage: None,
+            mode: None,
+            expected_ids: &[],
+            mismatches: &[],
+            runs: &runs_12,
+            placed: &placed_12,
+        };
+        let placed_12_alt = BTreeMap::from([
+            ("F1".to_owned(), "fix".to_owned()),
+            ("F2".to_owned(), "withheld".to_owned()),
+        ]);
+        let legacy_b = SavedStageRun { placed: &placed_12_alt, ..legacy_a.clone() };
+        let legacy_cmp = compare_stage_runs(
+            &BTreeMap::from([("hist.1".to_owned(), legacy_a.clone())]),
+            &BTreeMap::from([("hist.1".to_owned(), legacy_b)]),
+        );
+        assert!(legacy_cmp.mismatches.is_empty(), "{:?}", legacy_cmp.mismatches);
+        assert_eq!(legacy_cmp.status(), ComparisonStatus::LegacyUnverified);
+        assert_eq!(legacy_cmp.unverified_reports, vec!["hist.1".to_owned()]);
+        assert_eq!((legacy_cmp.same, legacy_cmp.both), (1, 2));
+        assert!(legacy_cmp.summary("legacy").contains("completeness unverified"));
+
+        // 5. Complete new run vs complete valid legacy run succeeds as Complete.
+        let mixed_valid = compare_stage_runs(
+            &BTreeMap::from([("order.1".to_owned(), run_12)]),
+            &BTreeMap::from([(
+                "order.1".to_owned(),
+                SavedStageRun { report: "order.1", ..legacy_a },
+            )]),
+        );
+        assert!(mixed_valid.mismatches.is_empty(), "{:?}", mixed_valid.mismatches);
+        assert_eq!(mixed_valid.status(), ComparisonStatus::Complete);
+        assert!(mixed_valid.is_complete());
+
+        // 6. Two identical corrupt legacy runs (placed F1, asked F2) are still rejected.
+        let corrupt_legacy_runs = vec![BatchRun { asked: vec!["F2".into()], ..Default::default() }];
+        let corrupt_legacy = SavedStageRun {
+            report: "bad-hist.1",
+            stage: None,
+            mode: None,
+            expected_ids: &[],
+            mismatches: &[],
+            runs: &corrupt_legacy_runs,
+            placed: &partial_placed,
+        };
+        let corrupt_legacy_cmp = compare_stage_runs(
+            &BTreeMap::from([("bad-hist.1".to_owned(), corrupt_legacy.clone())]),
+            &BTreeMap::from([("bad-hist.1".to_owned(), corrupt_legacy)]),
+        );
+        assert_eq!(corrupt_legacy_cmp.status(), ComparisonStatus::Incomplete);
+        assert!(
+            corrupt_legacy_cmp
+                .mismatches
+                .iter()
+                .any(|m| m.contains("placed finding(s) never asked in batches: F1")),
+            "expected corrupt legacy diagnostic: {:?}",
+            corrupt_legacy_cmp.mismatches
+        );
+
+        // 7. Two identical partial exact harm runs expecting F1 and F2 are rejected.
+        let partial_harm_runs = vec![BatchRun {
+            asked: vec!["F9".into()],
+            finding_ids: vec!["F1".into()],
+            ..Default::default()
+        }];
+        let partial_harm_placed = BTreeMap::from([("F1".to_owned(), "serious".to_owned())]);
+        let partial_harm = SavedStageRun {
+            report: "harm-partial.1",
+            stage: Some("harm"),
+            mode: Some(HarmReplayMode::Exact),
+            expected_ids: &f1_f2,
+            mismatches: &[],
+            runs: &partial_harm_runs,
+            placed: &partial_harm_placed,
+        };
+        let harm_cmp = compare_stage_runs(
+            &BTreeMap::from([("harm-partial.1".to_owned(), partial_harm.clone())]),
+            &BTreeMap::from([("harm-partial.1".to_owned(), partial_harm)]),
+        );
+        assert_eq!(harm_cmp.status(), ComparisonStatus::Incomplete);
+        assert!(
+            harm_cmp
+                .mismatches
+                .iter()
+                .any(|m| m
+                    .contains("batch effective findingIds are missing 1 expected finding(s): F2")),
+            "expected harm batch omission diagnostic: {:?}",
+            harm_cmp.mismatches
+        );
+
+        // 8. A harm replay mode on a check/reading run must not disable direct-key checks.
+        let spoofed_runs = vec![BatchRun {
+            asked: vec!["X".into()],
+            finding_ids: vec!["F1".into()],
+            ..Default::default()
+        }];
+        let spoofed_check = SavedStageRun {
+            report: "spoofed-check.1",
+            stage: Some("check"),
+            mode: Some(HarmReplayMode::Exact),
+            expected_ids: &f1_only,
+            mismatches: &[],
+            runs: &spoofed_runs,
+            placed: &partial_placed,
+        };
+        let spoofed_cmp = compare_stage_runs(
+            &BTreeMap::from([("spoofed-check.1".to_owned(), spoofed_check.clone())]),
+            &BTreeMap::from([("spoofed-check.1".to_owned(), spoofed_check.clone())]),
+        );
+        assert_eq!(spoofed_cmp.status(), ComparisonStatus::Incomplete);
+        assert!(
+            spoofed_cmp.mismatches.iter().any(|m| m.contains("harm replay mode 'exact'")),
+            "expected contradictory mode diagnostic: {:?}",
+            spoofed_cmp.mismatches
+        );
+        assert!(
+            spoofed_cmp
+                .mismatches
+                .iter()
+                .any(|m| m.contains("findingIds") && m.contains("asked keys")),
+            "expected direct-key check to stay enforced: {:?}",
+            spoofed_cmp.mismatches
+        );
+        let spoofed_direct = validate_stage_placed("check", &f1_only, &spoofed_check);
+        assert!(
+            spoofed_direct.iter().any(|m| m.contains("saved replay mode 'exact'")),
+            "expected validate_stage_placed to reject harm mode on check: {spoofed_direct:?}"
+        );
+
+        // 9. Historical harm run (mode: None) compares cleanly with a current reconstructed
+        //    harm run (mode: Some(Reconstructed)), while None vs Exact still fails.
+        let harm_runs_12 =
+            vec![BatchRun { asked: vec!["F1".into(), "F2".into()], ..Default::default() }];
+        let harm_placed_12 = BTreeMap::from([
+            ("F1".to_owned(), "serious".to_owned()),
+            ("F2".to_owned(), "limited".to_owned()),
+        ]);
+        let current_reconstructed = SavedStageRun {
+            report: "harm-recon.1",
+            stage: Some("harm"),
+            mode: Some(HarmReplayMode::Reconstructed),
+            expected_ids: &f1_f2,
+            mismatches: &[],
+            runs: &harm_runs_12,
+            placed: &harm_placed_12,
+        };
+        let legacy_harm_baseline = SavedStageRun {
+            report: "harm-recon.1",
+            stage: None,
+            mode: None,
+            expected_ids: &[],
+            mismatches: &[],
+            runs: &harm_runs_12,
+            placed: &harm_placed_12,
+        };
+        let recon_vs_legacy = compare_stage_runs(
+            &BTreeMap::from([("harm-recon.1".to_owned(), current_reconstructed)]),
+            &BTreeMap::from([("harm-recon.1".to_owned(), legacy_harm_baseline)]),
+        );
+        assert!(recon_vs_legacy.mismatches.is_empty(), "{:?}", recon_vs_legacy.mismatches);
+        assert_eq!(recon_vs_legacy.status(), ComparisonStatus::Complete);
+
+        // 10. A failed batch with a non-unanswered placement is rejected.
+        let failed_credited_runs = vec![BatchRun {
+            asked: vec!["F1".into()],
+            error: Some("timeout".into()),
+            ..Default::default()
+        }];
+        let failed_credited = SavedStageRun {
+            report: "failed-credit.1",
+            stage: Some("check"),
+            mode: None,
+            expected_ids: &f1_only,
+            mismatches: &[],
+            runs: &failed_credited_runs,
+            placed: &partial_placed, // "fix" despite batch error
+        };
+        let failed_credit_errs = validate_stage_placed("check", &f1_only, &failed_credited);
+        assert!(
+            failed_credit_errs
+                .iter()
+                .any(|m| m.contains("failed batch 0 has non-unanswered placement 'fix'")),
+            "expected failed-batch placement check: {failed_credit_errs:?}"
+        );
     }
 }

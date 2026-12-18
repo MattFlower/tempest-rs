@@ -772,6 +772,263 @@ fn set_pr_default(
     }
 }
 
+struct WatchedPrRow {
+    url: String,
+    pr_ref: String,
+    title: Option<String>,
+    worktree_path: Option<String>,
+    worktree_name: Option<String>,
+    worktree_listed: bool,
+    agent_id: Option<String>,
+    auto_fix: bool,
+    merge_when_ready: bool,
+    auto_archive: bool,
+    trouble: Option<String>,
+}
+
+fn watched_pull_requests_group(view: &WeakEntity<AppView>, app: &AppCore) -> SettingGroup {
+    let mut rows: Vec<WatchedPrRow> = app
+        .pr_watch
+        .prs
+        .iter()
+        .filter(|(_, watch)| watch.is_active())
+        .map(|(url, watch)| {
+            let pr_ref = super::pr_watch::pr_ref_label(url);
+            let title = app
+                .pr_statuses
+                .get(url)
+                .and_then(|(_, detail)| detail.as_ref())
+                .map(|detail| detail.title.clone())
+                .filter(|t| !t.trim().is_empty());
+            let worktree_path = watch.worktree_path.clone().or_else(|| app.pr_worktree_path(url));
+            let worktree_listed =
+                worktree_path.as_deref().is_some_and(|path| app.is_listed_worktree(path));
+            let worktree_name =
+                worktree_path.as_deref().and_then(|path| app.worktree_display_name(path));
+            let trouble = app.pr_work.fix_trouble.get(url).cloned();
+            WatchedPrRow {
+                url: url.clone(),
+                pr_ref,
+                title,
+                worktree_path,
+                worktree_name,
+                worktree_listed,
+                agent_id: watch.agent_id.clone(),
+                auto_fix: watch.auto_fix,
+                merge_when_ready: watch.merge_when_ready,
+                auto_archive: watch.auto_archive,
+                trouble,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.trouble.is_some().cmp(&a.trouble.is_some()).then_with(|| a.url.cmp(&b.url))
+    });
+
+    let view = view.clone();
+    SettingGroup::new()
+        .title("Watched pull requests")
+        .description(
+            "Pull requests Tempest is currently watching across all worktrees. Turn off Auto-fix or stop watching any pull request here, including ones whose worktree or agent is gone.",
+        )
+        .item(
+            SettingItem::render(move |_, _, _| {
+                if rows.is_empty() {
+                    return div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .text_color(theme::subtext())
+                        .child("No pull requests are currently being watched.")
+                        .into_any_element();
+                }
+                let mut list = div().w_full().flex().flex_col().gap_2();
+                for (ix, row) in rows.iter().enumerate() {
+                    let mut flags: Vec<&str> = Vec::new();
+                    if row.auto_fix {
+                        flags.push("Auto-fix");
+                    }
+                    if row.merge_when_ready {
+                        flags.push("Merge when ready");
+                    }
+                    if row.auto_archive {
+                        flags.push("Auto-archive");
+                    }
+                    let mut meta = flags.join(" · ");
+                    if let Some(name) = &row.worktree_name {
+                        meta.push_str(&format!(" · {name}"));
+                    } else if row.worktree_path.is_some() && !row.worktree_listed {
+                        meta.push_str(" · worktree no longer in Tempest");
+                    } else if row.auto_fix {
+                        meta.push_str(" · worktree not open in Tempest");
+                    }
+
+                    let mut header = div().flex().items_baseline().gap_1p5().min_w_0().child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(row.pr_ref.clone()),
+                    );
+                    if let Some(title) = &row.title {
+                        header = header.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::subtext())
+                                .child(title.clone()),
+                        );
+                    }
+
+                    let mut info = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(header)
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::subtext())
+                                .child(meta),
+                        );
+                    if let Some(trouble) = &row.trouble {
+                        info = info.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::red())
+                                .child(trouble.clone()),
+                        );
+                    }
+
+                    let mut controls = div().flex_none().flex().items_center().gap_1p5();
+                    if row.worktree_listed
+                        && let Some(wt) = row.worktree_path.clone()
+                    {
+                        let view = view.clone();
+                        let agent = row.agent_id.clone();
+                        let btn = div().child(
+                            Button::new(SharedString::from(format!(
+                                "watched-pr-go-worktree-{ix}"
+                            )))
+                            .outline()
+                            .xsmall()
+                            .label("Go to Worktree")
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.focus_pr_watch_target(
+                                        &wt,
+                                        agent.as_deref(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        );
+                        #[cfg(test)]
+                        let btn =
+                            btn.debug_selector(move || format!("watched-pr-go-worktree-{ix}"));
+                        controls = controls.child(btn);
+                    } else if super::pr_watch::has_pr_reference(&row.url) {
+                        let view = view.clone();
+                        let url = row.url.clone();
+                        let btn = div().child(
+                            Button::new(SharedString::from(format!("watched-pr-view-{ix}")))
+                                .outline()
+                                .xsmall()
+                                .label("View PR")
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.view_pr_changes(&url, window, cx);
+                                    });
+                                }),
+                        );
+                        #[cfg(test)]
+                        let btn = btn.debug_selector(move || format!("watched-pr-view-{ix}"));
+                        controls = controls.child(btn);
+                    }
+
+                    let has_other_options = row.merge_when_ready || row.auto_archive;
+                    if row.auto_fix {
+                        let view = view.clone();
+                        let url = row.url.clone();
+                        let button = Button::new(SharedString::from(format!(
+                            "watched-pr-autofix-off-{ix}"
+                        )))
+                        .xsmall()
+                        .label("Turn off Auto-fix")
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.core.update(cx, |core, cx| {
+                                    core.disable_pr_auto_fix(&url, cx);
+                                });
+                            });
+                        });
+                        let button = if has_other_options { button.outline() } else { button.danger() };
+                        let btn = div().child(button);
+                        #[cfg(test)]
+                        let btn =
+                            btn.debug_selector(move || format!("watched-pr-autofix-off-{ix}"));
+                        controls = controls.child(btn);
+                    }
+                    if has_other_options {
+                        let view = view.clone();
+                        let url = row.url.clone();
+                        let label = if row.auto_fix { "Stop all" } else { "Stop watching" };
+                        let btn = div().child(
+                            Button::new(SharedString::from(format!("watched-pr-stop-{ix}")))
+                                .danger()
+                                .xsmall()
+                                .label(label)
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.core.update(cx, |core, cx| {
+                                            core.stop_watching_pr(&url, cx);
+                                        });
+                                    });
+                                }),
+                        );
+                        #[cfg(test)]
+                        let btn = btn.debug_selector(move || format!("watched-pr-stop-{ix}"));
+                        controls = controls.child(btn);
+                    }
+
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if row.trouble.is_some() {
+                                theme::red()
+                            } else {
+                                theme::surface1()
+                            })
+                            .bg(theme::surface0())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(info)
+                            .child(controls),
+                    );
+                }
+                list.into_any_element()
+            })
+            .keywords([
+                "pr",
+                "pull request",
+                "auto-fix",
+                "autofix",
+                "auto-merge",
+                "auto-archive",
+                "watch",
+                "watched",
+            ]),
+        )
+}
+
 fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
     let kinds: Vec<(&str, &str)> =
         PANE_KINDS.iter().map(|(_, value, label)| (*value, *label)).collect();
@@ -1279,6 +1536,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     .description("Archive the worktree it was opened from once it is merged or closed."),
                 ),
         )
+        .group(watched_pull_requests_group(view, app))
         .group(
             SettingGroup::new()
                 .title("PR Triage")

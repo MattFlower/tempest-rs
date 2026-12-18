@@ -34,7 +34,7 @@ use tempest_history::insights::service::{
 };
 
 use super::AppView;
-use super::core::AppCore;
+use super::core::{AppCore, NoticeActionKind};
 use super::host_repos::HcRunner;
 use super::pr::gh_cwd_here;
 use crate::session_panel::{PRS_SHOWN, WatchOption};
@@ -77,8 +77,27 @@ pub(super) enum PreloadWatchOp {
         worktree: Option<String>,
         now_iso: String,
     },
+    StopWatching,
     Dismiss,
     RecordManualCheckRuns(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PendingWatchOp {
+    Pr { url: String, op: PreloadWatchOp },
+    ForgetWorktree(String),
+}
+
+fn unbind_watch_from_worktree(watch: &mut Watch, path: &str) -> bool {
+    if watch.worktree_path.as_deref() != Some(path) {
+        return false;
+    }
+    watch.auto_fix = false;
+    watch.auto_archive = false;
+    watch.agent_id = None;
+    watch.worktree_path = None;
+    watch.defaults_opted_out = true;
+    true
 }
 
 fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
@@ -103,7 +122,15 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
             }
             if *on {
                 watch.finished = false;
+            } else {
+                watch.defaults_opted_out = true;
             }
+        }
+        PreloadWatchOp::StopWatching => {
+            watch.auto_fix = false;
+            watch.merge_when_ready = false;
+            watch.auto_archive = false;
+            watch.defaults_opted_out = true;
         }
         PreloadWatchOp::Dismiss => {
             watch.dismissed = true;
@@ -135,7 +162,7 @@ pub(super) struct PrWork {
     /// Why an archive was last put off, so that it is said once.
     archive_put_off: HashMap<String, String>,
     /// What auto-fix last said it could not do, so that it is said once.
-    fix_trouble: HashMap<String, String>,
+    pub(super) fix_trouble: HashMap<String, String>,
     /// `gh` could not read these at the last ask.
     unreadable: HashSet<String>,
     /// Pull requests with a poll currently in flight, mapped to the latest
@@ -148,10 +175,10 @@ pub(super) struct PrWork {
     pub(super) loaded: bool,
     saving: bool,
     save_again: bool,
-    /// Per-option mutations and manual check-send receipts queued before
-    /// `pr-watch.json` finishes its initial load; replayed in order onto the
-    /// loaded store so untouched saved flags are preserved.
-    pub(super) pending_ops: Vec<(String, PreloadWatchOp)>,
+    /// Per-option mutations, worktree removals, and manual check-send receipts
+    /// queued before `pr-watch.json` finishes its initial load; replayed in
+    /// order onto the loaded store so untouched saved flags are preserved.
+    pub(super) pending_ops: Vec<PendingWatchOp>,
     /// Active PR URLs whose watch option was turned on before `pr-watch.json`
     /// finished loading; polled only after disk receipts have been loaded and
     /// queued options replayed.
@@ -201,11 +228,17 @@ impl PrWork {
                 *wt = new_path.to_owned();
             }
         }
-        for (_, op) in &mut self.pending_ops {
-            if let PreloadWatchOp::SetOption { worktree, .. } = op
-                && worktree.as_deref() == Some(old_path)
-            {
-                *worktree = Some(new_path.to_owned());
+        for pending in &mut self.pending_ops {
+            match pending {
+                PendingWatchOp::Pr { op: PreloadWatchOp::SetOption { worktree, .. }, .. }
+                    if worktree.as_deref() == Some(old_path) =>
+                {
+                    *worktree = Some(new_path.to_owned());
+                }
+                PendingWatchOp::ForgetWorktree(path) if path == old_path => {
+                    *path = new_path.to_owned();
+                }
+                _ => {}
             }
         }
         self.scanned_inactive_sessions.retain(|(wt, _, _)| wt != old_path);
@@ -335,6 +368,32 @@ fn lookup_review_checkout_pr(
 /// The address a pull request is kept under, however it was written.
 pub(super) fn pr_key(url: &str) -> String {
     review::canonical_pr_url(url).unwrap_or_else(|| url.to_owned())
+}
+
+/// Format a pull request key safely for display in notices and Settings.
+/// Uses `owner/repo#number` when parseable; for other URLs with a scheme,
+/// strips embedded URL credentials (`userinfo@`), query strings, and fragments
+/// so secrets in a malformed watch key are never shown verbatim while
+/// preserving scheme-less references such as `#42`.
+pub(super) fn pr_ref_label(url: &str) -> String {
+    if let Some((owner, repo, number)) = review::parse_pr_reference(url) {
+        return format!("{owner}/{repo}#{number}");
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+        let (authority, path) = match without_query.find('/') {
+            Some(ix) => (&without_query[..ix], &without_query[ix..]),
+            None => (without_query, ""),
+        };
+        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        return format!("{scheme}://{host}{path}");
+    }
+    url.to_owned()
+}
+
+/// Whether `url` parses as a GitHub pull request reference for **View PR**.
+pub(super) fn has_pr_reference(url: &str) -> bool {
+    review::parse_pr_reference(url).is_some()
 }
 
 /// Shared process-wide claim key in `AppCore::pr_checks_sending` for both
@@ -474,8 +533,15 @@ impl AppCore {
     pub(super) fn merge_loaded_pr_watch(&mut self, mut store: WatchStore, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.pr_work.pending_ops);
         let had_pending = !pending.is_empty();
-        for (url, op) in pending {
-            apply_preload_watch_op(store.entry(&url), &op);
+        for event in pending {
+            match event {
+                PendingWatchOp::Pr { url, op } => apply_preload_watch_op(store.entry(&url), &op),
+                PendingWatchOp::ForgetWorktree(path) => {
+                    for watch in store.prs.values_mut() {
+                        unbind_watch_from_worktree(watch, &path);
+                    }
+                }
+            }
         }
         self.pr_watch = store;
         self.pr_work.loaded = true;
@@ -509,8 +575,9 @@ impl AppCore {
         }
     }
 
-    /// Clear all per-worktree PR discovery state when a local worktree or SSH
-    /// host folder is forgotten or removed.
+    /// Clear ephemeral per-worktree PR discovery state (safe to call before an
+    /// archive finishes). Persisted watch bindings are only unbound once removal
+    /// succeeds via [`Self::unbind_pr_watches_for_worktree`].
     pub(super) fn forget_pr_worktree_state(&mut self, path: &str) {
         self.panel_prs.remove(path);
         self.discovered_pr_states.remove(path);
@@ -519,6 +586,87 @@ impl AppCore {
         self.pr_checkouts.remove(path);
         self.pr_details.remove(path);
         self.pr_work.forget_worktree(path);
+    }
+
+    /// Unbind persisted worktree-scoped watches (`auto_fix`, `auto_archive`)
+    /// after a local worktree or SSH host folder has actually been removed.
+    /// `merge_when_ready` is preserved because merging on GitHub does not
+    /// depend on the local worktree.
+    pub(super) fn unbind_pr_watches_for_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.pr_work.loaded {
+            self.pr_work.pending_ops.push(PendingWatchOp::ForgetWorktree(path.to_owned()));
+        }
+        let affected: Vec<String> = self
+            .pr_watch
+            .prs
+            .iter_mut()
+            .filter_map(|(url, watch)| unbind_watch_from_worktree(watch, path).then(|| url.clone()))
+            .collect();
+        if !affected.is_empty() {
+            for url in &affected {
+                self.pr_work.bump_fix_generation(url);
+                self.pr_work.auto_assigned_agent.remove(url);
+                self.pr_work.fix_trouble.remove(url);
+                self.pr_work.archive_put_off.remove(url);
+                self.clear_pr_auto_fix_notice(url);
+            }
+            self.save_pr_watch(cx);
+            cx.notify();
+        }
+    }
+
+    /// Turn off Auto-fix for `url` (using the exact `WatchStore` key so
+    /// non-canonical stored keys never mutate a sibling entry), persisting the
+    /// change and dismissing any Auto-fix trouble notice for it.
+    pub(super) fn disable_pr_auto_fix(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = WatchStore::store_key(url);
+        self.pr_work.bump_fix_generation(&url);
+        self.pr_work.auto_assigned_agent.remove(&url);
+        self.pr_work.fix_trouble.remove(&url);
+        let op = PreloadWatchOp::SetOption {
+            option: WatchOption::AutoFix,
+            on: false,
+            agent: None,
+            worktree: None,
+            now_iso: iso8601(now_ms()),
+        };
+        if !self.pr_work.loaded {
+            self.pr_work.pending_ops.push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
+        }
+        apply_preload_watch_op(self.pr_watch.entry(&url), &op);
+        self.clear_pr_auto_fix_notice(&url);
+        self.save_pr_watch(cx);
+        cx.notify();
+    }
+
+    /// Turn off all watch options (`auto_fix`, `merge_when_ready`,
+    /// `auto_archive`) for `url` (using the exact `WatchStore` key) without
+    /// hiding the pull request from the Session panel.
+    pub(super) fn stop_watching_pr(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = WatchStore::store_key(url);
+        self.pr_work.bump_fix_generation(&url);
+        self.pr_work.auto_assigned_agent.remove(&url);
+        self.pr_work.fix_trouble.remove(&url);
+        self.pr_work.archive_put_off.remove(&url);
+        self.pr_work.merge_failures.remove(&url);
+        let op = PreloadWatchOp::StopWatching;
+        if !self.pr_work.loaded {
+            self.pr_work.pending_ops.push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
+        }
+        apply_preload_watch_op(self.pr_watch.entry(&url), &op);
+        self.clear_pr_auto_fix_notice(&url);
+        self.save_pr_watch(cx);
+        cx.notify();
+    }
+
+    /// Human-readable pull request label for notices and Settings rows
+    /// (`owner/repo#123` plus the worktree display name when known).
+    pub(super) fn pr_display_label(&self, url: &str, worktree_path: Option<&str>) -> String {
+        let pr_ref = pr_ref_label(url);
+        match worktree_path.and_then(|path| self.worktree_display_name(path)) {
+            Some(name) => format!("{pr_ref} ({name})"),
+            None => pr_ref,
+        }
     }
 
     /// Migrate all per-worktree PR discovery state and persisted watch
@@ -557,6 +705,13 @@ impl AppCore {
         }
         if watch_changed {
             self.save_pr_watch(cx);
+        }
+        if let Some(action) = &mut self.notice_action
+            && let NoticeActionKind::PrAutoFix { worktree_path, .. } = &mut action.kind
+            && worktree_path.as_deref() == Some(old_path)
+        {
+            *worktree_path = Some(new_path.to_owned());
+            cx.notify();
         }
     }
 
@@ -1720,10 +1875,10 @@ impl AppCore {
             return;
         }
         if !self.pr_work.loaded {
-            self.pr_work.pending_ops.push((
-                pr_key.to_owned(),
-                PreloadWatchOp::RecordManualCheckRuns(run_keys.to_vec()),
-            ));
+            self.pr_work.pending_ops.push(PendingWatchOp::Pr {
+                url: pr_key.to_owned(),
+                op: PreloadWatchOp::RecordManualCheckRuns(run_keys.to_vec()),
+            });
             self.pr_work.save_again = true;
             return;
         }
@@ -1735,9 +1890,15 @@ impl AppCore {
     pub(super) fn effective_pr_watch(&self, pr_key: &str) -> Watch {
         let mut watch = self.pr_watch.get(pr_key);
         if !self.pr_work.loaded {
-            for (url, op) in &self.pr_work.pending_ops {
-                if url == pr_key {
-                    apply_preload_watch_op(&mut watch, op);
+            for event in &self.pr_work.pending_ops {
+                match event {
+                    PendingWatchOp::Pr { url, op } if url == pr_key => {
+                        apply_preload_watch_op(&mut watch, op);
+                    }
+                    PendingWatchOp::ForgetWorktree(path) => {
+                        unbind_watch_from_worktree(&mut watch, path);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2183,7 +2344,7 @@ impl AppCore {
     /// focused, hydrated in `self.trees`, or in the background). Prefers the
     /// worktree whose own branch/remembered PR matches `url` ahead of any
     /// transcript mention in another worktree.
-    fn pr_worktree_path(&self, url: &str) -> Option<String> {
+    pub(super) fn pr_worktree_path(&self, url: &str) -> Option<String> {
         self.pr_worktree_path_for_detail(url, None)
     }
 
@@ -2411,6 +2572,10 @@ impl AppCore {
         if watch != before {
             self.save_pr_watch(cx);
         }
+        if watch.finished || matches!(detail.state, DetailState::Merged | DetailState::Closed) {
+            self.pr_work.fix_trouble.remove(url);
+            self.clear_pr_auto_fix_notice(url);
+        }
         let mut tells = Vec::new();
         for action in actions {
             match action {
@@ -2512,13 +2677,19 @@ impl AppCore {
             entry.agent_id = Some(found);
             self.save_pr_watch(cx);
         }
+        let pr_label = self.pr_display_label(&url, resolved_worktree.as_deref());
+        let has_listed_worktree =
+            resolved_worktree.as_deref().is_some_and(|wt| self.is_listed_worktree(wt));
         let trouble = match (&resolved_agent, &self.host, &test_post) {
-            (_, None, None) => {
-                Some("Auto-fix cannot reach agents: Tempest is running without herdr-core.")
-            }
-            (None, _, _) => Some(
-                "Auto-fix has news, but no agent tab was in front when it was turned on: turn it off and on with the agent's tab in front.",
-            ),
+            (_, None, None) => Some(format!(
+                "Auto-fix for {pr_label} cannot reach agents because Tempest is running without herdr-core."
+            )),
+            (None, _, _) if has_listed_worktree => Some(format!(
+                "Auto-fix for {pr_label} has news, but no agent is running in this worktree. Start an agent there, or turn off Auto-fix."
+            )),
+            (None, _, _) => Some(format!(
+                "Auto-fix for {pr_label} has news, but its worktree is no longer open in Tempest."
+            )),
             _ => None,
         };
         if let Some(trouble) = trouble {
@@ -2526,7 +2697,7 @@ impl AppCore {
                 self.pr_checks_sending.remove(k);
             }
             self.pr_work.finish_tell(&url, generation);
-            self.fix_trouble(&url, trouble.to_owned());
+            self.fix_trouble(&url, trouble, resolved_worktree, resolved_agent, cx);
             return;
         }
         let Some(agent) = resolved_agent else {
@@ -2538,6 +2709,8 @@ impl AppCore {
         };
         let host_client = self.host.as_ref().map(|h| h.client().clone());
         let paths = self.paths.clone();
+        let target_worktree = resolved_worktree.clone();
+        let target_agent = agent.clone();
         cx.spawn(async move |this, cx| {
             let (delivered, error) = cx
                 .background_executor()
@@ -2547,7 +2720,7 @@ impl AppCore {
                         for (message, delivery) in tells {
                             match post.post(&agent, &agent, &message, true) {
                                 Ok(()) => delivered.push(delivery),
-                                Err(error) => return (delivered, Some(error)),
+                                Err(error) => return (delivered, Some((String::new(), error))),
                             }
                         }
                         return (delivered, None);
@@ -2555,7 +2728,10 @@ impl AppCore {
                     let Some(client) = host_client else {
                         return (
                             delivered,
-                            Some("Tempest is running without herdr-core.".to_owned()),
+                            Some((
+                                "no_host".to_owned(),
+                                "Tempest is running without herdr-core.".to_owned(),
+                            )),
                         );
                     };
                     let mut control = Control::new(client, paths, Caller::default());
@@ -2572,7 +2748,9 @@ impl AppCore {
                         });
                         match sent {
                             Ok(_) => delivered.push(delivery),
-                            Err(error) => return (delivered, Some(error.message)),
+                            Err(error) => {
+                                return (delivered, Some((error.code.to_owned(), error.message)));
+                            }
                         }
                     }
                     (delivered, None)
@@ -2599,12 +2777,37 @@ impl AppCore {
                     return;
                 }
                 match error {
-                    Some(error) => this.fix_trouble(
-                        &url,
-                        format!("Auto-fix could not tell the agent (it will try again): {error}"),
-                    ),
+                    Some((code, error)) => {
+                        let worktree_path = target_worktree
+                            .clone()
+                            .or_else(|| this.pr_watch.get(&url).worktree_path)
+                            .or_else(|| this.pr_worktree_path(&url));
+                        let pr_label = this.pr_display_label(&url, worktree_path.as_deref());
+                        let has_listed_worktree = worktree_path
+                            .as_deref()
+                            .is_some_and(|wt| this.is_listed_worktree(wt));
+                        let said = match code.as_str() {
+                            "agent_not_found" | "agent_not_running" => {
+                                if has_listed_worktree {
+                                    format!(
+                                        "Auto-fix for {pr_label} could not reach its agent because that agent is no longer running."
+                                    )
+                                } else {
+                                    format!(
+                                        "Auto-fix for {pr_label} could not reach its agent because its worktree or agent is no longer running."
+                                    )
+                                }
+                            }
+                            "agent_needs_input" => format!(
+                                "Auto-fix for {pr_label} is waiting because its agent is paused at a prompt."
+                            ),
+                            _ => format!("Auto-fix for {pr_label} could not tell the agent: {error}"),
+                        };
+                        this.fix_trouble(&url, said, worktree_path, Some(target_agent), cx);
+                    }
                     None => {
                         this.pr_work.fix_trouble.remove(&url);
+                        this.clear_pr_auto_fix_notice(&url);
                     }
                 }
                 cx.notify();
@@ -2614,10 +2817,21 @@ impl AppCore {
     }
 
     /// Say what auto-fix could not do, once until it changes.
-    fn fix_trouble(&mut self, url: &str, said: String) {
+    fn fix_trouble(
+        &mut self,
+        url: &str,
+        said: String,
+        worktree_path: Option<String>,
+        agent_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.pr_work.fix_trouble.get(url) != Some(&said) {
             self.pr_work.fix_trouble.insert(url.to_owned(), said.clone());
-            self.notice = Some(said);
+            self.set_notice_with_action(
+                said,
+                NoticeActionKind::PrAutoFix { url: url.to_owned(), worktree_path, agent_id },
+                cx,
+            );
         }
     }
 
@@ -2695,6 +2909,8 @@ impl AppCore {
     fn finish_pr(&mut self, url: &str, cx: &mut Context<Self>) {
         self.pr_watch.entry(url).finish();
         self.pr_work.archive_put_off.remove(url);
+        self.pr_work.fix_trouble.remove(url);
+        self.clear_pr_auto_fix_notice(url);
         self.save_pr_watch(cx);
     }
 
@@ -2849,9 +3065,8 @@ impl AppView {
             if option == WatchOption::AutoFix {
                 core.pr_work.bump_fix_generation(&url);
                 core.pr_work.auto_assigned_agent.remove(&url);
-                if on {
-                    core.pr_work.fix_trouble.remove(&url);
-                }
+                core.pr_work.fix_trouble.remove(&url);
+                core.clear_pr_auto_fix_notice(&url);
             }
             if on {
                 core.pr_work.archive_put_off.remove(&url);
@@ -2859,7 +3074,9 @@ impl AppView {
                 core.pr_work.unknown_mergeable_polls.remove(&url);
             }
             if !core.pr_work.loaded {
-                core.pr_work.pending_ops.push((url.clone(), op.clone()));
+                core.pr_work
+                    .pending_ops
+                    .push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
             }
             apply_preload_watch_op(core.pr_watch.entry(&url), &op);
             core.save_pr_watch(cx);
@@ -2878,9 +3095,14 @@ impl AppView {
         let url = pr_key(url);
         self.core.update(cx, |core, cx| {
             core.pr_work.bump_fix_generation(&url);
+            core.pr_work.auto_assigned_agent.remove(&url);
+            core.pr_work.fix_trouble.remove(&url);
+            core.clear_pr_auto_fix_notice(&url);
             let op = PreloadWatchOp::Dismiss;
             if !core.pr_work.loaded {
-                core.pr_work.pending_ops.push((url.clone(), op.clone()));
+                core.pr_work
+                    .pending_ops
+                    .push(PendingWatchOp::Pr { url: url.clone(), op: op.clone() });
             }
             apply_preload_watch_op(core.pr_watch.entry(&url), &op);
             core.save_pr_watch(cx);
@@ -2936,6 +3158,7 @@ impl AppView {
         let Some(pr) = review::parse_pr_reference(url) else {
             return;
         };
+        self.close_settings(cx);
         self.pending_review = Some(pr);
         self.set_pr_review_open(true, window, cx);
     }
@@ -5178,6 +5401,552 @@ esac
         core.update(cx, |core, cx| core.discover_branch_prs(cx));
         eventually(cx, "jj PR checkout badge cleared after moving off PR revision", |cx| {
             core.read_with(cx, |core, _| core.sidebar_open_prs(&review_ws_str).is_empty())
+        });
+    }
+
+    fn conflicting_pr(number: u64) -> review::Detail {
+        let json = serde_json::json!({
+            "number": number,
+            "title": format!("PR #{number}"),
+            "state": "OPEN",
+            "author": { "login": "me" },
+            "createdAt": "2026-12-07T10:05:00Z",
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "headRefOid": format!("{number:040x}"),
+            "baseRefName": "main",
+            "mergeable": "CONFLICTING",
+        });
+        review::parse_detail(&json.to_string(), "o", "r").unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn auto_fix_trouble_notice_names_pr_and_allows_turning_off_from_notice(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use std::sync::Arc;
+        use tempest_core::pr::watch::WatchStore;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let worktree = scratch.worktree.clone();
+        let listed_url = "https://github.com/o/r/pull/42";
+        let orphan_url = "https://github.com/o/r/pull/43";
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+
+        // 1. PR on a listed worktree with no running agent -> notice names PR and
+        //    worktree, offers Go to Worktree + View PR + Turn off Auto-fix + Dismiss.
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let watch = core.pr_watch.entry(listed_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = None;
+            core.act_on_pr(listed_url, &conflicting_pr(42), None, cx);
+        });
+        cx.run_until_parked();
+
+        let notice = core.read_with(cx, |core, _| core.notice.clone().unwrap_or_default());
+        assert!(notice.contains("o/r#42"), "expected PR ref in notice: {notice}");
+        assert!(
+            notice.contains("no agent is running"),
+            "expected missing-agent explanation: {notice}"
+        );
+        assert!(cx.debug_bounds("notice-autofix-go-worktree").is_some());
+        assert!(cx.debug_bounds("notice-autofix-view-pr").is_some());
+        assert!(cx.debug_bounds("notice-autofix-turn-off").is_some());
+        assert!(cx.debug_bounds("notice-dismiss").is_some());
+
+        // Clicking Dismiss hides the notice without changing auto_fix.
+        let dismiss = cx.debug_bounds("notice-dismiss").unwrap().center();
+        cx.simulate_click(dismiss, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(core.notice.is_none());
+            assert!(core.pr_watch.get(listed_url).auto_fix);
+            assert!(core.pr_work.fix_trouble.contains_key(listed_url));
+        });
+
+        // 2. Orphaned PR whose worktree is no longer open in Tempest -> notice names PR,
+        //    omits Go to Worktree, offers View PR + Turn off Auto-fix.
+        let missing_wt = scratch._dir.path().join("deleted-wt").to_string_lossy().into_owned();
+        core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(orphan_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(missing_wt.clone());
+            watch.agent_id = None;
+            core.act_on_pr(orphan_url, &conflicting_pr(43), None, cx);
+        });
+        cx.run_until_parked();
+
+        let notice = core.read_with(cx, |core, _| core.notice.clone().unwrap_or_default());
+        assert!(notice.contains("o/r#43"), "expected PR ref in orphan notice: {notice}");
+        assert!(
+            notice.contains("no longer open in Tempest"),
+            "expected missing-worktree explanation: {notice}"
+        );
+        assert!(cx.debug_bounds("notice-autofix-go-worktree").is_none());
+        assert!(cx.debug_bounds("notice-autofix-view-pr").is_some());
+        assert!(cx.debug_bounds("notice-autofix-turn-off").is_some());
+
+        // Clicking Turn off Auto-fix disables auto_fix, clears trouble & notice, and persists.
+        let turn_off = cx.debug_bounds("notice-autofix-turn-off").unwrap().center();
+        cx.simulate_click(turn_off, Modifiers::default());
+        eventually(cx, "auto-fix turned off and saved to pr-watch.json", |cx| {
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            !saved.get(orphan_url).auto_fix
+                && core.read_with(cx, |core, _| {
+                    !core.pr_watch.get(orphan_url).auto_fix
+                        && core.notice.is_none()
+                        && core.notice_action.is_none()
+                        && !core.pr_work.fix_trouble.contains_key(orphan_url)
+                })
+        });
+
+        // Subsequent polls do not re-trigger the notice.
+        core.update(cx, |core, cx| {
+            core.act_on_pr(orphan_url, &conflicting_pr(43), None, cx);
+        });
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| assert!(core.notice.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn auto_fix_notice_navigation_overwrite_and_resolution_clear_actions(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        use std::sync::Arc;
+        use tempest_core::worktree::Worktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let wt2_dir = scratch._dir.path().join("wt-two");
+        std::fs::create_dir_all(&wt2_dir).unwrap();
+        let wt2 = wt2_dir.to_string_lossy().into_owned();
+        let pr_url = "https://github.com/o/r/pull/44";
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "wt-two".into(),
+                name: "wt-two".into(),
+                path: wt2.clone(),
+                repo_path,
+                title: Some("Feature Two".into()),
+            });
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(wt2.clone());
+            watch.agent_id = None;
+            core.act_on_pr(pr_url, &conflicting_pr(44), None, cx);
+        });
+        cx.run_until_parked();
+
+        let notice = core.read_with(cx, |core, _| core.notice.clone().unwrap_or_default());
+        assert!(notice.contains("o/r#44 (Feature Two)"), "unexpected notice: {notice}");
+
+        // Overwriting `core.notice` with a plain string must never attach stale Auto-fix buttons.
+        core.update(cx, |core, cx| {
+            core.notice = Some("Unrelated notice".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.active_notice_action().is_none()));
+        assert!(cx.debug_bounds("notice-autofix-turn-off").is_none());
+
+        // Re-trigger trouble (clear fix_trouble first so it posts again) and click Go to Worktree.
+        core.update(cx, |core, cx| {
+            core.pr_work.fix_trouble.remove(pr_url);
+            core.act_on_pr(pr_url, &conflicting_pr(44), None, cx);
+        });
+        cx.run_until_parked();
+        let go_btn = cx.debug_bounds("notice-autofix-go-worktree").unwrap().center();
+        cx.simulate_click(go_btn, Modifiers::default());
+        eventually(cx, "Go to Worktree switched selection and dismissed notice", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.selected.as_deref() == Some(wt2.as_str()) && app.core.read(cx).notice.is_none()
+            })
+        });
+
+        // Once the PR merges, any remaining fix_trouble and notice are automatically cleared.
+        core.update(cx, |core, cx| {
+            core.pr_work.fix_trouble.remove(pr_url);
+            core.act_on_pr(pr_url, &conflicting_pr(44), None, cx);
+        });
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.notice.is_some()));
+
+        let merged = review::parse_detail(
+            &serde_json::json!({
+                "number": 44,
+                "state": "MERGED",
+                "author": { "login": "me" },
+                "createdAt": "2026-12-07T10:05:00Z",
+                "url": pr_url,
+            })
+            .to_string(),
+            "o",
+            "r",
+        )
+        .unwrap();
+        core.update(cx, |core, cx| core.act_on_pr(pr_url, &merged, None, cx));
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(core.notice.is_none(), "merged PR should clear Auto-fix notice");
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_url));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn forget_pr_worktree_state_disables_autofix_and_auto_archive_and_replays_preload(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::pr::watch::{Watch, WatchStore};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let wt = scratch._dir.path().join("ephemeral-wt").to_string_lossy().into_owned();
+        let pr_url = "https://github.com/o/r/pull/51";
+
+        // 1. Ephemeral forget (as before an archive runs) preserves persisted watches;
+        //    unbinding after removal succeeds disables auto_fix & auto_archive, marks
+        //    defaults_opted_out, clears worktree/agent bindings and trouble notice, while
+        //    preserving merge_when_ready and manual check-run receipts.
+        core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(wt.clone());
+            watch.agent_id = Some("dead-agent-51".into());
+            watch.record_manual_check_runs(&["head51\0ci".into()]);
+            core.fix_trouble(
+                pr_url,
+                "Auto-fix for o/r#51 could not reach its agent".into(),
+                Some(wt.clone()),
+                Some("dead-agent-51".into()),
+                cx,
+            );
+            core.forget_pr_worktree_state(&wt);
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_url);
+            assert!(w.auto_fix, "failed archive must not lose persisted auto_fix");
+            assert!(w.auto_archive, "failed archive must not lose persisted auto_archive");
+            assert_eq!(w.worktree_path.as_deref(), Some(wt.as_str()));
+        });
+        core.update(cx, |core, cx| core.unbind_pr_watches_for_worktree(&wt, cx));
+        eventually(cx, "forgotten worktree watch changes saved", |_cx| {
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.merge_when_ready
+                && w.worktree_path.is_none()
+                && w.defaults_opted_out
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_url);
+            assert!(!w.auto_fix);
+            assert!(!w.auto_archive);
+            assert!(w.merge_when_ready);
+            assert!(w.defaults_opted_out);
+            assert!(!w.is_receipt_only());
+            assert!(w.worktree_path.is_none());
+            assert!(w.agent_id.is_none());
+            assert!(w.manually_sent_check_runs.contains("head51\0ci"));
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_url));
+            assert!(core.notice.is_none());
+        });
+
+        // 2. Pre-load path: unbinding a worktree before pr-watch.json finishes loading
+        //    replays cleanly onto the loaded store.
+        let wt_pre = scratch._dir.path().join("preload-wt").to_string_lossy().into_owned();
+        let pr_pre = "https://github.com/o/r/pull/52";
+        core.update(cx, |core, cx| {
+            core.pr_work.loaded = false;
+            core.pr_watch = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            core.unbind_pr_watches_for_worktree(&wt_pre, cx);
+            let mut from_disk = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            from_disk.prs.insert(
+                pr_pre.into(),
+                Watch {
+                    auto_fix: true,
+                    auto_archive: true,
+                    merge_when_ready: true,
+                    worktree_path: Some(wt_pre.clone()),
+                    agent_id: Some("agent-52".into()),
+                    ..Watch::default()
+                },
+            );
+            core.merge_loaded_pr_watch(from_disk, cx);
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_pre);
+            assert!(!w.auto_fix, "pre-load unbind must disable auto_fix on loaded watch");
+            assert!(!w.auto_archive, "pre-load unbind must disable auto_archive on loaded watch");
+            assert!(w.merge_when_ready, "pre-load unbind must preserve merge_when_ready");
+            assert!(w.defaults_opted_out);
+            assert!(w.worktree_path.is_none());
+            assert!(w.agent_id.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_watched_pull_requests_lists_active_watches_and_turns_off_autofix_or_stops_watching(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let pr_trouble = "https://github.com/o/r/pull/71";
+        let pr_healthy = "https://github.com/o/r/pull/72";
+        let worktree = scratch.worktree.clone();
+        let missing_wt = scratch._dir.path().join("gone-wt").to_string_lossy().into_owned();
+
+        core.update(cx, |core, cx| {
+            let w1 = core.pr_watch.entry(pr_trouble);
+            w1.auto_fix = true;
+            w1.merge_when_ready = true;
+            w1.worktree_path = Some(missing_wt.clone());
+            core.pr_work
+                .fix_trouble
+                .insert(pr_trouble.into(), "Auto-fix for o/r#71 has no worktree.".into());
+
+            let w2 = core.pr_watch.entry(pr_healthy);
+            w2.auto_fix = true;
+            w2.worktree_path = Some(worktree.clone());
+            cx.notify();
+        });
+
+        view.update_in(cx, |app, window, cx| app.open_settings_on_page("agents", window, cx));
+        cx.run_until_parked();
+        let settings_state = view
+            .read_with(cx, |app, _| app.settings_state.clone())
+            .expect("settings state created");
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("watched", window, cx);
+        });
+        cx.run_until_parked();
+
+        // Troubled PR (#71) sorts first (index 0) and has View PR + Turn off Auto-fix + Stop all.
+        assert!(cx.debug_bounds("watched-pr-view-0").is_some());
+        assert!(cx.debug_bounds("watched-pr-autofix-off-0").is_some());
+        assert!(cx.debug_bounds("watched-pr-stop-0").is_some());
+        // Healthy PR (#72) on listed worktree is index 1 and has Go to Worktree + Turn off Auto-fix.
+        assert!(cx.debug_bounds("watched-pr-go-worktree-1").is_some());
+        assert!(cx.debug_bounds("watched-pr-autofix-off-1").is_some());
+        assert!(cx.debug_bounds("watched-pr-stop-1").is_none());
+
+        // Turn off Auto-fix on #71: keeps merge_when_ready active, clears trouble.
+        let btn = cx.debug_bounds("watched-pr-autofix-off-0").unwrap().center();
+        cx.simulate_click(btn, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            let w1 = core.pr_watch.get(pr_trouble);
+            assert!(!w1.auto_fix);
+            assert!(w1.merge_when_ready);
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_trouble));
+        });
+
+        // Now neither PR has trouble, so #71 stays at index 0 (by URL) with Stop watching.
+        assert!(cx.debug_bounds("watched-pr-autofix-off-0").is_none());
+        let stop_btn = cx.debug_bounds("watched-pr-stop-0").unwrap().center();
+        cx.simulate_click(stop_btn, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_watch.get(pr_trouble).is_active());
+        });
+
+        // #72 shifts to index 0; turning off Auto-fix leaves no active watched PRs.
+        let off_72 = cx.debug_bounds("watched-pr-autofix-off-0").unwrap().center();
+        cx.simulate_click(off_72, Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_watch.get(pr_healthy).is_active());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_fix_edge_cases_rename_opt_out_worktree_scoped_focus_exact_keys_and_redaction(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::worktree::Worktree;
+
+        // F9 / F3: Embedded URL credentials and query strings are stripped while
+        // scheme-less PR references like `#42` stay intact.
+        assert_eq!(
+            super::pr_ref_label("https://user:ghp_example123@github.com/o/r/pull/42?token=abc#x"),
+            "https://github.com/o/r/pull/42"
+        );
+        assert_eq!(super::pr_ref_label("https://github.com/o/r/pull/42"), "o/r#42");
+        assert_eq!(super::pr_ref_label("#42"), "#42");
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let wt_a = scratch._dir.path().join("wt-a").to_string_lossy().into_owned();
+        let wt_b = scratch._dir.path().join("wt-b").to_string_lossy().into_owned();
+        let wt_a_renamed = scratch._dir.path().join("wt-a-renamed").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&wt_a).unwrap();
+        std::fs::create_dir_all(&wt_b).unwrap();
+        std::fs::create_dir_all(&wt_a_renamed).unwrap();
+
+        // F2: Renaming a worktree migrates the active Auto-fix notice's worktree path.
+        let pr_rename = "https://github.com/o/r/pull/81";
+        core.update(cx, |core, cx| {
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().extend([
+                Worktree {
+                    id: "wt-a".into(),
+                    name: "wt-a".into(),
+                    path: wt_a.clone(),
+                    repo_path: repo_path.clone(),
+                    title: None,
+                },
+                Worktree {
+                    id: "wt-b".into(),
+                    name: "wt-b".into(),
+                    path: wt_b.clone(),
+                    repo_path,
+                    title: None,
+                },
+            ]);
+            core.fix_trouble(
+                pr_rename,
+                "Auto-fix for o/r#81 has news.".into(),
+                Some(wt_a.clone()),
+                None,
+                cx,
+            );
+            // Simulate worktree list updating + rename migration.
+            for list in core.worktrees.values_mut() {
+                if let Some(wt) = list.iter_mut().find(|w| w.path == wt_a) {
+                    wt.path = wt_a_renamed.clone();
+                }
+            }
+            core.rename_pr_watch_worktree(&wt_a, &wt_a_renamed, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notice-autofix-go-worktree").is_some(),
+            "Go to Worktree must remain available after worktree rename"
+        );
+
+        // F6: Go to Worktree ignores an agent_id that belongs to a different worktree.
+        core.update(cx, |core, _| {
+            core.hosted.insert(
+                "agent-in-b".into(),
+                crate::app_view::agents::Hosted {
+                    address: "tb".into(),
+                    worktree: wt_b.clone(),
+                    kind: "claude".into(),
+                    pid: None,
+                    state: None,
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: None,
+                    created_ms: 100,
+                    notify_on_complete: true,
+                },
+            );
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.focus_pr_watch_target(&wt_a_renamed, Some("agent-in-b"), window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.selected.as_deref(),
+                Some(wt_a_renamed.as_str()),
+                "must open the watch's own worktree, not another worktree holding agent_id"
+            );
+        });
+
+        // F3/F4/F7: Unbinding an auto-archive-only watch or stopping an unbound merge-only
+        // watch prevents apply_pr_defaults from re-enabling defaults later.
+        let pr_archive_only = "https://github.com/o/r/pull/82";
+        let pr_merge_only = "https://github.com/o/r/pull/83";
+        core.update(cx, |core, cx| {
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: Some(true),
+                auto_archive: Some(true),
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+            let w82 = core.pr_watch.entry(pr_archive_only);
+            w82.auto_archive = true;
+            w82.worktree_path = Some(wt_b.clone());
+            core.unbind_pr_watches_for_worktree(&wt_b, cx);
+
+            let w83 = core.pr_watch.entry(pr_merge_only);
+            w83.merge_when_ready = true;
+            core.stop_watching_pr(pr_merge_only, cx);
+
+            assert!(!core.apply_pr_defaults(
+                pr_archive_only,
+                &pr(82, "me", "2026-12-05T10:00:00Z"),
+                cx
+            ));
+            assert!(!core.apply_pr_defaults(
+                pr_merge_only,
+                &pr(83, "me", "2026-12-05T10:00:00Z"),
+                cx
+            ));
+        });
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_watch.get(pr_archive_only).is_active());
+            assert!(!core.pr_watch.get(pr_merge_only).is_active());
+            assert!(!core.pr_watch.get(pr_merge_only).dismissed);
+        });
+
+        // F8: Stopping or disabling a suffixed non-canonical stored key never touches
+        // the canonical sibling PR entry.
+        let canonical = "https://github.com/o/r/pull/84";
+        let suffixed = "https://github.com/o/r/pull/84/files";
+        core.update(cx, |core, cx| {
+            core.pr_watch.entry(canonical).auto_fix = true;
+            core.pr_watch.entry(canonical).merge_when_ready = true;
+            core.pr_watch.entry(suffixed).auto_fix = true;
+            core.pr_watch.entry(suffixed).merge_when_ready = true;
+
+            core.disable_pr_auto_fix(suffixed, cx);
+            assert!(core.pr_watch.get(canonical).auto_fix);
+            assert!(!core.pr_watch.get(suffixed).auto_fix);
+            assert!(core.pr_watch.get(suffixed).merge_when_ready);
+
+            core.stop_watching_pr(suffixed, cx);
+            assert!(core.pr_watch.get(canonical).auto_fix);
+            assert!(core.pr_watch.get(canonical).merge_when_ready);
+            assert!(!core.pr_watch.get(suffixed).is_active());
         });
     }
 }

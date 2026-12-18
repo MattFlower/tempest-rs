@@ -2606,6 +2606,7 @@ impl AppView {
             core.file_lists.remove(path);
             core.sidebar_info.remove(path);
             core.forget_pr_worktree_state(path);
+            core.unbind_pr_watches_for_worktree(path, cx);
             // Its scripts end with it.
             core.forget_run_pane(path, cx);
             core.on_worktree_forgotten_forwards(path, cx);
@@ -2841,6 +2842,7 @@ impl AppView {
                         core.file_trees.remove(path);
                         core.file_lists.remove(path);
                         core.forget_pr_worktree_state(path);
+                        core.unbind_pr_watches_for_worktree(path, cx);
                         core.forget_run_pane(path, cx);
                         if let Some(session) = &mut core.session {
                             session.forget_worktree(path);

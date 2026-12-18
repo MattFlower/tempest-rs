@@ -6726,6 +6726,7 @@ impl AppCore {
                         } else {
                             (std::collections::HashSet::new(), false)
                         };
+                        this.unbind_pr_watches_for_worktree(&worktree.path, cx);
                         this.worktrees.insert(repo_id, worktrees);
                         if this
                             .session

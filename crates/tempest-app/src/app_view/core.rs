@@ -319,6 +319,21 @@ pub(crate) fn window_options_for_saved(
 }
 
 /// Process-wide state shared by every Tempest window.
+/// Optional interactive action attached to [`AppCore::notice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NoticeActionKind {
+    /// PR Auto-fix could not reach an agent for `url`.
+    PrAutoFix { url: String, worktree_path: Option<String>, agent_id: Option<String> },
+}
+
+/// Interactive action paired with the exact notice text it belongs to, so any
+/// plain overwrite of [`AppCore::notice`] never leaves stale buttons attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NoticeAction {
+    pub(super) message: String,
+    pub(super) kind: NoticeActionKind,
+}
+
 pub(crate) struct AppCore {
     pub(super) manager: Option<Arc<Mutex<WorktreeManager>>>,
     pub(super) session: Option<SessionStateStore>,
@@ -612,6 +627,8 @@ pub(crate) struct AppCore {
     pub(super) replace_test_gate: Option<super::find::ReplaceTestGate>,
     /// Transient process-wide notice banner (shown in open windows until dismissed).
     pub(super) notice: Option<String>,
+    /// Interactive action for the current [`Self::notice`], when applicable.
+    pub(super) notice_action: Option<NoticeAction>,
     /// Open Tempest windows, in creation order.
     pub(super) windows: Vec<WindowRecord>,
     /// Detached trees for windows that have been requested via `open_new_window`
@@ -948,6 +965,7 @@ impl AppCore {
             #[cfg(test)]
             replace_test_gate: None,
             notice: None,
+            notice_action: None,
             windows: Vec::new(),
             pending_detached_trees: HashMap::new(),
             unopened_restored_windows: Vec::new(),
@@ -1895,7 +1913,78 @@ impl AppCore {
     /// Show a transient notice banner across open windows until dismissed.
     pub(super) fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
         self.notice = Some(message);
+        self.notice_action = None;
         cx.notify();
+    }
+
+    /// Show a transient notice banner with interactive controls until dismissed.
+    pub(super) fn set_notice_with_action(
+        &mut self,
+        message: String,
+        kind: NoticeActionKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice_action = Some(NoticeAction { message: message.clone(), kind });
+        self.notice = Some(message);
+        cx.notify();
+    }
+
+    /// Dismiss any active process-wide notice and its action.
+    pub(super) fn clear_notice(&mut self) {
+        self.notice = None;
+        self.notice_action = None;
+    }
+
+    /// Dismiss the current process-wide notice if it is an Auto-fix trouble
+    /// notice for `url`.
+    pub(super) fn clear_pr_auto_fix_notice(&mut self, url: &str) {
+        let key = tempest_core::pr::watch::WatchStore::store_key(url);
+        let matches = self.notice_action.as_ref().is_some_and(|action| {
+            self.notice.as_deref() == Some(action.message.as_str())
+                && matches!(
+                    &action.kind,
+                    NoticeActionKind::PrAutoFix { url: target, .. }
+                        if tempest_core::pr::watch::WatchStore::store_key(target) == key
+                )
+        });
+        if matches {
+            self.clear_notice();
+        }
+    }
+
+    /// Active action for the current [`Self::notice`], if its text still matches.
+    pub(super) fn active_notice_action(&self) -> Option<&NoticeActionKind> {
+        let current = self.notice.as_deref()?;
+        self.notice_action
+            .as_ref()
+            .filter(|action| action.message == current)
+            .map(|action| &action.kind)
+    }
+
+    /// Whether `path` currently belongs to a selectable worktree in the sidebar.
+    pub(super) fn is_listed_worktree(&self, path: &str) -> bool {
+        self.worktrees.values().flatten().any(|wt| wt.path == path)
+            || self.host_folders.find(path).is_some()
+            || self.cloud_worktrees.find(path).is_some()
+    }
+
+    /// Human-readable display name for a listed worktree path, if known.
+    pub(super) fn worktree_display_name(&self, path: &str) -> Option<String> {
+        if let Some(wt) = self.worktrees.values().flatten().find(|wt| wt.path == path) {
+            return Some(
+                wt.title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| wt.name.clone()),
+            );
+        }
+        if let Some(folder) = self.host_folders.find(path) {
+            return Some(folder.name.clone());
+        }
+        if let Some(cloud) = self.cloud_worktrees.find(path) {
+            return Some(cloud.name.clone());
+        }
+        None
     }
 
     /// Open a new Tempest window sharing this [`AppCore`]. Deferred so callers

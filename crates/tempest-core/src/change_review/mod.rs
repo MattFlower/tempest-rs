@@ -49,6 +49,7 @@ use crate::review_stats::{
 };
 pub use decide::standalone_harm_why;
 pub use page::{asked_about, round_text};
+pub use replay::{HarmInputRecord, HarmStageRecord};
 
 /// Run a single headless checker/drafting prompt with Change Review's pinned
 /// check-stage model and effort.
@@ -932,6 +933,11 @@ pub struct ReviewReport {
     /// an earlier review, and what that round did. Older reports have none.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub round: Option<Round>,
+    /// Recorded harm-ranking stage inputs (identifiers, batch membership and
+    /// answer status only; no source text), for exact offline evaluation replay.
+    /// Older reports omit it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub harm_stage: Option<HarmStageRecord>,
     /// To fix first, then to ask about, then what is withheld.
     pub findings: Vec<Finding>,
     /// What a reader should know about how far the review reached.
@@ -1576,6 +1582,9 @@ fn run_review_inner(
     let mut reading_answered_count = 0usize;
     let mut reading_batch_failures = 0usize;
     let mut harm_duration_ms = 0u64;
+    let mut harm_inputs: Vec<(String, usize)> = Vec::new();
+    let mut harm_answered_keys: HashSet<String> = HashSet::new();
+    let mut harm_failed_batches: Vec<usize> = Vec::new();
     if !asked_about.is_empty() {
         check_cancelled()?;
         let agent = checker_agent;
@@ -1817,6 +1826,11 @@ fn run_review_inner(
             .chunks(CHECK_BATCH)
             .map(|batch| batch.iter().map(|(finding, _)| finding.id.clone()).collect())
             .collect();
+        harm_inputs = to_weigh
+            .iter()
+            .enumerate()
+            .map(|(index, (finding, _))| (finding.id.clone(), index / CHECK_BATCH))
+            .collect();
         let prompts: Vec<String> =
             to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
         check_cancelled()?;
@@ -1846,24 +1860,31 @@ fn run_review_inner(
         if !prompts.is_empty() {
             harm_duration_ms = harm_started.elapsed().as_millis() as u64;
         }
-        let answered = weigh_batches.iter().zip(answers).flat_map(|(batch, answers)| {
-            answers.into_iter().flatten().map(move |answer| (batch, answer))
-        });
-        for (batch, answer) in answered {
-            let Some(finding_id) =
-                batch.iter().find(|id| id.eq_ignore_ascii_case(answer.key.trim()))
-            else {
-                continue;
-            };
-            if let Some(check) = checks.get_mut(finding_id) {
-                check.harm = answer.harm;
-                check.harm_why = decide::standalone_harm_why(&answer.because);
+        for (batch_idx, (batch, batch_result)) in weigh_batches.iter().zip(answers).enumerate() {
+            match batch_result {
+                Ok(batch_answers) => {
+                    for answer in batch_answers {
+                        let Some(finding_id) =
+                            batch.iter().find(|id| id.eq_ignore_ascii_case(answer.key.trim()))
+                        else {
+                            continue;
+                        };
+                        if let Some(check) = checks.get_mut(finding_id) {
+                            harm_answered_keys.insert(finding_id.trim().to_uppercase());
+                            check.harm = answer.harm;
+                            check.harm_why = decide::standalone_harm_why(&answer.because);
+                        }
+                    }
+                }
+                Err(_) => harm_failed_batches.push(batch_idx),
             }
         }
     }
     let asked_about_count = asked_about.len();
     let checked_count = checks.len();
-    let unchecked = decide::settle(&mut findings, checks, &decided);
+    let mut tracked_ids: Vec<Option<String>> =
+        findings.iter().map(|finding| Some(finding.id.clone())).collect();
+    let unchecked = decide::settle_tracking(&mut findings, &mut tracked_ids, checks, &decided);
     // What the earlier review found joins what this one did.
     let round = match (&earlier, owed) {
         (Some(earlier), Some(owed)) => {
@@ -1873,7 +1894,8 @@ fn run_review_inner(
             rereview::carry_architecture(&earlier.report, &mut findings);
             findings.extend(owed.asked);
             findings.extend(owed.kept);
-            decide::in_order(&mut findings);
+            tracked_ids.resize(findings.len(), None);
+            decide::in_order_tracking(&mut findings, &mut tracked_ids);
             let previous = &earlier.report.id;
             notes.push(if idle {
                 format!(
@@ -1937,6 +1959,24 @@ fn run_review_inner(
         .filter(|text| !text.is_empty())
         .map(|text| text.chars().take(prompt::MAX_REQUEST_CHARS).collect::<String>());
 
+    let pre_to_final: HashMap<String, String> = findings
+        .iter()
+        .zip(tracked_ids)
+        .filter_map(|(finding, pre_id)| Some((pre_id?, finding.id.clone())))
+        .collect();
+    let harm_stage = Some(HarmStageRecord {
+        inputs: harm_inputs
+            .into_iter()
+            .map(|(input_key, batch)| {
+                let finding_id = pre_to_final.get(&input_key).cloned().unwrap_or_default();
+                let answered = harm_answered_keys.contains(&input_key.trim().to_uppercase());
+                HarmInputRecord { input_key, finding_id, batch, answered }
+            })
+            .collect(),
+        batch_size: Some(CHECK_BATCH),
+        failed_batches: harm_failed_batches,
+    });
+
     let report = ReviewReport {
         schema_version: REPORT_SCHEMA_VERSION,
         id: review_id,
@@ -1956,6 +1996,7 @@ fn run_review_inner(
         invoked_by: invoked_by.map(str::to_owned),
         reviewed_tree,
         round: Some(round),
+        harm_stage,
         findings,
         notes,
     };

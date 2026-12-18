@@ -75,6 +75,7 @@ pub fn run(paths: &Paths, ask: &Ask) -> Result<ReviewReport, String> {
 /// more: what it says in full is for when the user has chosen.
 pub fn report_json(report: &ReviewReport, all: bool) -> Value {
     let mut shown = report.clone();
+    shown.harm_stage = None;
     for finding in &mut shown.findings {
         if let Some(check) = &mut finding.check {
             check.harm_why = change_review::standalone_harm_why(&check.harm_why);
@@ -787,6 +788,28 @@ mod tests {
 
             assert!(get_prompt(mode, "other", &Map::new()).is_err());
             assert!(get_prompt(mode, PROMPT_NAME, &args(json!({ "request": 42 }))).is_err());
+        }
+    }
+
+    #[test]
+    fn report_json_omits_internal_harm_stage_metadata() {
+        let mut rep = report("cr-harm-meta");
+        rep.harm_stage = Some(change_review::HarmStageRecord {
+            inputs: vec![change_review::HarmInputRecord {
+                input_key: "F9".to_owned(),
+                finding_id: "Maybe".to_owned(),
+                batch: 0,
+                answered: true,
+            }],
+            batch_size: Some(8),
+            failed_batches: Vec::new(),
+        });
+        for all in [false, true] {
+            let rendered = report_json(&rep, all);
+            assert!(
+                rendered["review"].get("harmStage").is_none(),
+                "report_json(all={all}) must keep visible output unchanged"
+            );
         }
     }
 }

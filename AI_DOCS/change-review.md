@@ -467,6 +467,59 @@ every run of that agent, `TEMPEST_REVIEW_{CLAUDE,CODEX}_REVIEWER_MODEL`/
 `_EFFORT` for the reviewers and the focused pass alone, and
 `TEMPEST_REVIEW_ANTIGRAVITY_MODEL` picks Antigravity's model.
 
+### Harm ranking replay
+
+Harm ranking runs after the reading stage and before `decide::settle` sorts and
+renumbers findings (`F1`, `F2`, …). Replaying `--stage harm` from a saved
+report therefore has two distinct modes (`change_review/replay.rs::harm_plan`):
+
+- **Exact replay (`exact`):** New reports record `harmStage` (`HarmStageRecord`)
+  on disk with only lightweight identifiers and flags — each weighed finding's
+  pre-sort `inputKey`, final post-sort `findingId`, 0-based `batch` index,
+  whether the original run applied an answer (`answered`), `batchSize`, and any
+  `failedBatches`. No finding prose, quotes, or source text are duplicated, and
+  `tempest-control`'s `report_json` omits `harmStage` so visible CLI/MCP/page
+  outputs stay unchanged. Replay sends the recorded pre-sort keys in their
+  original order and batch membership, maps answers back to final `findingId`s
+  (avoiding key collisions when pre-sort and final IDs overlap), and preserves
+  records of originally unanswered entries (including empty harm stages).
+- **Legacy reconstruction (`reconstructed`):** Older reports without
+  `harmStage` are reconstructed from final tier and check evidence without
+  selecting on `harm` or `harmWhy`:
+  - keeps `check.reading` (fixing the stock `before_questions` bug that reset
+    open readings to `one` and dropped open-reading Ask findings);
+  - recovers location-based Ask findings (`Tier::Ask` where `placed(check)` is
+    `Tier::Fix` because `may_be_follow_up` disagreed with the checker before
+    `settle` cleared `withheld_as`), Follow-ups (`Tier::FollowUp`), and
+    non-carried `AlreadyDecided` Follow-ups that production weighed before
+    `settle` withheld them;
+  - excludes `Tier::Fix`, other `Tier::Withheld` reasons, unchecked findings,
+    and carried non-architecture or resolved architecture findings from earlier
+    rounds;
+  - enforces production caps (`MAX_FOLLOW_UPS_CHECKED` for location-based Asks
+    and `MAX_WEIGHED = MAX_CHECKED + MAX_FOLLOW_UPS_CHECKED` total).
+- **Mismatch detection:** `harm_plan`, `validate_harm_saved`, and
+  `compare_stage_runs` validate report metadata completeness, finding-ID sets,
+  replay mode (`exact` vs `reconstructed`), stage, batch count, prompt keys, and
+  final-ID mappings. `stage_eval` prints exact vs reconstructed report counts
+  and exits non-zero on any replay or `--compare` mismatch instead of silently
+  scoring an incomplete intersection.
+- **Remaining fidelity limitations:**
+  - Older reports without `harmStage` cannot recover original pre-sort keys,
+    pre-sort `asked_about` ordering (including the interleaving of `to_check`
+    and `to_follow` or the influence of prior `Harm::Serious` sorting on
+    report order), original batch boundaries across >8 weighed findings, or
+    whether `Harm::Unrated` came from a failed/omitted answer vs an explicit
+    `unrated` reply.
+  - Because `check` and `reading` stages do not yet record `stage` input
+    manifests, `--stage check` and `--stage reading` continue to select from
+    final report findings in report order (and `to_read` does not distinguish
+    location-based Asks from `to_check` inputs on legacy reports).
+  - Exact replay reproduces the prompt keys, order, and batching sent to
+    `prompt::harm_prompt`, but still replays against the reconstructed scratch
+    worktree rather than historical model nondeterminism or original process
+    wall-clock conditions.
+
 ### Models and effort (2026-12-12)
 
 Measured on the 17 dev cases, one review each, every shown finding judged by

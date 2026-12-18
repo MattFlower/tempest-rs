@@ -866,6 +866,7 @@ fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff(
         invoked_by: None,
         reviewed_tree: None,
         round: None,
+        harm_stage: None,
         findings: Vec::new(),
         notes: Vec::new(),
     };
@@ -2011,6 +2012,7 @@ mod second_opinion_tests {
             invoked_by: None,
             reviewed_tree: None,
             round: None,
+            harm_stage: None,
             findings: Vec::new(),
             notes: Vec::new(),
         };
@@ -2529,6 +2531,7 @@ mod second_opinion_tests {
             invoked_by: None,
             reviewed_tree: tree,
             round: None,
+            harm_stage: None,
             findings: vec![Finding {
                 architecture: false,
                 id: "F1".to_owned(),
@@ -2954,4 +2957,275 @@ mod second_opinion_tests {
         assert_eq!(summary_carry.candidates[0].review_id, "cr-orig");
         assert_eq!(summary_carry.candidates[0].owner_action, Some(OwnerAction::Ticket));
     }
+}
+
+#[test]
+fn run_review_records_exact_harm_stage_and_replays_open_location_follow_up_unanswered_and_renumbered()
+ {
+    let agents = Agents::new();
+    // Claude reports:
+    // - "Fix bug" (line 20, corroborated with Codex -> pre-sort F1, stays Fix)
+    // - "Open scope bug" (line 20 -> pre-sort F2, becomes open-reading Ask)
+    // - "Stated intent bug" (line 20 -> pre-sort F3, Ask via stated intent, unanswered in harm)
+    // - "Pre-existing from diff" (line 20 -> pre-sort F4, FollowUp via cause=before)
+    // - "Out of scope bug" (line 35 -> withheld OutOfScope by rules -> may_be_follow_up ->
+    //   checked in to_follow -> checker says cause=change -> location-based Ask!)
+    // - "Tiny nit" (line 20, style -> withheld Nit, never checked)
+    let claude = review(json!([
+        finding("Fix bug", 20, "data_loss", "normal_use"),
+        finding("Open scope bug", 20, "wrong_result", "normal_use"),
+        finding("Stated intent bug", 20, "wrong_result", "normal_use"),
+        finding("Pre-existing from diff", 20, "wrong_result", "normal_use"),
+        finding("Out of scope bug", 35, "wrong_result", "normal_use"),
+        finding("Tiny nit", 20, "style", "normal_use"),
+    ]));
+    let codex = review(json!([finding("Fix bug", 20, "data_loss", "normal_use")]));
+    agents.install("claude", &claude, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    agents.install("codex", &codex, &NO_PAIRS(), 0);
+
+    // Pre-sort order from `decide::decide`:
+    //   F1: Fix bug (corroborated, Blocker)
+    //   F2: Open scope bug (Major, Fix)
+    //   F3: Stated intent bug (Major, Fix)
+    //   F4: Pre-existing from diff (Major, Fix)
+    //   F5: Out of scope bug (Major, Withheld OutOfScope -> to_follow)
+    //   F6: Tiny nit (Nit, Withheld Nit)
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "fix bug holds" },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "none", "why": "open scope holds" },
+            { "key": "F3", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request", "why": "stated intent holds" },
+            { "key": "F4", "holds": "yes", "cause": "before", "intent": "none", "why": "older issue" },
+            { "key": "F5", "holds": "yes", "cause": "change", "intent": "none", "why": "location-based ask" }
+        ] }),
+    );
+    agents.readings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "reading": "one", "why": "plain defect" },
+            { "key": "F2", "reading": "open", "quote": "Spell out the numbers.",
+              "source": "request", "other_reading": "only line 20 was requested" }
+        ] }),
+    );
+    // Harm receives F2, F3, F4, F5 in pre-sort order.
+    // - F2 (open reading) -> limited
+    // - F3 (stated intent) -> OMITTED (unanswered!)
+    // - F4 (follow-up) -> serious
+    // - F5 (location-based Ask) -> serious (causes F5 to sort FIRST under Ask, becoming final F2!)
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F2", "harm": "limited", "because": "Minor inconvenience." },
+            { "key": "F4", "harm": "serious", "because": "Corrupts persisted state." },
+            { "key": "F5", "harm": "serious", "because": "Bypasses validation on caller path." }
+        ] }),
+    );
+
+    let repo = repository();
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let report = agents.review(repo.path(), &request).unwrap();
+
+    // Confirm final renumbered tiers and IDs:
+    //   F1: Fix ("Fix bug")
+    //   F2: Ask serious ("Out of scope bug", pre-sort F5!)
+    //   F3: Ask limited ("Open scope bug", pre-sort F2!)
+    //   F4: Ask unrated ("Stated intent bug", pre-sort F3!)
+    //   F5: FollowUp serious ("Pre-existing from diff", pre-sort F4!)
+    //   F6: Withheld Nit ("Tiny nit")
+    let by_title = |title: &str| {
+        report
+            .findings
+            .iter()
+            .find(|f| f.title == title)
+            .unwrap_or_else(|| panic!("missing {title}"))
+    };
+    assert_eq!(by_title("Fix bug").id, "F1");
+    assert_eq!(by_title("Fix bug").tier, Tier::Fix);
+    assert_eq!(by_title("Out of scope bug").id, "F2");
+    assert_eq!(by_title("Out of scope bug").tier, Tier::Ask);
+    assert_eq!(by_title("Open scope bug").id, "F3");
+    assert_eq!(by_title("Open scope bug").tier, Tier::Ask);
+    assert_eq!(by_title("Stated intent bug").id, "F4");
+    assert_eq!(by_title("Stated intent bug").tier, Tier::Ask);
+    assert_eq!(by_title("Stated intent bug").check.as_ref().unwrap().harm, Harm::Unrated);
+    assert_eq!(by_title("Pre-existing from diff").id, "F5");
+    assert_eq!(by_title("Pre-existing from diff").tier, Tier::FollowUp);
+
+    // Exact recorded harmStage metadata preserves pre-sort keys, order, batch,
+    // missing answer status, and final IDs without duplicating source text.
+    let record = report.harm_stage.as_ref().expect("new report records harmStage");
+    assert_eq!(record.batch_size, Some(CHECK_BATCH));
+    assert!(record.failed_batches.is_empty());
+    assert_eq!(
+        record.inputs,
+        vec![
+            HarmInputRecord {
+                input_key: "F2".into(),
+                finding_id: "F3".into(),
+                batch: 0,
+                answered: true
+            },
+            HarmInputRecord {
+                input_key: "F3".into(),
+                finding_id: "F4".into(),
+                batch: 0,
+                answered: false
+            },
+            HarmInputRecord {
+                input_key: "F4".into(),
+                finding_id: "F5".into(),
+                batch: 0,
+                answered: true
+            },
+            HarmInputRecord {
+                input_key: "F5".into(),
+                finding_id: "F2".into(),
+                batch: 0,
+                answered: true
+            },
+        ]
+    );
+    let record_json = serde_json::to_string(record).unwrap();
+    assert!(!record_json.contains("Open scope bug"));
+    assert!(!record_json.contains("line twenty"));
+    assert!(!record_json.contains("Spell out the numbers"));
+
+    // Production Markdown page is identical with or without harm_stage metadata.
+    let mut legacy_report = report.clone();
+    legacy_report.harm_stage = None;
+    assert_eq!(page::report_markdown(&report), page::report_markdown(&legacy_report));
+
+    // Exact replay plan + offline mock replay maps pre-sort answers back to final IDs.
+    let exact_plan = replay::harm_plan(&report);
+    assert_eq!(exact_plan.mode, replay::HarmReplayMode::Exact);
+    assert!(exact_plan.mismatches.is_empty(), "{:?}", exact_plan.mismatches);
+    let scope = ChangeScope::collect(repo.path(), Path::new("git"), None).unwrap();
+    let context = AgentContext {
+        config: &agents.config,
+        resolver: &agents.resolver,
+        secrets: None,
+        runner: &ProcessRunner,
+    };
+    let runs = replay::harm_for_plan(
+        &context,
+        &scope,
+        &exact_plan,
+        ReviewAgentKind::Claude,
+        &settings::RunSettings::default(),
+    );
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].asked, vec!["F2", "F3", "F4", "F5"]);
+    assert_eq!(runs[0].finding_ids, vec!["F3", "F4", "F5", "F2"]);
+    let replayed = replay::harms(&runs);
+    assert_eq!(replayed.get("F3"), Some(&Harm::Limited));
+    assert_eq!(replayed.get("F4"), None);
+    assert_eq!(replayed.get("F5"), Some(&Harm::Serious));
+    assert_eq!(replayed.get("F2"), Some(&Harm::Serious));
+
+    // Legacy reconstruction on the same report without harmStage recovers all 4
+    // weighed findings (including open reading, unanswered Ask, location-based Ask,
+    // and Follow-up) and excludes Fix and Nit.
+    let legacy_plan = replay::harm_plan(&legacy_report);
+    assert_eq!(legacy_plan.mode, replay::HarmReplayMode::Reconstructed);
+    assert!(legacy_plan.mismatches.is_empty(), "{:?}", legacy_plan.mismatches);
+    assert_eq!(legacy_plan.finding_ids(), vec!["F2", "F3", "F4", "F5"]);
+}
+
+#[test]
+fn rereview_harm_stage_excludes_carried_findings_and_tracks_new_finding_final_id() {
+    let agents = Agents::new();
+    let repo = repository();
+
+    // Round 1: one stated-intent Ask (line 20) and one Follow-up (line 20).
+    let round1_findings = review(json!([
+        finding("Carried ask", 20, "wrong_result", "normal_use"),
+        finding("Carried follow-up", 20, "wrong_result", "normal_use"),
+    ]));
+    agents.install("claude", &round1_findings, &NO_PAIRS(), 0);
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request", "why": "round 1 ask" },
+            { "key": "F2", "holds": "yes", "cause": "before", "intent": "none", "why": "round 1 fu" }
+        ] }),
+    );
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "harm": "serious", "because": "Serious round 1 ask." },
+            { "key": "F2", "harm": "limited", "because": "Limited round 1 fu." }
+        ] }),
+    );
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let first = agents.review_again(repo.path(), &request).unwrap();
+    assert_eq!(first.harm_stage.as_ref().unwrap().inputs.len(), 2);
+
+    // Edit line 5 (keeping line 20's carried findings still_present) and add a
+    // new open-reading Ask finding on line 5 in round 2.
+    let lib = std::fs::read_to_string(repo.path().join("src/lib.rs")).unwrap();
+    std::fs::write(repo.path().join("src/lib.rs"), lib.replace("line 5\n", "line five\n")).unwrap();
+    let round2_findings = review(json!([finding("New edit ask", 5, "wrong_result", "normal_use")]));
+    agents.install("claude", &round2_findings, &NO_PAIRS(), 0);
+    agents.standings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "standing": "still_present", "why": "still there" }
+        ] }),
+    );
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+              "since_review": "edit", "why": "new edit issue" }
+        ] }),
+    );
+    agents.readings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "reading": "open", "quote": "Spell out the numbers.",
+              "source": "request", "other_reading": "line 5 is optional" }
+        ] }),
+    );
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "harm": "limited", "because": "Limited new ask." }
+        ] }),
+    );
+
+    let second = agents.review_again(repo.path(), &request).unwrap();
+    assert!(second.round.as_ref().unwrap().is_rereview());
+    // Carried serious Ask sorts ahead of the new limited Ask, so the new finding
+    // is renumbered from pre-sort F1 to final F2.
+    let new_finding = second.findings.iter().find(|f| f.title == "New edit ask").unwrap();
+    assert_eq!(new_finding.id, "F2");
+    assert!(new_finding.carried.is_none());
+
+    let record = second.harm_stage.as_ref().unwrap();
+    assert_eq!(
+        record.inputs,
+        vec![HarmInputRecord {
+            input_key: "F1".into(),
+            finding_id: "F2".into(),
+            batch: 0,
+            answered: true,
+        }]
+    );
+    let exact_plan = replay::harm_plan(&second);
+    assert_eq!(exact_plan.mode, replay::HarmReplayMode::Exact);
+    assert!(exact_plan.mismatches.is_empty(), "{:?}", exact_plan.mismatches);
+    assert_eq!(exact_plan.finding_ids(), vec!["F2"]);
+
+    // Legacy reconstruction on the same re-review report also excludes carried
+    // items and selects only the new Ask finding.
+    let mut legacy_second = second.clone();
+    legacy_second.harm_stage = None;
+    let legacy_plan = replay::harm_plan(&legacy_second);
+    assert_eq!(legacy_plan.mode, replay::HarmReplayMode::Reconstructed);
+    assert!(legacy_plan.mismatches.is_empty(), "{:?}", legacy_plan.mismatches);
+    assert_eq!(legacy_plan.finding_ids(), vec!["F2"]);
 }

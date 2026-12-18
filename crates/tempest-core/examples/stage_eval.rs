@@ -30,7 +30,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tempest_core::change_review::eval::{self, EvalCase, Labels, Truth};
-use tempest_core::change_review::replay::{self, BatchRun};
+use tempest_core::change_review::replay::{self, BatchRun, HarmReplayMode, SavedStageRun};
 use tempest_core::change_review::scope::ChangeScope;
 use tempest_core::change_review::settings::RunSettings;
 use tempest_core::change_review::{Finding, ReviewReport, Tier};
@@ -45,6 +45,14 @@ enum Stage {
 }
 
 impl Stage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Stage::Check => "check",
+            Stage::Reading => "reading",
+            Stage::Harm => "harm",
+        }
+    }
+
     /// What a finding's answer can be at this stage, as recorded.
     fn columns(self) -> &'static [&'static str] {
         match self {
@@ -55,11 +63,13 @@ impl Stage {
     }
 
     /// The findings of a saved report this stage asks about.
-    fn asked(self, findings: &[Finding]) -> Vec<&Finding> {
+    fn asked(self, report: &ReviewReport) -> Vec<&Finding> {
         match self {
-            Stage::Check => replay::checked(findings),
-            Stage::Reading => replay::to_read(findings),
-            Stage::Harm => replay::to_weigh(findings).into_iter().map(|(f, _)| f).collect(),
+            Stage::Check => replay::checked(&report.findings),
+            Stage::Reading => replay::to_read(&report.findings),
+            Stage::Harm => {
+                replay::harm_plan(report).items.into_iter().map(|item| item.finding).collect()
+            }
         }
     }
 }
@@ -185,10 +195,32 @@ fn scratch_repository(repo: &Path, case: &EvalCase, dir: &Path) -> Result<(), St
 struct Saved {
     report: String,
     case: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<HarmReplayMode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    expected_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mismatches: Vec<String>,
     runs: Vec<BatchRun>,
-    /// Finding id to its answer (for the check a tier: `fix`, `ask`,
+    /// Final finding id to its answer (for the check a tier: `fix`, `ask`,
     /// `follow_up`, `withheld`), or `unanswered`.
     placed: BTreeMap<String, String>,
+}
+
+impl Saved {
+    fn as_view(&self) -> SavedStageRun<'_> {
+        SavedStageRun {
+            report: &self.report,
+            stage: self.stage.as_deref(),
+            mode: self.mode,
+            expected_ids: &self.expected_ids,
+            mismatches: &self.mismatches,
+            runs: &self.runs,
+            placed: &self.placed,
+        }
+    }
 }
 
 fn answer_name<T: Serialize>(answer: Option<T>) -> String {
@@ -203,6 +235,15 @@ fn run_one(options: &Options, report_file: &Path, case: &EvalCase) -> Result<Sav
         serde_json::from_slice(&std::fs::read(report_file).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     let name = report_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let harm_plan = if options.stage == Stage::Harm {
+        let plan = replay::harm_plan(&report);
+        if !plan.mismatches.is_empty() {
+            return Err(format!("harm replay mismatch: {}", plan.mismatches.join("; ")));
+        }
+        Some(plan)
+    } else {
+        None
+    };
     let case_dir = options.out.join("work").join(&name);
     let _ = std::fs::remove_dir_all(&case_dir);
     let dir = case_dir.join("repo");
@@ -217,9 +258,10 @@ fn run_one(options: &Options, report_file: &Path, case: &EvalCase) -> Result<Sav
         runner: &ProcessRunner,
     };
     let (agent, settings) = (options.agent, &options.settings);
-    let (runs, placed) = match options.stage {
+    let (mode, expected_ids, runs, placed) = match options.stage {
         Stage::Check => {
             let findings = replay::checked(&report.findings);
+            let expected_ids = findings.iter().map(|finding| finding.id.clone()).collect();
             let runs = replay::check(&context, &scope, request, &findings, agent, settings);
             let answers = replay::answers(&runs, &scope, request);
             let placed = findings
@@ -231,50 +273,74 @@ fn run_one(options: &Options, report_file: &Path, case: &EvalCase) -> Result<Sav
                     (finding.id.clone(), answer_name(tier))
                 })
                 .collect();
-            (runs, placed)
+            (None, expected_ids, runs, placed)
         }
         Stage::Reading => {
             let findings = replay::to_read(&report.findings);
+            let expected_ids = findings.iter().map(|finding| finding.id.clone()).collect();
             let runs = replay::reading(&context, &scope, request, &findings, agent, settings);
             let answers = replay::readings(&runs);
             let placed = findings
                 .iter()
                 .map(|finding| (finding.id.clone(), answer_name(answers.get(&finding.id))))
                 .collect();
-            (runs, placed)
+            (None, expected_ids, runs, placed)
         }
         Stage::Harm => {
-            let findings = replay::to_weigh(&report.findings);
-            let runs = replay::harm(&context, &scope, &findings, agent, settings);
+            let plan = harm_plan.as_ref().expect("harm plan built above");
+            let runs = replay::harm_for_plan(&context, &scope, plan, agent, settings);
             let answers = replay::harms(&runs);
-            let placed = findings
+            let placed = plan
+                .items
                 .iter()
-                .map(|(finding, _)| (finding.id.clone(), answer_name(answers.get(&finding.id))))
+                .map(|item| (item.finding_id.clone(), answer_name(answers.get(&item.finding_id))))
                 .collect();
-            (runs, placed)
+            (Some(plan.mode), plan.finding_ids(), runs, placed)
         }
     };
     let _ = std::fs::remove_dir_all(&case_dir);
-    Ok(Saved { report: name, case: case.id.clone(), runs, placed })
+    Ok(Saved {
+        report: name,
+        case: case.id.clone(),
+        stage: Some(options.stage.as_str().to_owned()),
+        mode,
+        expected_ids,
+        mismatches: Vec::new(),
+        runs,
+        placed,
+    })
 }
 
 fn saved_path(out: &Path, report: &str) -> PathBuf {
     out.join("runs").join(format!("{report}.json"))
 }
 
-fn load_saved(out: &Path) -> BTreeMap<String, Saved> {
-    let Ok(entries) = std::fs::read_dir(out.join("runs")) else { return BTreeMap::new() };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            serde_json::from_slice::<Saved>(&std::fs::read(entry.path()).ok()?).ok()
-        })
-        .map(|saved| (saved.report.clone(), saved))
-        .collect()
+fn load_saved(out: &Path) -> (BTreeMap<String, Saved>, Vec<String>) {
+    let mut loaded = BTreeMap::new();
+    let mut errors = Vec::new();
+    let Ok(entries) = std::fs::read_dir(out.join("runs")) else { return (loaded, errors) };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(saved) => {
+                loaded.insert(saved.report.clone(), saved);
+            }
+            Err(error) => {
+                errors.push(format!("{}: could not read saved run: {error}", path.display()));
+            }
+        }
+    }
+    (loaded, errors)
 }
 
-fn grade(options: &Options, cases: &BTreeMap<String, EvalCase>, labels: &Labels) {
-    let saved = load_saved(&options.out);
+fn grade(options: &Options, cases: &BTreeMap<String, EvalCase>, labels: &Labels) -> usize {
+    let (saved, mut mismatches) = load_saved(&options.out);
     // Truth by place, as counts.
     let places = options.stage.columns();
     let mut table: BTreeMap<(Truth, &str), usize> = BTreeMap::new();
@@ -282,14 +348,45 @@ fn grade(options: &Options, cases: &BTreeMap<String, EvalCase>, labels: &Labels)
     let (mut usd, mut priced, mut batches, mut failed, mut ms) =
         (0.0, 0usize, 0usize, 0usize, 0u64);
     let (mut output_tokens, mut models) = (0u64, std::collections::BTreeSet::new());
+    let (mut exact_reports, mut reconstructed_reports) = (0usize, 0usize);
     for (name, run) in &saved {
-        let Some(case) = cases.get(&run.case) else { continue };
-        let Ok(bytes) = std::fs::read(options.reports.join(format!("{name}.json"))) else {
+        let Some(case) = cases.get(&run.case) else {
+            mismatches.push(format!("{name}: case '{}' missing from --cases", run.case));
             continue;
         };
-        let Ok(report) = serde_json::from_slice::<ReviewReport>(&bytes) else { continue };
+        let bytes = match std::fs::read(options.reports.join(format!("{name}.json"))) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                mismatches.push(format!("{name}: report missing from --reports ({error})"));
+                continue;
+            }
+        };
+        let report: ReviewReport = match serde_json::from_slice(&bytes) {
+            Ok(report) => report,
+            Err(error) => {
+                mismatches.push(format!("{name}: report is not valid JSON ({error})"));
+                continue;
+            }
+        };
         let judged = labels.get(&case.id).map(Vec::as_slice).unwrap_or_default();
-        let checked = options.stage.asked(&report.findings);
+        let checked: Vec<&Finding> = if options.stage == Stage::Harm {
+            let plan = replay::harm_plan(&report);
+            match plan.mode {
+                HarmReplayMode::Exact => exact_reports += 1,
+                HarmReplayMode::Reconstructed => reconstructed_reports += 1,
+            }
+            mismatches.extend(replay::validate_harm_saved(&plan, &run.as_view()));
+            plan.items.into_iter().map(|item| item.finding).collect()
+        } else {
+            let findings = options.stage.asked(&report);
+            let expected_ids: Vec<String> = findings.iter().map(|f| f.id.clone()).collect();
+            mismatches.extend(replay::validate_stage_placed(
+                options.stage.as_str(),
+                &expected_ids,
+                &run.as_view(),
+            ));
+            findings
+        };
         for finding in &checked {
             let place = run.placed.get(&finding.id).map(String::as_str).unwrap_or("unanswered");
             let place = places.iter().find(|p| **p == place).copied().unwrap_or("unanswered");
@@ -327,7 +424,14 @@ fn grade(options: &Options, cases: &BTreeMap<String, EvalCase>, labels: &Labels)
         }
     }
     let count = |truth: Truth, place: &str| table.get(&(truth, place)).copied().unwrap_or(0);
-    println!("{} reports, {batches} batches ({failed} failed)", saved.len());
+    if options.stage == Stage::Harm {
+        println!(
+            "{} reports ({exact_reports} exact, {reconstructed_reports} reconstructed), {batches} batches ({failed} failed)",
+            saved.len()
+        );
+    } else {
+        println!("{} reports, {batches} batches ({failed} failed)", saved.len());
+    }
     let header: Vec<String> = places.iter().map(|place| format!("{place:>10}")).collect();
     println!("{:<26}{}", "", header.join(""));
     for truth in Truth::ALL {
@@ -344,31 +448,38 @@ fn grade(options: &Options, cases: &BTreeMap<String, EvalCase>, labels: &Labels)
             (brought * 100).checked_div(judged).unwrap_or(0)
         );
     }
-    if options.stage != Stage::Check {
-        print_cost(usd, priced, output_tokens, ms, batches, &models);
-        compare(options, &saved);
-        return;
+    if options.stage == Stage::Check {
+        let fix: usize = Truth::ALL.iter().map(|truth| count(*truth, "fix")).sum();
+        let genuine = count(Truth::Serious, "fix") + count(Truth::Small, "fix");
+        let judged_fix = fix - count(Truth::Unjudged, "fix");
+        println!(
+            "Fix: {fix}, {genuine} genuine ({}% of judged); judgement calls {}, older {}, not defects {}",
+            (genuine * 100).checked_div(judged_fix).unwrap_or(0),
+            count(Truth::Debatable, "fix"),
+            count(Truth::PreExisting, "fix"),
+            count(Truth::NotADefect, "fix"),
+        );
+        println!(
+            "Serious defects under Fix: {} of {} checked",
+            count(Truth::Serious, "fix"),
+            places.iter().map(|place| count(Truth::Serious, place)).sum::<usize>()
+        );
+        println!(
+            "Required defects under Fix: {required_fix} of {required_checked} checked ({required_total} in the cases)"
+        );
     }
-    let fix: usize = Truth::ALL.iter().map(|truth| count(*truth, "fix")).sum();
-    let genuine = count(Truth::Serious, "fix") + count(Truth::Small, "fix");
-    let judged_fix = fix - count(Truth::Unjudged, "fix");
-    println!(
-        "Fix: {fix}, {genuine} genuine ({}% of judged); judgement calls {}, older {}, not defects {}",
-        (genuine * 100).checked_div(judged_fix).unwrap_or(0),
-        count(Truth::Debatable, "fix"),
-        count(Truth::PreExisting, "fix"),
-        count(Truth::NotADefect, "fix"),
-    );
-    println!(
-        "Serious defects under Fix: {} of {} checked",
-        count(Truth::Serious, "fix"),
-        places.iter().map(|place| count(Truth::Serious, place)).sum::<usize>()
-    );
-    println!(
-        "Required defects under Fix: {required_fix} of {required_checked} checked ({required_total} in the cases)"
-    );
     print_cost(usd, priced, output_tokens, ms, batches, &models);
-    compare(options, &saved);
+    mismatches.extend(compare(options, &saved));
+    if !mismatches.is_empty() {
+        eprintln!(
+            "Detected {} replay/comparison mismatch(es); refusing to treat this score as complete:",
+            mismatches.len()
+        );
+        for mismatch in &mismatches {
+            eprintln!("  - {mismatch}");
+        }
+    }
+    mismatches.len()
 }
 
 fn print_cost(
@@ -386,28 +497,37 @@ fn print_cost(
     );
 }
 
-fn compare(options: &Options, saved: &BTreeMap<String, Saved>) {
-    if let Some(other) = &options.compare {
-        let theirs = load_saved(other);
-        let (mut same, mut both) = (0, 0);
-        let mut moves: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for (name, run) in saved {
-            let Some(other_run) = theirs.get(name) else { continue };
-            for (id, place) in &run.placed {
-                let Some(other_place) = other_run.placed.get(id) else { continue };
-                both += 1;
-                if place == other_place {
-                    same += 1;
-                } else {
-                    *moves.entry((other_place.clone(), place.clone())).or_default() += 1;
-                }
-            }
-        }
-        println!("Against {}: same place for {same} of {both}", other.display());
-        for ((from, to), n) in moves {
-            println!("  {from} there, {to} here: {n}");
-        }
+fn compare(options: &Options, saved: &BTreeMap<String, Saved>) -> Vec<String> {
+    let Some(other) = &options.compare else {
+        return Vec::new();
+    };
+    let (theirs, mut mismatches) = load_saved(other);
+    let here_views: BTreeMap<String, SavedStageRun<'_>> =
+        saved.iter().map(|(k, v)| (k.clone(), v.as_view())).collect();
+    let there_views: BTreeMap<String, SavedStageRun<'_>> =
+        theirs.iter().map(|(k, v)| (k.clone(), v.as_view())).collect();
+    let comparison = replay::compare_stage_runs(&here_views, &there_views);
+    mismatches.extend(comparison.mismatches);
+    if !mismatches.is_empty() {
+        println!(
+            "Against {}: MISMATCH ({} issue(s); overlapping agreement {}/{} is incomplete)",
+            other.display(),
+            mismatches.len(),
+            comparison.same,
+            comparison.both
+        );
+        return mismatches;
     }
+    println!(
+        "Against {}: same place for {} of {}",
+        other.display(),
+        comparison.same,
+        comparison.both
+    );
+    for ((from, to), n) in comparison.moves {
+        println!("  {from} there, {to} here: {n}");
+    }
+    Vec::new()
 }
 
 fn main() {
@@ -429,6 +549,7 @@ fn main() {
         .map(|case| (case.id.clone(), case))
         .collect();
     let labels = eval::load_labels(&read(&options.labels)).expect("labels");
+    let run_failures = Mutex::new(0usize);
     if !options.grade_only {
         let _ = std::fs::create_dir_all(options.out.join("runs"));
         let mut queue: VecDeque<(PathBuf, EvalCase)> = std::fs::read_dir(&options.reports)
@@ -457,16 +578,26 @@ fn main() {
                             Ok(saved) => {
                                 let failed =
                                     saved.runs.iter().filter(|r| r.error.is_some()).count();
+                                let mode = saved
+                                    .mode
+                                    .map(|m| format!(" [{}]", m.as_str()))
+                                    .unwrap_or_default();
                                 let json = serde_json::to_vec_pretty(&saved).expect("json");
                                 let _ = std::fs::write(saved_path(&options.out, &stem), json);
-                                println!("{stem}: asked ({failed} batches failed)");
+                                println!("{stem}{mode}: asked ({failed} batches failed)");
                             }
-                            Err(error) => println!("{stem}: {error}"),
+                            Err(error) => {
+                                *run_failures.lock().unwrap() += 1;
+                                eprintln!("{stem}: {error}");
+                            }
                         }
                     }
                 });
             }
         });
     }
-    grade(&options, &cases, &labels);
+    let mismatches = grade(&options, &cases, &labels);
+    if mismatches > 0 || *run_failures.lock().unwrap() > 0 {
+        std::process::exit(1);
+    }
 }

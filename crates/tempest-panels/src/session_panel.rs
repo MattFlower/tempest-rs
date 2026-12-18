@@ -2103,6 +2103,7 @@ mod tests {
             invoked_by: Some("mcp".to_owned()),
             reviewed_tree: None,
             round: None,
+            harm_stage: None,
             findings: vec![tempest_core::change_review::Finding {
                 architecture: false,
                 id: "F1".to_owned(),

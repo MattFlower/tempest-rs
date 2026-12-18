@@ -3315,6 +3315,7 @@ mod tests {
             invoked_by: Some("pr-auto-review".to_owned()),
             reviewed_tree: None,
             round: None,
+            harm_stage: None,
             findings: vec![
                 make_finding("F1", Tier::Fix, "Missing timeout", 2),
                 make_finding("F2", Tier::Ask, "Retries disabled", 3),

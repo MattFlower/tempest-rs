@@ -308,6 +308,16 @@ impl ChangeScope {
         self.lines.get(path).is_some_and(|touched| touched.whole || touched.written.contains(&line))
     }
 
+    /// Tracked files newly added in this change (excluding renames, copies,
+    /// modifications, deletions, and untracked files outside the diff).
+    pub fn added_files(&self) -> std::collections::HashSet<&str> {
+        self.files
+            .iter()
+            .filter(|file| file.status == ChangeType::Added)
+            .map(|file| file.path.as_str())
+            .collect()
+    }
+
     pub fn additions(&self) -> usize {
         self.files.iter().map(|file| file.additions).sum()
     }
@@ -419,5 +429,45 @@ pub(super) mod tests {
         assert_eq!(relative_path(root, "../secrets"), None);
         assert_eq!(relative_path(root, "/etc/passwd"), None);
         assert_eq!(relative_path(root, ""), None);
+    }
+
+    #[test]
+    fn added_files_includes_only_newly_added_tracked_files_and_respects_renames() {
+        let dir = repository();
+        // Disable git's default rename detection in repo config to verify `-M`
+        // still detects renames and keeps them out of `added_files`.
+        sh(dir.path(), "git config diff.renames false");
+        sh(dir.path(), "git commit -q -am uncommitted_edit");
+        sh(dir.path(), "git checkout -q main");
+        std::fs::write(
+            dir.path().join("src/old_route.rs"),
+            "fn route() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n}\n",
+        )
+        .unwrap();
+        sh(dir.path(), "git add src/old_route.rs && git commit -q -m add_old_route");
+        sh(dir.path(), "git checkout -q work && git rebase -q main");
+        sh(dir.path(), "git mv src/old_route.rs src/renamed_route.rs");
+        std::fs::write(dir.path().join("src/staged_new.rs"), "fn staged() {}\n").unwrap();
+        sh(dir.path(), "git add src/staged_new.rs");
+        // Untracked file remains outside the reviewed diff.
+        std::fs::write(dir.path().join("src/untracked_new.rs"), "fn untracked() {}\n").unwrap();
+
+        let collected = scope(dir.path());
+        let added = collected.added_files();
+        assert!(added.contains("src/new.rs"), "{added:?}");
+        assert!(added.contains("src/staged_new.rs"), "{added:?}");
+        assert!(
+            !added.contains("src/renamed_route.rs"),
+            "renamed file must not count as added: {added:?}"
+        );
+        assert!(!added.contains("src/lib.rs"), "modified file must not count as added: {added:?}");
+        assert!(
+            !added.contains("src/untracked_new.rs"),
+            "untracked file must not count as added: {added:?}"
+        );
+        assert!(
+            !added.contains("scratch.txt"),
+            "untracked file must not count as added: {added:?}"
+        );
     }
 }

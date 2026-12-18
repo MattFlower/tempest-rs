@@ -41,6 +41,9 @@ Usage:
   tempest review stats status [--json]
   tempest review stats export [path] [--unredacted] [--json]
   tempest review stats clear [--json]
+  tempest review second-opinion [--json]
+  tempest review second-opinion status [--json]
+  tempest review second-opinion clear [--json]
 
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
@@ -201,6 +204,8 @@ targets your current worktree and attaches your agent ID automatically.
   - Writes a redacted JSON bundle and companion Markdown debrief you can share manually or inspect in a Tempest session to improve PR Review and Change Review.
 - `tempest review stats status [--json]` / `tempest review stats clear [--json]`
   - Reports opt-in status and event counts, or clears the local statistics log.
+- `tempest review second-opinion [status|clear] [--json]`
+  - Inspects or clears local metadata from the opt-in Change Review second-opinion shadow trial (`changeReviewSecondOpinion: true` in `config.json` or Settings → Agents → Change Review; off by default). Records only review/finding IDs, model/effort (`gpt-6.1-terra` medium), route classifications, proposed `would_ask` moves, timings, isolated failures, empty reviews, and subsequent owner decisions in `change-review-second-opinion.jsonl`, never altering visible reports or instructions.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--place <auto|here|host>] [--from <id>] [--no-header] [--json]`

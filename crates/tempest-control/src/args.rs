@@ -22,6 +22,14 @@ pub enum ReviewStatsAction {
     Clear,
 }
 
+/// What `tempest review second-opinion` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewSecondOpinionAction {
+    Summary,
+    Status,
+    Clear,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArchAction {
     Survivor {
@@ -163,6 +171,10 @@ pub enum Command {
     /// Inspect, export, or clear opt-in PR Review & Change Review statistics.
     ReviewStats {
         action: ReviewStatsAction,
+    },
+    /// Inspect status, summary, or clear local Change Review second-opinion shadow trial metrics.
+    ReviewSecondOpinion {
+        action: ReviewSecondOpinionAction,
     },
     RunFanOut {
         prompt: Option<String>,
@@ -1219,6 +1231,38 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                         Command::ReviewStats {
                             action: ReviewStatsAction::Summary { redact: !flags.has("unredacted") },
                         },
+                        json,
+                    )
+                }
+            }
+        }
+        ("review", Some("second-opinion")) => {
+            let sub = rest.first().map(String::as_str);
+            match sub {
+                Some("status") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Status },
+                        json,
+                    )
+                }
+                Some("clear") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Clear },
+                        json,
+                    )
+                }
+                _ => {
+                    let mut flags = parse_flags(rest, &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Summary },
                         json,
                     )
                 }
@@ -2757,6 +2801,22 @@ mod tests {
             command("review stats clear"),
             Command::ReviewStats { action: ReviewStatsAction::Clear }
         );
+        assert_eq!(
+            command("review second-opinion"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Summary }
+        );
+        assert_eq!(
+            command("review second-opinion --json"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Summary }
+        );
+        assert_eq!(
+            command("review second-opinion status --json"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Status }
+        );
+        assert_eq!(
+            command("review second-opinion clear"),
+            Command::ReviewSecondOpinion { action: ReviewSecondOpinionAction::Clear }
+        );
         for bad in [
             "review --agent pi",
             "review -a claude -a codex -a claude",
@@ -2765,6 +2825,8 @@ mod tests {
             "review show",
             "review stats export a.json b.json",
             "review stats status extra",
+            "review second-opinion extra",
+            "review second-opinion status extra",
         ] {
             assert!(run(bad).is_err(), "{bad}");
         }

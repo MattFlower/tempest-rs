@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Finding, RawFinding, ReviewReport, Tier, load_report, scope};
-use crate::config::{Paths, RepoSettingsStore, write_atomic_private_under};
+use crate::config::{AppConfig, Paths, RepoSettingsStore, write_atomic_private_under};
 
 /// One file a decision, so that two sessions deciding at once cannot undo
 /// each other's. Not in the folder of reviews, whose files are all reviews.
@@ -110,6 +110,43 @@ fn file_name(review: &str, finding: &str) -> String {
     format!("{review}-{finding}.json")
 }
 
+pub(super) fn owner_action(action: Action) -> super::second_opinion::OwnerAction {
+    match action {
+        Action::Session => super::second_opinion::OwnerAction::Session,
+        Action::Ticket => super::second_opinion::OwnerAction::Ticket,
+        Action::Here => super::second_opinion::OwnerAction::Here,
+        Action::Discard => super::second_opinion::OwnerAction::Discard,
+    }
+}
+
+/// Resolve the originating `(review_id, finding_id)` of a Follow-up by walking
+/// `Finding::carried` back to the first review that produced it.
+fn origin_review_and_finding(
+    paths: &Paths,
+    report: &ReviewReport,
+    finding: &Finding,
+) -> (String, String) {
+    let mut review_id = report.id.clone();
+    let mut finding_id = finding.id.clone();
+    let mut next_carried = finding.carried.clone();
+    for _ in 0..32 {
+        let Some(carried) = next_carried.take() else {
+            break;
+        };
+        review_id = carried.review.clone();
+        finding_id = carried.id.clone();
+        if let Ok(prev_report) = load_report(paths, &carried.review)
+            && let Some(prev_finding) = prev_report
+                .findings
+                .iter()
+                .find(|candidate| candidate.id.eq_ignore_ascii_case(&carried.id))
+        {
+            next_carried = prev_finding.carried.clone();
+        }
+    }
+    (review_id, finding_id)
+}
+
 /// Remember what the user chose for a follow-up. Choosing again replaces it.
 pub fn decide(
     paths: &Paths,
@@ -138,6 +175,15 @@ pub fn decide(
         &json,
     )
     .map_err(|e| format!("What was chosen could not be saved: {e}"))?;
+    if AppConfig::load(paths).change_review_second_opinion_enabled() {
+        let (origin_review, origin_finding) = origin_review_and_finding(paths, report, finding);
+        super::second_opinion::record_owner_decision_at(
+            &paths.change_review_second_opinion_file(),
+            &origin_review,
+            &origin_finding,
+            owner_action(action),
+        );
+    }
     Ok(decision)
 }
 
@@ -145,10 +191,21 @@ pub fn decide(
 pub fn undo(paths: &Paths, report: &ReviewReport, finding: &Finding) -> Result<(), String> {
     let path = paths.root().join(DECISIONS_DIR).join(file_name(&report.id, &finding.id));
     match std::fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("What was chosen could not be forgotten: {error}"))
+        Ok(()) => {
+            if AppConfig::load(paths).change_review_second_opinion_enabled() {
+                let (origin_review, origin_finding) =
+                    origin_review_and_finding(paths, report, finding);
+                super::second_opinion::record_owner_decision_at(
+                    &paths.change_review_second_opinion_file(),
+                    &origin_review,
+                    &origin_finding,
+                    super::second_opinion::OwnerAction::Undo,
+                );
+            }
+            Ok(())
         }
-        _ => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("What was chosen could not be forgotten: {error}")),
     }
 }
 

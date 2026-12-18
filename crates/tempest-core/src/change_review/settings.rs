@@ -153,6 +153,30 @@ pub fn invocation(
     Ok(apply(invocation, &for_agent(agent, stage)))
 }
 
+/// The pinned read-only Codex invocation for the opt-in shadow second opinion
+/// (`gpt-6.1-terra` at `medium` effort). Passes `--ephemeral` so Codex does not
+/// persist shadow prompts or raw answers in session history. Never falls back
+/// to another agent or model, and ignores general reviewer/checker overrides.
+pub fn second_opinion_invocation(
+    context: &AgentContext<'_>,
+    prompt: &str,
+) -> Result<AgentInvocation, String> {
+    let mut invocation = agent_invocation(
+        ReviewAgentKind::Codex,
+        context.config,
+        context.resolver,
+        context.secrets,
+        prompt,
+    )?;
+    let at = invocation.command.len().saturating_sub(1);
+    invocation.command.insert(at, "--ephemeral".to_owned());
+    let pinned = RunSettings {
+        model: Some(super::second_opinion::SECOND_OPINION_MODEL.to_owned()),
+        effort: Some(super::second_opinion::SECOND_OPINION_EFFORT.to_owned()),
+    };
+    Ok(apply(invocation, &pinned))
+}
+
 /// Run `agent` on `prompt` as a review does, and return what it printed.
 pub fn run(
     context: &AgentContext<'_>,

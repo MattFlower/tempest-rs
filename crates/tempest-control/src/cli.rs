@@ -15,7 +15,7 @@ use tempest_core::config::Paths;
 use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
 
-use crate::args::{self, Command, Launch, ReviewStatsAction};
+use crate::args::{self, Command, Launch, ReviewSecondOpinionAction, ReviewStatsAction};
 use crate::browser::{
     BrowserClient, console_to_safe_json, eval_to_safe_json, format_console_quoted,
     format_eval_quoted, format_snapshot_quoted, quote_page_title, screenshot_metadata_json,
@@ -595,6 +595,43 @@ fn execute(
                         "Cleared local review statistics.".to_owned()
                     } else {
                         "No local review statistics to clear.".to_owned()
+                    };
+                    io.show(json, &json!({ "ok": true, "cleared": cleared }), text);
+                }
+            }
+        }
+        Command::ReviewSecondOpinion { action } => {
+            let config = tempest_core::config::AppConfig::load(schedule_env.paths);
+            let enabled = config.change_review_second_opinion_enabled();
+            let log_path = schedule_env.paths.change_review_second_opinion_file();
+            match action {
+                ReviewSecondOpinionAction::Status => {
+                    let info = change_review::second_opinion::status(&log_path, enabled);
+                    let text = format!(
+                        "Change Review second opinion (shadow trial): {}\nModel: {} (effort: {})\nLog: {}\nRecords: {} review(s), {} owner decision(s)\nSize: {} bytes",
+                        if info.enabled { "enabled (opt-in)" } else { "disabled (opt-in)" },
+                        info.model,
+                        info.effort,
+                        info.log_path,
+                        info.review_records,
+                        info.owner_decision_records,
+                        info.size_bytes,
+                    );
+                    io.show(json, &json!({ "ok": true, "status": info }), text);
+                }
+                ReviewSecondOpinionAction::Summary => {
+                    let info = change_review::second_opinion::status(&log_path, enabled);
+                    let summary = change_review::second_opinion::summarize(&log_path);
+                    let text = change_review::second_opinion::format_summary(&info, &summary);
+                    io.show(json, &json!({ "ok": true, "status": info, "summary": summary }), text);
+                }
+                ReviewSecondOpinionAction::Clear => {
+                    let cleared = change_review::second_opinion::clear(&log_path)
+                        .map_err(|message| ControlError::new(500, "clear_failed", message))?;
+                    let text = if cleared {
+                        "Cleared local Change Review second-opinion shadow metrics.".to_owned()
+                    } else {
+                        "No local Change Review second-opinion shadow metrics to clear.".to_owned()
                     };
                     io.show(json, &json!({ "ok": true, "cleared": cleared }), text);
                 }
@@ -1862,6 +1899,123 @@ mod tests {
         let cleared: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(cleared["cleared"], json!(true));
         assert!(!paths.review_telemetry_file().exists());
+    }
+
+    #[test]
+    fn review_second_opinion_cli_reports_status_summary_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = tempest_core::config::Paths::new(dir.path());
+        let mut config = tempest_core::config::AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+        config.save(&paths).unwrap();
+
+        let review_event = change_review::second_opinion::SecondOpinionEvent::Review(
+            change_review::second_opinion::SecondOpinionReviewRecord {
+                schema_version: change_review::second_opinion::SCHEMA_VERSION,
+                review_id: "cr-1".to_owned(),
+                ts_ms: 1_000,
+                agent: "codex".to_owned(),
+                model: change_review::second_opinion::SECOND_OPINION_MODEL.to_owned(),
+                effort: change_review::second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+                eligible_count: 1,
+                batches_attempted: 1,
+                batches_failed: 0,
+                elapsed_ms: 420,
+                status: change_review::second_opinion::ReviewOutcome::Completed,
+                failure_kind: None,
+                candidates: vec![change_review::second_opinion::CandidateRecord {
+                    finding_id: "F2".to_owned(),
+                    status: change_review::second_opinion::CandidateStatus::Answered,
+                    holds: Some(change_review::second_opinion::HoldsVerdict::Yes),
+                    cause: Some(change_review::second_opinion::CauseVerdict::NewPath),
+                    intent: Some(change_review::second_opinion::IntentVerdict::None),
+                    raw_tier: Some(change_review::second_opinion::RawTier::Ask),
+                    proposed_action: Some(change_review::second_opinion::ProposedAction::WouldAsk),
+                    failure_kind: None,
+                    elapsed_ms: 420,
+                }],
+            },
+        );
+        let empty_event = change_review::second_opinion::SecondOpinionEvent::Review(
+            change_review::second_opinion::SecondOpinionReviewRecord {
+                schema_version: change_review::second_opinion::SCHEMA_VERSION,
+                review_id: "cr-2".to_owned(),
+                ts_ms: 2_000,
+                agent: "codex".to_owned(),
+                model: change_review::second_opinion::SECOND_OPINION_MODEL.to_owned(),
+                effort: change_review::second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+                eligible_count: 0,
+                batches_attempted: 0,
+                batches_failed: 0,
+                elapsed_ms: 0,
+                status: change_review::second_opinion::ReviewOutcome::Empty,
+                failure_kind: None,
+                candidates: Vec::new(),
+            },
+        );
+        let owner_event = change_review::second_opinion::SecondOpinionEvent::OwnerDecision(
+            change_review::second_opinion::SecondOpinionOwnerDecisionRecord {
+                schema_version: change_review::second_opinion::SCHEMA_VERSION,
+                review_id: "cr-1".to_owned(),
+                finding_id: "F2".to_owned(),
+                action: change_review::second_opinion::OwnerAction::Ticket,
+                ts_ms: 3_000,
+            },
+        );
+        let log_path = paths.change_review_second_opinion_file();
+        change_review::second_opinion::append_event_to(&log_path, &review_event).unwrap();
+        change_review::second_opinion::append_event_to(&log_path, &empty_event).unwrap();
+        change_review::second_opinion::append_event_to(&log_path, &owner_event).unwrap();
+
+        let backend = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: "/",
+        };
+        let run_cli = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input: &[u8] = &[];
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+            let mut connect = || Err(ControlError::not_running());
+            let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        let (code, out, err) = run_cli("review second-opinion status --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["status"]["enabled"], json!(true));
+        assert_eq!(val["status"]["model"], json!("gpt-6.1-terra"));
+        assert_eq!(val["status"]["effort"], json!("medium"));
+        assert_eq!(val["status"]["reviewRecords"], json!(2));
+        assert_eq!(val["status"]["ownerDecisionRecords"], json!(1));
+
+        let (code, out, err) = run_cli("review second-opinion --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["summary"]["reviewsTotal"], json!(2));
+        assert_eq!(val["summary"]["emptyReviews"], json!(1));
+        assert_eq!(val["summary"]["wouldAskTotal"], json!(1));
+        assert_eq!(val["summary"]["ownerDecisionsMatched"], json!(1));
+
+        let (code, out, err) = run_cli("review second-opinion");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("gpt-6.1-terra (effort: medium)"), "{out}");
+        assert!(out.contains("1 empty"), "{out}");
+        assert!(out.contains("1 would ask"), "{out}");
+
+        let (code, out, err) = run_cli("review second-opinion clear --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let cleared: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cleared["cleared"], json!(true));
+        assert!(!paths.change_review_second_opinion_file().exists());
     }
 
     #[test]

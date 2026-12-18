@@ -13,6 +13,20 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.51.0] - 2026-12-17
+
+### Added
+
+- **Opt-in Change Review second-opinion shadow trial.** You can now enable **Second-opinion shadow trial for follow-ups** under **Settings → Agents → Change Review** (or set `changeReviewSecondOpinion: true` in `config.json`; off by default). After a complete first review settles, Tempest independently asks `gpt-6.1-terra` at medium effort about eligible focused Follow-ups in newly added tracked files using a read-only route comparison check, without changing visible reports, ordering, saved decisions, or agent instructions. Local metadata (without source code, prompts, or raw responses) is recorded in `change-review-second-opinion.jsonl` and can be inspected or cleared with `tempest review second-opinion [status|clear] [--json]`.
+- **PR Auto-Reviewer for pull requests assigned directly to you.** Tempest can now automatically run Tempest code reviews on open pull requests where you are directly assigned or directly requested as a reviewer (never team review requests and never draft pull requests), showing the results in a new **Auto-Review** tab inside **PR Review**.
+- **Review and approve drafted comments before posting.** Auto-review findings are rewritten into clear, actionable GitHub review comments that explicitly reference any earlier comments already posted by other reviewers instead of presenting them as brand-new discoveries. Recommended findings are selected by default, "Ask human" findings are selectable via checkboxes, any comment can be edited inline, and nothing is posted to GitHub until you click **Post as Comment**, **Request Changes**, or **Approve**.
+- **Configurable repository policy, cooldown, concurrency, and automatic review limits.** Open **Settings → PR Auto-Review** (or `prAutoReview` in `config.json`) to apply auto-reviews to all repositories except a block list, only repositories on an allow list, or turn them off entirely. By default, Tempest waits a 10-minute cooldown period, skips pull requests while CI checks are still in progress or when merge conflicts or human change requests exist, runs at most 1 automatic review per pull request, and throttles concurrent Tempest PR reviews to 1 at a time (configurable via **Max concurrent reviews**, with additional reviews waiting in a queue).
+- **Global toolbar toggle and manual fresh or re-review controls.** Toggle PR Auto-Review globally from the new robot button next to the notifications bell in the top title bar (or run **Toggle PR Auto-Review Globally**); turning it off disables all automatic reviews regardless of repository policy and asks whether to let any in-progress reviews finish or cancel them. Each pull request in **PR Review** displays how many times auto-review has run and how many findings the last review found, and the **Auto-Review** tab lets you manually choose between **Re-review** and **Fresh Review**.
+
+### Fixed
+
+- Worktrees created from a pull request (via **New Worktree → From PR**, **Review Pull Request**, **PR Review → Check Out**, or `tempest worktree create --from-pr`) now show the pull request number indicator in the left sidebar while the pull request is open or draft, including fork pull requests and non-`origin` remotes. Previously, because pull request checkouts sit on synthetic `tempest/pr-…` branches rather than the pull request's own head branch, the sidebar indicator did not appear.
+
 ## [0.50.0] - 2026-12-17
 
 ### Changed

@@ -1,3 +1,0 @@
-### Added
-
-- **Opt-in Change Review second-opinion shadow trial.** You can now enable **Second-opinion shadow trial for follow-ups** under **Settings → Agents → Change Review** (or set `changeReviewSecondOpinion: true` in `config.json`; off by default). After a complete first review settles, Tempest independently asks `gpt-6.1-terra` at medium effort about eligible focused Follow-ups in newly added tracked files using a read-only route comparison check, without changing visible reports, ordering, saved decisions, or agent instructions. Local metadata (without source code, prompts, or raw responses) is recorded in `change-review-second-opinion.jsonl` and can be inspected or cleared with `tempest review second-opinion [status|clear] [--json]`.

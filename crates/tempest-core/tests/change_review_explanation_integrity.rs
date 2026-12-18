@@ -2,17 +2,19 @@
 //! integrity (standalone harm explanations without peer IDs) and informational
 //! citation provenance.
 
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use serde_json::{Value, json};
 use tempest_core::change_review::decide::{
-    Sources, contains_finding_id_token, standalone_harm_why,
+    Sources, contains_finding_id_token, settle, standalone_harm_why,
 };
 use tempest_core::change_review::scope::ChangeScope;
 use tempest_core::change_review::{
-    CitationProvenance, Consequence, Finding, Harm, Origin, ReviewReport, ReviewRequest, Severity,
-    Tier, Trigger, load_report, page, progress, prompt, run_review, save_report,
+    Cause, Check, CitationProvenance, Consequence, Finding, Harm, Holds, Intent, Origin,
+    ReviewReport, ReviewRequest, Severity, Tier, Trigger, WithheldAs, load_report, page, progress,
+    prompt, run_review, save_report,
 };
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner};
@@ -1128,4 +1130,514 @@ fn opening_a_saved_report_filters_stale_peer_ids_without_modifying_disk() {
     let on_disk_after =
         std::fs::read_to_string(paths.root().join("change-reviews/cr-saved-stale.json")).unwrap();
     assert_eq!(on_disk_before, on_disk_after);
+}
+
+fn settle_single(check: Check) -> (Tier, Option<WithheldAs>) {
+    let mut findings = vec![Finding {
+        architecture: false,
+        id: "F1".to_owned(),
+        tier: Tier::Fix,
+        severity: Severity::Major,
+        title: "Synthetic finding".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        line: 1,
+        failure_scenario: "Scenario.".to_owned(),
+        consequence: Consequence::WrongResult,
+        trigger: Trigger::NormalUse,
+        origin: Origin::Introduced,
+        evidence: "fn f() {}".to_owned(),
+        rule: String::new(),
+        security: false,
+        focused: false,
+        reviewers: vec!["Claude".to_owned()],
+        corroborated: false,
+        grounded: true,
+        why: String::new(),
+        withheld_as: None,
+        check: None,
+        carried: None,
+    }];
+    let checks = HashMap::from([("F1".to_owned(), check)]);
+    assert_eq!(settle(&mut findings, checks, &HashSet::new()), 0);
+    (findings[0].tier, findings[0].withheld_as)
+}
+
+fn verify_consistent(
+    sources: &mut Sources<'_>,
+    git: Option<&Path>,
+    source: &str,
+    quote: &str,
+    request: Option<&str>,
+) -> (bool, CitationProvenance) {
+    let verified = sources.verify_citation(git, source, quote, request);
+    assert_eq!(
+        sources.has_quote(source, quote, request),
+        verified.0,
+        "has_quote and verify_citation disagreed for {source:?} / {quote:?}"
+    );
+    verified
+}
+
+#[test]
+fn missing_short_negation_is_rejected_and_does_not_hide_pre_existing_defect() {
+    let repo = repository();
+    let root = repo.path();
+    sh(root, "git checkout -q -f main");
+    std::fs::write(root.join("policy"), "publish private reports\n").unwrap();
+    std::fs::write(
+        root.join("src/literal.rs"),
+        "const SPEC: &str = r#\"intro\\nCONFIG_URL = example\"#;\n",
+    )
+    .unwrap();
+    sh(root, "git add policy src/literal.rs && git commit -q -m add_policy");
+
+    // Case A: Change adds "Never" in front of "publish private reports".
+    sh(root, "git checkout -q -b negation-edited");
+    std::fs::write(root.join("policy"), "Never publish private reports\n").unwrap();
+    let sc_edited = scope(root);
+    let git = Path::new("git");
+    let mut sources_edited = Sources::new(&sc_edited);
+    let quote = "Never ... publish private reports";
+    assert_eq!(
+        verify_consistent(&mut sources_edited, Some(git), "policy:1", quote, None),
+        (true, CitationProvenance::ReviewedOnly)
+    );
+    // The bare phrase without "Never" is still present at base.
+    assert_eq!(
+        verify_consistent(
+            &mut sources_edited,
+            Some(git),
+            "policy:1",
+            "publish private reports",
+            None
+        ),
+        (true, CitationProvenance::Base)
+    );
+    // Substantial single-fragment anchor inside raw string literal (after `\n`) still verifies.
+    assert_eq!(
+        verify_consistent(
+            &mut sources_edited,
+            Some(git),
+            "src/literal.rs:1",
+            "CONFIG_URL = example",
+            None
+        ),
+        (true, CitationProvenance::Base)
+    );
+
+    // Case B: Neither base nor reviewed has "Never"; only an unrelated file changes.
+    std::fs::write(root.join("policy"), "publish private reports\n").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn changed_elsewhere() {}\n").unwrap();
+    let sc_absent = scope(root);
+    let mut sources_absent = Sources::new(&sc_absent);
+    let (found, provenance) =
+        verify_consistent(&mut sources_absent, Some(git), "policy:1", quote, None);
+    assert_eq!((found, provenance), (false, CitationProvenance::Unverified));
+
+    // Placement check: for a confirmed pre-existing defect with stated intent,
+    // failing to verify the missing "Never" leaves it as Follow-up instead of withholding it.
+    let pre_existing_check = Check {
+        holds: Holds::Yes,
+        cause: Cause::Before,
+        intent: Intent::Stated,
+        quote: quote.to_owned(),
+        source: "policy:1".to_owned(),
+        quote_found: found,
+        ..Default::default()
+    };
+    assert_eq!(settle_single(pre_existing_check.clone()), (Tier::FollowUp, None));
+    // When verified (e.g. Case A), placement policy is unchanged: Before+Stated -> Withheld(PreExisting),
+    // and Change+Stated -> Ask regardless of quote_found.
+    let verified_pre_existing = Check { quote_found: true, ..pre_existing_check.clone() };
+    assert_eq!(
+        settle_single(verified_pre_existing),
+        (Tier::Withheld, Some(WithheldAs::PreExisting))
+    );
+    let change_unverified =
+        Check { cause: Cause::Change, quote_found: false, ..pre_existing_check };
+    let change_verified = Check { quote_found: true, ..change_unverified.clone() };
+    assert_eq!(settle_single(change_unverified), (Tier::Ask, None));
+    assert_eq!(settle_single(change_verified), (Tier::Ask, None));
+
+    // End-to-end review check: missing "Never" keeps pre-existing finding in FollowUp
+    // with quote_found=false and quote_provenance=Unverified; change-caused finding stays Ask.
+    let agents = MockAgents::new();
+    let mut pre =
+        raw_finding("Pre-existing private leak", "src/lib.rs", 1, "fn changed_elsewhere() {}");
+    pre["origin"] = json!("pre_existing");
+    let introduced =
+        raw_finding("Change-caused leak", "src/lib.rs", 1, "fn changed_elsewhere() {}");
+    agents.install(
+        "claude",
+        &json!({ "summary": "Reviewed.", "findings": [pre, introduced] }),
+        &json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" }] }),
+    );
+    agents.write_reply(
+        "claude",
+        "check",
+        &json!({
+            "findings": [
+                { "key": "F1", "holds": "yes", "cause": "change", "intent": "stated",
+                  "quote": quote, "source": "policy:1", "why": "Policy claims never." },
+                { "key": "F2", "holds": "yes", "cause": "before", "intent": "stated",
+                  "quote": quote, "source": "policy:1", "why": "Policy claims never." }
+            ]
+        }),
+    );
+    let report = agents.review(root, &ReviewRequest::default()).unwrap();
+    let by_title = |title: &str| report.findings.iter().find(|f| f.title == title).unwrap();
+    let pre_finding = by_title("Pre-existing private leak");
+    assert_eq!(pre_finding.tier, Tier::FollowUp);
+    assert_eq!(pre_finding.withheld_as, None);
+    let pre_check = pre_finding.check.as_ref().unwrap();
+    assert_eq!(
+        (pre_check.quote_found, pre_check.quote_provenance),
+        (false, Some(CitationProvenance::Unverified))
+    );
+    let change_finding = by_title("Change-caused leak");
+    assert_eq!(change_finding.tier, Tier::Ask);
+    let change_check = change_finding.check.as_ref().unwrap();
+    assert_eq!(
+        (change_check.quote_found, change_check.quote_provenance),
+        (false, Some(CitationProvenance::Unverified))
+    );
+}
+
+#[test]
+fn partial_inspection_hunk_boundaries_incompatible_versions_and_deleted_vs_missing_files() {
+    let repo = repository();
+    let root = repo.path();
+    sh(root, "git checkout -q -f main");
+    let mut lines: Vec<String> = (0..100).map(|i| format!("policy line {i}")).collect();
+    std::fs::write(root.join("large"), format!("{}\n", lines.join("\n"))).unwrap();
+    std::fs::write(
+        root.join("src/version_split.txt"),
+        format!(
+            "publish private reports\n{}Never log secret tokens\n",
+            (2..50).map(|i| format!("filler line {i}\n")).collect::<String>()
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("src/hunk_replace.txt"), "Never allow this\n").unwrap();
+    std::fs::write(root.join("src/span_ok.txt"), "old behavior line\n").unwrap();
+    std::fs::write(
+        root.join("src/deleted_text.md"),
+        "Deleted policy explaining why legacy fallback exists.\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/deleted_bin.dat"), [0x00, 0x01, 0x02, 0xff, 0xfe]).unwrap();
+    sh(root, "git add -A && git commit -q -m partial_and_hunks_base");
+
+    sh(root, "git checkout -q -b partial-and-hunks");
+    // Oversized modified file with two separate hunks (lines 1-4 and lines 96-100).
+    lines[0] = "x".repeat(2_000_001);
+    lines[99] = "last line changed".to_owned();
+    std::fs::write(root.join("large"), format!("{}\n", lines.join("\n"))).unwrap();
+    // Delete line 1 while keeping line 50 in the reviewed file (incompatible versions).
+    std::fs::write(
+        root.join("src/version_split.txt"),
+        format!(
+            "{}Never log secret tokens\n",
+            (2..50).map(|i| format!("filler line {i}\n")).collect::<String>()
+        ),
+    )
+    .unwrap();
+    // Replace a removed line containing "Never" with an added line containing "publish private reports".
+    std::fs::write(root.join("src/hunk_replace.txt"), "publish private reports\n").unwrap();
+    // Contiguous replacement for legitimate DiffSpan.
+    std::fs::write(root.join("src/span_ok.txt"), "new behavior line\n").unwrap();
+    sh(root, "git rm -q src/deleted_text.md src/deleted_bin.dat");
+
+    let sc = scope(root);
+    let git = Path::new("git");
+    let mut sources = Sources::new(&sc);
+
+    // 1. Oversized file: miss outside visible hunks is Unavailable (not Unverified).
+    assert_eq!(
+        verify_consistent(&mut sources, Some(git), "large", &lines[50], None),
+        (false, CitationProvenance::Unavailable)
+    );
+    // Positive evidence from visible rows is preserved.
+    assert_eq!(
+        verify_consistent(&mut sources, Some(git), "large", &lines[2], None),
+        (true, CitationProvenance::Base)
+    );
+    assert_eq!(
+        verify_consistent(&mut sources, Some(git), "large", "last line changed", None),
+        (true, CitationProvenance::ReviewedOnly)
+    );
+    // 2. Hunk boundaries: neither adjacent nor ellipsis matches stitch hunk 1 to hunk 2.
+    let cross_hunk_adjacent = format!("{} {}", lines[3], lines[96]);
+    let cross_hunk_ellipsis = format!("{} ... {}", lines[3], lines[96]);
+    assert_eq!(
+        verify_consistent(&mut sources, Some(git), "large", &cross_hunk_adjacent, None),
+        (false, CitationProvenance::Unavailable)
+    );
+    assert_eq!(
+        verify_consistent(&mut sources, Some(git), "large", &cross_hunk_ellipsis, None),
+        (false, CitationProvenance::Unavailable)
+    );
+    // Architecture provenance miss on an oversized file is also Unavailable (not Unverified).
+    assert_eq!(
+        sources.provenance_for_verified(Some(git), "large:50", &lines[50], None, false),
+        CitationProvenance::Unavailable
+    );
+
+    // 3. Incompatible versions are never stitched across reviewed file + removed hunk,
+    //    or across removed + added lines with ellipsis.
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/version_split.txt:1",
+            "Never ... publish private reports",
+            None
+        ),
+        (false, CitationProvenance::Unverified)
+    );
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/hunk_replace.txt:1",
+            "Never ... publish private reports",
+            None
+        ),
+        (false, CitationProvenance::Unverified)
+    );
+    // Legitimate single-hunk contiguous diff-span and removed lines are preserved.
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/span_ok.txt:1",
+            "old behavior line new behavior line",
+            None
+        ),
+        (true, CitationProvenance::DiffSpan)
+    );
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/version_split.txt:1",
+            "publish private reports",
+            None
+        ),
+        (true, CitationProvenance::BaseRemoved)
+    );
+
+    // 4. Missing vs deleted text vs deleted binary files.
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/never_existed.rs:1",
+            "publish private reports",
+            None
+        ),
+        (false, CitationProvenance::Unavailable)
+    );
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/deleted_text.md:1",
+            "Deleted policy explaining why legacy fallback exists.",
+            None
+        ),
+        (true, CitationProvenance::BaseRemoved)
+    );
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/deleted_text.md:1",
+            "Quote absent from deleted file.",
+            None
+        ),
+        (false, CitationProvenance::Unverified)
+    );
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/deleted_bin.dat:1",
+            "Quote absent from binary file.",
+            None
+        ),
+        (false, CitationProvenance::Unavailable)
+    );
+}
+
+#[test]
+fn request_source_labels_and_explicit_file_path_never_search_second_source_and_keep_path_safety() {
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_file = external_dir.path().join("outside.txt");
+    std::fs::write(&external_file, "External secret quote that must stay blocked.\n").unwrap();
+
+    let repo = repository();
+    let root = repo.path();
+    sh(root, "git checkout -q -f main");
+    std::fs::write(root.join("request"), format!("{}publish private reports\n", "\n".repeat(11)))
+        .unwrap();
+    std::fs::write(root.join("request-policy.md"), "Preserve policy file wording.\n").unwrap();
+    sh(root, "git add request request-policy.md && git commit -q -m add_request_file");
+
+    sh(root, "git checkout -q -b request-disambiguation");
+    // Tracked escaping symlink and directory symlink to verify safety even when staged.
+    symlink(&external_file, root.join("tracked_escape_link.txt")).unwrap();
+    symlink(external_dir.path(), root.join("escape_dir")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn edited_line() {}\n").unwrap();
+    sh(root, "git add tracked_escape_link.txt src/lib.rs");
+
+    let sc = scope(root);
+    let git = Path::new("git");
+    let mut sources = Sources::new(&sc);
+    let req = Some("A completely different owner instruction.");
+
+    let mut check_consistent = |source: &str, quote: &str, request: Option<&str>| {
+        let verified = sources.verify_citation(Some(git), source, quote, request);
+        assert_eq!(
+            sources.has_quote(source, quote, request),
+            verified.0,
+            "has_quote and verify_citation disagreed for {source:?}"
+        );
+        verified
+    };
+
+    // Bare `request`, backtick-wrapped `` `request` ``, and `request:12` inspect ONLY the review request (never fallback to file `request`).
+    for label in ["request:12", "`request`", "`request:12`"] {
+        assert_eq!(
+            check_consistent(label, "publish private reports", req),
+            (false, CitationProvenance::Unverified),
+            "expected request-only miss for {label:?}"
+        );
+    }
+    assert_eq!(
+        check_consistent("request:12", "publish private reports", None),
+        (false, CitationProvenance::Unavailable)
+    );
+    // Explicit `./request:12` (including backtick-wrapped) inspects ONLY the repository file `request`.
+    for label in ["./request:12", "`./request:12`"] {
+        assert_eq!(
+            check_consistent(label, "publish private reports", req),
+            (true, CitationProvenance::Base),
+            "expected file hit for {label:?}"
+        );
+    }
+    assert_eq!(
+        check_consistent("./request:12", "A completely different owner instruction.", req),
+        (false, CitationProvenance::Unverified)
+    );
+
+    // Placement reflects verification: `request:12` miss keeps pre-existing finding in FollowUp,
+    // whereas `./request:12` hit withholds it as PreExisting.
+    let pre_base = Check {
+        holds: Holds::Yes,
+        cause: Cause::Before,
+        intent: Intent::Stated,
+        ..Default::default()
+    };
+    assert_eq!(
+        settle_single(Check { quote_found: false, ..pre_base.clone() }),
+        (Tier::FollowUp, None)
+    );
+    assert_eq!(
+        settle_single(Check { quote_found: true, ..pre_base }),
+        (Tier::Withheld, Some(WithheldAs::PreExisting))
+    );
+
+    // Existing request labels (including backtick-wrapped) remain recognized.
+    for label in [
+        "request",
+        "Request",
+        "`request`",
+        "request (paragraph 2)",
+        "Request: section 1",
+        "request, note",
+    ] {
+        assert_eq!(
+            check_consistent(label, "A completely different owner instruction.", req),
+            (true, CitationProvenance::Request)
+        );
+    }
+    // Filenames beginning with `request` remain files.
+    assert_eq!(
+        check_consistent("request-policy.md:1", "Preserve policy file wording.", req),
+        (true, CitationProvenance::Base)
+    );
+
+    // Path safety boundaries: tracked symlink, escaping directory symlink, traversal, external path, and `.git`.
+    let external_source = format!("{}:1", external_file.display());
+    let link_target = external_file.to_string_lossy().into_owned();
+    for (src, q) in [
+        ("tracked_escape_link.txt:1", "External secret quote that must stay blocked."),
+        ("tracked_escape_link.txt:1", link_target.as_str()),
+        ("escape_dir/outside.txt:1", "External secret quote that must stay blocked."),
+        ("../outside.txt:1", "External secret quote that must stay blocked."),
+        (external_source.as_str(), "External secret quote that must stay blocked."),
+        (".git/HEAD:1", "ref: refs/heads/"),
+        (".GIT/HEAD:1", "ref: refs/heads/"),
+    ] {
+        assert_eq!(
+            check_consistent(src, q, req),
+            (false, CitationProvenance::Unavailable),
+            "path safety failed for {src:?}"
+        );
+    }
+}
+
+#[test]
+fn single_sided_hunks_preserve_insertion_base_passages_and_oversized_deletion_reviewed_passages() {
+    let repo = repository();
+    let root = repo.path();
+    sh(root, "git checkout -q -f main");
+    // Insertion-only case: two adjacent base lines separated by an inserted line.
+    std::fs::write(root.join("src/insert_split.txt"), "Never\npublish private reports\n").unwrap();
+    // Deletion-only case on an oversized file: middle line removed, surrounding context survives.
+    let padding = "x".repeat(2_000_001);
+    std::fs::write(
+        root.join("src/large_delete.txt"),
+        format!("Never\nsilently\npublish private reports\n{padding}\n"),
+    )
+    .unwrap();
+    sh(root, "git add src/insert_split.txt src/large_delete.txt && git commit -q -m single_sided");
+
+    sh(root, "git checkout -q -b single-sided-hunks");
+    std::fs::write(root.join("src/insert_split.txt"), "Never\nsilently\npublish private reports\n")
+        .unwrap();
+    std::fs::write(
+        root.join("src/large_delete.txt"),
+        format!("Never\npublish private reports\n{padding}\n"),
+    )
+    .unwrap();
+
+    let sc = scope(root);
+    let git = Path::new("git");
+    let mut sources = Sources::new(&sc);
+
+    // Insertion-only hunk: original contiguous base passage verifies as BaseRemoved.
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/insert_split.txt:1",
+            "Never publish private reports",
+            None
+        ),
+        (true, CitationProvenance::BaseRemoved)
+    );
+    // Deletion-only hunk on oversized file: surviving contiguous reviewed passage verifies.
+    // Base blob is also > MAX_FILE_BYTES, so provenance is conservative BaseUnavailable.
+    assert_eq!(
+        verify_consistent(
+            &mut sources,
+            Some(git),
+            "src/large_delete.txt:1",
+            "Never publish private reports",
+            None
+        ),
+        (true, CitationProvenance::BaseUnavailable)
+    );
 }

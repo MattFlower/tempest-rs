@@ -334,8 +334,12 @@ impl Round {
 
 /// Whether `source` labels the review request rather than a file path whose
 /// name happens to begin with `request` (such as `request-policy.md:1`).
+/// Bare `request` and request-prefixed labels (`request (paragraph 2)`,
+/// `request: ...`, `request, ...`) are reserved for the owner's review request
+/// without falling back to a repository file on miss; cite a root file named
+/// `request` explicitly with a relative path such as `./request:12`.
 pub(super) fn is_request_source(source: &str) -> bool {
-    let lower = source.trim().to_ascii_lowercase();
+    let lower = source.trim().trim_matches('`').trim().to_ascii_lowercase();
     lower == "request"
         || lower.strip_prefix("request").is_some_and(|rest| {
             rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | ':' | ','))

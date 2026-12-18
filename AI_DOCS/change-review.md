@@ -42,17 +42,44 @@ exists to stop that reaching the author:
     of the request where another reading, under which the code is right, is
     defensible. The passage and the other reading are shown. The quotation goes to the owner; agents are told to change
     nothing. The quotation is looked up where the checker says it is
-    (`Sources::verify_citation`, preserving `Sources::has_quote` semantics)
-    and the report records informational provenance (`CitationProvenance`:
-    `request`, `base`, `base_removed`, `reviewed_only`, `diff_span`,
-    `base_unavailable`, `unavailable`, `unverified`) for both intent quotations and
-    alternative-reading passages. It accounts conservatively for removed
-    lines, renamed or moved text, and unavailable base git data, never
-    claims authorship from a path comparison, and keeps the existing plain-file
-    worktree boundary (never following external paths or symlinks). Provenance
-    only informs the owner; it never moves a finding or grants automatic Fix
-    permission. Older saved reports without provenance fields still render
-    cleanly.
+    (`Sources::verify_citation`, sharing the exact matcher and lookup path with
+    `Sources::has_quote`) and the report records informational provenance
+    (`CitationProvenance`: `request`, `base`, `base_removed`, `reviewed_only`,
+    `diff_span`, `base_unavailable`, `unavailable`, `unverified`) for both
+    intent quotations and alternative-reading passages:
+    - **Ordered ellipsis matching & short qualifiers:** Quotations using `...`
+      or `…` require at least one substantial fragment (`>= 12` characters,
+      preserving legacy substring matching so passages starting after `\n` in a
+      raw string literal still match) and *every* nonempty fragment in order
+      without overlap. Short fragments (`< 12` characters, such as `Never` or
+      `not`) enforce word/grapheme boundaries for spaced scripts (so `not` is
+      not matched inside `nothing`, `cannot`, or `not_found`, while preserving
+      normal punctuation, Markdown emphasis like `_not_`, comment
+      normalization, and unspaced scripts like CJK). Architecture citations
+      keep `architecture::verified`'s own doc/comment matcher unchanged.
+    - **Independent versions, hunk boundaries, and partial sources:** Worktree
+      file contents and each diff hunk (`@@`-delimited) are searched
+      independently so matches never stitch incompatible versions or cross hunk
+      boundaries (including in the oversized-file `reviewed_match` fallback),
+      while preserving removed-line evidence (`base_removed`) and legitimate
+      within-hunk contiguous `diff_span` matches. When only partial diff rows
+      could be inspected (such as an oversized file exceeding the read cap),
+      positive hits in visible rows are kept and misses report `unavailable`
+      rather than `unverified`, preserving the distinction from missing files,
+      fully inspected deleted text files (`unverified` on miss), and deleted
+      binary files (`unavailable`).
+    - **Request vs file source labels:** Bare `request` and request-prefixed
+      labels (`request (paragraph 2)`, `request: ...`, `request, ...`) are
+      reserved exclusively for the owner's review request; a repository root
+      file literally named `request` must be cited explicitly as `./request:12`
+      (or `./request`). Neither side silently searches the other on a miss.
+    - **Informational provenance & safety boundaries:** It accounts
+      conservatively for removed lines, renamed or moved text, and unavailable
+      base git data, never claims authorship from a path comparison, and keeps
+      the plain-file worktree boundary (never following external paths,
+      symlinks, or `.git` paths). Provenance only informs the owner; it never
+      moves a finding or grants automatic Fix permission. Older saved reports
+      without provenance fields still render cleanly.
     The third way in: the code that is wrong is **older than the change, and
     the change adds a new way to reach it** (`Cause::NewPath`: a new command
     that feeds an old unredacted sink). Whether that is the change's defect

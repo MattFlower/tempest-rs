@@ -403,6 +403,17 @@ impl AppConfig {
     pub fn set_review_telemetry_enabled(&mut self, enabled: bool) {
         self.review_telemetry = Some(ReviewTelemetryConfig { enabled: Some(enabled) });
     }
+
+    /// Whether the opt-in Change Review second-opinion shadow trial is enabled.
+    /// Off unless explicitly turned on (`changeReviewSecondOpinion: true`).
+    pub fn change_review_second_opinion_enabled(&self) -> bool {
+        self.change_review_second_opinion == Some(true)
+    }
+
+    /// Toggle the opt-in Change Review second-opinion shadow trial.
+    pub fn set_change_review_second_opinion_enabled(&mut self, enabled: bool) {
+        self.change_review_second_opinion = Some(enabled);
+    }
 }
 
 /// Opt-in local statistics for PR Review and Change Review (`reviewTelemetry` in `config.json`).
@@ -629,6 +640,11 @@ pub struct AppConfig {
     /// when asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_review: Option<ChangeReviewMode>,
+    /// Opt-in shadow trial that independently asks `gpt-6.1-terra` (medium)
+    /// about eligible focused Follow-ups in newly added files and logs only
+    /// local metrics without altering the review report. Off unless `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_review_second_opinion: Option<bool>,
     /// When this Mac counts as too busy for a new worktree, which then
     /// goes to an SSH host that takes work.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -687,6 +703,7 @@ impl Default for AppConfig {
             worktree_order: None,
             pr_defaults: None,
             change_review: None,
+            change_review_second_opinion: None,
             placement: None,
             linear_auto_pickup_instructions: None,
             unknown: Map::new(),
@@ -749,6 +766,7 @@ const KNOWN_KEYS: &[&str] = &[
     "worktreeOrder",
     "prDefaults",
     "changeReview",
+    "changeReviewSecondOpinion",
     "placement",
     "linearAutoPickupInstructions",
 ];
@@ -1027,6 +1045,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
     config.change_review =
         raw.get("changeReview").and_then(Value::as_str).and_then(ChangeReviewMode::from_key);
+    config.change_review_second_opinion = boolean(raw, "changeReviewSecondOpinion");
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
     config.linear_auto_pickup_instructions = string(raw, "linearAutoPickupInstructions")
@@ -1411,6 +1430,30 @@ mod tests {
             let written = serde_json::to_value(&config).unwrap();
             assert_eq!(written["changeReview"], mode.key());
         }
+    }
+
+    #[test]
+    fn change_review_second_opinion_is_off_by_default_and_round_trips() {
+        let mut config = AppConfig::default();
+        assert!(!config.change_review_second_opinion_enabled());
+        assert_eq!(config.change_review_second_opinion, None);
+
+        config.set_change_review_second_opinion_enabled(true);
+        assert!(config.change_review_second_opinion_enabled());
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["changeReviewSecondOpinion"], json!(true));
+        let reloaded = normalize_config(&saved);
+        assert!(reloaded.change_review_second_opinion_enabled());
+
+        config.set_change_review_second_opinion_enabled(false);
+        assert!(!config.change_review_second_opinion_enabled());
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["changeReviewSecondOpinion"], json!(false));
+        assert!(!normalize_config(&saved).change_review_second_opinion_enabled());
+
+        let malformed = normalize_config(&json!({ "changeReviewSecondOpinion": "yes" }));
+        assert_eq!(malformed.change_review_second_opinion, None);
+        assert!(!malformed.change_review_second_opinion_enabled());
     }
 
     #[test]

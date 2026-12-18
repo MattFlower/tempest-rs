@@ -26,6 +26,7 @@ pub mod prompt;
 pub mod replay;
 mod rereview;
 pub mod scope;
+pub mod second_opinion;
 pub mod settings;
 pub mod snapshot;
 
@@ -1043,6 +1044,8 @@ fn run_review_inner(
     let reviewed_tree = scope::reviewed_tree(&scope.worktree, &git);
     // A change reviewed before is reviewed again only where it was edited
     // since (`rereview`); otherwise the report says why all of it was.
+    let had_prior_review_for_base = page::latest_report(paths, &scope.worktree.to_string_lossy())
+        .is_some_and(|prior| prior.base == scope.base);
     let (earlier, full_because) = match rereview::earlier(paths, &scope, &git, request.full) {
         Ok(earlier) => (Some(earlier), None),
         Err(why) => (None, Some(why)),
@@ -1432,6 +1435,7 @@ fn run_review_inner(
     let mut check_batch_failures = 0usize;
     let mut reading_duration_ms = 0u64;
     let mut reading_checked_count = 0usize;
+    let mut reading_answered_count = 0usize;
     let mut reading_batch_failures = 0usize;
     let mut harm_duration_ms = 0u64;
     if !asked_about.is_empty() {
@@ -1556,6 +1560,7 @@ fn run_review_inner(
         let answered = to_read.chunks(CHECK_BATCH).zip(answers).flat_map(|(batch, answers)| {
             answers.into_iter().flatten().map(move |answer| (batch, answer))
         });
+        let mut reading_answered_ids: HashSet<String> = HashSet::new();
         for (batch, answer) in answered {
             // Only about a finding that run was asked about: another run's
             // must not replace that run's answer.
@@ -1566,6 +1571,7 @@ fn run_review_inner(
             let Some(check) = checks.get_mut(&finding.id) else {
                 continue;
             };
+            reading_answered_ids.insert(finding.id.clone());
             check.reading = answer.reading;
             if answer.reading == Reading::Open {
                 let is_arch = finding.architecture;
@@ -1582,6 +1588,7 @@ fn run_review_inner(
                 check.other_reading = answer.other_reading;
             }
         }
+        reading_answered_count = reading_answered_ids.len();
         if unread > 0 {
             notes.push(
                 "Some findings under Fix were not checked for resting on one reading of the request, because that step did not finish. If a fix seems to go beyond what was asked for, ask before making it."
@@ -1635,6 +1642,7 @@ fn run_review_inner(
             }
         }
     }
+    let asked_about_count = asked_about.len();
     let checked_count = checks.len();
     let unchecked = decide::settle(&mut findings, checks, &decided);
     // What the earlier review found joins what this one did.
@@ -1730,7 +1738,6 @@ fn run_review_inner(
         notes,
     };
     save_report(paths, &report)?;
-    drop(tracker);
 
     if telemetry_enabled {
         let mut withheld_by_reason = BTreeMap::new();
@@ -1906,7 +1913,346 @@ fn run_review_inner(
         let _ = review_stats::append_telemetry(paths, &event);
     }
 
+    // Opt-in shadow second opinion: runs after normal settlement and saving on
+    // complete first reviews only (excluding re-reviews, `--full` / fallback
+    // re-runs of an already-reviewed change on the same base, and partial
+    // check/reading runs), taking `&report` immutably so it can never alter
+    // visible reports, ordering, saved decisions or agent instructions.
+    let is_complete_first_review = earlier.is_none()
+        && !had_prior_review_for_base
+        && !report.reviewers.iter().any(|run| run.error.is_some())
+        && !report.focused.as_ref().is_some_and(|run| run.error.is_some())
+        && pairing_mode != "text_fallback_error"
+        && check_batch_failures == 0
+        && checked_count == asked_about_count
+        && unchecked == 0
+        && reading_batch_failures == 0
+        && reading_answered_count == reading_checked_count;
+    if context.config.change_review_second_opinion_enabled() && is_complete_first_review {
+        run_second_opinion_shadow(context, paths, &scope, &git, request.request, &report);
+    }
+
+    drop(tracker);
     Ok(report)
+}
+
+/// Eligibility rule matching `tools/screen.py` (`route`): focused Follow-up in
+/// a newly added tracked file (with rename detection), `holds=yes`,
+/// `cause=before`, and `intent!=stated`, excluding carried findings and
+/// architecture checks. Must run after `decide::settle`, which moves prior
+/// owner decisions to `Tier::Withheld` (`AlreadyDecided`).
+pub fn second_opinion_is_eligible(finding: &Finding, added_files: &HashSet<&str>) -> bool {
+    if finding.architecture || finding.carried.is_some() {
+        return false;
+    }
+    if finding.tier != Tier::FollowUp || !finding.focused {
+        return false;
+    }
+    if !added_files.contains(finding.file.as_str()) {
+        return false;
+    }
+    let Some(check) = &finding.check else {
+        return false;
+    };
+    check.holds == Holds::Yes && check.cause == Cause::Before && check.intent != Intent::Stated
+}
+
+/// Select eligible Follow-up candidates in report order, bounded by normal
+/// checker limits.
+pub fn second_opinion_eligible_candidates<'a>(
+    findings: &'a [Finding],
+    added_files: &HashSet<&str>,
+) -> Vec<&'a Finding> {
+    findings
+        .iter()
+        .filter(|finding| second_opinion_is_eligible(finding, added_files))
+        .take(MAX_CHECKED)
+        .collect()
+}
+
+fn snapshot_is_fresh(scope: &ChangeScope, git: &Path, reviewed_tree: Option<&str>) -> bool {
+    let Some(expected_tree) = reviewed_tree else {
+        return false;
+    };
+    let Ok(head_out) = scope::git(&scope.worktree, git, &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    if head_out.trim() != scope.head {
+        return false;
+    }
+    scope::reviewed_tree(&scope.worktree, git).as_deref() == Some(expected_tree)
+}
+
+fn stale_second_opinion_record(
+    report: &ReviewReport,
+    candidates: &[&Finding],
+    batches_attempted: usize,
+    batches_failed: usize,
+    elapsed_ms: u64,
+) -> second_opinion::SecondOpinionReviewRecord {
+    second_opinion::SecondOpinionReviewRecord {
+        schema_version: second_opinion::SCHEMA_VERSION,
+        review_id: report.id.clone(),
+        ts_ms: crate::time::now_ms(),
+        agent: second_opinion::SECOND_OPINION_AGENT_NAME.to_owned(),
+        model: second_opinion::SECOND_OPINION_MODEL.to_owned(),
+        effort: second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+        eligible_count: candidates.len(),
+        batches_attempted,
+        batches_failed,
+        elapsed_ms,
+        status: second_opinion::ReviewOutcome::StaleSnapshot,
+        failure_kind: Some(second_opinion::FailureKind::StaleSnapshot),
+        candidates: candidates
+            .iter()
+            .map(|finding| second_opinion::CandidateRecord {
+                finding_id: finding.id.clone(),
+                status: second_opinion::CandidateStatus::Failed,
+                holds: None,
+                cause: None,
+                intent: None,
+                raw_tier: None,
+                proposed_action: None,
+                failure_kind: Some(second_opinion::FailureKind::StaleSnapshot),
+                elapsed_ms: 0,
+            })
+            .collect(),
+    }
+}
+
+fn saved_owner_actions_for_review(
+    paths: &Paths,
+    report: &ReviewReport,
+) -> Vec<(String, second_opinion::OwnerAction)> {
+    let repo = follow_ups::repository(report);
+    follow_ups::decisions(paths, &repo)
+        .into_iter()
+        .filter(|decision| decision.review == report.id)
+        .map(|decision| (decision.finding, follow_ups::owner_action(decision.action)))
+        .collect()
+}
+
+/// Run the shadow second opinion on a complete first review and append its
+/// metadata record to `change-review-second-opinion.jsonl`.
+///
+/// Takes `&ReviewReport` immutably and swallows all I/O and model errors so it
+/// can never alter or fail a Change Review.
+fn run_second_opinion_shadow(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+    scope: &ChangeScope,
+    git: &Path,
+    request_text: Option<&str>,
+    report: &ReviewReport,
+) {
+    let log_path = paths.change_review_second_opinion_file();
+    let added = scope.added_files();
+    let candidates = second_opinion_eligible_candidates(&report.findings, &added);
+
+    if !snapshot_is_fresh(scope, git, report.reviewed_tree.as_deref()) {
+        let record = stale_second_opinion_record(report, &candidates, 0, 0, 0);
+        second_opinion::append_review_and_reconcile(&log_path, record, || {
+            saved_owner_actions_for_review(paths, report)
+        });
+        return;
+    }
+
+    if candidates.is_empty() {
+        let record = second_opinion::SecondOpinionReviewRecord {
+            schema_version: second_opinion::SCHEMA_VERSION,
+            review_id: report.id.clone(),
+            ts_ms: crate::time::now_ms(),
+            agent: second_opinion::SECOND_OPINION_AGENT_NAME.to_owned(),
+            model: second_opinion::SECOND_OPINION_MODEL.to_owned(),
+            effort: second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+            eligible_count: 0,
+            batches_attempted: 0,
+            batches_failed: 0,
+            elapsed_ms: 0,
+            status: second_opinion::ReviewOutcome::Empty,
+            failure_kind: None,
+            candidates: Vec::new(),
+        };
+        let _ = second_opinion::append_event_to(
+            &log_path,
+            &second_opinion::SecondOpinionEvent::Review(record),
+        );
+        return;
+    }
+
+    let batches: Vec<&[&Finding]> = candidates.chunks(CHECK_BATCH).collect();
+    let prompts: Vec<String> = batches
+        .iter()
+        .map(|batch| prompt::route_check_prompt(scope, request_text, batch))
+        .collect();
+    let batches_attempted = prompts.len();
+
+    let started = Instant::now();
+    let batch_results: Vec<(Result<String, second_opinion::FailureKind>, u64)> =
+        std::thread::scope(|threads| {
+            let running: Vec<_> = prompts
+                .iter()
+                .map(|prompt_text| {
+                    threads.spawn(move || {
+                        let t0 = Instant::now();
+                        let out = settings::second_opinion_invocation(context, prompt_text)
+                            .and_then(|inv| {
+                                context.runner.run(&inv, &scope.worktree, CHECK_TIMEOUT)
+                            })
+                            .map_err(|err| second_opinion::classify_failure(&err));
+                        (out, t0.elapsed().as_millis() as u64)
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|thread| thread.join().unwrap_or((Err(second_opinion::FailureKind::Error), 0)))
+                .collect()
+        });
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    if !snapshot_is_fresh(scope, git, report.reviewed_tree.as_deref()) {
+        let batches_failed = batch_results.iter().filter(|(res, _)| res.is_err()).count();
+        let record = stale_second_opinion_record(
+            report,
+            &candidates,
+            batches_attempted,
+            batches_failed,
+            elapsed_ms,
+        );
+        second_opinion::append_review_and_reconcile(&log_path, record, || {
+            saved_owner_actions_for_review(paths, report)
+        });
+        return;
+    }
+
+    let mut sources = Sources::new(scope);
+    let mut batches_failed = 0usize;
+    let mut candidate_records = Vec::with_capacity(candidates.len());
+
+    for (batch, (reply, batch_ms)) in batches.iter().zip(batch_results) {
+        let batch_ids: HashSet<String> =
+            batch.iter().map(|finding| finding.id.trim().to_uppercase()).collect();
+        let parsed = match reply {
+            Ok(printed) => match second_opinion::parse_batch_answers(&printed, &batch_ids) {
+                Ok(map) => Ok(map),
+                Err(kind) => {
+                    batches_failed += 1;
+                    Err(kind)
+                }
+            },
+            Err(kind) => {
+                batches_failed += 1;
+                Err(kind)
+            }
+        };
+
+        match parsed {
+            Err(kind) => {
+                for finding in *batch {
+                    candidate_records.push(second_opinion::CandidateRecord {
+                        finding_id: finding.id.clone(),
+                        status: second_opinion::CandidateStatus::Failed,
+                        holds: None,
+                        cause: None,
+                        intent: None,
+                        raw_tier: None,
+                        proposed_action: None,
+                        failure_kind: Some(kind),
+                        elapsed_ms: batch_ms,
+                    });
+                }
+            }
+            Ok(mut answers) => {
+                for finding in *batch {
+                    let key = finding.id.trim().to_uppercase();
+                    match answers.remove(&key) {
+                        None => candidate_records.push(second_opinion::CandidateRecord {
+                            finding_id: finding.id.clone(),
+                            status: second_opinion::CandidateStatus::Failed,
+                            holds: None,
+                            cause: None,
+                            intent: None,
+                            raw_tier: None,
+                            proposed_action: None,
+                            failure_kind: Some(second_opinion::FailureKind::MissingAnswer),
+                            elapsed_ms: batch_ms,
+                        }),
+                        Some(Err(kind)) => {
+                            candidate_records.push(second_opinion::CandidateRecord {
+                                finding_id: finding.id.clone(),
+                                status: second_opinion::CandidateStatus::Failed,
+                                holds: None,
+                                cause: None,
+                                intent: None,
+                                raw_tier: None,
+                                proposed_action: None,
+                                failure_kind: Some(kind),
+                                elapsed_ms: batch_ms,
+                            })
+                        }
+                        Some(Ok(answer)) => {
+                            let quote_found = answer.intent != second_opinion::IntentVerdict::None
+                                && sources.has_quote(&answer.source, &answer.quote, request_text);
+                            let (raw_tier, proposed_action) = second_opinion::classify_verdict(
+                                answer.holds,
+                                answer.cause,
+                                answer.intent,
+                                quote_found,
+                            );
+                            candidate_records.push(second_opinion::CandidateRecord {
+                                finding_id: finding.id.clone(),
+                                status: second_opinion::CandidateStatus::Answered,
+                                holds: Some(answer.holds),
+                                cause: Some(answer.cause),
+                                intent: Some(answer.intent),
+                                raw_tier,
+                                proposed_action: Some(proposed_action),
+                                failure_kind: None,
+                                elapsed_ms: batch_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let answered = candidate_records
+        .iter()
+        .filter(|candidate| candidate.status == second_opinion::CandidateStatus::Answered)
+        .count();
+    let first_failure = candidate_records.iter().find_map(|candidate| candidate.failure_kind);
+    let status = if answered == candidate_records.len() {
+        second_opinion::ReviewOutcome::Completed
+    } else if answered > 0 {
+        second_opinion::ReviewOutcome::Partial
+    } else {
+        second_opinion::ReviewOutcome::Failed
+    };
+
+    let record = second_opinion::SecondOpinionReviewRecord {
+        schema_version: second_opinion::SCHEMA_VERSION,
+        review_id: report.id.clone(),
+        ts_ms: crate::time::now_ms(),
+        agent: second_opinion::SECOND_OPINION_AGENT_NAME.to_owned(),
+        model: second_opinion::SECOND_OPINION_MODEL.to_owned(),
+        effort: second_opinion::SECOND_OPINION_EFFORT.to_owned(),
+        eligible_count: candidates.len(),
+        batches_attempted,
+        batches_failed,
+        elapsed_ms,
+        status,
+        failure_kind: if status == second_opinion::ReviewOutcome::Completed {
+            None
+        } else {
+            first_failure
+        },
+        candidates: candidate_records,
+    };
+    second_opinion::append_review_and_reconcile(&log_path, record, || {
+        saved_owner_actions_for_review(paths, report)
+    });
 }
 
 #[cfg(test)]

@@ -1159,6 +1159,19 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     .description(
                         "Off: agents are not offered it. When asked: agents run it when you ask for one. Before every pull request: agents are told to run it, and fix what it finds, before opening one. Applies to agents started from now on.",
                     ),
+                )
+                .item(
+                    SettingItem::new(
+                        "Second-opinion shadow trial for follow-ups",
+                        switch(
+                            view,
+                            AppConfig::change_review_second_opinion_enabled,
+                            AppConfig::set_change_review_second_opinion_enabled,
+                        ),
+                    )
+                    .description(
+                        "Opt-in shadow trial (off by default). After a complete first review settles, independently asks gpt-6.1-terra (medium) about eligible focused Follow-ups in newly added files and records only local metadata in change-review-second-opinion.jsonl without changing the report or agent instructions.",
+                    ),
                 ),
         )
         .group(
@@ -2850,18 +2863,24 @@ mod tests {
         // Unset, it is "when asked"; a choice is saved under its key.
         view.read_with(cx, |app, cx| {
             assert_eq!(app.core.read(cx).config.change_review, None);
+            assert!(!app.core.read(cx).config.change_review_second_opinion_enabled());
         });
         view.update(cx, |app, cx| {
             app.change_config(
-                |config| config.change_review = ChangeReviewMode::from_key("off"),
+                |config| {
+                    config.change_review = ChangeReviewMode::from_key("off");
+                    config.set_change_review_second_opinion_enabled(true);
+                },
                 cx,
             );
         });
-        eventually(cx, "changeReview saved to config.json", |_| {
+        eventually(cx, "changeReview and second-opinion toggle saved to config.json", |_| {
             std::fs::read_to_string(&config_path)
                 .ok()
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .is_some_and(|disk| disk["changeReview"] == "off")
+                .is_some_and(|disk| {
+                    disk["changeReview"] == "off" && disk["changeReviewSecondOpinion"] == true
+                })
         });
     }
 

@@ -154,6 +154,8 @@ paths! {
     pr_triage_cache_dir => "pr-triage-cache";
     /// Local-only opt-in statistics for PR Review and Change Review.
     review_telemetry_file => "review-telemetry.jsonl";
+    /// Local-only opt-in shadow trial metrics for Change Review second opinion.
+    change_review_second_opinion_file => "change-review-second-opinion.jsonl";
     /// Redacted review-statistics bundles exported for sharing or Tempest sessions.
     review_telemetry_exports_dir => "review-stats-exports";
     /// Reverse patches saved before discarding hunks or lines in the Git view.
@@ -197,6 +199,7 @@ mod tests {
             paths.webpage_previews_dir(),
             paths.browser_captures_dir(),
             paths.perf_log_file(),
+            paths.change_review_second_opinion_file(),
         ] {
             assert!(path.starts_with("/data/tempest"), "{path:?}");
         }

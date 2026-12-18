@@ -236,6 +236,10 @@ are not merged.
   - `scope.rs`: what changed since the merge base with trunk (committed or
     not), by changed line. Rules (`CLAUDE.md`, `AGENTS.md`) are read from the
     **base** commit, so a change cannot write the rule it is judged by.
+  - `second_opinion.rs`: opt-in shadow trial that asks `gpt-6.1-terra`
+    (medium) independently about eligible focused Follow-ups in newly added
+    tracked files after normal settlement, logging metadata only to
+    `change-review-second-opinion.jsonl`.
   - `prompt.rs`: the reviewers' prompt, the pairing prompt and the check's.
   - `decide.rs`: severity, scope and evidence checks, pairing, and where a
     checked finding goes.
@@ -623,3 +627,18 @@ finding with the earlier one it repeats, and collecting the rounds' numbers.
 ## Architecture policy
 
 When the checkout or its review base has `.tempest/architecture.toml`, the review also checks tracked source dependencies against the base revision’s ratchet. Those findings reach the intent checker alongside reviewer findings. Rust fixes their cause and existence from the dependency graph. Only verified written intent or a verified passage supporting another reading can move one to Ask first. An unavailable checker or the unchecked single-reviewer cap leaves it under Fix.
+
+## Second-opinion shadow trial (opt-in)
+
+An opt-in shadow trial (`change_review/second_opinion.rs`) measures whether an independent route check should revisit confirmed focused Follow-ups in newly added files. It is **off by default** and never changes visible reports, ordering, saved follow-up decisions, or instructions to fixing agents.
+
+- **How to opt in:** turn on **Second-opinion shadow trial for follow-ups** under **Settings → Agents → Change Review**, or set `"changeReviewSecondOpinion": true` in `config.json`.
+- **When it runs:** only after normal settlement (`decide::settle`) and saving on **complete first reviews** (no earlier saved review for the same worktree and base, and both reviewers, focused pass when run, pairing, all main check findings, and all reading findings finished cleanly). Re-reviews, `--full`/fallback re-runs of an already-reviewed change on the same base, incomplete reviews, carried findings, and architecture checks are skipped.
+- **Eligibility:** focused Follow-ups (`tier == follow_up`, `focused == true`) in newly added tracked files of the reviewed diff (`git diff -M`, so renames and untracked files outside the diff are excluded) whose first check answered `holds=yes`, `cause=before`, and `intent!=stated`. Prior owner decisions have already been moved to `Withheld` (`already_decided`) by `decide::settle` and are excluded. Complete first reviews with a fresh snapshot and zero eligible findings skip the model call and are counted as `empty` reviews; stale snapshots are recorded as `stale_snapshot` even when zero findings qualify.
+- **Independent check:** runs `codex exec --sandbox read-only --skip-git-repo-check --ephemeral` with `gpt-6.1-terra` at `medium` effort, using the standard read-only checker context, request, and candidate claims plus the route comparison question (`prompt::route_check_prompt`), without the first checker's verdict. Uses normal checker batch limits (`CHECK_BATCH` / `MAX_CHECKED`) and timeout (`CHECK_TIMEOUT`). Never falls back to another agent or model automatically.
+- **Recording and isolation:** a confirmed new route (`new_path`) or faulty edit (`change`) that would place in **Ask first** or **Fix** is recorded only as `would_ask`; other valid answers are recorded as `keep_follow_up`, leaving the Follow-up untouched. Missing answers, malformed answers, stale snapshots (worktree `HEAD` or tracked tree changed before the call or differed when the call finished), timeouts, unavailable models, and runner errors are isolated under `failureKind` separately from negative decisions.
+- **Local metrics and privacy:** appended to `change-review-second-opinion.jsonl` (mode `0600`, rotated at 10 MiB to `.1`) in Tempest's data directory. Stores only review and finding IDs, model/effort, route classification (`holds`, `cause`, `intent`, `rawTier`), proposed action, elapsed time, isolated failure kinds, empty-review records, and subsequent owner decisions (`session`, `ticket`, `here`, `discard`, `undo`) recorded via `handle_follow_up` or `tempest review follow-up` while the trial remains enabled. Never writes source code, file paths, prompts, requests, ticket references, or raw responses.
+- **How to inspect results:**
+  - `tempest review second-opinion [--json]` — summarizes recorded complete first reviews (including empty reviews), eligible follow-ups, `would_ask` vs `keep_follow_up`, route classifications, isolated failures, elapsed-time median/max, and matched subsequent owner decisions.
+  - `tempest review second-opinion status [--json]` — reports opt-in state, pinned model/effort, log path, and record counts.
+  - `tempest review second-opinion clear [--json]` — deletes the local shadow trial log.

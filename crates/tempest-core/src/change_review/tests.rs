@@ -1638,3 +1638,1320 @@ fn an_old_concern_restated_against_the_fix_is_withheld_on_the_reviewed_code() {
     assert!(!new.check.as_ref().unwrap().reviewed_found);
     assert_eq!(two.round.unwrap().new_findings, 1);
 }
+
+mod second_opinion_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::change_review::second_opinion::{
+        self, CandidateStatus, CauseVerdict, FailureKind, OwnerAction, ProposedAction, RawTier,
+        ReviewOutcome, SECOND_OPINION_EFFORT, SECOND_OPINION_MODEL, SecondOpinionEvent,
+        SecondOpinionReviewRecord,
+    };
+    use crate::pr::understanding::{AgentInvocation, CommandRunner, ReviewAgentKind};
+
+    type Handler =
+        dyn Fn(&AgentInvocation, &Path, Duration) -> Result<String, String> + Send + Sync;
+
+    struct RecordingRunner {
+        calls: Arc<Mutex<Vec<AgentInvocation>>>,
+        handler: Arc<Handler>,
+    }
+
+    impl RecordingRunner {
+        fn new(
+            handler: impl Fn(&AgentInvocation, &Path, Duration) -> Result<String, String>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            Self { calls: Arc::new(Mutex::new(Vec::new())), handler: Arc::new(handler) }
+        }
+
+        fn calls(&self) -> Vec<AgentInvocation> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn second_opinion_calls(&self) -> Vec<AgentInvocation> {
+            self.calls()
+                .into_iter()
+                .filter(|inv| {
+                    inv.agent == ReviewAgentKind::Codex
+                        && inv.command.iter().any(|arg| arg == SECOND_OPINION_MODEL)
+                })
+                .collect()
+        }
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(
+            &self,
+            invocation: &AgentInvocation,
+            cwd: &Path,
+            timeout: Duration,
+        ) -> Result<String, String> {
+            self.calls.lock().unwrap().push(invocation.clone());
+            (self.handler)(invocation, cwd, timeout)
+        }
+    }
+
+    fn setup_binaries(dir: &Path, names: &[&str]) -> PathResolver {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in names {
+            let path = bin.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        PathResolver::with_search_path(crate::config::stand_in_search_path(&bin, &["git"]))
+    }
+
+    fn is_route_prompt(inv: &AgentInvocation) -> bool {
+        inv.stdin.as_deref().is_some_and(|p| {
+            p.contains("Compare the described entry point, recipient, guard and effect")
+        })
+    }
+
+    fn focused_item(title: &str, file: &str, line: usize) -> Value {
+        json!({
+            "title": title,
+            "file": file,
+            "line": line,
+            "input": "CANARY_SECRET_INPUT=token123",
+            "trace": format!("{file}:{line} emits unfiltered secret"),
+            "consequence": "Secret leak via new output"
+        })
+    }
+
+    #[test]
+    fn second_opinion_off_by_default_and_on_keeps_visible_outputs_identical_and_logs_metadata_only()
+    {
+        let repo = repository();
+        // Add a second newly added tracked file so we test both `new_path` (raw Ask)
+        // and `change` (raw Fix) mapping to `would_ask`.
+        std::fs::write(repo.path().join("src/new_b.rs"), "fn b() { /* CANARY_SOURCE_CODE */ }\n")
+            .unwrap();
+        super::scope::tests::sh(repo.path(), "git add src/new_b.rs");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+
+        let make_runner = || {
+            RecordingRunner::new(|inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if is_route_prompt(inv) {
+                    return Ok(json!({
+                        "findings": [
+                            {
+                                "key": "F2", "holds": "yes", "cause": "new_path", "intent": "none",
+                                "hand_off": "ask", "why": "CANARY_RAW_RESPONSE_NEW_PATH"
+                            },
+                            {
+                                "key": "F3", "holds": "yes", "cause": "change", "intent": "none",
+                                "hand_off": "fix", "why": "CANARY_RAW_RESPONSE_FAULTY_EDIT"
+                            }
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [],
+                        "outputs": ["src/new.rs", "src/new_b.rs"],
+                        "findings": [
+                            focused_item("CANARY_TITLE_NEW_RECIPIENT", "src/new.rs", 1),
+                            focused_item("CANARY_TITLE_FAULTY_EDIT", "src/new_b.rs", 1)
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("Two reviewers reviewed") {
+                    return Ok(json!({ "pairs": [] }).to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    return Ok(json!({
+                        "findings": [
+                            {
+                                "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+                                "why": "Confirmed fix on modified file."
+                            },
+                            {
+                                "key": "F2", "holds": "yes", "cause": "before", "intent": "none",
+                                "why": "CANARY_FIRST_VERDICT_WHY_A"
+                            },
+                            {
+                                "key": "F3", "holds": "yes", "cause": "before", "intent": "none",
+                                "why": "CANARY_FIRST_VERDICT_WHY_B"
+                            }
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping decide which review findings") {
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "reading": "one" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                // General reviewers.
+                if inv.agent == ReviewAgentKind::Claude {
+                    Ok(review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]))
+                        .to_string())
+                } else {
+                    Ok(review(json!([])).to_string())
+                }
+            })
+        };
+
+        let request = ReviewRequest {
+            request: Some("CANARY_USER_REQUEST add new routes"),
+            id: Some("cr-parity"),
+            full: true,
+            ..Default::default()
+        };
+
+        // 1. Default (OFF): no second-opinion call, no metrics file created.
+        let paths_off = Paths::new(scratch.path().join("data-off"));
+        let config_off = AppConfig::default();
+        assert!(!config_off.change_review_second_opinion_enabled());
+        let runner_off = make_runner();
+        let ctx_off = AgentContext {
+            config: &config_off,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_off,
+        };
+        let report_off = run_review(&ctx_off, &paths_off, repo.path(), &request).unwrap();
+        assert!(runner_off.second_opinion_calls().is_empty());
+        assert!(!paths_off.change_review_second_opinion_file().exists());
+
+        // 2. Opt-in (ON): exact same visible report, ordering, notes, and markdown.
+        let paths_on = Paths::new(scratch.path().join("data-on"));
+        let mut config_on = AppConfig::default();
+        config_on.set_change_review_second_opinion_enabled(true);
+        config_on.save(&paths_on).unwrap();
+        let runner_on = make_runner();
+        let ctx_on = AgentContext {
+            config: &config_on,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_on,
+        };
+        let report_on = run_review(&ctx_on, &paths_on, repo.path(), &request).unwrap();
+
+        assert_eq!(report_on.findings, report_off.findings);
+        assert_eq!(report_on.notes, report_off.notes);
+        assert_eq!(report_on.reviewers, report_off.reviewers);
+        assert_eq!(report_on.focused, report_off.focused);
+        assert_eq!(report_on.checker, report_off.checker);
+        assert_eq!(report_on.round, report_off.round);
+        let mut norm_on = report_on.clone();
+        norm_on.created_at_ms = report_off.created_at_ms;
+        assert_eq!(page::report_markdown(&norm_on), page::report_markdown(&report_off));
+        // Both follow-ups remain in FollowUp (never promoted to Ask or Fix).
+        assert_eq!(report_on.in_tier(Tier::FollowUp).count(), 2);
+
+        // Verify exact independent invocation of `gpt-6.1-terra` medium without first verdict.
+        let so_calls = runner_on.second_opinion_calls();
+        assert_eq!(so_calls.len(), 1);
+        let so_inv = &so_calls[0];
+        assert!(so_inv.command.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(so_inv.command.iter().any(|arg| arg == "--ephemeral"));
+        assert!(so_inv.command.windows(2).any(|w| w == ["-m", SECOND_OPINION_MODEL]));
+        assert!(
+            so_inv.command.windows(2).any(
+                |w| w == ["-c", &format!("model_reasoning_effort=\"{SECOND_OPINION_EFFORT}\"")]
+            )
+        );
+        let so_prompt = so_inv.stdin.as_deref().unwrap();
+        assert!(so_prompt.contains("CANARY_USER_REQUEST"));
+        assert!(so_prompt.contains("CANARY_TITLE_NEW_RECIPIENT"));
+        assert!(so_prompt.contains("CANARY_TITLE_FAULTY_EDIT"));
+        assert!(!so_prompt.contains("CANARY_FIRST_VERDICT_WHY_A"));
+        assert!(!so_prompt.contains("CANARY_FIRST_VERDICT_WHY_B"));
+        assert!(!so_prompt.contains("follow_up"));
+
+        // Verify separate private JSONL metrics without code, prompts, paths, or raw responses.
+        let log_path = paths_on.change_review_second_opinion_file();
+        assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let raw_log = std::fs::read_to_string(&log_path).unwrap();
+        for forbidden in [
+            "CANARY_SOURCE_CODE",
+            "CANARY_SECRET_INPUT",
+            "CANARY_USER_REQUEST",
+            "CANARY_TITLE_NEW_RECIPIENT",
+            "CANARY_TITLE_FAULTY_EDIT",
+            "CANARY_RAW_RESPONSE_NEW_PATH",
+            "CANARY_RAW_RESPONSE_FAULTY_EDIT",
+            "CANARY_FIRST_VERDICT_WHY_A",
+            "src/new.rs",
+            "src/new_b.rs",
+        ] {
+            assert!(!raw_log.contains(forbidden), "metrics leaked {forbidden}: {raw_log}");
+        }
+
+        let events = second_opinion::read_events(&log_path);
+        assert_eq!(events.len(), 1);
+        let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+        assert_eq!(rec.review_id, "cr-parity");
+        assert_eq!(rec.model, SECOND_OPINION_MODEL);
+        assert_eq!(rec.effort, SECOND_OPINION_EFFORT);
+        assert_eq!(rec.status, ReviewOutcome::Completed);
+        assert_eq!(rec.eligible_count, 2);
+        assert_eq!(rec.candidates.len(), 2);
+        assert_eq!(rec.candidates[0].finding_id, "F2");
+        assert_eq!(rec.candidates[0].cause, Some(CauseVerdict::NewPath));
+        assert_eq!(rec.candidates[0].raw_tier, Some(RawTier::Ask));
+        assert_eq!(rec.candidates[0].proposed_action, Some(ProposedAction::WouldAsk));
+        // Raw Fix is capped at `would_ask`.
+        assert_eq!(rec.candidates[1].finding_id, "F3");
+        assert_eq!(rec.candidates[1].cause, Some(CauseVerdict::Change));
+        assert_eq!(rec.candidates[1].raw_tier, Some(RawTier::Fix));
+        assert_eq!(rec.candidates[1].proposed_action, Some(ProposedAction::WouldAsk));
+
+        // Subsequent owner decisions are recorded without leaking references or titles,
+        // and saved follow-up decisions stay untouched on disk.
+        let follow_up_finding = report_on.in_tier(Tier::FollowUp).next().unwrap().clone();
+        follow_ups::decide(
+            &paths_on,
+            &report_on,
+            &follow_up_finding,
+            follow_ups::Action::Ticket,
+            Some("https://linear.app/secret/TEM-999"),
+        )
+        .unwrap();
+        let raw_after = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!raw_after.contains("TEM-999"), "{raw_after}");
+        let summary = second_opinion::summarize(&log_path);
+        assert_eq!(summary.owner_decisions_matched, 1);
+        assert_eq!(summary.candidates[0].owner_action, Some(OwnerAction::Ticket));
+
+        follow_ups::undo(&paths_on, &report_on, &follow_up_finding).unwrap();
+        let summary_undone = second_opinion::summarize(&log_path);
+        assert_eq!(summary_undone.owner_decisions_matched, 0);
+        assert_eq!(summary_undone.candidates[0].owner_action, None);
+        let owner_records_after_undo =
+            second_opinion::status(&log_path, true).owner_decision_records;
+        // Undoing an already-absent decision (`NotFound`) does not add a spurious record.
+        follow_ups::undo(&paths_on, &report_on, &follow_up_finding).unwrap();
+        assert_eq!(
+            second_opinion::status(&log_path, true).owner_decision_records,
+            owner_records_after_undo
+        );
+
+        // Turning the trial off stops recording new owner decisions.
+        config_on.set_change_review_second_opinion_enabled(false);
+        config_on.save(&paths_on).unwrap();
+        follow_ups::decide(
+            &paths_on,
+            &report_on,
+            &follow_up_finding,
+            follow_ups::Action::Here,
+            Some("abc1234"),
+        )
+        .unwrap();
+        assert_eq!(
+            second_opinion::status(&log_path, false).owner_decision_records,
+            owner_records_after_undo
+        );
+
+        // When the trial was OFF, deciding a follow-up does not create the trial log.
+        let off_fu = report_off.in_tier(Tier::FollowUp).next().unwrap().clone();
+        follow_ups::decide(&paths_off, &report_off, &off_fu, follow_ups::Action::Discard, None)
+            .unwrap();
+        assert!(!paths_off.change_review_second_opinion_file().exists());
+    }
+
+    #[test]
+    fn second_opinion_parity_excludes_renamed_prior_dismissed_explicit_intent_and_counts_empty_reviews()
+     {
+        let repo = repository();
+        // Create an existing file on main and rename it on work (respect rename detection).
+        super::scope::tests::sh(repo.path(), "git commit -q -am uncommitted_edit");
+        super::scope::tests::sh(repo.path(), "git checkout -q main");
+        std::fs::write(
+            repo.path().join("src/existing_route.rs"),
+            "fn route() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n",
+        )
+        .unwrap();
+        super::scope::tests::sh(
+            repo.path(),
+            "git add src/existing_route.rs && git commit -q -m existing_route",
+        );
+        super::scope::tests::sh(repo.path(), "git checkout -q work && git rebase -q main");
+        super::scope::tests::sh(repo.path(), "git mv src/existing_route.rs src/renamed_route.rs");
+        super::scope::tests::sh(repo.path(), "git config diff.renames false");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let paths = Paths::new(scratch.path().join("data"));
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+
+        // Record a prior dismissal for "Already dismissed route" in `src/new.rs`.
+        let prior_report = ReviewReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            id: "cr-prior".to_owned(),
+            worktree: repo.path().to_string_lossy().into_owned(),
+            repository: Some(follow_ups::repository_of(repo.path())),
+            base_name: "main".to_owned(),
+            base: "base".to_owned(),
+            head: "head".to_owned(),
+            created_at_ms: 1,
+            files_changed: 1,
+            additions: 1,
+            deletions: 0,
+            reviewers: Vec::new(),
+            focused: None,
+            checker: None,
+            request: None,
+            invoked_by: None,
+            reviewed_tree: None,
+            round: None,
+            findings: Vec::new(),
+            notes: Vec::new(),
+        };
+        let dismissed = Finding {
+            architecture: false,
+            id: "F1".to_owned(),
+            tier: Tier::FollowUp,
+            severity: Severity::Major,
+            title: "Already dismissed route".to_owned(),
+            file: "src/new.rs".to_owned(),
+            line: 1,
+            failure_scenario: "Input: secret\nsrc/new.rs:1\nSecret leak".to_owned(),
+            consequence: Consequence::SecretLeak,
+            trigger: Trigger::Unusual,
+            origin: Origin::Introduced,
+            evidence: String::new(),
+            rule: String::new(),
+            security: true,
+            focused: true,
+            reviewers: vec!["Codex".to_owned()],
+            corroborated: false,
+            grounded: false,
+            why: String::new(),
+            withheld_as: None,
+            check: None,
+            carried: None,
+        };
+        follow_ups::decide(&paths, &prior_report, &dismissed, follow_ups::Action::Discard, None)
+            .unwrap();
+
+        // Case A: Every follow-up is disqualified:
+        // - F1: in renamed file `src/renamed_route.rs`
+        // - F2: prior dismissal in `src/new.rs` (matched by `already_decided` pairing)
+        // - F3: explicit `intent=stated` in `src/new.rs` (unverified quote -> stays FollowUp)
+        // - F4: non-focused finding in `src/new.rs`
+        // - F5: focused finding in modified file `src/lib.rs`
+        let runner_empty = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [
+                        focused_item("Renamed route leak", "src/renamed_route.rs", 1),
+                        focused_item("Already dismissed route", "src/new.rs", 1),
+                        focused_item("Explicitly intended route", "src/new.rs", 1),
+                        focused_item("Modified file leak", "src/lib.rs", 20),
+                    ]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                // Match "Already dismissed route" against prior decision B1.
+                if prompt.contains("Already dismissed route") {
+                    for line in prompt.lines() {
+                        if let Some(rest) = line.strip_prefix("- A")
+                            && rest.contains("Already dismissed route")
+                        {
+                            let num = rest.split(':').next().unwrap();
+                            return Ok(json!({ "pairs": [{ "a": format!("A{num}"), "b": "B1" }] })
+                                .to_string());
+                        }
+                    }
+                }
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                // Parse keys from the JSON payload inside the prompt to answer deterministically.
+                let start = prompt.find("```json\n").unwrap() + 8;
+                let end = prompt[start..].find("\n```").unwrap() + start;
+                let items: Vec<Value> = serde_json::from_str(&prompt[start..end]).unwrap();
+                let answers: Vec<Value> = items
+                    .iter()
+                    .map(|item| {
+                        let key = item["key"].as_str().unwrap();
+                        let title = item["title"].as_str().unwrap();
+                        if title == "Explicitly intended route" {
+                            json!({
+                                "key": key, "holds": "yes", "cause": "before",
+                                "intent": "stated", "quote": "not in file", "source": "src/new.rs:1"
+                            })
+                        } else {
+                            json!({ "key": key, "holds": "yes", "cause": "before", "intent": "none" })
+                        }
+                    })
+                    .collect();
+                return Ok(json!({ "findings": answers }).to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if inv.agent == ReviewAgentKind::Claude {
+                Ok(review(json!([{
+                    "title": "Non focused finding in new file",
+                    "file": "src/new.rs", "line": 1,
+                    "caused_by_file": "src/new.rs", "caused_by_line": 1,
+                    "failure_scenario": "General finding",
+                    "consequence": "wrong_result", "trigger": "normal_use",
+                    "origin": "introduced", "evidence": "fn new() {}",
+                    "rule": "", "security": false
+                }]))
+                .to_string())
+            } else {
+                Ok(review(json!([])).to_string())
+            }
+        });
+        let ctx = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_empty,
+        };
+        let report_a = run_review(
+            &ctx,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-empty"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        // Verify the renamed, explicit-intent, non-focused, and modified-file findings are
+        // indeed in FollowUp, and the dismissed one is Withheld(AlreadyDecided).
+        assert_eq!(report_a.in_tier(Tier::FollowUp).count(), 4);
+        assert!(report_a.findings.iter().any(|f| {
+            f.title == "Already dismissed route"
+                && f.tier == Tier::Withheld
+                && f.withheld_as == Some(WithheldAs::AlreadyDecided)
+        }));
+        // None qualified -> NO unnecessary call to `gpt-6.1-terra`, and empty review IS counted.
+        assert!(runner_empty.second_opinion_calls().is_empty());
+
+        // Case B: Equivalent route in newly added file (fresh review directory) -> eligible,
+        // model returns `before` -> `keep_follow_up`.
+        let paths_equiv = Paths::new(scratch.path().join("data-equiv"));
+        let runner_equiv = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Equivalent new name route", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_b = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_equiv,
+        };
+        let _report_b = run_review(
+            &ctx_b,
+            &paths_equiv,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-equiv"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(runner_equiv.second_opinion_calls().len(), 1);
+
+        let summary_empty = second_opinion::summarize(&paths.change_review_second_opinion_file());
+        assert_eq!(summary_empty.reviews_total, 1);
+        assert_eq!(summary_empty.empty_reviews, 1);
+        assert_eq!(summary_empty.reviews_with_candidates, 0);
+
+        let summary_equiv =
+            second_opinion::summarize(&paths_equiv.change_review_second_opinion_file());
+        assert_eq!(summary_equiv.reviews_total, 1);
+        assert_eq!(summary_equiv.empty_reviews, 0);
+        assert_eq!(summary_equiv.reviews_with_candidates, 1);
+        assert_eq!(summary_equiv.keep_follow_up_total, 1);
+        assert_eq!(summary_equiv.would_ask_total, 0);
+        assert_eq!(summary_equiv.causes.get("before"), Some(&1));
+    }
+
+    #[test]
+    fn second_opinion_skips_rereviews_and_incomplete_first_reviews() {
+        let repo = repository();
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let paths = Paths::new(scratch.path().join("data"));
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+
+        // 1. Incomplete first review (one reviewer fails) -> skipped, no call, no record.
+        let paths_inc = Paths::new(scratch.path().join("data-inc"));
+        let runner_incomplete = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Leak in new file", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if inv.agent == ReviewAgentKind::Claude {
+                Err("Claude failed".to_owned())
+            } else {
+                Ok(review(json!([])).to_string())
+            }
+        });
+        let ctx_inc = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_incomplete,
+        };
+        let _ = run_review(
+            &ctx_inc,
+            &paths_inc,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-inc"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(runner_incomplete.second_opinion_calls().is_empty());
+        assert!(!paths_inc.change_review_second_opinion_file().exists());
+
+        // 2. Complete first review (creates baseline for re-review), then edit and run re-review.
+        let runner_ok = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Leak in new file", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order")
+                || prompt.starts_with("You are checking whether an edit")
+            {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_ok = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_ok,
+        };
+        let first = run_review(
+            &ctx_ok,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-first"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!first.round.as_ref().unwrap().is_rereview());
+        assert_eq!(runner_ok.second_opinion_calls().len(), 1);
+
+        // Edit the newly added file and run a re-review (`full: false`).
+        std::fs::write(repo.path().join("src/new.rs"), "fn new() { let x = 1; }\n").unwrap();
+        let rereview = run_review(
+            &ctx_ok,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-second"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(rereview.round.as_ref().unwrap().is_rereview());
+        // Still only 1 call (the first review's); re-review made zero second-opinion calls.
+        assert_eq!(runner_ok.second_opinion_calls().len(), 1);
+
+        // A `--full` re-run on the same worktree and base is also skipped (not a first review).
+        let full_rerun = run_review(
+            &ctx_ok,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-full-rerun"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!full_rerun.round.as_ref().unwrap().is_rereview());
+        assert_eq!(runner_ok.second_opinion_calls().len(), 1);
+        let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+        assert_eq!(events.len(), 1);
+
+        // 3. Missing per-finding reading answer makes the baseline review incomplete -> skipped.
+        let paths_missing_reading = Paths::new(scratch.path().join("data-missing-reading"));
+        let runner_missing_reading = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Leak in new file", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [
+                        { "key": "F1", "holds": "yes", "cause": "change", "intent": "none" },
+                        { "key": "F2", "holds": "yes", "cause": "before", "intent": "none" }
+                    ]
+                })
+                .to_string());
+            }
+            // Omit F1 from reading response (valid JSON array, missing item).
+            if prompt.starts_with("You are helping decide which review findings") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            if inv.agent == ReviewAgentKind::Claude {
+                Ok(review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]))
+                    .to_string())
+            } else {
+                Ok(review(json!([])).to_string())
+            }
+        });
+        let ctx_mr = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_missing_reading,
+        };
+        let _ = run_review(
+            &ctx_mr,
+            &paths_missing_reading,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-mr"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(runner_missing_reading.second_opinion_calls().is_empty());
+        assert!(!paths_missing_reading.change_review_second_opinion_file().exists());
+    }
+
+    #[test]
+    fn second_opinion_isolates_partial_malformed_timeout_unavailable_and_never_falls_back() {
+        let repo = repository();
+        std::fs::write(repo.path().join("src/new_b.rs"), "fn b() {}\n").unwrap();
+        super::scope::tests::sh(repo.path(), "git add src/new_b.rs");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+
+        let run_case = |case_id: &str,
+                        so_reply: Result<String, String>|
+         -> (SecondOpinionReviewRecord, Vec<AgentInvocation>) {
+            let paths = Paths::new(scratch.path().join(format!("data-{case_id}")));
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if is_route_prompt(inv) {
+                    return so_reply.clone();
+                }
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [], "outputs": [],
+                        "findings": [
+                            focused_item("Leak A", "src/new.rs", 1),
+                            focused_item("Leak B", "src/new_b.rs", 1)
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("Two reviewers reviewed") {
+                    return Ok(json!({ "pairs": [] }).to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    return Ok(json!({
+                        "findings": [
+                            { "key": "F1", "holds": "yes", "cause": "before", "intent": "none" },
+                            { "key": "F2", "holds": "yes", "cause": "before", "intent": "none" }
+                        ]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let report = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some(case_id), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(report.in_tier(Tier::FollowUp).count(), 2);
+            let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+            assert_eq!(events.len(), 1);
+            let SecondOpinionEvent::Review(rec) = events.into_iter().next().unwrap() else {
+                panic!("expected review record");
+            };
+            (rec, runner.calls())
+        };
+
+        // 1. Partial response: F1 answered as `new_path`, F2 omitted (`missing_answer`).
+        let (partial, _) = run_case(
+            "cr-partial",
+            Ok(json!({
+                "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+            })
+            .to_string()),
+        );
+        assert_eq!(partial.status, ReviewOutcome::Partial);
+        assert_eq!(partial.candidates[0].status, CandidateStatus::Answered);
+        assert_eq!(partial.candidates[0].proposed_action, Some(ProposedAction::WouldAsk));
+        assert_eq!(partial.candidates[1].status, CandidateStatus::Failed);
+        assert_eq!(partial.candidates[1].proposed_action, None);
+        assert_eq!(partial.candidates[1].failure_kind, Some(FailureKind::MissingAnswer));
+
+        // 2. Malformed JSON response -> `malformed_answer`, NOT `keep_follow_up`.
+        let (malformed, _) = run_case("cr-malformed", Ok("not valid json".to_owned()));
+        assert_eq!(malformed.status, ReviewOutcome::Failed);
+        assert_eq!(malformed.failure_kind, Some(FailureKind::MalformedAnswer));
+        assert!(malformed.candidates.iter().all(|c| {
+            c.status == CandidateStatus::Failed
+                && c.proposed_action.is_none()
+                && c.failure_kind == Some(FailureKind::MalformedAnswer)
+        }));
+
+        // 3. Timeout -> `timeout`, no retry/fallback.
+        let (timed_out, calls) =
+            run_case("cr-timeout", Err("Codex did not finish within 15 minutes.".to_owned()));
+        assert_eq!(timed_out.status, ReviewOutcome::Failed);
+        assert_eq!(timed_out.failure_kind, Some(FailureKind::Timeout));
+        assert_eq!(calls.iter().filter(|inv| is_route_prompt(inv)).count(), 1);
+
+        // 4. Unavailable model -> `unavailable_model`, never falls back to Claude or gpt-6.2-astra.
+        let (unavail, calls) = run_case(
+            "cr-unavail",
+            Err("Codex exited with code 1: model `gpt-6.1-terra` not found".to_owned()),
+        );
+        assert_eq!(unavail.status, ReviewOutcome::Failed);
+        assert_eq!(unavail.failure_kind, Some(FailureKind::UnavailableModel));
+        let route_calls: Vec<_> = calls.iter().filter(|inv| is_route_prompt(inv)).collect();
+        assert_eq!(route_calls.len(), 1);
+        assert_eq!(route_calls[0].agent, ReviewAgentKind::Codex);
+        assert!(route_calls[0].command.iter().any(|arg| arg == SECOND_OPINION_MODEL));
+
+        // 5. Missing Codex binary when running shadow pass directly -> `unavailable_model`,
+        //    ZERO fallback calls to Claude or any other agent.
+        let claude_only = tempfile::tempdir().unwrap();
+        let claude_resolver = setup_binaries(claude_only.path(), &["claude"]);
+        let claude_paths = Paths::new(claude_only.path().join("data"));
+        let claude_runner = RecordingRunner::new(|_inv, _cwd, _timeout| {
+            panic!("runner must not be called when codex binary is unavailable");
+        });
+        let claude_ctx = AgentContext {
+            config: &config,
+            resolver: &claude_resolver,
+            secrets: None,
+            runner: &claude_runner,
+        };
+        let scope_snap = ChangeScope::collect(repo.path(), Path::new("git"), None).unwrap();
+        let tree = scope::reviewed_tree(&scope_snap.worktree, Path::new("git"));
+        let fake_report = ReviewReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            id: "cr-no-codex".to_owned(),
+            worktree: scope_snap.worktree.to_string_lossy().into_owned(),
+            repository: None,
+            base_name: scope_snap.base_name.clone(),
+            base: scope_snap.base.clone(),
+            head: scope_snap.head.clone(),
+            created_at_ms: 1,
+            files_changed: scope_snap.files.len(),
+            additions: scope_snap.additions(),
+            deletions: scope_snap.deletions(),
+            reviewers: Vec::new(),
+            focused: None,
+            checker: Some("Claude".to_owned()),
+            request: None,
+            invoked_by: None,
+            reviewed_tree: tree,
+            round: None,
+            findings: vec![Finding {
+                architecture: false,
+                id: "F1".to_owned(),
+                tier: Tier::FollowUp,
+                severity: Severity::Major,
+                title: "Leak".to_owned(),
+                file: "src/new.rs".to_owned(),
+                line: 1,
+                failure_scenario: "Leak".to_owned(),
+                consequence: Consequence::SecretLeak,
+                trigger: Trigger::Unusual,
+                origin: Origin::Introduced,
+                evidence: String::new(),
+                rule: String::new(),
+                security: true,
+                focused: true,
+                reviewers: vec!["Codex".to_owned()],
+                corroborated: false,
+                grounded: false,
+                why: String::new(),
+                withheld_as: None,
+                check: Some(Check {
+                    holds: Holds::Yes,
+                    cause: Cause::Before,
+                    intent: Intent::None,
+                    ..Default::default()
+                }),
+                carried: None,
+            }],
+            notes: Vec::new(),
+        };
+        run_second_opinion_shadow(
+            &claude_ctx,
+            &claude_paths,
+            &scope_snap,
+            Path::new("git"),
+            None,
+            &fake_report,
+        );
+        assert!(claude_runner.calls().is_empty());
+        let events = second_opinion::read_events(&claude_paths.change_review_second_opinion_file());
+        assert_eq!(events.len(), 1);
+        let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+        assert_eq!(rec.status, ReviewOutcome::Failed);
+        assert_eq!(rec.failure_kind, Some(FailureKind::UnavailableModel));
+        assert_eq!(rec.candidates[0].failure_kind, Some(FailureKind::UnavailableModel));
+        assert_eq!(rec.candidates[0].proposed_action, None);
+    }
+
+    #[test]
+    fn second_opinion_isolates_stale_snapshots_before_and_during_model_run() {
+        // Case 1: Worktree changes BEFORE second opinion starts -> no model call, `stale_snapshot`.
+        {
+            let repo = repository();
+            let repo_path = repo.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+            let paths = Paths::new(scratch.path().join("data-before"));
+            let mut config = AppConfig::default();
+            config.set_change_review_second_opinion_enabled(true);
+
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [], "outputs": [],
+                        "findings": [focused_item("Leak", "src/new.rs", 1)]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    // Mutate a tracked file while the main check runs -> snapshot is stale before shadow pass.
+                    std::fs::write(repo_path.join("src/new.rs"), "fn new() { /* mutated */ }\n")
+                        .unwrap();
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let _ = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some("cr-stale-before"), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert!(runner.second_opinion_calls().is_empty());
+            let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+            let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+            assert_eq!(rec.status, ReviewOutcome::StaleSnapshot);
+            assert_eq!(rec.batches_attempted, 0);
+            assert_eq!(rec.candidates[0].failure_kind, Some(FailureKind::StaleSnapshot));
+            assert_eq!(rec.candidates[0].proposed_action, None);
+        }
+
+        // Case 2: Worktree changes WHILE `gpt-6.1-terra` is running -> answer discarded as `stale_snapshot`.
+        {
+            let repo = repository();
+            let repo_path = repo.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+            let paths = Paths::new(scratch.path().join("data-during"));
+            let mut config = AppConfig::default();
+            config.set_change_review_second_opinion_enabled(true);
+
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if is_route_prompt(inv) {
+                    // Mutate tracked file mid-flight before returning `new_path`.
+                    std::fs::write(repo_path.join("src/new.rs"), "fn new() { /* midflight */ }\n")
+                        .unwrap();
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are doing one focused pass") {
+                    return Ok(json!({
+                        "filters": [], "outputs": [],
+                        "findings": [focused_item("Leak", "src/new.rs", 1)]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are deciding which review findings") {
+                    return Ok(json!({
+                        "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                    })
+                    .to_string());
+                }
+                if prompt.starts_with("You are helping order") {
+                    return Ok(json!({ "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let _ = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some("cr-stale-during"), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(runner.second_opinion_calls().len(), 1);
+            let events = second_opinion::read_events(&paths.change_review_second_opinion_file());
+            let SecondOpinionEvent::Review(rec) = &events[0] else { panic!("expected review") };
+            assert_eq!(rec.status, ReviewOutcome::StaleSnapshot);
+            assert_eq!(rec.batches_attempted, 1);
+            assert_eq!(rec.candidates[0].failure_kind, Some(FailureKind::StaleSnapshot));
+            assert_eq!(rec.candidates[0].proposed_action, None);
+        }
+
+        // Case 3: Worktree changes BEFORE shadow pass when 0 candidates qualify ->
+        // recorded as `stale_snapshot`, NOT counted as an `empty` clean control.
+        {
+            let repo = repository();
+            let repo_path = repo.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+            let paths = Paths::new(scratch.path().join("data-stale-empty"));
+            let mut config = AppConfig::default();
+            config.set_change_review_second_opinion_enabled(true);
+
+            let runner = RecordingRunner::new(move |inv, _cwd, _timeout| {
+                let prompt = inv.stdin.as_deref().unwrap_or("");
+                if prompt.starts_with("You are doing one focused pass") {
+                    std::fs::write(
+                        repo_path.join("src/new.rs"),
+                        "fn new() { /* stale empty */ }\n",
+                    )
+                    .unwrap();
+                    return Ok(json!({ "filters": [], "outputs": [], "findings": [] }).to_string());
+                }
+                Ok(review(json!([])).to_string())
+            });
+            let ctx = AgentContext {
+                config: &config,
+                resolver: &resolver,
+                secrets: None,
+                runner: &runner,
+            };
+            let _ = run_review(
+                &ctx,
+                &paths,
+                repo.path(),
+                &ReviewRequest { id: Some("cr-stale-empty"), full: true, ..Default::default() },
+            )
+            .unwrap();
+            assert!(runner.second_opinion_calls().is_empty());
+            let summary = second_opinion::summarize(&paths.change_review_second_opinion_file());
+            assert_eq!(summary.reviews_total, 1);
+            assert_eq!(summary.empty_reviews, 0);
+            assert_eq!(summary.reviews_with_candidates, 0);
+            assert_eq!(summary.reviews_stale_snapshot, 1);
+        }
+    }
+
+    #[test]
+    fn eligibility_matches_screen_route_rule_exactly() {
+        let added = HashSet::from(["src/new_route.rs"]);
+        let base_follow_up = |id: &str, file: &str| Finding {
+            architecture: false,
+            id: id.to_owned(),
+            tier: Tier::FollowUp,
+            severity: Severity::Major,
+            title: "New output skips redaction".to_owned(),
+            file: file.to_owned(),
+            line: 12,
+            failure_scenario: "Secret reaches new output.".to_owned(),
+            consequence: Consequence::SecretLeak,
+            trigger: Trigger::Unusual,
+            origin: Origin::Introduced,
+            evidence: "emit(raw)".to_owned(),
+            rule: String::new(),
+            security: true,
+            focused: true,
+            reviewers: vec!["Codex".to_owned()],
+            corroborated: false,
+            grounded: true,
+            why: "it holds, and the code behaved this way before the change".to_owned(),
+            withheld_as: None,
+            check: Some(Check {
+                holds: Holds::Yes,
+                cause: Cause::Before,
+                intent: Intent::None,
+                ..Default::default()
+            }),
+            carried: None,
+        };
+
+        assert!(second_opinion_is_eligible(&base_follow_up("F1", "src/new_route.rs"), &added));
+
+        let mut req_other = base_follow_up("F2", "src/new_route.rs");
+        req_other.check.as_mut().unwrap().intent = Intent::RequiredOtherwise;
+        assert!(second_opinion_is_eligible(&req_other, &added));
+
+        let mut stated = base_follow_up("F3", "src/new_route.rs");
+        stated.check.as_mut().unwrap().intent = Intent::Stated;
+        assert!(!second_opinion_is_eligible(&stated, &added));
+
+        let mut unfocused = base_follow_up("F4", "src/new_route.rs");
+        unfocused.focused = false;
+        assert!(!second_opinion_is_eligible(&unfocused, &added));
+
+        assert!(!second_opinion_is_eligible(&base_follow_up("F5", "src/renamed.rs"), &added));
+
+        let mut arch = base_follow_up("F6", "src/new_route.rs");
+        arch.architecture = true;
+        assert!(!second_opinion_is_eligible(&arch, &added));
+
+        let mut carried = base_follow_up("F7", "src/new_route.rs");
+        carried.carried = Some(Carried {
+            review: "cr-prev".to_owned(),
+            id: "F1".to_owned(),
+            rounds: 1,
+            standing: Standing::Unchanged,
+            ..Default::default()
+        });
+        assert!(!second_opinion_is_eligible(&carried, &added));
+    }
+
+    #[test]
+    fn owner_decisions_on_carried_follow_ups_and_mid_shadow_decisions_are_recorded() {
+        let repo = repository();
+        let scratch = tempfile::tempdir().unwrap();
+        let resolver = setup_binaries(scratch.path(), &["claude", "codex"]);
+        let paths = Paths::new(scratch.path().join("data"));
+        let mut config = AppConfig::default();
+        config.set_change_review_second_opinion_enabled(true);
+        config.save(&paths).unwrap();
+
+        // Case 1: Decision made AFTER `save_report` while `gpt-6.1-terra` is still running
+        // is reconciled as soon as the shadow `Review` record is appended.
+        let paths_mid = Paths::new(scratch.path().join("data-mid"));
+        config.save(&paths_mid).unwrap();
+        let paths_mid_hook = paths_mid.clone();
+        let runner_mid = RecordingRunner::new(move |inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                // Report is already saved on disk; simulate owner deciding F1 mid-shadow.
+                let (saved_report, saved_fu) =
+                    follow_ups::find(&paths_mid_hook, "cr-mid", "F1").unwrap();
+                follow_ups::decide(
+                    &paths_mid_hook,
+                    &saved_report,
+                    &saved_fu,
+                    follow_ups::Action::Discard,
+                    None,
+                )
+                .unwrap();
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Mid-shadow leak", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order") {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_mid = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_mid,
+        };
+        let _ = run_review(
+            &ctx_mid,
+            &paths_mid,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-mid"), full: true, ..Default::default() },
+        )
+        .unwrap();
+        let summary_mid = second_opinion::summarize(&paths_mid.change_review_second_opinion_file());
+        assert_eq!(summary_mid.owner_decisions_matched, 1);
+        assert_eq!(summary_mid.candidates[0].owner_action, Some(OwnerAction::Discard));
+
+        // Case 2: First review -> re-review carries the Follow-up -> owner decides using the
+        // re-review's report ID -> logged against the originating first review's candidate.
+        let runner_carry = RecordingRunner::new(|inv, _cwd, _timeout| {
+            let prompt = inv.stdin.as_deref().unwrap_or("");
+            if is_route_prompt(inv) {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are doing one focused pass") {
+                return Ok(json!({
+                    "filters": [], "outputs": [],
+                    "findings": [focused_item("Carried leak", "src/new.rs", 1)]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("Two reviewers reviewed") {
+                return Ok(json!({ "pairs": [] }).to_string());
+            }
+            if prompt.starts_with("You are deciding which review findings") {
+                return Ok(json!({
+                    "findings": [{ "key": "F1", "holds": "yes", "cause": "before", "intent": "none" }]
+                })
+                .to_string());
+            }
+            if prompt.starts_with("You are helping order")
+                || prompt.starts_with("You are checking whether an edit")
+            {
+                return Ok(json!({ "findings": [] }).to_string());
+            }
+            Ok(review(json!([])).to_string())
+        });
+        let ctx_carry = AgentContext {
+            config: &config,
+            resolver: &resolver,
+            secrets: None,
+            runner: &runner_carry,
+        };
+        let first = run_review(
+            &ctx_carry,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-orig"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(first.in_tier(Tier::FollowUp).count(), 1);
+
+        // Edit an unrelated file and run a re-review so the Follow-up is carried into `cr-rerev`.
+        let lib = std::fs::read_to_string(repo.path().join("src/lib.rs")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), lib.replace("line 5\n", "line five\n"))
+            .unwrap();
+        let second = run_review(
+            &ctx_carry,
+            &paths,
+            repo.path(),
+            &ReviewRequest { id: Some("cr-rerev"), full: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(second.round.as_ref().unwrap().is_rereview());
+        let carried_fu = second.in_tier(Tier::FollowUp).next().unwrap().clone();
+        assert_eq!(carried_fu.carried.as_ref().unwrap().review, "cr-orig");
+
+        // Owner decides via the re-review's report (`cr-rerev`), matching `cr-orig`'s tracked candidate.
+        follow_ups::decide(
+            &paths,
+            &second,
+            &carried_fu,
+            follow_ups::Action::Ticket,
+            Some("TEM-42"),
+        )
+        .unwrap();
+        let summary_carry = second_opinion::summarize(&paths.change_review_second_opinion_file());
+        assert_eq!(summary_carry.owner_decisions_matched, 1);
+        assert_eq!(summary_carry.candidates[0].review_id, "cr-orig");
+        assert_eq!(summary_carry.candidates[0].owner_action, Some(OwnerAction::Ticket));
+    }
+}

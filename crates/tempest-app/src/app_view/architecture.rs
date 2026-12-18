@@ -117,6 +117,7 @@ impl AppView {
         let own_id = self.window_id.clone();
         let others = self.core.update(cx, |core, cx| {
             core.forget_worktree(path, cx);
+            core.unbind_pr_watches_for_worktree(path, cx);
             for list in core.worktrees.values_mut() {
                 list.retain(|w| w.path != path);
             }

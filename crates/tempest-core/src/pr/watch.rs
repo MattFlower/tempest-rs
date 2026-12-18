@@ -83,6 +83,11 @@ pub struct Watch {
     pub quiet_since: Option<u64>,
     /// Merged or closed, and dealt with.
     pub finished: bool,
+    /// User (or worktree removal) explicitly turned off watch options for this
+    /// pull request, so PR defaults will not re-enable them without hiding the
+    /// pull request from the Session panel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defaults_opted_out: bool,
 }
 
 impl Watch {
@@ -99,6 +104,7 @@ impl Watch {
             && !self.auto_archive
             && !self.dismissed
             && !self.finished
+            && !self.defaults_opted_out
             && self.fix_since.is_none()
             && self.agent_id.is_none()
             && self.worktree_path.is_none()
@@ -320,6 +326,7 @@ fn merge_duplicate_watch(
     other_is_canonical: bool,
 ) {
     let dismissed = into.dismissed || other.dismissed;
+    let defaults_opted_out = into.defaults_opted_out || other.defaults_opted_out;
     if prefer_candidate_watch(into, *into_is_canonical, &other, other_is_canonical) {
         std::mem::swap(into, &mut other);
         *into_is_canonical = other_is_canonical;
@@ -328,6 +335,9 @@ fn merge_duplicate_watch(
         let head = checks::check_run_key_head(&key).to_owned();
         into.manually_sent_check_runs.insert(key);
         into.touch_check_run_head(&head);
+    }
+    if defaults_opted_out {
+        into.defaults_opted_out = true;
     }
     if dismissed {
         into.dismissed = true;
@@ -340,6 +350,12 @@ fn merge_duplicate_watch(
 impl WatchStore {
     pub fn file(paths: &Paths) -> PathBuf {
         paths.root().join("pr-watch.json")
+    }
+
+    /// Normalize a pull request URL using the exact key policy used by
+    /// [`WatchStore::load`], [`WatchStore::get`], and [`WatchStore::entry`].
+    pub fn store_key(url: &str) -> String {
+        watch_key(url)
     }
 
     /// An empty store that saves to `path`.

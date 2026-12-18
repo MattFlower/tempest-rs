@@ -2877,6 +2877,218 @@ impl AppView {
         self.select_worktree(&choice.path, window, cx);
     }
 
+    /// Jump to a PR watch's worktree (and its agent tab when still live),
+    /// closing Settings and any covering views first.
+    pub(super) fn focus_pr_watch_target(
+        &mut self,
+        worktree_path: &str,
+        agent_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings(cx);
+        if let Some(tid) = agent_id {
+            let terminal_in_worktree = {
+                let core = self.core.read(cx);
+                core.hosted.get(tid).is_some_and(|h| h.worktree == worktree_path)
+                    || core.locate_terminal(tid).is_some_and(|(wt, _, _)| wt == worktree_path)
+            };
+            if terminal_in_worktree {
+                self.focus_terminal(tid.to_owned(), cx);
+                return;
+            }
+        }
+        let repo_id = {
+            let core = self.core.read(cx);
+            if !core.is_listed_worktree(worktree_path) {
+                return;
+            }
+            core.worktrees.iter().find_map(|(repo_id, wts)| {
+                wts.iter().any(|wt| wt.path == worktree_path).then(|| repo_id.clone())
+            })
+        };
+        let owner = self
+            .core
+            .read(cx)
+            .primary_window_for(worktree_path)
+            .filter(|w| w.id != self.window_id)
+            .map(|w| (w.handle, w.view.clone()));
+        if let Some((handle, view)) = owner {
+            let path = worktree_path.to_owned();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, other_window, cx| {
+                    other_window.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.vcs_mode.remove(&path);
+                        app.reveal_selected_worktree(other_window, cx);
+                    });
+                });
+            });
+            return;
+        }
+        self.vcs_mode.remove(worktree_path);
+        self.reveal_selected_worktree(window, cx);
+        if let Some(repo_id) = repo_id {
+            self.core.update(cx, |core, cx| core.expand_repo(&repo_id, cx));
+            if self.is_worktree_hidden(worktree_path, cx) {
+                self.hidden_shown.insert(repo_id);
+            }
+        }
+        self.select_worktree(worktree_path, window, cx);
+    }
+
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (notice, action) = if let Some(local) = self.notice.clone() {
+            (local, None)
+        } else {
+            let core = self.core.read(cx);
+            let notice = core.notice.clone()?;
+            let action = core.active_notice_action().cloned();
+            (notice, action)
+        };
+        let Some(action) = action else {
+            return Some(
+                div()
+                    .id("notice")
+                    .absolute()
+                    .bottom_4()
+                    .right_4()
+                    .max_w(px(480.))
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme::red())
+                    .bg(theme::surface0())
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        this.core.update(cx, |core, cx| {
+                            core.clear_notice();
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }))
+                    .child(notice)
+                    .into_any_element(),
+            );
+        };
+        match action {
+            core::NoticeActionKind::PrAutoFix { url, worktree_path, agent_id } => {
+                let core = self.core.read(cx);
+                let go_worktree = worktree_path.filter(|wt| core.is_listed_worktree(wt));
+                let can_view_pr = pr_watch::has_pr_reference(&url);
+                let mut actions = div().flex().items_center().justify_end().gap_2();
+                if let Some(wt) = go_worktree {
+                    let agent = agent_id.clone();
+                    let btn = div().child(
+                        Button::new("notice-autofix-go-worktree")
+                            .outline()
+                            .xsmall()
+                            .label("Go to Worktree")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.notice = None;
+                                this.core.update(cx, |core, cx| {
+                                    core.clear_notice();
+                                    cx.notify();
+                                });
+                                this.focus_pr_watch_target(&wt, agent.as_deref(), window, cx);
+                                cx.notify();
+                            })),
+                    );
+                    #[cfg(test)]
+                    let btn = btn.debug_selector(|| "notice-autofix-go-worktree".into());
+                    actions = actions.child(btn);
+                }
+                if can_view_pr {
+                    let view_url = url.clone();
+                    let btn = div().child(
+                        Button::new("notice-autofix-view-pr")
+                            .outline()
+                            .xsmall()
+                            .label("View PR")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.notice = None;
+                                this.core.update(cx, |core, cx| {
+                                    core.clear_notice();
+                                    cx.notify();
+                                });
+                                this.view_pr_changes(&view_url, window, cx);
+                                cx.notify();
+                            })),
+                    );
+                    #[cfg(test)]
+                    let btn = btn.debug_selector(|| "notice-autofix-view-pr".into());
+                    actions = actions.child(btn);
+                }
+                let turn_off_url = url;
+                let turn_off = div().child(
+                    Button::new("notice-autofix-turn-off")
+                        .danger()
+                        .xsmall()
+                        .label("Turn off Auto-fix")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.notice = None;
+                            this.core.update(cx, |core, cx| {
+                                core.disable_pr_auto_fix(&turn_off_url, cx);
+                            });
+                            cx.notify();
+                        })),
+                );
+                #[cfg(test)]
+                let turn_off = turn_off.debug_selector(|| "notice-autofix-turn-off".into());
+                actions = actions.child(turn_off);
+
+                let dismiss = div().flex_none().child(
+                    Button::new("notice-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            this.core.update(cx, |core, cx| {
+                                core.clear_notice();
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })),
+                );
+                #[cfg(test)]
+                let dismiss = dismiss.debug_selector(|| "notice-dismiss".into());
+
+                Some(
+                    div()
+                        .id("notice")
+                        .absolute()
+                        .bottom_4()
+                        .right_4()
+                        .max_w(px(520.))
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme::red())
+                        .bg(theme::surface0())
+                        .text_size(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .occlude()
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(notice))
+                                .child(dismiss),
+                        )
+                        .child(actions)
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
     /// Look again for the files matching the palette's query, if what was
     /// found is not of the query and list it has now. With no query that
     /// is the first few, at once; otherwise it is looked for off the main
@@ -7082,32 +7294,7 @@ impl Render for AppView {
             .children(self.render_repo_menu(cx))
             .children(self.render_file_menu(cx))
             .children(self.render_tab_menu(cx))
-            .children(self.notice.clone().or_else(|| self.core.read(cx).notice.clone()).map(
-                |notice| {
-                    div()
-                        .id("notice")
-                        .absolute()
-                        .bottom_4()
-                        .right_4()
-                        .max_w(px(480.))
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme::red())
-                        .bg(theme::surface0())
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            this.core.update(cx, |core, cx| {
-                                core.notice = None;
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }))
-                        .child(notice)
-                },
-            ))
+            .children(self.render_notice(cx))
             .children(self.render_dialog(cx))
             .children(self.render_about(window, cx))
     }

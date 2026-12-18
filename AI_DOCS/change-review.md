@@ -498,12 +498,35 @@ report therefore has two distinct modes (`change_review/replay.rs::harm_plan`):
     rounds;
   - enforces production caps (`MAX_FOLLOW_UPS_CHECKED` for location-based Asks
     and `MAX_WEIGHED = MAX_CHECKED + MAX_FOLLOW_UPS_CHECKED` total).
-- **Mismatch detection:** `harm_plan`, `validate_harm_saved`, and
-  `compare_stage_runs` validate report metadata completeness, finding-ID sets,
-  replay mode (`exact` vs `reconstructed`), stage, batch count, prompt keys, and
-  final-ID mappings. `stage_eval` prints exact vs reconstructed report counts
-  and exits non-zero on any replay or `--compare` mismatch instead of silently
-  scoring an incomplete intersection.
+- **Mismatch detection:** `harm_plan`, `validate_harm_saved`,
+  `validate_stage_placed`, and `compare_stage_runs` validate report metadata
+  completeness, finding-ID sets, replay mode (`exact` vs `reconstructed`),
+  stage, saved mismatches, batch coverage, prompt keys, and final-ID mappings:
+  - For `--stage check` and `--stage reading`, `validate_stage_placed` checks
+    that flattened batch `asked` keys and effective finding IDs cover the
+    expected report sequence once, in order, with direct final-ID keys (no
+    missing, extra, duplicate, reordered, empty, or mismatched-`findingIds`
+    batches). Failed batches (`error` set) remain valid when their `asked` keys
+    cover the expected sequence, distinguishing an unanswered finding from one
+    never asked. Legacy saved runs without optional `stage`, `mode`, or
+    `expected_ids` fields still validate cleanly when their placements and
+    batches match the report.
+  - `compare_stage_runs` surfaces saved `mismatches` on either side,
+    contradictory `expected_ids`, shared omissions against recorded
+    expectations, and internal batch/placement inconsistencies even on legacy
+    runs. Its `ComparisonResult::status()` distinguishes `Complete`,
+    `LegacyUnverified` (neither legacy side recorded `expected_ids`, so key
+    overlap alone cannot establish completeness without the source reports),
+    and `Incomplete`, never presenting incomplete overlap as unqualified
+    agreement.
+  - During `stage_eval --compare`, both the primary run and the `--compare` run
+    are independently validated against the same report-derived inputs (even if
+    one side only carries saved `mismatches`), rejecting invalid report stems
+    with path components and saved `case` values inconsistent with the report
+    stem before grading either side. `stage_eval` prints exact vs reconstructed
+    counts and exits non-zero on any replay or comparison mismatch. Saved run
+    JSON continues writing snake_case `expected_ids` on disk while accepting
+    camelCase `expectedIds` as a deserialization alias.
 - **Remaining fidelity limitations:**
   - Older reports without `harmStage` cannot recover original pre-sort keys,
     pre-sort `asked_about` ordering (including the interleaving of `to_check`

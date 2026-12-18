@@ -13,6 +13,17 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.52.0] - 2026-12-18
+
+### Added
+
+- **Informational provenance for Change Review citations.** Under **Ask first** in Change Review reports (in the app, Markdown pages, `tempest review` output, and `--json` reports), quoted statements of intent and alternative-reading passages now note whether the text came from the request, was already present at base (including text removed in the reviewed version), was found only in the reviewed version at the cited path, matched only across combined diff lines, could not be compared with base, came from an unavailable source outside the worktree, or was not found inside the inspected source. Placement and verification rules stay unchanged, and older saved reports continue to load and display cleanly.
+
+### Fixed
+
+- **Prevented stale finding-number references in Change Review harm explanations.** Previously, a "Serious if left" explanation could cite another finding's number (such as `F10`) that shifted to a different finding after sorting or when carried into a re-review. Change Review now asks for self-contained explanations grounded in a realistic, reachable trigger and omits any explanation containing a finding ID token (including on carried findings) while keeping the finding, its seriousness ranking, claim, and evidence intact and rendering `Serious if left` without a dangling colon. The same safeguard now also applies when opening an older saved report (in the app, Markdown pages, `tempest review show`, or `--json` / MCP output), without modifying the saved file on disk.
+- **Complete harm-ranking replay and mismatch detection in Change Review stage evaluations.** Previously, replaying `--stage harm` in `stage_eval` dropped **Ask first** findings that reached that tier through an open reading of the request or a rules-versus-checker scope disagreement, lost pre-sort keys and batch membership after renumbering, and could silently score incomplete `--compare` runs. New Change Review reports now record lightweight harm-ranking input metadata (without duplicating source text or changing visible review output) so `--stage harm` replays the exact original keys, ordering, batches, and missing-answer status mapped back to final finding IDs, while older reports fall back to final-evidence reconstruction (excluding carried items and respecting caps), report exact versus reconstructed counts, and fail with explicit diagnostics on replay or comparison mismatches.
+
 ## [0.51.0] - 2026-12-17
 
 ### Added

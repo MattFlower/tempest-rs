@@ -353,6 +353,10 @@ impl Tool {
         Self { binary: binary.to_owned(), configured, resolver }
     }
 
+    pub(crate) fn resolved_path(&self) -> Option<std::path::PathBuf> {
+        self.resolver.resolve(&self.binary, self.configured.as_deref()).ok()
+    }
+
     /// Build a [`Command`] with the resolved binary and login-shell `PATH`.
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, VcsError> {
         let program = self

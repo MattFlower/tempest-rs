@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ pub struct Ran {
     /// `None` when it was killed.
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
 }
 
 #[cfg(unix)]
@@ -53,6 +55,23 @@ pub fn run_with_timeout(
     stdin: Option<&str>,
     timeout: Duration,
 ) -> Option<Ran> {
+    run_with_timeout_cancel(command, env, cwd, stdin, timeout, None)
+}
+
+/// Run a command with an optional cancellation flag. When `cancel` becomes
+/// `true`, the child's entire process group is killed promptly and `Ran::cancelled`
+/// is set to `true`.
+pub fn run_with_timeout_cancel(
+    command: &[String],
+    env: Option<&BTreeMap<String, String>>,
+    cwd: Option<&Path>,
+    stdin: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<Ran> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Some(Ran { cancelled: true, ..Default::default() });
+    }
     let (program, arguments) = command.split_first()?;
     let mut building = Command::new(program);
     building
@@ -103,19 +122,23 @@ pub fn run_with_timeout(
     let out = gather(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
     let err = gather(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
 
-    let (exit_code, timed_out) = loop {
+    let (exit_code, timed_out, cancelled) = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            kill_group(&mut child);
+            break (None, false, true);
+        }
         match child.try_wait() {
-            Ok(Some(status)) => break (status.code(), false),
+            Ok(Some(status)) => break (status.code(), false, false),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 kill_group(&mut child);
-                break (None, true);
+                break (None, true, false);
             }
         }
     };
     // Both streams normally end with the command. If something it left
     // running holds them open, what has been read is what there is.
-    if !timed_out {
+    if !timed_out && !cancelled {
         let patience = Instant::now() + DRAIN_GRACE;
         for _ in 0..2 {
             let left = patience.saturating_duration_since(Instant::now());
@@ -130,7 +153,7 @@ pub fn run_with_timeout(
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
     };
-    Some(Ran { stdout: text(&out), stderr: text(&err), exit_code, timed_out })
+    Some(Ran { stdout: text(&out), stderr: text(&err), exit_code, timed_out, cancelled })
 }
 
 /// Start `command` with no descriptors but its standard input, output and
@@ -241,7 +264,8 @@ mod tests {
                 stdout: "typed".into(),
                 stderr: "err\n".into(),
                 exit_code: Some(3),
-                timed_out: false
+                timed_out: false,
+                cancelled: false,
             }
         );
         // More than a pipe holds, on both streams at once.

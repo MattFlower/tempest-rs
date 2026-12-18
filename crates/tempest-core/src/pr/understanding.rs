@@ -14,7 +14,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -28,7 +29,18 @@ use super::signals::DiffSignals;
 use super::unified_diff::{DiffFile, parse_diff_git_header};
 use crate::config::{AppConfig, PathResolver, Paths, write_atomic};
 use crate::diff::{CONTEXT, RowKind};
-use crate::process::run_with_timeout;
+use crate::process::{Ran, run_with_timeout_cancel};
+
+pub(crate) fn run_process_cancellable(
+    command: &[String],
+    env: Option<&BTreeMap<String, String>>,
+    cwd: Option<&Path>,
+    stdin: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<Ran> {
+    run_with_timeout_cancel(command, env, cwd, stdin, timeout, cancel)
+}
 use crate::secrets::SecretStore;
 
 pub const GUIDE_SCHEMA_VERSION: u32 = 1;
@@ -1828,6 +1840,65 @@ fn head_and_tail_chars(text: &str, max: usize) -> String {
     format!("{}\n…\n{}", &text[..head_end], &text[tail_start..])
 }
 
+/// Runs the agent as a child process (no shell), cancelling promptly if `cancel` is set.
+#[derive(Clone, Debug)]
+pub struct CancellableProcessRunner {
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl CommandRunner for CancellableProcessRunner {
+    fn run(
+        &self,
+        invocation: &AgentInvocation,
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        run_agent_process(invocation, cwd, timeout, Some(self.cancel.as_ref()))
+    }
+}
+
+fn run_agent_process(
+    invocation: &AgentInvocation,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let name = invocation.agent.display_name();
+    let ran = run_with_timeout_cancel(
+        &invocation.command,
+        Some(&invocation.env),
+        Some(cwd),
+        invocation.stdin.as_deref(),
+        timeout,
+        cancel,
+    )
+    .ok_or_else(|| format!("Could not start {name}."))?;
+    if ran.cancelled {
+        // Matches `change_review::CANCELLED_ERROR` without adding an arch cycle edge.
+        return Err("Review cancelled.".to_owned());
+    }
+    if ran.timed_out {
+        return Err(format!("{name} did not finish within {} minutes.", timeout.as_secs() / 60));
+    }
+    if ran.exit_code != Some(0) {
+        // Claude reports errors in its JSON envelope on stdout.
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ran.stdout.trim())
+            && let Err(error) = envelope_text(&map)
+        {
+            return Err(error);
+        }
+        let said = if ran.stderr.trim().is_empty() { &ran.stdout } else { &ran.stderr };
+        let said = head_and_tail_chars(said.trim(), 600);
+        let code = ran.exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
+        return Err(if said.is_empty() {
+            format!("{name} exited with {code}.")
+        } else {
+            format!("{name} exited with {code}: {said}")
+        });
+    }
+    Ok(ran.stdout)
+}
+
 impl CommandRunner for ProcessRunner {
     fn run(
         &self,
@@ -1835,38 +1906,7 @@ impl CommandRunner for ProcessRunner {
         cwd: &Path,
         timeout: Duration,
     ) -> Result<String, String> {
-        let name = invocation.agent.display_name();
-        let ran = run_with_timeout(
-            &invocation.command,
-            Some(&invocation.env),
-            Some(cwd),
-            invocation.stdin.as_deref(),
-            timeout,
-        )
-        .ok_or_else(|| format!("Could not start {name}."))?;
-        if ran.timed_out {
-            return Err(format!(
-                "{name} did not finish within {} minutes.",
-                timeout.as_secs() / 60
-            ));
-        }
-        if ran.exit_code != Some(0) {
-            // Claude reports errors in its JSON envelope on stdout.
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ran.stdout.trim())
-                && let Err(error) = envelope_text(&map)
-            {
-                return Err(error);
-            }
-            let said = if ran.stderr.trim().is_empty() { &ran.stdout } else { &ran.stderr };
-            let said = head_and_tail_chars(said.trim(), 600);
-            let code = ran.exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
-            return Err(if said.is_empty() {
-                format!("{name} exited with {code}.")
-            } else {
-                format!("{name} exited with {code}: {said}")
-            });
-        }
-        Ok(ran.stdout)
+        run_agent_process(invocation, cwd, timeout, None)
     }
 }
 

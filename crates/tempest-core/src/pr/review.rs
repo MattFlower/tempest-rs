@@ -470,7 +470,7 @@ fn map_gh_error(error: VcsError) -> String {
     }
 }
 
-pub(super) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
+pub(crate) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
     tools
         .gh
         .output_with_env(args, &home_dir(), &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")])
@@ -632,7 +632,8 @@ pub(crate) fn search(
 }
 
 /// The user's open pull requests, and those waiting on a review from
-/// them or from one of their teams, within `scope`.
+/// them (including PRs assigned directly to them) or from one of their teams,
+/// within `scope`.
 pub fn fetch_lists(tools: &Tools, scope: &ListScope) -> Lists {
     let mut lists = Lists::default();
     let mut take = |query: &[&str]| match search(tools, query, scope) {
@@ -643,8 +644,22 @@ pub fn fetch_lists(tools: &Tools, scope: &ListScope) -> Lists {
         }
     };
     let authored = take(&["author:@me"]);
-    let needs_my_review = take(&["user-review-requested:@me"]);
-    let needs_team_review = take(&["review-requested:@me", "-user-review-requested:@me"]);
+    let mut needs_my_review = take(&["user-review-requested:@me"]);
+    let assigned = take(&["assignee:@me", "-author:@me"]);
+    let key_of =
+        |pr: &ListedPr| (pr.owner.to_ascii_lowercase(), pr.repo.to_ascii_lowercase(), pr.number);
+    let mut my_keys: std::collections::HashSet<(String, String, u64)> =
+        needs_my_review.iter().map(key_of).collect();
+    let authored_keys: std::collections::HashSet<(String, String, u64)> =
+        authored.iter().map(key_of).collect();
+    for pr in assigned {
+        let key = key_of(&pr);
+        if !authored_keys.contains(&key) && my_keys.insert(key) {
+            needs_my_review.push(pr);
+        }
+    }
+    let mut needs_team_review = take(&["review-requested:@me", "-user-review-requested:@me"]);
+    needs_team_review.retain(|pr| !my_keys.contains(&key_of(pr)));
     Lists { authored, needs_my_review, needs_team_review, ..lists }
 }
 
@@ -1958,6 +1973,72 @@ pub fn submit_batched_review(
         batched_review_request(owner, repo, number, head_oid, event, body, comments);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = gh_with_input(tools, &args, payload.as_bytes())?;
+    if output.code != 0 {
+        return Err(gh_error(&output, "Could not submit the review."));
+    }
+    Ok(())
+}
+
+/// Submit a pull request review pinned to `head_oid` via the GitHub REST
+/// Pull Request Reviews API (never dropping `commit_id`, even when `comments`
+/// is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn submit_pinned_review(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    head_oid: &str,
+    event: ReviewEvent,
+    body: &str,
+    comments: &[PendingReviewComment],
+) -> Result<(), String> {
+    if let Some(invalid) = invalid_ref(owner, repo, number) {
+        return Err(invalid.to_owned());
+    }
+    if !is_commit_oid(head_oid) {
+        return Err("Cannot submit review without a valid reviewed commit SHA.".to_owned());
+    }
+    if event != ReviewEvent::Approve && comments.is_empty() && body.trim().is_empty() {
+        return Err("A comment is required.".to_owned());
+    }
+    let event_str = match event {
+        ReviewEvent::Approve => "APPROVE",
+        ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        ReviewEvent::Comment => "COMMENT",
+    };
+    let mut payload = serde_json::json!({
+        "commit_id": head_oid,
+        "event": event_str,
+        "body": body,
+    });
+    if !comments.is_empty() {
+        let items: Vec<Value> = comments
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "path": c.path,
+                    "side": c.side.as_str(),
+                    "line": c.line,
+                    "body": c.body,
+                })
+            })
+            .collect();
+        payload["comments"] = Value::Array(items);
+    }
+    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}/reviews");
+    let args = [
+        "api",
+        "--method",
+        "POST",
+        "-H",
+        "Accept: application/vnd.github+json",
+        &endpoint,
+        "--input",
+        "-",
+    ];
+    let payload_str = payload.to_string();
+    let output = gh_with_input(tools, &args, payload_str.as_bytes())?;
     if output.code != 0 {
         return Err(gh_error(&output, "Could not submit the review."));
     }

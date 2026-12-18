@@ -439,7 +439,7 @@ impl PrReviewState {
     }
 }
 
-pub(super) fn sanitize_part(part: &str) -> String {
+pub(crate) fn sanitize_part(part: &str) -> String {
     part.chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
         .collect()

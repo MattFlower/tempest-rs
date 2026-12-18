@@ -34,6 +34,7 @@ pub(super) fn keeps_scheduled_work(command_id: &str) -> bool {
             | "open-settings"
             | "console-log"
             | "notifications.toggle-silence"
+            | "pr-auto-review.toggle"
             | "add-repo"
             | "clone-repo"
             | "add-host"

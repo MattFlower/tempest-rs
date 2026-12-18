@@ -38,6 +38,7 @@ pub(super) fn keeps_change_reviews(command_id: &str) -> bool {
             | "open-settings"
             | "console-log"
             | "notifications.toggle-silence"
+            | "pr-auto-review.toggle"
             | "add-repo"
             | "clone-repo"
             | "add-host"

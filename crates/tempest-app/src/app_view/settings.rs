@@ -15,9 +15,11 @@ use gpui_kit::{Anchor, AnyElement, App, Context, MouseButton, SharedString, Weak
 use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{
-    AppConfig, ChangeReviewMode, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS,
-    DEFAULT_SLOW_TASK_THRESHOLD_MS, MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig,
-    PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit, WorktreeOrder,
+    AppConfig, AutoReviewRepoPolicy, ChangeReviewMode, DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES,
+    DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_MAX_AUTO_REVIEWS,
+    DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS, MAX_PERF_THRESHOLD_MS,
+    McpToolConfig, NotificationsConfig, PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit,
+    WorktreeOrder,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -61,9 +63,20 @@ impl AppCore {
         let browser_auto_was = self.config.browser_automation.clone();
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         let notifications_was = self.config.notifications.clone();
+        let pr_auto_review_was = self.config.pr_auto_review.clone();
         change(&mut self.config);
         if notifications_was != self.config.notifications {
             self.apply_notifications_config(cx);
+        }
+        if pr_auto_review_was != self.config.pr_auto_review {
+            self.pr_auto_review.eligibility.clear();
+            if self.config.pr_auto_review_config().is_active() {
+                self.pr_auto_review.poll_due_now = true;
+            } else {
+                self.pr_auto_review.last_poll_error = None;
+            }
+            self.pump_pr_auto_review_queue(cx);
+            self.sync_pr_auto_review_to_views(cx);
         }
         if worktree_order_was != self.config.worktree_order.unwrap_or_default()
             && self.config.worktree_order.unwrap_or_default() != WorktreeOrder::Manual
@@ -1463,7 +1476,452 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         super::phone::phone_page(view),
         super::linear::linear_page(view),
         super::claude_cloud::claude_cloud_page(view),
+        pr_auto_review_page(view, app),
     ]
+}
+
+impl AppCore {
+    pub(super) fn with_env_keychain_secrets<T>(f: impl FnOnce(Option<&dyn SecretStore>) -> T) -> T {
+        let keychain = MacKeychain::from_env().ok();
+        let secrets = keychain.as_ref().map(|k| k as &dyn SecretStore);
+        f(secrets)
+    }
+}
+
+pub(super) fn new_pr_auto_review_inputs(
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> super::pr_auto_review::PrAutoReviewSettingsInputs {
+    let block_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
+    let allow_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
+    cx.subscribe_in(&block_input, window, |this, _, event: &InputEvent, window, cx| {
+        if let InputEvent::PressEnter { .. } = event {
+            this.add_auto_review_repo_entry(false, window, cx);
+        }
+    })
+    .detach();
+    cx.subscribe_in(&allow_input, window, |this, _, event: &InputEvent, window, cx| {
+        if let InputEvent::PressEnter { .. } = event {
+            this.add_auto_review_repo_entry(true, window, cx);
+        }
+    })
+    .detach();
+    super::pr_auto_review::PrAutoReviewSettingsInputs { block_input, allow_input, error: None }
+}
+
+impl AppView {
+    pub(super) fn add_auto_review_repo_entry(
+        &mut self,
+        allow_list: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = self.pr_auto_review_inputs.as_mut() else {
+            return;
+        };
+        let input =
+            if allow_list { inputs.allow_input.clone() } else { inputs.block_input.clone() };
+        let raw = input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        if !tempest_core::config::PrAutoReviewConfig::is_valid_repo_slug(&raw) {
+            inputs.error =
+                Some(format!("'{raw}' is not a valid GitHub repository (use owner/repo)."));
+            cx.notify();
+            return;
+        }
+        inputs.error = None;
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        self.add_auto_review_repo_slug(allow_list, raw, cx);
+    }
+
+    pub(super) fn add_auto_review_repo_slug(
+        &mut self,
+        allow_list: bool,
+        slug: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_config(
+            move |config| {
+                let mut auto = config.pr_auto_review_config();
+                if allow_list {
+                    auto.allow_list.push(slug);
+                } else {
+                    auto.block_list.push(slug);
+                }
+                config.pr_auto_review = auto.normalized();
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn remove_auto_review_repo_slug(
+        &mut self,
+        allow_list: bool,
+        slug: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_config(
+            move |config| {
+                let mut auto = config.pr_auto_review_config();
+                let list = if allow_list { &mut auto.allow_list } else { &mut auto.block_list };
+                list.retain(|entry| !entry.eq_ignore_ascii_case(&slug));
+                config.pr_auto_review = auto.normalized();
+            },
+            cx,
+        );
+    }
+}
+
+fn pr_auto_review_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
+    let cfg = app.config.pr_auto_review_config();
+    let in_progress_count = app.in_progress_auto_review_count();
+    let last_poll_error = app.pr_auto_review.last_poll_error.clone();
+    let active_labels: Vec<String> = app
+        .pr_auto_review
+        .in_progress
+        .iter()
+        .map(|((o, r, n), run)| format!("{o}/{r}#{n} — {}", run.info.stage))
+        .collect();
+
+    let (reader_global, writer_global) = (view.clone(), view.clone());
+    let global_switch = SettingField::switch(
+        move |cx| {
+            reader_global
+                .upgrade()
+                .map(|app| {
+                    app.read(cx).core.read(cx).config.pr_auto_review_config().is_globally_enabled()
+                })
+                .unwrap_or(true)
+        },
+        move |on, cx| {
+            let Some(app) = writer_global.upgrade() else {
+                return;
+            };
+            // Route through the window prompt when turning off with reviews in progress.
+            let window = app.read(cx).window_handle;
+            let app_entity = app.clone();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    app_entity.update(cx, |this, cx| {
+                        this.set_pr_auto_review_global_with_prompt(on, window, cx);
+                    });
+                });
+            });
+        },
+    );
+
+    let (reader_policy, writer_policy) = (view.clone(), view.clone());
+    let policy_dropdown = SettingField::dropdown(
+        AutoReviewRepoPolicy::ALL
+            .iter()
+            .map(|p| (SharedString::from(p.key()), SharedString::from(p.label())))
+            .collect(),
+        move |cx| {
+            reader_policy
+                .upgrade()
+                .map(|app| {
+                    SharedString::from(
+                        app.read(cx).core.read(cx).config.pr_auto_review_config().policy.key(),
+                    )
+                })
+                .unwrap_or_else(|| SharedString::from(AutoReviewRepoPolicy::Off.key()))
+        },
+        move |key: SharedString, cx| {
+            if let Some(app) = writer_policy.upgrade()
+                && let Some(policy) = AutoReviewRepoPolicy::from_key(key.as_ref())
+            {
+                app.update(cx, |this, cx| {
+                    this.change_config(
+                        move |config| {
+                            let mut auto = config.pr_auto_review_config();
+                            auto.policy = policy;
+                            config.pr_auto_review = auto.normalized();
+                        },
+                        cx,
+                    );
+                });
+            }
+        },
+    );
+
+    let cooldown_field = number(
+        view,
+        NumberFieldOptions { min: 1.0, max: 1440.0, step: 1.0 },
+        |config| f64::from(config.pr_auto_review_config().effective_cooldown_minutes()),
+        |config, val| {
+            let mut auto = config.pr_auto_review_config();
+            auto.cooldown_minutes = Some((val.round() as u32).clamp(1, 1440));
+            config.pr_auto_review = auto.normalized();
+        },
+    );
+
+    let max_runs_field = number(
+        view,
+        NumberFieldOptions { min: 1.0, max: 50.0, step: 1.0 },
+        |config| f64::from(config.pr_auto_review_config().effective_max_auto_reviews()),
+        |config, val| {
+            let mut auto = config.pr_auto_review_config();
+            auto.max_auto_reviews = Some((val.round() as u32).clamp(1, 50));
+            config.pr_auto_review = auto.normalized();
+        },
+    );
+
+    let max_concurrent_field = number(
+        view,
+        NumberFieldOptions { min: 1.0, max: 10.0, step: 1.0 },
+        |config| config.pr_auto_review_config().effective_max_concurrent_reviews() as f64,
+        |config, val| {
+            let mut auto = config.pr_auto_review_config();
+            auto.max_concurrent_reviews = Some((val.round() as u32).clamp(1, 10));
+            config.pr_auto_review = auto.normalized();
+        },
+    );
+
+    let global_group = SettingGroup::new()
+        .title("Global control")
+        .description(
+            "Automatically run Tempest reviews on open pull requests assigned directly to you (not team review requests). Comments are always drafted for your approval before anything is posted to GitHub.",
+        )
+        .item(
+            SettingItem::new("Enable PR Auto-Review globally", global_switch).description(
+                "Mirrors the toolbar icon next to Notifications. When off, disables all automatic reviews regardless of the repository policy below.",
+            ),
+        )
+        .item(SettingItem::render({
+            let view = view.clone();
+            move |_, _, _cx| {
+                let (status_text, status_color) = if in_progress_count > 0 {
+                    (
+                        format!(
+                            "{in_progress_count} {} in progress: {}",
+                            if in_progress_count == 1 { "review" } else { "reviews" },
+                            active_labels.join(", ")
+                        ),
+                        theme::green(),
+                    )
+                } else if !cfg.is_globally_enabled() {
+                    ("Disabled globally from the toolbar.".to_owned(), theme::overlay())
+                } else if cfg.policy == AutoReviewRepoPolicy::Off {
+                    ("Turned off in repository policy.".to_owned(), theme::overlay())
+                } else if let Some(err) = &last_poll_error {
+                    (format!("Polling failed: {err}"), theme::red())
+                } else {
+                    ("Active and watching pull requests assigned to you.".to_owned(), theme::blue())
+                };
+                let cancel_view = view.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(12.))
+                            .text_color(status_color)
+                            .child(Icon::new(IconName::Bot).with_size(px(13.)))
+                            .child(status_text),
+                    )
+                    .when(in_progress_count > 0, |row| {
+                        row.child(
+                            Button::new("settings-auto-review-cancel-all")
+                                .danger()
+                                .xsmall()
+                                .label("Cancel All")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = cancel_view.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.core.update(cx, |core, cx| {
+                                                core.cancel_all_pr_auto_reviews(true, cx);
+                                            });
+                                        });
+                                    }
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }));
+
+    let repo_policy_group = SettingGroup::new()
+        .title("Repository policy")
+        .description("Choose which GitHub repositories are eligible for automatic reviews.")
+        .item(
+            SettingItem::new("Apply auto-reviews to", policy_dropdown).description(
+                "All repositories except block list, only repositories on allow list, or turned off entirely.",
+            ),
+        )
+        .item(render_repo_list_setting(
+            view,
+            false,
+            "Block list",
+            "Repositories excluded when applying to all repositories (owner/repo).",
+        ))
+        .item(render_repo_list_setting(
+            view,
+            true,
+            "Allow list",
+            "Repositories included when applying only to the allow list (owner/repo).",
+        ));
+
+    let guardrails_group = SettingGroup::new()
+        .title("Timing & guardrails")
+        .description(
+            "Draft pull requests are always ignored automatically. Automatic reviews also wait until CI checks finish and skip pull requests with merge conflicts or changes requested by another human reviewer.",
+        )
+        .item(
+            SettingItem::new("Cooldown period (minutes)", cooldown_field).description(format!(
+                "Wait at least this many minutes after creation, readiness, assignment, or a push before automatically reviewing. Default: {DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES} minutes (may be lowered down to 1 minute)."
+            )),
+        )
+        .item(
+            SettingItem::new("Automatic reviews per PR", max_runs_field).description(format!(
+                "Maximum number of automatic reviews per pull request. Default: {DEFAULT_MAX_AUTO_REVIEWS}. You can always run a manual Fresh Review or Re-review from the Auto-Review tab."
+            )),
+        )
+        .item(
+            SettingItem::new("Max concurrent reviews", max_concurrent_field)
+                .description(format!(
+                    "Maximum number of Tempest PR reviews allowed to run at the same time. Additional reviews wait in a queue. Default: {DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS}."
+                ))
+                .keywords([
+                    "prAutoReview",
+                    "maxConcurrentReviews",
+                    "concurrency",
+                    "throttle",
+                    "parallel",
+                ]),
+        );
+
+    SettingPage::new("PR Auto-Review")
+        .icon(Icon::new(IconName::Bot))
+        .description("Automatic Tempest reviews for pull requests assigned to you.")
+        .group(global_group)
+        .group(repo_policy_group)
+        .group(guardrails_group)
+}
+
+fn render_repo_list_setting(
+    view: &WeakEntity<AppView>,
+    allow_list: bool,
+    title: &'static str,
+    description: &'static str,
+) -> SettingItem {
+    let view = view.clone();
+    SettingItem::render(move |_, _, cx| {
+        let Some(app) = view.upgrade() else {
+            return div().into_any_element();
+        };
+        let (list, input_opt, error) = {
+            let app_ref = app.read(cx);
+            let cfg = app_ref.core.read(cx).config.pr_auto_review_config();
+            let list = if allow_list { cfg.allow_list } else { cfg.block_list };
+            let input_opt = app_ref
+                .pr_auto_review_inputs
+                .as_ref()
+                .map(|i| if allow_list { i.allow_input.clone() } else { i.block_input.clone() });
+            let error = app_ref.pr_auto_review_inputs.as_ref().and_then(|i| i.error.clone());
+            (list, input_opt, error)
+        };
+        let kind = if allow_list { "allow" } else { "block" };
+        let add_view = view.clone();
+
+        let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
+        if list.is_empty() {
+            chips = chips.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::overlay())
+                    .child("No repositories listed."),
+            );
+        } else {
+            for slug in &list {
+                let rm_view = view.clone();
+                let slug_rm = slug.clone();
+                chips = chips.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme::surface0())
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(11.5))
+                        .text_color(theme::text())
+                        .child(slug.clone())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("auto-review-rm-{kind}-{slug}")))
+                                .cursor_pointer()
+                                .text_color(theme::overlay())
+                                .hover(|s| s.text_color(theme::red()))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = rm_view.upgrade() {
+                                        let slug_rm = slug_rm.clone();
+                                        app.update(cx, |this, cx| {
+                                            this.remove_auto_review_repo_slug(
+                                                allow_list, slug_rm, cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .child(Icon::new(IconName::X).with_size(px(11.))),
+                        ),
+                );
+            }
+        }
+
+        let mut col = div().w_full().flex().flex_col().gap_1p5().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().text_size(px(13.)).text_color(theme::text()).child(title))
+                .child(div().text_size(px(11.5)).text_color(theme::subtext()).child(description)),
+        );
+        if let Some(input) = input_opt {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .child(Input::new(&input).appearance(false)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("auto-review-add-{kind}")))
+                            .debug_selector(move || format!("auto-review-add-{kind}"))
+                            .small()
+                            .outline()
+                            .label("Add")
+                            .on_click(move |_, window, cx| {
+                                if let Some(app) = add_view.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.add_auto_review_repo_entry(allow_list, window, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+        if let Some(err) = error {
+            col = col.child(div().text_size(px(11.)).text_color(theme::red()).child(err));
+        }
+        col.child(chips).into_any_element()
+    })
 }
 
 /// Map `TEMPEST_SETTINGS_PAGE` (page name or 0-based index) to its page
@@ -1471,7 +1929,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 12).then_some(index);
+        return (index < 13).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -1486,6 +1944,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "phone" => Some(9),
         "linear" => Some(10),
         "claude-cloud" | "claude cloud" | "cloud" => Some(11),
+        "pr-auto-review" | "pr auto-review" | "auto-review" | "autoreview" => Some(12),
         _ => None,
     }
 }
@@ -3010,5 +3469,67 @@ mod tests {
         eventually(cx, "variable value deleted from scratch Keychain service", |_| {
             keychain.get(var) == Ok(None)
         });
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_auto_review_toggle_sits_next_to_notifications_and_opens_settings(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, px};
+        use tempest_core::config::{AutoReviewRepoPolicy, PrAutoReviewConfig};
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        core.update(cx, |core, cx| {
+            core.change_config(
+                |c| {
+                    c.pr_auto_review = PrAutoReviewConfig {
+                        policy: AutoReviewRepoPolicy::AllExceptBlocked,
+                        ..Default::default()
+                    }
+                    .normalized();
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let auto_bounds =
+            cx.debug_bounds("title-pr-auto-review").expect("auto-review toggle is drawn");
+        let notif_bounds =
+            cx.debug_bounds("title-notifications").expect("notifications toggle is drawn");
+        assert!(auto_bounds.origin.y < px(34.), "auto-review toggle sits in title bar");
+        assert!(
+            auto_bounds.right() <= notif_bounds.left() + px(2.),
+            "auto-review toggle sits immediately left of notifications toggle"
+        );
+
+        assert!(core.read_with(cx, |core, _| core.config.pr_auto_review_config().is_active()));
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            !core
+                .read_with(cx, |core, _| core.config.pr_auto_review_config().is_globally_enabled())
+        );
+        assert!(!core.read_with(cx, |core, _| {
+            core.config.pr_auto_review_config().allows_repo("acme", "web")
+        }));
+
+        cx.simulate_click(auto_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.config.pr_auto_review_config().is_active()));
+
+        let expected_page = super::page_index_for("pr-auto-review").expect("settings page");
+        cx.simulate_mouse_down(auto_bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(auto_bounds.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.settings_open));
+        let settings_state =
+            view.read_with(cx, |app, _| app.settings_state.clone().expect("settings state"));
+        assert_eq!(
+            settings_state.read_with(cx, |state, _| state.selected_index().page_ix),
+            expected_page
+        );
     }
 }

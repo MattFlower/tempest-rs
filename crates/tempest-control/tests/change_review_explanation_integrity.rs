@@ -32,6 +32,7 @@ fn base_report(findings: Vec<Finding>) -> ReviewReport {
         invoked_by: Some("cli".to_owned()),
         reviewed_tree: None,
         round: None,
+        harm_stage: None,
         findings,
         notes: Vec::new(),
     }

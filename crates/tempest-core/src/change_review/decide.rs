@@ -802,20 +802,50 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
     }
 }
 
+fn order_cmp(x: &Finding, y: &Finding) -> std::cmp::Ordering {
+    // Within a tier: of what the user decides, what would be serious to leave,
+    // then what both reviewers found, then the more severe, then what
+    // quotes code that is there.
+    let serious = |f: &Finding| {
+        matches!(f.tier, Tier::Ask | Tier::FollowUp)
+            && f.check.as_ref().is_some_and(|check| check.harm == Harm::Serious)
+    };
+    let key = |f: &Finding| {
+        (f.tier, !serious(f), !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded)
+    };
+    (key(x), &x.file, x.line).cmp(&(key(y), &y.file, y.line))
+}
+
 pub(super) fn in_order(findings: &mut [Finding]) {
-    findings.sort_by(|x, y| {
-        // Within a tier: of what the user decides, what would be serious to leave,
-        // then what both reviewers found, then the more severe, then what
-        // quotes code that is there.
-        let serious = |f: &Finding| {
-            matches!(f.tier, Tier::Ask | Tier::FollowUp)
-                && f.check.as_ref().is_some_and(|check| check.harm == Harm::Serious)
-        };
-        let key = |f: &Finding| {
-            (f.tier, !serious(f), !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded)
-        };
-        (key(x), &x.file, x.line).cmp(&(key(y), &y.file, y.line))
-    });
+    findings.sort_by(order_cmp);
+    for (index, finding) in findings.iter_mut().enumerate() {
+        finding.id = format!("F{}", index + 1);
+    }
+}
+
+/// Same ordering and renumbering as [`in_order`], while permuting `tracked`
+/// alongside `findings` so callers can map pre-sort ids to final ids.
+pub(super) fn in_order_tracking(findings: &mut [Finding], tracked: &mut [Option<String>]) {
+    assert_eq!(findings.len(), tracked.len());
+    let mut perm: Vec<usize> = (0..findings.len()).collect();
+    perm.sort_by(|&i, &j| order_cmp(&findings[i], &findings[j]));
+    let mut placed = vec![false; findings.len()];
+    for start in 0..findings.len() {
+        if placed[start] {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            placed[cur] = true;
+            let next = perm[cur];
+            if next == start {
+                break;
+            }
+            findings.swap(cur, next);
+            tracked.swap(cur, next);
+            cur = next;
+        }
+    }
     for (index, finding) in findings.iter_mut().enumerate() {
         finding.id = format!("F{}", index + 1);
     }
@@ -970,7 +1000,7 @@ pub fn would_be_weighed(finding: &Finding, check: &Check) -> bool {
 /// and of those only so many of one reviewer's are listed. `decided` are
 /// the ids of those the user has already dealt with as follow-ups. Returns
 /// how many stay unchecked.
-pub fn settle(
+fn apply_settlement(
     findings: &mut [Finding],
     mut checks: HashMap<String, Check>,
     decided: &HashSet<String>,
@@ -1017,7 +1047,29 @@ pub fn settle(
                 format!("one reviewer only, unchecked, and past the first {MAX_UNCONFIRMED} such");
         }
     }
+    unchecked
+}
+
+pub fn settle(
+    findings: &mut [Finding],
+    checks: HashMap<String, Check>,
+    decided: &HashSet<String>,
+) -> usize {
+    let unchecked = apply_settlement(findings, checks, decided);
     in_order(findings);
+    unchecked
+}
+
+/// Same as [`settle`], while tracking pre-sort finding ids across ordering
+/// and renumbering.
+pub(super) fn settle_tracking(
+    findings: &mut [Finding],
+    tracked: &mut [Option<String>],
+    checks: HashMap<String, Check>,
+    decided: &HashSet<String>,
+) -> usize {
+    let unchecked = apply_settlement(findings, checks, decided);
+    in_order_tracking(findings, tracked);
     unchecked
 }
 

@@ -430,6 +430,7 @@ mod tests {
                 "Check for Updates…",
                 "---",
                 "Toggle Silence All Notifications",
+                "Toggle PR Auto-Review Globally",
                 "Install herdr-core…",
                 "Settings…",
                 "---",

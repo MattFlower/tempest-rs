@@ -16,12 +16,12 @@
 //! with its reason, and can be asked for.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::scope::{ChangeScope, relative_path};
+use super::scope::{self, ChangeScope, relative_path};
 use super::{
-    Cause, Check, Consequence, Finding, Harm, Holds, Intent, Origin, RawFinding, Reading, Severity,
-    Since, Tier, Trigger, WithheldAs,
+    Cause, Check, CitationProvenance, Consequence, Finding, Harm, Holds, Intent, Origin,
+    RawFinding, Reading, Severity, Since, Tier, Trigger, WithheldAs, is_request_source,
 };
 use crate::pr::understanding::{normalize_ws, strip_quote_marks};
 
@@ -36,10 +36,199 @@ pub(super) const MIN_QUOTE_CHARS: usize = 12;
 /// Files larger than this are not read to check a quotation.
 const MAX_FILE_BYTES: u64 = 2_000_000;
 
+/// Whether `text` contains a standalone finding ID token such as `F1`, `f12`,
+/// or Markdown-emphasised `_F2_` / `__F2__` (bounded on both sides by non-word
+/// characters or emphasis underscores not attached to an alphanumeric
+/// identifier character).
+pub fn contains_finding_id_token(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let is_left_boundary = |idx: usize| {
+        if idx == 0 {
+            return true;
+        }
+        let prev = chars[idx - 1];
+        if prev.is_alphanumeric() {
+            return false;
+        }
+        if prev != '_' {
+            return true;
+        }
+        // Leading emphasis underscores (`_F2_`, `__F2__`) are a boundary unless
+        // preceded by an alphanumeric identifier character (`foo_f1`).
+        let mut k = idx - 1;
+        while k > 0 && chars[k - 1] == '_' {
+            k -= 1;
+        }
+        k == 0 || !chars[k - 1].is_alphanumeric()
+    };
+    let is_right_boundary = |idx: usize| {
+        if idx == chars.len() {
+            return true;
+        }
+        let next = chars[idx];
+        if next.is_alphanumeric() {
+            return false;
+        }
+        if next != '_' {
+            return true;
+        }
+        // Trailing emphasis underscores (`_F2_`, `__F2__`) are a boundary
+        // unless followed by an alphanumeric identifier character (`F10_KEY`).
+        let mut k = idx + 1;
+        while k < chars.len() && chars[k] == '_' {
+            k += 1;
+        }
+        k == chars.len() || !chars[k].is_alphanumeric()
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], 'F' | 'f') && is_left_boundary(i) {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && is_right_boundary(j) {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Keep a harm explanation only when it stands on its own without citing a
+/// finding ID (`F1`, `f12`, …). Never guesses a replacement in prose.
+pub fn standalone_harm_why(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || contains_finding_id_token(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+enum BaseBlob {
+    Present(String),
+    Absent,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseMatch {
+    Matched,
+    NotMatched,
+    Unavailable,
+}
+
+enum WorktreeFile {
+    Present(String),
+    Missing,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewedMatch {
+    Matched,
+    NotMatched,
+    Unavailable,
+}
+
+fn read_worktree_file(worktree: &Path, worktree_root: Option<&Path>, rel: &str) -> WorktreeFile {
+    let on_disk = worktree.join(rel);
+    // A plain file only: a link could lead out of the worktree,
+    // and a pipe would never finish being read.
+    let meta = match std::fs::symlink_metadata(&on_disk) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return WorktreeFile::Missing;
+        }
+        Err(_) => return WorktreeFile::Unavailable,
+    };
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return WorktreeFile::Unavailable;
+    }
+    let Some(root) = worktree_root else {
+        return WorktreeFile::Unavailable;
+    };
+    let Ok(real) = on_disk.canonicalize() else {
+        return WorktreeFile::Unavailable;
+    };
+    if !real.starts_with(root) {
+        return WorktreeFile::Unavailable;
+    }
+    match std::fs::read_to_string(&real) {
+        Ok(text) => WorktreeFile::Present(normalize_ws(&text)),
+        Err(_) => WorktreeFile::Unavailable,
+    }
+}
+
+fn read_base_blob(worktree: &Path, base: &str, git: Option<&Path>, rel: &str) -> BaseBlob {
+    let Some(git) = git else {
+        return BaseBlob::Unavailable;
+    };
+    let base = base.trim();
+    if base.is_empty()
+        || base.starts_with('-')
+        || !base.bytes().all(|b| b.is_ascii_hexdigit())
+        || Path::new(rel).components().any(|c| c.as_os_str() == ".git")
+    {
+        return BaseBlob::Unavailable;
+    }
+    let Ok(entry) = scope::git(worktree, git, &["ls-tree", "-l", "-z", base, "--", rel]) else {
+        return BaseBlob::Unavailable;
+    };
+    let Some(first) = entry.split('\0').find(|part| !part.is_empty()) else {
+        return BaseBlob::Absent;
+    };
+    let Some((meta, path)) = first.split_once('\t') else {
+        return BaseBlob::Unavailable;
+    };
+    if path != rel {
+        return BaseBlob::Unavailable;
+    }
+    let mut parts = meta.split_whitespace();
+    let (Some(mode), Some(kind), Some(oid), Some(size_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return BaseBlob::Unavailable;
+    };
+    // Regular files only: never follow symlink blobs (`120000`) or read oversized blobs.
+    if kind != "blob" || !matches!(mode, "100644" | "100755") {
+        return BaseBlob::Unavailable;
+    }
+    let Ok(size) = size_str.parse::<u64>() else {
+        return BaseBlob::Unavailable;
+    };
+    if size > MAX_FILE_BYTES || oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return BaseBlob::Unavailable;
+    }
+    match scope::git(worktree, git, &["cat-file", "blob", oid]) {
+        Ok(text) => BaseBlob::Present(normalize_ws(&text)),
+        Err(_) => BaseBlob::Unavailable,
+    }
+}
+
+fn extract_source_path(source: &str) -> &str {
+    // `src/a.rs:12-14`, `src/a.rs (some_function)`.
+    let path = source.split_whitespace().next().unwrap_or_default();
+    path.split(':').next().unwrap_or_default()
+}
+
+/// Architecture citations split on the last `:` (`docs/Design Notes.md:12`),
+/// matching `architecture::verified`.
+fn extract_arch_source_path(source: &str) -> Option<&str> {
+    source.trim().rsplit_once(':').map(|(file, _)| file)
+}
+
 /// The worktree's files as the checks read them, each read once.
 pub struct Sources<'a> {
     scope: &'a ChangeScope,
+    worktree_root: Option<PathBuf>,
+    worktree_files: HashMap<String, WorktreeFile>,
     files: HashMap<String, Option<String>>,
+    base_files: HashMap<String, BaseBlob>,
     rules: String,
 }
 
@@ -47,33 +236,148 @@ impl<'a> Sources<'a> {
     pub fn new(scope: &'a ChangeScope) -> Self {
         let rules =
             scope.rules.iter().map(|(_, text)| normalize_ws(text)).collect::<Vec<_>>().join(" ");
-        Sources { scope, files: HashMap::new(), rules }
+        let worktree_root = scope.worktree.canonicalize().ok();
+        Sources {
+            scope,
+            worktree_root,
+            worktree_files: HashMap::new(),
+            files: HashMap::new(),
+            base_files: HashMap::new(),
+            rules,
+        }
+    }
+
+    /// `path` as a plain file on disk in the worktree (without diff rows),
+    /// whitespace made uniform, distinguishing missing files from unreadable ones.
+    fn worktree_file(&mut self, path: &str) -> &WorktreeFile {
+        let scope = self.scope;
+        let worktree_root = self.worktree_root.as_deref();
+        self.worktree_files
+            .entry(path.to_owned())
+            .or_insert_with(|| read_worktree_file(&scope.worktree, worktree_root, path))
     }
 
     /// `path` as it is now and every line the diff shows for it (so that
     /// a removed line can be quoted), whitespace made uniform.
     fn text(&mut self, path: &str) -> Option<&str> {
+        if !self.files.contains_key(path) {
+            let mut text = match self.worktree_file(path) {
+                WorktreeFile::Present(text) => Some(text.clone()),
+                WorktreeFile::Missing | WorktreeFile::Unavailable => None,
+            };
+            if let Some(file) = self.scope.files.iter().find(|file| file.path == path) {
+                let rows: Vec<&str> = file.rows.iter().map(|row| row.text.as_str()).collect();
+                let rows = normalize_ws(&rows.join("\n"));
+                text = Some(text.map_or(rows.clone(), |text| format!("{text} {rows}")));
+            }
+            self.files.insert(path.to_owned(), text);
+        }
+        self.files.get(path).and_then(Option::as_deref)
+    }
+
+    fn base_match(
+        &mut self,
+        git: Option<&Path>,
+        path: &str,
+        quote: &str,
+        min_chars: usize,
+    ) -> BaseMatch {
+        if git.is_none() {
+            return BaseMatch::Unavailable;
+        }
         let scope = self.scope;
-        self.files
+        let blob = self
+            .base_files
             .entry(path.to_owned())
-            .or_insert_with(|| {
-                let on_disk = scope.worktree.join(path);
-                // A plain file only: a link could lead out of the worktree,
-                // and a pipe would never finish being read.
-                let small = std::fs::symlink_metadata(&on_disk)
-                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
-                let mut text = small
-                    .then(|| std::fs::read_to_string(&on_disk).ok())
-                    .flatten()
-                    .map(|text| normalize_ws(&text));
-                if let Some(file) = scope.files.iter().find(|file| file.path == path) {
-                    let rows: Vec<&str> = file.rows.iter().map(|row| row.text.as_str()).collect();
-                    let rows = normalize_ws(&rows.join("\n"));
-                    text = Some(text.map_or(rows.clone(), |text| format!("{text} {rows}")));
+            .or_insert_with(|| read_base_blob(&scope.worktree, &scope.base, git, path));
+        match blob {
+            BaseBlob::Present(text) => {
+                if quote_matches(quote, &without_comment_marks(text), min_chars) {
+                    BaseMatch::Matched
+                } else {
+                    BaseMatch::NotMatched
                 }
-                text
-            })
-            .as_deref()
+            }
+            BaseBlob::Absent => BaseMatch::NotMatched,
+            BaseBlob::Unavailable => BaseMatch::Unavailable,
+        }
+    }
+
+    fn quote_in_removed_diff_blocks(&self, quote: &str, min_chars: usize) -> bool {
+        self.scope.removed_blocks().iter().any(|block| {
+            quote_matches(quote, &without_comment_marks(&normalize_ws(block)), min_chars)
+        })
+    }
+
+    fn reviewed_match(&mut self, rel: &str, quote: &str, min_chars: usize) -> ReviewedMatch {
+        match self.worktree_file(rel) {
+            WorktreeFile::Present(text) => {
+                if quote_matches(quote, &without_comment_marks(text), min_chars) {
+                    ReviewedMatch::Matched
+                } else {
+                    ReviewedMatch::NotMatched
+                }
+            }
+            WorktreeFile::Missing => ReviewedMatch::NotMatched,
+            WorktreeFile::Unavailable => {
+                if self.scope.present_diff_text(rel).is_some_and(|present| {
+                    quote_matches(quote, &without_comment_marks(&normalize_ws(&present)), min_chars)
+                }) {
+                    ReviewedMatch::Matched
+                } else {
+                    ReviewedMatch::Unavailable
+                }
+            }
+        }
+    }
+
+    fn classify_file_provenance(
+        &mut self,
+        git: Option<&Path>,
+        rel: &str,
+        quote: &str,
+        min_chars: usize,
+    ) -> CitationProvenance {
+        let in_reviewed = self.reviewed_match(rel, quote, min_chars);
+        let base_or_removed = |in_reviewed: ReviewedMatch| match in_reviewed {
+            ReviewedMatch::NotMatched => CitationProvenance::BaseRemoved,
+            // Conservative when the reviewed file could not be read on disk:
+            // never claim text was removed without inspecting the reviewed version.
+            ReviewedMatch::Matched | ReviewedMatch::Unavailable => CitationProvenance::Base,
+        };
+        let at_rel = self.base_match(git, rel, quote, min_chars);
+        if at_rel == BaseMatch::Matched {
+            return base_or_removed(in_reviewed);
+        }
+        // Account conservatively for renamed/moved files detected by `git diff -M`.
+        let old_path = self
+            .scope
+            .files
+            .iter()
+            .find(|file| file.path == rel)
+            .and_then(|file| file.old_path.as_deref())
+            .filter(|old| *old != rel)
+            .and_then(|old| relative_path(&self.scope.worktree, old));
+        let at_old = old_path.as_deref().map(|old| self.base_match(git, old, quote, min_chars));
+        if at_old == Some(BaseMatch::Matched) {
+            return base_or_removed(in_reviewed);
+        }
+        // Account conservatively for contiguous blocks moved out of another file
+        // (or removed from this file when base git data is unavailable).
+        if self.quote_in_removed_diff_blocks(quote, min_chars) {
+            return base_or_removed(in_reviewed);
+        }
+        if at_rel == BaseMatch::Unavailable || at_old == Some(BaseMatch::Unavailable) {
+            return CitationProvenance::BaseUnavailable;
+        }
+        match in_reviewed {
+            ReviewedMatch::Matched => CitationProvenance::ReviewedOnly,
+            // Both base and reviewed files were inspected cleanly, and the quote
+            // matched only across combined diff rows (e.g. removed + added lines).
+            ReviewedMatch::NotMatched => CitationProvenance::DiffSpan,
+            // The reviewed file could not be read cleanly on disk.
+            ReviewedMatch::Unavailable => CitationProvenance::BaseUnavailable,
+        }
     }
 }
 
@@ -94,27 +398,109 @@ impl Sources<'_> {
     /// quotation stands for words left out.
     pub fn has_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> bool {
         let source = source.trim();
-        let haystack = if source.to_lowercase().starts_with("request") {
+        let haystack = if is_request_source(source) {
             request.map(without_comment_marks)
         } else {
-            // `src/a.rs:12-14`, `src/a.rs (some_function)`.
-            let path = source.split_whitespace().next().unwrap_or_default();
-            let path = path.split(':').next().unwrap_or_default();
+            let path = extract_source_path(source);
             relative_path(&self.scope.worktree, path)
                 .and_then(|path| self.text(&path).map(without_comment_marks))
         };
         haystack.is_some_and(|haystack| quote_is_in(quote, &haystack))
+    }
+
+    /// Verify `quote` at `source` with the exact same semantics as
+    /// [`Self::has_quote`], and classify informational provenance for the owner.
+    pub fn verify_citation(
+        &mut self,
+        git: Option<&Path>,
+        source: &str,
+        quote: &str,
+        request: Option<&str>,
+    ) -> (bool, CitationProvenance) {
+        let source = source.trim();
+        if source.is_empty() {
+            return (false, CitationProvenance::Unavailable);
+        }
+        if is_request_source(source) {
+            let Some(request) = request.filter(|text| !text.trim().is_empty()) else {
+                return (false, CitationProvenance::Unavailable);
+            };
+            let found = quote_is_in(quote, &without_comment_marks(request));
+            return (
+                found,
+                if found { CitationProvenance::Request } else { CitationProvenance::Unverified },
+            );
+        }
+        let path = extract_source_path(source);
+        let Some(rel) = relative_path(&self.scope.worktree, path) else {
+            return (false, CitationProvenance::Unavailable);
+        };
+        let Some(haystack) = self.text(&rel).map(without_comment_marks) else {
+            return (false, CitationProvenance::Unavailable);
+        };
+        if !quote_is_in(quote, &haystack) {
+            return (false, CitationProvenance::Unverified);
+        }
+        let provenance = self.classify_file_provenance(git, &rel, quote, MIN_QUOTE_CHARS);
+        (true, provenance)
+    }
+
+    /// Classify informational provenance for an architecture citation whose
+    /// `found` flag was determined by `architecture::verified`.
+    pub fn provenance_for_verified(
+        &mut self,
+        git: Option<&Path>,
+        source: &str,
+        quote: &str,
+        request: Option<&str>,
+        found: bool,
+    ) -> CitationProvenance {
+        let source = source.trim();
+        if source.is_empty() {
+            return CitationProvenance::Unavailable;
+        }
+        // Match `architecture::verified`, which reserves only exact `request`.
+        if source.eq_ignore_ascii_case("request") {
+            if found {
+                return CitationProvenance::Request;
+            }
+            return if request.is_some_and(|text| !text.trim().is_empty()) {
+                CitationProvenance::Unverified
+            } else {
+                CitationProvenance::Unavailable
+            };
+        }
+        let Some(path) = extract_arch_source_path(source) else {
+            return CitationProvenance::Unavailable;
+        };
+        let Some(rel) = relative_path(&self.scope.worktree, path) else {
+            return CitationProvenance::Unavailable;
+        };
+        if !found {
+            return if self.text(&rel).is_some() {
+                CitationProvenance::Unverified
+            } else {
+                CitationProvenance::Unavailable
+            };
+        }
+        // `architecture::verified` accepts short verbatim doc/comment quotes
+        // without the 12-character minimum used by ordinary findings.
+        self.classify_file_provenance(git, &rel, quote, 1)
     }
 }
 
 /// Whether `quote` is in `haystack`, which has had its comment marks taken
 /// out. An ellipsis in the quotation stands for words left out.
 fn quote_is_in(quote: &str, haystack: &str) -> bool {
+    quote_matches(quote, haystack, MIN_QUOTE_CHARS)
+}
+
+fn quote_matches(quote: &str, haystack: &str, min_chars: usize) -> bool {
     let quote = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
     let pieces: Vec<&str> = quote
         .split("...")
         .map(str::trim)
-        .filter(|piece| piece.chars().count() >= MIN_QUOTE_CHARS)
+        .filter(|piece| !piece.is_empty() && piece.chars().count() >= min_chars)
         .collect();
     !pieces.is_empty() && pieces.iter().all(|piece| haystack.contains(piece))
 }
@@ -595,6 +981,7 @@ pub fn settle(
         findings.iter_mut().filter(|finding| finding.tier == Tier::Fix || may_be_follow_up(finding))
     {
         let answer = checks.remove(&finding.id).and_then(|mut check| {
+            check.harm_why = standalone_harm_why(&check.harm_why);
             if finding.architecture {
                 super::architecture::pin(&mut check);
             }

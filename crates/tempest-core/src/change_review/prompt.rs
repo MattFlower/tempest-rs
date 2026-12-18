@@ -479,7 +479,9 @@ pub fn harm_prompt(scope: &ChangeScope, findings: &[(&Finding, &str)]) -> String
     )
 }
 
-const HARM: &str = r#"For each finding read the code it names and answer two things, supposing the owner leaves the code as it is:
+const HARM: &str = r#"Write each explanation so it stands on its own. Describe the concrete harm and how it occurs, even if another item overlaps. Never cite or compare another finding or mention finding IDs in the explanation. Use each supplied key only in the key field. Keep both `harm` and `because` grounded in a realistic, reachable trigger rather than a hypothetical path.
+
+For each finding read the code it names and answer two things, supposing the owner leaves the code as it is:
 
 1. `harm`: what the worst realistic outcome is. `serious` if a secret, credential or private text reaches somewhere it must not; stored data or a user's work is lost or corrupted; money is spent or an irreversible action taken wrongly; a check that exists for security or safety is passed when it should stop something; or a job the user relies on stops or is skipped with nothing telling them. `limited` for everything else: a wrong message, a cosmetic or confusing result, extra work, a retry, an error the user sees and can act on, an inconsistency with no such outcome.
 2. `reach`: `ordinary` if it happens in the normal use the change was made for, without anyone trying. `unusual` if it needs an odd input, rare timing or an unlikely configuration. `deliberate` if it needs someone working to cause it.

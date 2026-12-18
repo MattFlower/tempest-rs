@@ -86,6 +86,9 @@ pub(super) fn earlier(
 /// An earlier finding as this review carries it.
 fn carry(earlier: &ReviewReport, finding: &Finding, standing: Standing) -> Finding {
     let mut carried = finding.clone();
+    if let Some(check) = &mut carried.check {
+        check.harm_why = decide::standalone_harm_why(&check.harm_why);
+    }
     carried.carried = Some(Carried {
         review: earlier.id.clone(),
         id: finding.id.clone(),

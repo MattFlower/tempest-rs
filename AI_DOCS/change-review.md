@@ -42,8 +42,17 @@ exists to stop that reaching the author:
     of the request where another reading, under which the code is right, is
     defensible. The passage and the other reading are shown. The quotation goes to the owner; agents are told to change
     nothing. The quotation is looked up where the checker says it is
-    (`Sources::has_quote`) and the report says when it was not found; that
-    informs, it does not move the finding.
+    (`Sources::verify_citation`, preserving `Sources::has_quote` semantics)
+    and the report records informational provenance (`CitationProvenance`:
+    `request`, `base`, `base_removed`, `reviewed_only`, `diff_span`,
+    `base_unavailable`, `unavailable`, `unverified`) for both intent quotations and
+    alternative-reading passages. It accounts conservatively for removed
+    lines, renamed or moved text, and unavailable base git data, never
+    claims authorship from a path comparison, and keeps the existing plain-file
+    worktree boundary (never following external paths or symlinks). Provenance
+    only informs the owner; it never moves a finding or grants automatic Fix
+    permission. Older saved reports without provenance fields still render
+    cleanly.
     The third way in: the code that is wrong is **older than the change, and
     the change adds a new way to reach it** (`Cause::NewPath`: a new command
     that feeds an old unredacted sink). Whether that is the change's defect
@@ -547,11 +556,20 @@ text, and the checker holds to that.
 
 **Ask first is ordered by what leaving a finding would cost**
 (`prompt::harm_prompt`, `Check::harm`): the checker is asked, of the
-findings headed there only, whether the worst realistic outcome is serious
+findings headed there (and Follow-ups), whether the worst realistic outcome is serious
 (a leak, lost data, money or an irreversible action, a safety check passed,
-work silently skipped) or limited. Serious ones come first and say so; it
-moves nothing out of the list, and if the step fails the list is in its
-usual order. Measured on the 80 Ask first findings of the fresh run: 24
+work silently skipped) or limited, grounded in a realistic, reachable trigger.
+Serious ones come first and say so; it moves nothing out of the list, and if
+the step fails the list is in its usual order. Because findings are renumbered
+after ranking (`decide::in_order`) and again when carried into a re-review
+(`rereview::carry`), `prompt::harm_prompt` requires self-contained explanations
+without peer finding IDs, and `decide::standalone_harm_why` deterministically
+omits `harmWhy` whenever a standalone finding ID token (`F1`, `f12`, …) appears
+— including on carried findings from earlier reports — without guessing
+replacements in prose. Tier, severity, harm rating, ordering, claim, evidence
+and carried identity stay intact, and outputs (`page::serious_if_left`, CLI,
+JSON, UI) render `Serious if left` cleanly without a dangling colon when
+`harmWhy` is omitted. Measured on the 80 Ask first findings of the fresh run: 24
 were called serious, among them 4 of the 6 required defects there and both
 other genuine findings the judges rated major; 9 of the 11 genuine ones the
 judges rated minor were called limited. Nothing the reviewers report

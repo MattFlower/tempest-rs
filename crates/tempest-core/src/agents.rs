@@ -1160,20 +1160,26 @@ fn strip_vibe_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     (out, tail.to_vec())
 }
 
-/// How long stale per-launch Vibe plugin staging directories stay under
-/// `vibe-plugins/` before subsequent launches prune them.
-const VIBE_PLUGIN_MAX_AGE: Duration = Duration::from_secs(300);
+/// How long abandoned `.staging-*` Vibe plugin directories stay under
+/// `vibe-plugins/` before subsequent launches prune them. Live `tempest-*`
+/// plugin directories are never pruned here because running Vibe sessions keep
+/// reading from their `--add-dir` across `/clear`, `/fork`, `/resume`, and MCP
+/// restarts.
+const VIBE_PLUGIN_STAGING_MAX_AGE: Duration = Duration::from_secs(300);
 
-fn prune_stale_vibe_plugins(parent: &Path, keep: &Path, max_age: Duration) {
+fn prune_stale_vibe_staging(parent: &Path, max_age: Duration) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
     let now = SystemTime::now();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path == keep {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(".staging-") {
             continue;
         }
+        let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -1225,7 +1231,7 @@ fn write_vibe_plugin_injection(
 
     let dir_name = format!("tempest-{}", &short_hash(&fingerprint)[..12]);
     let target = parent.join(&dir_name);
-    prune_stale_vibe_plugins(&parent, &target, VIBE_PLUGIN_MAX_AGE);
+    prune_stale_vibe_staging(&parent, VIBE_PLUGIN_STAGING_MAX_AGE);
     if target.join(".vibe/plugins").join(MCP_SERVER_NAME).join("plugin.json").is_file() {
         return Ok(target);
     }
@@ -3872,5 +3878,19 @@ mod tests {
         let model_pos = line.find("'--model' 'devstral'").unwrap();
         let sep_pos = line.find("'--' 'review this'").unwrap();
         assert!(model_pos < sep_pos, "{line}");
+    }
+
+    #[test]
+    fn vibe_pruning_keeps_live_plugin_dirs_and_cleans_abandoned_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("tempest-aaaaaaaaaaaa");
+        let staging = tmp.path().join(".staging-tempest-bbbbbbbbbbbb-1234");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+
+        prune_stale_vibe_staging(tmp.path(), Duration::ZERO);
+
+        assert!(live.is_dir(), "live tempest-* plugin directories must never be deleted");
+        assert!(!staging.exists(), "abandoned .staging-* directories should be pruned");
     }
 }

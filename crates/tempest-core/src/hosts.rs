@@ -1990,8 +1990,12 @@ sys.exit(2)' \"$d/meta.json\" \"$id\"; then
         continue
       fi
     elif grep -Fq '\"session_id\"' \"$d/meta.json\"; then
-      grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"'\"$id\"'\"' \"$d/meta.json\" && exit 0
-      continue
+      flat=$(tr '\\n\\r' '  ' < \"$d/meta.json\")
+      if printf '%s\\n' \"$flat\" | grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"'\"$id\"'\"'; then
+        exit 0
+      elif printf '%s\\n' \"$flat\" | grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"[^\"]+'; then
+        continue
+      fi
     fi
   fi
   case \"$d\" in *\"_$id\"|*\"_$short\") exit 0;; esac
@@ -3181,6 +3185,64 @@ mod tests {
                 res.code(),
                 Some(2),
                 "unreadable sessions subtree must exit 2, not 1 (confirmed miss)"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_vibe_session_exists_handles_multiline_meta_without_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let vibe_home = dir.path().join("vibe");
+        let sessions = vibe_home.join("logs/session");
+        let matching_id = "abcdef12-0000-4000-8000-000000000001";
+        let colliding_id = "abcdef12-0000-4000-8000-000000000002";
+        let unified_id = "11111111-2222-3333-4444-555555555555";
+
+        let legacy_dir = sessions.join("session_20261219_abcdef12");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("meta.json"),
+            format!("{{\n  \"session_id\":\n    \"{matching_id}\"\n}}\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(sessions.join("unified").join(unified_id)).unwrap();
+
+        // Construct a PATH containing POSIX utilities without python3 so the
+        // grep fallback is exercised directly.
+        let no_py_bin = dir.path().join("no-py-bin");
+        std::fs::create_dir_all(&no_py_bin).unwrap();
+        for tool in ["cut", "grep", "tr"] {
+            let src = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("missing system binary {tool}"));
+            std::os::unix::fs::symlink(src, no_py_bin.join(tool)).unwrap();
+        }
+
+        let run = |id: &str, path_env: Option<&Path>| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", REMOTE_VIBE_SESSION_EXISTS_SCRIPT, "_", id])
+                .env("VIBE_HOME", &vibe_home);
+            if let Some(p) = path_env {
+                cmd.env("PATH", p);
+            }
+            cmd.status().unwrap()
+        };
+
+        for path_env in [None, Some(no_py_bin.as_path())] {
+            assert!(
+                run(matching_id, path_env).success(),
+                "multiline meta.json matching id must exit 0 (path={path_env:?})"
+            );
+            assert_eq!(
+                run(colliding_id, path_env).code(),
+                Some(1),
+                "colliding short-prefix legacy dir with contradictory multiline meta.json must exit 1 (path={path_env:?})"
+            );
+            assert!(
+                run(unified_id, path_env).success(),
+                "unified session dir must exit 0 (path={path_env:?})"
             );
         }
     }

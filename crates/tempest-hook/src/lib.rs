@@ -124,10 +124,7 @@ pub fn is_vibe_subagent(
         return false;
     }
     let snapshot = match lookup {
-        SnapshotLookup::NotHosted => {
-            return matches!(event_type, "pre_tool_use" | "post_tool_use");
-        }
-        SnapshotLookup::Unavailable => return true,
+        SnapshotLookup::NotHosted | SnapshotLookup::Unavailable => return true,
         SnapshotLookup::Known(snapshot) => snapshot,
     };
     let Some(incoming) = payload_session_id(payload) else {
@@ -642,19 +639,31 @@ mod tests {
             &json!({ "session_id": "sub-1", "parent_session_id": "main-1" }),
             &working_main,
         ));
-        // Fail closed when hosted snapshot lookup fails.
+        // Fail closed when hosted snapshot lookup fails or terminal is not hosted.
         assert!(is_vibe_subagent(
             "stop",
             "vibe",
             &json!({ "session_id": "sub-1", "parent_session_id": "main-1" }),
             &SnapshotLookup::Unavailable,
         ));
-        // Fork start carries parent_session_id + source="fork" -> accepted.
+        assert!(is_vibe_subagent(
+            "stop",
+            "vibe",
+            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" }),
+            &SnapshotLookup::NotHosted,
+        ));
+        // Fork start carries parent_session_id + source="fork" -> accepted even without daemon.
         assert!(!is_vibe_subagent(
             "session_start",
             "vibe",
             &json!({ "session_id": "fork-1", "parent_session_id": "main-1", "source": "fork" }),
             &working_main,
+        ));
+        assert!(!is_vibe_subagent(
+            "session_start",
+            "vibe",
+            &json!({ "session_id": "fork-1", "parent_session_id": "main-1", "source": "fork" }),
+            &SnapshotLookup::NotHosted,
         ));
         // Subsequent events from the active forked session match snapshot.session_id -> accepted.
         assert!(!is_vibe_subagent(

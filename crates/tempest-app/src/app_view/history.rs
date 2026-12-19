@@ -168,8 +168,7 @@ impl AppView {
     ) {
         if self.selected_cloud().is_some() {
             // A tab here only ever shows the cloud session.
-            self.notice =
-                Some("Select a worktree on this Mac to resume this session in.".to_owned());
+            self.notice.set("Select a worktree on this Mac to resume this session in.".to_owned());
             return cx.notify();
         }
         let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {

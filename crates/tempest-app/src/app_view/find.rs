@@ -2833,7 +2833,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| {
             app.run_command("replace-in-files", window, cx);
             assert!(app.find.is_none());
-            app.notice = None;
+            app.notice.clear();
             app.run_command("find-in-files", window, cx);
             assert!(app.find.is_some());
             app.select_worktree(&scratch.worktree, window, cx);

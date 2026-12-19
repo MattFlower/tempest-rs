@@ -706,8 +706,7 @@ impl AppCore {
         if watch_changed {
             self.save_pr_watch(cx);
         }
-        if let Some(action) = &mut self.notice_action
-            && let NoticeActionKind::PrAutoFix { worktree_path, .. } = &mut action.kind
+        if let Some(NoticeActionKind::PrAutoFix { worktree_path, .. }) = self.notice.action_mut()
             && worktree_path.as_deref() == Some(old_path)
         {
             *worktree_path = Some(new_path.to_owned());
@@ -2845,7 +2844,7 @@ impl AppCore {
         let tools = self.pr_tools();
         let (owner, repo, number) = (detail.owner.clone(), detail.repo.clone(), detail.number);
         let url = url.to_owned();
-        self.notice = Some(format!("Merging #{number}: its checks pass…"));
+        self.notice.set(format!("Merging #{number}: its checks pass…"));
         cx.spawn(async move |this, cx| {
             let merged = {
                 let (owner, repo, head_oid) = (owner.clone(), repo.clone(), head_oid.clone());
@@ -2860,7 +2859,7 @@ impl AppCore {
                 match merged {
                     Ok(()) => {
                         this.pr_work.merge_failures.remove(&url);
-                        this.notice = Some(format!("Merged #{number}."));
+                        this.notice.set(format!("Merged #{number}."));
                         this.on_pr_merge_requested(&owner, &repo, number, cx);
                         cx.notify();
                         return;
@@ -2882,7 +2881,7 @@ impl AppCore {
                             }
                             this.save_pr_watch(cx);
                         }
-                        this.notice = Some(if is_conflict {
+                        this.notice.set(if is_conflict {
                             format!("Could not merge #{number}: it has merge conflicts.")
                         } else if again {
                             format!("Could not merge #{number} (it will try again): {error}")
@@ -2986,7 +2985,7 @@ impl AppCore {
                 let branch = deletable.filter(|branch| delete_branch && *branch == head_branch);
                 this.pr_work.archiving.remove(&url);
                 this.finish_pr(&url, cx);
-                this.notice = Some(format!("#{number} is done: archiving {}.", worktree.name));
+                this.notice.set(format!("#{number} is done: archiving {}.", worktree.name));
                 this.archive_worktree_now(worktree, branch, None, cx);
             });
         })
@@ -3003,7 +3002,7 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.pr_work.archiving.remove(url);
-        self.notice = Some(format!("#{number} is done; {name} was not archived: {why}."));
+        self.notice.set(format!("#{number} is done; {name} was not archived: {why}."));
         self.finish_pr(url, cx);
     }
 
@@ -3019,7 +3018,7 @@ impl AppCore {
         self.pr_work.archiving.remove(url);
         if self.pr_work.archive_put_off.get(url).map(String::as_str) != Some(why) {
             self.pr_work.archive_put_off.insert(url.to_owned(), why.to_owned());
-            self.notice = Some(format!("#{number} is done; {name} will be archived later: {why}."));
+            self.notice.set(format!("#{number} is done; {name} will be archived later: {why}."));
             cx.notify();
         }
     }
@@ -3136,7 +3135,7 @@ impl AppView {
                 })
                 .await;
             core.update(cx, |core, cx| {
-                core.notice = Some(match done {
+                core.notice.set(match done {
                     Ok(()) if draft => format!("#{number} is a draft."),
                     Ok(()) => format!("#{number} is ready for review."),
                     Err(error) => error,
@@ -5451,7 +5450,7 @@ esac
         });
         cx.run_until_parked();
 
-        let notice = core.read_with(cx, |core, _| core.notice.clone().unwrap_or_default());
+        let notice = core.read_with(cx, |core, _| core.notice.clone_text().unwrap_or_default());
         assert!(notice.contains("o/r#42"), "expected PR ref in notice: {notice}");
         assert!(
             notice.contains("no agent is running"),
@@ -5484,7 +5483,7 @@ esac
         });
         cx.run_until_parked();
 
-        let notice = core.read_with(cx, |core, _| core.notice.clone().unwrap_or_default());
+        let notice = core.read_with(cx, |core, _| core.notice.clone_text().unwrap_or_default());
         assert!(notice.contains("o/r#43"), "expected PR ref in orphan notice: {notice}");
         assert!(
             notice.contains("no longer open in Tempest"),
@@ -5503,7 +5502,7 @@ esac
                 && core.read_with(cx, |core, _| {
                     !core.pr_watch.get(orphan_url).auto_fix
                         && core.notice.is_none()
-                        && core.notice_action.is_none()
+                        && core.active_notice_action().is_none()
                         && !core.pr_work.fix_trouble.contains_key(orphan_url)
                 })
         });
@@ -5554,12 +5553,12 @@ esac
         });
         cx.run_until_parked();
 
-        let notice = core.read_with(cx, |core, _| core.notice.clone().unwrap_or_default());
+        let notice = core.read_with(cx, |core, _| core.notice.clone_text().unwrap_or_default());
         assert!(notice.contains("o/r#44 (Feature Two)"), "unexpected notice: {notice}");
 
         // Overwriting `core.notice` with a plain string must never attach stale Auto-fix buttons.
         core.update(cx, |core, cx| {
-            core.notice = Some("Unrelated notice".into());
+            core.notice.set("Unrelated notice".into());
             cx.notify();
         });
         cx.run_until_parked();
@@ -5977,7 +5976,7 @@ esac
 
         // Window 1 has its own local notice when a process-wide Auto-fix error arrives.
         view1.update(cx1, |app, cx| {
-            app.notice = Some("Local warning in window 1".into());
+            app.notice.set("Local warning in window 1".into());
             cx.notify();
         });
         core.update(cx1, |core, cx| {
@@ -6016,7 +6015,7 @@ esac
             cx1.simulate_click(local_notice.center(), Modifiers::default());
             cx1.run_until_parked();
 
-            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone()), None);
+            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone_text()), None);
             core.read_with(&cx1, |core, _| {
                 assert!(
                     core.notice.as_deref().is_some_and(|n| n.contains("o/r#91")),
@@ -6045,7 +6044,7 @@ esac
         {
             let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
             view1.update(&mut cx1, |app, cx| {
-                app.notice = Some("Another local notice".into());
+                app.notice.set("Another local notice".into());
                 cx.notify();
             });
             cx1.run_until_parked();
@@ -6058,7 +6057,7 @@ esac
             cx2.run_until_parked();
             core.read_with(&cx2, |core, _| {
                 assert!(core.notice.is_none());
-                assert!(core.notice_action.is_none());
+                assert!(core.active_notice_action().is_none());
             });
             assert!(cx2.debug_bounds("notice-dismiss").is_none());
         }
@@ -6066,7 +6065,7 @@ esac
             let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
             cx1.run_until_parked();
             assert_eq!(
-                view1.read_with(&cx1, |app, _| app.notice.clone()).as_deref(),
+                view1.read_with(&cx1, |app, _| app.notice.clone_text()).as_deref(),
                 Some("Another local notice")
             );
             assert!(cx1.debug_bounds("notice").is_some());
@@ -6081,17 +6080,86 @@ esac
             let local_notice = cx1.debug_bounds("notice").expect("local notice");
             cx1.simulate_click(local_notice.center(), Modifiers::default());
             cx1.run_until_parked();
-            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone()), None);
+            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone_text()), None);
             assert_eq!(
-                core.read_with(&cx1, |core, _| core.notice.clone()).as_deref(),
+                core.read_with(&cx1, |core, _| core.notice.clone_text()).as_deref(),
                 Some("Shared plain notice")
             );
 
             let shared_notice = cx1.debug_bounds("notice").expect("revealed shared notice");
             cx1.simulate_click(shared_notice.center(), Modifiers::default());
             cx1.run_until_parked();
-            assert_eq!(core.read_with(&cx1, |core, _| core.notice.clone()), None);
+            assert_eq!(core.read_with(&cx1, |core, _| core.notice.clone_text()), None);
             assert!(cx1.debug_bounds("notice").is_none());
         }
+    }
+
+    #[gpui_kit::test]
+    fn stale_click_does_not_clear_newly_issued_notice_with_identical_text(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton};
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // 1. Local notice (F1): two consecutive warnings with identical text.
+        //    Pressing on the first rendered banner, then issuing a new identical
+        //    warning before the click finishes (before repaint), must not clear
+        //    the newly issued warning.
+        let warning = "Select a local Git worktree first.";
+        view.update(cx, |app, cx| {
+            app.notice.set(warning.to_owned());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let first_bounds = cx.debug_bounds("notice").expect("first local notice rendered");
+        cx.simulate_mouse_down(first_bounds.center(), MouseButton::Left, Modifiers::default());
+
+        // Re-issue the identical local notice before mouse-up / repaint.
+        view.update(cx, |app, _| {
+            app.notice.set(warning.to_owned());
+        });
+        cx.simulate_mouse_up(first_bounds.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |app, _| app.notice.clone_text()).as_deref(),
+            Some(warning),
+            "stale click from first local notice must not clear the newly issued warning"
+        );
+
+        // Once repainted, clicking the banner clears the second local notice.
+        let second_bounds = cx.debug_bounds("notice").expect("second local notice rendered");
+        cx.simulate_click(second_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.notice.is_none()));
+
+        // 2. Shared core notice (F2): two consecutive merge notices with identical
+        //    text (e.g. acme/api#42 followed by acme/web#42). A stale click from the
+        //    first rendered banner must not clear the second notice.
+        let merge_msg = "Merging #42: its checks pass…";
+        core.update(cx, |core, cx| {
+            core.notice.set(merge_msg.to_owned());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let first_core_bounds = cx.debug_bounds("notice").expect("first core notice rendered");
+        cx.simulate_mouse_down(first_core_bounds.center(), MouseButton::Left, Modifiers::default());
+
+        // Re-issue the identical shared notice before mouse-up / repaint.
+        core.update(cx, |core, _| {
+            core.notice.set(merge_msg.to_owned());
+        });
+        cx.simulate_mouse_up(first_core_bounds.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            core.read_with(cx, |core, _| core.notice.clone_text()).as_deref(),
+            Some(merge_msg),
+            "stale click from first merge notice must not clear the second repository's notice"
+        );
+
+        // Once repainted, clicking the banner clears the second shared notice.
+        let second_core_bounds = cx.debug_bounds("notice").expect("second core notice rendered");
+        cx.simulate_click(second_core_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.notice.is_none()));
     }
 }

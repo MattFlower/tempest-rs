@@ -25,7 +25,7 @@ use tempest_history::antigravity_store::AntigravityStore;
 use tempest_history::claude_store::ClaudeStore;
 use tempest_history::codex_store::CodexStore;
 use tempest_history::pi_store::PiStore;
-use tempest_history::vibe_store::VibeStore;
+use tempest_history::{VibeStore, default_vibe_sessions_dir};
 
 use crate::diff_render::plain_unified_row;
 use crate::history_view::{ago, readable};
@@ -99,7 +99,7 @@ pub fn open_history(paths: &Paths) -> History {
             &resolver,
         )));
         aggregator.register(Box::new(VibeStore::new(
-            tempest_core::agents::vibe_home_dir().join("logs/session"),
+            default_vibe_sessions_dir(),
             paths.vibe_history_cache_file(),
         )));
     };

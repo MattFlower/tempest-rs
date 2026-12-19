@@ -18,17 +18,76 @@ use crate::message::{
 };
 use crate::stream::{self, Budget};
 
+/// Format a UNIX epoch timestamp in milliseconds as an ISO-8601 UTC string
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`). Self-contained so `tempest-history` stays
+/// independent of `tempest_core::time`.
+pub fn iso8601_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Where Mistral Vibe keeps its home directory (`$VIBE_HOME` or `$HOME/.vibe`).
+pub fn default_vibe_home() -> PathBuf {
+    std::env::var_os("VIBE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".vibe")
+        })
+}
+
+/// Default Mistral Vibe session log directory (`$VIBE_HOME/logs/session`).
+pub fn default_sessions_dir() -> PathBuf {
+    default_vibe_home().join("logs").join("session")
+}
+
 /// Session metadata extracted from `meta.json` (and `listing-summary.json` when present).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VibeSessionMeta {
     pub session_id: Option<String>,
     pub parent_session_id: Option<String>,
+    /// True only when metadata marks this session as a spawned child subagent
+    /// (never set merely because `parent_session_id` is present, since user
+    /// forks also carry `parent_session_id`).
+    pub is_subagent: bool,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub title: Option<String>,
     pub first_prompt: Option<String>,
     pub created_at: Option<String>,
     pub modified_at: Option<String>,
+}
+
+fn timestamp_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        match obj.get(*key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.trim().to_owned()),
+            Some(Value::Number(n)) => {
+                if let Some(ms) = n.as_u64() {
+                    return Some(iso8601_utc(ms));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Read session metadata from a Vibe session directory (`meta.json` and, for
@@ -41,6 +100,9 @@ pub fn read_session_meta(session_dir: &Path) -> VibeSessionMeta {
     {
         meta.session_id = string_field(&obj, "session_id");
         meta.parent_session_id = string_field(&obj, "parent_session_id");
+        if string_field(&obj, "spawned_by_session_id").is_some() {
+            meta.is_subagent = true;
+        }
         meta.git_branch = string_field(&obj, "git_branch");
         meta.title = string_field(&obj, "title");
         meta.first_prompt = string_field(&obj, "first_prompt_preview");
@@ -61,6 +123,15 @@ pub fn read_session_meta(session_dir: &Path) -> VibeSessionMeta {
         if meta.session_id.is_none() {
             meta.session_id = string_field(entry, "session_id");
         }
+        if entry
+            .get("identity")
+            .and_then(Value::as_object)
+            .and_then(|id| id.get("kind"))
+            .and_then(Value::as_str)
+            == Some("subagent")
+        {
+            meta.is_subagent = true;
+        }
         if let Some(session) = entry.get("session").and_then(Value::as_object) {
             if meta.parent_session_id.is_none() {
                 meta.parent_session_id = string_field(session, "parentSessionId");
@@ -71,15 +142,130 @@ pub fn read_session_meta(session_dir: &Path) -> VibeSessionMeta {
             if meta.first_prompt.is_none() {
                 meta.first_prompt = string_field(session, "preview");
             }
+            if meta.created_at.is_none() {
+                meta.created_at = timestamp_field(session, &["createdAt", "created_at"]);
+            }
+            if meta.modified_at.is_none() {
+                meta.modified_at = timestamp_field(session, &["updatedAt", "updated_at"]);
+            }
         }
-        if let Some(md) = entry.get("metadata").and_then(Value::as_object)
-            && meta.cwd.is_none()
-        {
-            meta.cwd = string_field(md, "cwd").or_else(|| string_field(md, "origin_cwd"));
+        if let Some(md) = entry.get("metadata").and_then(Value::as_object) {
+            if string_field(md, "subagent_spawn_key").is_some() {
+                meta.is_subagent = true;
+            }
+            if meta.cwd.is_none() {
+                meta.cwd = string_field(md, "cwd").or_else(|| string_field(md, "origin_cwd"));
+            }
         }
     }
 
     meta
+}
+
+/// Safely resolve a Vibe session directory (unified or legacy) under
+/// `vibe_home/logs/session`, rejecting path separators, `..`, and contradictory
+/// full session IDs in `meta.json`.
+pub fn resolve_session_dir(vibe_home: &Path, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || session_id.starts_with(['.', '-'])
+        || session_id.contains(['/', '\\', '\0'])
+        || session_id.contains("..")
+    {
+        return None;
+    }
+    let sessions = vibe_home.join("logs").join("session");
+    let unified = sessions.join("unified").join(session_id);
+    if unified.is_dir() {
+        return Some(unified);
+    }
+    let short = session_id.get(..8).unwrap_or(session_id);
+    std::fs::read_dir(&sessions).ok()?.flatten().map(|entry| entry.path()).find(|path| {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if !name.starts_with("session_") || !path.is_dir() {
+            return false;
+        }
+        let recorded = read_session_meta(path).session_id;
+        match recorded {
+            Some(found) => found == session_id,
+            None => {
+                name.ends_with(&format!("_{session_id}")) || name.ends_with(&format!("_{short}"))
+            }
+        }
+    })
+}
+
+/// Safely resolve a Vibe session by ID under `vibe_home` and parse its messages.
+pub fn parse_session_by_id(vibe_home: &Path, session_id: &str) -> Vec<ParsedMessage> {
+    resolve_session_dir(vibe_home, session_id)
+        .map(|dir| parse_session_path(&dir))
+        .unwrap_or_default()
+}
+
+/// Composite `(max_mtime_ms, fingerprint)` across a Vibe session's transcript
+/// files so cache checks detect appends and in-place rewrites of
+/// `messages.jsonl`, `generations/*/checkpoint.json`, and `journal/*.jsonl`.
+pub fn transcript_stamp(path: &Path) -> Option<(u64, u64)> {
+    use std::time::UNIX_EPOCH;
+    if path.is_file() {
+        return crate::claude_cache::file_stamp(path);
+    }
+    if !path.is_dir() {
+        return None;
+    }
+    let mut files: Vec<PathBuf> = [
+        path.join("meta.json"),
+        path.join("listing-summary.json"),
+        path.join("CURRENT"),
+        path.join("messages.jsonl"),
+    ]
+    .into_iter()
+    .filter(|p| p.is_file())
+    .collect();
+
+    if let Ok(entries) = std::fs::read_dir(path.join("generations")) {
+        for entry in entries.flatten() {
+            let ckpt = entry.path().join("checkpoint.json");
+            if ckpt.is_file() {
+                files.push(ckpt);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(path.join("journal")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|ext| ext == "jsonl") && p.is_file() {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+
+    let mut max_mtime_ms: u64 = 0;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for file in files {
+        let Ok(meta) = std::fs::metadata(&file) else {
+            continue;
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0u128, |d| d.as_nanos());
+        max_mtime_ms = max_mtime_ms.max((mtime_ns / 1_000_000) as u64);
+        mix(&mut hash, file.to_string_lossy().as_bytes());
+        mix(&mut hash, &mtime_ns.to_le_bytes());
+        mix(&mut hash, &meta.len().to_le_bytes());
+    }
+    Some((max_mtime_ms, hash))
 }
 
 /// Normalize a Mistral Vibe tool name into the Claude-style names expected by
@@ -456,5 +642,58 @@ mod tests {
         assert_eq!(from_checkpoint.len(), 2);
         assert_eq!(from_checkpoint[0].text_content.as_deref(), Some("hello from checkpoint"));
         assert_eq!(from_checkpoint[1].text_content.as_deref(), Some("hi there"));
+    }
+
+    #[test]
+    fn resolve_session_dir_rejects_escape_and_contradictory_legacy_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("messages.jsonl"),
+            json!({ "role": "user", "content": "secret" }).to_string(),
+        )
+        .unwrap();
+
+        let legacy = home.join("logs/session/session_20261219_abcdef12");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            legacy.join("meta.json"),
+            json!({ "session_id": "abcdef12-0000-4000-8000-000000000002" }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            legacy.join("messages.jsonl"),
+            json!({ "role": "user", "content": "legacy prompt" }).to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_session_dir(home, outside.to_str().unwrap()), None);
+        assert_eq!(resolve_session_dir(home, "../outside"), None);
+        assert_eq!(resolve_session_dir(home, "abcdef12-0000-4000-8000-000000000001"), None);
+        assert_eq!(resolve_session_dir(home, "abcdef12-0000-4000-8000-000000000002"), Some(legacy));
+        let msgs = parse_session_by_id(home, "abcdef12-0000-4000-8000-000000000002");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text_content.as_deref(), Some("legacy prompt"));
+    }
+
+    #[test]
+    fn transcript_stamp_changes_when_nested_files_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let gen0 = dir.path().join("generations/0000000000000000");
+        std::fs::create_dir_all(&gen0).unwrap();
+        let ckpt = gen0.join("checkpoint.json");
+        std::fs::write(&ckpt, r#"{"context":{"messages":[{"role":"user","content":"one"}]}}"#)
+            .unwrap();
+        let first = transcript_stamp(dir.path()).unwrap();
+
+        std::fs::write(
+            &ckpt,
+            r#"{"context":{"messages":[{"role":"user","content":"one"},{"role":"user","content":"two"}]}}"#,
+        )
+        .unwrap();
+        let second = transcript_stamp(dir.path()).unwrap();
+        assert_ne!(first, second);
     }
 }

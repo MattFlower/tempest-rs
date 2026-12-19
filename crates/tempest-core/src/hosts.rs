@@ -1677,14 +1677,23 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
             if !vibe_args_has_trust(spec.configured) {
                 arguments.push("--trust".to_owned());
             }
-            arguments.extend(spec.configured.iter().cloned());
+            let (head, tail) = match spec.configured.iter().position(|a| a == "--") {
+                Some(pos) => (&spec.configured[..pos], &spec.configured[pos..]),
+                None => (spec.configured, &[][..]),
+            };
+            arguments.extend(head.iter().cloned());
             if let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
                 arguments.extend(["--thinking".to_owned(), effort.to_owned()]);
             }
-            if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+            if !tail.is_empty() {
+                arguments.extend(tail.iter().cloned());
+                if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                    arguments.push(prompt.to_owned());
+                }
+            } else if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
                 arguments.extend(["--".to_owned(), prompt.to_owned()]);
             }
         }
@@ -1965,6 +1974,26 @@ root=\"$vibe_home/logs/session\"
 short=$(printf '%s' \"$id\" | cut -c1-8)
 for d in \"$root\"/session_*; do
   [ -d \"$d\" ] || continue
+  if [ -f \"$d/meta.json\" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1]))
+ sid=d.get(\"session_id\") if isinstance(d,dict) else None
+except Exception:
+ sys.exit(2)
+if isinstance(sid,str) and sid:
+ sys.exit(0 if sid==sys.argv[2] else 1)
+sys.exit(2)' \"$d/meta.json\" \"$id\"; then
+        exit 0
+      elif [ \"$?\" -eq 1 ]; then
+        continue
+      fi
+    elif grep -Fq '\"session_id\"' \"$d/meta.json\"; then
+      grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"'\"$id\"'\"' \"$d/meta.json\" && exit 0
+      continue
+    fi
+  fi
   case \"$d\" in *\"_$id\"|*\"_$short\") exit 0;; esac
 done
 exit 1";

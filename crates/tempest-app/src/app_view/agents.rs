@@ -1683,6 +1683,25 @@ impl AppCore {
         let launch_override = self.launch_overrides.remove(&launch_key);
         let teleport_session_id =
             launch_override.as_ref().and_then(|o| o.teleport_session_id.clone());
+        let mut mcp_env = BTreeMap::new();
+        if tab_kind == PaneTabKind::Vibe {
+            let worktree =
+                self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path);
+            let repo =
+                worktree.and_then(|wt| self.repos.iter().find(|repo| repo.path == wt.repo_path));
+            mcp_env.extend(tempest_core::agents::terminal_context_env(
+                terminal_id,
+                worktree_path,
+                worktree.map(|wt| (wt.id.as_str(), wt.name.as_str())),
+                repo.map(|repo| repo.id.as_str()),
+                kind,
+            ));
+            mcp_env.insert(
+                "TEMPEST_CONFIG_DIR".to_owned(),
+                self.paths.root().to_string_lossy().into_owned(),
+            );
+            mcp_env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
+        }
         let params = LaunchParams {
             worktree_path: worktree_path.to_owned(),
             terminal_id: Some(terminal_id.to_owned()),
@@ -1701,6 +1720,7 @@ impl AppCore {
             effort: launch_override.as_ref().and_then(|o| o.effort.clone()),
             with_channel: tab_kind == PaneTabKind::Claude
                 && self.pr_monitor.store.is_monitoring(worktree_path),
+            mcp_env,
             ..Default::default()
         };
         let tab_id = tab.id.clone();

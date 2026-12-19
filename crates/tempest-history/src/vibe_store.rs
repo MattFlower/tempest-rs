@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tempest_core::time::iso8601;
 
 use crate::cache_file;
 use crate::claude_cache::{UNTITLED, file_stamp};
@@ -17,7 +16,7 @@ use crate::provider::{
     HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, edits_file,
     matching_first_prompt, newest_first,
 };
-use crate::vibe::{parse_session_path, read_session_meta};
+use crate::vibe::{iso8601_utc, parse_session_path, read_session_meta};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,8 +148,8 @@ fn scan_entries(
         }
 
         let meta = read_session_meta(&dir);
-        // Skip child subagent sessions from top-level history lists.
-        if meta.parent_session_id.is_some() {
+        // Skip child subagent sessions while keeping user-forked sessions.
+        if meta.is_subagent {
             continue;
         }
         let session_id = meta.session_id.unwrap_or(dir_name);
@@ -166,7 +165,7 @@ fn scan_entries(
                 .map(|t| t.trim().to_owned())
                 .filter(|t| !t.is_empty());
         }
-        let modified_at = meta.modified_at.or_else(|| (mtime > 0).then(|| iso8601(mtime)));
+        let modified_at = meta.modified_at.or_else(|| (mtime > 0).then(|| iso8601_utc(mtime)));
         let created_at = meta.created_at.or_else(|| modified_at.clone());
         entries.insert(
             session_id.clone(),
@@ -317,15 +316,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn discovers_unified_and_legacy_sessions_and_skips_subagents() {
+    fn discovers_unified_forked_and_legacy_sessions_and_skips_subagents() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = dir.path().join("sessions");
         let unified = sessions.join("unified/57e276fc-eb9e-24b1-ad2f-dc6bbfbebf65");
+        let forked = sessions.join("unified/22222222-3333-4444-5555-666666666666");
+        let summary_only = sessions.join("unified/33333333-4444-5555-6666-777777777777");
         let subagent = sessions.join("unified/11111111-2222-3333-4444-555555555555");
         let legacy = sessions.join("session_20261219_abcdef12");
-        std::fs::create_dir_all(&unified).unwrap();
-        std::fs::create_dir_all(&subagent).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
+        for d in [&unified, &forked, &summary_only, &subagent, &legacy] {
+            std::fs::create_dir_all(d).unwrap();
+        }
 
         std::fs::write(
             unified.join("meta.json"),
@@ -341,10 +342,43 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            forked.join("meta.json"),
+            json!({
+                "session_id": "22222222-3333-4444-5555-666666666666",
+                "parent_session_id": "57e276fc-eb9e-24b1-ad2f-dc6bbfbebf65",
+                "spawned_by_session_id": null,
+                "start_time": "2026-12-19T13:00:00Z",
+                "end_time": "2026-12-19T13:05:00Z",
+                "environment": { "working_directory": "/ws/app" },
+                "title": "Forked Vibe session"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            summary_only.join("listing-summary.json"),
+            json!({
+                "entry": {
+                    "session_id": "33333333-4444-5555-6666-777777777777",
+                    "session": {
+                        "id": "33333333-4444-5555-6666-777777777777",
+                        "preview": "Summary-only session",
+                        "createdAt": 1_700_000_000_000u64,
+                        "updatedAt": 1_700_086_400_000u64
+                    },
+                    "metadata": { "cwd": "/ws/summary" },
+                    "identity": { "kind": "root" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
             subagent.join("meta.json"),
             json!({
                 "session_id": "11111111-2222-3333-4444-555555555555",
                 "parent_session_id": "57e276fc-eb9e-24b1-ad2f-dc6bbfbebf65",
+                "spawned_by_session_id": "57e276fc-eb9e-24b1-ad2f-dc6bbfbebf65",
                 "environment": { "working_directory": "/ws/app" },
                 "title": "Child subagent"
             })
@@ -372,15 +406,19 @@ mod tests {
         store.initialize();
 
         let all = store.sessions(Scope::All, None);
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].first_prompt, "Unified Vibe session");
-        assert_eq!(all[1].first_prompt, "Legacy prompt");
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().any(|s| s.first_prompt == "Forked Vibe session"));
+        assert!(!all.iter().any(|s| s.first_prompt == "Child subagent"));
+
+        let summary = all.iter().find(|s| s.first_prompt == "Summary-only session").unwrap();
+        assert_eq!(summary.created_at.as_deref(), Some("2023-11-14T22:13:20.000Z"));
+        assert_eq!(summary.modified_at.as_deref(), Some("2023-11-15T22:13:20.000Z"));
 
         let proj = store.sessions(Scope::Project, Some("/ws/app"));
-        assert_eq!(proj.len(), 1);
+        assert_eq!(proj.len(), 2);
         assert_eq!(
             store.resume_id(&proj[0].file_path).as_deref(),
-            Some("57e276fc-eb9e-24b1-ad2f-dc6bbfbebf65")
+            Some("22222222-3333-4444-5555-666666666666")
         );
         assert!(store.owns(&proj[0].file_path));
 

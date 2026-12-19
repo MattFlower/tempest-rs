@@ -27,3 +27,8 @@ pub use message::{MessageKind, ParsedMessage, ToolCall};
 pub use provider::{
     Aggregator, HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, ToolCallInfo,
 };
+pub use vibe::{
+    default_sessions_dir as default_vibe_sessions_dir, default_vibe_home,
+    parse_session_by_id as parse_vibe_session_by_id,
+};
+pub use vibe_store::VibeStore;

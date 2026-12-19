@@ -975,9 +975,10 @@ fn antigravity_conversation_exists_in(root: &Path, conversation_id: &str) -> boo
 // --- Mistral Vibe ---
 
 /// Vibe hook entries: `(hook_name, vibe_type, tempest_hook_event)`.
-pub const VIBE_HOOK_EVENTS: [(&str, &str, &str); 7] = [
+pub const VIBE_HOOK_EVENTS: [(&str, &str, &str); 8] = [
     ("session-start", "session_start", "session_start"),
     ("pre-agent", "pre_agent", "user_prompt"),
+    ("pre-llm", "pre_llm", "model_request"),
     ("pre-tool", "pre_tool", "pre_tool_use"),
     ("post-tool", "post_tool", "post_tool_use"),
     ("post-agent", "post_agent", "stop"),
@@ -1019,25 +1020,41 @@ pub fn vibe_plugin_json() -> String {
 }
 
 /// `mcp.json` for the injected Mistral Vibe plugin. Vibe requires stdio plugin
-/// commands to be a bare executable or start with `./`, so Tempest writes a
-/// private `./run-mcp.sh` wrapper that `exec`s the resolved `tempest` binary.
-pub fn vibe_mcp_json() -> String {
+/// commands to be a bare executable or start with `./`, and passes only the MCP
+/// SDK's default allowlisted environment variables unless `env` is set
+/// explicitly, so Tempest forwards its non-secret context variables here.
+pub fn vibe_mcp_json(env: &BTreeMap<String, String>) -> String {
+    let mut server = serde_json::Map::new();
+    server.insert("type".to_owned(), Value::String("stdio".to_owned()));
+    server.insert("command".to_owned(), Value::String("./run-mcp.sh".to_owned()));
+    server.insert("args".to_owned(), json!([]));
+    let filtered: serde_json::Map<String, Value> = env
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "PLUGIN_ROOT" | "PLUGIN_DATA"))
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    if !filtered.is_empty() {
+        server.insert("env".to_owned(), Value::Object(filtered));
+    }
     serde_json::to_string_pretty(&json!({
         "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
         "mcpServers": {
-            MCP_SERVER_NAME: {
-                "type": "stdio",
-                "command": "./run-mcp.sh",
-                "args": [],
-            }
+            MCP_SERVER_NAME: Value::Object(server),
         }
     }))
     .expect("vibe mcp.json serialize")
 }
 
 /// Executable wrapper script invoked by `mcp.json` (`./run-mcp.sh`).
-pub fn vibe_mcp_wrapper_script(tempest_binary: &Path) -> String {
-    format!("#!/bin/sh\nexec {} mcp\n", shell_quote(&tempest_binary.to_string_lossy()))
+/// Changes into the worktree directory first because Vibe starts plugin MCP
+/// servers with `cwd` set to the plugin root.
+pub fn vibe_mcp_wrapper_script(tempest_binary: &Path, worktree_cwd: Option<&str>) -> String {
+    let mut script = String::from("#!/bin/sh\n");
+    if let Some(cwd) = worktree_cwd.filter(|cwd| !cwd.is_empty()) {
+        script.push_str(&format!("cd {} 2>/dev/null || true\n", shell_quote(cwd)));
+    }
+    script.push_str(&format!("exec {} mcp\n", shell_quote(&tempest_binary.to_string_lossy())));
+    script
 }
 
 /// `SKILL.md` for `/tempest:change-review` inside the injected Vibe plugin.
@@ -1086,14 +1103,20 @@ pub fn vibe_session_exists_in(vibe_home: &Path, session_id: &str) -> bool {
         if !name.starts_with("session_") || !entry.path().is_dir() {
             return false;
         }
-        if name.ends_with(&format!("_{session_id}")) || name.ends_with(&format!("_{short}")) {
-            return true;
-        }
-        std::fs::read_to_string(entry.path().join("meta.json"))
+        // If `meta.json` records a `session_id`, require an exact match so an
+        // 8-character folder suffix never overrides a contradictory full ID.
+        let recorded = std::fs::read_to_string(entry.path().join("meta.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|meta| meta.get("session_id")?.as_str().map(str::to_owned))
-            .is_some_and(|found| found == session_id)
+            .and_then(|meta| {
+                meta.get("session_id")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+            });
+        match recorded {
+            Some(found) => found == session_id,
+            None => {
+                name.ends_with(&format!("_{session_id}")) || name.ends_with(&format!("_{short}"))
+            }
+        }
     })
 }
 
@@ -1137,6 +1160,37 @@ fn strip_vibe_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     (out, tail.to_vec())
 }
 
+/// How long stale per-launch Vibe plugin staging directories stay under
+/// `vibe-plugins/` before subsequent launches prune them.
+const VIBE_PLUGIN_MAX_AGE: Duration = Duration::from_secs(300);
+
+fn prune_stale_vibe_plugins(parent: &Path, keep: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age)
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Write a private (`0700`) content-addressed `--add-dir` containing
 /// `.vibe/plugins/tempest/` with only the enabled components (hooks, MCP,
 /// Change Review skill). Content addressing lets Vibe reuse its cached plugin
@@ -1145,11 +1199,13 @@ fn write_vibe_plugin_injection(
     paths: &Paths,
     hooks_toml: Option<&str>,
     mcp_binary: Option<&Path>,
+    mcp_env: &BTreeMap<String, String>,
+    mcp_cwd: Option<&str>,
     include_change_review_skill: bool,
 ) -> std::io::Result<PathBuf> {
     let manifest = vibe_plugin_json();
-    let mcp_json = mcp_binary.map(|_| vibe_mcp_json());
-    let mcp_wrapper = mcp_binary.map(vibe_mcp_wrapper_script);
+    let mcp_json = mcp_binary.map(|_| vibe_mcp_json(mcp_env));
+    let mcp_wrapper = mcp_binary.map(|bin| vibe_mcp_wrapper_script(bin, mcp_cwd));
     let skill_md = include_change_review_skill.then(vibe_change_review_skill_md);
 
     let mut fingerprint = String::new();
@@ -1169,6 +1225,7 @@ fn write_vibe_plugin_injection(
 
     let dir_name = format!("tempest-{}", &short_hash(&fingerprint)[..12]);
     let target = parent.join(&dir_name);
+    prune_stale_vibe_plugins(&parent, &target, VIBE_PLUGIN_MAX_AGE);
     if target.join(".vibe/plugins").join(MCP_SERVER_NAME).join("plugin.json").is_file() {
         return Ok(target);
     }
@@ -1581,6 +1638,9 @@ pub struct LaunchParams {
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Non-secret Tempest context variables forwarded to MCP servers that do
+    /// not inherit the launching terminal's environment (Mistral Vibe).
+    pub mcp_env: BTreeMap<String, String>,
 }
 
 /// How to ask Codex for hook trust. Replaceable so tests need no Codex.
@@ -2169,10 +2229,39 @@ impl<'a> AgentLauncher<'a> {
         let include_change_review = self.change_review_enabled();
         if self.hook_binary.is_some() || mcp_binary.is_some() || include_change_review {
             let hooks_toml = self.hook_binary.map(vibe_hooks_toml);
+            let mut mcp_env = BTreeMap::new();
+            if !self.use_posix_login_shell {
+                mcp_env.insert(
+                    "TEMPEST_CONFIG_DIR".to_owned(),
+                    self.paths.root().to_string_lossy().into_owned(),
+                );
+                if let Ok(session) = std::env::var("TEMPEST_HC_SESSION")
+                    && !session.trim().is_empty()
+                {
+                    mcp_env.insert("TEMPEST_HC_SESSION".to_owned(), session);
+                }
+            }
+            if !params.worktree_path.is_empty() {
+                mcp_env.insert("TEMPEST_WORKTREE_PATH".to_owned(), params.worktree_path.clone());
+                mcp_env.insert("TEMPEST_WORKSPACE_PATH".to_owned(), params.worktree_path.clone());
+            }
+            if let Some(id) = params.terminal_id.as_deref().filter(|s| !s.is_empty()) {
+                mcp_env.insert("TEMPEST_TERMINAL_ID".to_owned(), id.to_owned());
+                mcp_env.insert("TEMPEST_AGENT_ID".to_owned(), id.to_owned());
+            }
+            mcp_env.insert("TEMPEST_AGENT_KIND".to_owned(), "vibe".to_owned());
+            mcp_env.extend(params.mcp_env.clone());
+            let mcp_cwd =
+                mcp_env.get(HOST_FOLDER_ENV).map(String::as_str).filter(|p| !p.is_empty()).or_else(
+                    || (!params.worktree_path.is_empty()).then_some(params.worktree_path.as_str()),
+                );
+
             match write_vibe_plugin_injection(
                 self.paths,
                 hooks_toml.as_deref(),
                 mcp_binary,
+                &mcp_env,
+                mcp_cwd,
                 include_change_review,
             ) {
                 Ok(injection) => {
@@ -2195,11 +2284,9 @@ impl<'a> AgentLauncher<'a> {
             parts.push("--trust".to_owned());
         }
 
-        let mut trailing_user_args = Vec::new();
-        if let Some(mode) = params.permission_mode {
+        let trailing_user_args = if let Some(mode) = params.permission_mode {
             let (head, tail) = strip_vibe_permission_args(&user_args);
             parts.extend(head);
-            trailing_user_args = tail;
             match mode {
                 PermissionMode::Default => {
                     parts.extend(["--approval-policy".to_owned(), "ask".to_owned()]);
@@ -2219,9 +2306,12 @@ impl<'a> AgentLauncher<'a> {
                     parts.push("--auto-approve".to_owned());
                 }
             }
+            tail
         } else {
-            parts.extend(user_args);
-        }
+            let (head, tail) = split_at_double_dash(&user_args);
+            parts.extend(head.iter().cloned());
+            tail.to_vec()
+        };
         if let Some(model) = &params.model {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
@@ -3661,6 +3751,8 @@ mod tests {
         let hooks = std::fs::read_to_string(plugin.join("ai.mistral.vibe/hooks.toml")).unwrap();
         assert!(hooks.contains("type = \"session_start\""), "{hooks}");
         assert!(hooks.contains("type = \"pre_agent\""), "{hooks}");
+        assert!(hooks.contains("type = \"pre_llm\""), "{hooks}");
+        assert!(hooks.contains(&format!("{HOOK} model_request vibe")), "{hooks}");
         assert!(hooks.contains("type = \"post_agent\""), "{hooks}");
         assert!(hooks.contains("type = \"notification\""), "{hooks}");
         assert!(hooks.contains(&format!("{HOOK} notification vibe")), "{hooks}");
@@ -3668,9 +3760,13 @@ mod tests {
         let mcp: Value =
             serde_json::from_slice(&std::fs::read(plugin.join("mcp.json")).unwrap()).unwrap();
         assert_eq!(mcp["mcpServers"]["tempest"]["command"], "./run-mcp.sh");
+        assert_eq!(mcp["mcpServers"]["tempest"]["env"]["TEMPEST_WORKTREE_PATH"], "/ws/app");
+        assert_eq!(mcp["mcpServers"]["tempest"]["env"]["TEMPEST_AGENT_KIND"], "vibe");
         let wrapper = plugin.join("run-mcp.sh");
         assert_eq!(wrapper.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-        assert!(std::fs::read_to_string(&wrapper).unwrap().contains(&format!("'{TEMPEST}' mcp")));
+        let wrapper_text = std::fs::read_to_string(&wrapper).unwrap();
+        assert!(wrapper_text.contains("cd '/ws/app'"), "{wrapper_text}");
+        assert!(wrapper_text.contains(&format!("'{TEMPEST}' mcp")), "{wrapper_text}");
 
         assert!(plugin.join("skills/change-review/SKILL.md").is_file());
 
@@ -3747,5 +3843,34 @@ mod tests {
         let legacy = root.join("logs/session/session_20261219_abcdef12");
         std::fs::create_dir_all(&legacy).unwrap();
         assert!(vibe_session_exists_in(root, "abcdef12-0000-0000-0000-000000000000"));
+
+        // When meta.json records a different full session_id, an 8-char suffix
+        // collision must NOT match.
+        std::fs::write(
+            legacy.join("meta.json"),
+            r#"{"session_id":"abcdef12-0000-4000-8000-000000000002"}"#,
+        )
+        .unwrap();
+        assert!(vibe_session_exists_in(root, "abcdef12-0000-4000-8000-000000000002"));
+        assert!(!vibe_session_exists_in(root, "abcdef12-0000-4000-8000-000000000001"));
+    }
+
+    #[test]
+    fn vibe_keeps_configured_double_dash_after_generated_flags() {
+        let mut fixture = Fixture::new();
+        fixture.config.vibe_args = Some(vec!["--".into()]);
+        let cmd = fixture
+            .launcher()
+            .vibe(&LaunchParams {
+                model: Some("devstral".into()),
+                effort: Some("high".into()),
+                prompt: Some("review this".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&cmd);
+        let model_pos = line.find("'--model' 'devstral'").unwrap();
+        let sep_pos = line.find("'--' 'review this'").unwrap();
+        assert!(model_pos < sep_pos, "{line}");
     }
 }

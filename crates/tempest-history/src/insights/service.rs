@@ -153,7 +153,7 @@ impl Service {
             claude_dir,
             codex_dir,
             antigravity_brain,
-            vibe_dir: tempest_core::agents::vibe_home_dir(),
+            vibe_dir: crate::vibe::default_vibe_home(),
             artifact_file: None,
             cache: Lru::new(MAX_CACHED),
             transcript_paths: HashMap::new(),
@@ -381,31 +381,7 @@ impl Service {
     }
 
     fn find_vibe_transcript(&self, session_id: &str) -> Option<String> {
-        if session_id.is_empty()
-            || session_id.starts_with(['.', '-'])
-            || session_id.contains(['/', '\\', '\0'])
-            || session_id.contains("..")
-        {
-            return None;
-        }
-        let sessions = self.vibe_dir.join("logs/session");
-        let unified = sessions.join("unified").join(session_id);
-        if unified.is_dir() {
-            return Some(unified.to_string_lossy().into_owned());
-        }
-        let short = session_id.get(..8).unwrap_or(session_id);
-        std::fs::read_dir(&sessions)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.is_dir()
-                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                        name.starts_with("session_")
-                            && (name.ends_with(&format!("_{session_id}"))
-                                || name.ends_with(&format!("_{short}")))
-                    })
-            })
+        crate::vibe::resolve_session_dir(&self.vibe_dir, session_id)
             .map(|path| path.to_string_lossy().into_owned())
     }
 
@@ -492,7 +468,11 @@ impl Service {
     /// Read a transcript, or what was added to it since it was last
     /// read. Returns the cache key to find the result under.
     fn parse(&mut self, aggregator: &Aggregator, kind: AgentKind, path: &str) -> Option<String> {
-        let (mtime, size) = file_stamp(Path::new(path))?;
+        let (mtime, size) = if kind == AgentKind::Vibe {
+            crate::vibe::transcript_stamp(Path::new(path))?
+        } else {
+            file_stamp(Path::new(path))?
+        };
         let known = self.cache.remove(path).filter(|entry| entry.kind == kind);
         if let Some(entry) =
             known.as_ref().filter(|entry| entry.size == size && entry.mtime == mtime)

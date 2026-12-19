@@ -533,10 +533,12 @@ fn inspect_local_agent(
                 }
             }
             PaneTabKind::Vibe => {
-                let sessions = tempest_core::agents::vibe_home_dir().join("logs/session");
-                let unified = sessions.join("unified").join(sid);
-                if unified.is_dir() {
-                    let msgs = tempest_history::vibe::parse_session_path(&unified);
+                let vibe_home = std::env::var_os("VIBE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".vibe"));
+                let msgs = tempest_history::parse_vibe_session_by_id(&vibe_home, sid);
+                if !msgs.is_empty() {
                     (last_user, last_assistant) = last_user_and_assistant(&msgs);
                 }
             }

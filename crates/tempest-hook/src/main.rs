@@ -15,8 +15,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempest_hook::{
     SnapshotLookup, carries_details, is_foreign_antigravity_conversation, is_vibe_subagent,
-    labels_for, osc_7501, payload_is_explicit_subagent, payload_session_id, report_for_event,
-    terminal_snapshot_from_rpc,
+    labels_for, osc_7501, payload_has_vibe_parent, payload_is_explicit_subagent,
+    payload_session_id, report_for_event, terminal_snapshot_from_rpc,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -84,8 +84,15 @@ fn run() -> Option<()> {
     let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut input);
     let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
-    if is_vibe_subagent(&agent, &payload) {
-        return Some(());
+    if agent == "vibe" {
+        let needs_lookup = !payload_is_explicit_subagent(&payload)
+            && payload_has_vibe_parent(&payload)
+            && !(event_type == "session_start"
+                && payload.get("source").and_then(Value::as_str) == Some("fork"));
+        let lookup = if needs_lookup { terminal_snapshot() } else { SnapshotLookup::NotHosted };
+        if is_vibe_subagent(&event_type, &agent, &payload, &lookup) {
+            return Some(());
+        }
     }
 
     if agent == "antigravity" {

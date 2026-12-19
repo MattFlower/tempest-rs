@@ -678,7 +678,22 @@ pub fn prepare_host_agent_launch_with(
                         let manifest = vibe_plugin_json();
                         let hooks_toml = vibe_hooks_toml(Path::new(&hook_bin));
                         let (mcp_json, mcp_wrapper) = if mcp_enabled {
-                            (vibe_mcp_json(), vibe_mcp_wrapper_script(Path::new(&tempest_bin)))
+                            // Forward only non-secret Tempest context variables into
+                            // Vibe's plugin `mcp.json` (never Keychain secrets).
+                            let mcp_env: BTreeMap<String, String> = env
+                                .iter()
+                                .filter(|(k, _)| {
+                                    k.starts_with("TEMPEST_") && k.as_str() != GIVEN_ENV_NAMES
+                                })
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            (
+                                vibe_mcp_json(&mcp_env),
+                                vibe_mcp_wrapper_script(
+                                    Path::new(&tempest_bin),
+                                    Some(req.remote_cwd),
+                                ),
+                            )
                         } else {
                             (String::new(), String::new())
                         };

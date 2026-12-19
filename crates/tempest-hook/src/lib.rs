@@ -81,13 +81,65 @@ pub fn payload_is_explicit_subagent(payload: &Value) -> bool {
     obj.get("isSubagent").and_then(Value::as_bool) == Some(true)
         || obj.get("subagent").and_then(Value::as_bool) == Some(true)
         || obj.get("parentConversationId").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-        || obj.get("parent_session_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
+/// Whether a Mistral Vibe payload carries a non-empty `parent_session_id`.
+/// Both child subagents and user-forked sessions set `parent_session_id`.
+pub fn payload_has_vibe_parent(payload: &Value) -> bool {
+    payload
+        .as_object()
+        .and_then(|obj| obj.get("parent_session_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
 }
 
 /// Whether a Mistral Vibe hook event belongs to a child subagent rather than
-/// the terminal's main session.
-pub fn is_vibe_subagent(agent: &str, payload: &Value) -> bool {
-    agent == "vibe" && payload_is_explicit_subagent(payload)
+/// the terminal's main (or forked main) session.
+///
+/// User forks carry `parent_session_id` too (`session_start` with
+/// `source: "fork"`, followed by normal session events under the fork's own
+/// `session_id`). Accept explicit fork starts, accept events whose `session_id`
+/// already matches the terminal's recorded session, and accept events once the
+/// terminal is idle/done (e.g. resuming a forked session). Only drop events
+/// with a `parent_session_id` from a different session while the main session
+/// is actively `working` (or fail closed if the snapshot lookup is unavailable).
+pub fn is_vibe_subagent(
+    event_type: &str,
+    agent: &str,
+    payload: &Value,
+    lookup: &SnapshotLookup,
+) -> bool {
+    if agent != "vibe" {
+        return false;
+    }
+    if payload_is_explicit_subagent(payload) {
+        return true;
+    }
+    if !payload_has_vibe_parent(payload) {
+        return false;
+    }
+    if event_type == "session_start"
+        && payload.get("source").and_then(Value::as_str) == Some("fork")
+    {
+        return false;
+    }
+    let snapshot = match lookup {
+        SnapshotLookup::NotHosted => {
+            return matches!(event_type, "pre_tool_use" | "post_tool_use");
+        }
+        SnapshotLookup::Unavailable => return true,
+        SnapshotLookup::Known(snapshot) => snapshot,
+    };
+    let Some(incoming) = payload_session_id(payload) else {
+        return true;
+    };
+    let Some(current_session) = snapshot.session_id.as_deref() else {
+        return false;
+    };
+    if incoming == current_session {
+        return false;
+    }
+    snapshot.state.as_deref() == Some("working")
 }
 
 /// Whether an Antigravity hook event belongs to a child subagent or background
@@ -570,18 +622,72 @@ mod tests {
         assert_eq!(eval("notification", json!({ "notification_type": "turn_completed" })), None);
         assert_eq!(eval("notification", json!({})), None);
 
+        let working_main = SnapshotLookup::Known(TerminalSnapshot {
+            session_id: Some("main-1".to_owned()),
+            state: Some("working".to_owned()),
+        });
+        let working_fork = SnapshotLookup::Known(TerminalSnapshot {
+            session_id: Some("fork-1".to_owned()),
+            state: Some("working".to_owned()),
+        });
+        let idle_main = SnapshotLookup::Known(TerminalSnapshot {
+            session_id: Some("main-1".to_owned()),
+            state: Some("idle".to_owned()),
+        });
+
+        // Subagent running while main session is working -> ignored.
         assert!(is_vibe_subagent(
+            "stop",
             "vibe",
-            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" })
+            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" }),
+            &working_main,
+        ));
+        // Fail closed when hosted snapshot lookup fails.
+        assert!(is_vibe_subagent(
+            "stop",
+            "vibe",
+            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" }),
+            &SnapshotLookup::Unavailable,
+        ));
+        // Fork start carries parent_session_id + source="fork" -> accepted.
+        assert!(!is_vibe_subagent(
+            "session_start",
+            "vibe",
+            &json!({ "session_id": "fork-1", "parent_session_id": "main-1", "source": "fork" }),
+            &working_main,
+        ));
+        // Subsequent events from the active forked session match snapshot.session_id -> accepted.
+        assert!(!is_vibe_subagent(
+            "stop",
+            "vibe",
+            &json!({ "session_id": "fork-1", "parent_session_id": "main-1" }),
+            &working_fork,
+        ));
+        // Resuming a forked session when terminal is idle -> accepted.
+        assert!(!is_vibe_subagent(
+            "session_start",
+            "vibe",
+            &json!({ "session_id": "fork-1", "parent_session_id": "main-1", "source": "resume" }),
+            &idle_main,
+        ));
+        // Root session with null or missing parent -> accepted.
+        assert!(!is_vibe_subagent(
+            "stop",
+            "vibe",
+            &json!({ "session_id": "main-1", "parent_session_id": null }),
+            &working_main,
         ));
         assert!(!is_vibe_subagent(
+            "stop",
             "vibe",
-            &json!({ "session_id": "main-1", "parent_session_id": null })
+            &json!({ "session_id": "main-1" }),
+            &working_main,
         ));
-        assert!(!is_vibe_subagent("vibe", &json!({ "session_id": "main-1" })));
         assert!(!is_vibe_subagent(
+            "stop",
             "claude",
-            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" })
+            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" }),
+            &working_main,
         ));
     }
 }

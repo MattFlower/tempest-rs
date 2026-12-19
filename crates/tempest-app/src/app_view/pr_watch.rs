@@ -144,19 +144,44 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
     }
 }
 
+/// Identifies an in-flight Auto-fix send against both the Auto-fix activation
+/// that started it and the pull request's open lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TellToken {
+    fix: u64,
+    close: u64,
+}
+
+/// Whether an in-flight Auto-fix send still matches the current watch state
+/// when its background delivery completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TellStanding {
+    /// Still on the same Auto-fix activation that initiated the send.
+    same_activation: bool,
+    /// Still on the same Auto-fix activation and not superseded by a PR
+    /// close, merge, or finish.
+    still_open: bool,
+}
+
 /// What is under way for pull requests, by address, so that a poll that
 /// comes round again meanwhile does not start it twice.
 #[derive(Default)]
 pub(super) struct PrWork {
     /// Current auto-fix activation id per pull request, bumped whenever
-    /// auto-fix is turned on/off, dismissed, or finished/closed so an
-    /// in-flight delivery from an earlier activation cannot block, record on,
-    /// or post trouble after the pull request is no longer active.
+    /// auto-fix is turned on/off, dismissed, stopped, or unbound so an
+    /// in-flight delivery from an earlier activation cannot block or record
+    /// on the current one.
     fix_generation: HashMap<String, u64>,
     next_fix_generation: u64,
+    /// Incremented whenever a pull request closes, merges, or finishes so an
+    /// in-flight send started beforehand cannot post trouble notices after
+    /// closure, while still preserving delivered check receipts for the same
+    /// Auto-fix activation.
+    close_generation: HashMap<String, u64>,
+    next_close_generation: u64,
     /// Pull requests with a tell currently in flight, mapped to the
-    /// auto-fix activation id that initiated it.
-    telling: HashMap<String, u64>,
+    /// activation and close generations that initiated it.
+    telling: HashMap<String, TellToken>,
     archiving: HashSet<String>,
     /// The head a merge failed at, and how many times.
     merge_failures: HashMap<String, (String, u32)>,
@@ -270,6 +295,10 @@ impl PrWork {
         self.fix_generation.get(url).copied().unwrap_or(0)
     }
 
+    fn current_close_generation(&self, url: &str) -> u64 {
+        self.close_generation.get(url).copied().unwrap_or(0)
+    }
+
     fn bump_fix_generation(&mut self, url: &str) -> u64 {
         self.next_fix_generation += 1;
         let generation = self.next_fix_generation;
@@ -280,25 +309,39 @@ impl PrWork {
         generation
     }
 
-    /// Claim the in-flight tell slot for `url` under its current auto-fix
-    /// activation. Returns `None` if a tell for the same activation is
-    /// already in flight.
-    fn start_tell(&mut self, url: &str) -> Option<u64> {
-        let generation = self.current_fix_generation(url);
-        if self.telling.get(url) == Some(&generation) {
-            return None;
-        }
-        self.telling.insert(url.to_owned(), generation);
-        Some(generation)
+    fn bump_close_generation(&mut self, url: &str) -> u64 {
+        self.next_close_generation += 1;
+        let generation = self.next_close_generation;
+        self.close_generation.insert(url.to_owned(), generation);
+        self.telling.remove(url);
+        generation
     }
 
-    /// Complete an in-flight tell for `url`. Returns `true` only if `url` is
-    /// still on the same auto-fix activation that initiated the send.
-    fn finish_tell(&mut self, url: &str, generation: u64) -> bool {
-        if self.telling.get(url) == Some(&generation) {
+    /// Claim the in-flight tell slot for `url` under its current auto-fix
+    /// activation and open lifecycle. Returns `None` if a tell for the same
+    /// token is already in flight.
+    fn start_tell(&mut self, url: &str) -> Option<TellToken> {
+        let token = TellToken {
+            fix: self.current_fix_generation(url),
+            close: self.current_close_generation(url),
+        };
+        if self.telling.get(url) == Some(&token) {
+            return None;
+        }
+        self.telling.insert(url.to_owned(), token);
+        Some(token)
+    }
+
+    /// Complete an in-flight tell for `url`, reporting whether it still
+    /// belongs to the same Auto-fix activation and whether the pull request
+    /// has not been closed, merged, or finished since it started.
+    fn finish_tell(&mut self, url: &str, token: TellToken) -> TellStanding {
+        if self.telling.get(url) == Some(&token) {
             self.telling.remove(url);
         }
-        self.current_fix_generation(url) == generation
+        let same_activation = self.current_fix_generation(url) == token.fix;
+        let still_open = same_activation && self.current_close_generation(url) == token.close;
+        TellStanding { same_activation, still_open }
     }
 }
 
@@ -2574,7 +2617,7 @@ impl AppCore {
             self.save_pr_watch(cx);
         }
         if watch.finished || matches!(detail.state, DetailState::Merged | DetailState::Closed) {
-            self.pr_work.bump_fix_generation(url);
+            self.pr_work.bump_close_generation(url);
             self.pr_work.fix_trouble.remove(url);
             self.clear_pr_auto_fix_notice(url);
         }
@@ -2604,7 +2647,7 @@ impl AppCore {
         // While a message for this auto-fix activation is on its way, the same
         // news is not sent again.
         if !tells.is_empty()
-            && let Some(generation) = self.pr_work.start_tell(url)
+            && let Some(token) = self.pr_work.start_tell(url)
         {
             let lock_keys: Vec<String> = tells
                 .iter()
@@ -2614,7 +2657,7 @@ impl AppCore {
             for k in &lock_keys {
                 self.pr_checks_sending.insert(k.clone());
             }
-            self.tell_agent(url, &watch, generation, tells, lock_keys, cx);
+            self.tell_agent(url, &watch, token, tells, lock_keys, cx);
         }
     }
 
@@ -2649,7 +2692,7 @@ impl AppCore {
         &mut self,
         url: &str,
         watch: &Watch,
-        generation: u64,
+        token: TellToken,
         tells: Vec<(String, Delivery)>,
         lock_keys: Vec<String>,
         cx: &mut Context<Self>,
@@ -2698,7 +2741,7 @@ impl AppCore {
             for k in &lock_keys {
                 self.pr_checks_sending.remove(k);
             }
-            self.pr_work.finish_tell(&url, generation);
+            self.pr_work.finish_tell(&url, token);
             self.fix_trouble(&url, trouble, resolved_worktree, resolved_agent, cx);
             return;
         }
@@ -2706,7 +2749,7 @@ impl AppCore {
             for k in &lock_keys {
                 self.pr_checks_sending.remove(k);
             }
-            self.pr_work.finish_tell(&url, generation);
+            self.pr_work.finish_tell(&url, token);
             return;
         };
         let host_client = self.host.as_ref().map(|h| h.client().clone());
@@ -2761,22 +2804,32 @@ impl AppCore {
             let _ = this.update(cx, |this, cx| {
                 // Record delivered receipts BEFORE releasing `pr_checks_sending`
                 // so a concurrent manual send cannot slip in between release and
-                // persistence.
+                // persistence. A delivery that already reached the agent during
+                // the same Auto-fix activation still records its check receipts
+                // even if the PR closed in the meantime (keeping PR Review's
+                // sent badge and duplicate-send warning accurate), while
+                // `handled` stays cleared on finished watches and trouble
+                // notices are suppressed once the PR is closed/finished.
+                let standing = this.pr_work.finish_tell(&url, token);
                 let watch = this.pr_watch.get(&url);
-                let active = this.pr_work.finish_tell(&url, generation)
-                    && watch.auto_fix
-                    && !watch.finished
-                    && !this.pr_is_done(&url);
-                if active && !delivered.is_empty() {
+                let same_activation = standing.same_activation && watch.auto_fix;
+                if same_activation && !delivered.is_empty() {
                     let watch = this.pr_watch.entry(&url);
                     for delivery in &delivered {
                         watch.delivered(delivery);
+                    }
+                    if watch.finished {
+                        watch.handled.clear();
                     }
                     this.save_pr_watch(cx);
                 }
                 for k in &lock_keys {
                     this.pr_checks_sending.remove(k);
                 }
+                let active = standing.still_open
+                    && watch.auto_fix
+                    && !watch.finished
+                    && !this.pr_is_done(&url);
                 if !active {
                     cx.notify();
                     return;
@@ -2913,7 +2966,7 @@ impl AppCore {
     /// Nothing more is to be done for a pull request.
     fn finish_pr(&mut self, url: &str, cx: &mut Context<Self>) {
         self.pr_watch.entry(url).finish();
-        self.pr_work.bump_fix_generation(url);
+        self.pr_work.bump_close_generation(url);
         self.pr_work.archive_put_off.remove(url);
         self.pr_work.fix_trouble.remove(url);
         self.clear_pr_auto_fix_notice(url);
@@ -3275,11 +3328,23 @@ mod tests {
         assert_ne!(gen_a, gen_b);
 
         // A's late completion is ignored and does not clear B's in-flight slot.
-        assert!(!work.finish_tell(url, gen_a));
+        let standing_a = work.finish_tell(url, gen_a);
+        assert!(!standing_a.same_activation);
+        assert!(!standing_a.still_open);
         assert_eq!(work.start_tell(url), None);
 
         // B's completion is accepted and releases the slot.
-        assert!(work.finish_tell(url, gen_b));
+        let standing_b = work.finish_tell(url, gen_b);
+        assert!(standing_b.same_activation);
+        assert!(standing_b.still_open);
+
+        // Closing the PR invalidates open-lifecycle standing without invalidating
+        // the same Auto-fix activation so already-delivered check receipts persist.
+        let gen_c = work.start_tell(url).unwrap();
+        work.bump_close_generation(url);
+        let standing_c = work.finish_tell(url, gen_c);
+        assert!(standing_c.same_activation);
+        assert!(!standing_c.still_open);
         assert!(work.start_tell(url).is_some());
     }
 
@@ -5975,7 +6040,7 @@ esac
     }
 
     #[gpui_kit::test]
-    fn late_autofix_delivery_after_pr_closes_does_not_restore_notice_or_receipts(
+    fn late_autofix_delivery_after_pr_closes_suppresses_notices_while_keeping_sent_receipts(
         cx: &mut TestAppContext,
     ) {
         use std::sync::Arc;
@@ -6146,10 +6211,26 @@ esac
             assert!(!core.pr_work.fix_trouble.contains_key(pr45));
         });
 
-        // 3. Auto-archive off, late Ok delivery after PR merges: must not record delivery
-        //    receipts back into the finished watch, while still releasing check send locks.
+        // 3. Auto-archive off, late Ok delivery after PR merges: the agent actually
+        //    received the failing check during this Auto-fix activation, so its check
+        //    receipt is preserved (keeping PR Review's sent badge and duplicate-send
+        //    warning accurate), while `handled` stays cleared on the finished watch,
+        //    no notice is touched, and check send locks are released.
         let pr46 = "https://github.com/o/r/pull/46";
+        let detail46 = failing_pr(46);
         let ok_post = Arc::new(OutcomeAgentPost { calls: AtomicUsize::new(0), result: Ok(()) });
+        let feedback46 = tempest_core::pr::watch::Feedback {
+            remarks: vec![tempest_core::pr::watch::Remark {
+                id: "c-46".into(),
+                author: "reviewer".into(),
+                author_is_bot: false,
+                trusted: true,
+                body: "Please fix this".into(),
+                created_at: "2026-12-07T10:10:00Z".into(),
+                kind: tempest_core::pr::watch::RemarkKind::Comment,
+            }],
+            ..Default::default()
+        };
         core.update(cx, |core, cx| {
             core.pick_post = Some(ok_post.clone());
             core.notice = None;
@@ -6159,7 +6240,7 @@ esac
             watch.auto_archive = false;
             watch.worktree_path = Some(worktree.clone());
             watch.agent_id = Some("agent-46".into());
-            core.act_on_pr(pr46, &failing_pr(46), None, cx);
+            core.act_on_pr(pr46, &detail46, Some(&feedback46), cx);
             assert!(!core.pr_checks_sending.is_empty());
 
             core.act_on_pr(pr46, &done_pr(46, "MERGED"), None, cx);
@@ -6172,8 +6253,13 @@ esac
         core.read_with(cx, |core, _| {
             let watch = core.pr_watch.get(pr46);
             assert!(watch.finished);
-            assert!(watch.reported_check_runs.is_empty());
-            assert!(watch.reported_failures.is_none());
+            assert!(
+                watch.was_auto_fix_reported(&detail46.head_ref_oid, &detail46.checks[0]),
+                "delivered check receipt must be kept so PR Review retains sent badge & warning"
+            );
+            assert!(watch.handled.is_empty(), "finished watch must keep `handled` cleared");
+            assert!(core.notice.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr46));
         });
 
         // 4. Direct `finish_pr` or `watch.finish()` while a send is in flight also blocks
@@ -6211,5 +6297,31 @@ esac
                 assert!(!core.pr_work.fix_trouble.contains_key(&url));
             });
         }
+
+        // 5. Turning Auto-fix off while a send is in flight still drops late delivery
+        //    receipts because the Auto-fix activation itself changed.
+        let pr49 = "https://github.com/o/r/pull/49";
+        let detail49 = failing_pr(49);
+        let ok_post_49 = Arc::new(OutcomeAgentPost { calls: AtomicUsize::new(0), result: Ok(()) });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(ok_post_49.clone());
+            let watch = core.pr_watch.entry(pr49);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = Some("agent-49".into());
+            core.act_on_pr(pr49, &detail49, None, cx);
+            assert!(!core.pr_checks_sending.is_empty());
+
+            core.disable_pr_auto_fix(pr49, cx);
+        });
+        eventually(cx, "late succeeded send after disabling Auto-fix completed", |cx| {
+            ok_post_49.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            let watch = core.pr_watch.get(pr49);
+            assert!(!watch.auto_fix);
+            assert!(!watch.was_auto_fix_reported(&detail49.head_ref_oid, &detail49.checks[0]));
+        });
     }
 }

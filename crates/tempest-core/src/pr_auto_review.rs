@@ -2525,6 +2525,7 @@ pub fn run_pr_auto_review(
         cancel: Some(cancel.as_ref()),
         skip_report_save: true,
         on_stage: Some(on_stage),
+        eval_capture: None,
     };
     let report =
         change_review::run_review(agent_context, paths, checkout.worktree_path(), &review_req)?;

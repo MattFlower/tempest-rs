@@ -7,12 +7,26 @@
 //!     [--split dev|legacy] [--kind real|clean] [--ids id,id] [--limit N] \
 //!     [--repeats N] [--jobs N] [--agent claude|codex|antigravity]... \
 //!     [--raw codex-review|claude-code-review] \
-//!     [--labels FILE] [--grade-only]
+//!     [--labels FILE] [--repairs FILE] [--capture-pairs] [--grade-only]
 //! ```
 //!
 //! `--labels` names a file of judgements (`eval::Judgement`), by case id:
 //! what a claim about a case turned out to be when someone read the code.
 //! With it, findings are also counted by that.
+//!
+//! `--repairs` links an offline executable repair outcomes file
+//! (`eval::RepairOutcomesFile`, `schemaVersion: 1`) by stable identifiers
+//! (`caseId`, `repeat`, optional `reportId`, `defectIndex`, `findingIds`),
+//! reporting baseline failure, positive control, post-repair status (including
+//! partial multi-path coverage), unrelated regressions, and missing evidence
+//! separately from review credit. Tempest never executes repository-supplied
+//! checks.
+//!
+//! `--capture-pairs` opts into dev-only private capture of accepted reviewer
+//! pairs (original slots, winning lead, individual grounding, and private
+//! scenario text mapped to final post-settlement finding IDs) under
+//! `DIR/captures/<case_id>.<repeat>.json` (mode `0600`). Off by default; fails
+//! closed outside `dev` split or when combined with `--raw`.
 //!
 //! `--raw` measures an agent's own review command instead of Change Review:
 //! it is run on the case as shipped (no request, no prompt of ours), and what
@@ -28,13 +42,13 @@
 //! alone, with the `evals` folder removed: the reviewers cannot read the
 //! answers, or the later commits that fixed the defects.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
 use tempest_core::change_review::eval::{self, CaseKind, EvalCase};
-use tempest_core::change_review::{self, ReviewReport, ReviewRequest};
+use tempest_core::change_review::{self, EvalCaptureConfig, ReviewReport, ReviewRequest};
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner, ReviewAgentKind};
 
@@ -53,6 +67,10 @@ struct Options {
     raw: Option<Raw>,
     /// Judgements of what findings turned out to be.
     labels: Option<PathBuf>,
+    /// Offline executable repair outcomes to link by stable identifiers.
+    repairs: Option<PathBuf>,
+    /// Opt-in dev-only capture of accepted reviewer pairs into `out/captures/`.
+    capture_pairs: bool,
     grade_only: bool,
 }
 
@@ -102,6 +120,8 @@ fn options() -> Result<Options, String> {
                 })
             }
             "--labels" => options.labels = Some(PathBuf::from(value()?)),
+            "--repairs" => options.repairs = Some(PathBuf::from(value()?)),
+            "--capture-pairs" => options.capture_pairs = true,
             "--grade-only" => options.grade_only = true,
             other => return Err(format!("Unknown option {other}")),
         }
@@ -113,6 +133,9 @@ fn options() -> Result<Options, String> {
     }
     if !options.grade_only && options.repo.as_os_str().is_empty() {
         return Err("--repo is required".to_owned());
+    }
+    if options.capture_pairs && options.raw.is_some() {
+        return Err("--capture-pairs cannot be combined with --raw".to_owned());
     }
     Ok(options)
 }
@@ -184,6 +207,23 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
         secrets: None,
         runner: &ProcessRunner,
     };
+    let eval_capture = if options.capture_pairs {
+        let eval_dir = if options.out.is_absolute() {
+            options.out.clone()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("Cannot resolve current directory: {error}"))?
+                .join(&options.out)
+        };
+        Some(EvalCaptureConfig {
+            eval_dir,
+            split: case.split_name().to_owned(),
+            case_id: case.id.clone(),
+            repeat,
+        })
+    } else {
+        None
+    };
     let request = ReviewRequest {
         base: Some("main"),
         request: Some(case.input.prompt.as_str()).filter(|prompt| !prompt.trim().is_empty()),
@@ -191,6 +231,7 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
         id: None,
         // The cases have no fix rounds: every run is of the whole change.
         full: true,
+        eval_capture,
         ..Default::default()
     };
     let reviewed =
@@ -379,20 +420,20 @@ fn main() {
         cases.truncate(limit);
     }
     if !options.grade_only {
+        if options.capture_pairs
+            && let Some(non_dev) = cases.iter().find(|case| case.split_name() != "dev")
+        {
+            eprintln!(
+                "--capture-pairs refused: case '{}' has split '{}' (only 'dev' is allowed)",
+                non_dev.id,
+                non_dev.split_name()
+            );
+            std::process::exit(2);
+        }
         run(&options, &cases);
     }
 
-    let mut reports: BTreeMap<String, Vec<ReviewReport>> = BTreeMap::new();
-    for case in &cases {
-        for repeat in 1..=options.repeats {
-            let saved = std::fs::read(report_path(&options.out, &case.id, repeat))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<ReviewReport>(&bytes).ok());
-            if let Some(report) = saved {
-                reports.entry(case.id.clone()).or_default().push(report);
-            }
-        }
-    }
+    let slots = eval::load_report_slots(&options.out.join("reports"), &cases, options.repeats);
     let labels = match &options.labels {
         None => eval::Labels::new(),
         Some(path) => {
@@ -408,16 +449,24 @@ fn main() {
             }
         }
     };
-    let (grades, summary) = eval::grade_all(&cases, &labels, &reports);
+    let (grades, summary) = eval::grade_slots(&cases, options.repeats, &labels, &slots);
     for grade in &grades {
+        let repeat = grade.repeat.map_or_else(String::new, |r| format!(" #{r}"));
         println!(
-            "{:<12} {:<5} required {} | under fix {} shown {} reported {} || fix {} shown {} (at nothing known {}) withheld {}{}",
+            "{:<12}{:<4} {:<5} required {} | under fix {} ({}n/{}l) shown {} ({}n/{}l) reported {} ({}n/{}l) || fix {} shown {} (at nothing known {}) withheld {}{}",
             grade.id,
+            repeat,
             if grade.clean { "clean" } else { "real" },
             grade.required,
             grade.found_fix,
+            grade.credit.fix.named,
+            grade.credit.fix.location_only,
             grade.found_shown,
+            grade.credit.shown.named,
+            grade.credit.shown.location_only,
             grade.found_reported,
+            grade.credit.reported.named,
+            grade.credit.reported.location_only,
             grade.fix,
             grade.shown,
             grade.shown_unmatched,
@@ -425,13 +474,55 @@ fn main() {
             if grade.reviewers_failed > 0 { "  (a reviewer did not finish)" } else { "" },
         );
     }
+    for missing in &summary.missing_reports {
+        let detail =
+            missing.detail.as_deref().map_or_else(String::new, |text| format!(" ({text})"));
+        println!(
+            "{:<12} #{:<2} {:<5} MISSING [{}]{} required {}",
+            missing.case_id,
+            missing.repeat,
+            if missing.clean { "clean" } else { "real" },
+            missing.reason.as_str(),
+            detail,
+            missing.required,
+        );
+    }
     println!("\n{}", summary.text());
-    let saved =
-        serde_json::to_vec_pretty(&serde_json::json!({ "summary": summary, "grades": grades }))
-            .map_err(|error| error.to_string())
-            .and_then(|json| {
-                std::fs::write(options.out.join("summary.json"), json).map_err(|e| e.to_string())
-            });
+    let repairs = match &options.repairs {
+        None => None,
+        Some(path) => {
+            let outcomes = match std::fs::read_to_string(path)
+                .map_err(|error| format!("Cannot read {}: {error}", path.display()))
+                .and_then(|text| eval::load_repair_outcomes(&text))
+            {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }
+            };
+            let finding_ids = eval::report_finding_id_map(&slots);
+            let linked = eval::link_repair_outcomes(
+                &grades,
+                &summary.missing_reports,
+                &finding_ids,
+                &outcomes,
+            );
+            println!("\n{}", linked.text());
+            Some(linked)
+        }
+    };
+    let mut summary_doc = serde_json::json!({ "summary": summary, "grades": grades });
+    if let Some(repairs) = repairs {
+        summary_doc["repairs"] = serde_json::to_value(repairs).unwrap();
+    }
+    let saved = serde_json::to_vec_pretty(&summary_doc)
+        .map_err(|error| error.to_string())
+        .and_then(|json| {
+            std::fs::create_dir_all(&options.out)
+                .and_then(|()| std::fs::write(options.out.join("summary.json"), json))
+                .map_err(|e| e.to_string())
+        });
     if let Err(error) = saved {
         eprintln!("The summary was not saved: {error}");
     }

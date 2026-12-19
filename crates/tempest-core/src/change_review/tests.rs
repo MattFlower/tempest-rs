@@ -3229,3 +3229,224 @@ fn rereview_harm_stage_excludes_carried_findings_and_tracks_new_finding_final_id
     assert!(legacy_plan.mismatches.is_empty(), "{:?}", legacy_plan.mismatches);
     assert_eq!(legacy_plan.finding_ids(), vec!["F2"]);
 }
+
+#[test]
+fn opt_in_eval_pair_capture_preserves_identity_across_renumbering_and_leaves_live_reports_identical()
+ {
+    let agents = Agents::new();
+    let repo = repository();
+
+    // Two pairs with identical displayed titles/lines and opposite grounded sides.
+    // Non-lead private scenario text must stay strictly in the isolated capture file.
+    let claude = review(json!([
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_CLAUDE_SLOT0_UNGROUNDED",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A0", "rule": "", "security": false
+        },
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Grounded Claude lead scenario slot 1.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        }
+    ]));
+    let codex = review(json!([
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Grounded Codex lead scenario slot 0.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Shared defect title", "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_CODEX_SLOT1_UNGROUNDED",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file B1", "rule": "", "security": false
+        }
+    ]));
+    let pairs = json!({
+        "pairs": [
+            { "a": "A99", "b": "B1" },
+            { "a": "A1", "b": "B1" },
+            { "a": "A1", "b": "B2" },
+            { "a": "A2", "b": "B2" }
+        ]
+    });
+    agents.install("claude", &claude, &pairs, 0);
+    agents.install("codex", &codex, &NO_PAIRS(), 0);
+    // Settlement moves pre-sort F1 -> Ask (new_path) and keeps pre-sort F2 -> Fix (change),
+    // renumbering pre-sort F2 to final F1 and pre-sort F1 to final F2.
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "new_path", "intent": "none", "why": "older path" },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "none", "why": "new bug" }
+        ] }),
+    );
+    agents.readings("claude", &json!({ "findings": [{ "key": "F2", "reading": "one" }] }));
+    agents.harms(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "harm": "limited", "because": "Limited impact." }] }),
+    );
+
+    // 1. Default run (eval_capture = None): no capture written.
+    let eval_dir = tempfile::tempdir().unwrap();
+    let stock_request = ReviewRequest {
+        base: Some("main"),
+        id: Some("cr-stock-pair-test"),
+        full: true,
+        ..Default::default()
+    };
+    assert!(stock_request.eval_capture.is_none());
+    let stock = agents.review(repo.path(), &stock_request).unwrap();
+    assert!(!eval_dir.path().join("captures").exists());
+
+    // 2. Opt-in dev capture run: identical live report + isolated private capture file.
+    let capture_request = ReviewRequest {
+        base: Some("main"),
+        id: Some("cr-captured-pair-test"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: eval_dir.path().to_path_buf(),
+            split: "dev".to_owned(),
+            case_id: "syn-pair-001".to_owned(),
+            repeat: 2,
+        }),
+        ..Default::default()
+    };
+    let captured_report = agents.review(repo.path(), &capture_request).unwrap();
+
+    // Live findings, reviewers, notes, and harm_stage are byte-identical to stock.
+    assert_eq!(stock.findings, captured_report.findings);
+    assert_eq!(
+        serde_json::to_vec(&stock.findings).unwrap(),
+        serde_json::to_vec(&captured_report.findings).unwrap()
+    );
+    assert_eq!(stock.reviewers, captured_report.reviewers);
+    assert_eq!(stock.notes, captured_report.notes);
+    assert_eq!(stock.harm_stage, captured_report.harm_stage);
+
+    // Normal saved report on disk never includes non-lead private scenario text.
+    let saved_report_text = std::fs::read_to_string(
+        agents.dir.path().join("data/change-reviews/cr-captured-pair-test.json"),
+    )
+    .unwrap();
+    assert!(!saved_report_text.contains("PRIVATE_CLAUDE_SLOT0_UNGROUNDED"));
+    assert!(!saved_report_text.contains("PRIVATE_CODEX_SLOT1_UNGROUNDED"));
+    assert!(!saved_report_text.contains("acceptedPairs"));
+
+    // Isolated capture file exists with mode 0600 inside a 0700 directory.
+    let captures_dir = eval_dir.path().join("captures");
+    let capture_path = captures_dir.join("syn-pair-001.2.json");
+    assert_eq!(std::fs::metadata(&captures_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&capture_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let capture: EvalPairCapture =
+        serde_json::from_slice(&std::fs::read(&capture_path).unwrap()).unwrap();
+    assert_eq!(capture.schema_version, eval_capture::PAIR_CAPTURE_SCHEMA_VERSION);
+    assert_eq!(capture.case_id, "syn-pair-001");
+    assert_eq!(capture.repeat, 2);
+    assert_eq!(capture.split, "dev");
+    assert_eq!(capture.report_id, "cr-captured-pair-test");
+    assert_eq!(capture.pairing_mode, "model");
+    assert_eq!(capture.reviewer_finding_counts, [2, 2]);
+    assert_eq!(capture.accepted_pairs.len(), 2);
+
+    // Pair 0 (A0/B0): Codex (reviewer 1) won lead because Claude (reviewer 0) was ungrounded.
+    // Pre-sort F1 moved to Ask -> renumbered to final F2.
+    let p0 = &capture.accepted_pairs[0];
+    assert_eq!((p0.slot_a, p0.slot_b, p0.lead_reviewer), (0, 0, 1));
+    assert_eq!((p0.side_a.grounded, p0.side_b.grounded), (false, true));
+    assert_eq!(p0.side_a.failure_scenario, "PRIVATE_CLAUDE_SLOT0_UNGROUNDED");
+    assert_eq!(p0.side_b.failure_scenario, "Grounded Codex lead scenario slot 0.");
+    assert_eq!(
+        (p0.pre_sort_id.as_str(), p0.finding_id.as_str(), p0.final_tier),
+        ("F1", "F2", Tier::Ask)
+    );
+
+    // Pair 1 (A1/B1): Claude (reviewer 0) won lead because Codex (reviewer 1) was ungrounded.
+    // Pre-sort F2 stayed Fix -> renumbered to final F1.
+    let p1 = &capture.accepted_pairs[1];
+    assert_eq!((p1.slot_a, p1.slot_b, p1.lead_reviewer), (1, 1, 0));
+    assert_eq!((p1.side_a.grounded, p1.side_b.grounded), (true, false));
+    assert_eq!(p1.side_a.failure_scenario, "Grounded Claude lead scenario slot 1.");
+    assert_eq!(p1.side_b.failure_scenario, "PRIVATE_CODEX_SLOT1_UNGROUNDED");
+    assert_eq!(
+        (p1.pre_sort_id.as_str(), p1.finding_id.as_str(), p1.final_tier),
+        ("F2", "F1", Tier::Fix)
+    );
+}
+
+#[test]
+fn eval_pair_capture_fails_closed_before_running_reviewers_on_invalid_scope() {
+    let agents = Agents::new();
+    let repo = repository();
+    let eval_dir = tempfile::tempdir().unwrap();
+
+    // No agents installed at all: fail-closed validation must reject immediately
+    // before attempting to launch reviewers or create capture files.
+    let heldout = ReviewRequest {
+        base: Some("main"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: eval_dir.path().to_path_buf(),
+            split: "heldout".to_owned(),
+            case_id: "case-held".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &heldout).unwrap_err();
+    assert!(err.contains("heldout"), "{err}");
+    assert!(!eval_dir.path().join("captures").exists());
+
+    // Non-full review (re-review) fails closed.
+    let non_full = ReviewRequest {
+        base: Some("main"),
+        full: false,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: eval_dir.path().to_path_buf(),
+            split: "dev".to_owned(),
+            case_id: "case-dev".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &non_full).unwrap_err();
+    assert!(err.contains("full review"), "{err}");
+
+    // Capture inside Tempest data dir or worktree fails closed.
+    let in_data = ReviewRequest {
+        base: Some("main"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: agents.dir.path().join("data"),
+            split: "dev".to_owned(),
+            case_id: "case-dev".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &in_data).unwrap_err();
+    assert!(err.contains("data directory"), "{err}");
+
+    let in_worktree = ReviewRequest {
+        base: Some("main"),
+        full: true,
+        eval_capture: Some(EvalCaptureConfig {
+            eval_dir: repo.path().to_path_buf(),
+            split: "dev".to_owned(),
+            case_id: "case-dev".to_owned(),
+            repeat: 1,
+        }),
+        ..Default::default()
+    };
+    let err = agents.review_again(repo.path(), &in_worktree).unwrap_err();
+    assert!(err.contains("worktree"), "{err}");
+}

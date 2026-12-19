@@ -5595,7 +5595,7 @@ impl AppView {
     }
 
     /// Ask version control again which worktrees a repository has.
-    fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
+    pub(super) fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -5620,7 +5620,12 @@ impl AppView {
 
     /// Take a repository out of Tempest, once the user has agreed. Its
     /// files, and its worktrees on disk, are left as they are.
-    fn remove_repository(&mut self, repo: SourceRepo, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_repository(
+        &mut self,
+        repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -5640,19 +5645,33 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let mut manager = manager.lock();
-                    manager.remove_repo(&id).map(|()| manager.repos())
+                    let manager_worktrees = manager.worktrees(&id);
+                    manager.remove_repo(&id).map(|()| (manager.repos(), manager_worktrees))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match removed {
-                    Ok(repos) => {
+                    Ok((repos, manager_worktrees)) => {
                         let gone_paths: Vec<String> = this.core.update(cx, |core, cx| {
                             let gone = core.worktrees.remove(&repo.id).unwrap_or_default();
                             let mut paths: Vec<String> =
                                 gone.iter().map(|w| w.path.clone()).collect();
-                            paths.extend(core.forget_repo_cloud_worktrees(&repo.path, cx));
+                            for worktree in manager_worktrees {
+                                if !paths.contains(&worktree.path) {
+                                    paths.push(worktree.path);
+                                }
+                            }
+                            for path in core.forget_repo_cloud_worktrees(&repo.path, cx) {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
+                                }
+                            }
                             for path in &paths {
                                 core.forget_run_pane(path, cx);
+                                if !core.is_listed_worktree(path) {
+                                    core.forget_pr_worktree_state(path);
+                                    core.unbind_pr_watches_for_worktree(path, cx);
+                                }
                             }
                             core.repos = repos;
                             if let Some(session) = &mut core.session {

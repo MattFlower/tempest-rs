@@ -6021,6 +6021,375 @@ esac
     }
 
     #[gpui_kit::test]
+    fn remove_repository_cleans_up_pr_watches_and_state_for_its_worktrees(cx: &mut TestAppContext) {
+        use super::{OpenPrState, WatchStore};
+        use crate::app_view::test_support::git;
+        use tempest_core::cloud_worktrees::CloudWorktree;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let other = scratch.repo.parent().unwrap().join("other");
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "other", &other.to_string_lossy()]);
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "the second worktree is listed", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 2)
+        });
+        let local_wt = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|w| w.name == "other")
+                .expect("other worktree")
+                .path
+                .clone()
+        });
+        let cloud_session = CloudWorktree {
+            session_id: "session_01REMOVE".into(),
+            repo_path: repo.path.clone(),
+            name: "Cloud PR".into(),
+            title: None,
+            branch: Some("cloud-fix".into()),
+            created_at_ms: None,
+            unseen: false,
+        };
+        let cloud_wt = cloud_session.worktree_path();
+        let unrelated_wt = scratch._dir.path().join("other-repo-wt").to_string_lossy().into_owned();
+
+        let pr_local = "https://github.com/o/r/pull/62";
+        let pr_cloud = "https://github.com/o/r/pull/63";
+        let pr_other = "https://github.com/o/other/pull/64";
+
+        core.update(cx, |core, cx| {
+            core.cloud_worktrees.sessions.push(cloud_session);
+
+            let local_watch = core.pr_watch.entry(pr_local);
+            local_watch.auto_fix = true;
+            local_watch.auto_archive = true;
+            local_watch.merge_when_ready = true;
+            local_watch.worktree_path = Some(local_wt.clone());
+            local_watch.agent_id = Some("agent-local-62".into());
+            local_watch.record_manual_check_runs(&["head62\0ci".into()]);
+
+            let cloud_watch = core.pr_watch.entry(pr_cloud);
+            cloud_watch.auto_fix = true;
+            cloud_watch.auto_archive = true;
+            cloud_watch.worktree_path = Some(cloud_wt.clone());
+            cloud_watch.agent_id = Some("agent-cloud-63".into());
+
+            let other_watch = core.pr_watch.entry(pr_other);
+            other_watch.auto_fix = true;
+            other_watch.auto_archive = true;
+            other_watch.worktree_path = Some(unrelated_wt.clone());
+            other_watch.agent_id = Some("agent-other-64".into());
+
+            // Seed ephemeral PR discovery state and an active Auto-fix trouble notice.
+            core.panel_prs.insert(local_wt.clone(), vec![pr_local.to_owned()]);
+            core.panel_prs.insert(cloud_wt.clone(), vec![pr_cloud.to_owned()]);
+            core.discovered_pr_states.insert(
+                local_wt.clone(),
+                OpenPrState { pr_url: pr_local.to_owned(), bookmark_name: Some("other".into()) },
+            );
+            core.discovered_branch_heads.insert(local_wt.clone(), Some("other".into()));
+            core.pr_work
+                .pr_origin_agent
+                .insert(pr_local.to_owned(), (local_wt.clone(), "agent-local-62".into()));
+            core.fix_trouble(
+                pr_local,
+                "Auto-fix for o/r#62 could not reach its agent".into(),
+                Some(local_wt.clone()),
+                Some("agent-local-62".into()),
+                cx,
+            );
+        });
+
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+
+        eventually(cx, "repository removed and watches persisted", |cx| {
+            let repo_gone = core.read_with(cx, |core, _| core.repos.is_empty());
+            if !repo_gone {
+                return false;
+            }
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let local_saved = saved.get(pr_local);
+            let cloud_saved = saved.get(pr_cloud);
+            !local_saved.auto_fix
+                && !local_saved.auto_archive
+                && local_saved.merge_when_ready
+                && local_saved.worktree_path.is_none()
+                && local_saved.agent_id.is_none()
+                && local_saved.defaults_opted_out
+                && !cloud_saved.auto_fix
+                && !cloud_saved.auto_archive
+                && cloud_saved.worktree_path.is_none()
+                && cloud_saved.agent_id.is_none()
+                && cloud_saved.defaults_opted_out
+        });
+
+        core.read_with(cx, |core, _| {
+            let w_local = core.pr_watch.get(pr_local);
+            assert!(!w_local.auto_fix);
+            assert!(!w_local.auto_archive);
+            assert!(w_local.merge_when_ready);
+            assert!(w_local.worktree_path.is_none());
+            assert!(w_local.agent_id.is_none());
+            assert!(w_local.defaults_opted_out);
+            assert!(w_local.manually_sent_check_runs.contains("head62\0ci"));
+
+            let w_cloud = core.pr_watch.get(pr_cloud);
+            assert!(!w_cloud.auto_fix);
+            assert!(!w_cloud.auto_archive);
+            assert!(w_cloud.worktree_path.is_none());
+            assert!(w_cloud.agent_id.is_none());
+            assert!(w_cloud.defaults_opted_out);
+
+            let w_other = core.pr_watch.get(pr_other);
+            assert!(w_other.auto_fix);
+            assert!(w_other.auto_archive);
+            assert_eq!(w_other.worktree_path.as_deref(), Some(unrelated_wt.as_str()));
+            assert_eq!(w_other.agent_id.as_deref(), Some("agent-other-64"));
+
+            assert!(!core.panel_prs.contains_key(&local_wt));
+            assert!(!core.panel_prs.contains_key(&cloud_wt));
+            assert!(!core.discovered_pr_states.contains_key(&local_wt));
+            assert!(!core.discovered_branch_heads.contains_key(&local_wt));
+            assert!(!core.pr_work.pr_origin_agent.contains_key(pr_local));
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_local));
+            assert!(core.notice.is_none(), "active Auto-fix notice should be cleared");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_repository_before_pr_watch_loads_replays_watch_unbind(cx: &mut TestAppContext) {
+        use super::{Watch, WatchStore};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let wt_path = core.read_with(cx, |core, _| core.worktrees[&repo.id][0].path.clone());
+        let pr_url = "https://github.com/o/r/pull/65";
+
+        core.update(cx, |core, _| {
+            core.pr_work.loaded = false;
+            core.pr_watch = WatchStore::empty(scratch.config.join("pr-watch.json"));
+        });
+
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "repository removed", |cx| {
+            core.read_with(cx, |core, _| core.repos.is_empty())
+        });
+
+        core.update(cx, |core, cx| {
+            let mut from_disk = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            from_disk.prs.insert(
+                pr_url.into(),
+                Watch {
+                    auto_fix: true,
+                    auto_archive: true,
+                    merge_when_ready: true,
+                    worktree_path: Some(wt_path.clone()),
+                    agent_id: Some("agent-65".into()),
+                    ..Watch::default()
+                },
+            );
+            core.merge_loaded_pr_watch(from_disk, cx);
+        });
+
+        eventually(cx, "replayed unbind persisted", |_cx| {
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.merge_when_ready
+                && w.worktree_path.is_none()
+                && w.agent_id.is_none()
+                && w.defaults_opted_out
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_repository_preserves_watches_for_worktrees_listed_under_surviving_repo(
+        cx: &mut TestAppContext,
+    ) {
+        use super::WatchStore;
+        use crate::app_view::test_support::git;
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let primary_repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let linked_dir = scratch.repo.parent().unwrap().join("linked-repo");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "linked", &linked_dir.to_string_lossy()],
+        );
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(primary_repo.id.clone(), cx));
+        eventually(cx, "primary repo lists linked worktree", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&primary_repo.id].len() == 2)
+        });
+
+        // Register the linked worktree itself as a second repository entry so
+        // both registrations list the shared worktree paths.
+        let (linked_repo, linked_wts) = core.read_with(cx, |core, _| {
+            let manager = core.manager.clone().expect("manager");
+            let mut manager = manager.lock();
+            let added = manager.add_repo(&linked_dir.to_string_lossy()).expect("add linked repo");
+            let wts = manager.worktrees(&added.id);
+            (added, wts)
+        });
+        core.update(cx, |core, cx| {
+            core.repos.push(linked_repo.clone());
+            core.worktrees.insert(linked_repo.id.clone(), linked_wts);
+            cx.notify();
+        });
+
+        let primary_wt =
+            core.read_with(cx, |core, _| core.worktrees[&primary_repo.id][0].path.clone());
+        let pr_url = "https://github.com/o/r/pull/66";
+        core.update(cx, |core, _| {
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.worktree_path = Some(primary_wt.clone());
+            watch.agent_id = Some("agent-shared-66".into());
+            core.panel_prs.insert(primary_wt.clone(), vec![pr_url.to_owned()]);
+        });
+
+        // Removing the linked-worktree repository entry must leave the watch
+        // intact because `primary_wt` is still listed under `primary_repo`.
+        view.update_in(cx, |app, window, cx| {
+            app.remove_repository(linked_repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "linked repository removed", |cx| {
+            core.read_with(cx, |core, _| {
+                core.repos.len() == 1 && core.repos[0].id == primary_repo.id
+            })
+        });
+
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(pr_url);
+            assert!(w.auto_fix, "watch on worktree still listed under another repo must remain");
+            assert!(w.auto_archive);
+            assert_eq!(w.worktree_path.as_deref(), Some(primary_wt.as_str()));
+            assert_eq!(w.agent_id.as_deref(), Some("agent-shared-66"));
+            assert!(!w.defaults_opted_out);
+            assert!(core.panel_prs.contains_key(&primary_wt));
+        });
+
+        // Removing the last surviving repository entry now unbinds the watch.
+        view.update_in(cx, |app, window, cx| {
+            app.remove_repository(primary_repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "surviving repository removed and watch unbound", |cx| {
+            if !core.read_with(cx, |core, _| core.repos.is_empty()) {
+                return false;
+            }
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.worktree_path.is_none()
+                && w.agent_id.is_none()
+                && w.defaults_opted_out
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_repository_unbinds_watches_for_offline_linked_worktree(cx: &mut TestAppContext) {
+        use super::WatchStore;
+        use crate::app_view::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let offline_dir = scratch.repo.parent().unwrap().join("offline-linked");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "offline-linked", &offline_dir.to_string_lossy()],
+        );
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "linked worktree is listed while online", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 2)
+        });
+        let offline_wt = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|w| w.name == "offline-linked")
+                .expect("offline-linked worktree")
+                .path
+                .clone()
+        });
+
+        let pr_url = "https://github.com/o/r/pull/67";
+        core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(offline_wt.clone());
+            watch.agent_id = Some("agent-offline-67".into());
+            core.fix_trouble(
+                pr_url,
+                "Auto-fix for o/r#67 could not reach its agent".into(),
+                Some(offline_wt.clone()),
+                Some("agent-offline-67".into()),
+                cx,
+            );
+        });
+
+        // Simulate the linked worktree's volume going offline before the repo
+        // is removed, so neither `core.worktrees` nor `manager.worktrees` lists it.
+        std::fs::remove_dir_all(&offline_wt).unwrap();
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "offline worktree drops from active list", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 1)
+        });
+
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+
+        eventually(cx, "repository removed and offline watch unbound", |cx| {
+            if !core.read_with(cx, |core, _| core.repos.is_empty()) {
+                return false;
+            }
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.merge_when_ready
+                && w.worktree_path.is_none()
+                && w.agent_id.is_none()
+                && w.defaults_opted_out
+        });
+
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_url));
+            assert!(core.notice.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
     fn dismissing_local_notice_preserves_other_windows_auto_fix_and_core_notices(
         cx: &mut TestAppContext,
     ) {

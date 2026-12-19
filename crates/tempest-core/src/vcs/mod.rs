@@ -234,6 +234,14 @@ pub trait VcsProvider: Send + Sync {
     /// not record worktree paths.
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError>;
 
+    /// Every worktree path registered in VCS metadata for this repository,
+    /// including entries whose directories are currently offline or missing on
+    /// disk.
+    fn all_worktree_paths(&self, worktree_root: &Path) -> Result<Vec<PathBuf>, VcsError> {
+        self.list_worktrees(worktree_root)
+            .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+    }
+
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,

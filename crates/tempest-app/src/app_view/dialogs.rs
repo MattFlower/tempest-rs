@@ -837,7 +837,7 @@ impl AppView {
         };
         if !nested.is_empty() {
             let verb = if deleting { "delete" } else { "archive" };
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "Cannot {verb} {} while it holds other worktrees ({}). Delete those first.",
                 worktree.name,
                 nested.join(", ")
@@ -1091,7 +1091,7 @@ impl AppView {
                                 this.dialog = None;
                                 this.select_worktree(&created.worktree.path, window, cx);
                                 // The worktree exists even if its prepare script failed.
-                                this.notice = created.notice();
+                                this.notice.set_opt(created.notice());
                             }
                             Err(error) => this.fail_dialog(error.0, cx),
                         });
@@ -1265,14 +1265,14 @@ impl AppView {
                                     this.dialog = None;
                                     this.select_worktree(&created.worktree.path, window, cx);
                                 }
-                                this.notice = created.notice();
+                                this.notice.set_opt(created.notice());
                                 cx.notify();
                             }
                             Err(error) => {
                                 if this.dialog.as_ref().is_some_and(|s| s.id == dialog_id) {
                                     this.fail_dialog(error, cx);
                                 } else {
-                                    this.notice = Some(error);
+                                    this.notice.set(error);
                                     cx.notify();
                                 }
                             }
@@ -1354,7 +1354,7 @@ impl AppView {
                                 notices.push(warning);
                             }
                             if !notices.is_empty() {
-                                this.notice = Some(notices.join("\n"));
+                                this.notice.set(notices.join("\n"));
                             }
                             this.close_dialog(window, cx);
                         }
@@ -1468,7 +1468,7 @@ impl AppView {
                             if this.dialog.as_ref().is_some_and(|state| state.id == dialog_id) {
                                 this.fail_dialog(error.to_string(), cx);
                             } else {
-                                this.notice = Some(error.to_string());
+                                this.notice.set(error.to_string());
                                 cx.notify();
                             }
                         }
@@ -1585,7 +1585,7 @@ impl AppView {
                                 reused,
                             );
                             app.core.update(cx, |core, cx| {
-                                core.notice = Some(note);
+                                core.notice.set(note);
                                 cx.notify();
                             });
                             if open_in_browser {
@@ -5549,7 +5549,7 @@ impl AppView {
             (std::path::PathBuf::from(&kept), worktree)
         } else {
             let Some(worktree) = worktree else {
-                self.notice = Some("No worktree available for this repository".to_owned());
+                self.notice.set("No worktree available for this repository".to_owned());
                 cx.notify();
                 return;
             };
@@ -5579,7 +5579,7 @@ impl AppView {
                     this.open_file(&file.to_string_lossy(), None, None, window, cx);
                 }
                 Err(error) => {
-                    this.notice = Some(format!("Could not make {}: {error}", file.display()));
+                    this.notice.set(format!("Could not make {}: {error}", file.display()));
                     cx.notify();
                 }
             });
@@ -5597,7 +5597,7 @@ impl AppView {
     }
 
     /// Ask version control again which worktrees a repository has.
-    fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
+    pub(super) fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -5622,7 +5622,12 @@ impl AppView {
 
     /// Take a repository out of Tempest, once the user has agreed. Its
     /// files, and its worktrees on disk, are left as they are.
-    fn remove_repository(&mut self, repo: SourceRepo, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_repository(
+        &mut self,
+        repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -5642,19 +5647,33 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let mut manager = manager.lock();
-                    manager.remove_repo(&id).map(|()| manager.repos())
+                    let manager_worktree_paths = manager.all_repo_worktree_paths(&id);
+                    manager.remove_repo(&id).map(|()| (manager.repos(), manager_worktree_paths))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match removed {
-                    Ok(repos) => {
+                    Ok((repos, manager_worktree_paths)) => {
                         let gone_paths: Vec<String> = this.core.update(cx, |core, cx| {
                             let gone = core.worktrees.remove(&repo.id).unwrap_or_default();
                             let mut paths: Vec<String> =
                                 gone.iter().map(|w| w.path.clone()).collect();
-                            paths.extend(core.forget_repo_cloud_worktrees(&repo.path, cx));
+                            for path in manager_worktree_paths {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
+                                }
+                            }
+                            for path in core.forget_repo_cloud_worktrees(&repo.path, cx) {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
+                                }
+                            }
                             for path in &paths {
                                 core.forget_run_pane(path, cx);
+                                if !core.is_listed_worktree(path) {
+                                    core.forget_pr_worktree_state(path);
+                                    core.unbind_pr_watches_for_worktree(path, cx);
+                                }
                             }
                             core.repos = repos;
                             if let Some(session) = &mut core.session {
@@ -5709,7 +5728,7 @@ impl AppView {
                         }
                     }
                     Err(error) => {
-                        this.notice = Some(format!("Could not remove {}: {}", repo.name, error.0))
+                        this.notice.set(format!("Could not remove {}: {}", repo.name, error.0))
                     }
                 }
                 cx.notify();
@@ -6320,7 +6339,7 @@ impl AppCore {
                             if app.dialog.as_ref().is_some_and(|s| s.id == *dialog_id) {
                                 app.fail_dialog(error, cx);
                             } else {
-                                app.notice = Some(error);
+                                app.notice.set(error);
                                 cx.notify();
                             }
                         });
@@ -6879,7 +6898,7 @@ impl AppCore {
                                             app.sync_window_record(cx);
                                         }
                                         if let Some(warn) = warn {
-                                            app.notice = Some(warn);
+                                            app.notice.set(warn);
                                         }
                                         if let Some(ctx) = next_keep_context
                                             && !next_keep_queue.is_empty()
@@ -6916,7 +6935,7 @@ impl AppCore {
                                 (None, Vec::new())
                             };
                             if let Some(warn) = warn {
-                                app.notice = Some(warn);
+                                app.notice.set(warn);
                             }
                             if let Some(ctx) = next_keep_context
                                 && !next_keep_queue.is_empty()
@@ -6954,7 +6973,7 @@ impl AppCore {
                         }
                         app.fail_dialog(error, cx);
                     } else {
-                        app.notice = Some(error);
+                        app.notice.set(error);
                         cx.notify();
                     }
                 });
@@ -8477,7 +8496,10 @@ mod tests {
         assert!(!delete_dir.exists());
         assert!(!branch_exists("delete-me"));
         view.read_with(cx, |app, cx| {
-            assert_eq!(app.notice.clone().or_else(|| app.core.read(cx).notice.clone()), None)
+            assert_eq!(
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text()),
+                None
+            )
         });
 
         // 2. Unchecking the checkbox via click keeps the branch.
@@ -8526,7 +8548,10 @@ mod tests {
         assert!(!keep_dir.exists());
         assert!(branch_exists("keep-me"));
         view.read_with(cx, |app, cx| {
-            assert_eq!(app.notice.clone().or_else(|| app.core.read(cx).notice.clone()), None)
+            assert_eq!(
+                app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text()),
+                None
+            )
         });
 
         // 3. Detached HEAD completes lookup with Ready(None) and hides the checkbox.
@@ -8577,14 +8602,14 @@ mod tests {
         view.read_with(cx, |app, cx| {
             let notice = app
                 .notice
-                .clone()
-                .or_else(|| app.core.read(cx).notice.clone())
+                .clone_text()
+                .or_else(|| app.core.read(cx).notice.clone_text())
                 .expect("stale branch mismatch is shown");
             assert!(notice.contains("switched-a"), "{notice}");
         });
         view.update(cx, |app, cx| {
-            app.notice = None;
-            app.core.update(cx, |core, _| core.notice = None);
+            app.notice.clear();
+            app.core.update(cx, |core, _| core.notice.clear());
         });
 
         // 5. If deleting the branch fails, the archive still finishes and shows a notice.
@@ -8615,8 +8640,8 @@ mod tests {
             let core = app.core.read(cx);
             let notice = app
                 .notice
-                .clone()
-                .or_else(|| core.notice.clone())
+                .clone_text()
+                .or_else(|| core.notice.clone_text())
                 .expect("branch delete error is shown");
             assert!(notice.contains("shared"), "{notice}");
             assert!(!core.worktrees[&repo.id].iter().any(|ws| ws.name == "shared-a"));
@@ -9082,7 +9107,10 @@ mod tests {
         });
         let created_path = view.read_with(cx, |app, cx| {
             assert_eq!(
-                app.notice.clone().or_else(|| app.core.read(cx).notice.clone()).as_deref(),
+                app.notice
+                    .clone_text()
+                    .or_else(|| app.core.read(cx).notice.clone_text())
+                    .as_deref(),
                 Some("Copied 1 file from .worktreeinclude")
             );
             app.selected.clone().unwrap()
@@ -9304,7 +9332,7 @@ exit 1
             assert_eq!(linked.number, 42);
             assert_eq!(linked.title, "Fix login timeout");
             assert_eq!(
-                app.notice.clone().or_else(|| core.notice.clone()).as_deref(),
+                app.notice.clone_text().or_else(|| core.notice.clone_text()).as_deref(),
                 Some("Copied 1 file from .worktreeinclude")
             );
             path
@@ -9346,7 +9374,7 @@ exit 1
             let path = app.selected.clone().unwrap();
             let core = app.core.read(cx);
             assert_eq!(
-                app.notice.clone().or_else(|| core.notice.clone()).as_deref(),
+                app.notice.clone_text().or_else(|| core.notice.clone_text()).as_deref(),
                 Some("Copied 1 file from .worktreeinclude")
             );
             assert_eq!(

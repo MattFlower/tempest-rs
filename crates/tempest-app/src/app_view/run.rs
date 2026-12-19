@@ -590,7 +590,7 @@ impl AppCore {
                 if !still_exists {
                     let message = format!("Worktree {} is no longer available", worktree.name);
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 }
                 let launch = scripts::launch(
@@ -606,7 +606,7 @@ impl AppCore {
                 let Some(launch) = launch else {
                     let message = format!("{} has nothing to run", choice.name);
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 };
                 let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
@@ -652,7 +652,7 @@ impl AppCore {
         let Some(host) = self.host.clone() else {
             let message = NO_CORE.to_owned();
             self.notify_test_run_failed(&id, &message, cx);
-            self.notice = Some(message);
+            self.notice.set(message);
             cx.notify();
             return Some(tab_id);
         };
@@ -660,7 +660,7 @@ impl AppCore {
         let Some(target) = self.machine_target(&machine).map(str::to_owned) else {
             let message = format!("{machine} is no longer one of the hosts");
             self.notify_test_run_failed(&id, &message, cx);
-            self.notice = Some(message);
+            self.notice.set(message);
             cx.notify();
             return Some(tab_id);
         };
@@ -688,7 +688,7 @@ impl AppCore {
                 if !still_exists {
                     let message = format!("{name} is no longer one of the folders");
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 }
                 let launch = scripts::host_launch(
@@ -703,7 +703,7 @@ impl AppCore {
                 let Some(launch) = launch else {
                     let message = format!("{} has nothing to run", choice.name);
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 };
                 let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
@@ -718,7 +718,7 @@ impl AppCore {
                 ) else {
                     let message = NO_CORE.to_owned();
                     this.notify_test_run_failed(&id, &message, cx);
-                    this.notice = Some(message);
+                    this.notice.set(message);
                     return cx.notify();
                 };
                 this.push_run_tab(
@@ -1188,7 +1188,7 @@ impl AppCore {
             cx.spawn(async move |this, cx| {
                 if let Err(why) = ended.await {
                     let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(format!("Could not stop the script: {why}"));
+                        this.notice.set(format!("Could not stop the script: {why}"));
                         cx.notify();
                     });
                 }
@@ -1208,7 +1208,7 @@ impl AppCore {
             self.worktrees.values().flatten().any(|w| w.path == worktree)
         };
         if !exists {
-            self.notice = Some("Worktree is no longer available".to_owned());
+            self.notice.set("Worktree is no longer available".to_owned());
             cx.notify();
             return;
         }
@@ -1219,7 +1219,7 @@ impl AppCore {
             return;
         };
         if on_host && self.host.is_none() {
-            self.notice = Some(NO_CORE.to_owned());
+            self.notice.set(NO_CORE.to_owned());
             cx.notify();
             return;
         }
@@ -1261,7 +1261,7 @@ impl AppCore {
                     {
                         tab.stop_requested = false;
                     }
-                    this.notice = Some(format!("Could not restart the script: {why}"));
+                    this.notice.set(format!("Could not restart the script: {why}"));
                     cx.notify();
                 }
             });
@@ -1289,7 +1289,7 @@ impl AppCore {
         let Some(view) =
             self.spawn_run_terminal(worktree, tab_id, &terminal_id, launch, host_run.as_ref(), cx)
         else {
-            self.notice = Some(NO_CORE.to_owned());
+            self.notice.set(NO_CORE.to_owned());
             return cx.notify();
         };
         let tab = self

@@ -810,8 +810,9 @@ impl AppCore {
                             );
                             if same {
                                 other.close_dialog(win, cx);
-                                other.notice =
-                                    Some(format!("This worktree was moved to {moved_machine}."));
+                                other
+                                    .notice
+                                    .set(format!("This worktree was moved to {moved_machine}."));
                                 cx.notify();
                             }
                         });
@@ -1359,12 +1360,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(selected) = self.selected.clone() else {
-            self.notice = Some("Select a local Git worktree first.".to_owned());
+            self.notice.set("Select a local Git worktree first.".to_owned());
             cx.notify();
             return;
         };
         if hosts::is_host_path(&selected) {
-            self.notice = Some(
+            self.notice.set(
                 "Moving a worktree from an SSH host is not supported yet (Mac → host only)."
                     .to_owned(),
             );
@@ -1374,7 +1375,7 @@ impl AppView {
         let worktree =
             self.core.read(cx).worktrees.values().flatten().find(|wt| wt.path == selected).cloned();
         let Some(worktree) = worktree else {
-            self.notice = Some("Select a local Git worktree first.".to_owned());
+            self.notice.set("Select a local Git worktree first.".to_owned());
             cx.notify();
             return;
         };
@@ -1392,12 +1393,12 @@ impl AppView {
             let core = self.core.read(cx);
             let Some(repo) = core.repos.iter().find(|r| r.path == worktree.repo_path).cloned()
             else {
-                self.notice = Some("Could not find this worktree's repository.".to_owned());
+                self.notice.set("Could not find this worktree's repository.".to_owned());
                 cx.notify();
                 return;
             };
             if repo.vcs_type != VcsType::Git {
-                self.notice = Some(MoveBlocker::NotGitRepository.message());
+                self.notice.set(MoveBlocker::NotGitRepository.message());
                 cx.notify();
                 return;
             }
@@ -1423,7 +1424,7 @@ impl AppView {
         };
 
         if in_flight {
-            self.notice = Some(MoveBlocker::MoveAlreadyInFlight.message());
+            self.notice.set(MoveBlocker::MoveAlreadyInFlight.message());
             cx.notify();
             return;
         }
@@ -2424,7 +2425,7 @@ impl AppView {
                     if matches!(&this.dialog, Some(DialogState { id, .. }) if *id == dialog_id) {
                         this.close_dialog(window, cx);
                     }
-                    this.notice = Some(
+                    this.notice.set(
                         "Removed the incomplete host worktree. Any pushed branch remains on the remote; your local worktree is untouched."
                             .to_owned(),
                     );
@@ -2479,7 +2480,7 @@ impl AppView {
         let (fb, move_id, host_client, epoch_atom) = match prepared {
             Ok(v) => v,
             Err(err) => {
-                self.notice = Some(err);
+                self.notice.set(err);
                 cx.notify();
                 return;
             }
@@ -2674,7 +2675,7 @@ impl AppView {
                 }
                 Err(err) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
-                        this.notice = Some(err);
+                        this.notice.set(err);
                         cx.notify();
                     });
                 }
@@ -2699,7 +2700,7 @@ impl AppView {
         };
         let exists = self.core.read(cx).host_folders.find(&host_wt).is_some();
         if !exists {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "Host folder {} on {} is no longer in the sidebar.",
                 record.host_path, record.machine
             ));
@@ -4841,7 +4842,7 @@ mod tests {
         let _ = std::fs::remove_file(&claude_log);
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
-                core.notice = None;
+                core.notice.clear();
                 let mut host_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
                 host_tab.terminal_id = Some(host_term_tampered.clone());
                 host_tab.resume = true;
@@ -4970,7 +4971,7 @@ mod tests {
         // fallback MUST refuse dispatch off-thread and keep local agent & fallback intact!
         git(&host_dir_c, &["checkout", "-q", "-b", "switched-branch"]);
         view.update_in(cx, |app, window, cx| {
-            app.core.update(cx, |core, _| core.notice = None);
+            app.core.update(cx, |core, _| core.notice.clear());
             app.continue_failed_exact_resume_with_handoff(
                 &feat_dest,
                 "move-tampered-exact",

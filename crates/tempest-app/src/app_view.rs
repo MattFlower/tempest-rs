@@ -537,7 +537,7 @@ pub struct AppView {
     /// The menu shown by right-clicking a tab, and where.
     tab_menu: Option<TabMenu>,
     /// A message to show until dismissed, such as a failed prepare script.
-    notice: Option<String>,
+    notice: core::NoticeSlot,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
     /// Find in Files, when it is open.
@@ -810,7 +810,7 @@ impl AppView {
             cloud_menu: None,
             repo_menu: None,
             tab_menu: None,
-            notice: None,
+            notice: core::NoticeSlot::default(),
             refocus,
             find: None,
             find_searches: Default::default(),
@@ -1728,8 +1728,7 @@ impl AppView {
             core.move_tab_to_new_window(&win_id, pane_id, tab_id, options, cx)
         });
         if !moved {
-            self.notice =
-                Some("Open another tab first to move a tab to its own window.".to_owned());
+            self.notice.set("Open another tab first to move a tab to its own window.".to_owned());
             cx.notify();
         } else {
             self.refocus = true;
@@ -2941,40 +2940,46 @@ impl AppView {
     }
 
     fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (notice, action) = if let Some(local) = self.notice.clone() {
-            (local, None)
+        let (is_local, notice, notice_id, action) = if let Some((local, id)) = self.notice.current()
+        {
+            (true, local.to_owned(), id, None)
         } else {
             let core = self.core.read(cx);
-            let notice = core.notice.clone()?;
+            let (notice, id) = core.notice.current()?;
             let action = core.active_notice_action().cloned();
-            (notice, action)
+            (false, notice.to_owned(), id, action)
         };
         let Some(action) = action else {
-            return Some(
-                div()
-                    .id("notice")
-                    .absolute()
-                    .bottom_4()
-                    .right_4()
-                    .max_w(px(480.))
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::red())
-                    .bg(theme::surface0())
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notice = None;
-                        this.core.update(cx, |core, cx| {
-                            core.clear_notice();
+            let el = div()
+                .id("notice")
+                .absolute()
+                .bottom_4()
+                .right_4()
+                .max_w(px(480.))
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme::red())
+                .bg(theme::surface0())
+                .text_size(px(12.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_local {
+                        if this.notice.clear_id(notice_id) {
                             cx.notify();
+                        }
+                    } else {
+                        this.core.update(cx, |core, cx| {
+                            if core.clear_notice_id(notice_id) {
+                                cx.notify();
+                            }
                         });
-                        cx.notify();
-                    }))
-                    .child(notice)
-                    .into_any_element(),
-            );
+                    }
+                }))
+                .child(notice);
+            #[cfg(test)]
+            let el = el.debug_selector(|| "notice".into());
+            return Some(el.into_any_element());
         };
         match action {
             core::NoticeActionKind::PrAutoFix { url, worktree_path, agent_id } => {
@@ -2990,10 +2995,10 @@ impl AppView {
                             .xsmall()
                             .label("Go to Worktree")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.notice = None;
                                 this.core.update(cx, |core, cx| {
-                                    core.clear_notice();
-                                    cx.notify();
+                                    if core.clear_notice_id(notice_id) {
+                                        cx.notify();
+                                    }
                                 });
                                 this.focus_pr_watch_target(&wt, agent.as_deref(), window, cx);
                                 cx.notify();
@@ -3011,10 +3016,10 @@ impl AppView {
                             .xsmall()
                             .label("View PR")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.notice = None;
                                 this.core.update(cx, |core, cx| {
-                                    core.clear_notice();
-                                    cx.notify();
+                                    if core.clear_notice_id(notice_id) {
+                                        cx.notify();
+                                    }
                                 });
                                 this.view_pr_changes(&view_url, window, cx);
                                 cx.notify();
@@ -3031,7 +3036,6 @@ impl AppView {
                         .xsmall()
                         .label("Turn off Auto-fix")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.notice = None;
                             this.core.update(cx, |core, cx| {
                                 core.disable_pr_auto_fix(&turn_off_url, cx);
                             });
@@ -3048,11 +3052,11 @@ impl AppView {
                         .xsmall()
                         .icon(IconName::X)
                         .tooltip("Dismiss")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.core.update(cx, |core, cx| {
-                                core.clear_notice();
-                                cx.notify();
+                                if core.clear_notice_id(notice_id) {
+                                    cx.notify();
+                                }
                             });
                             cx.notify();
                         })),
@@ -3501,8 +3505,8 @@ impl AppView {
                 .as_deref()
                 .is_some_and(|wt| self.core.read(cx).is_path_in_deleting_worktree(wt))
         {
-            self.notice =
-                Some("Cannot open file: this worktree is currently being deleted.".to_owned());
+            self.notice
+                .set("Cannot open file: this worktree is currently being deleted.".to_owned());
             cx.notify();
             return;
         }
@@ -3521,7 +3525,7 @@ impl AppView {
         let file_machine = tempest_core::hosts::parse_host_path(path).map(|(m, _)| m);
         let wt_machine = tempest_core::hosts::parse_host_path(&worktree_path).map(|(m, _)| m);
         if file_machine != wt_machine {
-            self.notice = Some(format!("Cannot open “{path}” in the currently selected worktree."));
+            self.notice.set(format!("Cannot open “{path}” in the currently selected worktree."));
             cx.notify();
             return;
         }
@@ -3725,7 +3729,7 @@ impl AppView {
                     .unwrap_or_default();
                 uri_host_context = Some((machine, remote_wt));
             } else {
-                self.notice = Some(format!(
+                self.notice.set(format!(
                     "Cannot open “{}”: host “{uri_host}” is not connected in Tempest.",
                     file.path
                 ));
@@ -3787,7 +3791,7 @@ impl AppView {
 
             let _ = this.update_in(cx, |app, window, cx| match outcome {
                 Err(message) | Ok(ResolvedFile::Error(message)) => {
-                    app.notice = Some(message);
+                    app.notice.set(message);
                     cx.notify();
                 }
                 Ok(ResolvedFile::Found(full_path)) => {
@@ -3804,7 +3808,7 @@ impl AppView {
                             .read(cx)
                             .host_worktree_for_path(&full_path, origin_selected.as_deref())
                         else {
-                            app.notice = Some(format!(
+                            app.notice.set(format!(
                                 "Cannot open “{full_path}”: add a folder on that SSH host in Tempest first."
                             ));
                             cx.notify();
@@ -3857,17 +3861,17 @@ impl AppView {
                     app.open_file_in_pane(&full_path, line, editor, preferred_pane, window, cx);
                 }
                 Ok(ResolvedFile::Directory(dir_path)) => {
-                    app.notice = Some(format!("“{dir_path}” is a folder, not a file."));
+                    app.notice.set(format!("“{dir_path}” is a folder, not a file."));
                     cx.notify();
                 }
                 Ok(ResolvedFile::Ambiguous { name, count }) => {
-                    app.notice = Some(format!(
+                    app.notice.set(format!(
                         "“{name}” matches {count} files in this worktree; use Go to File (⌘P) to choose one."
                     ));
                     cx.notify();
                 }
                 Ok(ResolvedFile::NotFound(raw)) => {
-                    app.notice = Some(format!("File not found: {raw}"));
+                    app.notice.set(format!("File not found: {raw}"));
                     cx.notify();
                 }
             });
@@ -3894,8 +3898,8 @@ impl AppView {
         if self.core.read(cx).is_path_in_deleting_worktree(path)
             || self.core.read(cx).is_path_in_deleting_worktree(&request.workspace_path)
         {
-            self.notice =
-                Some("Cannot open file: this worktree is currently being deleted.".to_owned());
+            self.notice
+                .set("Cannot open file: this worktree is currently being deleted.".to_owned());
             cx.notify();
             return;
         }
@@ -4604,7 +4608,7 @@ impl AppView {
             return;
         }
         let (PaneTabKind::Claude, Some(session)) = (tab.kind, tab.session_id.clone()) else {
-            self.notice = Some("Open Current Plan is for a Claude tab with a session.".to_owned());
+            self.notice.set("Open Current Plan is for a Claude tab with a session.".to_owned());
             return cx.notify();
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -4615,7 +4619,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| match plan {
                 Some(plan) => this.open_in_viewer(&plan.to_string_lossy(), window, cx),
                 None => {
-                    this.notice = Some("This session has not written a plan.".to_owned());
+                    this.notice.set("This session has not written a plan.".to_owned());
                     cx.notify();
                 }
             });
@@ -4685,7 +4689,7 @@ impl AppView {
                     .await;
                 if let Err(error) = made {
                     let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(format!("Could not create {path}: {error}"));
+                        this.notice.set(format!("Could not create {path}: {error}"));
                         cx.notify();
                     });
                     return;
@@ -5006,7 +5010,7 @@ impl AppView {
                     );
                 });
             } else {
-                self.notice = Some(
+                self.notice.set(
                     "Tabs can only be dragged into a window showing the same worktree.".to_owned(),
                 );
                 cx.notify();
@@ -7376,7 +7380,7 @@ impl AppView {
     }
 
     pub(crate) fn core_notice(&self, cx: &App) -> Option<String> {
-        self.core.read(cx).notice.clone()
+        self.core.read(cx).notice.clone_text()
     }
 }
 

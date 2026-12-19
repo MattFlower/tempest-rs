@@ -181,7 +181,7 @@ impl AppCore {
             let _ = this.update(cx, |this, cx| {
                 this.saving_config = false;
                 if let Err(error) = saved {
-                    this.notice = Some(format!("Could not save the settings: {error}"));
+                    this.notice.set(format!("Could not save the settings: {error}"));
                     cx.notify();
                 }
                 if std::mem::take(&mut this.config_changed_while_saving) {
@@ -259,7 +259,7 @@ impl AppView {
                     if this.core.read(cx).live {
                         cx.reveal_path(&files.json_path);
                     }
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Exported {} redacted review event(s) to {} and {}.",
                         files.event_count,
                         files.json_path.display(),
@@ -268,7 +268,7 @@ impl AppView {
                     cx.notify();
                 }
                 Err(error) => {
-                    this.notice = Some(format!("Could not export review statistics: {error}"));
+                    this.notice.set(format!("Could not export review statistics: {error}"));
                     cx.notify();
                 }
             });
@@ -286,8 +286,7 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(summary));
-                this.notice =
-                    Some("Copied redacted review statistics summary to clipboard.".into());
+                this.notice.set("Copied redacted review statistics summary to clipboard.".into());
                 cx.notify();
             });
         })
@@ -303,7 +302,7 @@ impl AppView {
                 .spawn(async move { review_stats::clear_telemetry(&paths) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.notice = Some(match cleared {
+                this.notice.set(match cleared {
                     Ok(true) => "Cleared local review statistics.".into(),
                     Ok(false) => "No local review statistics to clear.".into(),
                     Err(error) => format!("Could not clear review statistics: {error}"),
@@ -2899,15 +2898,15 @@ impl AppView {
         let value = value_input.read(cx).value().to_string();
         if !tempest_core::secrets::is_valid_env_var_name(&name) {
             self.core.update(cx, |core, cx| {
-                core.notice =
-                    Some(format!("“{name}” is not a name an environment variable can have."));
+                core.notice
+                    .set(format!("“{name}” is not a name an environment variable can have."));
                 cx.notify();
             });
             return;
         }
         if value.is_empty() {
             self.core.update(cx, |core, cx| {
-                core.notice = Some(format!("{name} needs a value."));
+                core.notice.set(format!("{name} needs a value."));
                 cx.notify();
             });
             return;
@@ -2946,7 +2945,7 @@ impl AppView {
                 let Err(error) = kept else {
                     return;
                 };
-                core.notice = Some(format!(
+                core.notice.set(format!(
                     "Could not keep {name} in the {}: {error}",
                     tempest_core::secrets::KEYCHAIN_NAME
                 ));
@@ -2999,7 +2998,7 @@ impl AppView {
             cx.spawn(async move |_this, cx| {
                 if let Ok(Err(error)) = forgotten.await {
                     core.update(cx, |core, cx| {
-                        core.notice = Some(format!(
+                        core.notice.set(format!(
                             "The {} kept the value: {error}",
                             tempest_core::secrets::KEYCHAIN_NAME
                         ));

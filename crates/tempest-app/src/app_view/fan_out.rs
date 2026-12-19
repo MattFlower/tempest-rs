@@ -411,7 +411,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if repo_id.is_none() && self.selected_host().is_some() {
-            self.notice = Some(
+            self.notice.set(
                 "Running several agents at once is not supported on SSH host folders.".to_owned(),
             );
             cx.notify();
@@ -432,7 +432,7 @@ impl AppView {
             (current_worktree, repo, core.manager.clone())
         };
         let Some(repo) = repo else {
-            self.notice = Some("Add a repository first to run several agents.".to_owned());
+            self.notice.set("Add a repository first to run several agents.".to_owned());
             cx.notify();
             return;
         };
@@ -992,7 +992,7 @@ impl AppView {
                                         this.dialog = None;
                                         this.open_fan_out_view(Some(run.id.clone()), window, cx);
                                     } else {
-                                        this.notice = Some(format!(
+                                        this.notice.set(format!(
                                             "Started fan-out run '{}' ({} contestants).",
                                             run.name,
                                             run.contestants.len()
@@ -1004,7 +1004,7 @@ impl AppView {
                                     if same_dialog {
                                         this.fail_dialog(error.clone(), cx);
                                     } else {
-                                        this.notice = Some(error.clone());
+                                        this.notice.set(error.clone());
                                         cx.notify();
                                     }
                                 }
@@ -1168,14 +1168,14 @@ impl AppView {
     ) {
         if tempest_core::hosts::is_host_path(&worktree_path) {
             if matches!(action, ContestantAction::OpenPr) {
-                self.notice = Some(
+                self.notice.set(
                     "Pull requests are not opened from worktrees on SSH hosts yet.".to_owned(),
                 );
                 cx.notify();
                 return;
             }
             if self.core.read(cx).host_folders.find(&worktree_path).is_none() {
-                self.notice = Some(
+                self.notice.set(
                     "That contestant's worktree is not listed on its host (yet, or any more)."
                         .to_owned(),
                 );
@@ -1189,7 +1189,7 @@ impl AppView {
             // viewing navigation if registered, but refuse PR creation on an
             // unverified path so a replacement worktree cannot be targeted.
             if matches!(action, ContestantAction::OpenPr) {
-                self.notice = Some(
+                self.notice.set(
                     "Cannot open a pull request from this legacy run record because its worktree identity was not recorded; open the worktree from the sidebar instead."
                         .to_owned(),
                 );
@@ -1197,7 +1197,7 @@ impl AppView {
                 return;
             }
             if !self.core.read(cx).worktrees.values().flatten().any(|wt| wt.path == worktree_path) {
-                self.notice = Some("That contestant's worktree is no longer present.".to_owned());
+                self.notice.set("That contestant's worktree is no longer present.".to_owned());
                 cx.notify();
                 return;
             }
@@ -1219,7 +1219,7 @@ impl AppView {
                         .flatten()
                         .any(|wt| wt.path == worktree_path)
                 {
-                    this.notice = Some(
+                    this.notice.set(
                         "Contestant worktree is missing or was replaced by a different worktree."
                             .to_owned(),
                     );
@@ -1427,15 +1427,15 @@ impl AppView {
         let (manager, paths, kept_name, snapshots, client) = {
             let core = self.core.read(cx);
             if core.live && core.host.is_none() {
-                self.notice = Some(
+                self.notice.set(
                     "Cannot delete sibling worktrees from Keep without a connected terminal session (herdr-core); cannot verify whether agents are still running.".to_owned(),
                 );
                 cx.notify();
                 return;
             }
             if core.keep_deleting_worktrees.contains(&kept_worktree_path) {
-                self.notice =
-                    Some("Cannot keep this worktree: it is currently being deleted.".to_owned());
+                self.notice
+                    .set("Cannot keep this worktree: it is currently being deleted.".to_owned());
                 cx.notify();
                 return;
             }
@@ -1679,7 +1679,7 @@ impl AppView {
                     match prepared {
                         Ok(ok) => ok,
                         Err(msg) => {
-                            this.notice = Some(msg);
+                            this.notice.set(msg);
                             cx.notify();
                             return;
                         }
@@ -1756,10 +1756,9 @@ impl AppView {
                 }
 
                 if !blocked_messages.is_empty() {
-                    this.notice =
-                        Some(format!("Kept {kept_name}. Skipped: {}", blocked_messages.join("; ")));
+                    this.notice.set(format!("Kept {kept_name}. Skipped: {}", blocked_messages.join("; ")));
                 } else if queue.is_empty() && host_queue.is_empty() {
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Kept {kept_name}. No other contestant worktrees remain to delete."
                     ));
                 }
@@ -1901,7 +1900,7 @@ impl AppView {
                 }
                 this.host_folders_changed(cx);
                 if !problems.is_empty() {
-                    this.notice = Some(problems.join("\n"));
+                    this.notice.set(problems.join("\n"));
                 }
                 if !queue.is_empty() && this.dialog.is_none() {
                     this.advance_keep_queue(keep_ctx, queue, window, cx);
@@ -1965,7 +1964,7 @@ impl AppView {
             };
             if let Some(notice) = skip_reason {
                 if let Some(msg) = notice {
-                    self.notice = Some(msg);
+                    self.notice.set(msg);
                 }
                 continue;
             }
@@ -2031,7 +2030,7 @@ impl AppView {
                         )
                     };
                     if !winner_ok || !winner_present {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Stopped cleanup: kept worktree {} is missing or was replaced.",
                             keep_ctx.winner_name
                         ));
@@ -2039,7 +2038,7 @@ impl AppView {
                         return;
                     }
                     if !present || !still_matches {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Skipped {}: its worktree is missing or was replaced.",
                             next.worktree.name
                         ));
@@ -2047,7 +2046,7 @@ impl AppView {
                         return;
                     }
                     if busy {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Skipped {}: its agent is running or busy.",
                             next.worktree.name
                         ));
@@ -2055,7 +2054,7 @@ impl AppView {
                         return;
                     }
                     if unsaved {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Skipped {}: it has unsaved editor changes.",
                             next.worktree.name
                         ));
@@ -2514,7 +2513,7 @@ mod tests {
         });
 
         view.read_with(cx, |app, _| {
-            let notice = app.notice.clone().unwrap_or_default();
+            let notice = app.notice.clone_text().unwrap_or_default();
             assert!(notice.contains("busy"), "busy contestant must be reported: {notice}");
         });
 
@@ -2587,7 +2586,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("fan-out.start", window, cx));
         view.read_with(cx, |app, _| {
             assert!(app.dialog.is_none(), "dialog must not open on an SSH host folder");
-            let notice = app.notice.clone().unwrap_or_default();
+            let notice = app.notice.clone_text().unwrap_or_default();
             assert!(!notice.is_empty(), "a clear notice must be shown");
         });
     }
@@ -2674,7 +2673,7 @@ mod tests {
         //    with `dirty_warning: None` and empty `keep_queue` (the exact 2-agent clean case).
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| core.hosted.clear());
-            app.notice = None;
+            app.notice.clear();
             app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
         });
         eventually(cx, "clean delete dialog opened", |cx| {

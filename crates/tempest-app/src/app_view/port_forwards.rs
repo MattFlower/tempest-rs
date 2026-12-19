@@ -2309,13 +2309,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(worktree) = self.selected.clone() else {
-            self.notice =
-                Some("Select a host worktree to forward a port from its SSH host.".to_owned());
+            self.notice
+                .set("Select a host worktree to forward a port from its SSH host.".to_owned());
             cx.notify();
             return;
         };
         let Some((machine, _)) = hosts::parse_host_path(&worktree) else {
-            self.notice = Some(
+            self.notice.set(
                 "Port forwarding is only for SSH host worktrees. Local worktrees already reach this Mac's localhost directly."
                     .to_owned(),
             );

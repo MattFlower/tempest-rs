@@ -688,7 +688,7 @@ impl AppCore {
                     state.pending.push_back(RemoteShowRequest { counter, uuid, machine, worktree });
                 }
                 if evicted {
-                    self.notice = Some(
+                    self.notice.set(
                         "Remote agent opened more than 16 pages at once; dropped the oldest queued page."
                             .to_owned(),
                     );
@@ -894,7 +894,7 @@ impl AppCore {
                                 });
                             }
                             eprintln!("tempest: could not show remote page: {}", error.message);
-                            this.notice = Some(format!(
+                            this.notice.set(format!(
                                 "Could not load page from remote host: {}",
                                 error.message
                             ));

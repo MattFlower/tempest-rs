@@ -267,7 +267,7 @@ impl AppView {
         let path = PathBuf::from(&worktree.path);
         if let Some(known) = known {
             self.core.update(cx, |core, cx| {
-                core.notice = Some("Pushing to the pull request…".to_owned());
+                core.notice.set("Pushing to the pull request…".to_owned());
                 cx.notify();
             });
             let core = self.core.clone();
@@ -291,7 +291,7 @@ impl AppView {
                     })
                     .await;
                 core.update(cx, |core, cx| {
-                    core.notice = Some(match pushed {
+                    core.notice.set(match pushed {
                         Ok(()) => "Pushed to the pull request.".to_owned(),
                         Err(error) => error,
                     });
@@ -639,7 +639,7 @@ impl AppView {
                 }
                 Err(error) => {
                     this.core.update(cx, |core, cx| {
-                        core.notice = Some(error);
+                        core.notice.set(error);
                         cx.notify();
                     });
                 }
@@ -930,7 +930,7 @@ impl AppView {
                                         this.open_file(&full_path, line, editor, window, cx);
                                     }
                                     Err(msg) => {
-                                        this.notice = Some(msg);
+                                        this.notice.set(msg);
                                         cx.notify();
                                     }
                                 });
@@ -1394,7 +1394,7 @@ impl AppView {
             // Always clean up or announce in AppCore even if the initiating window closed.
             core.update(cx, |core, cx| {
                 if agreed {
-                    core.notice = Some(format!("Checking out pull request #{number}…"));
+                    core.notice.set(format!("Checking out pull request #{number}…"));
                 } else {
                     core.checking_out.remove(&checking_out);
                 }
@@ -1486,12 +1486,12 @@ impl AppView {
                         } else if review.state.is_none() {
                             core.nudge_branch_pr_discovery();
                         }
-                        core.notice = notice;
+                        core.notice.set_opt(notice);
                         cx.notify();
                         Some(path)
                     }
                     Err(error) => {
-                        core.notice = Some(error);
+                        core.notice.set(error);
                         cx.notify();
                         None
                     }
@@ -1547,8 +1547,7 @@ impl AppCore {
             .filter(|id| *id > 0 && self.pr_checks_rerunning.insert(*id))
             .collect();
         if to_run.is_empty() {
-            self.notice =
-                Some("Already re-running failed checks for this pull request…".to_owned());
+            self.notice.set("Already re-running failed checks for this pull request…".to_owned());
             cx.notify();
             return;
         }
@@ -1577,7 +1576,7 @@ impl AppCore {
                 }
                 let should_refresh = match result {
                     Ok(outcome) => {
-                        core.notice = Some(if outcome.errors.is_empty() {
+                        core.notice.set(if outcome.errors.is_empty() {
                             format!(
                                 "Re-running failed jobs ({} workflow run{}).",
                                 outcome.triggered,
@@ -1596,7 +1595,7 @@ impl AppCore {
                     Err(err) => {
                         // Refresh PR state after errors/timeouts before offering retry so
                         // a timed-out mutation that succeeded on GitHub is reflected.
-                        core.notice = Some(err);
+                        core.notice.set(err);
                         true
                     }
                 };
@@ -1639,7 +1638,7 @@ impl AppCore {
         // via `confirm_check_fix_launch_ready`, clean exit (`0`) confirms via
         // `on_check_fix_terminal_exited`, and local PTY / hookless agents surface an
         // explicit Mark Sent / Dismiss banner in the Checks panel.
-        self.notice = Some(format!(
+        self.notice.set(format!(
             "Started {label} — delivery unconfirmed. Resolve in the Checks panel once ready."
         ));
         cx.notify();
@@ -1713,7 +1712,7 @@ impl AppCore {
         for k in &pending.lock_keys {
             self.pr_checks_sending.remove(k);
         }
-        self.notice = Some(format!("Sent failing check details to {}.", pending.label));
+        self.notice.set(format!("Sent failing check details to {}.", pending.label));
         if let Some(review) = pending.initiating_review {
             let (submission_id, draft_rev) = (pending.submission_id, pending.draft_rev);
             cx.defer(move |cx| {
@@ -1738,7 +1737,7 @@ impl AppCore {
         for k in &pending.lock_keys {
             self.pr_checks_sending.remove(k);
         }
-        self.notice = Some(reason);
+        self.notice.set(reason);
         if let Some(review) = pending.initiating_review {
             let submission_id = pending.submission_id;
             cx.defer(move |cx| {
@@ -1785,7 +1784,7 @@ impl AppView {
         };
         let claimed = self.core.update(cx, |core, cx| {
             if lock_keys.iter().any(|k| core.pr_checks_sending.contains(k)) {
-                core.notice = Some("Already sending this failing check to an agent…".to_owned());
+                core.notice.set("Already sending this failing check to an agent…".to_owned());
                 cx.notify();
                 return false;
             }
@@ -1909,7 +1908,7 @@ impl AppView {
                 core.pr_checks_sending.remove(k);
             }
             if let Some(notice) = notice {
-                core.notice = Some(notice);
+                core.notice.set(notice);
             }
             cx.notify();
         });
@@ -1981,7 +1980,7 @@ impl AppView {
         }
         let agent_id = agent.id.clone();
         self.core.update(cx, |core, cx| {
-            core.notice = Some(format!("Sending failing check details to {}…", agent.label));
+            core.notice.set(format!("Sending failing check details to {}…", agent.label));
             cx.notify();
         });
         let core = self.core.clone();
@@ -1996,11 +1995,11 @@ impl AppView {
                     Ok(()) => {
                         // Record receipt BEFORE releasing `pr_checks_sending`.
                         core.record_manual_check_runs(&pr_key, &check_run_keys, cx);
-                        core.notice = Some(format!("Sent failing check details to {label}."));
+                        core.notice.set(format!("Sent failing check details to {label}."));
                         true
                     }
                     Err(why) => {
-                        core.notice = Some(why);
+                        core.notice.set(why);
                         false
                     }
                 };
@@ -2096,7 +2095,7 @@ impl AppView {
                     started: false,
                 },
             );
-            core.notice = Some(format!("Starting {label}…"));
+            core.notice.set(format!("Starting {label}…"));
             cx.notify();
         });
         self.add_tab(&pane_id, tab, window, cx);
@@ -2164,7 +2163,7 @@ impl AppView {
             // Another window took the worktree meanwhile: never start the
             // agent in whatever this window shows instead.
             self.core.update(cx, |core, cx| {
-                core.notice = Some(format!(
+                core.notice.set(format!(
                     "{} was not asked: its worktree is open in another window. Ask again from there.",
                     ask.label
                 ));
@@ -2228,7 +2227,7 @@ impl AppView {
             // One question at a time: a second would be typed in after the
             // first, as a copy or out of order.
             self.core.update(cx, |core, cx| {
-                core.notice = Some(format!(
+                core.notice.set(format!(
                     "Still waiting to ask {} the last question. Send or clear what you are typing in its prompt, then ask again.",
                     agent.label
                 ));
@@ -2240,7 +2239,7 @@ impl AppView {
             // Not hosted by herdr-core: nothing can type into it from here.
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(ask.follow_up));
             self.core.update(cx, |core, cx| {
-                core.notice = Some(format!(
+                core.notice.set(format!(
                     "Terminals are not hosted by herdr-core here, so the question for {} was copied to the clipboard.",
                     agent.label
                 ));
@@ -2253,7 +2252,7 @@ impl AppView {
         // that the wait does not look like nothing happening.
         self.core.update(cx, |core, cx| {
             core.review_asks_waiting.insert(agent.id.clone());
-            core.notice = Some(format!(
+            core.notice.set(format!(
                 "Asking {}… If you are typing in its prompt, the question goes in once you send or clear it.",
                 agent.label
             ));
@@ -2279,9 +2278,9 @@ impl AppView {
                             .and_then(|link| link.session_id.clone());
                         core.review_sessions.link(&pr, kind, &worktree, &id, session, now_ms());
                         core.save_review_sessions(cx);
-                        core.notice = Some(format!("Asked {label}."));
+                        core.notice.set(format!("Asked {label}."));
                     }
-                    Err(why) => core.notice = Some(why),
+                    Err(why) => core.notice.set(why),
                 }
                 cx.notify();
             });
@@ -3713,7 +3712,7 @@ esac
             let core = app.core.read(cx);
             assert!(app.dialog.is_none());
             // Nothing has begun, and asking again would not ask twice.
-            assert_eq!(core.notice, None);
+            assert!(core.notice.is_none());
             assert_eq!(core.checking_out.len(), 1);
         });
         let (message, detail) = cx.pending_prompt().unwrap();
@@ -3726,7 +3725,7 @@ esac
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
             assert!(core.checking_out.is_empty());
-            assert_eq!(core.notice, None);
+            assert!(core.notice.is_none());
             assert_eq!(core.worktrees[&repo.id].len(), 1);
         });
         assert!(!ran.exists());
@@ -4073,14 +4072,14 @@ esac
 
         view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
         view.read_with(cx, |app, cx| {
-            let notice = app.core.read(cx).notice.clone().unwrap_or_default();
+            let notice = app.core.read(cx).notice.clone_text().unwrap_or_default();
             assert!(notice.starts_with("Asking PR #7"), "{notice}");
             assert!(notice.contains("send or clear it"), "{notice}");
         });
         // Asked again while the first is held: not queued behind it.
         view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
         view.read_with(cx, |app, cx| {
-            let notice = app.core.read(cx).notice.clone().unwrap_or_default();
+            let notice = app.core.read(cx).notice.clone_text().unwrap_or_default();
             assert!(notice.starts_with("Still waiting to ask PR #7"), "{notice}");
         });
 

@@ -1193,7 +1193,7 @@ impl AppView {
         if self.selected_host().is_none() || !LOCAL_ONLY.contains(&command_id) {
             return false;
         }
-        self.notice = Some(
+        self.notice.set(
             "Not available yet for a folder on another machine: its files are not here.".to_owned(),
         );
         cx.notify();
@@ -1264,7 +1264,7 @@ impl AppView {
             )
         };
         let Some(host) = host else {
-            self.notice = Some("herdr-core (hc) is not running.".to_owned());
+            self.notice.set("herdr-core (hc) is not running.".to_owned());
             cx.notify();
             return;
         };
@@ -1276,14 +1276,12 @@ impl AppView {
             return;
         };
         let Some(target) = status.target() else {
-            self.notice =
-                Some(format!("Tempest has no prebuilt helpers for {machine}'s platform."));
+            self.notice.set(format!("Tempest has no prebuilt helpers for {machine}'s platform."));
             cx.notify();
             return;
         };
         let Some(approved_target) = approved_target else {
-            self.notice =
-                Some(format!("Cannot install helpers on {machine}: SSH target is unknown."));
+            self.notice.set(format!("Cannot install helpers on {machine}: SSH target is unknown."));
             cx.notify();
             return;
         };
@@ -1339,13 +1337,13 @@ impl AppView {
                         true
                     });
                     if !approved {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Cancelled helper installation for {machine}: its SSH target changed."
                         ));
                         cx.notify();
                         return false;
                     }
-                    this.notice = Some(format!("Installing Tempest helpers on {machine}…"));
+                    this.notice.set(format!("Installing Tempest helpers on {machine}…"));
                     cx.notify();
                     true
                 })
@@ -1419,7 +1417,7 @@ impl AppView {
                     Some(msg)
                 });
                 if let Some(msg) = notice {
-                    this.notice = Some(msg);
+                    this.notice.set(msg);
                     cx.notify();
                 }
             });
@@ -1448,7 +1446,7 @@ impl AppView {
             return;
         }
         let Some(target) = target else {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "Cannot forward your SSH agent to {machine}: its SSH target is unknown."
             ));
             cx.notify();
@@ -1499,8 +1497,8 @@ impl AppView {
                 let socket = match resolved {
                     Ok(socket) => socket,
                     Err(error) => {
-                        this.notice =
-                            Some(format!("Could not forward your SSH agent to {machine}: {error}"));
+                        this.notice
+                            .set(format!("Could not forward your SSH agent to {machine}: {error}"));
                         cx.notify();
                         return;
                     }
@@ -1513,7 +1511,7 @@ impl AppView {
                     true
                 });
                 if !ok {
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Did not forward your SSH agent to {machine}: its SSH target changed."
                     ));
                 }
@@ -1551,7 +1549,7 @@ impl AppView {
             return;
         }
         let Some(target) = target else {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "Cannot enable Keychain key forwarding for {machine}: host target is unknown."
             ));
             cx.notify();
@@ -1589,7 +1587,7 @@ impl AppView {
                         true
                     });
                     if !ok {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "Did not enable Keychain forwarding for {machine}: its SSH target changed."
                         ));
                         cx.notify();
@@ -2217,7 +2215,7 @@ impl AppView {
     /// offered; anything ssh takes as a destination can be typed.
     pub(super) fn open_add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.core.read(cx).host.is_none() {
-            self.notice = Some(
+            self.notice.set(
                 "Hosts need herdr-core (hc), which keeps terminals running here and there. It is not running."
                     .to_owned(),
             );
@@ -2493,7 +2491,7 @@ impl AppView {
         // Its terminals can be ended only while there is a line to the
         // host: taken out now, they would run on there with no tab.
         if running > 0 && !reachable && known_machine {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "{} is out of reach, so the terminals of this folder cannot be closed. Remove it once the host is connected.",
                 machine.unwrap_or_default()
             ));
@@ -2537,7 +2535,7 @@ impl AppView {
                         .into_iter()
                         .any(|(id, _, rev)| approved_dirty.get(&id) != Some(&rev));
                     if unapproved {
-                        this.notice = Some(
+                        this.notice.set(
                             "Folder not removed: unsaved changes were made while confirming."
                                 .to_owned(),
                         );
@@ -2682,7 +2680,7 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = dialled {
-                    this.notice = Some(error.to_string());
+                    this.notice.set(error.to_string());
                 }
                 this.core.update(cx, |core, cx| core.refresh_machines(cx));
             });
@@ -2748,7 +2746,7 @@ impl AppView {
                 .unwrap_or(true);
             if unapproved {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(
+                    this.notice.set(
                         "Host not removed: unsaved changes were made while confirming.".to_owned(),
                     );
                     cx.notify();
@@ -2777,7 +2775,7 @@ impl AppView {
                 if let Err(error) = removed
                     && error.kind() != Some("machine_unknown")
                 {
-                    this.notice = Some(error.to_string());
+                    this.notice.set(error.to_string());
                     cx.notify();
                     return;
                 }
@@ -2877,7 +2875,7 @@ impl AppView {
                     (torn_down_paths, retained_dirty, other_affected, next)
                 });
                 if retained_dirty {
-                    this.notice = Some(format!(
+                    this.notice.set(format!(
                         "Removed {machine}, but kept tabs with new unsaved edits open so you can copy or save them."
                     ));
                 }
@@ -3578,11 +3576,11 @@ mod tests {
             app.run_command("replace-in-files", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
             assert!(app.find.is_none());
-            app.notice = None;
+            app.notice.clear();
             app.run_command("pr.review", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
             // Opening a pull request is not: its form opens.
-            app.notice = None;
+            app.notice.clear();
             app.run_command("pr.create", window, cx);
             assert!(app.notice.is_none());
             assert!(matches!(
@@ -3592,7 +3590,7 @@ mod tests {
             app.dialog = None;
             // Scripts are not: they are found and run there. Without
             // herdr-core, running one says so.
-            app.notice = None;
+            app.notice.clear();
             app.run_command("run-script", window, cx);
             assert!(app.notice.is_none());
             assert!(app.palette.is_some());
@@ -3609,7 +3607,7 @@ mod tests {
             assert!(app.core.read(cx).notice.as_deref().is_some_and(|n| n.contains("herdr-core")));
             assert!(!app.core.read(cx).run_panes.contains_key(&path));
             // Without herdr-core, Git says so rather than opening a broken view.
-            app.notice = None;
+            app.notice.clear();
             app.run_command("vcs-view", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("herdr-core")));
             assert!(!app.vcs_mode.contains(&path));
@@ -4590,9 +4588,9 @@ mod tests {
         // Queue overflow (> 16 distinct pages while one is in flight) sets a
         // visible notice rather than dropping silently.
         view.update(cx, |app, cx| {
-            app.notice = None;
+            app.notice.clear();
             app.core.update(cx, |core, cx| {
-                core.notice = None;
+                core.notice.clear();
                 let state = core
                     .remote_show
                     .entry(agent_term_id.clone())
@@ -4615,7 +4613,7 @@ mod tests {
                     );
                 }
             });
-            let notice = app.notice.clone().or_else(|| app.core.read(cx).notice.clone());
+            let notice = app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text());
             assert!(
                 notice.as_deref().is_some_and(|n| n.contains("more than 16 pages")),
                 "expected overflow notice, got {:?}",
@@ -4645,13 +4643,13 @@ mod tests {
                     m.target = "untrusted@other-host.example".into();
                 }
             }
-            app.notice = None;
-            app.core.update(cx, |core, _| core.notice = None);
+            app.notice.clear();
+            app.core.update(cx, |core, _| core.notice.clear());
             app.apply_machines_update(rebound, None, cx);
             assert!(!app.forward_keys_allowed(&host.machine, cx));
             assert!(!app.core.read(cx).host_folders.forward_keys(&host.machine));
             assert!(app.core.read(cx).host_launch_epoch[&host.machine] > epoch_before);
-            let notice = app.notice.clone().or_else(|| app.core.read(cx).notice.clone());
+            let notice = app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text());
             assert!(
                 notice.as_deref().is_some_and(|n| n.contains("SSH target changed")),
                 "expected target-change revocation notice, got {:?}",

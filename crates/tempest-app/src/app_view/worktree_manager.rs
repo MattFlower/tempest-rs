@@ -299,7 +299,7 @@ mod tests {
         });
         view.read_with(cx, |app, _| {
             assert!(app.dialog.is_none(), "nothing is offered to confirm");
-            let notice = app.notice.clone().unwrap_or_default();
+            let notice = app.notice.clone_text().unwrap_or_default();
             assert!(notice.contains("inner"), "{notice}");
         });
         assert!(inner.exists());

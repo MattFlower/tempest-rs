@@ -74,7 +74,7 @@ fn outcome(name: &str, report: &ReviewReport) -> String {
 
 impl AppView {
     fn say(&mut self, message: String, cx: &mut Context<Self>) {
-        self.notice = Some(message);
+        self.notice.set(message);
         cx.notify();
     }
 
@@ -659,7 +659,7 @@ mod tests {
             let failed = Err("There is nothing to review: no changes against main.".to_owned());
             app.change_review_finished(&paths, &scratch.worktree, failed, window, cx);
         });
-        let notice = view.read_with(cx, |app, _| app.notice.clone().unwrap());
+        let notice = view.read_with(cx, |app, _| app.notice.clone_text().unwrap());
         assert!(notice.contains("nothing to review"), "{notice}");
 
         // One that finished is summed up and opened beside the work.
@@ -668,7 +668,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| {
             app.change_review_finished(&paths, &scratch.worktree, Ok(done), window, cx);
         });
-        let notice = view.read_with(cx, |app, _| app.notice.clone().unwrap());
+        let notice = view.read_with(cx, |app, _| app.notice.clone_text().unwrap());
         assert!(notice.contains("1 finding to fix, 1 to ask about first"), "{notice}");
         let tabs = viewer_tabs(cx);
         assert_eq!(tabs.len(), 1);
@@ -688,7 +688,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| {
             app.change_review_finished(&paths, "/somewhere/else", Ok(clean), window, cx);
         });
-        let notice = view.read_with(cx, |app, _| app.notice.clone().unwrap());
+        let notice = view.read_with(cx, |app, _| app.notice.clone_text().unwrap());
         assert!(notice.contains("no findings"), "{notice}");
         // Its worktree is not the one in front, so nothing more is opened.
         assert!(notice.contains("Show Last Change Review"), "{notice}");
@@ -907,7 +907,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| {
             app.open_change_review_live_file(&scratch.worktree, "/etc/hosts", Some(1), window, cx);
         });
-        let notice = view.read_with(cx, |app, _| app.notice.clone().unwrap_or_default());
+        let notice = view.read_with(cx, |app, _| app.notice.clone_text().unwrap_or_default());
         assert!(notice.contains("outside the reviewed worktree"), "{notice}");
 
         // OpenWorktree refuses unregistered/archived worktrees instead of selecting them.

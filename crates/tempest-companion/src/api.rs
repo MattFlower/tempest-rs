@@ -92,6 +92,7 @@ pub enum AgentKind {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 impl AgentKind {
@@ -103,6 +104,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::Pi => "pi",
             AgentKind::Antigravity => "antigravity",
+            AgentKind::Vibe => "vibe",
         };
         tempest_core::attention::reports_needing_input(kind)
     }
@@ -114,6 +116,7 @@ impl AgentKind {
             Kind::Codex => AgentKind::Codex,
             Kind::Pi => AgentKind::Pi,
             Kind::Antigravity => AgentKind::Antigravity,
+            Kind::Vibe => AgentKind::Vibe,
         }
     }
 }

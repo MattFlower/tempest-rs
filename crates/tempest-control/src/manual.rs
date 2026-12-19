@@ -7,12 +7,12 @@ Usage:
   tempest worktree list [--repo <id|name>] [--json]
   tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
       [--title <text>] [--from-pr <n|owner/repo#n|url>] [--from-issue <n|owner/repo#n|url|TEM-9>]
-      [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
+      [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity|vibe>] [--prompt <text>] [--prompt-file <path|->]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
   tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]
 
-  tempest agent launch <claude|codex|pi|antigravity> [prompt]
+  tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt]
       [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
@@ -34,7 +34,7 @@ Usage:
   tempest arch move [--worktree <path>] <from> <to> [--dry-run]
 
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
-      [--agent <claude|codex|antigravity>]... [--full] [--all] [--json]
+      [--agent <claude|codex|antigravity|vibe>]... [--full] [--all] [--json]
   tempest review show <review-id> [--all] [--json]
   tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]
   tempest review stats [--unredacted] [--json]
@@ -88,7 +88,7 @@ Usage:
   tempest cloud environments [--source <cloud|managed>] [--json]
 
   tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]
-  tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text>
+  tempest schedule add <name> --agent <claude|codex|pi|antigravity|vibe> --prompt <text>
       (--hourly <min> | --daily <HH:MM> | --weekdays <HH:MM> | --weekly <day@HH:MM> | --calendar <spec>)
       [--repo <id|name>] [--worktree <id|name|path> | --new-worktree <pattern> [--base-branch <branch>]]
       [--model <model>] [--effort <level>] [--permission-mode <default|plan|auto-edit|bypass>]
@@ -118,7 +118,7 @@ It talks to the local session daemon (herdr-core) that hosts Tempest's
 terminals, over that daemon's private Unix socket. Nothing is exposed to the
 network, and it works whether or not the Tempest window is open. Agent
 operations (`list`, `send`, `read`, `wait`) apply only to coding-agent tabs
-(`claude`, `codex`, `pi`, `antigravity`); targeting a plain shell tab is
+(`claude`, `codex`, `pi`, `antigravity`, `vibe`); targeting a plain shell tab is
 refused. An agent's ID is the ID of its terminal: it stays the same for as
 long as the agent runs, including across restarts of the Tempest app.
 
@@ -139,7 +139,7 @@ targets your current worktree and attaches your agent ID automatically.
 ### Repositories & Worktrees
 - `tempest repo list [--json]`
 - `tempest worktree list [--repo <id|name>] [--json]`
-- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--no-notify] [--json]`
+- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity|vibe>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--no-notify] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
   - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
@@ -151,11 +151,11 @@ targets your current worktree and attaches your agent ID automatically.
   - Give your worktree one once you know what the work is. From an agent's tab, a title the user chose themselves is kept.
 
 ### Agents
-- `tempest agent launch <claude|codex|pi|antigravity> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--no-notify] [--json]`
+- `tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--no-notify] [--json]`
   - Launches the agent in a new tab using Tempest's normal per-invocation hooks and keychain env vars.
   - Runs in a background tab without stealing UI focus unless `--focus` is set.
   - Pass `--no-notify` to suppress turn-completion notifications (and Dock/Attention badge counts on completion) — useful for delegated helper sessions such as code reviews whose results you handle yourself. Permission prompts that need user input still notify.
-  - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`).
+  - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`, Mistral Vibe `--model/--thinking`).
   - `--plan-mode` is Claude-only.
 - `tempest agent list [--worktree <id|name|path>] [--all] [--json]`
   - Lists agent tabs with live `running`, `activityState`, `activityCapabilities`, `parentAgentId`, and `lastSenderAgentId`.
@@ -186,14 +186,14 @@ targets your current worktree and attaches your agent ID automatically.
 - `tempest arch ratchet --freeze` records current exceptions. `--tighten` removes resolved exceptions. Check for unused allowances with `arch check --require-tight`.
 - `tempest arch move <from> <to> --dry-run` lists the files a source-file move would change. Omit `--dry-run` to move the file and rewrite imports. Paths are relative to the worktree.
 
-- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--full] [--all] [--json]`
+- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity|vibe>]... [--full] [--all] [--json]`
   - Reviews everything the worktree has changed since it left trunk (or `--base`), committed or not. Two reviewers that have not seen your conversation look for defects independently; it takes a few minutes and blocks until done.
   - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.
   - After the reviewers, a checker reads the code for each finding: does it hold, did this change cause it, and does anything written (a comment, a test, the docs, the request) say the behaviour is meant. **Fix**: it holds, this change caused it and nothing says it is meant. Fix these, and only what each describes. **Ask first**: it holds and this change caused it, but something written says it is meant, or it is a defect only under one reading of the request, or the code that is wrong is older than the change, which only adds a new way to reach it, or the rules had withheld it as not the change's and the check says it is; the quotation is shown where there is one. Change nothing for these: tell the user and let them decide. Anything minor, pre-existing, not part of the change or not confirmed is counted and not shown: leave it alone unless the user asks.
   - "No findings" is a normal result. Do not re-run a review to look for more.
   - **After fixing, the next review is a re-review.** When the worktree has an earlier review of the same change, the reviewers look for new findings only in what was edited since, and the checker says of each earlier finding under Fix or Ask first whether it is resolved or still present (one whose file was not edited is carried forward as it was, unasked). The report says what the round did: lines the fix added and removed, earlier findings resolved and still open, new findings. A resolved finding needs nothing further. The whole change is reviewed instead, and the report says why, when there is no earlier review, after a rebase or an amended commit, or with `--full`. Use `--full` only when the user asks: a whole review after fixing raises new small findings all over the change.
-  - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity only when named). Refused on SSH host folders.
-  - Run a review when the user asks for one (including `/tempest:change-review` in Claude Code, Antigravity, and Pi, or `tempest:change-review` in Codex), or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` (and MCP prompt `change-review`) run the same review without blocking for all of it.
+  - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity and Mistral Vibe only when named). Refused on SSH host folders.
+  - Run a review when the user asks for one (including `/tempest:change-review` in Claude Code, Antigravity, Pi, and Mistral Vibe, or `tempest:change-review` in Codex), or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` (and MCP prompt `change-review`) run the same review without blocking for all of it.
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
 - `tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]`
@@ -224,10 +224,10 @@ targets your current worktree and attaches your agent ID automatically.
 ### Scheduled Work (macOS launchd, works with Tempest closed)
 - `tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]`
   - Lists configured schedules with next run time, last outcome, and LaunchAgent status.
-- `tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (<cadence>) [options] [--json]`
+- `tempest schedule add <name> --agent <claude|codex|pi|antigravity|vibe> --prompt <text> (<cadence>) [options] [--json]`
   - Cadence (one of): `--hourly <0-59>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <sun..sat>@<HH:MM>`, or repeatable `--calendar month=M,day=D,weekday=W,hour=H,minute=M`.
   - Target: `--worktree <id|name|path>` (existing local worktree) or `--new-worktree <pattern> [--base-branch <branch>]` (`{date}`, `{time}`, `{datetime}`, `{timestamp}`, `{name}`). SSH hosts are not supported.
-  - Permission mode: `--permission-mode default` (default; normal approval prompts), `plan` (Claude only), `auto-edit` (Claude/Codex), or `bypass` (Claude/Codex/Antigravity — unattended full access).
+  - Permission mode: `--permission-mode default` (default; normal approval prompts), `plan` (Claude only), `auto-edit` (Claude/Codex/Mistral Vibe), or `bypass` (Claude/Codex/Antigravity/Mistral Vibe — unattended full access).
   - Installs a per-user LaunchAgent plist in `~/Library/LaunchAgents` under this build's channel prefix (`com.tempest.app.schedule.<id>` or `com.tempest.app.dev.schedule.<id>`). Never stores Keychain values in plists.
 - `tempest schedule edit <id|name> [--name <name>] [--repo ...] [--worktree ... | --new-worktree ...] [--agent ...] [--model ... | --clear-model] [--effort ... | --clear-effort] [--permission-mode ...] [--prompt ... | --prompt-file ...] [<cadence>] [--enabled | --paused] [--json]`
 - `tempest schedule enable <id|name> [--json]` / `tempest schedule disable <id|name> [--json]`
@@ -274,6 +274,7 @@ targets your current worktree and attaches your agent ID automatically.
 | `claude` | Yes | Yes | Full hook coverage. Supports `--plan-mode`. |
 | `codex` | Yes* | Yes* | *Requires Codex hook trust probe; if the probe fails or `codexArgs` overrides hooks, `wait` exits `4` (`unsupported`). |
 | `antigravity` | Yes* | **No** | No permission-prompt hook: pending approvals appear as `working`, and `--for needs-input` exits `4`. *Skipped if temp dir sorts before worktree path. |
+| `vibe` | Yes | Yes | Full hooks (`session_start`, `pre_agent`, `post_agent`, `pre_tool`, `post_tool`, `notification`, `session_end`) and MCP tools via injected plugin. |
 | `pi` | **No** | **No** | Pi only reports `session_start` for resume. `agent wait` exits `4` (`unsupported`) except with `--for exit` or `--for message`; use `agent read` or ask Pi to call `tempest agent reply`. |
 
 ## Two-Way Conversation Patterns

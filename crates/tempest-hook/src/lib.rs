@@ -81,6 +81,13 @@ pub fn payload_is_explicit_subagent(payload: &Value) -> bool {
     obj.get("isSubagent").and_then(Value::as_bool) == Some(true)
         || obj.get("subagent").and_then(Value::as_bool) == Some(true)
         || obj.get("parentConversationId").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        || obj.get("parent_session_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
+/// Whether a Mistral Vibe hook event belongs to a child subagent rather than
+/// the terminal's main session.
+pub fn is_vibe_subagent(agent: &str, payload: &Value) -> bool {
+    agent == "vibe" && payload_is_explicit_subagent(payload)
 }
 
 /// Whether an Antigravity hook event belongs to a child subagent or background
@@ -185,6 +192,18 @@ pub fn report_for_event<'a>(
         && antigravity_stop_has_background_work(payload)
     {
         return Some((Report { state: "working", kind: None }, "background_tasks"));
+    }
+    if agent == "vibe" && event_type == "notification" {
+        return match payload.get("notification_type").and_then(Value::as_str) {
+            Some("approval_requested") => {
+                Some((Report { state: "blocked", kind: Some("permission") }, "permission_prompt"))
+            }
+            Some("question_asked") => {
+                Some((Report { state: "blocked", kind: Some("permission") }, "question_asked"))
+            }
+            Some("turn_failed") => Some((Report { state: "done", kind: None }, "turn_failed")),
+            _ => None,
+        };
     }
     report_for(event_type).map(|report| (report, event_type))
 }
@@ -528,5 +547,41 @@ mod tests {
             terminal_snapshot_from_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "result": "bad" })),
             None
         );
+    }
+
+    #[test]
+    fn vibe_notifications_and_subagents() {
+        let eval = |event, payload: Value| {
+            report_for_event(event, "vibe", &payload)
+                .map(|(report, msg)| (report.state, report.kind, msg))
+        };
+        assert_eq!(
+            eval("notification", json!({ "notification_type": "approval_requested" })),
+            Some(("blocked", Some("permission"), "permission_prompt"))
+        );
+        assert_eq!(
+            eval("notification", json!({ "notification_type": "question_asked" })),
+            Some(("blocked", Some("permission"), "question_asked"))
+        );
+        assert_eq!(
+            eval("notification", json!({ "notification_type": "turn_failed" })),
+            Some(("done", None, "turn_failed"))
+        );
+        assert_eq!(eval("notification", json!({ "notification_type": "turn_completed" })), None);
+        assert_eq!(eval("notification", json!({})), None);
+
+        assert!(is_vibe_subagent(
+            "vibe",
+            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" })
+        ));
+        assert!(!is_vibe_subagent(
+            "vibe",
+            &json!({ "session_id": "main-1", "parent_session_id": null })
+        ));
+        assert!(!is_vibe_subagent("vibe", &json!({ "session_id": "main-1" })));
+        assert!(!is_vibe_subagent(
+            "claude",
+            &json!({ "session_id": "sub-1", "parent_session_id": "main-1" })
+        ));
     }
 }

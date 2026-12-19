@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{
     antigravity_args_override_settings, antigravity_remote_trust_settings, shell_quote,
+    vibe_args_has_trust,
 };
 use crate::config::{Paths, write_atomic};
 use crate::file_tree::{self, DEFAULT_IGNORED_DIRS, DirEntry};
@@ -1512,6 +1513,9 @@ pub struct HostAgentInjection {
     pub antigravity_settings: Option<String>,
     /// Pi: path to `pi-tempest-extension.ts` on the host.
     pub pi_extension: Option<String>,
+    /// Mistral Vibe: private `--add-dir` directory containing
+    /// `.vibe/plugins/tempest/` (hooks and MCP).
+    pub vibe_add_dir: Option<String>,
 }
 
 /// Everything needed to assemble a remote agent command line.
@@ -1539,6 +1543,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
         "codex" => "codex",
         "pi" => "pi",
         "antigravity" => "agy",
+        "vibe" => "vibe",
         _ => return None,
     };
     let valid_session = spec.session_id.and_then(|id| validate_remote_session_id(spec.kind, id));
@@ -1646,6 +1651,31 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 (Some(file), _) => arguments.extend(["--session".to_owned(), file.to_owned()]),
                 (None, true) => arguments.push("--continue".to_owned()),
                 (None, false) => {}
+            }
+            arguments.extend(spec.configured.iter().cloned());
+            if let Some(model) = spec.model {
+                arguments.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            if let Some(effort) = spec.effort {
+                arguments.extend(["--thinking".to_owned(), effort.to_owned()]);
+            }
+            if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                arguments.extend(["--".to_owned(), prompt.to_owned()]);
+            }
+        }
+        "vibe" => {
+            match (valid_session.as_deref(), spec.resume) {
+                (Some(id), _) => arguments.extend(["--resume".to_owned(), id.to_owned()]),
+                (None, true) => arguments.push("--continue".to_owned()),
+                (None, false) => {}
+            }
+            if let Some(inj) = spec.injection
+                && let Some(dir) = &inj.vibe_add_dir
+            {
+                arguments.extend(["--add-dir".to_owned(), dir.clone()]);
+            }
+            if !vibe_args_has_trust(spec.configured) {
+                arguments.push("--trust".to_owned());
             }
             arguments.extend(spec.configured.iter().cloned());
             if let Some(model) = spec.model {
@@ -1923,6 +1953,64 @@ id=$1
 case \"$id\" in ''|*/*|.*|*..*) exit 1;; esac
 base=\"${HOME}/.gemini/antigravity-cli\"
 [ -e \"$base/conversations/$id.db\" ] || [ -e \"$base/conversations/$id.pb\" ] || [ -e \"$base/brain/$id\" ]";
+
+/// POSIX `/bin/sh` script (`$1` = session_id) exiting 0 if the Mistral Vibe
+/// session exists under `$VIBE_HOME/logs/session` (or `~/.vibe/logs/session`).
+pub const REMOTE_VIBE_SESSION_EXISTS_SCRIPT: &str = "\
+id=$1
+case \"$id\" in ''|*/*|.*|-*|*..*) exit 1;; esac
+vibe_home=\"${VIBE_HOME:-${HOME}/.vibe}\"
+root=\"$vibe_home/logs/session\"
+[ -d \"$root/unified/$id\" ] && exit 0
+short=$(printf '%s' \"$id\" | cut -c1-8)
+for d in \"$root\"/session_*; do
+  [ -d \"$d\" ] || continue
+  case \"$d\" in *\"_$id\"|*\"_$short\") exit 0;; esac
+done
+exit 1";
+
+/// POSIX `/bin/sh` script (`$1` = runtime_dir, `$2` = plugin_dir_name,
+/// `$3` = plugin_json, `$4` = hooks_toml, `$5` = mcp_json, `$6` = mcp_wrapper)
+/// that writes a private (`0700`) Mistral Vibe plugin directory under
+/// `$1/vibe-plugins/$2` and prints its path to stdout.
+pub const REMOTE_VIBE_INJECT_SCRIPT: &str = r#"set -eu
+runtime=$1 name=$2 manifest=$3 hooks=$4 mcp=$5 wrapper=$6
+case "$runtime" in /*) ;; *) exit 22;; esac
+case "$name" in ''|*/*|*..*) exit 22;; esac
+parent="$runtime/vibe-plugins"
+target="$parent/$name"
+umask 077
+mkdir -p -- "$parent"
+chmod 700 "$runtime" "$parent"
+if [ -f "$target/.vibe/plugins/tempest/plugin.json" ]; then
+  printf '%s\n' "$target"
+  exit 0
+fi
+staging="$parent/.staging-$name-$$"
+rm -rf -- "$staging"
+plugin="$staging/.vibe/plugins/tempest"
+mkdir -p -- "$plugin"
+chmod 700 "$staging" "$staging/.vibe" "$staging/.vibe/plugins" "$plugin"
+printf '%s' "$manifest" > "$plugin/plugin.json"
+chmod 600 "$plugin/plugin.json"
+if [ -n "$hooks" ]; then
+  mkdir -p -- "$plugin/ai.mistral.vibe"
+  chmod 700 "$plugin/ai.mistral.vibe"
+  printf '%s' "$hooks" > "$plugin/ai.mistral.vibe/hooks.toml"
+  chmod 600 "$plugin/ai.mistral.vibe/hooks.toml"
+fi
+if [ -n "$mcp" ] && [ -n "$wrapper" ]; then
+  printf '%s' "$mcp" > "$plugin/mcp.json"
+  chmod 600 "$plugin/mcp.json"
+  printf '%s' "$wrapper" > "$plugin/run-mcp.sh"
+  chmod 700 "$plugin/run-mcp.sh"
+fi
+if ! mv -f -- "$staging" "$target" 2>/dev/null; then
+  rm -rf -- "$staging"
+  [ -f "$target/.vibe/plugins/tempest/plugin.json" ] || exit 1
+fi
+printf '%s\n' "$target"
+"#;
 
 /// POSIX `/bin/sh` script (`$1` = file_path) exiting 0 if `$1` is a regular file.
 pub const REMOTE_FILE_EXISTS_SCRIPT: &str = "[ -f \"$1\" ]";
@@ -2786,6 +2874,7 @@ mod tests {
                 "/home/me/.local/share/tempest/runtime/agy-settings-0123456789ab.json".into(),
             ),
             pi_extension: Some("/home/me/.local/share/tempest/runtime/pi.ts".into()),
+            vibe_add_dir: Some("/home/me/.local/share/tempest/runtime/vibe-plugins/abc".into()),
         };
         let claude = host_agent_command(&HostAgentSpec {
             kind: "claude",

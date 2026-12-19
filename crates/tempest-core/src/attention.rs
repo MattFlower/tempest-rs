@@ -55,10 +55,11 @@ impl Activity {
 }
 
 /// Whether an agent of this kind reports that it is waiting on the user: a
-/// permission prompt or a question. Claude and Codex do. Antigravity has no
-/// hook for it and stays "working" at a prompt, and Pi reports no turns.
+/// permission prompt or a question. Claude, Codex, and Mistral Vibe do.
+/// Antigravity has no hook for it and stays "working" at a prompt, and Pi
+/// reports no turns.
 pub fn reports_needing_input(kind: &str) -> bool {
-    matches!(kind, "claude" | "codex")
+    matches!(kind, "claude" | "codex" | "vibe")
 }
 
 impl Activity {
@@ -121,6 +122,7 @@ impl Subject {
             "claude" => "Claude",
             "codex" => "Codex",
             "antigravity" => "Antigravity",
+            "vibe" => "Mistral Vibe",
             "pi" => "Pi",
             _ => "Agent",
         }
@@ -795,7 +797,7 @@ impl Attention {
     ) -> Vec<Effect> {
         let covered = match subject.kind.as_str() {
             "claude" => true,
-            "codex" | "antigravity" => hooks_active,
+            "codex" | "antigravity" | "vibe" => hooks_active,
             _ => false,
         };
         if covered

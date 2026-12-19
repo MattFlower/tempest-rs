@@ -35,6 +35,7 @@ pub enum AgentKind {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +138,7 @@ pub struct Service {
     claude_dir: PathBuf,
     codex_dir: PathBuf,
     antigravity_brain: PathBuf,
+    vibe_dir: PathBuf,
     artifact_file: Option<ArtifactFile>,
     cache: Lru<CachedParse>,
     transcript_paths: HashMap<(AgentKind, String), String>,
@@ -151,11 +153,17 @@ impl Service {
             claude_dir,
             codex_dir,
             antigravity_brain,
+            vibe_dir: tempest_core::agents::vibe_home_dir(),
             artifact_file: None,
             cache: Lru::new(MAX_CACHED),
             transcript_paths: HashMap::new(),
             misses: HashMap::new(),
         }
+    }
+
+    pub fn with_vibe_dir(mut self, vibe_dir: PathBuf) -> Self {
+        self.vibe_dir = vibe_dir;
+        self
     }
 
     pub fn with_artifact_files(mut self, artifact_file: ArtifactFile) -> Self {
@@ -358,6 +366,7 @@ impl Service {
                     .find(|path| path.exists())
                     .map(|path| path.to_string_lossy().into_owned())
             }
+            AgentKind::Vibe => self.find_vibe_transcript(session_id),
         };
         match &found {
             Some(path) => {
@@ -369,6 +378,35 @@ impl Service {
             }
         }
         found
+    }
+
+    fn find_vibe_transcript(&self, session_id: &str) -> Option<String> {
+        if session_id.is_empty()
+            || session_id.starts_with(['.', '-'])
+            || session_id.contains(['/', '\\', '\0'])
+            || session_id.contains("..")
+        {
+            return None;
+        }
+        let sessions = self.vibe_dir.join("logs/session");
+        let unified = sessions.join("unified").join(session_id);
+        if unified.is_dir() {
+            return Some(unified.to_string_lossy().into_owned());
+        }
+        let short = session_id.get(..8).unwrap_or(session_id);
+        std::fs::read_dir(&sessions)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.is_dir()
+                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        name.starts_with("session_")
+                            && (name.ends_with(&format!("_{session_id}"))
+                                || name.ends_with(&format!("_{short}")))
+                    })
+            })
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
     fn find_claude_transcript(&self, session_id: &str, workspace_path: &str) -> Option<String> {

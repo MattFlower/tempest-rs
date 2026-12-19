@@ -136,6 +136,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "new-pi",
     "new-codex",
     "new-antigravity",
+    "new-vibe",
     "new-shell",
     "split-pane",
     "focus-next",
@@ -208,6 +209,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "new-pi",
     "new-codex",
     "new-antigravity",
+    "new-vibe",
     "new-shell",
     "close-tab",
     "tab.move-to-new-window",
@@ -2295,11 +2297,12 @@ impl AppView {
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
-            "new-claude" | "new-pi" | "new-codex" | "new-antigravity" => {
+            "new-claude" | "new-pi" | "new-codex" | "new-antigravity" | "new-vibe" => {
                 let kind = match command_id {
                     "new-pi" => PaneTabKind::Pi,
                     "new-codex" => PaneTabKind::Codex,
                     "new-antigravity" => PaneTabKind::Antigravity,
+                    "new-vibe" => PaneTabKind::Vibe,
                     _ => PaneTabKind::Claude,
                 };
                 if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
@@ -3901,6 +3904,7 @@ impl AppView {
             AgentKind::Codex => PaneTabKind::Codex,
             AgentKind::Pi => PaneTabKind::Pi,
             AgentKind::Antigravity => PaneTabKind::Antigravity,
+            AgentKind::Vibe => PaneTabKind::Vibe,
         };
         let session_changes = SessionChangesRef {
             agent_kind: tab_kind,
@@ -4359,6 +4363,7 @@ impl AppView {
                         PaneTabKind::Codex => AgentKind::Codex,
                         PaneTabKind::Pi => AgentKind::Pi,
                         PaneTabKind::Antigravity => AgentKind::Antigravity,
+                        PaneTabKind::Vibe => AgentKind::Vibe,
                         _ => return None,
                     };
                     Some(crate::editor_view::SessionBaselineContext {
@@ -7160,8 +7165,8 @@ fn without_pr_review_tabs(mut tree: PaneNode) -> PaneNode {
 /// default pane if it is an agent, and a shell otherwise, until the other
 /// kinds of pane are ported.
 fn new_worktree_tree(default: Option<PaneTabKind>) -> PaneNode {
-    use PaneTabKind::{Antigravity, Claude, Codex, Pi, Shell};
-    let kind = default.filter(|kind| matches!(kind, Claude | Pi | Codex | Antigravity));
+    use PaneTabKind::{Antigravity, Claude, Codex, Pi, Shell, Vibe};
+    let kind = default.filter(|kind| matches!(kind, Claude | Pi | Codex | Antigravity | Vibe));
     PaneNode::Leaf(Pane::new(Some(default_worktree_tab(Some(kind.unwrap_or(Shell))))))
 }
 

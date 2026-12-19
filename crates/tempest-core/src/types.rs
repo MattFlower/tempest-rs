@@ -11,6 +11,7 @@ pub enum PaneTabKind {
     Pi,
     Codex,
     Antigravity,
+    Vibe,
     Shell,
     Browser,
     HistoryViewer,
@@ -24,11 +25,12 @@ pub enum PaneTabKind {
 
 impl PaneTabKind {
     /// Kinds a new worktree may open with.
-    pub const DEFAULT_WORKTREE_KINDS: [PaneTabKind; 9] = [
+    pub const DEFAULT_WORKTREE_KINDS: [PaneTabKind; 10] = [
         PaneTabKind::Claude,
         PaneTabKind::Pi,
         PaneTabKind::Codex,
         PaneTabKind::Antigravity,
+        PaneTabKind::Vibe,
         PaneTabKind::Shell,
         PaneTabKind::Browser,
         PaneTabKind::HistoryViewer,
@@ -36,9 +38,9 @@ impl PaneTabKind {
         PaneTabKind::KeymapHelp,
     ];
 
-    /// The four terminal-hosted coding agents.
+    /// The five terminal-hosted coding agents.
     pub fn is_agent(self) -> bool {
-        matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Antigravity)
+        matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Antigravity | Self::Vibe)
     }
 }
 
@@ -50,11 +52,17 @@ pub enum AgentKind {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] =
-        [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi, AgentKind::Antigravity];
+    pub const ALL: [AgentKind; 5] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Antigravity,
+        AgentKind::Vibe,
+    ];
 
     pub fn parse(text: &str) -> Option<AgentKind> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == text)
@@ -67,6 +75,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::Pi => "pi",
             AgentKind::Antigravity => "antigravity",
+            AgentKind::Vibe => "vibe",
         }
     }
 
@@ -77,6 +86,7 @@ impl AgentKind {
             AgentKind::Codex => "Codex",
             AgentKind::Pi => "Pi",
             AgentKind::Antigravity => "Antigravity",
+            AgentKind::Vibe => "Mistral Vibe",
         }
     }
 
@@ -86,6 +96,7 @@ impl AgentKind {
             AgentKind::Codex => PaneTabKind::Codex,
             AgentKind::Pi => PaneTabKind::Pi,
             AgentKind::Antigravity => PaneTabKind::Antigravity,
+            AgentKind::Vibe => PaneTabKind::Vibe,
         }
     }
 }

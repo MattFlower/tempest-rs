@@ -359,6 +359,7 @@ fn agent_kind_str(kind: PaneTabKind) -> Option<&'static str> {
         PaneTabKind::Codex => Some("codex"),
         PaneTabKind::Pi => Some("pi"),
         PaneTabKind::Antigravity => Some("antigravity"),
+        PaneTabKind::Vibe => Some("vibe"),
         _ => None,
     }
 }
@@ -369,6 +370,7 @@ fn agent_display_name(kind: PaneTabKind) -> &'static str {
         PaneTabKind::Codex => "Codex",
         PaneTabKind::Pi => "Pi",
         PaneTabKind::Antigravity => "Antigravity",
+        PaneTabKind::Vibe => "Mistral Vibe",
         _ => "Agent",
     }
 }
@@ -379,6 +381,7 @@ fn kind_from_str(kind: &str) -> Option<PaneTabKind> {
         "codex" => Some(PaneTabKind::Codex),
         "pi" => Some(PaneTabKind::Pi),
         "antigravity" => Some(PaneTabKind::Antigravity),
+        "vibe" => Some(PaneTabKind::Vibe),
         _ => None,
     }
 }
@@ -526,6 +529,14 @@ fn inspect_local_agent(
                 if let Some(path) = chosen
                     && let Ok(msgs) = tempest_history::antigravity::parse_file(&path)
                 {
+                    (last_user, last_assistant) = last_user_and_assistant(&msgs);
+                }
+            }
+            PaneTabKind::Vibe => {
+                let sessions = tempest_core::agents::vibe_home_dir().join("logs/session");
+                let unified = sessions.join("unified").join(sid);
+                if unified.is_dir() {
+                    let msgs = tempest_history::vibe::parse_session_path(&unified);
                     (last_user, last_assistant) = last_user_and_assistant(&msgs);
                 }
             }

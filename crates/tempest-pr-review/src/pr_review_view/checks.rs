@@ -1701,6 +1701,7 @@ impl PrReviewView {
                     ("checks-target-new-codex", "New Codex", PaneTabKind::Codex),
                     ("checks-target-new-pi", "New Pi", PaneTabKind::Pi),
                     ("checks-target-new-antigravity", "New Antigravity", PaneTabKind::Antigravity),
+                    ("checks-target-new-vibe", "New Mistral Vibe", PaneTabKind::Vibe),
                 ] {
                     let active =
                         !composer.target_exited && composer.target == CheckAgentTarget::New(kind);

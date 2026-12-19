@@ -744,6 +744,9 @@ pub struct AppConfig {
     /// Path to the Antigravity CLI (`agy`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_path: Option<String>,
+    /// Path to the Mistral Vibe CLI (`vibe`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe_path: Option<String>,
     pub claude_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_args: Option<Vec<String>>,
@@ -751,6 +754,8 @@ pub struct AppConfig {
     pub codex_args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe_args: Option<Vec<String>>,
     /// Names of environment variables passed to each agent at launch. The
     /// values live in the Keychain.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -761,6 +766,8 @@ pub struct AppConfig {
     pub codex_env_var_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_env_var_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe_env_var_names: Option<Vec<String>>,
     /// Terminal editor for "open in editor", e.g. `nvim`. Defaults to `nvim`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
@@ -872,14 +879,17 @@ impl Default for AppConfig {
             pi_path: None,
             codex_path: None,
             antigravity_path: None,
+            vibe_path: None,
             claude_args: vec!["--dangerously-skip-permissions".to_owned()],
             pi_args: None,
             codex_args: None,
             antigravity_args: None,
+            vibe_args: None,
             claude_env_var_names: None,
             pi_env_var_names: None,
             codex_env_var_names: None,
             antigravity_env_var_names: None,
+            vibe_env_var_names: None,
             editor: None,
             default_pane_kind: Some(PaneTabKind::Claude),
             monaco_vim_mode: None,
@@ -936,14 +946,17 @@ const KNOWN_KEYS: &[&str] = &[
     "piPath",
     "codexPath",
     "antigravityPath",
+    "vibePath",
     "claudeArgs",
     "piArgs",
     "codexArgs",
     "antigravityArgs",
+    "vibeArgs",
     "claudeEnvVarNames",
     "piEnvVarNames",
     "codexEnvVarNames",
     "antigravityEnvVarNames",
+    "vibeEnvVarNames",
     "editor",
     "defaultPaneKind",
     "monacoVimMode",
@@ -1176,13 +1189,16 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.pi_path = string(raw, "piPath");
     config.codex_path = string(raw, "codexPath");
     config.antigravity_path = string(raw, "antigravityPath");
+    config.vibe_path = string(raw, "vibePath");
     config.pi_args = string_array(raw, "piArgs");
     config.codex_args = string_array(raw, "codexArgs");
     config.antigravity_args = string_array(raw, "antigravityArgs");
+    config.vibe_args = string_array(raw, "vibeArgs");
     config.claude_env_var_names = string_array(raw, "claudeEnvVarNames");
     config.pi_env_var_names = string_array(raw, "piEnvVarNames");
     config.codex_env_var_names = string_array(raw, "codexEnvVarNames");
     config.antigravity_env_var_names = string_array(raw, "antigravityEnvVarNames");
+    config.vibe_env_var_names = string_array(raw, "vibeEnvVarNames");
     config.editor = string(raw, "editor");
 
     let pane_kind = raw

@@ -23,9 +23,11 @@ const ACTIVITY_BAR_WIDTH: f32 = 44.;
 pub(super) fn tab_icon(kind: PaneTabKind) -> IconName {
     match kind {
         PaneTabKind::Shell => IconName::SquareTerminal,
-        PaneTabKind::Claude | PaneTabKind::Pi | PaneTabKind::Codex | PaneTabKind::Antigravity => {
-            IconName::Bot
-        }
+        PaneTabKind::Claude
+        | PaneTabKind::Pi
+        | PaneTabKind::Codex
+        | PaneTabKind::Antigravity
+        | PaneTabKind::Vibe => IconName::Bot,
         PaneTabKind::Browser => IconName::Globe,
         PaneTabKind::HistoryViewer => IconName::MessagesSquare,
         PaneTabKind::MarkdownViewer => IconName::BookOpen,
@@ -38,7 +40,7 @@ pub(super) fn tab_icon(kind: PaneTabKind) -> IconName {
 
 /// What can be opened in a new tab or a new pane from the toolbar: the
 /// label, the kind, and whether it continues the last session.
-const NEW_ITEMS: [(&str, PaneTabKind, bool); 11] = [
+const NEW_ITEMS: [(&str, PaneTabKind, bool); 13] = [
     ("Terminal", PaneTabKind::Shell, false),
     ("Claude", PaneTabKind::Claude, false),
     ("Claude (Continue)", PaneTabKind::Claude, true),
@@ -48,6 +50,8 @@ const NEW_ITEMS: [(&str, PaneTabKind, bool); 11] = [
     ("Codex (Continue)", PaneTabKind::Codex, true),
     ("Antigravity", PaneTabKind::Antigravity, false),
     ("Antigravity (Continue)", PaneTabKind::Antigravity, true),
+    ("Mistral Vibe", PaneTabKind::Vibe, false),
+    ("Mistral Vibe (Continue)", PaneTabKind::Vibe, true),
     ("Browser", PaneTabKind::Browser, false),
     ("Chat History", PaneTabKind::HistoryViewer, false),
 ];

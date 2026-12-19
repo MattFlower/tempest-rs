@@ -1118,7 +1118,7 @@ impl Control {
                 403,
                 "not_an_agent",
                 format!(
-                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi, antigravity and vibe tabs can be controlled)"
                 ),
             )),
         }
@@ -1272,7 +1272,7 @@ impl Control {
                 403,
                 "not_an_agent",
                 format!(
-                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi, antigravity and vibe tabs can be controlled)"
                 ),
             )
         })
@@ -2435,6 +2435,7 @@ impl Control {
             AgentKind::Codex => launcher.codex(params),
             AgentKind::Pi => launcher.pi(params),
             AgentKind::Antigravity => launcher.antigravity(params),
+            AgentKind::Vibe => launcher.vibe(params),
         }
         .map_err(|error| {
             ControlError::new(
@@ -2490,6 +2491,7 @@ impl Control {
             AgentKind::Codex => launcher.codex(params),
             AgentKind::Pi => launcher.pi(params),
             AgentKind::Antigravity => launcher.antigravity(params),
+            AgentKind::Vibe => launcher.vibe(params),
         }
         .map_err(|error| {
             ControlError::new(
@@ -2827,7 +2829,7 @@ impl Control {
             return Err(ControlError::new(
                 400,
                 "invalid_agent",
-                "Unsupported agent. Expected one of: claude, codex, pi, antigravity",
+                "Unsupported agent. Expected one of: claude, codex, pi, antigravity, vibe",
             ));
         };
         if params.plan_mode && agent != AgentKind::Claude {

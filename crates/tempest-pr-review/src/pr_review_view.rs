@@ -4768,6 +4768,7 @@ impl PrReviewView {
                     ("review-ask-codex", "Ask Codex", PaneTabKind::Codex),
                     ("review-ask-pi", "Ask Pi", PaneTabKind::Pi),
                     ("review-ask-antigravity", "Ask Antigravity", PaneTabKind::Antigravity),
+                    ("review-ask-vibe", "Ask Mistral Vibe", PaneTabKind::Vibe),
                 ];
                 let pr = review_sessions::pr_key(&detail.owner, &detail.repo, detail.number);
                 let linked = self.review_sessions.kinds_for(&pr, &path);

@@ -25,6 +25,7 @@ use tempest_history::antigravity_store::AntigravityStore;
 use tempest_history::claude_store::ClaudeStore;
 use tempest_history::codex_store::CodexStore;
 use tempest_history::pi_store::PiStore;
+use tempest_history::vibe_store::VibeStore;
 
 use crate::diff_render::plain_unified_row;
 use crate::history_view::{ago, readable};
@@ -96,6 +97,10 @@ pub fn open_history(paths: &Paths) -> History {
             &home.join(".gemini/antigravity-cli"),
             paths.antigravity_history_cache_file(),
             &resolver,
+        )));
+        aggregator.register(Box::new(VibeStore::new(
+            tempest_core::agents::vibe_home_dir().join("logs/session"),
+            paths.vibe_history_cache_file(),
         )));
     };
     History(Arc::new(HistoryInner {

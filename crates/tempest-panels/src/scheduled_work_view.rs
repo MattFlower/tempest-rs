@@ -1722,7 +1722,7 @@ impl Render for ScheduledWorkView {
                     div()
                         .text_size(px(12.))
                         .text_color(theme::overlay())
-                        .child("Create a schedule to run Claude, Codex, Pi or Antigravity via launchd even when Tempest is closed."),
+                        .child("Create a schedule to run Claude, Codex, Pi, Antigravity or Mistral Vibe via launchd even when Tempest is closed."),
                 )
                 .child(
                     Button::new("scheduled-empty-new")

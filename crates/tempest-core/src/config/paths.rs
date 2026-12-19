@@ -132,6 +132,7 @@ paths! {
     pi_history_cache_file => "pi-history-cache.json";
     codex_history_cache_file => "codex-history-cache.json";
     antigravity_history_cache_file => "antigravity-history-cache.json";
+    vibe_history_cache_file => "vibe-history-cache.json";
     hook_socket => "hook.sock";
     webpage_previews_dir => "webpage-previews";
     /// Screenshots and full captures of what was picked in a browser pane.

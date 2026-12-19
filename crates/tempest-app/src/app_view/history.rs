@@ -180,6 +180,7 @@ impl AppView {
             ProviderId::Codex => (PaneTabKind::Codex, "Codex"),
             ProviderId::Pi => (PaneTabKind::Pi, "Pi"),
             ProviderId::Antigravity => (PaneTabKind::Antigravity, "Antigravity"),
+            ProviderId::Vibe => (PaneTabKind::Vibe, "Mistral Vibe"),
         };
         let mut tab = PaneTab::new(kind, label);
         tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
@@ -196,6 +197,7 @@ impl AppView {
             PaneTabKind::Codex => Some(AgentKind::Codex),
             PaneTabKind::Pi => Some(AgentKind::Pi),
             PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
+            PaneTabKind::Vibe => Some(AgentKind::Vibe),
             _ => None,
         };
         let (path, browser_urls, chosen_tab) = {

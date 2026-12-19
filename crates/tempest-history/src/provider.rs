@@ -11,6 +11,7 @@ pub enum ProviderId {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 /// Which sessions to list: every one, or those of one workspace.

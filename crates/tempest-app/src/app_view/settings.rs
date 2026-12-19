@@ -36,11 +36,12 @@ type Set<T> = fn(&mut AppConfig, T);
 
 /// What new worktrees can open with, as the settings file names them
 /// and as they are shown.
-const PANE_KINDS: [(PaneTabKind, &str, &str); 8] = [
+const PANE_KINDS: [(PaneTabKind, &str, &str); 9] = [
     (PaneTabKind::Claude, "claude", "Claude"),
     (PaneTabKind::Pi, "pi", "Pi"),
     (PaneTabKind::Codex, "codex", "Codex"),
     (PaneTabKind::Antigravity, "antigravity", "Antigravity"),
+    (PaneTabKind::Vibe, "vibe", "Mistral Vibe"),
     (PaneTabKind::Shell, "shell", "Shell"),
     (PaneTabKind::Browser, "browser", "Browser"),
     (PaneTabKind::HistoryViewer, "history", "Chat History"),
@@ -596,14 +597,15 @@ const SOUNDS: &[(&str, &str)] = &[
 ];
 
 /// The agents that can be given extra arguments, by their programs' names.
-const ARGUMENT_PROGRAMS: [&str; 4] = ["claude", "codex", "pi", "agy"];
+const ARGUMENT_PROGRAMS: [&str; 5] = ["claude", "codex", "pi", "agy", "vibe"];
 
 fn arguments_of(config: &AppConfig, program: &str) -> Vec<String> {
     match program {
         "claude" => config.claude_args.clone(),
         "codex" => config.codex_args.clone().unwrap_or_default(),
         "pi" => config.pi_args.clone().unwrap_or_default(),
-        _ => config.antigravity_args.clone().unwrap_or_default(),
+        "agy" => config.antigravity_args.clone().unwrap_or_default(),
+        _ => config.vibe_args.clone().unwrap_or_default(),
     }
 }
 
@@ -613,7 +615,8 @@ fn set_arguments(config: &mut AppConfig, program: &str, arguments: Vec<String>) 
         "claude" => config.claude_args = arguments,
         "codex" => config.codex_args = kept,
         "pi" => config.pi_args = kept,
-        _ => config.antigravity_args = kept,
+        "agy" => config.antigravity_args = kept,
+        _ => config.vibe_args = kept,
     }
 }
 
@@ -1412,7 +1415,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
             SettingGroup::new()
                 .title("Change Review")
                 .description(
-                    "Two independent reviewers check a worktree's change, and only what needs doing is reported. Invoke `/tempest:change-review` in Claude Code, Antigravity, or Pi (or write `tempest:change-review` in Codex) to run one from an agent session; `tempest review` runs one from a terminal whatever is chosen here.",
+                    "Two independent reviewers check a worktree's change, and only what needs doing is reported. Invoke `/tempest:change-review` in Claude Code, Antigravity, Pi, or Mistral Vibe (or write `tempest:change-review` in Codex) to run one from an agent session; `tempest review` runs one from a terminal whatever is chosen here.",
                 )
                 .item(
                     SettingItem::new(
@@ -1599,6 +1602,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                                 ("claude", "Claude"),
                                 ("codex", "Codex"),
                                 ("antigravity", "Antigravity"),
+                                ("vibe", "Mistral Vibe"),
                             ],
                             |config| {
                                 config
@@ -1616,6 +1620,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                                     "claude" => Some(ReviewAgentKind::Claude),
                                     "codex" => Some(ReviewAgentKind::Codex),
                                     "antigravity" => Some(ReviewAgentKind::Antigravity),
+                                    "vibe" => Some(ReviewAgentKind::Vibe),
                                     _ => None,
                                 };
                                 config.pr_triage = triage.normalized();
@@ -1718,7 +1723,8 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     "agy",
                     |c| shown(&c.antigravity_path),
                     |c, v| c.antigravity_path = kept(v),
-                )),
+                ))
+                .item(path("vibe", |c| shown(&c.vibe_path), |c, v| c.vibe_path = kept(v))),
         );
 
     vec![
@@ -2817,11 +2823,12 @@ pub(super) enum EnvAgent {
     Pi,
     Codex,
     Antigravity,
+    Vibe,
 }
 
 impl EnvAgent {
-    const ALL: [EnvAgent; 4] =
-        [EnvAgent::Claude, EnvAgent::Pi, EnvAgent::Codex, EnvAgent::Antigravity];
+    const ALL: [EnvAgent; 5] =
+        [EnvAgent::Claude, EnvAgent::Pi, EnvAgent::Codex, EnvAgent::Antigravity, EnvAgent::Vibe];
 
     fn title(self) -> &'static str {
         match self {
@@ -2829,6 +2836,7 @@ impl EnvAgent {
             EnvAgent::Pi => "Pi",
             EnvAgent::Codex => "Codex",
             EnvAgent::Antigravity => "Antigravity",
+            EnvAgent::Vibe => "Mistral Vibe",
         }
     }
 
@@ -2838,6 +2846,7 @@ impl EnvAgent {
             EnvAgent::Pi => &config.pi_env_var_names,
             EnvAgent::Codex => &config.codex_env_var_names,
             EnvAgent::Antigravity => &config.antigravity_env_var_names,
+            EnvAgent::Vibe => &config.vibe_env_var_names,
         }
     }
 
@@ -2847,6 +2856,7 @@ impl EnvAgent {
             EnvAgent::Pi => &mut config.pi_env_var_names,
             EnvAgent::Codex => &mut config.codex_env_var_names,
             EnvAgent::Antigravity => &mut config.antigravity_env_var_names,
+            EnvAgent::Vibe => &mut config.vibe_env_var_names,
         }
     }
 }

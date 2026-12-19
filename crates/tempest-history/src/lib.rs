@@ -20,6 +20,8 @@ pub mod pi_store;
 pub mod provider;
 pub mod ripgrep;
 pub mod stream;
+pub mod vibe;
+pub mod vibe_store;
 
 pub use message::{MessageKind, ParsedMessage, ToolCall};
 pub use provider::{

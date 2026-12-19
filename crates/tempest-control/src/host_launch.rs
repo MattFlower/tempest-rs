@@ -259,6 +259,7 @@ sys.exit(0)
         "antigravity" => (hosts::REMOTE_AGY_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "pi" => (hosts::REMOTE_FILE_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "codex" => (hosts::REMOTE_CODEX_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
+        "vibe" => (hosts::REMOTE_VIBE_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         _ => return Ok(false),
     };
     let mut argv = vec!["/bin/sh", "-c", script, "_"];
@@ -349,7 +350,8 @@ pub fn prepare_host_agent_launch_with(
         HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV, PI_EXTENSION,
         antigravity_args_override_settings, antigravity_hooks_json, claude_session_settings,
         codex_args_override_hooks, codex_hooks_toml, codex_mcp_server_toml, mcp_servers_json,
-        short_hash, terminal_context_env,
+        short_hash, terminal_context_env, vibe_hooks_toml, vibe_mcp_json, vibe_mcp_wrapper_script,
+        vibe_plugin_json,
     };
     use tempest_core::config::McpToolConfig;
     use tempest_core::host_helpers::{
@@ -362,6 +364,7 @@ pub fn prepare_host_agent_launch_with(
         "codex" => req.config.codex_args.as_deref().unwrap_or(&[]),
         "pi" => req.config.pi_args.as_deref().unwrap_or(&[]),
         "antigravity" => req.config.antigravity_args.as_deref().unwrap_or(&[]),
+        "vibe" => req.config.vibe_args.as_deref().unwrap_or(&[]),
         other => return Err(format!("Unsupported host agent kind: {other}")),
     };
 
@@ -405,6 +408,7 @@ pub fn prepare_host_agent_launch_with(
             "codex" => req.config.codex_env_var_names.as_deref(),
             "pi" => req.config.pi_env_var_names.as_deref(),
             "antigravity" => req.config.antigravity_env_var_names.as_deref(),
+            "vibe" => req.config.vibe_env_var_names.as_deref(),
             _ => None,
         };
         if let Some(names) = names {
@@ -668,6 +672,57 @@ pub fn prepare_host_agent_launch_with(
                         ) {
                             injection.pi_extension = Some(ext_path);
                             env.insert("TEMPEST_HOOK".to_owned(), hook_bin);
+                        }
+                    }
+                    "vibe" => {
+                        let manifest = vibe_plugin_json();
+                        let hooks_toml = vibe_hooks_toml(Path::new(&hook_bin));
+                        let (mcp_json, mcp_wrapper) = if mcp_enabled {
+                            (vibe_mcp_json(), vibe_mcp_wrapper_script(Path::new(&tempest_bin)))
+                        } else {
+                            (String::new(), String::new())
+                        };
+                        let fingerprint =
+                            format!("{manifest}\0{hooks_toml}\0{mcp_json}\0{mcp_wrapper}");
+                        let dir_name = format!("tempest-{}", &short_hash(&fingerprint)[..12]);
+                        match client.exec_argv(
+                            Some(req.machine),
+                            &[
+                                "/bin/sh",
+                                "-c",
+                                hosts::REMOTE_VIBE_INJECT_SCRIPT,
+                                "_",
+                                &runtime_dir,
+                                &dir_name,
+                                &manifest,
+                                &hooks_toml,
+                                &mcp_json,
+                                &mcp_wrapper,
+                            ],
+                            None,
+                            &BTreeMap::new(),
+                            None,
+                            FS_TIMEOUT,
+                        ) {
+                            Ok(out) if out.succeeded() => {
+                                let add_dir = out.text();
+                                if add_dir.starts_with('/') {
+                                    injection.vibe_add_dir = Some(add_dir);
+                                    hooks_active = true;
+                                    mcp_active = mcp_enabled;
+                                } else {
+                                    hooks_disabled_reason = Some(format!(
+                                        "Unexpected Mistral Vibe plugin directory returned by {}",
+                                        req.machine
+                                    ));
+                                }
+                            }
+                            _ => {
+                                hooks_disabled_reason = Some(format!(
+                                    "Failed to write Mistral Vibe plugin directory on {}",
+                                    req.machine
+                                ));
+                            }
                         }
                     }
                     _ => {}

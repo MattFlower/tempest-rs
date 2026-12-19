@@ -154,7 +154,7 @@ impl AppCore {
             .hosted
             .values()
             .filter(|h| {
-                matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
+                matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe")
                     && tempest_core::fan_out::counts_toward_agent_cap(h.state.as_deref())
             })
             .count();
@@ -192,7 +192,7 @@ impl AppCore {
         let hosted_live = self.hosted.values().any(|h| {
             (on_host || !h.address.contains('/'))
                 && h.worktree == worktree_path
-                && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
+                && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe")
         });
         if hosted_live {
             return true;
@@ -274,7 +274,7 @@ impl AppCore {
         let hosted = agent_id.and_then(|id| self.hosted.get(id)).or_else(|| {
             self.hosted.values().find(|h| {
                 h.worktree == worktree_path
-                    && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
+                    && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe")
             })
         });
         let Some(hosted) = hosted else {
@@ -511,7 +511,8 @@ impl AppView {
             0 => AgentKind::Claude,
             1 => AgentKind::Codex,
             2 => AgentKind::Antigravity,
-            3 => AgentKind::Pi,
+            3 => AgentKind::Vibe,
+            4 => AgentKind::Pi,
             _ => AgentKind::Claude,
         };
         let row = FanOutContestantRow {

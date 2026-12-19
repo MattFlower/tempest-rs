@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempest_hook::{
-    SnapshotLookup, carries_details, is_foreign_antigravity_conversation, labels_for, osc_7501,
-    payload_is_explicit_subagent, payload_session_id, report_for_event, terminal_snapshot_from_rpc,
+    SnapshotLookup, carries_details, is_foreign_antigravity_conversation, is_vibe_subagent,
+    labels_for, osc_7501, payload_is_explicit_subagent, payload_session_id, report_for_event,
+    terminal_snapshot_from_rpc,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -82,6 +83,10 @@ fn run() -> Option<()> {
     let mut input = String::new();
     let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut input);
     let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+
+    if is_vibe_subagent(&agent, &payload) {
+        return Some(());
+    }
 
     if agent == "antigravity" {
         let lookup =

@@ -196,6 +196,7 @@ fn agent_kind_id(kind: PaneTabKind) -> Option<&'static str> {
         PaneTabKind::Codex => Some("codex"),
         PaneTabKind::Pi => Some("pi"),
         PaneTabKind::Antigravity => Some("antigravity"),
+        PaneTabKind::Vibe => Some("vibe"),
         _ => None,
     }
 }
@@ -704,6 +705,7 @@ impl AppView {
             PaneTabKind::Codex => Some(AgentKind::Codex),
             PaneTabKind::Pi => Some(AgentKind::Pi),
             PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
+            PaneTabKind::Vibe => Some(AgentKind::Vibe),
             _ => None,
         };
         let core = self.core.read(cx);

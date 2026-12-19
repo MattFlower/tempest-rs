@@ -407,7 +407,7 @@ pub struct DefaultPaneOption {
     pub tab_label: &'static str,
 }
 
-pub const DEFAULT_PANE_OPTIONS: [DefaultPaneOption; 9] = {
+pub const DEFAULT_PANE_OPTIONS: [DefaultPaneOption; 10] = {
     const fn option(
         kind: PaneTabKind,
         label: &'static str,
@@ -425,6 +425,12 @@ pub const DEFAULT_PANE_OPTIONS: [DefaultPaneOption; 9] = {
             "Antigravity",
             "Start Antigravity (agy) in the worktree.",
             "Antigravity",
+        ),
+        option(
+            PaneTabKind::Vibe,
+            "Mistral Vibe",
+            "Start Mistral Vibe (vibe) in the worktree.",
+            "Mistral Vibe",
         ),
         option(PaneTabKind::Shell, "Terminal", "Start a regular shell terminal.", "Shell"),
         option(PaneTabKind::Browser, "Browser", "Open a browser pane.", "Browser"),

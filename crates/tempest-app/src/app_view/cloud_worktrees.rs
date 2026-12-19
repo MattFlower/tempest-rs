@@ -50,6 +50,7 @@ const NEEDS_FILES: &[&str] = &[
     "new-antigravity",
     "new-codex",
     "new-pi",
+    "new-vibe",
     "new-shell",
     "open-plan",
     "open-with-monaco",

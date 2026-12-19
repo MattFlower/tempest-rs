@@ -61,6 +61,7 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
         Some("codex") => PaneTabKind::Codex,
         Some("pi") => PaneTabKind::Pi,
         Some("antigravity") => PaneTabKind::Antigravity,
+        Some("vibe") => PaneTabKind::Vibe,
         _ => PaneTabKind::Shell,
     };
     let mut tab = default_worktree_tab(Some(kind));
@@ -179,6 +180,7 @@ fn tab_matches_agent_kind(tab_kind: PaneTabKind, kind: &str) -> bool {
             | (PaneTabKind::Codex, "codex")
             | (PaneTabKind::Pi, "pi")
             | (PaneTabKind::Antigravity, "antigravity")
+            | (PaneTabKind::Vibe, "vibe")
     )
 }
 
@@ -1637,6 +1639,7 @@ impl AppCore {
             PaneTabKind::Codex => "codex",
             PaneTabKind::Pi => "pi",
             PaneTabKind::Antigravity => "antigravity",
+            PaneTabKind::Vibe => "vibe",
             // A file in the user's terminal editor.
             PaneTabKind::Editor => {
                 let path = tab.editor_file_path.as_deref()?;
@@ -2319,7 +2322,7 @@ impl AppView {
                     let is_agent = |terminal: &HcTerminal| {
                         matches!(
                             terminal.labels.get(LABEL_KIND).map(String::as_str),
-                            Some("claude" | "codex" | "pi" | "antigravity")
+                            Some("claude" | "codex" | "pi" | "antigravity" | "vibe")
                         )
                     };
                     let agents = hosted
@@ -2494,6 +2497,7 @@ fn build_command(
         PaneTabKind::Codex => launcher.codex(params),
         PaneTabKind::Pi => launcher.pi(params),
         PaneTabKind::Antigravity => launcher.antigravity(params),
+        PaneTabKind::Vibe => launcher.vibe(params),
         other => return Err(format!("{other:?} tabs do not run a program.")),
     }
     .map_err(|error| error.to_string())

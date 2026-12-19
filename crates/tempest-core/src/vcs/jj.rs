@@ -574,6 +574,30 @@ impl VcsProvider for JjProvider {
             .collect())
     }
 
+    fn all_worktree_paths(&self, worktree_root: &Path) -> Result<Vec<PathBuf>, VcsError> {
+        let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
+        Ok(output
+            .lines()
+            .map(parse_workspace_name)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                let path = if name == "default" {
+                    self.repo_path.clone()
+                } else {
+                    worktree_root.join(&name)
+                };
+                (name, path)
+            })
+            // Include existing workspaces belonging to this repository plus
+            // missing/offline paths under this repo's worktree root, while
+            // skipping existing directories belonging to something else.
+            .filter(|(name, path)| {
+                name == "default" || !path.exists() || self.is_own_workspace(path)
+            })
+            .map(|(_, path)| path)
+            .collect())
+    }
+
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
         // Nothing is deleted that is not this repository's workspace.
         if path.exists() && !self.is_own_workspace(path) {

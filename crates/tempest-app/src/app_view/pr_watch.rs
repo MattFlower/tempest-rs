@@ -6239,4 +6239,83 @@ esac
                 && w.defaults_opted_out
         });
     }
+
+    #[gpui_kit::test]
+    fn remove_repository_unbinds_watches_for_offline_linked_worktree(cx: &mut TestAppContext) {
+        use super::WatchStore;
+        use crate::app_view::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let offline_dir = scratch.repo.parent().unwrap().join("offline-linked");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "offline-linked", &offline_dir.to_string_lossy()],
+        );
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "linked worktree is listed while online", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 2)
+        });
+        let offline_wt = core.read_with(cx, |core, _| {
+            core.worktrees[&repo.id]
+                .iter()
+                .find(|w| w.name == "offline-linked")
+                .expect("offline-linked worktree")
+                .path
+                .clone()
+        });
+
+        let pr_url = "https://github.com/o/r/pull/67";
+        core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.merge_when_ready = true;
+            watch.worktree_path = Some(offline_wt.clone());
+            watch.agent_id = Some("agent-offline-67".into());
+            core.fix_trouble(
+                pr_url,
+                "Auto-fix for o/r#67 could not reach its agent".into(),
+                Some(offline_wt.clone()),
+                Some("agent-offline-67".into()),
+                cx,
+            );
+        });
+
+        // Simulate the linked worktree's volume going offline before the repo
+        // is removed, so neither `core.worktrees` nor `manager.worktrees` lists it.
+        std::fs::remove_dir_all(&offline_wt).unwrap();
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
+        eventually(cx, "offline worktree drops from active list", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].len() == 1)
+        });
+
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+
+        eventually(cx, "repository removed and offline watch unbound", |cx| {
+            if !core.read_with(cx, |core, _| core.repos.is_empty()) {
+                return false;
+            }
+            let saved = WatchStore::load(scratch.config.join("pr-watch.json"));
+            let w = saved.get(pr_url);
+            !w.auto_fix
+                && !w.auto_archive
+                && w.merge_when_ready
+                && w.worktree_path.is_none()
+                && w.agent_id.is_none()
+                && w.defaults_opted_out
+        });
+
+        core.read_with(cx, |core, _| {
+            assert!(!core.pr_work.fix_trouble.contains_key(pr_url));
+            assert!(core.notice.is_none());
+        });
+    }
 }

@@ -822,6 +822,29 @@ impl WorktreeManager {
         self.entry(repo_id).map(|entry| entry.worktrees.clone()).unwrap_or_default()
     }
 
+    /// All worktree paths associated with `repo_id`, including cached entries
+    /// and any worktrees still registered in VCS metadata whose directories are
+    /// currently offline or missing on disk.
+    pub fn all_repo_worktree_paths(&self, repo_id: &str) -> Vec<String> {
+        let Some(entry) = self.entry(repo_id) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<String> = entry.worktrees.iter().map(|w| w.path.clone()).collect();
+        if !paths.contains(&entry.repo.path) {
+            paths.push(entry.repo.path.clone());
+        }
+        let root = self.worktree_root(&entry.repo.path);
+        if let Ok(vcs_paths) = entry.provider.all_worktree_paths(&root) {
+            for path in vcs_paths {
+                let path = path.to_string_lossy().into_owned();
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
     pub fn all_worktrees(&self) -> Vec<Worktree> {
         self.repos.iter().flat_map(|entry| entry.worktrees.iter().cloned()).collect()
     }
@@ -3247,5 +3270,30 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(std::fs::read_to_string(fixture.paths.pr_checkouts_file()).unwrap(), "{corrupt");
+    }
+
+    #[test]
+    fn all_repo_worktree_paths_includes_offline_git_worktrees() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let created = manager.create_worktree(&repo.id, "offline-wt", None, false).unwrap();
+        let offline_path = created.worktree.path.clone();
+
+        // Simulate an unmounted/offline volume where the linked worktree
+        // directory disappears without running `git worktree prune`.
+        std::fs::remove_dir_all(&offline_path).unwrap();
+        let listed = manager.refresh_worktrees(&repo.id);
+        assert!(
+            !listed.iter().any(|wt| wt.path == offline_path),
+            "missing worktree should be omitted from active worktree list"
+        );
+
+        let all_paths = manager.all_repo_worktree_paths(&repo.id);
+        assert!(
+            all_paths.contains(&offline_path),
+            "all_repo_worktree_paths should still include offline linked worktree: {all_paths:?}"
+        );
     }
 }

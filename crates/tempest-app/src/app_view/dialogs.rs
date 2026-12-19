@@ -5645,20 +5645,20 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let mut manager = manager.lock();
-                    let manager_worktrees = manager.worktrees(&id);
-                    manager.remove_repo(&id).map(|()| (manager.repos(), manager_worktrees))
+                    let manager_worktree_paths = manager.all_repo_worktree_paths(&id);
+                    manager.remove_repo(&id).map(|()| (manager.repos(), manager_worktree_paths))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match removed {
-                    Ok((repos, manager_worktrees)) => {
+                    Ok((repos, manager_worktree_paths)) => {
                         let gone_paths: Vec<String> = this.core.update(cx, |core, cx| {
                             let gone = core.worktrees.remove(&repo.id).unwrap_or_default();
                             let mut paths: Vec<String> =
                                 gone.iter().map(|w| w.path.clone()).collect();
-                            for worktree in manager_worktrees {
-                                if !paths.contains(&worktree.path) {
-                                    paths.push(worktree.path);
+                            for path in manager_worktree_paths {
+                                if !paths.contains(&path) {
+                                    paths.push(path);
                                 }
                             }
                             for path in core.forget_repo_cloud_worktrees(&repo.path, cx) {

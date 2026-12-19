@@ -1,0 +1,3 @@
+### Fixed
+
+- **Stale PR Auto-fix notices after a pull request closes or merges.** Previously, if an Auto-fix message was already being sent when a pull request closed or merged and that send later failed (for example because the agent had stopped), Tempest could restore an actionable Auto-fix error notice even after clearing it and removing the pull request from **Settings → Agents → Watched pull requests**. Late delivery errors from sends started before a pull request closes, merges, or finishes are now ignored so notices are not restored, while checks that already reached the agent still keep their sent status in PR Review.

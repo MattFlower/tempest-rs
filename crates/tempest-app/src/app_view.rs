@@ -2938,40 +2938,49 @@ impl AppView {
     }
 
     fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (notice, action) = if let Some(local) = self.notice.clone() {
-            (local, None)
+        let (is_local, notice, action) = if let Some(local) = self.notice.clone() {
+            (true, local, None)
         } else {
             let core = self.core.read(cx);
             let notice = core.notice.clone()?;
             let action = core.active_notice_action().cloned();
-            (notice, action)
+            (false, notice, action)
         };
         let Some(action) = action else {
-            return Some(
-                div()
-                    .id("notice")
-                    .absolute()
-                    .bottom_4()
-                    .right_4()
-                    .max_w(px(480.))
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::red())
-                    .bg(theme::surface0())
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notice = None;
-                        this.core.update(cx, |core, cx| {
-                            core.clear_notice();
+            let shown = notice.clone();
+            let el = div()
+                .id("notice")
+                .absolute()
+                .bottom_4()
+                .right_4()
+                .max_w(px(480.))
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme::red())
+                .bg(theme::surface0())
+                .text_size(px(12.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_local {
+                        if this.notice.as_deref() == Some(shown.as_str()) {
+                            this.notice = None;
                             cx.notify();
+                        }
+                    } else {
+                        this.core.update(cx, |core, cx| {
+                            if core.active_notice_action().is_none()
+                                && core.clear_notice_matching(&shown)
+                            {
+                                cx.notify();
+                            }
                         });
-                        cx.notify();
-                    }))
-                    .child(notice)
-                    .into_any_element(),
-            );
+                    }
+                }))
+                .child(notice);
+            #[cfg(test)]
+            let el = el.debug_selector(|| "notice".into());
+            return Some(el.into_any_element());
         };
         match action {
             core::NoticeActionKind::PrAutoFix { url, worktree_path, agent_id } => {
@@ -2981,16 +2990,17 @@ impl AppView {
                 let mut actions = div().flex().items_center().justify_end().gap_2();
                 if let Some(wt) = go_worktree {
                     let agent = agent_id.clone();
+                    let shown = notice.clone();
                     let btn = div().child(
                         Button::new("notice-autofix-go-worktree")
                             .outline()
                             .xsmall()
                             .label("Go to Worktree")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.notice = None;
                                 this.core.update(cx, |core, cx| {
-                                    core.clear_notice();
-                                    cx.notify();
+                                    if core.clear_notice_matching(&shown) {
+                                        cx.notify();
+                                    }
                                 });
                                 this.focus_pr_watch_target(&wt, agent.as_deref(), window, cx);
                                 cx.notify();
@@ -3002,16 +3012,17 @@ impl AppView {
                 }
                 if can_view_pr {
                     let view_url = url.clone();
+                    let shown = notice.clone();
                     let btn = div().child(
                         Button::new("notice-autofix-view-pr")
                             .outline()
                             .xsmall()
                             .label("View PR")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.notice = None;
                                 this.core.update(cx, |core, cx| {
-                                    core.clear_notice();
-                                    cx.notify();
+                                    if core.clear_notice_matching(&shown) {
+                                        cx.notify();
+                                    }
                                 });
                                 this.view_pr_changes(&view_url, window, cx);
                                 cx.notify();
@@ -3028,7 +3039,6 @@ impl AppView {
                         .xsmall()
                         .label("Turn off Auto-fix")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.notice = None;
                             this.core.update(cx, |core, cx| {
                                 core.disable_pr_auto_fix(&turn_off_url, cx);
                             });
@@ -3039,17 +3049,18 @@ impl AppView {
                 let turn_off = turn_off.debug_selector(|| "notice-autofix-turn-off".into());
                 actions = actions.child(turn_off);
 
+                let dismiss_shown = notice.clone();
                 let dismiss = div().flex_none().child(
                     Button::new("notice-dismiss")
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
                         .tooltip("Dismiss")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.core.update(cx, |core, cx| {
-                                core.clear_notice();
-                                cx.notify();
+                                if core.clear_notice_matching(&dismiss_shown) {
+                                    cx.notify();
+                                }
                             });
                             cx.notify();
                         })),

@@ -5949,4 +5949,149 @@ esac
             assert!(!core.pr_watch.get(suffixed).is_active());
         });
     }
+
+    #[gpui_kit::test]
+    fn dismissing_local_notice_preserves_other_windows_auto_fix_and_core_notices(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use std::sync::Arc;
+
+        let (scratch, view1, cx1) = app_on_repo(cx);
+        let core = view1.read_with(cx1, |app, _| app.core.clone());
+        eventually(cx1, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let worktree = scratch.worktree.clone();
+        let pr_url = "https://github.com/o/r/pull/91";
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+
+        // Open a second window sharing the same AppCore.
+        view1.update_in(cx1, |app, window, cx| app.run_command("window.new", window, cx));
+        eventually(cx1, "second window opens", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        let (handle1, handle2) =
+            core.read_with(cx1, |core, _| (core.windows[0].handle, core.windows[1].handle));
+
+        // Window 1 has its own local notice when a process-wide Auto-fix error arrives.
+        view1.update(cx1, |app, cx| {
+            app.notice = Some("Local warning in window 1".into());
+            cx.notify();
+        });
+        core.update(cx1, |core, cx| {
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            let watch = core.pr_watch.entry(pr_url);
+            watch.auto_fix = true;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = None;
+            core.act_on_pr(pr_url, &conflicting_pr(91), None, cx);
+        });
+        cx1.run_until_parked();
+
+        // Window 1 renders only its local notice (no Auto-fix controls).
+        assert!(cx1.debug_bounds("notice").is_some());
+        assert!(cx1.debug_bounds("notice-autofix-turn-off").is_none());
+        assert!(cx1.debug_bounds("notice-dismiss").is_none());
+
+        // Window 2 renders the process-wide Auto-fix notice with its controls.
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            cx2.run_until_parked();
+            assert!(cx2.debug_bounds("notice").is_none());
+            assert!(cx2.debug_bounds("notice-autofix-go-worktree").is_some());
+            assert!(cx2.debug_bounds("notice-autofix-view-pr").is_some());
+            assert!(cx2.debug_bounds("notice-autofix-turn-off").is_some());
+            assert!(cx2.debug_bounds("notice-dismiss").is_some());
+        }
+
+        // Clicking Window 1's local notice dismisses only Window 1's local notice;
+        // the process-wide Auto-fix notice stays intact and is now revealed in Window 1.
+        {
+            let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
+            cx1.run_until_parked();
+            let local_notice = cx1.debug_bounds("notice").expect("local notice in window 1");
+            cx1.simulate_click(local_notice.center(), Modifiers::default());
+            cx1.run_until_parked();
+
+            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone()), None);
+            core.read_with(&cx1, |core, _| {
+                assert!(
+                    core.notice.as_deref().is_some_and(|n| n.contains("o/r#91")),
+                    "expected Auto-fix notice to remain on core, got {:?}",
+                    core.notice
+                );
+                assert!(core.active_notice_action().is_some());
+                assert!(core.pr_work.fix_trouble.contains_key(pr_url));
+            });
+            assert!(cx1.debug_bounds("notice-autofix-go-worktree").is_some());
+            assert!(cx1.debug_bounds("notice-autofix-turn-off").is_some());
+            assert!(cx1.debug_bounds("notice-dismiss").is_some());
+        }
+
+        // Window 2 still shows the Auto-fix notice with its controls.
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            cx2.run_until_parked();
+            assert!(cx2.debug_bounds("notice-autofix-go-worktree").is_some());
+            assert!(cx2.debug_bounds("notice-autofix-turn-off").is_some());
+            assert!(cx2.debug_bounds("notice-dismiss").is_some());
+        }
+
+        // Conversely, dismissing the Auto-fix notice in Window 2 leaves Window 1's
+        // local notice intact.
+        {
+            let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
+            view1.update(&mut cx1, |app, cx| {
+                app.notice = Some("Another local notice".into());
+                cx.notify();
+            });
+            cx1.run_until_parked();
+        }
+        {
+            let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+            cx2.run_until_parked();
+            let dismiss = cx2.debug_bounds("notice-dismiss").expect("dismiss in window 2");
+            cx2.simulate_click(dismiss.center(), Modifiers::default());
+            cx2.run_until_parked();
+            core.read_with(&cx2, |core, _| {
+                assert!(core.notice.is_none());
+                assert!(core.notice_action.is_none());
+            });
+            assert!(cx2.debug_bounds("notice-dismiss").is_none());
+        }
+        {
+            let mut cx1 = gpui_kit::VisualTestContext::from_window(handle1, cx);
+            cx1.run_until_parked();
+            assert_eq!(
+                view1.read_with(&cx1, |app, _| app.notice.clone()).as_deref(),
+                Some("Another local notice")
+            );
+            assert!(cx1.debug_bounds("notice").is_some());
+
+            // Plain process-wide notice behind a local notice: first click clears only
+            // the local notice and reveals the shared one; second click clears the shared one.
+            core.update(&mut cx1, |core, cx| {
+                core.show_notice("Shared plain notice".into(), cx);
+            });
+            cx1.run_until_parked();
+
+            let local_notice = cx1.debug_bounds("notice").expect("local notice");
+            cx1.simulate_click(local_notice.center(), Modifiers::default());
+            cx1.run_until_parked();
+            assert_eq!(view1.read_with(&cx1, |app, _| app.notice.clone()), None);
+            assert_eq!(
+                core.read_with(&cx1, |core, _| core.notice.clone()).as_deref(),
+                Some("Shared plain notice")
+            );
+
+            let shared_notice = cx1.debug_bounds("notice").expect("revealed shared notice");
+            cx1.simulate_click(shared_notice.center(), Modifiers::default());
+            cx1.run_until_parked();
+            assert_eq!(core.read_with(&cx1, |core, _| core.notice.clone()), None);
+            assert!(cx1.debug_bounds("notice").is_none());
+        }
+    }
 }

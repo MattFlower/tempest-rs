@@ -1935,6 +1935,16 @@ impl AppCore {
         self.notice_action = None;
     }
 
+    /// Dismiss the current process-wide notice if its text still matches `message`.
+    pub(super) fn clear_notice_matching(&mut self, message: &str) -> bool {
+        if self.notice.as_deref() == Some(message) {
+            self.clear_notice();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Dismiss the current process-wide notice if it is an Auto-fix trouble
     /// notice for `url`.
     pub(super) fn clear_pr_auto_fix_notice(&mut self, url: &str) {

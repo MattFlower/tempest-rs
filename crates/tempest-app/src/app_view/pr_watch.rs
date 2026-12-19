@@ -149,8 +149,9 @@ fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
 #[derive(Default)]
 pub(super) struct PrWork {
     /// Current auto-fix activation id per pull request, bumped whenever
-    /// auto-fix is turned on/off or dismissed so an in-flight delivery from
-    /// an earlier activation cannot block or record on the current one.
+    /// auto-fix is turned on/off, dismissed, or finished/closed so an
+    /// in-flight delivery from an earlier activation cannot block, record on,
+    /// or post trouble after the pull request is no longer active.
     fix_generation: HashMap<String, u64>,
     next_fix_generation: u64,
     /// Pull requests with a tell currently in flight, mapped to the
@@ -2573,6 +2574,7 @@ impl AppCore {
             self.save_pr_watch(cx);
         }
         if watch.finished || matches!(detail.state, DetailState::Merged | DetailState::Closed) {
+            self.pr_work.bump_fix_generation(url);
             self.pr_work.fix_trouble.remove(url);
             self.clear_pr_auto_fix_notice(url);
         }
@@ -2760,8 +2762,11 @@ impl AppCore {
                 // Record delivered receipts BEFORE releasing `pr_checks_sending`
                 // so a concurrent manual send cannot slip in between release and
                 // persistence.
-                let active =
-                    this.pr_work.finish_tell(&url, generation) && this.pr_watch.get(&url).auto_fix;
+                let watch = this.pr_watch.get(&url);
+                let active = this.pr_work.finish_tell(&url, generation)
+                    && watch.auto_fix
+                    && !watch.finished
+                    && !this.pr_is_done(&url);
                 if active && !delivered.is_empty() {
                     let watch = this.pr_watch.entry(&url);
                     for delivery in &delivered {
@@ -2908,6 +2913,7 @@ impl AppCore {
     /// Nothing more is to be done for a pull request.
     fn finish_pr(&mut self, url: &str, cx: &mut Context<Self>) {
         self.pr_watch.entry(url).finish();
+        self.pr_work.bump_fix_generation(url);
         self.pr_work.archive_put_off.remove(url);
         self.pr_work.fix_trouble.remove(url);
         self.clear_pr_auto_fix_notice(url);
@@ -5948,5 +5954,262 @@ esac
             assert!(core.pr_watch.get(canonical).merge_when_ready);
             assert!(!core.pr_watch.get(suffixed).is_active());
         });
+    }
+
+    struct OutcomeAgentPost {
+        calls: std::sync::atomic::AtomicUsize,
+        result: Result<(), String>,
+    }
+
+    impl crate::app_view::browser::AgentPost for OutcomeAgentPost {
+        fn post(
+            &self,
+            _agent_id: &str,
+            _label: &str,
+            _message: &str,
+            _submit: bool,
+        ) -> Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.result.clone()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn late_autofix_delivery_after_pr_closes_does_not_restore_notice_or_receipts(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let failing_pr = |number: u64| {
+            let url = format!("https://github.com/o/r/pull/{number}");
+            review::parse_detail(
+                &serde_json::json!({
+                    "number": number,
+                    "title": format!("PR #{number}"),
+                    "state": "OPEN",
+                    "author": { "login": "me" },
+                    "createdAt": "2026-12-07T10:05:00Z",
+                    "url": url,
+                    "headRefOid": format!("{number:040x}"),
+                    "headRefName": format!("feat-{number}"),
+                    "baseRefName": "main",
+                    "mergeable": "MERGEABLE",
+                    "statusCheckRollup": [{
+                        "__typename": "CheckRun",
+                        "name": "build",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": format!("https://github.com/o/r/actions/runs/{number}/job/1")
+                    }]
+                })
+                .to_string(),
+                "o",
+                "r",
+            )
+            .unwrap()
+        };
+        let done_pr = |number: u64, state: &str| {
+            let url = format!("https://github.com/o/r/pull/{number}");
+            review::parse_detail(
+                &serde_json::json!({
+                    "number": number,
+                    "title": format!("PR #{number}"),
+                    "state": state,
+                    "author": { "login": "me" },
+                    "createdAt": "2026-12-07T10:05:00Z",
+                    "url": url,
+                    "headRefOid": format!("{number:040x}"),
+                    "headRefName": format!("feat-{number}"),
+                    "baseRefName": "main",
+                })
+                .to_string(),
+                "o",
+                "r",
+            )
+            .unwrap()
+        };
+
+        let worktree = scratch.worktree.clone();
+
+        // 1. Auto-archive off: PR closes while an Auto-fix send is in flight, then the
+        //    send fails. Even though `Watch::finish()` leaves `auto_fix == true`, the late
+        //    callback must not restore `fix_trouble` or an actionable Auto-fix notice.
+        let pr42 = "https://github.com/o/r/pull/42";
+        let fail_post = Arc::new(OutcomeAgentPost {
+            calls: AtomicUsize::new(0),
+            result: Err("agent is not running".into()),
+        });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(fail_post.clone());
+            core.pr_viewer = Some("me".into());
+            let watch = core.pr_watch.entry(pr42);
+            watch.auto_fix = true;
+            watch.auto_archive = false;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = Some("agent-42".into());
+            core.fix_trouble(
+                pr42,
+                "Auto-fix for o/r#42 is waiting because its agent is paused at a prompt.".into(),
+                Some(worktree.clone()),
+                Some("agent-42".into()),
+                cx,
+            );
+            core.act_on_pr(pr42, &failing_pr(42), None, cx);
+            assert!(core.pr_work.telling.contains_key(pr42));
+            assert!(!core.pr_checks_sending.is_empty());
+
+            // Poll observes PR #42 closed before the in-flight send finishes.
+            core.act_on_pr(pr42, &done_pr(42, "CLOSED"), None, cx);
+            assert!(core.pr_watch.get(pr42).finished);
+            assert!(core.pr_watch.get(pr42).auto_fix);
+            assert!(core.notice.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr42));
+        });
+        eventually(cx, "late failed send for closed PR #42 finished", |cx| {
+            fail_post.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.notice.is_none(),
+                "late send error must not restore a notice after PR #42 closed: {:?}",
+                core.notice
+            );
+            assert!(core.notice_action.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr42));
+            assert!(!core.pr_work.telling.contains_key(pr42));
+        });
+
+        // 2. Auto-archive on with archiving deferred (so `watch.finished` is still false):
+        //    a late send failure must not overwrite the archive notice or record fix_trouble.
+        let wt2 =
+            crate::app_view::test_support::add_second_worktree(&scratch, "feat-45", &view, cx);
+        let pr45 = "https://github.com/o/r/pull/45";
+        let fail_post_45 = Arc::new(OutcomeAgentPost {
+            calls: AtomicUsize::new(0),
+            result: Err("agent is not running".into()),
+        });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(fail_post_45.clone());
+            core.hosted.insert(
+                "busy-agent-45".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t45".into(),
+                    worktree: wt2.clone(),
+                    kind: "claude".into(),
+                    pid: None,
+                    state: Some("working".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                    instance: None,
+                    created_ms: 1000,
+                    notify_on_complete: true,
+                },
+            );
+            let watch = core.pr_watch.entry(pr45);
+            watch.auto_fix = true;
+            watch.auto_archive = true;
+            watch.worktree_path = Some(wt2.clone());
+            watch.agent_id = Some("busy-agent-45".into());
+            core.act_on_pr(pr45, &failing_pr(45), None, cx);
+            assert!(!core.pr_checks_sending.is_empty());
+
+            // PR closes; auto-archive defers because the agent is busy, leaving `finished == false`.
+            core.act_on_pr(pr45, &done_pr(45, "CLOSED"), None, cx);
+            assert!(!core.pr_watch.get(pr45).finished);
+            assert!(
+                core.notice.as_deref().is_some_and(|n| n.contains("will be archived later")),
+                "expected deferred archive notice, got {:?}",
+                core.notice
+            );
+        });
+        eventually(cx, "late failed send for auto-archiving PR #45 finished", |cx| {
+            fail_post_45.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.notice.as_deref().is_some_and(|n| n.contains("will be archived later")),
+                "late send error must not overwrite archive notice: {:?}",
+                core.notice
+            );
+            assert!(core.notice_action.is_none());
+            assert!(!core.pr_work.fix_trouble.contains_key(pr45));
+        });
+
+        // 3. Auto-archive off, late Ok delivery after PR merges: must not record delivery
+        //    receipts back into the finished watch, while still releasing check send locks.
+        let pr46 = "https://github.com/o/r/pull/46";
+        let ok_post = Arc::new(OutcomeAgentPost { calls: AtomicUsize::new(0), result: Ok(()) });
+        core.update(cx, |core, cx| {
+            core.pick_post = Some(ok_post.clone());
+            core.notice = None;
+            core.notice_action = None;
+            let watch = core.pr_watch.entry(pr46);
+            watch.auto_fix = true;
+            watch.auto_archive = false;
+            watch.worktree_path = Some(worktree.clone());
+            watch.agent_id = Some("agent-46".into());
+            core.act_on_pr(pr46, &failing_pr(46), None, cx);
+            assert!(!core.pr_checks_sending.is_empty());
+
+            core.act_on_pr(pr46, &done_pr(46, "MERGED"), None, cx);
+            assert!(core.pr_watch.get(pr46).finished);
+        });
+        eventually(cx, "late succeeded send for merged PR #46 finished", |cx| {
+            ok_post.calls.load(Ordering::SeqCst) == 1
+                && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+        });
+        core.read_with(cx, |core, _| {
+            let watch = core.pr_watch.get(pr46);
+            assert!(watch.finished);
+            assert!(watch.reported_check_runs.is_empty());
+            assert!(watch.reported_failures.is_none());
+        });
+
+        // 4. Direct `finish_pr` or `watch.finish()` while a send is in flight also blocks
+        //    late error notices and still releases locks.
+        for (number, use_finish_pr) in [(47u64, true), (48u64, false)] {
+            let url = format!("https://github.com/o/r/pull/{number}");
+            let post = Arc::new(OutcomeAgentPost {
+                calls: AtomicUsize::new(0),
+                result: Err("agent is not running".into()),
+            });
+            core.update(cx, |core, cx| {
+                core.pick_post = Some(post.clone());
+                core.notice = None;
+                core.notice_action = None;
+                let watch = core.pr_watch.entry(&url);
+                watch.auto_fix = true;
+                watch.worktree_path = Some(worktree.clone());
+                watch.agent_id = Some(format!("agent-{number}"));
+                core.act_on_pr(&url, &failing_pr(number), None, cx);
+                assert!(!core.pr_checks_sending.is_empty());
+
+                if use_finish_pr {
+                    core.finish_pr(&url, cx);
+                } else {
+                    core.pr_watch.entry(&url).finish();
+                }
+            });
+            eventually(cx, "late failed send for finished PR completed", |cx| {
+                post.calls.load(Ordering::SeqCst) == 1
+                    && core.read_with(cx, |core, _| core.pr_checks_sending.is_empty())
+            });
+            core.read_with(cx, |core, _| {
+                assert!(core.notice.is_none());
+                assert!(core.notice_action.is_none());
+                assert!(!core.pr_work.fix_trouble.contains_key(&url));
+            });
+        }
     }
 }

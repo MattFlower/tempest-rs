@@ -654,7 +654,7 @@ impl AppView {
         }
         said.extend(started.created.warnings.iter().cloned());
         said.extend(started.prepare_error.clone());
-        self.notice = (!said.is_empty()).then(|| said.join("\n"));
+        self.notice.set_opt((!said.is_empty()).then(|| said.join("\n")));
         cx.notify();
     }
 
@@ -844,7 +844,7 @@ impl AppView {
         };
         let machine = folder.machine.clone();
         if !self.host_connected(&machine, cx) {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "{machine} is out of reach, so this worktree cannot be deleted there. Delete it once the host is connected."
             ));
             cx.notify();
@@ -926,12 +926,12 @@ impl AppView {
                 match removed {
                     Ok(None) => {}
                     Ok(Some(branch_error)) => {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "The worktree was deleted, but its branch was not:\n{branch_error}"
                         ));
                     }
                     Err(error) => {
-                        this.notice = Some(format!(
+                        this.notice.set(format!(
                             "The worktree could not be deleted on {machine}:\n{error}"
                         ));
                     }
@@ -973,7 +973,7 @@ impl AppView {
             .find(|known| known.name == machine)
             .is_some_and(|known| !known.is_connected());
         if open > 0 && out_of_reach {
-            self.notice = Some(format!(
+            self.notice.set(format!(
                 "{machine} is out of reach, so the terminals of this repository cannot be closed. Remove it once the host is connected."
             ));
             cx.notify();
@@ -1316,7 +1316,7 @@ mod tests {
         });
         view.read_with(cx, |app, cx| {
             assert_eq!(app.core.read(cx).host_folders.repos.len(), 1);
-            let said = app.notice.clone().unwrap_or_default();
+            let said = app.notice.clone_text().unwrap_or_default();
             assert!(said.contains("This Mac is busy (load 40.0 on 4 cores)"), "{said}");
             assert!(!said.contains("cloned"), "{said}");
         });

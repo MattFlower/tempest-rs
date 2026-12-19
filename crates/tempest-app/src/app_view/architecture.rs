@@ -69,12 +69,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(selected) = self.selected.clone() else {
-            self.notice = Some("Choose a worktree to see its architecture.".to_owned());
+            self.notice.set("Choose a worktree to see its architecture.".to_owned());
             cx.notify();
             return;
         };
         if !tempest_core::cloud_worktrees::is_local_path(&selected) {
-            self.notice = Some(
+            self.notice.set(
                 "Architecture works on worktrees on this Mac; run tempest arch on the host."
                     .to_owned(),
             );
@@ -233,7 +233,7 @@ impl AppView {
                         }
                         // Closed meanwhile: the screen cannot say how it went.
                         if this.architecture.as_ref() != Some(emitter) {
-                            this.notice = Some(match outcome {
+                            this.notice.set(match outcome {
                                 Ok(message) => message.clone(),
                                 Err(e) => format!("The Gardener survivor was left as it was: {e}"),
                             });
@@ -292,7 +292,7 @@ impl AppView {
                             )
                         });
                     }
-                    Err(e) => this.notice = Some(e),
+                    Err(e) => this.notice.set(e),
                 }
                 cx.notify();
             });

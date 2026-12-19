@@ -508,7 +508,7 @@ impl AppView {
         if self.selected_cloud().is_none() || !needs_files {
             return false;
         }
-        self.notice = Some(NO_FILES.to_owned());
+        self.notice.set(NO_FILES.to_owned());
         cx.notify();
         true
     }
@@ -530,7 +530,7 @@ impl AppView {
         if self.selected_cloud().is_none() || fits {
             return false;
         }
-        self.notice = Some(NO_FILES.to_owned());
+        self.notice.set(NO_FILES.to_owned());
         cx.notify();
         true
     }
@@ -724,7 +724,7 @@ impl AppView {
                             if ours {
                                 this.close_dialog(window, cx);
                             }
-                            this.notice = Some(format!(
+                            this.notice.set(format!(
                                 "The session {} was started, but cannot be shown as a worktree. It is under Claude Cloud Sessions.",
                                 session.id
                             ));
@@ -735,13 +735,13 @@ impl AppView {
                             this.select_worktree(&path, window, cx);
                         } else {
                             // The dialog was put away meanwhile.
-                            this.notice = Some(format!("Started the cloud session “{title}”."));
+                            this.notice.set(format!("Started the cloud session “{title}”."));
                             cx.notify();
                         }
                     }
                     Err(error) if ours => this.fail_dialog(error, cx),
                     Err(error) => {
-                        this.notice = Some(format!("Could not start the cloud session: {error}"));
+                        this.notice.set(format!("Could not start the cloud session: {error}"));
                         cx.notify();
                     }
                 }
@@ -775,7 +775,7 @@ impl AppView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(repo) = found else {
-                    this.notice = Some(
+                    this.notice.set(
                         "None of your repositories is the one this session works on. Add it to Tempest first."
                             .to_owned(),
                     );
@@ -787,8 +787,7 @@ impl AppView {
                 match path {
                     Some(path) => this.select_worktree(&path, window, cx),
                     None => {
-                        this.notice =
-                            Some("This session cannot be shown as a worktree.".to_owned());
+                        this.notice.set("This session cannot be shown as a worktree.".to_owned());
                         cx.notify();
                     }
                 }
@@ -867,7 +866,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if !self.core.read(cx).dirty_editors_for_worktree(path, cx).is_empty() {
-            self.notice = Some("Save or close the files open in it first.".to_owned());
+            self.notice.set("Save or close the files open in it first.".to_owned());
             return cx.notify();
         }
         self.core.update(cx, |core, cx| {
@@ -920,7 +919,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| match archived {
                 Ok(_) => this.remove_cloud_worktree(&path, window, cx),
                 Err(error) => {
-                    this.notice = Some(format!("Could not archive “{label}”: {error}"));
+                    this.notice.set(format!("Could not archive “{label}”: {error}"));
                     cx.notify();
                 }
             });
@@ -1422,7 +1421,7 @@ mod tests {
         // What needs its files is refused.
         for command in ["new-shell", "vcs-view", "palette.files", "run-script", "vcs.stage-hunk"] {
             view.update_in(cx, |app, window, cx| {
-                app.notice = None;
+                app.notice.clear();
                 app.run_command(command, window, cx);
                 assert_eq!(app.notice.as_deref(), Some(NO_FILES), "{command}");
                 assert_eq!(app.current_pane(cx).unwrap().tabs.len(), 1, "{command}");
@@ -1482,8 +1481,8 @@ mod tests {
         eventually(cx, "it says there is no such repository", |cx| {
             view.read_with(cx, |app, cx| {
                 app.notice
-                    .clone()
-                    .or_else(|| app.core.read(cx).notice.clone())
+                    .clone_text()
+                    .or_else(|| app.core.read(cx).notice.clone_text())
                     .is_some_and(|notice| notice.contains("None of your repositories"))
             })
         });

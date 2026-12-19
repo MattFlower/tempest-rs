@@ -995,7 +995,7 @@ impl AppView {
             core.diff_comments.pending_comments(&worktree).into_iter().cloned().collect()
         };
         if initial_pending.is_empty() {
-            self.notice = Some("No pending diff comments to send.".to_owned());
+            self.notice.set("No pending diff comments to send.".to_owned());
             cx.notify();
             return;
         }
@@ -1038,7 +1038,7 @@ impl AppView {
                             core.broadcast_vcs_sending(&worktree, false, Some(reason.clone()), cx);
                             core.broadcast_vcs_in_flight(&worktree, cx);
                         });
-                        this.notice = Some(reason);
+                        this.notice.set(reason);
                         cx.notify();
                         return;
                     }
@@ -1068,7 +1068,7 @@ impl AppView {
                         core.broadcast_vcs_sending(&worktree, false, None, cx);
                         core.broadcast_vcs_in_flight(&worktree, cx);
                     });
-                    this.notice = Some("No pending diff comments to send.".to_owned());
+                    this.notice.set("No pending diff comments to send.".to_owned());
                     cx.notify();
                     return;
                 };
@@ -1089,7 +1089,7 @@ impl AppView {
                                 core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
                                 core.broadcast_vcs_in_flight(&worktree, cx);
                             });
-                            this.notice = Some(err);
+                            this.notice.set(err);
                             cx.notify();
                             return;
                         }
@@ -1104,7 +1104,7 @@ impl AppView {
                                 core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
                                 core.broadcast_vcs_in_flight(&worktree, cx);
                             });
-                            this.notice = Some(err);
+                            this.notice.set(err);
                             cx.notify();
                             return;
                         };
@@ -1118,7 +1118,7 @@ impl AppView {
                                 core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
                                 core.broadcast_vcs_in_flight(&worktree, cx);
                             });
-                            this.notice = Some(err);
+                            this.notice.set(err);
                             cx.notify();
                             return;
                         };
@@ -1149,7 +1149,7 @@ impl AppView {
                                 core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
                                 core.broadcast_vcs_comments(&worktree, cx);
                             });
-                            this.notice = Some(err);
+                            this.notice.set(err);
                             cx.notify();
                         };
                         if agent.worktree.as_deref().is_some_and(|wt| wt != worktree) {
@@ -1170,7 +1170,7 @@ impl AppView {
                                 core.broadcast_vcs_sending(&worktree, false, None, cx);
                                 core.broadcast_vcs_in_flight(&worktree, cx);
                             });
-                            this.notice = Some(format!(
+                            this.notice.set(format!(
                                 "Terminals are not hosted by herdr-core here, so {count} diff {plural} were copied to the clipboard and kept pending."
                             ));
                             cx.notify();
@@ -1282,7 +1282,7 @@ impl AppView {
                                         }
                                         let sent_plural =
                                             if marked == 1 { "comment" } else { "comments" };
-                                        this.notice = Some(if marked < submitted.len() {
+                                        this.notice.set(if marked < submitted.len() {
                                             format!(
                                                 "Sent {marked} diff {sent_plural} to {label}; edited comments were kept pending."
                                             )
@@ -1302,7 +1302,7 @@ impl AppView {
                                             );
                                             core.broadcast_vcs_comments(&worktree, cx);
                                         });
-                                        this.notice = Some(why);
+                                        this.notice.set(why);
                                     }
                                 }
                                 cx.notify();
@@ -1373,7 +1373,7 @@ impl AppView {
             return;
         };
         if self.core.read(cx).diff_comments.pending_count(&path) == 0 {
-            self.notice = Some("No pending diff comments to send.".to_owned());
+            self.notice.set("No pending diff comments to send.".to_owned());
             cx.notify();
             return;
         }
@@ -1392,7 +1392,7 @@ impl AppView {
         };
         if let Some(result) = existing_view {
             if let Err(err) = result {
-                self.notice = Some(err.to_owned());
+                self.notice.set(err.to_owned());
                 cx.notify();
             }
             return;
@@ -1468,12 +1468,12 @@ mod tests {
     }
 
     fn active_notice(app: &AppView, cx: &gpui_kit::App) -> Option<String> {
-        app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+        app.notice.clone_text().or_else(|| app.core.read(cx).notice.clone_text())
     }
 
     fn clear_notice(app: &mut AppView, cx: &mut Context<AppView>) {
-        app.notice = None;
-        app.core.update(cx, |core, _| core.notice = None);
+        app.notice.clear();
+        app.core.update(cx, |core, _| core.notice.clear());
     }
 
     fn install_recorder(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Arc<Recorder> {

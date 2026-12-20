@@ -56,11 +56,13 @@ pub(super) struct Phone {
     port_edits: u64,
     /// The port as typed, until it is written.
     port_typed: Option<u16>,
-    /// The settings last chosen. Each write takes them from here, one at
-    /// a time, so that whichever write ends last has written the latest:
-    /// a switch turned off is not turned on again by an earlier write
-    /// that was slow.
-    settings_wanted: std::sync::Arc<std::sync::Mutex<Option<Settings>>>,
+    /// The settings last chosen, and whose turn it is to write them. Each
+    /// write takes its turn and then what is wanted by then, so that
+    /// whichever write ends last has written the latest: a switch turned
+    /// off is not turned on again by an earlier write that was slow. The
+    /// main thread only ever takes the first lock, which is never held
+    /// across a write.
+    settings_wanted: std::sync::Arc<(std::sync::Mutex<Option<Settings>>, std::sync::Mutex<()>)>,
 }
 
 /// A pairing code and its QR code.
@@ -213,11 +215,12 @@ impl AppCore {
             seen.settings = settings.clone();
         }
         let wanted = self.phone.settings_wanted.clone();
-        *wanted.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(settings);
+        *wanted.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(settings);
         self.phone_write(cx, move |files| {
-            let wanted = wanted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            match wanted.as_ref() {
-                Some(settings) => files.write_settings(settings),
+            let _turn = wanted.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let latest = wanted.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            match latest {
+                Some(settings) => files.write_settings(&settings),
                 None => Ok(()),
             }
         });

@@ -60,7 +60,7 @@ pub struct Agents {
     files: Files,
     /// When a stream last typed into each terminal, and whether it stopped
     /// part-way through an escape sequence.
-    pub(crate) streamed: Mutex<HashMap<String, (Instant, bool)>>,
+    pub(crate) streamed: Mutex<HashMap<String, crate::typing::Streamed>>,
 }
 
 fn failure(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Failure {
@@ -479,7 +479,9 @@ impl Agents {
                 "There is nothing in the message to type",
             ));
         }
-        if runs_in_a_shell(&message) && !self.shell_input() {
+        // Asked once: what was allowed when it was asked is what is typed.
+        let shells = self.shell_input();
+        if runs_in_a_shell(&message) && !shells {
             return Err(shell_input_off(
                 "A message with a line starting with ! could be run as a shell command",
             ));
@@ -490,8 +492,17 @@ impl Agents {
         let machine = self.machine_of(&watcher, id)?;
         let (terminal, kind) = self.find_to_type(&watcher, id)?;
         let address = terminal.address.clone();
-        let screen = watcher.read(&address, 0).map_err(|error| core_failure(error, &address))?;
-        if !self.shell_input() {
+        let screen = {
+            // In turn with what a stream types, and not before the agent
+            // has drawn it: a `!` typed there a moment ago must be seen.
+            let lock = self.pressing_lock(id);
+            let _typing = lock.lock();
+            if !shells {
+                self.wait_for_what_was_streamed(id);
+            }
+            watcher.read(&address, 0).map_err(|error| core_failure(error, &address))?
+        };
+        if !shells {
             not_in_shell_mode(&screen)?;
         }
         if terminal.reported_state() == Some("blocked") || looks_like_a_prompt(&screen) {
@@ -530,7 +541,8 @@ impl Agents {
                     }
                     // Allowed into shells when it was asked, perhaps not now.
                     if cut_off(ended)
-                        || (!self.shell_input() && became_a_shell(&watcher, &address, kind))
+                        || (!(shells && self.shell_input())
+                            && became_a_shell(&watcher, &address, kind))
                     {
                         withdrawn.store(true, Ordering::Release);
                         client.hang_up();

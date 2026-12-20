@@ -51,9 +51,11 @@ fn named(codes: &[u32], modifiers: u32) -> Class {
     if ctrl && codes.iter().any(|code| matches!(code, 103 | 71 | 120 | 88)) {
         return Class::Refused;
     }
-    match (codes.first(), modifiers) {
-        (Some(27 | 127), 0 | 1) => Class::Leaves,
-        (Some(99), 5) => Class::Leaves,
+    // Esc, Backspace and Ctrl-C, named by that number and no other: a
+    // second name could be read as another key.
+    match (codes, modifiers) {
+        ([27 | 127], 0 | 1) => Class::Leaves,
+        ([99], 5) => Class::Leaves,
         _ => Class::Held,
     }
 }
@@ -80,12 +82,21 @@ fn control_sequence(parameters: &[u8], last: u8) -> Class {
         b'A' | b'B' | b'C' | b'D' | b'H' | b'F' | b'Z' if plain => Class::Free,
         // The terminal gained or lost focus.
         b'I' | b'O' if parameters.is_empty() => Class::Free,
-        // The mouse.
-        b'M' | b'm' if parameters.first() == Some(&b'<') => Class::Free,
+        // The mouse wheel. A click may press what is on screen: held.
+        b'M' if parameters.first() == Some(&b'<')
+            && numbers(&parameters[1..]).0.first().is_some_and(|button| button & 64 != 0) =>
+        {
+            Class::Free
+        }
         b'~' if plain => match firsts.as_slice() {
             // Home, Insert, Delete, End, Page Up, Page Down.
             [1..=8] | [1..=8, _] => Class::Free,
             [27, modifiers, code] => named(&[*code], *modifiers),
+            _ => Class::Held,
+        },
+        // With text of its own (a third field), it is whatever that says.
+        b'u' if firsts.len() > 2 => match named(&alternates, firsts[1]) {
+            Class::Refused => Class::Refused,
             _ => Class::Held,
         },
         b'u' => named(&alternates, firsts.get(1).copied().unwrap_or(1)),
@@ -183,17 +194,71 @@ fn runs(bytes: &[u8], hold_first: bool) -> (Option<Vec<Run>>, bool) {
     (Some(found), unfinished)
 }
 
+/// What a stream last typed into a terminal, and what it may have left in
+/// the agent's prompt.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Streamed {
+    at: Instant,
+    /// It stopped part-way through an escape sequence.
+    unfinished: bool,
+    /// How much was typed since a line was last submitted: bytes, and
+    /// much more for each key that could move the cursor or add a line.
+    weight: usize,
+    /// A `!` was among it.
+    bang: bool,
+    /// The last byte was a backslash, which makes an Enter a new line.
+    backslash: bool,
+}
+
+/// A draft heavier than this may not all be on screen, so that the screen
+/// cannot show that it does not start with `!`.
+const LONG_DRAFT: usize = 256;
+const KEY_WEIGHT: usize = 40;
+
 impl Agents {
     fn streamed(&self, id: &str) -> Option<(Instant, bool)> {
-        self.streamed.lock().get(id).copied()
+        self.streamed.lock().get(id).map(|typed| (typed.at, typed.unfinished))
     }
 
-    fn note_streamed(&self, id: &str, unfinished: bool) {
+    /// Whether what a stream typed since the last line was submitted
+    /// could hold a `!` that is no longer on screen.
+    fn draft_could_hide_a_command(&self, id: &str) -> bool {
+        self.streamed.lock().get(id).is_some_and(|typed| typed.bang && typed.weight > LONG_DRAFT)
+    }
+
+    /// Wait until an agent has had time to draw what a stream last typed.
+    pub(crate) fn wait_for_what_was_streamed(&self, id: &str) {
+        if let Some((at, _)) = self.streamed(id)
+            && let Some(wait) = DRAWS_WITHIN.checked_sub(at.elapsed())
+        {
+            std::thread::sleep(wait);
+        }
+    }
+
+    fn note_streamed(&self, id: &str, typed: &[u8], unfinished: bool) {
         let mut streamed = self.streamed.lock();
         if streamed.len() > 256 {
-            streamed.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+            streamed.retain(|_, typed| typed.at.elapsed() < Duration::from_secs(60));
         }
-        streamed.insert(id.to_owned(), (Instant::now(), unfinished));
+        let before = streamed.get(id).copied();
+        let (mut weight, mut bang, backslash) = before
+            .map_or((0, false, false), |before| (before.weight, before.bang, before.backslash));
+        if matches!(typed, [b'\r'] | [0x03]) && !backslash {
+            // Enter submits the line, and Ctrl-C clears it.
+            (weight, bang) = (0, false);
+        } else {
+            // Backspace only takes away.
+            let keys = typed
+                .iter()
+                .filter(|byte| byte.is_ascii_control() && !matches!(byte, 0x7f | 0x08))
+                .count();
+            weight = weight.saturating_add(typed.len() + keys * KEY_WEIGHT);
+            // `！` and a byte-order mark start with 0xEF.
+            bang |= typed.iter().any(|byte| matches!(byte, b'!' | 0xef));
+        }
+        let backslash = typed.last() == Some(&b'\\');
+        let at = Instant::now();
+        streamed.insert(id.to_owned(), Streamed { at, unfinished, weight, bang, backslash });
     }
 
     /// Whether typing into terminal `id` would be refused now, and with
@@ -250,7 +315,7 @@ impl Agents {
                 self.note_typing(id);
                 // Where it stopped is not looked at here; should the
                 // switch go off, the next frame is held to be safe.
-                self.note_streamed(id, true);
+                self.note_streamed(id, bytes, true);
                 return keyboard.write(&terminal, bytes);
             }
             None => {
@@ -295,12 +360,18 @@ impl Agents {
             if !run.leaves {
                 not_in_shell_mode(&screen)?;
             }
+            if run.held && self.draft_could_hide_a_command(id) {
+                return Err(shell_input_off(
+                    "Too much was typed with a ! in it to see on screen that it is not a shell command: clear it with Ctrl-C, or send it as a message",
+                ));
+            }
             if !live() {
                 return Err(session_over());
             }
             self.note_typing(id);
-            keyboard.write(&terminal, &bytes[run.bytes])?;
-            self.note_streamed(id, index == last && unfinished);
+            let typed = &bytes[run.bytes];
+            keyboard.write(&terminal, typed)?;
+            self.note_streamed(id, typed, index == last && unfinished);
         }
         Ok(())
     }
@@ -333,6 +404,29 @@ mod tests {
     }
 
     #[test]
+    fn only_the_plain_names_of_the_keys_that_leave_are_let_through_unseen() {
+        for leaves in [&b"\x1b[27u"[..], b"\x1b[127u", b"\x1b[27;1u", b"\x1b[99;5u"] {
+            assert_eq!(classes(leaves), [Class::Leaves], "{leaves:?}");
+        }
+        // A second name, or text of its own, could be read as another key.
+        for held in [
+            &b"\x1b[27::13u"[..],
+            b"\x1b[27:13u",
+            b"\x1b[27;1;13u",
+            b"\x1b[127::13u",
+            b"\x1b[99:13;5u",
+            // A click may press what is on screen.
+            b"\x1b[<0;10;10M",
+            b"\x1b[<2;10;10M",
+            b"\x1b[<0;10;10m",
+        ] {
+            assert_eq!(classes(held), [Class::Held], "{held:?}");
+        }
+        assert_eq!(classes(b"\x1b[97;5;7u"), [Class::Held]);
+        assert_eq!(classes(b"\x1b[103;5;7u"), [Class::Refused]);
+    }
+
+    #[test]
     fn text_and_movement_are_free() {
         for free in [
             &b"hello, world! \xc3\xa9\xf0\x9f\x98\x80"[..],
@@ -341,7 +435,7 @@ mod tests {
             b"\x1b[1;5C\x1b[1;2A",
             b"\x1bOA\x1bOD\x1bOP",
             b"\x1b[3~\x1b[5~\x1b[6~\x1b[2~\x1b[5;2~",
-            b"\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<64;1;1M",
+            b"\x1b[<64;1;1M\x1b[<65;1;1M\x1b[<68;1;1M",
             b"\x1b[I\x1b[O",
         ] {
             let found = classes(free);

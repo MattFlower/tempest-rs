@@ -903,25 +903,39 @@ Settings → Phone. Otherwise: `shell_input_off`.
    Backspace are typed, which can only leave it.
 3. **Enter waits for the screen.** Text and plain movement (the arrows,
    Home, End, Page Up and Down, Insert, Delete, Tab, Shift-Tab,
-   Backspace, Esc by itself, Ctrl-C, mouse and focus reports) are typed
-   at once. Enter and every other control character or escape sequence
+   Backspace, Esc by itself, Ctrl-C, the mouse wheel and focus reports)
+   are typed at once. (A mouse click is held: it may press what is on
+   screen.) Enter and every other control character or escape sequence
    is typed only once the agent has had 0.3 s to draw what phones typed
    before it, and the screen has then been looked at again. So `!ls` and
    Enter sent together type `!ls`, find the prompt in `!` mode, and
    refuse the Enter. A sequence that names a key (`CSI … u`,
    `CSI 27;…~`) is held the same way, since it can spell a `!` or an
    Enter; so is a frame that follows one ending part-way through an
-   escape sequence.
-4. **Ctrl-G and Ctrl-X are refused**, however they are spelled: Claude
+   escape sequence. Esc, Backspace and Ctrl-C named that way count as
+   themselves only under their one plain name (`CSI 27 u`, `CSI 127 u`,
+   `CSI 99;5 u`); with an alternate key or text of their own they are
+   held like any other.
+4. **A long draft with a `!` in it is not submitted.** The screen shows
+   `!` mode only while the start of the draft is on it. So the daemon
+   keeps count of what streams typed into each agent since a line was
+   last submitted (Enter not after a backslash) or cleared (Ctrl-C): the
+   bytes, and 40 more for each key that could move the cursor or add a
+   line. Past 256 with a `!` (or `！`, or a byte-order mark) among it,
+   every held key is refused until Ctrl-C clears the draft. Such a
+   message goes through `send`, which is judged by its text.
+5. **Ctrl-G and Ctrl-X are refused**, however they are spelled: Claude
    and Codex open an editor with them, over themselves, and what is
    typed there is not typed into the agent.
 
 With the switch on, an agent's terminal is typed into like any other:
-none of 1 to 4 is looked at, and there is no wait.
+none of 1 to 5 is looked at, and there is no wait.
 
 Either way the program must be running (`agent_not_running`), the session
 must still be live, and one frame is typed at a time for each terminal,
-in turn with `keys`. A phone's typing here also makes every `screen`
+in turn with `keys`; `send` reads the screen in the same turn, and not
+before an agent has had its 0.3 s to draw what a stream typed. A phone's
+typing here also makes every `screen`
 read before it stale for `keys` ("Never the wrong prompt").
 
 **The screen check does not apply.** `keys` presses one named key on a

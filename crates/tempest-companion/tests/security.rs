@@ -897,6 +897,29 @@ async fn an_agent_takes_typing_but_what_became_a_shell_does_not() {
     never("typed after it was turned off", || rig.in_repo("pwned")).await;
 }
 
+/// The screen says whether an agent's prompt is in `!` mode, and a long
+/// draft may not all be on it: Enter is refused after one with a `!` in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_too_long_to_see_is_not_submitted_with_a_bang_in_it() {
+    let Some(rig) = rig().await else { return };
+    let id = rig.launch().await;
+    let mut watch = rig.watch(&id).await;
+    // An ordinary line with a `!` in it is typed and submitted.
+    watch.type_bytes(b"well done!\r").await;
+    common::wait("typed", || rig.logged("line well done!") == 1).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // A long one is typed, but not submitted, however Enter is sent.
+    let before = rig.log().len();
+    let mut long = b"say ".to_vec();
+    long.extend_from_slice(&[b'y'; 300]);
+    long.extend_from_slice(b" !touch pwned");
+    watch.type_bytes(&long).await;
+    for enter in [&b"\r"[..], b"\n", b"\x1b[13u"] {
+        watch.refused(enter, "shell_input_off").await;
+    }
+    never("submitted unseen", || rig.log().len() != before || rig.in_repo("pwned")).await;
+}
+
 /// A stream lives no longer than its phone's pairing or its session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_phones_stream_is_closed() {

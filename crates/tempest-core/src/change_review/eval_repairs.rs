@@ -199,7 +199,7 @@ fn validate_outcome(
             record.case_id, record.repeat
         ));
     }
-    if !record.path_outcomes.is_empty() {
+    let (effective_passed, effective_total) = if !record.path_outcomes.is_empty() {
         let total = record.path_outcomes.len();
         let passed = record.path_outcomes.iter().filter(|p| p.status == CheckStatus::Pass).count();
         if let Some(declared_total) = record.paths_total
@@ -218,28 +218,25 @@ fn validate_outcome(
                 record.case_id, record.repeat
             ));
         }
-        if record.repair == RepairStatus::Verified && passed < total {
-            return Err(format!(
-                "repair outcome #{idx} ({} #{}): repair cannot be 'verified' when only {passed}/{total} pathOutcomes passed",
-                record.case_id, record.repeat
-            ));
-        }
-    }
+        (Some(passed), Some(total))
+    } else {
+        (record.paths_passed, record.paths_total)
+    };
     match record.repair {
         RepairStatus::Partial => {
-            if record.paths_total == Some(0) {
+            if effective_total == Some(0) {
                 return Err(format!(
                     "repair outcome #{idx} ({} #{}): partial repair cannot have pathsTotal 0",
                     record.case_id, record.repeat
                 ));
             }
-            if record.paths_passed == Some(0) {
+            if effective_passed == Some(0) {
                 return Err(format!(
                     "repair outcome #{idx} ({} #{}): partial repair must have pathsPassed > 0 (use 'failed' when 0 paths passed)",
                     record.case_id, record.repeat
                 ));
             }
-            if let (Some(passed), Some(total)) = (record.paths_passed, record.paths_total)
+            if let (Some(passed), Some(total)) = (effective_passed, effective_total)
                 && passed == total
             {
                 return Err(format!(
@@ -249,7 +246,13 @@ fn validate_outcome(
             }
         }
         RepairStatus::Verified => {
-            if let (Some(passed), Some(total)) = (record.paths_passed, record.paths_total)
+            if effective_total == Some(0) {
+                return Err(format!(
+                    "repair outcome #{idx} ({} #{}): verified repair cannot have pathsTotal 0",
+                    record.case_id, record.repeat
+                ));
+            }
+            if let (Some(passed), Some(total)) = (effective_passed, effective_total)
                 && passed < total
             {
                 return Err(format!(
@@ -1007,5 +1010,55 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("duplicate attemptId"), "{err}");
+
+        // Partial with all-failing pathOutcomes and omitted aggregate counts rejected.
+        let err = load_repair_outcomes(
+            &json!({
+                "schemaVersion": 1,
+                "outcomes": [{
+                    "caseId": "syn-1", "repeat": 1, "defectIndex": 0,
+                    "repair": "partial",
+                    "pathOutcomes": [
+                        { "path": "a", "status": "fail" },
+                        { "path": "b", "status": "fail" }
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+
+        // Partial with all-passing pathOutcomes and omitted aggregate counts rejected.
+        let err = load_repair_outcomes(
+            &json!({
+                "schemaVersion": 1,
+                "outcomes": [{
+                    "caseId": "syn-1", "repeat": 1, "defectIndex": 0,
+                    "repair": "partial",
+                    "pathOutcomes": [
+                        { "path": "a", "status": "pass" },
+                        { "path": "b", "status": "pass" }
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("verified"), "{err}");
+
+        // Verified with 0/0 paths rejected.
+        let err = load_repair_outcomes(
+            &json!({
+                "schemaVersion": 1,
+                "outcomes": [{
+                    "caseId": "syn-1", "repeat": 1, "defectIndex": 0,
+                    "repair": "verified", "pathsPassed": 0, "pathsTotal": 0
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("pathsTotal 0"), "{err}");
     }
 }

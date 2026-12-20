@@ -490,7 +490,7 @@ cargo run --release -p tempest-core --example review_eval -- \
 - **Linking offline executable repair results (`--repairs FILE`,
   `change_review/eval_repairs.rs`):** Tempest **never** executes
   repository-supplied checks or untrusted test commands. An external offline
-  repair harness writes a JSON file matching `eval::RepairOutcomesFile`
+  repair harness writes a JSON file matching `eval_repairs::RepairOutcomesFile`
   (`schemaVersion: 1`):
   ```json
   {

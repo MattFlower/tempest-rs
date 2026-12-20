@@ -40,13 +40,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use super::eval_repairs::{
-    CheckStatus, LinkedDefectRepairs, LinkedRepairAttempt, PathCheckOutcome,
-    REPAIR_OUTCOMES_SCHEMA_VERSION, RegressionStatus, RepairAttemptCounts, RepairCreditSplit,
-    RepairEvidenceKind, RepairLinkReport, RepairLinkSummary, RepairOutcomeRecord,
-    RepairOutcomesFile, RepairStatus, UnlinkReason, UnlinkedRepairOutcome, link_repair_outcomes,
-    load_repair_outcomes, report_finding_id_map,
-};
 use super::{Finding, ReviewReport, Severity, Tier};
 
 /// How far from a defect's lines a finding may point and still be it.

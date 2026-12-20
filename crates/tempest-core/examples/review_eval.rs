@@ -15,7 +15,7 @@
 //! With it, findings are also counted by that.
 //!
 //! `--repairs` links an offline executable repair outcomes file
-//! (`eval::RepairOutcomesFile`, `schemaVersion: 1`) by stable identifiers
+//! (`eval_repairs::RepairOutcomesFile`, `schemaVersion: 1`) by stable identifiers
 //! (`caseId`, `repeat`, optional `reportId`, `defectIndex`, `findingIds`),
 //! reporting baseline failure, positive control, post-repair status (including
 //! partial multi-path coverage), unrelated regressions, and missing evidence
@@ -48,7 +48,9 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use tempest_core::change_review::eval::{self, CaseKind, EvalCase};
-use tempest_core::change_review::{self, EvalCaptureConfig, ReviewReport, ReviewRequest};
+use tempest_core::change_review::{
+    self, EvalCaptureConfig, ReviewReport, ReviewRequest, eval_repairs,
+};
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner, ReviewAgentKind};
 
@@ -493,7 +495,7 @@ fn main() {
         Some(path) => {
             let outcomes = match std::fs::read_to_string(path)
                 .map_err(|error| format!("Cannot read {}: {error}", path.display()))
-                .and_then(|text| eval::load_repair_outcomes(&text))
+                .and_then(|text| eval_repairs::load_repair_outcomes(&text))
             {
                 Ok(outcomes) => outcomes,
                 Err(error) => {
@@ -501,8 +503,8 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            let finding_ids = eval::report_finding_id_map(&slots);
-            let linked = eval::link_repair_outcomes(
+            let finding_ids = eval_repairs::report_finding_id_map(&slots);
+            let linked = eval_repairs::link_repair_outcomes(
                 &grades,
                 &summary.missing_reports,
                 &finding_ids,

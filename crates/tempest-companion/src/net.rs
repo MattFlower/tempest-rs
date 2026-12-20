@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn nothing_but_loopback_unless_chosen() {
-        let mut settings = Settings { port: 7420, local_network: false, tailscale: false };
+        let mut settings = Settings { port: 7420, ..Settings::default() };
         assert_eq!(addresses(&settings), ["127.0.0.1:7420"]);
         settings.local_network = true;
         assert_eq!(addresses(&settings), ["127.0.0.1:7420", "192.168.1.20:7420", "10.0.0.9:7420"]);

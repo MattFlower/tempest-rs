@@ -13,29 +13,83 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::{SinkExt, StreamExt};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
 use tempest_companion::agents::Agents;
 use tempest_companion::auth::{Auth, Limits};
-use tempest_companion::hub::{CoreAddress, Hub};
+use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_companion::listen::{self, Open, Serving};
 use tempest_companion::net::{Network, Target};
 use tempest_companion::once::Once;
 use tempest_companion::server::Companion;
+use tempest_companion::stream::{self, Streams};
 use tempest_companion::tls;
 use tempest_control::service::{Caller, Control};
+use tempest_control::types::{AgentKind, LaunchAgentParams};
 use tempest_core::companion::Files;
 use tempest_core::companion::store::{
     Decision, Offer, auth_message, base64_encode, pair_message, phone_id,
 };
 use tempest_core::companion::tls::{pinned_client, server_name};
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
+use tempest_hc::{AttachSink, Attachment, HcClient, ScratchCore, find_hc, labels};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+/// Does what the line it reads says, and writes every line and key it
+/// gets to `<itself>.log`.
+pub const AGENT: &str = r#"#!/bin/sh
+log="$0.log"
+status() { printf '\033]7501;state=%s:app=claude\033\\' "$1"; }
+# One key, or nothing after a fifth of a second.
+raw() {
+  stty -icanon -echo -icrnl min 0 time 2
+  k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  stty sane
+  case "$k" in 1b) k=esc;; 0d) k=enter;; 79) k=y;; 31) k=1;; 32) k=2;; esac
+  [ -n "$k" ] && echo "key $k" >> "$log"
+}
+menu() {
+  # A dot that blinks, as Claude's does.
+  if [ "$dot" = '⏺' ]; then dot=' '; else dot='⏺'; fi
+  printf '\033[H\033[2J%s Running %s\r\n\r\n Do you want to run %s?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n esc to cancel\r\n' "$dot" "$1" "$1"
+}
+ask() {
+  status blocked:kind=permission
+  while :; do
+    menu "$1"; raw
+    case "$k" in enter|1|y) echo "yes $1" >> "$log"; break;; esc|2) echo "no $1" >> "$log"; break;; esac
+  done
+  printf '\033[H\033[2J'
+  status working
+}
+status idle
+echo ready
+while IFS= read -r line; do
+  echo "line $line" >> "$log"
+  status working
+  sleep 0.05
+  case "$line" in
+    ask) ask one;;
+    twice) ask one; ask two;;
+    long) n=0; while [ $n -lt 2 ]; do raw; [ "$k" = esc ] && n=$((n + 1)); done;;
+    lines) i=0; while [ $i -lt 60 ]; do i=$((i + 1)); echo "row $i"; done;;
+    bang) printf '\033[H\033[2J! ';;
+    trust) status idle; printf '\033[H\033[2J Trust this?\n › 1. Yes\n   2. No\n'; IFS= read -r x; echo "trusted $x" >> "$log";;
+    become-a-shell) status idle; exec /bin/sh -i;;
+    soon-a-shell) status idle; sleep 6; exec /bin/sh -i;;
+    start-a-shell) status idle; /bin/sh -i;;
+    quit) exit 0;;
+  esac
+  echo "did $line"
+  status idle
+done
+"#;
 
 pub struct Daemon {
     pub files: Files,
@@ -145,14 +199,27 @@ impl Daemon {
         limits: Limits,
         heartbeat: Duration,
     ) -> Daemon {
+        Daemon::with(files, hub, core, limits, heartbeat, stream::Limits::default())
+    }
+
+    pub fn with(
+        files: Files,
+        hub: Arc<Hub>,
+        core: CoreAddress,
+        limits: Limits,
+        heartbeat: Duration,
+        streams: stream::Limits,
+    ) -> Daemon {
         let identity = tls::load_or_make(&files).unwrap();
         let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), limits));
         // Its files are in the data directory's `companion` folder.
         let paths = Paths::new(files.dir().parent().unwrap());
+        let agents = Agents::new(hub.clone(), core.clone(), paths);
         let companion = Arc::new(Companion {
             hub: hub.clone(),
             auth: auth.clone(),
-            agents: Agents::new(hub.clone(), core, paths),
+            streams: Streams::new(agents.clone(), core, streams),
+            agents,
             asked: Once::default(),
             heartbeat,
         });
@@ -280,9 +347,24 @@ impl Daemon {
     }
 
     pub async fn events(&self, query: &str, token: Option<&str>) -> Result<Socket, String> {
-        let mut request = format!("wss://127.0.0.1:{}/v1/events{query}", self.port)
-            .into_client_request()
-            .unwrap();
+        self.socket(&format!("/v1/events{query}"), token).await
+    }
+
+    /// A terminal's stream: `GET /v1/terminals/{id}/stream`.
+    pub async fn stream(&self, id: &str, token: Option<&str>) -> Result<Socket, String> {
+        self.socket(&format!("/v1/terminals/{id}/stream"), token).await
+    }
+
+    /// What "Allow typing into shells" in Settings → Phone does.
+    pub fn allow_shells(&self, allow: bool) {
+        let mut settings = self.files.read_settings();
+        settings.shell_input = allow;
+        self.files.write_settings(&settings).unwrap();
+    }
+
+    pub async fn socket(&self, path: &str, token: Option<&str>) -> Result<Socket, String> {
+        let mut request =
+            format!("wss://127.0.0.1:{}{path}", self.port).into_client_request().unwrap();
         if let Some(token) = token {
             request
                 .headers_mut()
@@ -368,4 +450,308 @@ impl Phone {
 
 pub fn kind(reply: &Value) -> &str {
     reply["error"]["kind"].as_str().unwrap_or("")
+}
+
+/// One thing a terminal's stream said.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Said {
+    Text(Value),
+    Bytes(Vec<u8>),
+    /// The daemon closed it, with this code.
+    Closed(Option<u16>),
+}
+
+/// A phone watching a terminal: everything its stream has said, in order.
+pub struct Watch {
+    pub socket: Socket,
+    pub said: Vec<Said>,
+}
+
+impl Watch {
+    pub fn new(socket: Socket) -> Watch {
+        Watch { socket, said: Vec::new() }
+    }
+
+    /// Read one message, if one comes within `within`.
+    pub async fn read(&mut self, within: Duration) -> bool {
+        let said = match tokio::time::timeout(within, self.socket.next()).await {
+            Err(_) => return false,
+            Ok(Some(Ok(Message::Text(text)))) => Said::Text(serde_json::from_str(&text).unwrap()),
+            Ok(Some(Ok(Message::Binary(bytes)))) => Said::Bytes(bytes.to_vec()),
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                Said::Closed(frame.map(|frame| u16::from(frame.code)))
+            }
+            Ok(Some(Ok(_))) => return true,
+            Ok(Some(Err(_)) | None) => Said::Closed(None),
+        };
+        if matches!(self.said.last(), Some(Said::Closed(_))) {
+            return false;
+        }
+        self.said.push(said);
+        true
+    }
+
+    /// Read until `wanted`, or fail after twenty seconds.
+    #[track_caller]
+    pub fn until<'a>(
+        &'a mut self,
+        what: &'a str,
+        wanted: impl Fn(&Watch) -> bool + 'a,
+    ) -> impl Future<Output = ()> + 'a {
+        let caller = std::panic::Location::caller();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !wanted(self) {
+                assert!(
+                    Instant::now() < deadline && !self.closed(),
+                    "never {what} (at {caller}): {}",
+                    self.shown()
+                );
+                self.read(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        matches!(self.said.last(), Some(Said::Closed(_)))
+    }
+
+    /// The text messages of this `kind`, from message `from` on.
+    pub fn texts(&self, kind: &str, from: usize) -> Vec<&Value> {
+        let said = self.said[from.min(self.said.len())..].iter();
+        said.filter_map(|said| match said {
+            Said::Text(value) if value["type"] == kind => Some(value),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The terminal's output from message `from` on.
+    pub fn output(&self, from: usize) -> String {
+        let mut bytes = Vec::new();
+        for said in &self.said[from.min(self.said.len())..] {
+            if let Said::Bytes(more) = said {
+                bytes.extend_from_slice(more);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Everything said, short enough to read in a failure.
+    pub fn shown(&self) -> String {
+        let said = self.said.iter().map(|said| match said {
+            Said::Bytes(bytes) => {
+                let text = String::from_utf8_lossy(bytes);
+                let end: String = text.chars().rev().take(120).collect();
+                format!("bytes[{}] …{:?}", bytes.len(), end.chars().rev().collect::<String>())
+            }
+            other => format!("{other:?}"),
+        });
+        said.collect::<Vec<_>>().join("\n")
+    }
+
+    /// Type, as a phone's keyboard does.
+    pub async fn type_bytes(&mut self, bytes: &[u8]) {
+        self.socket.send(Message::Binary(bytes.to_vec().into())).await.unwrap();
+    }
+
+    /// Type, and wait until the daemon refuses it as `kind`.
+    #[track_caller]
+    pub fn refused<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        kind: &'a str,
+    ) -> impl Future<Output = ()> + 'a {
+        let caller = std::panic::Location::caller();
+        async move {
+            let from = self.said.len();
+            self.type_bytes(bytes).await;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.texts("refused", from).is_empty() {
+                assert!(
+                    Instant::now() < deadline && !self.closed(),
+                    "{bytes:?} was not refused (at {caller}): {}",
+                    self.shown()
+                );
+                self.read(Duration::from_millis(100)).await;
+            }
+            assert_eq!(self.texts("refused", from)[0]["kind"], kind, "at {caller}");
+        }
+    }
+}
+
+/// A viewer standing in for the desktop's tab: it has a size of its own,
+/// types, and keeps what it is sent.
+pub struct Desktop {
+    pub attachment: Attachment,
+    seen: Arc<parking_lot::Mutex<(Vec<u8>, usize)>>,
+}
+
+/// The end of what a viewer was sent, and how much that was in all.
+struct Seen(Arc<parking_lot::Mutex<(Vec<u8>, usize)>>);
+
+impl AttachSink for Seen {
+    fn data(&mut self, bytes: &[u8]) {
+        let mut seen = self.0.lock();
+        seen.1 += bytes.len();
+        seen.0.extend_from_slice(bytes);
+        if seen.0.len() > 2 * 1024 * 1024 {
+            let keep = seen.0.len() - 1024 * 1024;
+            seen.0.drain(..keep);
+        }
+    }
+
+    fn closed(&mut self, _reason: Value) {}
+}
+
+impl Desktop {
+    pub fn attach(client: &HcClient, address: &str, cols: u16, rows: u16) -> Desktop {
+        let seen = Arc::new(parking_lot::Mutex::new((Vec::new(), 0)));
+        let attachment =
+            client.attach(address, cols, rows, 0, Box::new(Seen(seen.clone()))).unwrap();
+        Desktop { attachment, seen }
+    }
+
+    /// What it was sent (the last megabyte or two of it).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.seen.lock().0).into_owned()
+    }
+
+    /// Whether `text` is in the last few kilobytes it was sent.
+    pub fn saw_lately(&self, text: &str) -> bool {
+        let seen = self.seen.lock();
+        let end = &seen.0[seen.0.len().saturating_sub(4096)..];
+        String::from_utf8_lossy(end).contains(text)
+    }
+
+    /// How many bytes it has been sent.
+    pub fn bytes(&self) -> usize {
+        self.seen.lock().1
+    }
+}
+
+/// A scratch herdr-core, a daemon following it, and a paired phone with a
+/// session.
+pub struct Rig {
+    pub scratch: Scratch,
+    pub daemon: Daemon,
+    pub hub: Arc<Hub>,
+    pub phone: Phone,
+    pub token: String,
+}
+
+pub async fn wait(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl Rig {
+    pub async fn start(streams: stream::Limits, heartbeat: Duration) -> Option<Rig> {
+        let limits = Limits { approval: Duration::from_secs(10), ..Limits::default() };
+        Rig::with(limits, streams, heartbeat).await
+    }
+
+    pub async fn with(limits: Limits, streams: stream::Limits, heartbeat: Duration) -> Option<Rig> {
+        let scratch = Scratch::start(AGENT)?;
+        let hub = Hub::new();
+        let core = CoreAddress { socket: scratch.socket.clone() };
+        hub::follow_core(hub.clone(), core.clone());
+        hub::follow_worktrees(hub.clone(), scratch.paths(), Duration::from_millis(100));
+        hub::follow_saved(hub.clone(), scratch.paths(), Duration::from_millis(250));
+        let files = Files::of(&scratch.paths());
+        let daemon = Daemon::with(files, hub.clone(), core, limits, heartbeat, streams);
+        let phone = Phone::new("Sam's iPhone");
+        daemon.pair(&phone).await;
+        let token = daemon.session(&phone).await.unwrap();
+        wait("the hub to connect", || hub.is_connected()).await;
+        Some(Rig { scratch, daemon, hub, phone, token })
+    }
+
+    /// Another paired phone, with a session.
+    pub async fn another_phone(&self, name: &str) -> (Phone, String) {
+        let phone = Phone::new(name);
+        self.daemon.pair(&phone).await;
+        let token = self.daemon.session(&phone).await.unwrap();
+        (phone, token)
+    }
+
+    /// A shell in a tab of Tempest's, 100 by 30, with `$ ` for a prompt.
+    /// Its address. Kept: herdr-core replaces it with a shell if it is lost.
+    pub fn shell(&self, id: &str, on: Option<&str>) -> String {
+        let cwd = if on.is_some() { "/tmp".to_owned() } else { self.scratch.repo() };
+        let worktree = if on.is_some() { "ssh://far/tmp".to_owned() } else { self.scratch.repo() };
+        let mut run = json!({
+            "argv": ["/bin/sh"],
+            "cwd": cwd,
+            "env": { "PS1": "$ ", "ENV": "" },
+            "labels": {
+                labels::OWNER: "1", labels::TERMINAL: id, labels::KIND: "shell",
+                labels::WORKTREE: worktree,
+            },
+            "size": { "cols": 100, "rows": 30 },
+            "keep": true,
+            "no_parent": true,
+        });
+        if let Some(machine) = on {
+            run["on"] = machine.into();
+        }
+        let started = self.scratch.client.call("terminal.run", run).unwrap();
+        started["address"].as_str().unwrap().to_owned()
+    }
+
+    /// The stand-in agent in a new terminal, once it waits for a line.
+    pub async fn launch(&self) -> String {
+        let mut control = self.scratch.control();
+        let params = LaunchAgentParams { agent: Some(AgentKind::Claude), ..Default::default() };
+        let launched =
+            tokio::task::spawn_blocking(move || control.launch(params).unwrap()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let screen = self.screen(&launched.id).await;
+            let text = screen["text"].as_str().unwrap_or_default();
+            if text.contains("ready") && screen["inputRefused"].is_null() {
+                return launched.id;
+            }
+            assert!(Instant::now() < deadline, "the agent never started: {screen:#}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    pub async fn screen(&self, id: &str) -> Value {
+        self.daemon.get(&format!("/v1/agents/{id}/screen"), Some(&self.token)).await.1
+    }
+
+    /// Open a terminal's stream and read its first frames: the size, what
+    /// typing would get, and the screen.
+    pub async fn watch(&self, id: &str) -> Watch {
+        self.watch_as(id, &self.token).await
+    }
+
+    pub async fn watch_as(&self, id: &str, token: &str) -> Watch {
+        let socket = self.daemon.stream(id, Some(token)).await.expect("the stream opens");
+        let mut watch = Watch::new(socket);
+        watch
+            .until("the first screen", |watch| {
+                watch.said.len() >= 3 && matches!(watch.said.last(), Some(Said::Bytes(_)))
+            })
+            .await;
+        watch
+    }
+
+    /// What the stand-in agent wrote down of what it was given.
+    pub fn log(&self) -> Vec<String> {
+        let log = self.scratch.dir.path().join("fake-agent.log");
+        std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    pub fn logged(&self, line: &str) -> usize {
+        self.log().iter().filter(|logged| *logged == line).count()
+    }
+
+    pub fn in_repo(&self, file: &str) -> bool {
+        std::path::Path::new(&self.scratch.repo()).join(file).exists()
+    }
 }

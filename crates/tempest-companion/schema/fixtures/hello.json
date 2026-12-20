@@ -12,6 +12,9 @@
     "terminals",
     "read",
     "input",
-    "seen"
-  ]
+    "seen",
+    "terminal-stream",
+    "terminal-input"
+  ],
+  "shellInput": false
 }

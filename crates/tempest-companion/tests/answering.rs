@@ -20,57 +20,7 @@ use tempest_control::types::{AgentKind, LaunchAgentParams};
 use tempest_core::companion::Files;
 use tempest_hc::{RunParams, ScratchCore, find_hc, labels};
 
-use common::{Daemon, Phone, Scratch, kind};
-
-/// Does what the line it reads says, and writes every line and key it
-/// gets to `<itself>.log`.
-const AGENT: &str = r#"#!/bin/sh
-log="$0.log"
-status() { printf '\033]7501;state=%s:app=claude\033\\' "$1"; }
-# One key, or nothing after a fifth of a second.
-raw() {
-  stty -icanon -echo -icrnl min 0 time 2
-  k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
-  stty sane
-  case "$k" in 1b) k=esc;; 0d) k=enter;; 79) k=y;; 31) k=1;; 32) k=2;; esac
-  [ -n "$k" ] && echo "key $k" >> "$log"
-}
-menu() {
-  # A dot that blinks, as Claude's does.
-  if [ "$dot" = '⏺' ]; then dot=' '; else dot='⏺'; fi
-  printf '\033[H\033[2J%s Running %s\r\n\r\n Do you want to run %s?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n esc to cancel\r\n' "$dot" "$1" "$1"
-}
-ask() {
-  status blocked:kind=permission
-  while :; do
-    menu "$1"; raw
-    case "$k" in enter|1|y) echo "yes $1" >> "$log"; break;; esc|2) echo "no $1" >> "$log"; break;; esac
-  done
-  printf '\033[H\033[2J'
-  status working
-}
-status idle
-echo ready
-while IFS= read -r line; do
-  echo "line $line" >> "$log"
-  status working
-  sleep 0.05
-  case "$line" in
-    ask) ask one;;
-    twice) ask one; ask two;;
-    long) n=0; while [ $n -lt 2 ]; do raw; [ "$k" = esc ] && n=$((n + 1)); done;;
-    lines) i=0; while [ $i -lt 60 ]; do i=$((i + 1)); echo "row $i"; done;;
-    bang) printf '\033[H\033[2J! ';;
-    trust) status idle; printf '\033[H\033[2J Trust this?\n › 1. Yes\n   2. No\n'; IFS= read -r x; echo "trusted $x" >> "$log";;
-    become-a-shell) status idle; exec /bin/sh -i;;
-    soon-a-shell) status idle; sleep 6; exec /bin/sh -i;;
-    start-a-shell) status idle; /bin/sh -i;;
-    quit) exit 0;;
-  esac
-  echo "did $line"
-  status idle
-done
-"#;
+use common::{AGENT, Daemon, Phone, Scratch, kind};
 
 struct Rig {
     scratch: Scratch,

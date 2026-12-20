@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tempest_control::service::{Caller, Control};
 use tempest_control::text::sanitize_message;
 use tempest_control::types::{AgentKind, ControlError, SendMessageParams};
+use tempest_core::companion::Files;
 use tempest_core::config::Paths;
 use tempest_hc::{HcClient, HcError, HcTerminal, labels};
 use tokio::sync::watch;
@@ -55,17 +56,22 @@ pub struct Agents {
     typed: Mutex<HashMap<String, u64>>,
     /// Held while a key is checked and pressed, one lock an agent.
     pressing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Where Settings → Phone keeps "Allow typing into shells".
+    files: Files,
+    /// When a stream last typed into each terminal, and whether it stopped
+    /// part-way through an escape sequence.
+    pub(crate) streamed: Mutex<HashMap<String, (Instant, bool)>>,
 }
 
 fn failure(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Failure {
     Failure(status, kind, message.into())
 }
 
-fn not_running() -> Failure {
+pub(crate) fn not_running() -> Failure {
     failure(StatusCode::CONFLICT, "agent_not_running", "This agent is not running")
 }
 
-fn shell_input_off(message: &str) -> Failure {
+pub(crate) fn shell_input_off(message: &str) -> Failure {
     failure(StatusCode::FORBIDDEN, "shell_input_off", message)
 }
 
@@ -81,7 +87,7 @@ fn delivery_unknown(message: &str) -> Failure {
     failure(StatusCode::CONFLICT, "delivery_unknown", message)
 }
 
-fn core_unavailable() -> Failure {
+pub(crate) fn core_unavailable() -> Failure {
     failure(
         StatusCode::SERVICE_UNAVAILABLE,
         "herdr_core_unavailable",
@@ -99,7 +105,7 @@ fn host_unreachable() -> Failure {
 
 /// What an error of herdr-core's about terminal `address` means, when
 /// nothing can have been typed.
-fn core_failure(error: HcError, address: &str) -> Failure {
+pub(crate) fn core_failure(error: HcError, address: &str) -> Failure {
     match error.kind() {
         Some("not_found" | "finished") => not_running(),
         Some(_) if address.contains('/') => host_unreachable(),
@@ -138,7 +144,7 @@ fn control_failure(error: ControlError) -> Failure {
     }
 }
 
-fn changed() -> Failure {
+pub(crate) fn changed() -> Failure {
     failure(StatusCode::CONFLICT, "agent_changed", "Another terminal has this agent's place now")
 }
 
@@ -165,14 +171,23 @@ impl Agents {
         Arc::new(Agents {
             hub,
             core,
-            paths,
             client: Mutex::default(),
             typed: Mutex::default(),
             pressing: Mutex::default(),
+            files: Files::of(&paths),
+            streamed: Mutex::default(),
+            paths,
         })
     }
 
-    fn client(&self) -> Result<HcClient, Failure> {
+    /// Whether the Mac's user has turned on "Allow typing into shells", as
+    /// `settings.json` says this moment. It is read every time something
+    /// is to be typed, so that turning it off holds at once.
+    pub fn shell_input(&self) -> bool {
+        self.files.read_settings().shell_input
+    }
+
+    pub(crate) fn client(&self) -> Result<HcClient, Failure> {
         let mut client = self.client.lock();
         if let Some(client) = client.as_ref().filter(|client| client.is_connected()) {
             return Ok(client.clone());
@@ -188,6 +203,24 @@ impl Agents {
 
     /// The terminal of agent `id`, as herdr-core has it now.
     fn find(&self, client: &HcClient, id: &str) -> Result<(HcTerminal, AgentKind), Failure> {
+        let (terminal, kind) = self.find_any(client, id)?;
+        match kind {
+            Some(kind) => Ok((terminal, kind)),
+            None => Err(failure(
+                StatusCode::FORBIDDEN,
+                "not_an_agent",
+                "This terminal does not run an agent",
+            )),
+        }
+    }
+
+    /// The terminal with `id`, an agent's or not, as herdr-core has it now;
+    /// and which agent it is labelled as, if any.
+    pub(crate) fn find_any(
+        &self,
+        client: &HcClient,
+        id: &str,
+    ) -> Result<(HcTerminal, Option<AgentKind>), Failure> {
         let wanted = BTreeMap::from([
             (labels::OWNER.to_owned(), "1".to_owned()),
             (labels::TERMINAL.to_owned(), id.to_owned()),
@@ -222,14 +255,7 @@ impl Agents {
             });
         };
         let kind = terminal.labels.get(labels::KIND).and_then(|kind| AgentKind::parse(kind));
-        match kind {
-            Some(kind) => Ok((terminal, kind)),
-            None => Err(failure(
-                StatusCode::FORBIDDEN,
-                "not_an_agent",
-                "This terminal does not run an agent",
-            )),
-        }
+        Ok((terminal, kind))
     }
 
     /// The terminal of agent `id`, if a phone may type into it now.
@@ -238,11 +264,15 @@ impl Agents {
         client: &HcClient,
         id: &str,
     ) -> Result<(HcTerminal, AgentKind), Failure> {
+        // With typing into shells allowed, what is refused here is only
+        // that these requests are an agent's: a shell is typed into on its
+        // stream.
+        let shells = self.shell_input();
         let (terminal, kind) = self.find(client, id).map_err(|failure| match failure.1 {
-            "not_an_agent" => shell_input_off("This terminal is not an agent's"),
+            "not_an_agent" if !shells => shell_input_off("This terminal is not an agent's"),
             _ => failure,
         })?;
-        may_type(&terminal, kind)?;
+        may_type(&terminal, kind, shells)?;
         Ok((terminal, kind))
     }
 
@@ -251,7 +281,7 @@ impl Agents {
     }
 
     /// Phones have typed into `id`: no screen read before this is current.
-    fn note_typing(&self, id: &str) {
+    pub(crate) fn note_typing(&self, id: &str) {
         *self.typed.lock().entry(id.to_owned()).or_default() += 1;
     }
 
@@ -277,8 +307,9 @@ impl Agents {
         let address = &terminal.address;
         let text = client.read(address, 0).map_err(|error| core_failure(error, address))?;
         let screen = self.fingerprint(typed, &terminal, kind, &text).token();
-        let refused = may_type(&terminal, kind)
-            .and_then(|()| not_in_shell_mode(&text))
+        let shells = self.shell_input();
+        let refused = may_type(&terminal, kind, shells)
+            .and_then(|()| if shells { Ok(()) } else { not_in_shell_mode(&text) })
             .err()
             .map(|Failure(_, kind, _)| kind.to_owned());
         let (text, truncated) = end_of(&text, MAX_SCREEN);
@@ -339,7 +370,7 @@ impl Agents {
 
     // --- Answering ---
 
-    fn pressing_lock(&self, id: &str) -> Arc<Mutex<()>> {
+    pub(crate) fn pressing_lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut pressing = self.pressing.lock();
         // Agents come and go; a lock nobody holds is not worth keeping.
         if pressing.len() > 256 {
@@ -386,7 +417,7 @@ impl Agents {
             ));
         }
         // These can only leave that mode; another might run what is typed.
-        if !matches!(key, Key::Esc | Key::CtrlC | Key::Backspace) {
+        if !matches!(key, Key::Esc | Key::CtrlC | Key::Backspace) && !self.shell_input() {
             not_in_shell_mode(&text)?;
         }
         if cut_off(ended) {
@@ -448,7 +479,7 @@ impl Agents {
                 "There is nothing in the message to type",
             ));
         }
-        if runs_in_a_shell(&message) {
+        if runs_in_a_shell(&message) && !self.shell_input() {
             return Err(shell_input_off(
                 "A message with a line starting with ! could be run as a shell command",
             ));
@@ -460,7 +491,9 @@ impl Agents {
         let (terminal, kind) = self.find_to_type(&watcher, id)?;
         let address = terminal.address.clone();
         let screen = watcher.read(&address, 0).map_err(|error| core_failure(error, &address))?;
-        not_in_shell_mode(&screen)?;
+        if !self.shell_input() {
+            not_in_shell_mode(&screen)?;
+        }
         if terminal.reported_state() == Some("blocked") || looks_like_a_prompt(&screen) {
             return Err(needs_input());
         }
@@ -495,7 +528,10 @@ impl Agents {
                     if done.load(Ordering::Acquire) {
                         return;
                     }
-                    if cut_off(ended) || became_a_shell(&watcher, &address, kind) {
+                    // Allowed into shells when it was asked, perhaps not now.
+                    if cut_off(ended)
+                        || (!self.shell_input() && became_a_shell(&watcher, &address, kind))
+                    {
                         withdrawn.store(true, Ordering::Release);
                         client.hang_up();
                         return;
@@ -573,17 +609,22 @@ fn runs_in_a_shell(message: &str) -> bool {
     })
 }
 
-fn session_over() -> Failure {
+pub(crate) fn session_over() -> Failure {
     failure(StatusCode::UNAUTHORIZED, "unauthorized", "This phone's session has ended")
 }
 
 /// Whether a phone may type into this terminal now: the agent must be
-/// running, and be what would read it.
-fn may_type(terminal: &HcTerminal, kind: AgentKind) -> Result<(), Failure> {
+/// running, and, unless typing into `shells` is allowed, be what would
+/// read it.
+pub(crate) fn may_type(
+    terminal: &HcTerminal,
+    kind: AgentKind,
+    shells: bool,
+) -> Result<(), Failure> {
     if !terminal.is_live() {
         return Err(not_running());
     }
-    if !is_the_agent(terminal, kind) {
+    if !shells && !is_the_agent(terminal, kind) {
         return Err(shell_input_off(
             "What runs in this terminal now is not the agent, so nothing can be typed into it from a phone",
         ));
@@ -591,7 +632,7 @@ fn may_type(terminal: &HcTerminal, kind: AgentKind) -> Result<(), Failure> {
     Ok(())
 }
 
-fn not_in_shell_mode(screen: &str) -> Result<(), Failure> {
+pub(crate) fn not_in_shell_mode(screen: &str) -> Result<(), Failure> {
     if in_shell_mode(screen) {
         return Err(shell_input_off(
             "This agent is taking a shell command (its prompt is in ! mode)",

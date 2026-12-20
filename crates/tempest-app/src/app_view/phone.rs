@@ -192,8 +192,9 @@ impl AppCore {
         .detach();
     }
 
-    /// Change where the daemon listens. It follows `settings.json` within
-    /// half a second.
+    /// Change where the daemon listens, or whether phones type into
+    /// shells. It follows `settings.json` within half a second for the
+    /// first, and reads it at each thing typed for the second.
     fn set_phone_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let Some(seen) = self.phone.seen.as_mut() else {
             return;
@@ -518,12 +519,47 @@ pub(super) fn phone_page(view: &WeakEntity<AppView>) -> SettingPage {
         )
         .group(
             SettingGroup::new()
+                .title("Typing from a phone")
+                .description(
+                    "A paired phone can always type into your agents: answer them, send them messages, press keys. It cannot type into a shell unless you allow it here.",
+                )
+                .item(
+                    SettingItem::new("Allow typing into shells", shells_switch(view))
+                        .description(
+                            "Off, a phone can watch your shell tabs but not type into them, and cannot run a shell command through an agent. On, a paired phone can run any command on this Mac and on your SSH hosts, as you: whoever holds an unlocked paired phone can read, change or delete anything you can. Only this switch changes it; no phone can turn it on. Turning it off stops shell typing at once, on terminals a phone already has open too.",
+                        )
+                        .keywords(["phone", "shell", "typing", "input", "keyboard", "terminal", "command"]),
+                ),
+        )
+        .group(
+            SettingGroup::new()
                 .title("Details")
                 .item(
                     SettingItem::render(move |_, _, cx| details_field(&details_view, cx))
                         .keywords(["phone", "companion", "certificate", "fingerprint", "log"]),
                 ),
         )
+}
+
+/// The switch that lets paired phones type into shells. The daemon reads
+/// it from `settings.json` each time a phone types.
+fn shells_switch(view: &WeakEntity<AppView>) -> SettingField<bool> {
+    let (reader, writer) = (view.clone(), view.clone());
+    SettingField::switch(
+        move |cx| {
+            reader.upgrade().is_some_and(|app| {
+                let seen = &app.read(cx).core.read(cx).phone.seen;
+                seen.as_ref().is_some_and(|seen| seen.settings.shell_input)
+            })
+        },
+        move |on, cx| {
+            let _ = writer.update(cx, |this, cx| {
+                this.core.update(cx, |core, cx| {
+                    core.set_phone_settings(|settings| settings.shell_input = on, cx);
+                });
+            });
+        },
+    )
 }
 
 /// A switch for one of the two networks.
@@ -1089,7 +1125,9 @@ mod tests {
         };
         show(2, cx);
         assert!(cx.debug_bounds("phone-pair").is_some(), "pairing is offered");
+        // "Typing from a phone", with the switch for shells.
         show(4, cx);
+        show(5, cx);
         assert!(cx.debug_bounds("phone-copy-log").is_some(), "the log is shown");
         assert!(cx.debug_bounds("phone-copy-token").is_none(), "there is no token any more");
 

@@ -50,8 +50,8 @@ come first.
    - The status is worked out on the Mac (`tempest-companion/src/model.rs`,
      using `tempest-core::attention::Activity::from_report`, the rule the
      sidebar's dots use). No phone ever reads a herdr-core label.
-   - Live terminals (later) are the one place raw bytes cross, as VT
-     output.
+   - Live terminals ("Live terminals" below) are the one place raw
+     bytes cross: VT output to the phone, typed bytes from it.
 
 ## Security: TLS, pairing and sessions
 
@@ -122,7 +122,7 @@ file has one writer, except `phones.json`, whose two writers take a lock.
 | File | Written by | Holds |
 |---|---|---|
 | `tls-key.der`, `tls-cert.der` | daemon | The TLS private key (PKCS#8) and certificate |
-| `settings.json` | app | `port`, `localNetwork`, `tailscale`. Missing or unreadable means loopback only, on the channel's port |
+| `settings.json` | app | `port`, `localNetwork`, `tailscale`, `shellInput`. Missing or unreadable means loopback only, on the channel's port, and no typing into shells |
 | `pairing.json` | app makes it; the daemon deletes it | The open pairing code: its `id`, the SHA-256 of the code, `createdAt`, `expiresAt`. Never the code itself |
 | `pairing-decision.json` | app; the daemon deletes it | Allow or deny for one waiting phone, by code id and phone id |
 | `phones.json` | daemon adds, app removes, both holding `flock` on `phones.lock` | Paired phones: `id`, `name`, `publicKey`, `pairedAt` |
@@ -348,6 +348,7 @@ All replies are JSON. Times are milliseconds since 1970.
 | `GET /v1/agents` | yes | `{ "agents": [Agent] }` | `AgentList` |
 | `GET /v1/terminals` | yes | `{ "terminals": [Terminal] }` (feature `terminals`) | `TerminalList` |
 | `GET /v1/events` | yes | WebSocket of `Event` messages | `Event` |
+| `GET /v1/terminals/{id}/stream` | yes | WebSocket of one live terminal, an agent's or a shell's (feature `terminal-stream`; typing into it, `terminal-input`) | `StreamMessage` |
 | `GET /v1/agents/{id}/screen` | yes | An agent's screen (feature `read`) | `AgentScreen` |
 | `GET /v1/agents/{id}/history` | yes | Its screen and what is above it (`read`) | `AgentHistory` |
 | `POST /v1/agents/{id}/send` | yes | Takes `SendRequest`; a message to it (feature `input`) | `InputReply` |
@@ -364,8 +365,15 @@ Request bodies are JSON (`Content-Type: application/json`), at most
 { "name": "tempest-companion", "version": "0.29.0",
   "apiVersions": ["v1"],
   "features": ["worktrees", "agents", "events", "pairing", "terminals",
-               "read", "input", "seen"] }
+               "read", "input", "seen", "terminal-stream", "terminal-input"],
+  "shellInput": false }
 ```
+
+`shellInput` (from 0.53) is whether the Mac's user has turned on "Allow
+typing into shells" ("Typing" under "Live terminals"). It is there only
+for a caller with a session; a phone that does not find it treats it as
+false. It is read when `hello` is asked, so ask again when the app comes
+to the front.
 
 An **agent** is a coding-agent terminal of Tempest's (Claude, Codex, Pi,
 Antigravity). Its fields:
@@ -526,7 +534,8 @@ get here is marked "tried".
   too. While such an agent works or asks, the answer is its screen alone
   and `complete` is false.
 - An agent that has ended can be read until its terminal is removed.
-  Terminals that are not agents cannot be read yet (`not_an_agent`).
+  Terminals that are not agents cannot be read this way (`not_an_agent`);
+  watch them on the stream ("Live terminals").
 - `inputRefused` says beforehand whether input would be refused, with the
   error kind it would get (`shell_input_off`, `agent_not_running`); null
   when it would be taken.
@@ -578,9 +587,11 @@ clears when the label changes.
 
 ### Never a shell
 
-Input reaches only a running agent. Every input request looks at
-herdr-core afresh, just before typing; nothing comes from the lists. It is
-refused with `shell_input_off` unless all of these hold:
+Input reaches only a running agent, unless the Mac's user has turned on
+"Allow typing into shells" in Settings → Phone (below, and "Typing" under
+"Live terminals"). Every input request looks at herdr-core afresh, just
+before typing; nothing comes from the lists. While that switch is off, it
+is refused with `shell_input_off` unless all of these hold:
 
 1. **The terminal is one of Tempest's agent terminals** (by its labels),
    the only running one with that id. A shell is refused whatever runs in
@@ -606,6 +617,17 @@ refused with `shell_input_off` unless all of these hold:
 While a message waits for text being typed on the Mac, the daemon looks
 again ten times a second, and withdraws it if 2 or 3 stops holding or
 the phone is removed. The answer is then `delivery_unknown`.
+
+**With "Allow typing into shells" on** (from 0.53), rules 2 and 3 are not
+applied: the user has said a phone may run commands, so `send`, `keys` and
+`interrupt` reach an agent's terminal whatever runs in it, a `!` line
+included, and `inputRefused` says so. The switch is read from
+`settings.json` at each request, and while a message waits for text being
+typed on the Mac, so turning it off takes effect on the next thing typed.
+Rule 1 stays, because these endpoints are for agents: a terminal that is
+not an agent's has no `screen` to press a key on, and is typed into on its
+stream. With the switch on they answer such a terminal `not_an_agent`
+instead of `shell_input_off`.
 
 What this does not catch:
 
@@ -717,6 +739,242 @@ Nothing of a screen, a message or a key is logged or written down by the
 daemon. (`Control::send` records a message in the agent's inbox file on the
 Mac, as it does for one from the command line.)
 
+## Live terminals
+
+Designed in session 8 of the mobile plan, before the code (from 0.53;
+features `terminal-stream` and `terminal-input`). What was tried on
+herdr-core 0.1.22 to get here is marked "tried".
+
+`GET /v1/terminals/{id}/stream[?history=N]` upgrades to a WebSocket that
+carries one running terminal: an agent's or a shell's, on this Mac or on
+an SSH host herdr-core reaches. `{id}` is an agent's or a terminal's id
+from the lists. `history` is how many lines above the screen to send first
+(0 unless said, at most 1,000).
+
+### How it watches: the attach mode
+
+The daemon opens herdr-core's `terminal.attach` with `observe: true` and
+`resize_notifications: true`, and a viewer size of 0×0. What those do
+(tried, with a second viewer standing in for the desktop and a `WINCH`
+trap in the shell):
+
+- **`observe`** is "watch only: never type or resize". An observer's
+  size is ignored, and so are the bytes and the resize and focus frames
+  it sends. The terminal keeps its size, its program gets no `SIGWINCH`,
+  and the desktop's viewer is sent nothing because an observer came or
+  went. The observer first gets a repaint of the screen at the terminal's
+  own size (it begins by resetting every mode and clearing the screen),
+  then the same bytes every viewer gets. **This is the mode that never
+  disturbs the desktop.**
+- **`resize_notifications`** asks herdr-core to tell an observer the
+  terminal's size: a size frame before the first repaint, and whenever
+  the size changes, a size frame followed by a whole new repaint at that
+  size. Without it an observer is told nothing and repainted never: it
+  goes on getting bytes meant for a screen of another size. The reply
+  says whether the whole path honours it. Where it does not (an SSH host
+  with an older herdr-core) the daemon asks the terminal's size once a
+  second and attaches again when it has changed.
+- **`display`** is the viewer's own colours and cell size, which
+  herdr-core uses to answer a program that asks its terminal for them
+  (OSC 10 and 11, the cell size in pixels). The answer comes from the
+  viewer that types, the desktop's, and an observer's `display` changes
+  nothing (tried: with both attached, the program was told the desktop's
+  background). The daemon sends none.
+- **A viewer that is not an observer** owns the size while it is the one
+  typing: herdr-core sizes the terminal to the viewer that last typed or
+  resized. So a phone must never be one at a size of its own (tried: its
+  first key resized the desktop's terminal). A viewer of **0×0** has no
+  size: it can type, and the terminal stays as it was (tried). That is
+  how the daemon types ("Typing" below).
+- **Flow control.** herdr-core sends a viewer 256 KiB and then waits for
+  it to say it has taken them, holding the rest for that viewer alone:
+  the program and the other viewers are not slowed (tried: 3 MB of output
+  reached the desktop's viewer in 0.2 s beside one that took nothing).
+  The daemon takes everything at once and does its own dropping (below).
+
+### Frames
+
+| From | Frame | Is |
+|---|---|---|
+| daemon | text | One JSON `StreamMessage`, tagged by `type` |
+| daemon | binary | The terminal's output, exactly as its program wrote it (VT), in order. A frame may end anywhere, part-way through a character or an escape sequence |
+| phone | binary | Bytes to type, exactly as a terminal would send them. At most 16 KiB a frame |
+| phone | text | Nothing yet; ignored |
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `screen` | `columns`, `rows`, `reason` | The terminal is this size, and the binary frames that follow begin with a whole repaint of it: every mode reset, the screen cleared and drawn. Set the emulator to that size; anything it showed can be replaced. `reason` is `open` (the first message), `resized`, `lagged` (output was skipped, see "A slow phone") or `reattached` (the daemon lost the terminal and found it again) |
+| `input` | `refused` | Whether typing would be refused now, and with which error kind (`shell_input_off`, `agent_not_running`); null when it would be taken. Sent after the first `screen`, and again when the answer is seen to change: within half a second of the switch, within about two of an agent becoming a shell, and after anything is refused. A hint only: every frame typed is checked whatever was last said |
+| `refused` | `kind`, `message` | Something the phone sent was not typed, or not all of it. `kind` is an error kind from "Errors" |
+| `ended` | `reason`, `exitCode` | The stream is over, and the daemon closes it (code 1000). `exited`: the program ended, with `exitCode` if known. `unavailable`: the terminal could not be reached for a minute |
+| `heartbeat` | | Sent after 15 s with nothing else |
+
+Rules:
+
+- **The phone draws at the terminal's size**, never its own, and scales
+  or scrolls to fit. Nothing it sends can change the size.
+- **The first frames are the current screen**: `screen` with reason
+  `open`, then `input`, then the repaint (after `history` lines, if asked
+  for).
+- **How it grows.** Binary frames are output one way and typed bytes the
+  other, for ever. Everything else is a text message with a `type`; a
+  phone ignores a `type` or a `reason` it does not know, and the daemon
+  ignores text messages and query parameters it does not know.
+- **Before the upgrade** the answer is an ordinary error: `agent_not_found`,
+  `agent_not_running` (the program has ended; read an agent's last screen
+  with `screen`), `agent_changed`, `host_unreachable`,
+  `herdr_core_unavailable`, or `too_busy` (a phone may hold 4 streams,
+  all phones 16).
+- **The daemon closes the stream with code 4401** when the session it was
+  opened under ends: it ran out, the phone was removed, or the network it
+  came in through was turned off. Open a new session and a new stream;
+  it starts with the screen.
+- **Loss and `restarted`.** When herdr-core ends the attachment without
+  the program having exited (the program was lost and its terminal is
+  kept, herdr-core itself restarts, the link to an SSH host drops), the
+  daemon looks the terminal up again and attaches again, trying five
+  times a second for up to a minute (tried: herdr-core refuses the attach
+  as `unavailable` until its `restarted` event, about 1.5 s after a kept
+  program is killed). The phone sees only heartbeats, then `screen` with
+  reason `reattached` and a repaint. If another running terminal has
+  taken the id meanwhile (a tab started again), that is the one it
+  finds.
+
+### A slow phone
+
+A phone on a bad network must never make herdr-core, the desktop or
+another phone wait. So:
+
+- **The daemon takes herdr-core's bytes as they come**, whatever the
+  phone does, and holds at most 1 MiB for each stream.
+- **Over that, it drops and resyncs.** Everything held is thrown away
+  and nothing more is kept until the phone has caught up. Then the
+  daemon attaches again and the phone gets `screen` with reason `lagged`
+  and a repaint of the screen as it is now. At most once a second: under
+  a flood of output a phone gets about one picture of the screen a
+  second instead of every byte.
+- **A phone that takes nothing for 30 seconds is cut off**: the
+  connection is dropped, with no close frame, since none could be
+  delivered.
+- **Typed bytes wait their turn.** The daemon reads the next thing a
+  phone typed only once it has dealt with the last, so a phone cannot
+  queue more than the connection holds.
+
+Dropping and resyncing was chosen over closing. A terminal is a screen,
+not a log: what a late phone needs is the screen as it is, which a
+repaint gives in one step and a few kilobytes. Closing would have the
+phone reconnect, sign for a session perhaps, and ask for the same
+repaint, and on a network that is slow all the time it would do that for
+ever. What is lost is scrollback: lines that went by during the gap are
+not in the repaint. `GET /v1/agents/{id}/history` reads them for an
+agent.
+
+### Typing
+
+Typed bytes go to herdr-core through a second attachment, of 0×0, which
+never sets the size (above). It is opened when a phone first types. Each
+binary frame is judged when it arrives, against herdr-core as it is at
+that moment; nothing is remembered from the frame before, the lists or
+`input`. A refusal comes back as a `refused` message, and what is left
+of that frame is not typed.
+
+**Shells.** A terminal that is not one of Tempest's agent terminals
+takes input only while **"Allow typing into shells"** is on in
+Settings → Phone. Otherwise: `shell_input_off`.
+
+- It is off by default, and only the Mac can turn it on: it is
+  `shellInput` in `settings.json`, which the app writes and the daemon
+  only reads. No endpoint changes it.
+- The daemon reads the file for every frame typed, so turning it off
+  stops shell input at once, on open streams too: the next frame is
+  refused. (`input` and `hello` follow within half a second.)
+- Turning it on means that a paired phone can run any command as the
+  Mac's user. Settings says so in those words.
+- `hello` carries `shellInput`, and each stream says `input`, so that a
+  phone never offers typing that would be refused.
+
+**Agents**, with the switch off, are typed into under the rules of
+"Never a shell", made for bytes. They are checked for every frame:
+
+1. The terminal is one of Tempest's agent terminals, and the agent is
+   what runs in it now (rules 1 and 2 there). An agent that has dropped
+   to a shell is refused from the next frame on.
+2. Its prompt is not in `!` mode. While it is, only Esc, Ctrl-C and
+   Backspace are typed, which can only leave it.
+3. **Enter waits for the screen.** Text and plain movement (the arrows,
+   Home, End, Page Up and Down, Insert, Delete, Tab, Shift-Tab,
+   Backspace, Esc by itself, Ctrl-C, mouse and focus reports) are typed
+   at once. Enter and every other control character or escape sequence
+   is typed only once the agent has had 0.3 s to draw what phones typed
+   before it, and the screen has then been looked at again. So `!ls` and
+   Enter sent together type `!ls`, find the prompt in `!` mode, and
+   refuse the Enter. A sequence that names a key (`CSI … u`,
+   `CSI 27;…~`) is held the same way, since it can spell a `!` or an
+   Enter; so is a frame that follows one ending part-way through an
+   escape sequence.
+4. **Ctrl-G and Ctrl-X are refused**, however they are spelled: Claude
+   and Codex open an editor with them, over themselves, and what is
+   typed there is not typed into the agent.
+
+With the switch on, an agent's terminal is typed into like any other:
+none of 1 to 4 is looked at, and there is no wait.
+
+Either way the program must be running (`agent_not_running`), the session
+must still be live, and one frame is typed at a time for each terminal,
+in turn with `keys`. A phone's typing here also makes every `screen`
+read before it stale for `keys` ("Never the wrong prompt").
+
+**The screen check does not apply.** `keys` presses one named key on a
+screen the user was shown, and refuses if the screen has changed. A
+stream carries raw bytes as fast as they are typed, with no `screen` to
+compare and no `requestId`: a key lands on whatever is there when it
+arrives, as it does at the Mac's own keyboard. A phone that wants the
+check (a permission prompt answered from a notification, say) uses
+`keys`. A phone whose connection drops does not know whether its last
+bytes arrived; it sees the screen when it opens the stream again, and
+must not send them again by itself.
+
+What typing into an agent does not catch, beyond what "Never a shell"
+lists:
+
+- Any key the agent itself binds to running or opening something. Ctrl-G
+  and Ctrl-X are refused because Claude and Codex bind them so today; a
+  key bound otherwise, or by another agent, is not known here. If what
+  opens becomes the terminal's foreground program, rule 1 refuses from
+  then on; an editor an agent runs inside itself is not seen.
+- An answer to a prompt that changed under the user's thumb. That is
+  what `keys` is for.
+- An agent slower than 0.3 s to draw a `!` typed just before an Enter
+  (a busy SSH host). The same wait and the same gap as after a key
+  ("Never the wrong prompt").
+
+### How fast
+
+A key's round trip through the daemon, on loopback: one byte sent on the
+stream, to its echo arriving on the same stream. Measured by
+`tests/streaming.rs` (`cargo test --release -p tempest-companion --test
+streaming -- --ignored --nocapture`), 200 keys each, on an M5 Max, herdr-core
+0.1.22, two runs:
+
+| Typed into | Median | 95th | Slowest |
+|---|---|---|---|
+| A shell, "Allow typing into shells" on | 0.33–0.36 ms | 0.53–0.61 ms | 0.90 ms |
+| An agent, the switch on (no checks but the session) | 0.33–0.37 ms | 0.58 ms | 1.06 ms |
+| An agent, the switch off (every check made, for each key) | 0.37–0.38 ms | 0.52–0.63 ms | 1.05 ms |
+
+That is TLS, the WebSocket, the checks, herdr-core in and out, and the
+program's own echo. The checks cost a few hundredths of a millisecond
+for an ordinary key. A held key (Enter and the others under rule 2) is
+different by design: it waits until 0.3 s after the last thing typed, so
+a line and its Enter sent together take a third of a second.
+
+The phone measures Wi-Fi and Tailscale.
+
+### What is kept, and what is logged
+
+Nothing a terminal printed and nothing a phone typed is logged or
+written down by the daemon, and no error message carries any of it.
+
 ## The event stream
 
 `GET /v1/events[?epoch=E&since=N]` upgrades to a WebSocket. The daemon
@@ -783,11 +1041,11 @@ change. Kinds so far:
 | `herdr_core_unavailable` | 503 | herdr-core is not running | Show "Tempest's terminals are not running" |
 | `internal` | 500 | Anything else | |
 | `agent_not_found` | 404 | No agent or terminal has that id | Drop it; wait for the event |
-| `not_an_agent` | 403 | `screen` or `history` of a terminal that is not an agent's | |
+| `not_an_agent` | 403 | `screen` or `history` of a terminal that is not an agent's; also `send`, `keys` or `interrupt` for one while typing into shells is allowed | Use its stream |
 | `agent_not_running` | 409 | Input for an agent that has ended | Show it as ended |
 | `agent_changed` | 409 | Two running terminals claim the id, or another took its place just now | Read the screen again |
 | `agent_needs_input` | 409 | `send` to an agent at a prompt. Nothing was typed | Show the prompt and the keys |
-| `shell_input_off` | 403 | What is typed would or might reach a shell ("Never a shell") | Say so; offer no retry |
+| `shell_input_off` | 403 | What is typed would or might reach a shell ("Never a shell"), and "Allow typing into shells" is off. On a stream it comes as a `refused` message | Say so, and that Settings → Phone on the Mac allows it; offer no retry |
 | `screen_changed` | 409 | `keys` for a screen that is not there any more. Nothing was pressed | Read and show the screen; let the user decide |
 | `epoch_changed` | 409 | Input carrying another run's `epoch`. Nothing was typed by this request | See "Never twice" |
 | `request_id_reused` | 409 | A `requestId` used for something else | A bug in the phone; make a new id |
@@ -885,7 +1143,8 @@ build it comes from. It never starts herdr-core itself.
 
 `tests/security.rs` is a phone written in Rust, over real TLS on
 loopback: pairing, and every refusal in the threat model that a test can
-show. `tests/daemon.rs` pairs the same way before it follows agents on a
+show, those of the terminal stream included. `tests/streaming.rs` watches
+and types into terminals on a scratch herdr-core. `tests/daemon.rs` pairs the same way before it follows agents on a
 scratch herdr-core. `tests/answering.rs` reads and answers stand-in agents
 on one, on this Mac and through a second core standing in for an SSH
 host. One test is left out of the usual run because it
@@ -899,8 +1158,6 @@ cargo test -p tempest-companion --test security -- --ignored
 
 These come in later sessions of the mobile plan, as growth:
 
-- typing into shells, and the switch that allows it (session 8);
 - `launch` and `worktree create`;
-- the terminal stream;
 - the notification key and push (session 11);
 - the daemon's own connection state on the event stream.

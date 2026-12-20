@@ -97,11 +97,15 @@ pub struct Settings {
     pub local_network: bool,
     /// Listen on this Mac's Tailscale address.
     pub tailscale: bool,
+    /// "Allow typing into shells": a paired phone may type into any
+    /// terminal, which is running any command as the user. Off unless the
+    /// user turns it on here; nothing a phone sends can.
+    pub shell_input: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: default_port(), local_network: false, tailscale: false }
+        Self { port: default_port(), local_network: false, tailscale: false, shell_input: false }
     }
 }
 
@@ -466,7 +470,9 @@ mod tests {
         std::fs::write(files.settings(), br#"{"port": 80, "tailscale": true}"#).unwrap();
         let read = files.read_settings();
         assert_eq!((read.port, read.tailscale, read.local_network), (default_port(), true, false));
-        let chosen = Settings { port: 7555, local_network: true, tailscale: false };
+        assert!(!read.shell_input, "off unless the file says otherwise");
+        let chosen =
+            Settings { port: 7555, local_network: true, tailscale: false, shell_input: true };
         files.write_settings(&chosen).unwrap();
         assert_eq!(files.read_settings(), chosen);
     }

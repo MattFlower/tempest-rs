@@ -18,4 +18,6 @@ pub mod program;
 pub mod schema;
 pub mod screen;
 pub mod server;
+pub mod stream;
 pub mod tls;
+pub mod typing;

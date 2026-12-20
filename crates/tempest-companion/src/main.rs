@@ -20,6 +20,7 @@ use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_companion::listen::{Listeners, Serving};
 use tempest_companion::once::Once;
 use tempest_companion::server::{Companion, HEARTBEAT};
+use tempest_companion::stream::{self, Streams};
 use tempest_companion::{net, tls};
 use tempest_core::companion::store::MIN_PORT;
 use tempest_core::companion::{DaemonState, Files};
@@ -109,10 +110,12 @@ fn main() {
 
     let hub = Hub::new();
     let auth = Arc::new(Auth::new(files.clone(), identity.fingerprint.clone(), Limits::default()));
+    let agents = Agents::new(hub.clone(), core.clone(), paths.clone());
     let companion = Arc::new(Companion {
         hub: hub.clone(),
         auth: auth.clone(),
-        agents: Agents::new(hub.clone(), core.clone(), paths.clone()),
+        streams: Streams::new(agents.clone(), core.clone(), stream::Limits::default()),
+        agents,
         asked: Once::default(),
         heartbeat: HEARTBEAT,
     });

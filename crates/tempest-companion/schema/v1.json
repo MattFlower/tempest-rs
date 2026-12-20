@@ -28,6 +28,15 @@
       },
       "auth": true
     },
+    "GET /v1/terminals/{id}/stream": {
+      "websocket": true,
+      "message": "#/$defs/StreamMessage",
+      "binary": "from the daemon, the terminal's output; from the phone, bytes to type",
+      "query": {
+        "history": "integer"
+      },
+      "auth": true
+    },
     "GET /v1/agents/{id}/screen": {
       "query": {
         "since": "string"
@@ -107,7 +116,14 @@
           "items": {
             "type": "string"
           },
-          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events),\n`read` (an agent's `screen` and `history`), `input` (its `send`,\n`keys` and `interrupt`), `seen`, and later others. Unknown names are\nignored."
+          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events),\n`read` (an agent's `screen` and `history`), `input` (its `send`,\n`keys` and `interrupt`), `seen`, `terminal-stream`\n(`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that\nstream), and later others. Unknown names are ignored."
+        },
+        "shellInput": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the Mac's user has turned on \"Allow typing into shells\".\nWhile it is off, only agents take input. Given only to a caller\nwith a session; absent means off."
         }
       },
       "required": [
@@ -1151,6 +1167,160 @@
         "seenTurn"
       ],
       "description": "The reply to `POST /v1/agents/{id}/seen`."
+    },
+    "StreamMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "screen"
+            },
+            "columns": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "rows": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "reason": {
+              "$ref": "#/$defs/ScreenReason"
+            }
+          },
+          "required": [
+            "type",
+            "columns",
+            "rows",
+            "reason"
+          ],
+          "description": "The terminal is this size, and the binary messages that follow\nbegin with a whole repaint of it. Sent first, and before every\nlater repaint."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "input"
+            },
+            "refused": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Whether typing would be refused now, with the error kind it would\nget (`shell_input_off`, `agent_not_running`); null when it would be\ntaken. A hint: each thing typed is judged when it arrives."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "refused"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "kind",
+            "message"
+          ],
+          "description": "Something the phone sent was not typed, or not all of it. `kind` is\nan error kind, as in `ErrorReply`."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ended"
+            },
+            "reason": {
+              "$ref": "#/$defs/EndReason"
+            },
+            "exitCode": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "description": "How the program ended, when `reason` is `exited`, if known."
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "description": "The stream is over; the daemon closes it after this."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "heartbeat"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Sent after 15 seconds with nothing else, so a phone can tell a\nquiet terminal from a dead connection."
+        }
+      ],
+      "description": "One text message on `GET /v1/terminals/{id}/stream`, from the daemon to\nthe phone. Binary messages on that stream are the terminal's output,\nand from the phone the bytes to type. A phone ignores a `type` it does\nnot know."
+    },
+    "ScreenReason": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "open",
+          "description": "The stream has just opened."
+        },
+        {
+          "type": "string",
+          "const": "resized",
+          "description": "The terminal's size changed."
+        },
+        {
+          "type": "string",
+          "const": "lagged",
+          "description": "The phone was too slow, and output was skipped."
+        },
+        {
+          "type": "string",
+          "const": "reattached",
+          "description": "The daemon lost the terminal (its program was lost and replaced,\nherdr-core restarted, an SSH host's link dropped) and found it again."
+        }
+      ],
+      "description": "Why a `screen` message was sent. A phone treats a value it does not\nknow like any other: it resizes and lets the repaint replace what it\nshowed."
+    },
+    "EndReason": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "exited",
+          "description": "The terminal's program ended."
+        },
+        {
+          "type": "string",
+          "const": "unavailable",
+          "description": "The terminal could not be reached for a minute."
+        }
+      ],
+      "description": "Why a stream ended. A phone treats a value it does not know as\n`unavailable`."
     }
   }
 }

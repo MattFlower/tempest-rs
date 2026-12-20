@@ -1155,7 +1155,7 @@ fn run_review_inner(
     };
     check_cancelled()?;
     if let Some(capture) = &request.eval_capture {
-        capture.validate(paths, worktree, request.full)?;
+        capture.validate(paths.root(), worktree, request.full)?;
     }
     report_stage("Preparing diff");
     let review_id = request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned);
@@ -1181,7 +1181,7 @@ fn run_review_inner(
 
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
     if let Some(capture) = &request.eval_capture {
-        capture.validate(paths, &scope.worktree, request.full)?;
+        capture.validate(paths.root(), &scope.worktree, request.full)?;
     }
     check_cancelled()?;
     let arch_violations = crate::arch::check::review_diff(
@@ -2030,6 +2030,31 @@ fn run_review_inner(
         if earlier.is_some() {
             return Err("evaluation pair capture is not allowed during re-reviews".to_owned());
         }
+        let tier_str = |tier: Tier| match tier {
+            Tier::Fix => "fix",
+            Tier::Ask => "ask",
+            Tier::FollowUp => "follow_up",
+            Tier::Withheld => "withheld",
+        };
+        let severity_str = |severity: Severity| match severity {
+            Severity::Nit => "nit",
+            Severity::Minor => "minor",
+            Severity::Major => "major",
+            Severity::Blocker => "blocker",
+        };
+        let side_from = |item: &Assessed, slot: usize| eval_capture::CapturedPairSide {
+            reviewer: item.reviewer,
+            agent: names.get(item.reviewer).cloned().unwrap_or_default(),
+            slot,
+            grounded: item.grounded,
+            shown: item.withheld.is_none(),
+            severity: severity_str(item.severity).to_owned(),
+            focused: item.raw.focused,
+            file: item.file.clone().unwrap_or_else(|| item.raw.file.trim().to_owned()),
+            line: item.raw.line,
+            title: item.raw.title.trim().to_owned(),
+            failure_scenario: item.raw.failure_scenario.trim().to_owned(),
+        };
         let final_by_id: HashMap<&str, Tier> =
             report.findings.iter().map(|f| (f.id.as_str(), f.tier)).collect();
         let accepted_pairs = accepted_pair_tracks
@@ -2038,7 +2063,7 @@ fn run_review_inner(
                 let left = assessed[0].get(track.slot_a)?;
                 let right = assessed[1].get(track.slot_b)?;
                 let finding_id = pre_to_final.get(&track.pre_sort_id)?.clone();
-                let final_tier = *final_by_id.get(finding_id.as_str())?;
+                let final_tier = tier_str(*final_by_id.get(finding_id.as_str())?).to_owned();
                 Some(eval_capture::CapturedPair {
                     slot_a: track.slot_a,
                     slot_b: track.slot_b,
@@ -2047,8 +2072,8 @@ fn run_review_inner(
                     pre_sort_id: track.pre_sort_id,
                     finding_id,
                     final_tier,
-                    side_a: eval_capture::side_from_assessed(left, track.slot_a, &names),
-                    side_b: eval_capture::side_from_assessed(right, track.slot_b, &names),
+                    side_a: side_from(left, track.slot_a),
+                    side_b: side_from(right, track.slot_b),
                 })
             })
             .collect();
@@ -2065,13 +2090,15 @@ fn run_review_inner(
             reviewer_finding_counts: [assessed[0].len(), assessed[1].len()],
             accepted_pairs,
         };
-        eval_capture::write_pair_capture(
-            capture_cfg,
-            paths,
-            &scope.worktree,
-            request.full,
-            &capture,
-        )?;
+        let (file_name, bytes) =
+            capture_cfg.serialize_capture(paths.root(), &scope.worktree, request.full, &capture)?;
+        write_atomic_private_under(
+            &capture_cfg.eval_dir,
+            &[eval_capture::CAPTURES_SUBDIR],
+            &file_name,
+            &bytes,
+        )
+        .map_err(|error| format!("failed to write evaluation pair capture: {}", error.kind()))?;
     }
 
     if telemetry_enabled {

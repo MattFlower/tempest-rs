@@ -545,8 +545,9 @@ cargo run --release -p tempest-core --example review_eval -- \
   telemetry, and logs untouched and byte-identical to stock. Invalid scope
   (non-`dev` split such as `heldout` or `legacy`, non-full / re-review,
   `--raw`, invalid `caseId` or `repeat`, relative or symlinked capture paths,
-  or overlap with Tempest's data directory or the reviewed worktree) fails
-  closed before running reviewers.
+  overlap with Tempest's data directory, the reviewed worktree, or the source
+  `--repo` checkout, or resuming over existing reports without matching pair
+  captures) fails closed before running reviewers.
 - **Other ways to review** can be measured on the same cases: `--agent
   antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
   those commands as they ship, graded by their own ratings.

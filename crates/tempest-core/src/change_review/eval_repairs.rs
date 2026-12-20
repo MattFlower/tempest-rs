@@ -152,7 +152,8 @@ pub fn load_repair_outcomes(text: &str) -> Result<Vec<RepairOutcomeRecord>, Stri
             file.schema_version
         ));
     }
-    let mut seen_attempts: BTreeSet<(String, usize, usize, String)> = BTreeSet::new();
+    let mut seen_attempts: BTreeSet<(String, usize, Option<String>, usize, String)> =
+        BTreeSet::new();
     for (idx, record) in file.outcomes.iter().enumerate() {
         validate_outcome(idx, record, &mut seen_attempts)?;
     }
@@ -162,7 +163,7 @@ pub fn load_repair_outcomes(text: &str) -> Result<Vec<RepairOutcomeRecord>, Stri
 fn validate_outcome(
     idx: usize,
     record: &RepairOutcomeRecord,
-    seen_attempts: &mut BTreeSet<(String, usize, usize, String)>,
+    seen_attempts: &mut BTreeSet<(String, usize, Option<String>, usize, String)>,
 ) -> Result<(), String> {
     if record.case_id.trim().is_empty() {
         return Err(format!("repair outcome #{idx}: caseId must not be empty"));
@@ -184,7 +185,13 @@ fn validate_outcome(
                 record.repeat
             ));
         }
-        let key = (record.case_id.clone(), record.repeat, record.defect_index, attempt_id.clone());
+        let key = (
+            record.case_id.clone(),
+            record.repeat,
+            record.report_id.clone(),
+            record.defect_index,
+            attempt_id.clone(),
+        );
         if !seen_attempts.insert(key) {
             let safe_attempt_id = attempt_id.escape_debug().to_string();
             return Err(format!(
@@ -548,7 +555,6 @@ pub fn link_repair_outcomes(
 
         let entry = &mut defects[pos];
         if let Some(actual_id) = &record.report_id
-            && !entry.report_id.is_empty()
             && actual_id != &entry.report_id
         {
             unlinked.push(UnlinkedRepairOutcome {
@@ -613,7 +619,8 @@ pub fn link_repair_outcomes(
         ..Default::default()
     };
     for defect in &mut defects {
-        defect.missing_evidence = defect.attempts.is_empty();
+        defect.missing_evidence =
+            !defect.attempts.iter().any(|a| a.repair != RepairStatus::Missing);
         if defect.missing_evidence {
             summary.defects_missing_evidence += 1;
         } else {
@@ -1064,5 +1071,80 @@ mod tests {
         assert!(err.contains("pathsTotal 0"), "{err}");
         assert!(!err.contains('\n') && !err.contains('\r'), "{err:?}");
         assert!(err.contains("\\n") && err.contains("\\r"), "{err}");
+    }
+
+    #[test]
+    fn stale_generation_attempt_placeholder_missing_and_empty_report_id_are_handled_strictly() {
+        let (cases, labels, mut slots) = synthetic_case_and_reports();
+        // Give syn-045 an empty report ID to verify explicit reportId mismatch fails closed.
+        if let Some(ReportSlot::Present(report)) = slots.get_mut(&("syn-045".to_owned(), 1)) {
+            report.id.clear();
+        }
+        let (grades, summary) = eval::grade_slots(&cases, 1, &labels, &slots);
+        let finding_ids = report_finding_id_map(&slots);
+
+        let outcomes = load_repair_outcomes(
+            &json!({
+                "schemaVersion": 1,
+                "outcomes": [
+                    // Stale generation and current generation share attemptId "attempt-1"
+                    // with distinct reportIds: stale one isolates, current one links.
+                    {
+                        "caseId": "syn-093", "repeat": 1, "reportId": "cr-old",
+                        "defectIndex": 0, "findingIds": ["F2"], "attemptId": "attempt-1",
+                        "baseline": "fail", "positiveControl": "pass",
+                        "repair": "verified", "regressions": "none"
+                    },
+                    {
+                        "caseId": "syn-093", "repeat": 1, "reportId": "cr-093",
+                        "defectIndex": 0, "findingIds": ["F2"], "attemptId": "attempt-1",
+                        "baseline": "fail", "positiveControl": "pass",
+                        "repair": "failed", "regressions": "none"
+                    },
+                    // Bare placeholder with all-missing statuses does not clear missingEvidence.
+                    {
+                        "caseId": "syn-119", "repeat": 1, "reportId": "cr-119",
+                        "defectIndex": 0, "findingIds": ["F2"], "attemptId": "interrupted"
+                    },
+                    // Explicit reportId against empty saved report.id fails closed as mismatch.
+                    {
+                        "caseId": "syn-045", "repeat": 1, "reportId": "cr-other",
+                        "defectIndex": 0, "findingIds": ["F1"], "attemptId": "a1",
+                        "baseline": "fail", "positiveControl": "pass",
+                        "repair": "verified", "regressions": "none"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let linked =
+            link_repair_outcomes(&grades, &summary.missing_reports, &finding_ids, &outcomes);
+        let d093 = linked.defects.iter().find(|d| d.case_id == "syn-093").unwrap();
+        assert_eq!(d093.attempts.len(), 1);
+        assert_eq!(d093.attempts[0].repair, RepairStatus::Failed);
+        assert!(!d093.missing_evidence);
+
+        let d119 = linked.defects.iter().find(|d| d.case_id == "syn-119").unwrap();
+        assert_eq!(d119.attempts.len(), 1);
+        assert_eq!(d119.attempts[0].repair, RepairStatus::Missing);
+        assert!(d119.missing_evidence);
+
+        let d045 = linked.defects.iter().find(|d| d.case_id == "syn-045").unwrap();
+        assert!(d045.attempts.is_empty());
+        assert!(d045.missing_evidence);
+
+        assert_eq!(linked.summary.defects_with_attempts, 1);
+        assert_eq!(linked.summary.defects_missing_evidence, 2);
+        assert_eq!(linked.summary.unlinked_outcomes, 2);
+        assert!(linked.unlinked.iter().any(|u| {
+            u.case_id == "syn-045"
+                && u.reason
+                    == UnlinkReason::ReportIdMismatch {
+                        expected: String::new(),
+                        actual: "cr-other".to_owned(),
+                    }
+        }));
     }
 }

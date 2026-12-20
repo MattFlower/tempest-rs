@@ -3366,8 +3366,8 @@ fn opt_in_eval_pair_capture_preserves_identity_across_renumbering_and_leaves_liv
     assert_eq!(p0.side_a.failure_scenario, "PRIVATE_CLAUDE_SLOT0_UNGROUNDED");
     assert_eq!(p0.side_b.failure_scenario, "Grounded Codex lead scenario slot 0.");
     assert_eq!(
-        (p0.pre_sort_id.as_str(), p0.finding_id.as_str(), p0.final_tier),
-        ("F1", "F2", Tier::Ask)
+        (p0.pre_sort_id.as_str(), p0.finding_id.as_str(), p0.final_tier.as_str()),
+        ("F1", "F2", "ask")
     );
 
     // Pair 1 (A1/B1): Claude (reviewer 0) won lead because Codex (reviewer 1) was ungrounded.
@@ -3378,8 +3378,8 @@ fn opt_in_eval_pair_capture_preserves_identity_across_renumbering_and_leaves_liv
     assert_eq!(p1.side_a.failure_scenario, "Grounded Claude lead scenario slot 1.");
     assert_eq!(p1.side_b.failure_scenario, "PRIVATE_CODEX_SLOT1_UNGROUNDED");
     assert_eq!(
-        (p1.pre_sort_id.as_str(), p1.finding_id.as_str(), p1.final_tier),
-        ("F2", "F1", Tier::Fix)
+        (p1.pre_sort_id.as_str(), p1.finding_id.as_str(), p1.final_tier.as_str()),
+        ("F2", "F1", "fix")
     );
 }
 

@@ -47,9 +47,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use tempest_core::change_review::eval::{self, CaseKind, EvalCase};
+use tempest_core::change_review::eval::{self, CaseKind, CreditStatus, EvalCase, LevelEvidence};
 use tempest_core::change_review::{
-    self, EvalCaptureConfig, ReviewReport, ReviewRequest, eval_repairs,
+    self, EvalCaptureConfig, EvalPairCapture, ReviewReport, ReviewRequest, eval_capture,
+    eval_repairs,
 };
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner, ReviewAgentKind};
@@ -192,6 +193,147 @@ fn report_path(out: &Path, id: &str, repeat: usize) -> PathBuf {
     out.join("reports").join(format!("{id}.{repeat}.json"))
 }
 
+fn capture_path(out: &Path, id: &str, repeat: usize) -> PathBuf {
+    out.join(eval_capture::CAPTURES_SUBDIR).join(format!("{id}.{repeat}.json"))
+}
+
+fn resolve_abs(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|error| format!("Cannot resolve current directory: {error}"))?
+            .join(path))
+    }
+}
+
+/// Fail closed when `--capture-pairs` would write into the source `--repo`
+/// checkout or a real Tempest config/data directory.
+fn validate_capture_isolation(options: &Options) -> Result<(), String> {
+    let eval_dir = resolve_abs(&options.out)?;
+    eval_capture::validate_eval_dir(&eval_dir)?;
+    let probe = EvalCaptureConfig {
+        eval_dir,
+        split: eval_capture::ALLOWED_CAPTURE_SPLIT.to_owned(),
+        case_id: "probe".to_owned(),
+        repeat: 1,
+    };
+    let default_paths = Paths::from_env();
+    probe.validate_outside("Tempest's data directory", default_paths.root())?;
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let config_root = PathBuf::from(home).join(".config");
+        for name in ["tempest", "tempest3-dev"] {
+            probe.validate_outside("Tempest's data directory", &config_root.join(name))?;
+        }
+    }
+    if !options.repo.as_os_str().is_empty() {
+        let repo_abs = resolve_abs(&options.repo)?;
+        probe.validate_outside("the source --repo checkout", &repo_abs)?;
+        if let Ok(output) = Command::new("git")
+            .args(["-C"])
+            .arg(&repo_abs)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            && output.status.success()
+        {
+            let toplevel = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !toplevel.is_empty() {
+                probe.validate_outside("the source --repo checkout", Path::new(&toplevel))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed if `--capture-pairs` is requested on an output directory that
+/// already contains saved reports without valid matching pair captures.
+fn verify_existing_captures(options: &Options, cases: &[EvalCase]) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for case in cases {
+        for repeat in 1..=options.repeats {
+            let rpath = report_path(&options.out, &case.id, repeat);
+            if !rpath.exists() {
+                continue;
+            }
+            let report: ReviewReport = match std::fs::read(&rpath)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ReviewReport>(&bytes).ok())
+            {
+                Some(report) if !report.id.is_empty() => report,
+                _ => {
+                    problems.push(format!(
+                        "{} #{repeat}: existing report is unreadable or has an empty id",
+                        case.id
+                    ));
+                    continue;
+                }
+            };
+            let cpath = capture_path(&options.out, &case.id, repeat);
+            let meta = match std::fs::symlink_metadata(&cpath) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    problems.push(format!(
+                        "{} #{repeat}: existing report ({}) has no matching capture file",
+                        case.id, report.id
+                    ));
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                problems.push(format!(
+                    "{} #{repeat}: capture path is not a regular non-symlink file",
+                    case.id
+                ));
+                continue;
+            }
+            let capture: EvalPairCapture = match std::fs::read(&cpath)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            {
+                Some(capture) => capture,
+                None => {
+                    problems.push(format!(
+                        "{} #{repeat}: capture file is unreadable or invalid JSON",
+                        case.id
+                    ));
+                    continue;
+                }
+            };
+            if capture.schema_version != eval_capture::PAIR_CAPTURE_SCHEMA_VERSION
+                || capture.split != eval_capture::ALLOWED_CAPTURE_SPLIT
+                || capture.case_id != case.id
+                || capture.repeat != repeat
+                || capture.report_id != report.id
+            {
+                problems.push(format!(
+                    "{} #{repeat}: capture metadata does not match existing report ({})",
+                    case.id, report.id
+                ));
+            }
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--capture-pairs refused: existing reports lack matching pair captures (use a fresh --out directory or remove the uncaptured reports):\n  - {}",
+        problems.join("\n  - ")
+    ))
+}
+
+fn format_level_evidence(level: &LevelEvidence) -> String {
+    let status = match level.status {
+        CreditStatus::Named => "named",
+        CreditStatus::LocationOnly => "location_only",
+        CreditStatus::Missed => "missed",
+    };
+    if level.finding_ids.is_empty() {
+        status.to_owned()
+    } else {
+        format!("{status}[{}]", level.finding_ids.join(","))
+    }
+}
+
 fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewReport, String> {
     let case_dir = options.out.join("work").join(format!("{}.{repeat}", case.id));
     let _ = std::fs::remove_dir_all(&case_dir);
@@ -210,15 +352,8 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
         runner: &ProcessRunner,
     };
     let eval_capture = if options.capture_pairs {
-        let eval_dir = if options.out.is_absolute() {
-            options.out.clone()
-        } else {
-            std::env::current_dir()
-                .map_err(|error| format!("Cannot resolve current directory: {error}"))?
-                .join(&options.out)
-        };
         Some(EvalCaptureConfig {
-            eval_dir,
+            eval_dir: resolve_abs(&options.out)?,
             split: case.split_name().to_owned(),
             case_id: case.id.clone(),
             repeat,
@@ -421,10 +556,8 @@ fn main() {
     if let Some(limit) = options.limit {
         cases.truncate(limit);
     }
-    if !options.grade_only {
-        if options.capture_pairs
-            && let Some(non_dev) = cases.iter().find(|case| case.split_name() != "dev")
-        {
+    if options.capture_pairs {
+        if let Some(non_dev) = cases.iter().find(|case| case.split_name() != "dev") {
             eprintln!(
                 "--capture-pairs refused: case '{}' has split '{}' (only 'dev' is allowed)",
                 non_dev.id,
@@ -432,6 +565,16 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if let Err(error) = validate_capture_isolation(&options) {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+        if let Err(error) = verify_existing_captures(&options, &cases) {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    }
+    if !options.grade_only {
         run(&options, &cases);
     }
 
@@ -475,6 +618,15 @@ fn main() {
             grade.withheld,
             if grade.reviewers_failed > 0 { "  (a reviewer did not finish)" } else { "" },
         );
+        for defect in &grade.required_defects {
+            println!(
+                "  defect #{}: fix={} shown={} reported={}",
+                defect.defect_index,
+                format_level_evidence(&defect.fix),
+                format_level_evidence(&defect.shown),
+                format_level_evidence(&defect.reported),
+            );
+        }
     }
     for missing in &summary.missing_reports {
         let detail =

@@ -1,5 +1,8 @@
 //! Opt-in, dev-only evaluation capture of accepted reviewer pairs.
 //!
+//! Pure leaf module (no imports from other `tempest-core` modules so it cannot
+//! enlarge internal dependency cycles).
+//!
 //! Disabled by default (`ReviewRequest::eval_capture == None`). Live reviews
 //! (`tempest review`, MCP tools, app UI, PR Auto-Review) never enable it and
 //! remain byte-identical.
@@ -12,7 +15,7 @@
 //!
 //! Security and isolation invariants:
 //! - Private scenario text is written ONLY under `<eval_dir>/captures/` with
-//!   mode `0600` inside a `0700` directory via [`write_atomic_private_under`]
+//!   mode `0600` inside a `0700` directory via `write_atomic_private_under`
 //!   (no symlink traversal, owner UID verified).
 //! - Never written into `ReviewReport`, `summary.json`, report notes,
 //!   telemetry, or logs.
@@ -23,10 +26,6 @@
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-use super::decide::Assessed;
-use super::{Severity, Tier};
-use crate::config::{Paths, write_atomic_private_under};
 
 /// Schema version for isolated evaluation pair-capture files.
 pub const PAIR_CAPTURE_SCHEMA_VERSION: u32 = 1;
@@ -65,7 +64,12 @@ impl EvalCaptureConfig {
     /// Validate that this capture request is strictly within an allowed
     /// dev-only evaluation scope. Fails closed on any violation and returns
     /// the validated capture file name (`<case_id>.<repeat>.json`).
-    pub fn validate(&self, paths: &Paths, worktree: &Path, full: bool) -> Result<String, String> {
+    pub fn validate(
+        &self,
+        data_root: &Path,
+        worktree: &Path,
+        full: bool,
+    ) -> Result<String, String> {
         if !full {
             return Err(
                 "evaluation pair capture requires a full review (not a re-review)".to_owned()
@@ -86,61 +90,76 @@ impl EvalCaptureConfig {
                     .to_owned(),
             );
         }
-        if !self.eval_dir.is_absolute() {
-            return Err(
-                "evaluation pair capture refused: eval_dir must be an absolute path".to_owned()
-            );
-        }
-        if self.eval_dir.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(
-                "evaluation pair capture refused: eval_dir must not contain '..' components"
-                    .to_owned(),
-            );
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&self.eval_dir)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
-        {
-            return Err(
-                "evaluation pair capture refused: eval_dir must be a non-symlink directory"
-                    .to_owned(),
-            );
-        }
-        let captures_dir = self.eval_dir.join(CAPTURES_SUBDIR);
-        if let Ok(meta) = std::fs::symlink_metadata(&captures_dir)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
-        {
-            return Err(
-                "evaluation pair capture refused: captures subdirectory must be a non-symlink directory"
-                    .to_owned(),
-            );
-        }
-
-        let norm_eval = resolve_for_containment(&self.eval_dir)?;
-        let norm_captures = norm_eval.join(CAPTURES_SUBDIR);
-        let norm_config = resolve_for_containment(paths.root())?;
-        let norm_worktree = resolve_for_containment(worktree)?;
-
-        if norm_eval == norm_config
-            || overlaps(&norm_captures, &norm_config)
-            || norm_eval.starts_with(&norm_config)
-        {
-            return Err(
-                "evaluation pair capture refused: eval_dir/captures must stay outside Tempest's data directory"
-                    .to_owned(),
-            );
-        }
-        if norm_eval == norm_worktree
-            || overlaps(&norm_captures, &norm_worktree)
-            || norm_eval.starts_with(&norm_worktree)
-        {
-            return Err(
-                "evaluation pair capture refused: eval_dir/captures must stay outside the reviewed worktree"
-                    .to_owned(),
-            );
-        }
+        validate_eval_dir(&self.eval_dir)?;
+        self.validate_outside("Tempest's data directory", data_root)?;
+        self.validate_outside("the reviewed worktree", worktree)?;
 
         Ok(format!("{}.{}.json", self.case_id, self.repeat))
     }
+
+    /// Verify that `eval_dir` and `<eval_dir>/captures` do not equal, live
+    /// inside, or overlap `protected_root` (used to guard source checkouts and
+    /// real Tempest data directories in addition to scratch paths).
+    pub fn validate_outside(&self, label: &str, protected_root: &Path) -> Result<(), String> {
+        validate_eval_dir(&self.eval_dir)?;
+        let norm_eval = resolve_for_containment(&self.eval_dir)?;
+        let norm_captures = norm_eval.join(CAPTURES_SUBDIR);
+        let norm_protected = resolve_for_containment(protected_root)?;
+        if norm_eval == norm_protected
+            || overlaps(&norm_captures, &norm_protected)
+            || norm_eval.starts_with(&norm_protected)
+        {
+            return Err(format!(
+                "evaluation pair capture refused: eval_dir/captures must stay outside {label}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate scope and serialize `capture` to JSON bytes for atomic private
+    /// persistence. Error messages never include private scenario text.
+    pub fn serialize_capture(
+        &self,
+        data_root: &Path,
+        worktree: &Path,
+        full: bool,
+        capture: &EvalPairCapture,
+    ) -> Result<(String, Vec<u8>), String> {
+        let file_name = self.validate(data_root, worktree, full)?;
+        let bytes = serde_json::to_vec_pretty(capture)
+            .map_err(|_| "failed to serialize evaluation pair capture".to_owned())?;
+        Ok((file_name, bytes))
+    }
+}
+
+/// Validate that an evaluation directory is absolute, free of `..`, and not a
+/// symlink (nor is its `captures` subdirectory).
+pub fn validate_eval_dir(eval_dir: &Path) -> Result<(), String> {
+    if !eval_dir.is_absolute() {
+        return Err("evaluation pair capture refused: eval_dir must be an absolute path".to_owned());
+    }
+    if eval_dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(
+            "evaluation pair capture refused: eval_dir must not contain '..' components".to_owned()
+        );
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(eval_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(
+            "evaluation pair capture refused: eval_dir must be a non-symlink directory".to_owned()
+        );
+    }
+    let captures_dir = eval_dir.join(CAPTURES_SUBDIR);
+    if let Ok(meta) = std::fs::symlink_metadata(&captures_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(
+            "evaluation pair capture refused: captures subdirectory must be a non-symlink directory"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn is_safe_case_id(id: &str) -> bool {
@@ -193,7 +212,7 @@ pub struct CapturedPairSide {
     pub slot: usize,
     pub grounded: bool,
     pub shown: bool,
-    pub severity: Severity,
+    pub severity: String,
     pub focused: bool,
     pub file: String,
     pub line: usize,
@@ -226,7 +245,7 @@ pub struct CapturedPair {
     pub lead_agent: String,
     pub pre_sort_id: String,
     pub finding_id: String,
-    pub final_tier: Tier,
+    pub final_tier: String,
     pub side_a: CapturedPairSide,
     pub side_b: CapturedPairSide,
 }
@@ -249,43 +268,6 @@ pub struct EvalPairCapture {
     pub accepted_pairs: Vec<CapturedPair>,
 }
 
-pub(super) fn side_from_assessed(
-    assessed: &Assessed,
-    slot: usize,
-    reviewer_names: &[String],
-) -> CapturedPairSide {
-    CapturedPairSide {
-        reviewer: assessed.reviewer,
-        agent: reviewer_names.get(assessed.reviewer).cloned().unwrap_or_default(),
-        slot,
-        grounded: assessed.grounded,
-        shown: assessed.withheld.is_none(),
-        severity: assessed.severity,
-        focused: assessed.raw.focused,
-        file: assessed.file.clone().unwrap_or_else(|| assessed.raw.file.trim().to_owned()),
-        line: assessed.raw.line,
-        title: assessed.raw.title.trim().to_owned(),
-        failure_scenario: assessed.raw.failure_scenario.trim().to_owned(),
-    }
-}
-
-/// Validate scope and atomically write an `EvalPairCapture` with mode `0600`
-/// inside `<eval_dir>/captures/` (`0700`, `O_NOFOLLOW`). Error messages never
-/// include private scenario text.
-pub(super) fn write_pair_capture(
-    cfg: &EvalCaptureConfig,
-    paths: &Paths,
-    worktree: &Path,
-    full: bool,
-    capture: &EvalPairCapture,
-) -> Result<PathBuf, String> {
-    let file_name = cfg.validate(paths, worktree, full)?;
-    let bytes = serde_json::to_vec_pretty(capture)
-        .map_err(|_| "failed to serialize evaluation pair capture".to_owned())?;
-    write_atomic_private_under(&cfg.eval_dir, &[CAPTURES_SUBDIR], &file_name, &bytes)
-        .map_err(|error| format!("failed to write evaluation pair capture: {}", error.kind()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,9 +278,10 @@ mod tests {
         let eval_dir = dir.path().join("eval-out");
         let data_dir = eval_dir.join("data");
         let worktree = eval_dir.join("work").join("case.1").join("repo");
+        let source_repo = dir.path().join("source-repo");
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(&worktree).unwrap();
-        let paths = Paths::new(data_dir.clone());
+        std::fs::create_dir_all(&source_repo).unwrap();
 
         let valid = EvalCaptureConfig {
             eval_dir: eval_dir.clone(),
@@ -306,42 +289,48 @@ mod tests {
             case_id: "case-001".to_owned(),
             repeat: 1,
         };
-        assert_eq!(valid.validate(&paths, &worktree, true).unwrap(), "case-001.1.json");
+        assert_eq!(valid.validate(&data_dir, &worktree, true).unwrap(), "case-001.1.json");
+        assert!(valid.validate_outside("the source repository", &source_repo).is_ok());
+
+        // --out inside source repository fails closed via validate_outside.
+        let in_source =
+            EvalCaptureConfig { eval_dir: source_repo.join("eval-out"), ..valid.clone() };
+        assert!(in_source.validate_outside("the source repository", &source_repo).is_err());
 
         // Re-review (full = false) refused.
-        assert!(valid.validate(&paths, &worktree, false).is_err());
+        assert!(valid.validate(&data_dir, &worktree, false).is_err());
 
         // Held-out, legacy, empty, or arbitrary splits refused.
         for bad_split in ["heldout", "legacy", "", "prod", "DEV"] {
             let cfg = EvalCaptureConfig { split: bad_split.to_owned(), ..valid.clone() };
-            assert!(cfg.validate(&paths, &worktree, true).is_err(), "split {bad_split:?}");
+            assert!(cfg.validate(&data_dir, &worktree, true).is_err(), "split {bad_split:?}");
         }
 
         // Invalid case IDs and repeat 0 refused.
         for bad_id in ["", "../escape", "a/b", "a\\b", ".", "..", "case 1"] {
             let cfg = EvalCaptureConfig { case_id: bad_id.to_owned(), ..valid.clone() };
-            assert!(cfg.validate(&paths, &worktree, true).is_err(), "case_id {bad_id:?}");
+            assert!(cfg.validate(&data_dir, &worktree, true).is_err(), "case_id {bad_id:?}");
         }
         let zero_repeat = EvalCaptureConfig { repeat: 0, ..valid.clone() };
-        assert!(zero_repeat.validate(&paths, &worktree, true).is_err());
+        assert!(zero_repeat.validate(&data_dir, &worktree, true).is_err());
 
         // Relative path or '..' component refused.
         let rel = EvalCaptureConfig { eval_dir: PathBuf::from("relative/out"), ..valid.clone() };
-        assert!(rel.validate(&paths, &worktree, true).is_err());
+        assert!(rel.validate(&data_dir, &worktree, true).is_err());
         let parent =
             EvalCaptureConfig { eval_dir: eval_dir.join("sub").join(".."), ..valid.clone() };
-        assert!(parent.validate(&paths, &worktree, true).is_err());
+        assert!(parent.validate(&data_dir, &worktree, true).is_err());
 
         // Overlapping Tempest data directory or worktree refused.
         let in_data = EvalCaptureConfig { eval_dir: data_dir.clone(), ..valid.clone() };
-        assert!(in_data.validate(&paths, &worktree, true).is_err());
+        assert!(in_data.validate(&data_dir, &worktree, true).is_err());
         let under_data = EvalCaptureConfig { eval_dir: data_dir.join("nested"), ..valid.clone() };
-        assert!(under_data.validate(&paths, &worktree, true).is_err());
+        assert!(under_data.validate(&data_dir, &worktree, true).is_err());
         let in_worktree = EvalCaptureConfig { eval_dir: worktree.clone(), ..valid.clone() };
-        assert!(in_worktree.validate(&paths, &worktree, true).is_err());
+        assert!(in_worktree.validate(&data_dir, &worktree, true).is_err());
         let under_worktree =
             EvalCaptureConfig { eval_dir: worktree.join("nested"), ..valid.clone() };
-        assert!(under_worktree.validate(&paths, &worktree, true).is_err());
+        assert!(under_worktree.validate(&data_dir, &worktree, true).is_err());
 
         // Symlinked eval_dir or captures subdirectory refused.
         #[cfg(unix)]
@@ -351,13 +340,13 @@ mod tests {
             let sym_eval = dir.path().join("sym-eval");
             std::os::unix::fs::symlink(&target, &sym_eval).unwrap();
             let cfg = EvalCaptureConfig { eval_dir: sym_eval, ..valid.clone() };
-            assert!(cfg.validate(&paths, &worktree, true).is_err());
+            assert!(cfg.validate(&data_dir, &worktree, true).is_err());
 
             let eval_with_sym_cap = dir.path().join("eval-sym-cap");
             std::fs::create_dir_all(&eval_with_sym_cap).unwrap();
             std::os::unix::fs::symlink(&target, eval_with_sym_cap.join(CAPTURES_SUBDIR)).unwrap();
             let cfg = EvalCaptureConfig { eval_dir: eval_with_sym_cap, ..valid.clone() };
-            assert!(cfg.validate(&paths, &worktree, true).is_err());
+            assert!(cfg.validate(&data_dir, &worktree, true).is_err());
         }
     }
 
@@ -369,7 +358,7 @@ mod tests {
             slot: 0,
             grounded: true,
             shown: true,
-            severity: Severity::Major,
+            severity: "major".to_owned(),
             focused: false,
             file: "src/secret.rs".to_owned(),
             line: 12,

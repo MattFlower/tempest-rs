@@ -913,6 +913,18 @@ pub fn grade_all(
     (grades, summary)
 }
 
+/// Classify a JSON parse error without copying raw report text (such as an
+/// unknown enum variant string) into stdout or `summary.json`.
+fn classify_report_parse_error(error: &serde_json::Error) -> String {
+    let kind = match error.classify() {
+        serde_json::error::Category::Io => "I/O error",
+        serde_json::error::Category::Syntax => "invalid JSON syntax",
+        serde_json::error::Category::Data => "invalid report schema",
+        serde_json::error::Category::Eof => "unexpected end of JSON",
+    };
+    format!("{kind} at line {} column {}", error.line(), error.column())
+}
+
 /// Load saved reports for each expected `(case.id, repeat)` slot from
 /// `reports_dir/{case_id}.{repeat}.json`, recording missing and unreadable
 /// files explicitly rather than silently dropping them.
@@ -928,10 +940,10 @@ pub fn load_report_slots(
             let slot = match std::fs::read(&path) {
                 Ok(bytes) => match serde_json::from_slice::<ReviewReport>(&bytes) {
                     Ok(report) => ReportSlot::Present(Box::new(report)),
-                    Err(error) => ReportSlot::ParseError(error.to_string()),
+                    Err(error) => ReportSlot::ParseError(classify_report_parse_error(&error)),
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => ReportSlot::Missing,
-                Err(error) => ReportSlot::ReadError(error.to_string()),
+                Err(error) => ReportSlot::ReadError(error.kind().to_string()),
             };
             slots.insert((case.id.clone(), repeat), slot);
         }
@@ -1614,5 +1626,36 @@ mod tests {
         let raw = serde_json::to_string(&summary).unwrap();
         let parsed: Summary = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, summary);
+
+        // Malformed report field text (e.g. private text in an invalid enum variant)
+        // must never be echoed into MissingReport.detail or summary.json.
+        let leaky = json!({
+            "schemaVersion": 2, "id": "cr-leak", "worktree": "", "baseName": "main",
+            "base": "a", "head": "b", "createdAtMs": 0, "filesChanged": 1,
+            "additions": 1, "deletions": 0, "reviewers": [],
+            "findings": [{
+                "id": "F1", "tier": "PRIVATE_CUSTOMER_NOTE_LEAK", "severity": "major",
+                "title": "", "file": "src/a.rs", "line": 1, "failureScenario": "",
+                "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+                "evidence": "", "rule": "", "security": false, "reviewers": [],
+                "corroborated": false, "grounded": true, "why": ""
+            }],
+            "notes": []
+        });
+        std::fs::write(reports_dir.join("real-1.1.json"), serde_json::to_vec(&leaky).unwrap())
+            .unwrap();
+        let slots = load_report_slots(&reports_dir, &cases, 2);
+        let (_, summary) = grade_slots(&cases, 2, &Labels::new(), &slots);
+        let leaked_entry = summary
+            .missing_reports
+            .iter()
+            .find(|m| m.case_id == "real-1" && m.repeat == 1)
+            .unwrap();
+        assert_eq!(leaked_entry.reason, MissingReportReason::ParseError);
+        let detail = leaked_entry.detail.as_deref().unwrap();
+        assert!(detail.contains("invalid report schema"), "{detail}");
+        assert!(!detail.contains("PRIVATE_CUSTOMER_NOTE_LEAK"), "{detail}");
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("PRIVATE_CUSTOMER_NOTE_LEAK"), "{serialized}");
     }
 }

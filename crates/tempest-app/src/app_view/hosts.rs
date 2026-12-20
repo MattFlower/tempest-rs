@@ -134,7 +134,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 13] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 9] = [
+const LOCAL_ONLY: [&str; 13] = [
     "change-review.run",
     "change-review.show-last",
     "session-panel.toggle",
@@ -145,6 +145,10 @@ const LOCAL_ONLY: [&str; 9] = [
     "open-workspace-claude-settings",
     "fan-out.start",
     "worktree.move-to-host",
+    "new-claude-omlx",
+    "new-pi-omlx",
+    "new-codex-omlx",
+    "new-vibe-omlx",
 ];
 
 fn state_color(machine: Option<&Machine>) -> Hsla {
@@ -852,6 +856,7 @@ impl AppCore {
                     let tab_id = tab.id.clone();
                     let resume = tab.resume || tab.session_id.is_some();
                     let session_id = tab.session_id.clone();
+                    let use_omlx = tab.use_omlx;
                     let prompt = self.first_prompts.get(&launch_key).cloned();
                     let config = self.config.clone();
                     let approved_target = move_binding_check
@@ -972,8 +977,12 @@ impl AppCore {
                                         .map(|k| k as &dyn tempest_core::secrets::SecretStore),
                                     known_helpers,
                                 };
-                                host_fs::prepare_host_agent_launch(host.client(), &req)
-                                    .map(PrepOutcome::Launch)
+                                host_fs::prepare_host_agent_launch_with(
+                                    host.client(),
+                                    &req,
+                                    &host_fs::HostAgentOptions { use_omlx, ..Default::default() },
+                                )
+                                .map(PrepOutcome::Launch)
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {

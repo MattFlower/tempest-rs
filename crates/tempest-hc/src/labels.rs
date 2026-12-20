@@ -58,3 +58,5 @@ pub const TITLED: &str = "tempest.titled";
 pub const SCHEDULE: &str = "tempest.schedule";
 /// The run id of the Scheduled Work invocation that launched this terminal.
 pub const SCHEDULE_RUN: &str = "tempest.schedule-run";
+/// `1` when this coding-agent terminal was launched through oMLX (`omlx-cli launch`).
+pub const OMLX: &str = "tempest.omlx";

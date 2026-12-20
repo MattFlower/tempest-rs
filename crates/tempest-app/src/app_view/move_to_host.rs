@@ -207,6 +207,33 @@ pub(super) struct FailedExactResumeFallback {
     pub(super) warnings: Vec<String>,
 }
 
+/// Explicit confirmation payload presented when launching a moved oMLX session
+/// through oMLX on the target SSH host fails (either pre-launch or on startup).
+/// Never auto-downgrades: the user chooses whether to continue without oMLX.
+#[derive(Clone, Debug)]
+pub(super) struct FailedOmlxMoveFallback {
+    pub(super) failed_move_id: String,
+    pub(super) local_worktree: String,
+    pub(super) local_repo: String,
+    pub(super) host_worktree: String,
+    pub(super) host_checkout_path: String,
+    pub(super) expected_common_dir_id: String,
+    pub(super) binding: HostTargetBinding,
+    pub(super) branch: String,
+    pub(super) expected_commit: String,
+    pub(super) agent_kind: PaneTabKind,
+    pub(super) agent_name: &'static str,
+    pub(super) local_agent_terminal_id: Option<String>,
+    pub(super) local_agent_session: Option<String>,
+    pub(super) local_agent_turn: Option<u64>,
+    pub(super) exact_session_id: Option<String>,
+    pub(super) expected_session_sha256: Option<String>,
+    pub(super) initial_handoff_prompt: Option<String>,
+    pub(super) fallback_handoff_prompt: Option<String>,
+    pub(super) warnings: Vec<String>,
+    pub(super) reason: String,
+}
+
 /// In-flight handover waiting for positive provider startup/readiness (or explicit confirmation
 /// on hookless launches) before stopping the local agent in the source worktree.
 #[derive(Clone, Debug)]
@@ -251,6 +278,17 @@ pub(super) struct PendingMoveHandover {
     /// True when automatic local-agent stop was deferred (hookless host OR unverified/hookless
     /// local agent), exposing an explicit "Stop Local Agent" action tied to this terminal ID.
     pub(super) awaiting_confirmation: bool,
+    /// True when this handover attempts to launch the agent through oMLX on the
+    /// target host; if that fails, the user is asked whether to continue without oMLX.
+    pub(super) use_omlx: bool,
+    /// Exact session id requested on the host (preserved if retrying without oMLX).
+    pub(super) exact_session_id: Option<String>,
+    /// Hand-off prompt queued for this launch (preserved if retrying without oMLX).
+    pub(super) initial_handoff_prompt: Option<String>,
+    /// Retire the host tab on startup failure even for non-exact/non-oMLX retries
+    /// (such as a confirmed "Continue without oMLX" launch) so a promptless tab
+    /// never remains in the saved pane tree.
+    pub(super) retire_on_failure: bool,
 }
 
 /// One candidate SSH host shown in the Move Worktree to Host dialog.
@@ -286,6 +324,7 @@ pub(super) struct MoveAgentOffer {
     pub(super) last_user_request: Option<String>,
     pub(super) last_assistant_summary: Option<String>,
     pub(super) handoff_reason: String,
+    pub(super) use_omlx: bool,
 }
 
 /// Full state of the Move Worktree to Host preflight / execution dialog.
@@ -306,6 +345,10 @@ pub(super) struct MoveToHostDialogState {
     /// Opt-in consent to copy the local Claude/Pi transcript (`0600`) to the selected host.
     /// Always defaults to `false` and resets on host switch or preflight refresh.
     pub(super) copy_transcript: bool,
+    /// Opt-in consent to continue without oMLX when moving an oMLX session to a
+    /// host where oMLX was not found. Always defaults to `false` and resets on
+    /// host switch or preflight refresh.
+    pub(super) continue_without_omlx: bool,
     pub(super) waiting_for_agent: bool,
     pub(super) agent_offer: MoveAgentOffer,
     pub(super) last_step_error: Option<MoveStepError>,
@@ -451,6 +494,7 @@ fn inspect_local_agent(
     terminal_id: Option<String>,
     session_id: Option<String>,
     turn: Option<u64>,
+    use_omlx: bool,
     local_worktree: &str,
     home: PathBuf,
 ) -> MoveAgentOffer {
@@ -569,6 +613,7 @@ fn inspect_local_agent(
         last_user_request: last_user,
         last_assistant_summary: last_assistant,
         handoff_reason,
+        use_omlx: use_omlx && kind.supports_omlx(),
     }
 }
 
@@ -586,6 +631,7 @@ struct MoveExecutionOutcome {
     expected_session_sha256: Option<String>,
     handoff_prompt: Option<String>,
     fallback_handoff_prompt: Option<String>,
+    use_omlx: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -831,8 +877,14 @@ impl AppCore {
 
             let host_term_id = uuid::Uuid::new_v4().to_string();
             let agent_name = agent_display_name(kind);
-            let mut tab = PaneTab::new(kind, agent_name);
+            let tab_label = if outcome.use_omlx {
+                format!("{agent_name} (oMLX)")
+            } else {
+                agent_name.to_owned()
+            };
+            let mut tab = PaneTab::new(kind, tab_label);
             tab.terminal_id = Some(host_term_id.clone());
+            tab.use_omlx = outcome.use_omlx;
             let carry_description = if let Some(exact_sid) = &outcome.exact_session_id {
                 tab.resume = true;
                 tab.session_id = Some(exact_sid.clone());
@@ -841,11 +893,19 @@ impl AppCore {
                     .as_deref()
                     .map(|p| format!(" (copied transcript 0600 to {p})"))
                     .unwrap_or_default();
-                format!("resumed exact {agent_name} session{tx_note}")
+                if outcome.use_omlx {
+                    format!("resumed exact {agent_name} (oMLX) session{tx_note}")
+                } else {
+                    format!("resumed exact {agent_name} session{tx_note}")
+                }
             } else {
                 tab.resume = false;
                 tab.session_id = None;
-                format!("started a fresh {agent_name} with a hand-off prompt")
+                if outcome.use_omlx {
+                    format!("started a fresh {agent_name} (oMLX) with a hand-off prompt")
+                } else {
+                    format!("started a fresh {agent_name} with a hand-off prompt")
+                }
             };
 
             // Initial expectation; updated to the ACTUAL `prepared.command.hooks_active` once
@@ -879,6 +939,10 @@ impl AppCore {
                 fallback_handoff_prompt: outcome.fallback_handoff_prompt.clone(),
                 fallback_on_failure: None,
                 awaiting_confirmation: false,
+                use_omlx: outcome.use_omlx,
+                exact_session_id: outcome.exact_session_id.clone(),
+                initial_handoff_prompt: outcome.handoff_prompt.clone(),
+                retire_on_failure: false,
             };
 
             if let Some(prompt) = outcome.handoff_prompt {
@@ -1017,14 +1081,22 @@ impl AppCore {
                 let agent_name = handover.agent_name;
                 let has_local = handover.local_agent_terminal_id.is_some();
                 let is_fallback_handoff = handover.fallback_on_failure.take().is_some();
+                let require_exact_session = handover.require_exact_session;
                 handover.fallback_handoff_prompt = None;
                 let warnings = handover.warnings.clone();
                 core.release_move_in_flight(&local_wt, &move_id);
-                if is_fallback_handoff
-                    && let Some(mut rec) = core.moved_worktrees.get(&local_wt).cloned()
+                if let Some(mut rec) = core.moved_worktrees.get(&local_wt).cloned()
                     && rec.host_worktree_path().as_deref() == Some(host_wt.as_str())
+                    && (is_fallback_handoff || rec.agent_carry.is_none())
                 {
-                    rec.agent_carry = Some("handoff".to_owned());
+                    rec.agent_carry = Some(
+                        if !is_fallback_handoff && require_exact_session {
+                            "exact_resume"
+                        } else {
+                            "handoff"
+                        }
+                        .to_owned(),
+                    );
                     core.moved_worktrees.set(rec);
                     core.save_moved_worktrees(cx);
                 }
@@ -1089,11 +1161,18 @@ impl AppCore {
         // as a startup failure.
         let is_fallback_handoff = handover.fallback_on_failure.take().is_some();
         handover.fallback_handoff_prompt = None;
-        if is_fallback_handoff
-            && let Some(mut rec) = self.moved_worktrees.get(&handover.local_worktree).cloned()
+        if let Some(mut rec) = self.moved_worktrees.get(&handover.local_worktree).cloned()
             && rec.host_worktree_path().as_deref() == Some(handover.host_worktree.as_str())
+            && (is_fallback_handoff || rec.agent_carry.is_none())
         {
-            rec.agent_carry = Some("handoff".to_owned());
+            rec.agent_carry = Some(
+                if !is_fallback_handoff && handover.require_exact_session {
+                    "exact_resume"
+                } else {
+                    "handoff"
+                }
+                .to_owned(),
+            );
             self.moved_worktrees.set(rec);
             self.save_moved_worktrees(cx);
         }
@@ -1252,10 +1331,13 @@ impl AppCore {
         self.first_prompts.remove(&(worktree_path.to_owned(), terminal_id.to_owned()));
         self.release_move_in_flight(&handover.local_worktree, &handover.move_id);
 
-        // Retire failed exact-resume or hand-off fallback tabs from the saved pane tree so a
+        // Retire failed exact-resume, oMLX, or hand-off fallback tabs from the saved pane tree so a
         // later reconnect or restore can NEVER re-prepare the rejected resume tab without its
         // strict digest/existence requirements (or relaunch a promptless fallback tab).
-        if (handover.require_exact_session || handover.fallback_on_failure.is_some())
+        if (handover.require_exact_session
+            || handover.use_omlx
+            || handover.retire_on_failure
+            || handover.fallback_on_failure.is_some())
             && let Some((detached_win, pane_id, tab_id)) =
                 self.locate_terminal_in_any(&handover.host_worktree, terminal_id)
         {
@@ -1267,6 +1349,72 @@ impl AppCore {
                 cx,
             );
             self.drop_closed_terminals(cx);
+        }
+
+        // If launching with oMLX on the host failed, ask the user explicitly
+        // whether they want to continue without oMLX on that host instead of
+        // silently switching providers (only when repository identity was captured
+        // so fallback can verify the checkout before launching).
+        if handover.use_omlx {
+            if let Some(mut rec) = self.moved_worktrees.get(&handover.local_worktree).cloned()
+                && rec.host_worktree_path().as_deref() == Some(handover.host_worktree.as_str())
+                && rec.agent_carry.is_some()
+            {
+                rec.agent_carry = None;
+                self.moved_worktrees.set(rec);
+                self.save_moved_worktrees(cx);
+            }
+            if let Some(common_id) = handover.expected_common_dir_id.clone() {
+                let fallback = FailedOmlxMoveFallback {
+                    failed_move_id: handover.move_id.clone(),
+                    local_worktree: handover.local_worktree.clone(),
+                    local_repo: handover.local_repo.clone(),
+                    host_worktree: handover.host_worktree.clone(),
+                    host_checkout_path: handover.host_checkout_path.clone(),
+                    expected_common_dir_id: common_id,
+                    binding: handover.binding.clone(),
+                    branch: handover.branch.clone(),
+                    expected_commit: handover.expected_commit.clone(),
+                    agent_kind: handover.agent_kind,
+                    agent_name: handover.agent_name,
+                    local_agent_terminal_id: handover.local_agent_terminal_id.clone(),
+                    local_agent_session: handover.local_agent_session.clone(),
+                    local_agent_turn: handover.local_agent_turn,
+                    exact_session_id: handover.exact_session_id.clone(),
+                    expected_session_sha256: handover.expected_session_sha256.clone(),
+                    initial_handoff_prompt: handover.initial_handoff_prompt.clone(),
+                    fallback_handoff_prompt: handover.fallback_handoff_prompt.clone(),
+                    warnings: handover.warnings.clone(),
+                    reason: reason.clone(),
+                };
+                let target_window = self
+                    .primary_window_for_worktree(&handover.host_worktree)
+                    .or_else(|| self.windows.iter().find(|w| !w.detached))
+                    .or_else(|| self.windows.first())
+                    .map(|w| (w.handle, w.view.clone()));
+                if let Some((handle, view)) = target_window {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = view.update(cx, |app, cx| {
+                                app.open_dialog(
+                                    Dialog::ConfirmContinueWithoutOmlx(Box::new(fallback)),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    });
+                }
+            }
+            self.show_notice(
+                format!(
+                    "Could not start {} with oMLX on {}: {reason}. Your local worktree and local agent were left running.",
+                    handover.agent_name, handover.binding.machine
+                ),
+                cx,
+            );
+            cx.notify();
+            return;
         }
 
         // If an opt-in exact resume failed at pre-launch probe or launch, NEVER leave the
@@ -1448,6 +1596,7 @@ impl AppView {
             host_error: None,
             commit_wip: false,
             copy_transcript: false,
+            continue_without_omlx: false,
             waiting_for_agent: false,
             agent_offer: MoveAgentOffer::default(),
             last_step_error: None,
@@ -1512,7 +1661,7 @@ impl AppView {
         &self,
         worktree_path: &str,
         cx: &App,
-    ) -> (Option<PaneTabKind>, Option<String>, Option<String>, Option<u64>) {
+    ) -> (Option<PaneTabKind>, Option<String>, Option<String>, Option<u64>, bool) {
         let core = self.core.read(cx);
         let mut tabs: Vec<PaneTab> = Vec::new();
         if let Some(tree) = core.trees.get(worktree_path) {
@@ -1555,7 +1704,9 @@ impl AppView {
             let session_id =
                 hosted.and_then(|h| h.session.clone()).or_else(|| tab.session_id.clone());
             let turn = hosted.map(|h| h.turn);
-            return (Some(tab.kind), term_id, session_id, turn);
+            let use_omlx =
+                tab.use_omlx || term_id.as_deref().is_some_and(|id| core.hosted_omlx.contains(id));
+            return (Some(tab.kind), term_id, session_id, turn, use_omlx);
         }
         if let Some((term_id, hosted)) = core
             .hosted
@@ -1567,9 +1718,10 @@ impl AppView {
                 Some(term_id.clone()),
                 hosted.session.clone(),
                 Some(hosted.turn),
+                core.hosted_omlx.contains(term_id),
             );
         }
-        (None, None, None, None)
+        (None, None, None, None, false)
     }
 
     /// Called when `AppCore` notifies; if the Move dialog is waiting for a busy agent
@@ -1611,6 +1763,7 @@ impl AppView {
             state.host_inspect = None;
             state.host_binding = None;
             state.copy_transcript = false;
+            state.continue_without_omlx = false;
             *error = None;
             let wt = state.worktree.clone();
             let repo = state.repo.clone();
@@ -1654,7 +1807,7 @@ impl AppView {
         let agent_pick = self.pick_local_agent(&worktree.path, cx);
         cx.notify();
 
-        let (agent_kind, agent_term_id, agent_session_id, agent_turn) = agent_pick;
+        let (agent_kind, agent_term_id, agent_session_id, agent_turn, agent_use_omlx) = agent_pick;
         #[cfg(test)]
         let local_home = self.core.read(cx).home_override.clone().unwrap_or_else(home_dir);
         #[cfg(not(test))]
@@ -1673,6 +1826,7 @@ impl AppView {
                         agent_term_id,
                         agent_session_id,
                         agent_turn,
+                        agent_use_omlx,
                         &worktree.path,
                         local_home,
                     );
@@ -1751,6 +1905,7 @@ impl AppView {
             {
                 state.selected_machine = Some(machine);
                 state.copy_transcript = false;
+                state.continue_without_omlx = false;
                 state.last_step_error = None;
                 true
             }
@@ -1779,7 +1934,7 @@ impl AppView {
         let Some(local) = state.local_inspect.as_ref() else {
             return Vec::new();
         };
-        move_to_host::evaluate_blockers(move_to_host::PreflightCheck {
+        let mut blockers = move_to_host::evaluate_blockers(move_to_host::PreflightCheck {
             machine: &cand.machine,
             host_connected: connected,
             host_repo_linked: linked,
@@ -1788,7 +1943,17 @@ impl AppView {
             host: state.host_inspect.as_ref(),
             commit_wip: state.commit_wip,
             busy_agent,
-        })
+        });
+        if let Some(omlx_blocker) = move_to_host::evaluate_omlx_blocker(
+            &cand.machine,
+            state.host_inspect.as_ref(),
+            state.agent_offer.use_omlx,
+            state.agent_offer.kind.map(agent_display_name),
+            state.continue_without_omlx,
+        ) {
+            blockers.push(omlx_blocker);
+        }
+        blockers
     }
 
     /// Whether the Move confirm button should currently be disabled.
@@ -1822,6 +1987,7 @@ impl AppView {
             prev_transcript_artifact,
             approved_wip,
             copy_transcript,
+            host_use_omlx,
             retry_run_prepare,
             agent_offer,
             recent_commits,
@@ -1869,9 +2035,17 @@ impl AppView {
             let copy_transcript = state.copy_transcript
                 && state.agent_offer.exact_resume.is_some()
                 && state.python3_unavailable_reason().is_none();
+            let host_use_omlx = state.agent_offer.use_omlx && !state.continue_without_omlx;
+            let (live_kind, live_term, live_sid, _, live_use_omlx) =
+                self.pick_local_agent(&state.worktree.path, cx);
+            if state.agent_offer.use_omlx != live_use_omlx && live_use_omlx {
+                self.refresh_move_preflight(cx);
+                return self.fail_dialog(
+                    "The active local agent switched to oMLX while this dialog was open; review the refreshed preflight before moving.",
+                    cx,
+                );
+            }
             let approved_transcript_dest = if copy_transcript {
-                let (live_kind, live_term, live_sid, _) =
-                    self.pick_local_agent(&state.worktree.path, cx);
                 let same_agent = live_kind == state.agent_offer.kind
                     && live_term == state.agent_offer.terminal_id
                     && live_sid == state.agent_offer.session_id
@@ -1919,6 +2093,7 @@ impl AppView {
                 prev_transcript_artifact,
                 approved_wip,
                 copy_transcript,
+                host_use_omlx,
                 retry_run_prepare,
                 state.agent_offer.clone(),
                 local.recent_commits,
@@ -2193,6 +2368,7 @@ impl AppView {
                         expected_session_sha256,
                         handoff_prompt,
                         fallback_handoff_prompt,
+                        use_omlx: host_use_omlx,
                     })
                 })
                 .await;
@@ -2591,6 +2767,10 @@ impl AppView {
                     fallback_handoff_prompt: None,
                     fallback_on_failure: Some(consumed_fb),
                     awaiting_confirmation: false,
+                    use_omlx: false,
+                    exact_session_id: None,
+                    initial_handoff_prompt: None,
+                    retire_on_failure: false,
                 };
                 core.first_prompts.insert((host_wt.clone(), host_term_id.clone()), prompt);
                 // Retire any superseded earlier handovers for this source worktree.
@@ -2679,6 +2859,290 @@ impl AppView {
                     let _ = this.update_in(cx, |this, _window, cx| {
                         this.notice.set(err);
                         cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Render the confirmation dialog asking whether to continue a moved oMLX
+    /// session on the SSH host without oMLX after launching with oMLX failed.
+    pub(super) fn render_confirm_continue_without_omlx_dialog(
+        &self,
+        fallback: &FailedOmlxMoveFallback,
+    ) -> (SharedString, AnyElement, &'static str) {
+        let machine = &fallback.binding.machine;
+        let agent = fallback.agent_name;
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div().text_size(px(12.)).text_color(theme::subtext1()).child(format!(
+                    "Could not start {agent} through oMLX on {machine}: {}",
+                    fallback.reason
+                )),
+            )
+            .child(div().text_size(px(12.)).text_color(theme::text()).child(format!(
+                "Do you want to continue on {machine} without oMLX (using {machine}'s ordinary {agent} provider)?"
+            )))
+            .child(div().text_size(px(11.)).text_color(theme::overlay()).child(
+                "Cancel to leave your local worktree and local agent running untouched.",
+            ))
+            .into_any_element();
+        (format!("oMLX failed on {machine}").into(), body, "Continue without oMLX")
+    }
+
+    /// User confirmed continuing a moved oMLX session on the target SSH host
+    /// without oMLX after oMLX launch on that host failed.
+    pub(super) fn confirm_continue_without_omlx(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (dialog_id, fb, move_id, host_client, epoch_atom) = {
+            let Some(DialogState {
+                id, busy, dialog: Dialog::ConfirmContinueWithoutOmlx(fb), ..
+            }) = &self.dialog
+            else {
+                return;
+            };
+            if *busy {
+                return;
+            }
+            let fb = (**fb).clone();
+            let dialog_id = *id;
+            let prepared = self.core.update(cx, |core, _| -> Result<_, String> {
+                let is_current = core
+                    .latest_move_handover
+                    .get(&fb.local_worktree)
+                    .is_some_and(|(mid, _)| *mid == fb.failed_move_id);
+                if !is_current {
+                    return Err("That failed oMLX move is no longer current.".to_owned());
+                }
+                core.verify_move_host_binding(&fb.local_repo, &fb.binding)?;
+                let Some(host_client) = core.host.clone() else {
+                    return Err("herdr-core is not running.".to_owned());
+                };
+                let Some(move_id) = core.acquire_move_in_flight(&fb.local_worktree) else {
+                    return Err(MoveBlocker::MoveAlreadyInFlight.message());
+                };
+                let epoch_atom = core.host_launch_epoch_atom(&fb.binding.machine);
+                Ok((move_id, host_client, epoch_atom))
+            });
+            match prepared {
+                Ok((move_id, host_client, epoch_atom)) => {
+                    (dialog_id, fb, move_id, host_client, epoch_atom)
+                }
+                Err(err) => return self.fail_dialog(err, cx),
+            }
+        };
+
+        if let Some(DialogState { id, busy, error, .. }) = &mut self.dialog
+            && *id == dialog_id
+        {
+            *busy = true;
+            *error = None;
+        }
+        cx.notify();
+
+        let core_handle = self.core.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let binding_bg = fb.binding.clone();
+            let checkout_bg = fb.host_checkout_path.clone();
+            let common_id_bg = fb.expected_common_dir_id.clone();
+            let branch_bg = fb.branch.clone();
+            let commit_bg = fb.expected_commit.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move {
+                    let runner =
+                        BoundHcRunner { host: host_client, binding: binding_bg.clone(), epoch_atom };
+                    move_to_host::verify_host_worktree_for_fallback(
+                        &runner,
+                        &binding_bg.host_repo,
+                        &checkout_bg,
+                        &common_id_bg,
+                        &branch_bg,
+                        &commit_bg,
+                    )
+                })
+                .await;
+
+            let dispatched = core_handle.update(cx, |core, cx| -> Result<(String, String), String> {
+                if let Err(err) = check {
+                    core.release_move_in_flight(&fb.local_worktree, &move_id);
+                    core.show_notice(
+                        format!("{err} Your local worktree and local agent were left untouched."),
+                        cx,
+                    );
+                    cx.notify();
+                    return Err(err);
+                }
+                let still_current = core
+                    .latest_move_handover
+                    .get(&fb.local_worktree)
+                    .is_some_and(|(mid, _)| *mid == fb.failed_move_id);
+                if !still_current {
+                    core.release_move_in_flight(&fb.local_worktree, &move_id);
+                    return Err("That failed oMLX move was superseded.".to_owned());
+                }
+                if let Err(err) = core.verify_move_host_binding(&fb.local_repo, &fb.binding) {
+                    core.release_move_in_flight(&fb.local_worktree, &move_id);
+                    core.show_notice(
+                        format!("{err} Your local worktree and local agent were left untouched."),
+                        cx,
+                    );
+                    cx.notify();
+                    return Err(err);
+                }
+
+                core.ensure_worktree_tree(&fb.host_worktree, cx);
+                let host_term_id = uuid::Uuid::new_v4().to_string();
+                let mut tab = PaneTab::new(fb.agent_kind, fb.agent_name);
+                tab.terminal_id = Some(host_term_id.clone());
+                tab.use_omlx = false;
+                let carry_description = if let Some(exact_sid) = &fb.exact_session_id {
+                    tab.resume = true;
+                    tab.session_id = Some(exact_sid.clone());
+                    format!("resumed exact {} session without oMLX", fb.agent_name)
+                } else {
+                    tab.resume = false;
+                    tab.session_id = None;
+                    format!("started a fresh {} without oMLX", fb.agent_name)
+                };
+                let expect_hooks = matches!(
+                    core.host_helpers.get(&fb.binding.machine),
+                    Some(HostHelperUiState::Status(HostHelpersStatus::Ready { .. }))
+                );
+                let host_wt = fb.host_worktree.clone();
+                let local_wt = fb.local_worktree.clone();
+                let agent_name = fb.agent_name;
+                let machine = fb.binding.machine.clone();
+                let handover = PendingMoveHandover {
+                    move_id: move_id.clone(),
+                    local_worktree: local_wt.clone(),
+                    local_repo: fb.local_repo.clone(),
+                    host_worktree: host_wt.clone(),
+                    host_checkout_path: fb.host_checkout_path.clone(),
+                    expected_common_dir_id: Some(fb.expected_common_dir_id.clone()),
+                    binding: fb.binding.clone(),
+                    branch: fb.branch.clone(),
+                    expected_commit: fb.expected_commit.clone(),
+                    agent_kind: fb.agent_kind,
+                    agent_name,
+                    local_agent_terminal_id: fb.local_agent_terminal_id.clone(),
+                    local_agent_session: fb.local_agent_session.clone(),
+                    local_agent_turn: fb.local_agent_turn,
+                    agent_carry_description: carry_description.clone(),
+                    warnings: fb.warnings.clone(),
+                    expect_hooks,
+                    started: false,
+                    require_exact_session: fb.exact_session_id.is_some(),
+                    expected_session_sha256: fb.expected_session_sha256.clone(),
+                    fallback_handoff_prompt: fb.fallback_handoff_prompt.clone(),
+                    fallback_on_failure: None,
+                    awaiting_confirmation: false,
+                    use_omlx: false,
+                    exact_session_id: fb.exact_session_id.clone(),
+                    initial_handoff_prompt: fb.initial_handoff_prompt.clone(),
+                    retire_on_failure: true,
+                };
+                if let Some(prompt) = fb.initial_handoff_prompt.clone() {
+                    core.first_prompts.insert((host_wt.clone(), host_term_id.clone()), prompt);
+                }
+                let superseded: Vec<(String, String)> = core
+                    .pending_move_handovers
+                    .iter()
+                    .filter(|(_, h)| h.local_worktree == local_wt)
+                    .map(|(tid, h)| (tid.clone(), h.host_worktree.clone()))
+                    .collect();
+                for (tid, wt) in superseded {
+                    core.pending_move_handovers.remove(&tid);
+                    core.first_prompts.remove(&(wt, tid));
+                }
+                core.pending_move_handovers.insert(host_term_id.clone(), handover);
+                core.latest_move_handover
+                    .insert(local_wt, (move_id.clone(), Some(host_term_id.clone())));
+                let tree = core.trees.get(&host_wt).cloned().unwrap_or_else(|| {
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
+                        tab.clone(),
+                    )))
+                });
+                let updated =
+                    if tree.all_panes().iter().any(|p| p.tabs.iter().any(|t| t.id == tab.id)) {
+                        tree
+                    } else {
+                        let pane_id = tree.all_panes()[0].id.clone();
+                        tree.updating_pane(&pane_id, &|pane| {
+                            let mut pane = pane.clone();
+                            pane.selected_tab_id = Some(tab.id.clone());
+                            pane.tabs.push(tab.clone());
+                            pane
+                        })
+                    };
+                core.trees.insert(host_wt.clone(), updated);
+                core.save_tree(&host_wt, cx);
+                core.show_notice(
+                    format!(
+                        "Starting {agent_name} on {machine} without oMLX ({carry_description})… Your local agent stays running until confirmed."
+                    ),
+                    cx,
+                );
+                cx.notify();
+                Ok((host_wt, host_term_id))
+            });
+
+            match dispatched {
+                Ok((host_wt, launched_term_id)) => {
+                    let selected_in_origin = this
+                        .update_in(cx, |this, window, cx| {
+                            if matches!(&this.dialog, Some(DialogState { id, .. }) if *id == dialog_id)
+                            {
+                                this.close_dialog(window, cx);
+                            }
+                            this.select_worktree(&host_wt, window, cx);
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !selected_in_origin {
+                        let survivor = core_handle.read_with(cx, |core, _| {
+                            core.windows
+                                .iter()
+                                .find(|w| !w.detached)
+                                .or_else(|| core.windows.first())
+                                .map(|w| (w.handle, w.view.clone()))
+                        });
+                        if let Some((handle, view)) = survivor {
+                            let target_wt = host_wt.clone();
+                            let _ = handle.update(cx, |_, win, cx| {
+                                let _ = view.update(cx, |app, cx| {
+                                    app.select_worktree(&target_wt, win, cx);
+                                    cx.notify();
+                                });
+                            });
+                        } else {
+                            core_handle.update(cx, |core, cx| {
+                                core.fail_pending_move_handover(
+                                    &host_wt,
+                                    &launched_term_id,
+                                    "no open window remained to start the host agent".to_owned(),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        if let Some(DialogState { id, busy, error, .. }) = &mut this.dialog
+                            && *id == dialog_id
+                        {
+                            *busy = false;
+                            *error = Some(err);
+                            cx.notify();
+                        }
                     });
                 }
             }
@@ -2910,6 +3374,46 @@ impl AppView {
                         .text_color(theme::subtext1())
                         .child(state.agent_offer.handoff_reason.clone()),
                 );
+            if state.agent_offer.use_omlx
+                && let Some(host_info) = state.host_inspect.as_ref()
+            {
+                let machine_name =
+                    state.selected_machine.as_deref().unwrap_or("the host").to_owned();
+                let agent_name = state.agent_offer.kind.map(agent_display_name).unwrap_or("agent");
+                if host_info.omlx_cli_path.is_some() {
+                    agent_box = agent_box.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::green())
+                            .child(format!(
+                                "This session uses oMLX. Tempest will try launching {agent_name} through oMLX on {machine_name}, and will ask before continuing without oMLX if it fails."
+                            )),
+                    );
+                } else {
+                    agent_box = agent_box.child(
+                        Checkbox::new("move-continue-without-omlx")
+                            .debug_selector(|| "move-continue-without-omlx".to_owned())
+                            .checked(state.continue_without_omlx)
+                            .disabled(busy)
+                            .label(format!(
+                                "oMLX was not found on {machine_name}. Continue without oMLX (uses {machine_name}'s ordinary {agent_name} provider)"
+                            ))
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(DialogState {
+                                    busy: false,
+                                    dialog: Dialog::MoveToHost(state),
+                                    error,
+                                    ..
+                                }) = &mut this.dialog
+                                {
+                                    state.continue_without_omlx = *checked;
+                                    *error = None;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+            }
             if let Some(offer) = &state.agent_offer.exact_resume {
                 let py_reason = state.python3_unavailable_reason().map(str::to_owned);
                 let checked = state.copy_transcript && py_reason.is_none();
@@ -3795,6 +4299,10 @@ mod tests {
                         fallback_handoff_prompt: None,
                         fallback_on_failure: None,
                         awaiting_confirmation: false,
+                        use_omlx: false,
+                        exact_session_id: None,
+                        initial_handoff_prompt: None,
+                        retire_on_failure: false,
                     },
                 );
                 core.latest_move_handover.insert(
@@ -3878,6 +4386,10 @@ mod tests {
                         fallback_handoff_prompt: None,
                         fallback_on_failure: None,
                         awaiting_confirmation: false,
+                        use_omlx: false,
+                        exact_session_id: None,
+                        initial_handoff_prompt: None,
+                        retire_on_failure: false,
                     },
                 );
                 core.latest_move_handover
@@ -4063,6 +4575,10 @@ mod tests {
                         fallback_handoff_prompt: None,
                         fallback_on_failure: None,
                         awaiting_confirmation: false,
+                        use_omlx: false,
+                        exact_session_id: None,
+                        initial_handoff_prompt: None,
+                        retire_on_failure: false,
                     },
                 );
                 core.trees.insert(
@@ -4789,6 +5305,10 @@ mod tests {
                         fallback_handoff_prompt: None,
                         fallback_on_failure: None,
                         awaiting_confirmation: false,
+                        use_omlx: false,
+                        exact_session_id: None,
+                        initial_handoff_prompt: None,
+                        retire_on_failure: false,
                     },
                 );
             });
@@ -4887,6 +5407,10 @@ mod tests {
                         ),
                         fallback_on_failure: None,
                         awaiting_confirmation: false,
+                        use_omlx: false,
+                        exact_session_id: None,
+                        initial_handoff_prompt: None,
+                        retire_on_failure: false,
                     },
                 );
                 core.moved_worktrees.set(MovedWorktreeRecord {
@@ -5143,6 +5667,200 @@ mod tests {
                 core.failed_exact_resume_fallback_for(&feat_dest).is_none(),
                 "normal exit after readiness must NOT reinstate the old fallback button"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn failed_omlx_move_handover_retires_tab_and_opens_continue_without_omlx_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx) = app_on_repo(cx);
+        let local_wt = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        let host_wt = "ssh://devbox/srv/wt/feat".to_owned();
+        let host_term_id = "host-omlx-term-1".to_owned();
+
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                let mut tab = tempest_core::pane::default_omlx_tab(PaneTabKind::Claude);
+                tab.terminal_id = Some(host_term_id.clone());
+                core.trees.insert(
+                    host_wt.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+                core.moved_worktrees.set(MovedWorktreeRecord {
+                    local_path: local_wt.clone(),
+                    machine: "devbox".into(),
+                    host_path: "/srv/wt/feat".into(),
+                    branch: "feat".into(),
+                    commit: "deadbeef".into(),
+                    remote: "origin".into(),
+                    moved_at: "2026-12-20T00:00:00Z".into(),
+                    agent_carry: Some("handoff".into()),
+                });
+                core.moves_in_flight.insert(local_wt.clone(), "move-omlx-1".into());
+                core.pending_move_handovers.insert(
+                    host_term_id.clone(),
+                    PendingMoveHandover {
+                        move_id: "move-omlx-1".into(),
+                        local_worktree: local_wt.clone(),
+                        local_repo: local_wt.clone(),
+                        host_worktree: host_wt.clone(),
+                        host_checkout_path: "/srv/wt/feat".into(),
+                        expected_common_dir_id: Some("1:2".into()),
+                        binding: HostTargetBinding {
+                            machine: "devbox".into(),
+                            machine_id: "m-1".into(),
+                            target: "devbox".into(),
+                            host_repo: "/srv/app".into(),
+                            launch_epoch: 1,
+                        },
+                        branch: "feat".into(),
+                        expected_commit: "deadbeef".into(),
+                        agent_kind: PaneTabKind::Claude,
+                        agent_name: "Claude",
+                        local_agent_terminal_id: Some("local-term-1".into()),
+                        local_agent_session: None,
+                        local_agent_turn: None,
+                        agent_carry_description: "started Claude (oMLX)".into(),
+                        warnings: Vec::new(),
+                        expect_hooks: true,
+                        started: false,
+                        require_exact_session: false,
+                        expected_session_sha256: None,
+                        fallback_handoff_prompt: None,
+                        fallback_on_failure: None,
+                        awaiting_confirmation: false,
+                        use_omlx: true,
+                        exact_session_id: None,
+                        initial_handoff_prompt: Some("continue here".into()),
+                        retire_on_failure: false,
+                    },
+                );
+                core.latest_move_handover
+                    .insert(local_wt.clone(), ("move-omlx-1".into(), Some(host_term_id.clone())));
+                core.fail_pending_move_handover(
+                    &host_wt,
+                    &host_term_id,
+                    "omlx-cli exited 1".into(),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.locate_terminal_in_any(&host_wt, &host_term_id).is_none(),
+                "failed host oMLX tab must be retired from the saved pane tree"
+            );
+            assert_eq!(
+                core.moved_worktrees.get(&local_wt).and_then(|r| r.agent_carry.as_deref()),
+                None,
+                "failed oMLX launch must clear agent_carry"
+            );
+            assert!(
+                !core.moves_in_flight.contains_key(&local_wt),
+                "failed oMLX launch must release moves_in_flight"
+            );
+            match &app.dialog {
+                Some(super::super::dialogs::DialogState {
+                    dialog: Dialog::ConfirmContinueWithoutOmlx(fb),
+                    ..
+                }) => {
+                    assert_eq!(fb.failed_move_id, "move-omlx-1");
+                    assert_eq!(fb.expected_common_dir_id, "1:2");
+                    assert_eq!(fb.binding.machine, "devbox");
+                    assert_eq!(fb.agent_name, "Claude");
+                    assert_eq!(fb.initial_handoff_prompt.as_deref(), Some("continue here"));
+                    assert!(fb.reason.contains("omlx-cli exited 1"));
+                }
+                _ => panic!("expected ConfirmContinueWithoutOmlx dialog"),
+            }
+        });
+
+        // If a newer move superseded `move-omlx-1`, confirming the stale dialog is refused.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.latest_move_handover.insert(local_wt.clone(), ("move-newer-2".into(), None));
+            });
+            app.confirm_continue_without_omlx(window, cx);
+        });
+        view.read_with(cx, |app, _| {
+            let err = app
+                .dialog
+                .as_ref()
+                .and_then(|d| d.error.as_deref())
+                .expect("stale confirmation dialog must report an error");
+            assert!(err.contains("no longer current"), "{err}");
+        });
+
+        // A failed ordinary-provider retry (`retire_on_failure: true`) also retires its tab
+        // so a promptless tab cannot linger in the saved pane tree.
+        let retry_term_id = "host-retry-term-2".to_owned();
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                tab.terminal_id = Some(retry_term_id.clone());
+                core.trees.insert(
+                    host_wt.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+                core.first_prompts
+                    .insert((host_wt.clone(), retry_term_id.clone()), "continue here".into());
+                core.pending_move_handovers.insert(
+                    retry_term_id.clone(),
+                    PendingMoveHandover {
+                        move_id: "move-retry-2".into(),
+                        local_worktree: local_wt.clone(),
+                        local_repo: local_wt.clone(),
+                        host_worktree: host_wt.clone(),
+                        host_checkout_path: "/srv/wt/feat".into(),
+                        expected_common_dir_id: Some("1:2".into()),
+                        binding: HostTargetBinding {
+                            machine: "devbox".into(),
+                            machine_id: "m-1".into(),
+                            target: "devbox".into(),
+                            host_repo: "/srv/app".into(),
+                            launch_epoch: 1,
+                        },
+                        branch: "feat".into(),
+                        expected_commit: "deadbeef".into(),
+                        agent_kind: PaneTabKind::Claude,
+                        agent_name: "Claude",
+                        local_agent_terminal_id: Some("local-term-1".into()),
+                        local_agent_session: None,
+                        local_agent_turn: None,
+                        agent_carry_description: "started fresh Claude without oMLX".into(),
+                        warnings: Vec::new(),
+                        expect_hooks: true,
+                        started: false,
+                        require_exact_session: false,
+                        expected_session_sha256: None,
+                        fallback_handoff_prompt: None,
+                        fallback_on_failure: None,
+                        awaiting_confirmation: false,
+                        use_omlx: false,
+                        exact_session_id: None,
+                        initial_handoff_prompt: Some("continue here".into()),
+                        retire_on_failure: true,
+                    },
+                );
+                core.fail_pending_move_handover(
+                    &host_wt,
+                    &retry_term_id,
+                    "claude exited 127".into(),
+                    cx,
+                );
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.locate_terminal_in_any(&host_wt, &retry_term_id).is_none(),
+                "failed ordinary-provider retry tab must be retired from saved pane tree"
+            );
+            assert!(!core.first_prompts.contains_key(&(host_wt.clone(), retry_term_id)));
         });
     }
 }

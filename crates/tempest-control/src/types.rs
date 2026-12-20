@@ -11,6 +11,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// What an agent is doing, as far as Tempest can tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,6 +220,9 @@ pub struct AgentInfo {
     /// Whether Tempest notifies when this agent finishes a turn.
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
+    /// True when this agent was launched through oMLX (`omlx-cli launch`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +236,9 @@ pub struct LaunchAgentParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    /// Launch the agent through oMLX to use locally hosted models (claude, codex, pi, vibe).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
     /// Explicit permission mode for scheduled runs; `None` keeps interactive defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
@@ -270,6 +280,9 @@ pub struct LaunchAgentResult {
     /// Whether Tempest will notify when this agent finishes a turn.
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
+    /// True when this agent was launched through oMLX (`omlx-cli launch`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +305,9 @@ pub struct CreateWorktreeParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    /// Launch the agent through oMLX to use locally hosted models (claude, codex, pi, vibe).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omlx: bool,
     pub label: Option<String>,
     pub focus: bool,
     /// Whether Tempest notifies when the launched agent finishes a turn.

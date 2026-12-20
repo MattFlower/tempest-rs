@@ -772,6 +772,7 @@ mod tests {
             ),
             header_attached: true,
             notify_on_complete: true,
+            omlx: false,
         }
     }
 

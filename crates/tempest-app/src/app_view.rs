@@ -133,10 +133,14 @@ const COVERED_COMMANDS: &[&str] = &[
     "run-script",
     "run-pane.toggle",
     "new-claude",
+    "new-claude-omlx",
     "new-pi",
+    "new-pi-omlx",
     "new-codex",
+    "new-codex-omlx",
     "new-antigravity",
     "new-vibe",
+    "new-vibe-omlx",
     "new-shell",
     "split-pane",
     "focus-next",
@@ -206,10 +210,14 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "notifications.toggle-silence",
     "pr-auto-review.toggle",
     "new-claude",
+    "new-claude-omlx",
     "new-pi",
+    "new-pi-omlx",
     "new-codex",
+    "new-codex-omlx",
     "new-antigravity",
     "new-vibe",
+    "new-vibe-omlx",
     "new-shell",
     "close-tab",
     "tab.move-to-new-window",
@@ -336,6 +344,7 @@ pub(crate) struct Loaded {
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
     review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
+    omlx_sessions: tempest_core::agents::OmlxSessionStore,
     /// Sessions an earlier Tempest's daemon still keeps.
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
     /// herdr-core is not on this machine.
@@ -409,6 +418,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     let review_sessions = tempest_core::pr::review_sessions::ReviewSessions::load(
         &tempest_core::pr::review_sessions::ReviewSessions::file(&load_paths),
     );
+    let omlx_sessions = tempest_core::agents::OmlxSessionStore::load(&load_paths);
     let previous = if live {
         tempest_core::previous_sessions::find(&load_paths, std::time::Duration::from_secs(2))
     } else {
@@ -430,6 +440,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         diff_comments,
         diff_comments_warning,
         review_sessions,
+        omlx_sessions,
         previous,
         core_missing,
         fan_out_runs,
@@ -2308,6 +2319,15 @@ impl AppView {
                     let tab = default_worktree_tab(Some(kind));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
+            }
+            "new-claude-omlx" | "new-pi-omlx" | "new-codex-omlx" | "new-vibe-omlx" => {
+                let kind = match command_id {
+                    "new-pi-omlx" => PaneTabKind::Pi,
+                    "new-codex-omlx" => PaneTabKind::Codex,
+                    "new-vibe-omlx" => PaneTabKind::Vibe,
+                    _ => PaneTabKind::Claude,
+                };
+                self.open_tab_of_kind_with_omlx(kind, false, true, false, window, cx);
             }
             "close-tab" => self.close_current_tab(window, cx),
             "tab.move-to-new-window" => {

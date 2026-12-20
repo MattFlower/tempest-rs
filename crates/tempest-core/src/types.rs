@@ -42,6 +42,11 @@ impl PaneTabKind {
     pub fn is_agent(self) -> bool {
         matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Antigravity | Self::Vibe)
     }
+
+    /// Coding agents that can be launched through `omlx-cli launch <tool>`.
+    pub fn supports_omlx(self) -> bool {
+        matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Vibe)
+    }
 }
 
 /// The coding agents Tempest can run.
@@ -98,6 +103,27 @@ impl AgentKind {
             AgentKind::Antigravity => PaneTabKind::Antigravity,
             AgentKind::Vibe => PaneTabKind::Vibe,
         }
+    }
+
+    /// Whether this harness is supported by `omlx-cli launch <tool>`.
+    pub fn supports_omlx(self) -> bool {
+        self.omlx_tool_name().is_some()
+    }
+
+    /// The tool argument passed to `omlx-cli launch <tool>`, if supported.
+    pub fn omlx_tool_name(self) -> Option<&'static str> {
+        match self {
+            AgentKind::Claude => Some("claude"),
+            AgentKind::Codex => Some("codex"),
+            AgentKind::Pi => Some("pi"),
+            AgentKind::Vibe => Some("vibe"),
+            AgentKind::Antigravity => None,
+        }
+    }
+
+    /// What a new tab for this agent is called when launched through oMLX.
+    pub fn omlx_label(self) -> String {
+        format!("{} (oMLX)", self.default_label())
     }
 }
 

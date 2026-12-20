@@ -4568,8 +4568,8 @@ pub fn fetch_remote_mcp_page(
 }
 
 pub use tempest_control::host_launch::{
-    HostAgentLaunchRequest, PreparedHostAgent, clear_codex_host_trust_cache,
-    prepare_host_agent_launch,
+    HostAgentLaunchRequest, HostAgentOptions, PreparedHostAgent, clear_codex_host_trust_cache,
+    prepare_host_agent_launch, prepare_host_agent_launch_with, probe_remote_omlx,
 };
 
 #[cfg(any(test, feature = "test-support"))]

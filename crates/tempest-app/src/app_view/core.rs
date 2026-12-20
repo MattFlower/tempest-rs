@@ -482,6 +482,12 @@ pub(crate) struct AppCore {
     pub(super) file_lists: HashMap<String, Arc<Vec<String>>>,
     pub(super) quitting: bool,
     pub(super) installed_apps: Vec<&'static tempest_core::open_in::App>,
+    /// True when `omlx-cli` (or `omlx`) is found via `config.omlx_path`, `PATH`,
+    /// or the standard macOS app bundle locations.
+    pub(super) omlx_available: bool,
+    /// Generation counter for background oMLX availability probes so an older
+    /// probe cannot overwrite a newer `omlx_path` check.
+    pub(super) omlx_probe_gen: u64,
     pub(super) history: crate::ai_context_view::History,
     pub(super) insights_service:
         Arc<parking_lot::Mutex<tempest_history::insights::service::Service>>,
@@ -670,6 +676,13 @@ pub(crate) struct AppCore {
     pub(super) review_sessions_dirty: bool,
     pub(super) review_sessions_saves: u64,
     pub(super) review_sessions_written: Arc<parking_lot::Mutex<u64>>,
+    pub(super) omlx_sessions: tempest_core::agents::OmlxSessionStore,
+    pub(super) omlx_sessions_loaded: bool,
+    pub(super) omlx_sessions_dirty: bool,
+    pub(super) omlx_sessions_saves: u64,
+    pub(super) omlx_sessions_written: Arc<parking_lot::Mutex<u64>>,
+    /// Terminal ids currently hosted in `herdr-core` with `tempest.omlx=1`.
+    pub(super) hosted_omlx: HashSet<String>,
     pub(super) review_asks_waiting: HashSet<String>,
     pub(super) pending_launch_comments: HashMap<String, diff_comments::PendingLaunchComments>,
     pub(super) pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
@@ -899,6 +912,8 @@ impl AppCore {
             file_lists: HashMap::new(),
             quitting: false,
             installed_apps: Vec::new(),
+            omlx_available: false,
+            omlx_probe_gen: 0,
             history,
             insights_service,
             pages_to_show: Vec::new(),
@@ -1024,6 +1039,12 @@ impl AppCore {
             review_sessions_dirty: false,
             review_sessions_saves: 0,
             review_sessions_written: Arc::new(parking_lot::Mutex::new(0)),
+            omlx_sessions: Default::default(),
+            omlx_sessions_loaded: false,
+            omlx_sessions_dirty: false,
+            omlx_sessions_saves: 0,
+            omlx_sessions_written: Arc::new(parking_lot::Mutex::new(0)),
+            hosted_omlx: HashSet::new(),
             review_asks_waiting: HashSet::new(),
             pending_launch_comments: HashMap::new(),
             pr_details: HashMap::new(),
@@ -2943,6 +2964,7 @@ impl AppCore {
             diff_comments,
             diff_comments_warning,
             review_sessions,
+            omlx_sessions,
             previous,
             core_missing,
             fan_out_runs,
@@ -2956,6 +2978,29 @@ impl AppCore {
         self.review_sessions_loaded = true;
         if std::mem::take(&mut self.review_sessions_dirty) {
             self.save_review_sessions(cx);
+        }
+        self.omlx_sessions.merge_from_disk(omlx_sessions);
+        self.omlx_sessions_loaded = true;
+        // Also seed from any restored oMLX tabs already saved in session-state.json.
+        if let Some(state) = session.state() {
+            let trees = state
+                .worktrees
+                .values()
+                .map(|wt| &wt.pane_tree)
+                .chain(session.windows().iter().filter_map(|w| w.pane_tree.as_ref()));
+            for node in trees {
+                for tab in node.tabs() {
+                    if tab.use_omlx == Some(true)
+                        && let Some(sid) = tab.session_id.as_deref()
+                        && self.omlx_sessions.record(&tab.kind, sid)
+                    {
+                        self.omlx_sessions_dirty = true;
+                    }
+                }
+            }
+        }
+        if std::mem::take(&mut self.omlx_sessions_dirty) {
+            self.save_omlx_sessions(cx);
         }
         self.host_folders = host_folders;
         self.cloud_worktrees_loaded(cloud_worktrees);
@@ -3031,6 +3076,7 @@ impl AppCore {
             let _ = this.update(cx, |this, _| this.installed_apps = apps);
         })
         .detach();
+        self.refresh_omlx_availability(cx);
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
@@ -4369,6 +4415,78 @@ impl AppCore {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    pub(super) fn record_omlx_session(
+        &mut self,
+        kind: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.omlx_sessions.record(kind, session_id) {
+            if self.omlx_sessions_loaded {
+                self.save_omlx_sessions(cx);
+            } else {
+                self.omlx_sessions_dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn is_omlx_session(&self, kind: PaneTabKind, session_id: &str) -> bool {
+        let kind_str = match kind {
+            PaneTabKind::Claude => "claude",
+            PaneTabKind::Codex => "codex",
+            PaneTabKind::Pi => "pi",
+            PaneTabKind::Vibe => "vibe",
+            _ => return false,
+        };
+        self.omlx_sessions.contains(kind_str, session_id)
+    }
+
+    pub(super) fn save_omlx_sessions(&mut self, cx: &mut Context<Self>) {
+        self.omlx_sessions_saves = self.omlx_sessions_saves.wrapping_add(1);
+        let generation = self.omlx_sessions_saves;
+        let written = self.omlx_sessions_written.clone();
+        let store = self.omlx_sessions.clone();
+        let paths = self.paths.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut guard = written.lock();
+                if generation <= *guard {
+                    return;
+                }
+                if let Err(err) = store.save(&paths) {
+                    eprintln!("tempest: could not save omlx-sessions.json: {err}");
+                    return;
+                }
+                *guard = generation;
+            })
+            .detach();
+    }
+
+    pub(super) fn refresh_omlx_availability(&mut self, cx: &mut Context<Self>) {
+        self.omlx_probe_gen = self.omlx_probe_gen.wrapping_add(1);
+        let probe_gen = self.omlx_probe_gen;
+        let configured = self.config.omlx_path.clone();
+        let expected_path = configured.clone();
+        cx.spawn(async move |this, cx| {
+            let available = cx
+                .background_executor()
+                .spawn(async move {
+                    PathResolver::default().resolve_omlx(configured.as_deref()).is_ok()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.omlx_probe_gen != probe_gen || this.config.omlx_path != expected_path {
+                    return;
+                }
+                if this.omlx_available != available {
+                    this.omlx_available = available;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn expand_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {

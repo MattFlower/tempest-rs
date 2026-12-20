@@ -1533,11 +1533,78 @@ pub struct HostAgentSpec<'a> {
     pub effort: Option<&'a str>,
     pub prompt: Option<&'a str>,
     pub injection: Option<&'a HostAgentInjection>,
+    /// When `Some`, wrap the harness launch inside `<omlx_binary> launch <kind> ... -- <args>`.
+    pub omlx_binary: Option<&'a str>,
+    pub omlx_config: Option<&'a crate::config::OmlxConfig>,
+    pub omlx_args: &'a [String],
+}
+
+const OMLX_PROBE_BEGIN: &str = "TEMPEST_OMLX_BEGIN\n";
+const OMLX_PROBE_END: &str = "\nTEMPEST_OMLX_END";
+
+/// Read-only POSIX `/bin/sh` probe that prints the path to `omlx-cli` (or `omlx`)
+/// on a remote host wrapped in sentinel markers, exiting non-zero when absent.
+/// Run via [`remote_omlx_probe_argv`] so the user's login-shell `PATH` is searched.
+pub const REMOTE_OMLX_PROBE_SCRIPT: &str = "\
+for cmd in omlx-cli omlx; do \
+  if found=$(command -v \"$cmd\" 2>/dev/null) && [ -n \"$found\" ] && [ -f \"$found\" ] && [ -x \"$found\" ]; then \
+    printf '\\nTEMPEST_OMLX_BEGIN\\n%s\\nTEMPEST_OMLX_END\\n' \"$found\"; exit 0; \
+  fi; \
+done; \
+for p in \
+  \"${HOME:-}/.omlx/bin/omlx\" \
+  \"/Applications/oMLX.app/Contents/MacOS/omlx-cli\" \
+  \"${HOME:-}/Applications/oMLX.app/Contents/MacOS/omlx-cli\" \
+  \"/opt/homebrew/bin/omlx-cli\" \
+  \"/opt/homebrew/bin/omlx\" \
+  \"/usr/local/bin/omlx-cli\" \
+  \"/usr/local/bin/omlx\" \
+  \"${HOME:-}/.local/bin/omlx-cli\" \
+  \"${HOME:-}/.local/bin/omlx\"; do \
+  if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then \
+    printf '\\nTEMPEST_OMLX_BEGIN\\n%s\\nTEMPEST_OMLX_END\\n' \"$p\"; exit 0; \
+  fi; \
+done; \
+exit 1";
+
+/// Argv that runs [`REMOTE_OMLX_PROBE_SCRIPT`] inside the remote user's login
+/// shell so custom `PATH` entries configured in their login profile match what
+/// [`host_agent_command`] sees at launch time.
+pub fn remote_omlx_probe_argv() -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        login_line("/bin/sh", &["-c".to_owned(), REMOTE_OMLX_PROBE_SCRIPT.to_owned()]),
+    ]
+}
+
+/// Extract the verified `omlx-cli` path emitted by [`REMOTE_OMLX_PROBE_SCRIPT`].
+/// Checks the full marker-delimited slice (not just its first line) so a path
+/// containing a literal newline or other control character is rejected rather
+/// than silently truncated.
+pub fn parse_remote_omlx_probe_output(stdout: &str) -> Option<String> {
+    let after_begin = stdout
+        .rsplit_once("\nTEMPEST_OMLX_BEGIN\n")
+        .map(|(_, rest)| rest)
+        .or_else(|| stdout.strip_prefix(OMLX_PROBE_BEGIN))?;
+    let path = after_begin
+        .split_once("\nTEMPEST_OMLX_END\n")
+        .or_else(|| after_begin.strip_suffix(OMLX_PROBE_END).map(|p| (p, "")))?
+        .0;
+    if path.starts_with('/') && !path.chars().any(char::is_control) {
+        Some(path.to_owned())
+    } else {
+        None
+    }
 }
 
 /// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host,
 /// with optional hook/MCP injection, session resume, and options.
 pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
+    let use_omlx = spec.omlx_binary.is_some();
+    if use_omlx && !matches!(spec.kind, "claude" | "codex" | "pi" | "vibe") {
+        return None;
+    }
     let program = match spec.kind {
         "claude" => "claude",
         "codex" => "codex",
@@ -1568,7 +1635,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 arguments.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
             }
             arguments.extend(spec.configured.iter().cloned());
-            if let Some(model) = spec.model {
+            if !use_omlx && let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
@@ -1597,7 +1664,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 }
             }
             arguments.extend(spec.configured.iter().cloned());
-            if let Some(model) = spec.model {
+            if !use_omlx && let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
@@ -1652,8 +1719,12 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 (None, true) => arguments.push("--continue".to_owned()),
                 (None, false) => {}
             }
-            arguments.extend(spec.configured.iter().cloned());
-            if let Some(model) = spec.model {
+            if use_omlx {
+                arguments.extend(crate::agents::strip_pi_model_args(spec.configured));
+            } else {
+                arguments.extend(spec.configured.iter().cloned());
+            }
+            if !use_omlx && let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
@@ -1682,7 +1753,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 None => (spec.configured, &[][..]),
             };
             arguments.extend(head.iter().cloned());
-            if let Some(model) = spec.model {
+            if !use_omlx && let Some(model) = spec.model {
                 arguments.extend(["--model".to_owned(), model.to_owned()]);
             }
             if let Some(effort) = spec.effort {
@@ -1701,10 +1772,23 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
     }
 
     let prepend = spec.injection.and_then(|inj| inj.bin_dir.as_deref());
+    let (launch_program, launch_args) = if let Some(omlx_bin) = spec.omlx_binary {
+        let omlx_args = crate::agents::build_omlx_launch_args(
+            spec.kind,
+            &arguments,
+            spec.model,
+            spec.omlx_config,
+            spec.omlx_args,
+        )
+        .ok()?;
+        (omlx_bin, omlx_args)
+    } else {
+        (program, arguments)
+    };
     Some(vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        login_line_with_path(program, &arguments, prepend),
+        login_line_with_path(launch_program, &launch_args, prepend),
     ])
 }
 
@@ -2920,6 +3004,7 @@ mod tests {
             effort: Some("high"),
             prompt: Some("fix it"),
             injection: Some(&inj),
+            ..Default::default()
         })
         .unwrap();
         assert!(claude[2].contains("/home/me/.local/share/tempest/bin"));
@@ -3350,5 +3435,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(HostFolders::load(&paths).folders[0].repo, None);
+    }
+
+    #[test]
+    fn host_agent_command_wraps_omlx_for_supported_harnesses() {
+        let omlx_cfg = crate::config::OmlxConfig {
+            host: Some("127.0.0.1".into()),
+            port: Some(8000),
+            model: Some("qwen3-coder".into()),
+        };
+
+        let inner = |cmd: Vec<String>| -> String { cmd.last().unwrap().replace("'\\''", "'") };
+
+        // Claude with oMLX
+        let claude = inner(
+            host_agent_command(&HostAgentSpec {
+                kind: "claude",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                omlx_config: Some(&omlx_cfg),
+                omlx_args: &["--verbose".to_owned()],
+                prompt: Some("fix tests"),
+                ..Default::default()
+            })
+            .expect("claude oMLX host command"),
+        );
+        assert!(
+            claude.contains(
+                "'/usr/local/bin/omlx-cli' 'launch' 'claude' '--host' '127.0.0.1' '--port' '8000' '--model' 'qwen3-coder' '--verbose' '--'"
+            ),
+            "{claude}"
+        );
+        assert!(claude.contains("'fix tests'"), "{claude}");
+
+        // Pi with oMLX strips conflicting `--model` / `--provider` from `configured`
+        // while keeping `--name -migration` intact.
+        let pi_extra = vec![
+            "--model".to_owned(),
+            "anthropic/claude".to_owned(),
+            "--provider=anthropic".to_owned(),
+            "--name".to_owned(),
+            "-migration".to_owned(),
+            "--verbose".to_owned(),
+        ];
+        let pi = inner(
+            host_agent_command(&HostAgentSpec {
+                kind: "pi",
+                configured: &pi_extra,
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                omlx_config: Some(&omlx_cfg),
+                ..Default::default()
+            })
+            .expect("pi oMLX host command"),
+        );
+        let after_sep = pi.split_once(" '--' ").unwrap().1;
+        assert!(after_sep.contains("'--name' '-migration' '--verbose'"), "{pi}");
+        assert!(!after_sep.contains("anthropic"), "{pi}");
+
+        // Codex and Vibe are supported; Antigravity is refused.
+        assert!(
+            host_agent_command(&HostAgentSpec {
+                kind: "codex",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                ..Default::default()
+            })
+            .is_some()
+        );
+        assert!(
+            host_agent_command(&HostAgentSpec {
+                kind: "vibe",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                ..Default::default()
+            })
+            .is_some()
+        );
+        assert!(
+            host_agent_command(&HostAgentSpec {
+                kind: "antigravity",
+                omlx_binary: Some("/usr/local/bin/omlx-cli"),
+                ..Default::default()
+            })
+            .is_none()
+        );
+
+        // Remote oMLX probe runs through the login shell and rejects newline-bearing paths.
+        let argv = remote_omlx_probe_argv();
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-c");
+        assert!(argv[2].contains("\"${SHELL:-/bin/sh}\" -l -c"), "{argv:?}");
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "Welcome to box\n\nTEMPEST_OMLX_BEGIN\n/opt/custom/bin/omlx-cli\nTEMPEST_OMLX_END\n"
+            )
+            .as_deref(),
+            Some("/opt/custom/bin/omlx-cli")
+        );
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "TEMPEST_OMLX_BEGIN\n\nTEMPEST_OMLX_BEGIN\n/opt/custom/bin/omlx-cli\nTEMPEST_OMLX_END\n"
+            )
+            .as_deref(),
+            Some("/opt/custom/bin/omlx-cli"),
+            "last marker frame must win over a login banner beginning with the marker"
+        );
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "\nTEMPEST_OMLX_BEGIN\n/opt/Local\nTools/omlx-cli\nTEMPEST_OMLX_END\n"
+            ),
+            None,
+            "path containing a literal newline must be rejected, not truncated"
+        );
+        assert_eq!(
+            parse_remote_omlx_probe_output(
+                "\nTEMPEST_OMLX_BEGIN\nrelative/omlx\nTEMPEST_OMLX_END\n"
+            ),
+            None
+        );
     }
 }

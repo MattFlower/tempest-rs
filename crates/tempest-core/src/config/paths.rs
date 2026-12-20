@@ -149,6 +149,8 @@ paths! {
     review_state_dir => "review-state";
     /// Which agent session PR Review started for each pull request.
     review_sessions_file => "review-sessions.json";
+    /// Coding-agent sessions launched through oMLX, so Chat History resumes them through oMLX.
+    omlx_sessions_file => "omlx-sessions.json";
     /// Cached verified PR understanding guides keyed by commit range.
     review_cache_dir => "review-cache";
     /// Cached PR Triage classifications keyed by commit and triage setup hash.

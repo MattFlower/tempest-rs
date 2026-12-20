@@ -65,7 +65,11 @@ impl AppCore {
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         let notifications_was = self.config.notifications.clone();
         let pr_auto_review_was = self.config.pr_auto_review.clone();
+        let omlx_path_was = self.config.omlx_path.clone();
         change(&mut self.config);
+        if omlx_path_was != self.config.omlx_path {
+            self.refresh_omlx_availability(cx);
+        }
         if notifications_was != self.config.notifications {
             self.apply_notifications_config(cx);
         }
@@ -596,7 +600,7 @@ const SOUNDS: &[(&str, &str)] = &[
 ];
 
 /// The agents that can be given extra arguments, by their programs' names.
-const ARGUMENT_PROGRAMS: [&str; 5] = ["claude", "codex", "pi", "agy", "vibe"];
+const ARGUMENT_PROGRAMS: [&str; 6] = ["claude", "codex", "pi", "agy", "vibe", "omlx"];
 
 fn arguments_of(config: &AppConfig, program: &str) -> Vec<String> {
     match program {
@@ -604,7 +608,8 @@ fn arguments_of(config: &AppConfig, program: &str) -> Vec<String> {
         "codex" => config.codex_args.clone().unwrap_or_default(),
         "pi" => config.pi_args.clone().unwrap_or_default(),
         "agy" => config.antigravity_args.clone().unwrap_or_default(),
-        _ => config.vibe_args.clone().unwrap_or_default(),
+        "vibe" => config.vibe_args.clone().unwrap_or_default(),
+        _ => config.omlx_args.clone().unwrap_or_default(),
     }
 }
 
@@ -615,7 +620,8 @@ fn set_arguments(config: &mut AppConfig, program: &str, arguments: Vec<String>) 
         "codex" => config.codex_args = kept,
         "pi" => config.pi_args = kept,
         "agy" => config.antigravity_args = kept,
-        _ => config.vibe_args = kept,
+        "vibe" => config.vibe_args = kept,
+        _ => config.omlx_args = kept,
     }
 }
 
@@ -1665,6 +1671,87 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     "Asks Claude, Codex and Antigravity how much of each plan is used, every five minutes.",
                 ),
             ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("oMLX (local models)")
+                .description(
+                    "Launch Claude, Codex, Pi, or Mistral Vibe through omlx-cli to use locally hosted models. Leave fields empty to use oMLX's own settings and interactive model picker.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Default model",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .omlx
+                                    .as_ref()
+                                    .and_then(|o| o.model.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut omlx = config.omlx.clone().unwrap_or_default();
+                                omlx.model = kept(value);
+                                config.omlx = omlx.normalized();
+                            },
+                        ),
+                    )
+                    .description("Optional model id passed via --model when none is specified."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Server host",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .omlx
+                                    .as_ref()
+                                    .and_then(|o| o.host.clone())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut omlx = config.omlx.clone().unwrap_or_default();
+                                omlx.host = kept(value);
+                                config.omlx = omlx.normalized();
+                            },
+                        ),
+                    )
+                    .description("Optional oMLX server host passed via --host (default: from oMLX settings)."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Server port",
+                        text(
+                            view,
+                            |config| {
+                                config
+                                    .omlx
+                                    .as_ref()
+                                    .and_then(|o| o.port)
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_default()
+                                    .into()
+                            },
+                            |config, value| {
+                                let mut omlx = config.omlx.clone().unwrap_or_default();
+                                let trimmed = value.trim();
+                                if trimmed.is_empty() {
+                                    omlx.port = None;
+                                } else if let Ok(port) = trimmed.parse::<u16>()
+                                    && port > 0
+                                {
+                                    omlx.port = Some(port);
+                                }
+                                config.omlx = omlx.normalized();
+                            },
+                        ),
+                    )
+                    .description("Optional oMLX server port passed via --port (default: from oMLX settings)."),
+                ),
         );
 
     let path = |title: &'static str, get: Get<SharedString>, set: Set<SharedString>| {
@@ -1724,6 +1811,18 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     |c, v| c.antigravity_path = kept(v),
                 ))
                 .item(path("vibe", |c| shown(&c.vibe_path), |c, v| c.vibe_path = kept(v))),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Local models")
+                .description(
+                    "Left empty, Tempest checks your PATH and /Applications/oMLX.app/Contents/MacOS/omlx-cli.",
+                )
+                .item(path(
+                    "omlx-cli",
+                    |c| shown(&c.omlx_path),
+                    |c, v| c.omlx_path = kept(v),
+                )),
         );
 
     vec![

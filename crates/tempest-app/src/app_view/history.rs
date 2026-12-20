@@ -2,7 +2,7 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
-use tempest_core::pane::{PaneTab, default_worktree_tab};
+use tempest_core::pane::{PaneTab, default_omlx_tab, default_worktree_tab};
 use tempest_core::types::PaneTabKind;
 use tempest_history::ProviderId;
 
@@ -159,7 +159,7 @@ impl AppView {
     }
 
     /// Continue a past session in a new tab of the pane in front.
-    fn resume_session(
+    pub(super) fn resume_session(
         &mut self,
         provider: ProviderId,
         session: String,
@@ -181,8 +181,14 @@ impl AppView {
             ProviderId::Antigravity => (PaneTabKind::Antigravity, "Antigravity"),
             ProviderId::Vibe => (PaneTabKind::Vibe, "Mistral Vibe"),
         };
-        let mut tab = PaneTab::new(kind, label);
-        tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
+        let use_omlx = kind.supports_omlx() && self.core.read(cx).is_omlx_session(kind, &session);
+        let mut tab = if use_omlx {
+            default_omlx_tab(kind)
+        } else {
+            let mut tab = PaneTab::new(kind, label);
+            tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
+            tab
+        };
         tab.session_id = Some(session);
         tab.resume = true;
         self.add_tab(&pane_id, tab, window, cx);

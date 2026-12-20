@@ -1623,6 +1623,89 @@ fn strip_antigravity_permission_args(args: &[String]) -> (Vec<String>, Vec<Strin
     (out, tail.to_vec())
 }
 
+/// Maximum number of oMLX session keys retained in `omlx-sessions.json`.
+const MAX_OMLX_SESSIONS: usize = 2000;
+
+/// Persistent record of `(agent_kind, session_id)` pairs that were launched
+/// through oMLX so Chat History resumes them through oMLX instead of silently
+/// switching a local conversation to a cloud provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OmlxSessionStore {
+    sessions: Vec<String>,
+}
+
+impl OmlxSessionStore {
+    fn key(kind: &str, session_id: &str) -> Option<String> {
+        let kind = kind.trim();
+        let session_id = session_id.trim();
+        if !matches!(kind, "claude" | "codex" | "pi" | "vibe") || session_id.is_empty() {
+            return None;
+        }
+        Some(format!("{kind}:{session_id}"))
+    }
+
+    pub fn load(paths: &Paths) -> Self {
+        let path = paths.omlx_sessions_file();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        let mut store = serde_json::from_slice::<Self>(&bytes).unwrap_or_default();
+        store.dedup_and_cap();
+        store
+    }
+
+    pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).expect("omlx sessions serialize");
+        write_private_atomic(&paths.omlx_sessions_file(), text.as_bytes())
+    }
+
+    pub fn record(&mut self, kind: &str, session_id: &str) -> bool {
+        let Some(key) = Self::key(kind, session_id) else {
+            return false;
+        };
+        if self.sessions.last().is_some_and(|last| last == &key) {
+            return false;
+        }
+        self.sessions.retain(|existing| existing != &key);
+        self.sessions.push(key);
+        self.dedup_and_cap();
+        true
+    }
+
+    pub fn contains(&self, kind: &str, session_id: &str) -> bool {
+        let Some(key) = Self::key(kind, session_id) else {
+            return false;
+        };
+        self.sessions.iter().any(|existing| existing == &key)
+    }
+
+    pub fn merge_from_disk(&mut self, disk: Self) {
+        let mut merged = disk.sessions;
+        for key in std::mem::take(&mut self.sessions) {
+            merged.retain(|existing| existing != &key);
+            merged.push(key);
+        }
+        self.sessions = merged;
+        self.dedup_and_cap();
+    }
+
+    fn dedup_and_cap(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut reversed = Vec::with_capacity(self.sessions.len());
+        for key in self.sessions.iter().rev() {
+            if seen.insert(key.clone()) {
+                reversed.push(key.clone());
+                if reversed.len() >= MAX_OMLX_SESSIONS {
+                    break;
+                }
+            }
+        }
+        reversed.reverse();
+        self.sessions = reversed;
+    }
+}
+
 /// Pi flags (other than `--model`/`-m`/`--provider`) that take the next token
 /// as a value, so a value like `--name -migration` or `--name --model` is
 /// preserved verbatim and never mistaken for a model flag.
@@ -1649,10 +1732,36 @@ fn is_pi_value_flag(arg: &str) -> bool {
     )
 }
 
+/// Remove `--api-key <val>` and `--api-key=<val>` options from the wrapper side
+/// of `omlxArgs` (before the first `--`) so local credentials are never
+/// forwarded to an SSH host when key forwarding is disabled.
+pub fn strip_omlx_api_key_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        if arg == "--api-key" {
+            if iter.peek().is_some_and(|next| next.as_str() != "--") {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        if arg.starts_with("--api-key=") {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
 /// Remove `--model` / `-m` / `--provider` overrides from Pi extra args (before
 /// `--`) when launching through oMLX so configured cloud defaults cannot
 /// override oMLX's `--model omlx/<model>` flag.
-fn strip_pi_model_args(args: &[String]) -> Vec<String> {
+pub(crate) fn strip_pi_model_args(args: &[String]) -> Vec<String> {
     let (head, tail) = split_at_double_dash(args);
     let mut out = Vec::with_capacity(args.len());
     let mut iter = head.iter();
@@ -1673,6 +1782,49 @@ fn strip_pi_model_args(args: &[String]) -> Vec<String> {
     }
     out.extend(tail.iter().cloned());
     out
+}
+
+/// Build the argument vector passed to `omlx-cli` (`launch <tool> ... -- <tool_args>`).
+/// Shared between local [`AgentLauncher`] and remote SSH host launches so both
+/// apply identical model validation, option ordering, and `--` splitting.
+pub(crate) fn build_omlx_launch_args(
+    tool: &str,
+    tool_args: &[String],
+    model: Option<&str>,
+    omlx_config: Option<&crate::config::OmlxConfig>,
+    extra_omlx: &[String],
+) -> Result<Vec<String>, ResolveError> {
+    let mut parts = vec!["launch".to_owned(), tool.to_owned()];
+    let configured = omlx_config.cloned().and_then(|c| c.normalized());
+    if let Some(host) = configured.as_ref().and_then(|c| c.host.as_deref()) {
+        parts.extend(["--host".to_owned(), host.to_owned()]);
+    }
+    if let Some(port) = configured.as_ref().and_then(|c| c.port) {
+        parts.extend(["--port".to_owned(), port.to_string()]);
+    }
+    let explicit_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) if m.starts_with('-') || m.chars().any(char::is_control) => {
+            return Err(ResolveError::Unsupported(format!("Invalid oMLX model name: {m:?}")));
+        }
+        other => other,
+    };
+    if explicit_model.is_none()
+        && let Some(default_model) = configured.as_ref().and_then(|c| c.model.as_deref())
+    {
+        parts.extend(["--model".to_owned(), default_model.to_owned()]);
+    }
+    let (omlx_head, omlx_tail) = split_at_double_dash(extra_omlx);
+    parts.extend(omlx_head.iter().cloned());
+    if let Some(model) = explicit_model {
+        parts.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    let forwarded_tail = omlx_tail.strip_prefix(&["--".to_owned()]).unwrap_or(&[]);
+    if !forwarded_tail.is_empty() || !tool_args.is_empty() {
+        parts.push("--".to_owned());
+        parts.extend(forwarded_tail.iter().cloned());
+        parts.extend(tool_args.iter().cloned());
+    }
+    Ok(parts)
 }
 
 /// What every agent launch can take.
@@ -1812,37 +1964,14 @@ impl<'a> AgentLauncher<'a> {
         model: Option<&str>,
     ) -> Result<Vec<String>, ResolveError> {
         let omlx = self.omlx_binary()?;
-        let mut parts = vec![omlx, "launch".to_owned(), tool.to_owned()];
-        let configured = self.config.omlx.clone().and_then(|c| c.normalized());
-        if let Some(host) = configured.as_ref().and_then(|c| c.host.as_deref()) {
-            parts.extend(["--host".to_owned(), host.to_owned()]);
-        }
-        if let Some(port) = configured.as_ref().and_then(|c| c.port) {
-            parts.extend(["--port".to_owned(), port.to_string()]);
-        }
-        let explicit_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(m) if m.starts_with('-') || m.chars().any(char::is_control) => {
-                return Err(ResolveError::Unsupported(format!("Invalid oMLX model name: {m:?}")));
-            }
-            other => other,
-        };
-        if explicit_model.is_none()
-            && let Some(default_model) = configured.as_ref().and_then(|c| c.model.as_deref())
-        {
-            parts.extend(["--model".to_owned(), default_model.to_owned()]);
-        }
-        let extra_omlx = self.config.omlx_args.as_deref().unwrap_or(&[]);
-        let (omlx_head, omlx_tail) = split_at_double_dash(extra_omlx);
-        parts.extend(omlx_head.iter().cloned());
-        if let Some(model) = explicit_model {
-            parts.extend(["--model".to_owned(), model.to_owned()]);
-        }
-        let forwarded_tail = omlx_tail.strip_prefix(&["--".to_owned()]).unwrap_or(&[]);
-        if !forwarded_tail.is_empty() || !tool_args.is_empty() {
-            parts.push("--".to_owned());
-            parts.extend(forwarded_tail.iter().cloned());
-            parts.extend(tool_args.iter().cloned());
-        }
+        let mut parts = vec![omlx];
+        parts.extend(build_omlx_launch_args(
+            tool,
+            tool_args,
+            model,
+            self.config.omlx.as_ref(),
+            self.config.omlx_args.as_deref().unwrap_or(&[]),
+        )?);
         Ok(parts)
     }
 
@@ -4302,5 +4431,80 @@ mod tests {
         // Normal Pi launches still keep `piArgs` untouched.
         let normal_cmd = fixture.launcher().pi(&LaunchParams::default()).unwrap();
         assert!(shell_line(&normal_cmd).contains("'anthropic/claude-sonnet-4-5'"));
+    }
+
+    #[test]
+    fn omlx_session_store_records_persists_and_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+
+        let mut store = OmlxSessionStore::default();
+        assert!(store.record("claude", "sess-1"));
+        assert!(!store.record("claude", "sess-1")); // already newest
+        assert!(!store.record("antigravity", "sess-ag")); // unsupported kind
+        assert!(!store.record("claude", "   ")); // empty
+        assert!(store.contains("claude", "sess-1"));
+        assert!(!store.contains("codex", "sess-1"));
+
+        // Recording another session and then refreshing `sess-1` moves `sess-1`
+        // to the newest position and returns `true` so callers persist the new order.
+        assert!(store.record("codex", "sess-old"));
+        assert!(store.record("claude", "sess-1"));
+        assert!(!store.record("claude", "sess-1"));
+        assert_eq!(store.sessions, vec!["codex:sess-old".to_owned(), "claude:sess-1".to_owned()]);
+
+        store.save(&paths).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.omlx_sessions_file()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let loaded = OmlxSessionStore::load(&paths);
+        assert_eq!(loaded.sessions, vec!["codex:sess-old".to_owned(), "claude:sess-1".to_owned()]);
+
+        // Another process writes a different entry; merging preserves both.
+        let mut other = OmlxSessionStore::default();
+        other.record("codex", "sess-2");
+        other.save(&paths).unwrap();
+
+        let mut merged = store.clone();
+        merged.record("pi", "/tmp/pi-session.jsonl");
+        merged.merge_from_disk(OmlxSessionStore::load(&paths));
+        assert!(merged.contains("claude", "sess-1"));
+        assert!(merged.contains("codex", "sess-2"));
+        assert!(merged.contains("pi", "/tmp/pi-session.jsonl"));
+
+        // Stripping `--api-key` for remote hosts with key forwarding disabled.
+        let omlx_args: Vec<String> = [
+            "--host",
+            "127.0.0.1",
+            "--api-key",
+            "secret-1",
+            "--api-key=secret-2",
+            "--cross-session",
+            "--",
+            "--api-key",
+            "harness-passthrough",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            strip_omlx_api_key_args(&omlx_args),
+            vec![
+                "--host",
+                "127.0.0.1",
+                "--cross-session",
+                "--",
+                "--api-key",
+                "harness-passthrough",
+            ]
+        );
+        // A bare `--api-key` immediately before `--` must not swallow the separator.
+        let dangling: Vec<String> =
+            ["--api-key", "--", "--help"].into_iter().map(str::to_owned).collect();
+        assert_eq!(strip_omlx_api_key_args(&dangling), vec!["--", "--help"]);
     }
 }

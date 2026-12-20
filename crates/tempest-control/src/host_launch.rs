@@ -396,13 +396,31 @@ pub fn prepare_host_agent_launch(
     prepare_host_agent_launch_with(client, req, &HostAgentOptions::default())
 }
 
-/// What a launch from the command line may ask of the agent beyond what
+/// Probe a connected SSH host for `omlx-cli` (or `omlx`) through its login
+/// shell. Returns `Ok(Some(path))` when found, `Ok(None)` when not installed,
+/// or `Err` on transport/timeout failure.
+pub fn probe_remote_omlx(client: &HcClient, machine: &str) -> Result<Option<String>, String> {
+    let argv_owned = hosts::remote_omlx_probe_argv();
+    let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+    let out = client
+        .exec_argv(Some(machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+        .map_err(|error| hc_error(machine, error))?;
+    if out.timed_out {
+        return Err(format!("Checking oMLX on {machine} timed out."));
+    }
+    if !out.succeeded() {
+        return Ok(None);
+    }
+    Ok(hosts::parse_remote_omlx_probe_output(&out.text()))
+}
+
 /// a tab opened in the app does.
 #[derive(Clone, Debug, Default)]
 pub struct HostAgentOptions<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub plan_mode: bool,
+    pub use_omlx: bool,
 }
 
 /// [`prepare_host_agent_launch`], with a model, effort or plan mode.
@@ -431,6 +449,21 @@ pub fn prepare_host_agent_launch_with(
         "antigravity" => req.config.antigravity_args.as_deref().unwrap_or(&[]),
         "vibe" => req.config.vibe_args.as_deref().unwrap_or(&[]),
         other => return Err(format!("Unsupported host agent kind: {other}")),
+    };
+
+    let remote_omlx = if options.use_omlx {
+        if !matches!(req.kind, "claude" | "codex" | "pi" | "vibe") {
+            return Err(format!(
+                "oMLX is not supported for {} on {} (supported: claude, codex, pi, vibe).",
+                req.kind, req.machine
+            ));
+        }
+        let Some(path) = probe_remote_omlx(client, req.machine)? else {
+            return Err(format!("oMLX (omlx-cli) was not found on {}.", req.machine));
+        };
+        Some(path)
+    } else {
+        None
     };
 
     let mut probed_helpers = None;
@@ -522,9 +555,17 @@ pub fn prepare_host_agent_launch_with(
                                 mcp_active = true;
                             }
                         }
-                        if let Some(settings_val) =
+                        if let Some(mut settings_val) =
                             claude_session_settings(Some(Path::new(&hook_bin)), mcp_active, false)
                         {
+                            if options.use_omlx
+                                && let Some(map) = settings_val.as_object_mut()
+                            {
+                                map.insert(
+                                    "useAutoModeDuringPlan".to_owned(),
+                                    serde_json::Value::Bool(false),
+                                );
+                            }
                             let settings_text =
                                 serde_json::to_string_pretty(&settings_val).unwrap_or_default();
                             let settings_name =
@@ -782,6 +823,16 @@ pub fn prepare_host_agent_launch_with(
     }
 
     let has_injection = injection != HostAgentInjection::default();
+    let remote_omlx_args: Vec<String> = if options.use_omlx {
+        let raw = req.config.omlx_args.as_deref().unwrap_or(&[]);
+        if req.forward_keys {
+            raw.to_vec()
+        } else {
+            tempest_core::agents::strip_omlx_api_key_args(raw)
+        }
+    } else {
+        Vec::new()
+    };
     let command = host_agent_command(&HostAgentSpec {
         kind: req.kind,
         resume: effective_resume,
@@ -793,6 +844,9 @@ pub fn prepare_host_agent_launch_with(
         effort: options.effort,
         prompt: req.prompt,
         injection: has_injection.then_some(&injection),
+        omlx_binary: remote_omlx.as_deref(),
+        omlx_config: options.use_omlx.then_some(req.config.omlx.as_ref()).flatten(),
+        omlx_args: &remote_omlx_args,
     })
     .ok_or_else(|| format!("Could not build host command for {}", req.kind))?;
 

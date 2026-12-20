@@ -3855,3 +3855,53 @@ fn launch_and_create_worktree_persist_notify_on_complete_label() {
         Some("0")
     );
 }
+
+#[test]
+fn create_worktree_omlx_prevalidates_before_creating_checkout() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // Point `omlxPath` at a non-existent binary BEFORE constructing `Control`
+    // so `WorktreeManager::load` reads the override (rather than a cached config)
+    // even on machines where oMLX is installed.
+    let paths = Paths::new(scratch.dir.path().join("data"));
+    let mut cfg = tempest_core::config::AppConfig::load(&paths);
+    cfg.omlx_path = Some("/nonexistent/omlx-cli-missing".into());
+    cfg.save(&paths).unwrap();
+
+    let mut control = scratch.control(None);
+    let wt_before = control.worktrees(None).unwrap();
+
+    let err = control
+        .create_worktree(CreateWorktreeParams {
+            name: "should-not-exist".into(),
+            agent: Some(AgentKind::Claude),
+            omlx: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "command_build_failed");
+    assert_eq!(
+        control.worktrees(None).unwrap().len(),
+        wt_before.len(),
+        "failed oMLX pre-validation must not leave a worktree checkout behind"
+    );
+
+    // Invalid model name is also rejected before creating a checkout.
+    let err = control
+        .create_worktree(CreateWorktreeParams {
+            name: "bad-model-wt".into(),
+            agent: Some(AgentKind::Claude),
+            omlx: true,
+            model: Some("-bad-flag".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "bad_request");
+    assert_eq!(
+        control.worktrees(None).unwrap().len(),
+        wt_before.len(),
+        "invalid oMLX model must not leave a worktree checkout behind"
+    );
+}

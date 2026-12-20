@@ -266,6 +266,8 @@ pub struct HostMoveInspect {
     /// Reason `python3` 3.6+ is unavailable on this host (if any); when `Some`, exact
     /// transcript resume is greyed out in the Move dialog with this explanation.
     pub python3_unavailable_reason: Option<String>,
+    /// Resolved `omlx-cli` / `omlx` path on this host, if installed.
+    pub omlx_cli_path: Option<String>,
 }
 
 /// Plain-English reasons a move cannot start yet.
@@ -284,6 +286,7 @@ pub enum MoveBlocker {
     AgentBusy { summary: String, needs_permission: bool },
     MoveAlreadyInFlight,
     ExistingHostWorktreeConflict { path: String, reason: String },
+    OmlxUnavailableOnHost { machine: String, agent_name: String },
 }
 
 impl MoveBlocker {
@@ -340,6 +343,9 @@ impl MoveBlocker {
             Self::ExistingHostWorktreeConflict { path, reason } => {
                 format!("Existing host worktree at {path} cannot be reused: {reason}")
             }
+            Self::OmlxUnavailableOnHost { machine, agent_name } => format!(
+                "oMLX was not found on '{machine}'. Check the option above to continue without oMLX (using {machine}'s ordinary {agent_name} provider), or choose another host."
+            ),
         }
     }
 }
@@ -1223,6 +1229,7 @@ pub fn inspect_host(
     };
 
     let python3_unavailable_reason = probe_host_python3(runner);
+    let omlx_cli_path = probe_host_omlx(runner);
 
     Ok(HostMoveInspect {
         shared_remote,
@@ -1233,6 +1240,41 @@ pub fn inspect_host(
         remote_home: home,
         repo_origin: probe.origin,
         python3_unavailable_reason,
+        omlx_cli_path,
+    })
+}
+
+/// Probe whether `omlx-cli` (or `omlx`) is installed on the target host using
+/// the remote login shell so custom `PATH` entries match host agent launches.
+pub fn probe_host_omlx(runner: &dyn HostRunner) -> Option<String> {
+    let argv_owned = crate::hosts::remote_omlx_probe_argv();
+    let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+    let out = runner.run(&argv, None, QUICK).ok()?;
+    if !out.succeeded() {
+        return None;
+    }
+    crate::hosts::parse_remote_omlx_probe_output(&out.stdout)
+}
+
+/// Blocker returned when moving an oMLX agent session to a host where oMLX was
+/// not found and the user has not explicitly opted in to continue without oMLX.
+pub fn evaluate_omlx_blocker(
+    machine: &str,
+    host: Option<&HostMoveInspect>,
+    agent_uses_omlx: bool,
+    agent_name: Option<&str>,
+    continue_without_omlx: bool,
+) -> Option<MoveBlocker> {
+    if !agent_uses_omlx || continue_without_omlx {
+        return None;
+    }
+    let host = host?;
+    if host.omlx_cli_path.is_some() {
+        return None;
+    }
+    Some(MoveBlocker::OmlxUnavailableOnHost {
+        machine: machine.to_owned(),
+        agent_name: agent_name.unwrap_or("agent").to_owned(),
     })
 }
 
@@ -5557,6 +5599,45 @@ mod tests {
         assert!(
             primary_spoof.contains("was replaced"),
             "replaced primary checkout on same path/branch/SHA must be refused, got: {primary_spoof}"
+        );
+    }
+
+    #[test]
+    fn evaluate_omlx_blocker_requires_explicit_opt_in_when_host_lacks_omlx() {
+        let mut host_info = HostMoveInspect {
+            shared_remote: None,
+            push_summary: None,
+            existing_worktree: None,
+            worktree_name: "feat".into(),
+            dest_path: "/home/dev/tempest/workspaces/app/feat".into(),
+            remote_home: "/home/dev".into(),
+            repo_origin: None,
+            python3_unavailable_reason: None,
+            omlx_cli_path: None,
+        };
+        // Non-oMLX agent -> no blocker.
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), false, Some("Claude"), false),
+            None
+        );
+        // oMLX agent, host lacks oMLX, user hasn't opted in -> blocked.
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), true, Some("Claude"), false),
+            Some(MoveBlocker::OmlxUnavailableOnHost {
+                machine: "devbox".into(),
+                agent_name: "Claude".into(),
+            })
+        );
+        // oMLX agent, host lacks oMLX, user opted in -> allowed.
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), true, Some("Claude"), true),
+            None
+        );
+        // oMLX agent, host has oMLX -> allowed without opting out.
+        host_info.omlx_cli_path = Some("/usr/local/bin/omlx-cli".into());
+        assert_eq!(
+            evaluate_omlx_blocker("devbox", Some(&host_info), true, Some("Claude"), false),
+            None
         );
     }
 }

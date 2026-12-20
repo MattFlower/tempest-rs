@@ -1492,6 +1492,48 @@ impl Control {
                 "--omlx is only supported for claude, codex, pi, and vibe",
             ));
         }
+        let want = crate::placement::parse_want(params.place.as_deref());
+        if params.omlx && matches!(want, Want::Host(_)) {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "oMLX local models are only available on this Mac, not on SSH hosts",
+            ));
+        }
+        if params.omlx
+            && let Some(agent) = params.agent
+        {
+            if let Some(model) = params.model.as_deref().map(str::trim).filter(|m| !m.is_empty())
+                && (model.starts_with('-') || model.chars().any(char::is_control))
+            {
+                return Err(ControlError::bad_request(format!(
+                    "Invalid oMLX model name: {model:?}"
+                )));
+            }
+            let config = self.manager().config().clone();
+            let resolver = self.host_path_resolver.clone().unwrap_or_default();
+            resolver.resolve_omlx(config.omlx_path.as_deref()).map_err(|error| {
+                ControlError::new(
+                    500,
+                    "command_build_failed",
+                    format!("Failed to prepare {agent} command: {error}"),
+                )
+            })?;
+            let (bin, configured) = match agent {
+                AgentKind::Claude => ("claude", config.claude_path.as_deref()),
+                AgentKind::Codex => ("codex", config.codex_path.as_deref()),
+                AgentKind::Pi => ("pi", config.pi_path.as_deref()),
+                AgentKind::Vibe => ("vibe", config.vibe_path.as_deref()),
+                AgentKind::Antigravity => ("agy", config.antigravity_path.as_deref()),
+            };
+            resolver.resolve(bin, configured).map_err(|error| {
+                ControlError::new(
+                    500,
+                    "command_build_failed",
+                    format!("Failed to prepare {agent} command: {error}"),
+                )
+            })?;
+        }
         let (repos, all) = self.repos_and_worktrees();
         let context = params
             .caller_worktree
@@ -1502,14 +1544,6 @@ impl Control {
 
         // Which machine: only a plain new worktree of a Git repository can
         // go to a host, where it is made by that machine's own git.
-        let want = crate::placement::parse_want(params.place.as_deref());
-        if params.omlx && matches!(want, Want::Host(_)) {
-            return Err(ControlError::new(
-                400,
-                "unsupported_option",
-                "oMLX local models are only available on this Mac, not on SSH hosts",
-            ));
-        }
         let plain = from_pr.is_none() && from_issue.is_none();
         let can_go_to_host =
             plain && !params.omlx && repo.vcs_type == tempest_core::types::VcsType::Git;
@@ -2787,6 +2821,7 @@ impl Control {
                 model: params.model.as_deref(),
                 effort: params.effort.as_deref(),
                 plan_mode: params.plan_mode,
+                use_omlx: false,
             },
         )
         .map_err(|error| ControlError::new(500, "host_launch_failed", error))?;

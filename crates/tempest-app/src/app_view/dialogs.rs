@@ -299,6 +299,9 @@ pub(super) enum Dialog {
     },
     /// Move a local Git worktree's work to a linked repository on an SSH host.
     MoveToHost(Box<super::move_to_host::MoveToHostDialogState>),
+    /// Ask whether to continue a moved agent session on an SSH host without oMLX
+    /// after attempting to launch it through oMLX on that host failed.
+    ConfirmContinueWithoutOmlx(Box<super::move_to_host::FailedOmlxMoveFallback>),
     /// The address of an existing pull request, to make it the worktree's.
     LinkPr { worktree: String, url: Entity<InputState> },
     /// The number of a pull request of this repository (or one named in
@@ -394,7 +397,7 @@ impl AppView {
                 self.submit_on_enter(branch, window, cx);
                 Some(name.clone())
             }
-            Dialog::MoveToHost(_) => None,
+            Dialog::MoveToHost(_) | Dialog::ConfirmContinueWithoutOmlx(_) => None,
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
             Dialog::Clone { url, path, .. } => {
                 self.submit_on_enter(path, window, cx);
@@ -1010,6 +1013,12 @@ impl AppView {
         ) {
             return self.submit_move_to_host(window, cx);
         }
+        if matches!(
+            &self.dialog,
+            Some(DialogState { busy: false, dialog: Dialog::ConfirmContinueWithoutOmlx(_), .. })
+        ) {
+            return self.confirm_continue_without_omlx(window, cx);
+        }
         match &self.dialog {
             Some(DialogState { busy: false, dialog: Dialog::New { from, .. }, .. })
                 if from.mode == NewWorktreeMode::Cloud =>
@@ -1603,7 +1612,9 @@ impl AppView {
                 .detach();
             }
             // Taken above: it is always made on its host.
-            Dialog::NewHostWorktree { .. } | Dialog::MoveToHost(_) => {}
+            Dialog::NewHostWorktree { .. }
+            | Dialog::MoveToHost(_)
+            | Dialog::ConfirmContinueWithoutOmlx(_) => {}
             Dialog::LinkPr { worktree, url } => {
                 let url = url.read(cx).value().trim().to_owned();
                 // An address, or `owner/repo#12`; kept as the address.
@@ -3937,6 +3948,9 @@ impl AppView {
             }
             Dialog::MoveToHost(move_state) => {
                 self.render_move_to_host_dialog(move_state, state.busy, cx)
+            }
+            Dialog::ConfirmContinueWithoutOmlx(fallback) => {
+                self.render_confirm_continue_without_omlx_dialog(fallback)
             }
             Dialog::LinkPr { url, .. } => {
                 let body = div()

@@ -19,6 +19,8 @@
 mod architecture;
 pub mod decide;
 pub mod eval;
+pub mod eval_capture;
+pub mod eval_repairs;
 pub mod follow_ups;
 pub mod page;
 pub mod progress;
@@ -48,6 +50,7 @@ use crate::review_stats::{
     self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewTelemetryEvent,
 };
 pub use decide::standalone_harm_why;
+pub use eval_capture::{CapturedPair, CapturedPairSide, EvalCaptureConfig, EvalPairCapture};
 pub use page::{asked_about, round_text};
 pub use replay::{HarmInputRecord, HarmStageRecord};
 
@@ -997,6 +1000,10 @@ pub struct ReviewRequest<'a> {
     /// Optional callback invoked with a short human-readable stage label as
     /// the review advances.
     pub on_stage: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+    /// Opt-in, dev-only capture of accepted reviewer pairs into an isolated
+    /// evaluation directory. Disabled by default (`None`); never enabled by
+    /// live review entry points.
+    pub eval_capture: Option<EvalCaptureConfig>,
 }
 
 impl std::fmt::Debug for ReviewRequest<'_> {
@@ -1012,6 +1019,7 @@ impl std::fmt::Debug for ReviewRequest<'_> {
             .field("has_previous_report", &self.previous_report.is_some())
             .field("has_cancel", &self.cancel.is_some())
             .field("skip_report_save", &self.skip_report_save)
+            .field("has_eval_capture", &self.eval_capture.is_some())
             .finish()
     }
 }
@@ -1146,6 +1154,9 @@ fn run_review_inner(
         }
     };
     check_cancelled()?;
+    if let Some(capture) = &request.eval_capture {
+        capture.validate(paths.root(), worktree, request.full)?;
+    }
     report_stage("Preparing diff");
     let review_id = request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned);
     let invoked_by = request.invoked_by.or(match request.source {
@@ -1169,6 +1180,9 @@ fn run_review_inner(
     };
 
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
+    if let Some(capture) = &request.eval_capture {
+        capture.validate(paths.root(), &scope.worktree, request.full)?;
+    }
     check_cancelled()?;
     let arch_violations = crate::arch::check::review_diff(
         &scope.worktree,
@@ -1547,7 +1561,11 @@ fn run_review_inner(
     }
     // What the checker quotes may be anywhere in the change.
     let mut sources = Sources::new(&scope);
-    let mut findings = decide::decide(&assessed[0], &assessed[1], &pairs, &names);
+    let (mut findings, accepted_pair_tracks) = if request.eval_capture.is_some() {
+        decide::decide_tracking(&assessed[0], &assessed[1], &pairs, &names)
+    } else {
+        (decide::decide(&assessed[0], &assessed[1], &pairs, &names), Vec::new())
+    };
 
     let mut deterministic: Vec<_> = arch_violations
         .into_iter()
@@ -2006,6 +2024,81 @@ fn run_review_inner(
     };
     if !request.skip_report_save {
         save_report(paths, &report)?;
+    }
+
+    if let Some(capture_cfg) = &request.eval_capture {
+        if earlier.is_some() {
+            return Err("evaluation pair capture is not allowed during re-reviews".to_owned());
+        }
+        let tier_str = |tier: Tier| match tier {
+            Tier::Fix => "fix",
+            Tier::Ask => "ask",
+            Tier::FollowUp => "follow_up",
+            Tier::Withheld => "withheld",
+        };
+        let severity_str = |severity: Severity| match severity {
+            Severity::Nit => "nit",
+            Severity::Minor => "minor",
+            Severity::Major => "major",
+            Severity::Blocker => "blocker",
+        };
+        let side_from = |item: &Assessed, slot: usize| eval_capture::CapturedPairSide {
+            reviewer: item.reviewer,
+            agent: names.get(item.reviewer).cloned().unwrap_or_default(),
+            slot,
+            grounded: item.grounded,
+            shown: item.withheld.is_none(),
+            severity: severity_str(item.severity).to_owned(),
+            focused: item.raw.focused,
+            file: item.file.clone().unwrap_or_else(|| item.raw.file.trim().to_owned()),
+            line: item.raw.line,
+            title: item.raw.title.trim().to_owned(),
+            failure_scenario: item.raw.failure_scenario.trim().to_owned(),
+        };
+        let final_by_id: HashMap<&str, Tier> =
+            report.findings.iter().map(|f| (f.id.as_str(), f.tier)).collect();
+        let accepted_pairs = accepted_pair_tracks
+            .into_iter()
+            .filter_map(|track| {
+                let left = assessed[0].get(track.slot_a)?;
+                let right = assessed[1].get(track.slot_b)?;
+                let finding_id = pre_to_final.get(&track.pre_sort_id)?.clone();
+                let final_tier = tier_str(*final_by_id.get(finding_id.as_str())?).to_owned();
+                Some(eval_capture::CapturedPair {
+                    slot_a: track.slot_a,
+                    slot_b: track.slot_b,
+                    lead_reviewer: track.lead_reviewer,
+                    lead_agent: names.get(track.lead_reviewer).cloned().unwrap_or_default(),
+                    pre_sort_id: track.pre_sort_id,
+                    finding_id,
+                    final_tier,
+                    side_a: side_from(left, track.slot_a),
+                    side_b: side_from(right, track.slot_b),
+                })
+            })
+            .collect();
+        let capture = eval_capture::EvalPairCapture {
+            schema_version: eval_capture::PAIR_CAPTURE_SCHEMA_VERSION,
+            case_id: capture_cfg.case_id.clone(),
+            repeat: capture_cfg.repeat,
+            split: capture_cfg.split.clone(),
+            report_id: report.id.clone(),
+            base: report.base.clone(),
+            head: report.head.clone(),
+            reviewers: [names[0].clone(), names[1].clone()],
+            pairing_mode: pairing_mode.to_owned(),
+            reviewer_finding_counts: [assessed[0].len(), assessed[1].len()],
+            accepted_pairs,
+        };
+        let (file_name, bytes) =
+            capture_cfg.serialize_capture(paths.root(), &scope.worktree, request.full, &capture)?;
+        write_atomic_private_under(
+            &capture_cfg.eval_dir,
+            &[eval_capture::CAPTURES_SUBDIR],
+            &file_name,
+            &bytes,
+        )
+        .map_err(|error| format!("failed to write evaluation pair capture: {}", error.kind()))?;
     }
 
     if telemetry_enabled {

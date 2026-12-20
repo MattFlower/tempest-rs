@@ -470,6 +470,84 @@ cargo run --release -p tempest-core --example review_eval -- \
   A judged finding is one of the recorded defects only if its judgement says
   which (`recorded`); a finding nobody judged is still matched by place, and
   the summary says how many were matched each way.
+- **Per-required-defect credit evidence (`change_review/eval.rs`):** alongside
+  the unchanged historical totals (`foundFix`, `foundShown`, `foundReported`),
+  each graded review (`CaseGrade`) and `Summary` records a `credit` breakdown
+  (`named`, `locationOnly`, `missed`) at **Fix**, **shown** (Fix or Ask), and
+  **reported** (any tier), plus `requiredDefects` listing each required
+  defect's `defectIndex`, per-level status and matching finding IDs, and every
+  matching finding with its tier and basis (`named` vs `location_fallback`),
+  reusing `eval::defect_match_basis` / `eval::is_defect` in all paths. Each
+  required defect is counted once per level, preferring `named` over
+  `location_fallback`; an explicit judgement naming `(file, title)` for a
+  different defect (or no recorded defect) blocks location fallback. Unlabeled
+  location-only credit records match basis only and never infers that an
+  unlabeled claim is wrong. Repeats keep their 1-based `repeat` and `reportId`
+  identity (`eval::grade_slots`), and missing or unreadable reports are flagged
+  separately in CLI output and `summary.json` (`expectedReviews`,
+  `missingReviews`, `missingRequiredDefects`, `missingReports`), including
+  under `--grade-only`.
+- **Linking offline executable repair results (`--repairs FILE`,
+  `change_review/eval_repairs.rs`):** Tempest **never** executes
+  repository-supplied checks or untrusted test commands. An external offline
+  repair harness writes a JSON file matching `eval_repairs::RepairOutcomesFile`
+  (`schemaVersion: 1`):
+  ```json
+  {
+    "schemaVersion": 1,
+    "outcomes": [
+      {
+        "caseId": "case-001",
+        "repeat": 1,
+        "reportId": "cr-...",
+        "defectIndex": 0,
+        "findingIds": ["F1", "F2"],
+        "attemptId": "attempt-1",
+        "model": "optional-label",
+        "evidenceKind": "executable",
+        "baseline": "fail",
+        "positiveControl": "pass",
+        "repair": "partial",
+        "pathsPassed": 1,
+        "pathsTotal": 2,
+        "pathOutcomes": [
+          { "path": "path_a", "status": "pass" },
+          { "path": "path_b", "status": "fail" }
+        ],
+        "regressions": "none",
+        "regressionCount": 0
+      }
+    ]
+  }
+  ```
+  `review_eval --grade-only --repairs FILE` validates the schema (rejecting
+  `evidenceKind: "model_approval"`, unsupported schema versions, duplicate
+  `attemptId`s, and contradictory path/regression counts), links outcomes by
+  `(caseId, repeat, reportId, defectIndex, findingIds)`, isolates any
+  mismatched `reportId`, unknown `findingIds`, or missing-report references in
+  `repairs.unlinked`, and keeps review credit, baseline failure, positive
+  control, post-repair outcome (`verified`, `partial`, `failed`, `no_edit`,
+  `unscored`, `missing`), unrelated regressions (`none`, `detected`,
+  `missing`), and `defectsMissingEvidence` strictly separate in CLI output and
+  `summary.json` (`repairs`).
+- **Opt-in dev-only accepted-pair capture (`--capture-pairs`,
+  `change_review/eval_capture.rs`):** disabled by default
+  (`ReviewRequest::eval_capture == None`) and never enabled by live review
+  entry points (`tempest review`, MCP, app UI, PR Auto-Review). When opted in
+  during a full `dev`-split offline evaluation run, `decide::decide_tracking`
+  observes each accepted pair's original reviewer slots (`slotA`, `slotB`), the
+  winning `leadReviewer` at `decide`'s existing lead selection, and each side's
+  individual `grounded` flag and private `failureScenario`, tracks slots
+  through initial sorting, and maps `preSortId` to the final post-settlement
+  `findingId` via `pre_to_final`. Captures are written atomically with mode
+  `0600` inside `<eval_dir>/captures/<case_id>.<repeat>.json` (`0700`,
+  `O_NOFOLLOW`), leaving `ReviewReport`, `summary.json`, report notes,
+  telemetry, and logs untouched and byte-identical to stock. Invalid scope
+  (non-`dev` split such as `heldout` or `legacy`, non-full / re-review,
+  `--raw`, invalid `caseId` or `repeat`, relative or symlinked capture paths,
+  overlap with Tempest's data directory, the reviewed worktree, or the source
+  `--repo` checkout, or resuming over existing reports without matching pair
+  captures) fails closed before running reviewers.
 - **Other ways to review** can be measured on the same cases: `--agent
   antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
   those commands as they ship, graded by their own ratings.

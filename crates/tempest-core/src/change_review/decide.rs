@@ -1035,6 +1035,10 @@ fn shown(finding: &Assessed) -> bool {
 }
 
 fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
+    report_one_with_lead(group, reviewer_names).0
+}
+
+fn report_one_with_lead(group: &[&Assessed], reviewer_names: &[String]) -> (Finding, usize) {
     let any_shown = group.iter().any(|f| shown(f));
     let all_shown = group.iter().all(|f| shown(f));
     let grounded = group.iter().any(|f| f.grounded);
@@ -1083,34 +1087,37 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
     let mut reviewers: Vec<String> =
         group.iter().filter_map(|f| reviewer_names.get(f.reviewer).cloned()).collect();
     reviewers.dedup();
-    Finding {
-        architecture: false,
-        id: String::new(),
-        tier,
-        severity,
-        title: raw.title.trim().to_owned(),
-        file: lead.file.clone().unwrap_or_else(|| raw.file.trim().to_owned()),
-        line: raw.line,
-        failure_scenario: raw.failure_scenario.trim().to_owned(),
-        consequence: raw.consequence,
-        trigger: raw.trigger,
-        origin: raw.origin,
-        evidence: evidence.trim().to_owned(),
-        rule: if lead.rule_verified { raw.rule.trim().to_owned() } else { String::new() },
-        // Either account calling it a secret leak counts, so that the
-        // ticket caution is not lost when the other account leads.
-        security: group
-            .iter()
-            .any(|f| f.raw.security || f.raw.consequence == Consequence::SecretLeak),
-        focused: group.iter().any(|f| f.raw.focused),
-        reviewers,
-        corroborated,
-        grounded,
-        why,
-        withheld_as,
-        check: None,
-        carried: None,
-    }
+    (
+        Finding {
+            architecture: false,
+            id: String::new(),
+            tier,
+            severity,
+            title: raw.title.trim().to_owned(),
+            file: lead.file.clone().unwrap_or_else(|| raw.file.trim().to_owned()),
+            line: raw.line,
+            failure_scenario: raw.failure_scenario.trim().to_owned(),
+            consequence: raw.consequence,
+            trigger: raw.trigger,
+            origin: raw.origin,
+            evidence: evidence.trim().to_owned(),
+            rule: if lead.rule_verified { raw.rule.trim().to_owned() } else { String::new() },
+            // Either account calling it a secret leak counts, so that the
+            // ticket caution is not lost when the other account leads.
+            security: group
+                .iter()
+                .any(|f| f.raw.security || f.raw.consequence == Consequence::SecretLeak),
+            focused: group.iter().any(|f| f.raw.focused),
+            reviewers,
+            corroborated,
+            grounded,
+            why,
+            withheld_as,
+            check: None,
+            carried: None,
+        },
+        lead.reviewer,
+    )
 }
 
 fn order_cmp(x: &Finding, y: &Finding) -> std::cmp::Ordering {
@@ -1135,8 +1142,8 @@ pub(super) fn in_order(findings: &mut [Finding]) {
 }
 
 /// Same ordering and renumbering as [`in_order`], while permuting `tracked`
-/// alongside `findings` so callers can map pre-sort ids to final ids.
-pub(super) fn in_order_tracking(findings: &mut [Finding], tracked: &mut [Option<String>]) {
+/// alongside `findings` so callers can map pre-sort metadata to final ids.
+fn in_order_tracking_with<T>(findings: &mut [Finding], tracked: &mut [T]) {
     assert_eq!(findings.len(), tracked.len());
     let mut perm: Vec<usize> = (0..findings.len()).collect();
     perm.sort_by(|&i, &j| order_cmp(&findings[i], &findings[j]));
@@ -1160,6 +1167,86 @@ pub(super) fn in_order_tracking(findings: &mut [Finding], tracked: &mut [Option<
     for (index, finding) in findings.iter_mut().enumerate() {
         finding.id = format!("F{}", index + 1);
     }
+}
+
+/// Same ordering and renumbering as [`in_order`], while permuting `tracked`
+/// alongside `findings` so callers can map pre-sort ids to final ids.
+pub(super) fn in_order_tracking(findings: &mut [Finding], tracked: &mut [Option<String>]) {
+    in_order_tracking_with(findings, tracked);
+}
+
+/// Accepted pair metadata observed directly at `decide`'s existing lead
+/// selection and tracked through initial ordering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AcceptedPairTrack {
+    pub slot_a: usize,
+    pub slot_b: usize,
+    pub lead_reviewer: usize,
+    pub grounded_a: bool,
+    pub grounded_b: bool,
+    pub pre_sort_id: String,
+}
+
+/// Same as [`decide`], while also returning tracked slot/lead/grounding
+/// metadata for each accepted pair mapped to its initial post-sort finding ID.
+pub(super) fn decide_tracking(
+    a: &[Assessed],
+    b: &[Assessed],
+    pairs: &[(usize, usize)],
+    reviewer_names: &[String],
+) -> (Vec<Finding>, Vec<AcceptedPairTrack>) {
+    struct RawPairSlot {
+        slot_a: usize,
+        slot_b: usize,
+        lead_reviewer: usize,
+        grounded_a: bool,
+        grounded_b: bool,
+    }
+    let (mut paired_a, mut paired_b) = (HashSet::new(), HashSet::new());
+    let mut findings = Vec::new();
+    let mut slots: Vec<Option<RawPairSlot>> = Vec::new();
+    for &(i, j) in pairs {
+        let (Some(left), Some(right)) = (a.get(i), b.get(j)) else {
+            continue;
+        };
+        if paired_a.contains(&i) || paired_b.contains(&j) {
+            continue;
+        }
+        paired_a.insert(i);
+        paired_b.insert(j);
+        let (finding, lead_reviewer) = report_one_with_lead(&[left, right], reviewer_names);
+        findings.push(finding);
+        slots.push(Some(RawPairSlot {
+            slot_a: i,
+            slot_b: j,
+            lead_reviewer,
+            grounded_a: left.grounded,
+            grounded_b: right.grounded,
+        }));
+    }
+    let alone_a = a.iter().enumerate().filter(|(i, _)| !paired_a.contains(i)).map(|(_, f)| f);
+    let alone_b = b.iter().enumerate().filter(|(j, _)| !paired_b.contains(j)).map(|(_, f)| f);
+    for f in alone_a.chain(alone_b) {
+        findings.push(report_one(&[f], reviewer_names));
+        slots.push(None);
+    }
+    in_order_tracking_with(&mut findings, &mut slots);
+    let tracked = findings
+        .iter()
+        .zip(slots)
+        .filter_map(|(finding, meta)| {
+            let meta = meta?;
+            Some(AcceptedPairTrack {
+                slot_a: meta.slot_a,
+                slot_b: meta.slot_b,
+                lead_reviewer: meta.lead_reviewer,
+                grounded_a: meta.grounded_a,
+                grounded_b: meta.grounded_b,
+                pre_sort_id: finding.id.clone(),
+            })
+        })
+        .collect();
+    (findings, tracked)
 }
 
 /// Put assessed findings into order: those that passed the rules above
@@ -2085,5 +2172,127 @@ mod tests {
         assert!(pair_by_text(&a, &far).is_empty());
         let other = [at(20, "The cache is never evicted and memory grows.")];
         assert!(pair_by_text(&a, &other).is_empty());
+    }
+
+    #[test]
+    fn decide_tracking_preserves_slots_lead_grounding_and_renumbering_identically_to_stock() {
+        let dir = repository();
+        let scope = scope(dir.path());
+        let mut sources = Sources::new(&scope);
+        let mut make = |reviewer| {
+            assess(
+                &mut sources,
+                finding(Consequence::WrongResult, Trigger::NormalUse),
+                reviewer,
+                true,
+            )
+        };
+        let mut a = vec![make(0), make(0), make(0)];
+        let mut b = vec![make(1), make(1), make(1)];
+        // Identical title, line, scenario and file for the two paired leads.
+        // The ungrounded evidence belongs to a different side in each pair.
+        a[0].grounded = false;
+        b[1].grounded = false;
+        a[0].raw.evidence = "missing A".to_owned();
+        b[1].raw.evidence = "missing B".to_owned();
+        let pairs = [(99, 0), (0, 0), (0, 2), (2, 0), (1, 1)];
+        let mut stock = decide(&a, &b, &pairs, &names());
+        let (mut traced, tracked) = decide_tracking(&a, &b, &pairs, &names());
+        assert_eq!(stock, traced);
+        assert_eq!(serde_json::to_vec(&stock).unwrap(), serde_json::to_vec(&traced).unwrap());
+        assert_eq!(traced.len(), 4);
+        assert!(traced[..2].iter().all(|f| f.grounded && f.corroborated));
+        assert_eq!(traced[0].failure_scenario, traced[1].failure_scenario);
+        assert_eq!(
+            tracked,
+            vec![
+                AcceptedPairTrack {
+                    slot_a: 0,
+                    slot_b: 0,
+                    lead_reviewer: 1,
+                    grounded_a: false,
+                    grounded_b: true,
+                    pre_sort_id: "F1".to_owned(),
+                },
+                AcceptedPairTrack {
+                    slot_a: 1,
+                    slot_b: 1,
+                    lead_reviewer: 0,
+                    grounded_a: true,
+                    grounded_b: false,
+                    pre_sort_id: "F2".to_owned(),
+                },
+            ]
+        );
+
+        let mut ids: Vec<_> = traced.iter().map(|f| Some(f.id.clone())).collect();
+        let make_check =
+            |holds, cause, intent| Check { holds, cause, intent, ..Default::default() };
+        let checks = HashMap::from([
+            ("F1".to_owned(), make_check(Holds::Yes, Cause::NewPath, Intent::None)),
+            ("F2".to_owned(), make_check(Holds::Yes, Cause::Change, Intent::None)),
+            ("F3".to_owned(), make_check(Holds::No, Cause::Change, Intent::None)),
+            ("F4".to_owned(), make_check(Holds::Yes, Cause::Change, Intent::None)),
+        ]);
+        let old_count = settle(&mut stock, checks.clone(), &HashSet::new());
+        let new_count = settle_tracking(&mut traced, &mut ids, checks, &HashSet::new());
+        assert_eq!(old_count, new_count);
+        assert_eq!(stock, traced);
+        assert_eq!(serde_json::to_vec(&stock).unwrap(), serde_json::to_vec(&traced).unwrap());
+
+        let pre_to_final: HashMap<_, _> =
+            traced.iter().zip(ids).filter_map(|(f, old)| Some((old?, f.id.clone()))).collect();
+        // Pre-sort F2 (Fix) renumbers to final F1; pre-sort F1 (Ask) moves after Fix.
+        assert_eq!(pre_to_final[&tracked[1].pre_sort_id], "F1");
+        assert_ne!(pre_to_final[&tracked[0].pre_sort_id], "F1");
+        assert_eq!(
+            traced.iter().find(|f| f.id == pre_to_final[&tracked[0].pre_sort_id]).unwrap().tier,
+            Tier::Ask
+        );
+        assert_eq!(traced[0].tier, Tier::Fix);
+    }
+
+    #[test]
+    fn decide_tracking_keeps_slot_identity_when_all_text_matches() {
+        let dir = repository();
+        let scope = scope(dir.path());
+        let mut sources = Sources::new(&scope);
+        let mut make = |reviewer| {
+            assess(
+                &mut sources,
+                finding(Consequence::WrongResult, Trigger::NormalUse),
+                reviewer,
+                true,
+            )
+        };
+        let a = vec![make(0), make(0)];
+        let b = vec![make(1), make(1)];
+        let pairs = [(1, 0), (0, 1)];
+        let (findings, tracked) = decide_tracking(&a, &b, &pairs, &names());
+        assert_eq!(findings, decide(&a, &b, &pairs, &names()));
+        assert_eq!(
+            tracked,
+            vec![
+                AcceptedPairTrack {
+                    slot_a: 1,
+                    slot_b: 0,
+                    lead_reviewer: 1,
+                    grounded_a: true,
+                    grounded_b: true,
+                    pre_sort_id: "F1".to_owned(),
+                },
+                AcceptedPairTrack {
+                    slot_a: 0,
+                    slot_b: 1,
+                    lead_reviewer: 1,
+                    grounded_a: true,
+                    grounded_b: true,
+                    pre_sort_id: "F2".to_owned(),
+                },
+            ]
+        );
+        let (alone, empty_tracked) = decide_tracking(&a, &b, &[], &names());
+        assert_eq!(alone, decide(&a, &b, &[], &names()));
+        assert!(empty_tracked.is_empty());
     }
 }

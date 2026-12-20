@@ -95,19 +95,47 @@ pub(crate) fn newest_first(sessions: &mut [SessionSummary]) {
     sessions.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
 }
 
+fn normalize_rel_path(path: &str) -> &str {
+    path.trim().trim_start_matches("./")
+}
+
+/// Whether `recorded` (an edit/write tool call's target path) refers to
+/// `target` without matching a different directory's same-named file or a
+/// filename that merely ends with `target`'s basename (e.g. `src/notmain.rs`
+/// must not match `src/main.rs`, and `src/client/config.rs` must not match
+/// `src/server/config.rs`).
+fn edit_path_matches(recorded: &str, target: &str) -> bool {
+    let recorded = normalize_rel_path(recorded);
+    let target = normalize_rel_path(target);
+    if recorded.is_empty() || target.is_empty() {
+        return false;
+    }
+    if recorded == target {
+        return true;
+    }
+    if !recorded.starts_with('/') && target.ends_with(recorded) {
+        return target[..target.len() - recorded.len()].ends_with('/');
+    }
+    if !target.starts_with('/') && recorded.ends_with(target) {
+        return recorded[..recorded.len() - target.len()].ends_with('/');
+    }
+    false
+}
+
 /// Whether any message edits or writes this file, going by what each
 /// tool call says about itself.
 pub(crate) fn edits_file(messages: &[ParsedMessage], file_path: &str) -> bool {
-    let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
+    let quoted_target = serde_json::to_string(file_path).ok();
     messages
         .iter()
         .filter(|message| message.kind == crate::message::MessageKind::Assistant)
         .flat_map(|message| &message.tool_calls)
         .filter(|call| call.name == "Edit" || call.name == "Write")
         .any(|call| {
-            call.input_summary.contains(file_path)
-                || call.input_summary.contains(file_name)
-                || call.full_input.as_deref().is_some_and(|input| input.contains(file_path))
+            edit_path_matches(&call.input_summary, file_path)
+                || call.full_input.as_deref().is_some_and(|input| {
+                    quoted_target.as_deref().is_some_and(|quoted| input.contains(quoted))
+                })
         })
 }
 
@@ -230,5 +258,49 @@ impl Aggregator {
         for provider in &self.providers {
             provider.refresh();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{MessageKind, ToolCall};
+
+    fn edit_msg(path: &str) -> ParsedMessage {
+        ParsedMessage {
+            kind: MessageKind::Assistant,
+            uuid: None,
+            timestamp: None,
+            session_id: None,
+            git_branch: None,
+            cwd: None,
+            text_content: None,
+            tool_calls: vec![ToolCall {
+                name: "Edit".to_owned(),
+                input_summary: path.to_owned(),
+                full_input: Some(format!(r#"{{"path":"{path}"}}"#)),
+                input_param_count: 1,
+            }],
+            searchable_text: None,
+        }
+    }
+
+    #[test]
+    fn edits_file_respects_directory_and_filename_boundaries() {
+        let client_cfg = [edit_msg("src/client/config.rs")];
+        assert!(edits_file(&client_cfg, "src/client/config.rs"));
+        assert!(edits_file(&client_cfg, "/ws/app/src/client/config.rs"));
+        assert!(!edits_file(&client_cfg, "src/server/config.rs"));
+        assert!(!edits_file(&client_cfg, "/ws/app/src/server/config.rs"));
+
+        let notmain = [edit_msg("src/notmain.rs")];
+        assert!(edits_file(&notmain, "src/notmain.rs"));
+        assert!(!edits_file(&notmain, "src/main.rs"));
+        assert!(!edits_file(&notmain, "/ws/app/src/main.rs"));
+
+        let abs = [edit_msg("/ws/app/src/main.rs")];
+        assert!(edits_file(&abs, "/ws/app/src/main.rs"));
+        assert!(edits_file(&abs, "src/main.rs"));
+        assert!(!edits_file(&abs, "/ws/other/src/main.rs"));
     }
 }

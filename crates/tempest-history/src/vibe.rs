@@ -415,11 +415,12 @@ pub fn parse_legacy_line(line: &str) -> Option<ParsedMessage> {
 }
 
 /// Parse one line from a unified `journal/*.jsonl` segment for user prompts
-/// recorded before or after the latest checkpoint.
-fn parse_journal_line(line: &str) -> Option<ParsedMessage> {
+/// recorded before or after the latest checkpoint, returning `(seq, message)`.
+fn parse_journal_line(line: &str) -> Option<(Option<u64>, ParsedMessage)> {
     let Value::Object(obj) = serde_json::from_str::<Value>(line.trim()).ok()? else {
         return None;
     };
+    let seq = obj.get("seq").and_then(Value::as_u64);
     let record_type = obj.get("type").and_then(Value::as_str)?;
     let payload = obj.get("payload").and_then(Value::as_object)?;
     match record_type {
@@ -446,17 +447,20 @@ fn parse_journal_line(line: &str) -> Option<ParsedMessage> {
             }
             let text = texts.join("\n");
             let searchable_text = searchable_text(Some(&text), &[]);
-            Some(ParsedMessage {
-                kind: MessageKind::User,
-                uuid: string_field(params, "clientUserMessageId"),
-                timestamp: None,
-                session_id: string_field(params, "sessionId"),
-                git_branch: None,
-                cwd: None,
-                text_content: Some(text),
-                tool_calls: Vec::new(),
-                searchable_text,
-            })
+            Some((
+                seq,
+                ParsedMessage {
+                    kind: MessageKind::User,
+                    uuid: string_field(params, "clientUserMessageId"),
+                    timestamp: None,
+                    session_id: string_field(params, "sessionId"),
+                    git_branch: None,
+                    cwd: None,
+                    text_content: Some(text),
+                    tool_calls: Vec::new(),
+                    searchable_text,
+                },
+            ))
         }
         _ => None,
     }
@@ -478,18 +482,71 @@ pub fn parse_session_path(path: &Path) -> Vec<ParsedMessage> {
         return stream::collect_file(&legacy, Budget::WHOLE, parse_legacy_line).unwrap_or_default();
     }
 
-    // Unified layout: read the newest generation's `checkpoint.json` first.
-    let mut messages = read_latest_checkpoint_messages(path);
+    // Unified layout: read the newest generation's `checkpoint.json`, then
+    // append any newer journal user prompts not yet captured in the checkpoint.
+    let (mut messages, checkpoint_seq) = read_latest_checkpoint_messages(path);
+    let journal = read_journal_messages(path);
     if messages.is_empty() {
-        messages = read_journal_messages(path);
+        return journal.into_iter().map(|(_, msg)| msg).collect();
     }
+    append_uncheckpointed_journal_prompts(&mut messages, checkpoint_seq, journal);
     messages
 }
 
-fn read_latest_checkpoint_messages(session_dir: &Path) -> Vec<ParsedMessage> {
+fn append_uncheckpointed_journal_prompts(
+    messages: &mut Vec<ParsedMessage>,
+    checkpoint_seq: Option<u64>,
+    journal: Vec<(Option<u64>, ParsedMessage)>,
+) {
+    if journal.is_empty() {
+        return;
+    }
+    let checkpoint_users: Vec<(Option<&str>, Option<&str>)> = messages
+        .iter()
+        .filter(|m| m.kind == MessageKind::User)
+        .map(|m| (m.uuid.as_deref(), m.text_content.as_deref().map(str::trim)))
+        .collect();
+    let mut cursor = 0usize;
+    let mut extras = Vec::new();
+    for (seq, msg) in journal {
+        if let (Some(watermark), Some(entry_seq)) = (checkpoint_seq, seq)
+            && entry_seq <= watermark
+        {
+            continue;
+        }
+        if let Some(id) = msg.uuid.as_deref()
+            && checkpoint_users.iter().any(|(u, _)| *u == Some(id))
+        {
+            continue;
+        }
+        let text = msg.text_content.as_deref().map(str::trim);
+        if let Some(offset) = checkpoint_users[cursor..].iter().position(|(u, t)| {
+            (msg.uuid.is_some() && *u == msg.uuid.as_deref()) || (text.is_some() && *t == text)
+        }) {
+            cursor += offset + 1;
+            continue;
+        }
+        extras.push(msg);
+    }
+    messages.extend(extras);
+}
+
+fn checkpoint_seq_watermark(value: &Value) -> Option<u64> {
+    let pick = |obj: &Map<String, Value>| {
+        ["seq", "journal_seq", "last_seq", "applied_seq", "checkpoint_seq"]
+            .into_iter()
+            .find_map(|k| obj.get(k).and_then(Value::as_u64))
+    };
+    value
+        .as_object()
+        .and_then(pick)
+        .or_else(|| value.get("metadata").and_then(Value::as_object).and_then(pick))
+}
+
+fn read_latest_checkpoint_messages(session_dir: &Path) -> (Vec<ParsedMessage>, Option<u64>) {
     let generations_dir = session_dir.join("generations");
     let Ok(entries) = std::fs::read_dir(&generations_dir) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut dirs: Vec<PathBuf> =
         entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
@@ -512,13 +569,13 @@ fn read_latest_checkpoint_messages(session_dir: &Path) -> Vec<ParsedMessage> {
             .filter_map(|m| m.as_object().and_then(parse_message_object))
             .collect();
         if !parsed.is_empty() {
-            return parsed;
+            return (parsed, checkpoint_seq_watermark(&value));
         }
     }
-    Vec::new()
+    (Vec::new(), None)
 }
 
-fn read_journal_messages(session_dir: &Path) -> Vec<ParsedMessage> {
+fn read_journal_messages(session_dir: &Path) -> Vec<(Option<u64>, ParsedMessage)> {
     let journal_dir = session_dir.join("journal");
     let Ok(entries) = std::fs::read_dir(&journal_dir) else {
         return Vec::new();
@@ -621,7 +678,8 @@ mod tests {
         assert_eq!(from_journal.len(), 1);
         assert_eq!(from_journal[0].text_content.as_deref(), Some("hello from journal"));
 
-        // Newer generation checkpoint takes precedence once populated.
+        // Newer generation checkpoint deduplicates already-checkpointed journal
+        // prompts and appends subsequent uncheckpointed journal prompts.
         let gen1 = dir.path().join("generations/0000000000000001");
         std::fs::create_dir_all(&gen1).unwrap();
         std::fs::write(
@@ -629,7 +687,7 @@ mod tests {
             json!({
                 "context": {
                     "messages": [
-                        { "role": "user", "content": "hello from checkpoint" },
+                        { "role": "user", "content": "hello from journal" },
                         { "role": "assistant", "content": "hi there" }
                     ]
                 }
@@ -640,8 +698,32 @@ mod tests {
 
         let from_checkpoint = parse_session_path(dir.path());
         assert_eq!(from_checkpoint.len(), 2);
-        assert_eq!(from_checkpoint[0].text_content.as_deref(), Some("hello from checkpoint"));
+        assert_eq!(from_checkpoint[0].text_content.as_deref(), Some("hello from journal"));
         assert_eq!(from_checkpoint[1].text_content.as_deref(), Some("hi there"));
+
+        // A later journal prompt recorded after the checkpoint is appended.
+        std::fs::write(
+            journal.join("0000000000000002.jsonl"),
+            json!({
+                "type": "command_reserved",
+                "payload": {
+                    "method": "turn/start",
+                    "params": {
+                        "clientUserMessageId": "m2",
+                        "sessionId": "s1",
+                        "message": "second task"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let with_tail = parse_session_path(dir.path());
+        assert_eq!(with_tail.len(), 3);
+        assert_eq!(with_tail[0].text_content.as_deref(), Some("hello from journal"));
+        assert_eq!(with_tail[1].text_content.as_deref(), Some("hi there"));
+        assert_eq!(with_tail[2].text_content.as_deref(), Some("second task"));
     }
 
     #[test]

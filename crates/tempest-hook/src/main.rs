@@ -80,9 +80,20 @@ fn run() -> Option<()> {
         let _ = std::io::stdout().flush();
     }
 
+    // Read up to 4 MiB so large Vibe stop payloads still parse cleanly rather
+    // than truncating mid-JSON and dropping `parent_session_id`.
+    const MAX_HOOK_STDIN: u64 = 4 * 1024 * 1024;
     let mut input = String::new();
-    let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut input);
-    let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let _ = std::io::stdin().take(MAX_HOOK_STDIN).read_to_string(&mut input);
+    let parsed = serde_json::from_str::<Value>(&input);
+    let payload: Value = match parsed {
+        Ok(value) => value,
+        // For Vibe, fail closed if a non-empty payload was truncated or
+        // unparseable so an oversized child subagent hook cannot slip past
+        // `parent_session_id` filtering and mark the parent terminal done.
+        Err(_) if agent == "vibe" && !input.trim().is_empty() => return Some(()),
+        Err(_) => Value::Null,
+    };
 
     if agent == "vibe" {
         let needs_lookup = !payload_is_explicit_subagent(&payload)

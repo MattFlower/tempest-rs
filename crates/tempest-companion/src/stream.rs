@@ -626,10 +626,11 @@ impl Stream {
 
     /// Something the phone typed: judged and typed off this thread, one
     /// at a time.
-    /// When the terminal on the phone's screen was made, if one is.
+    /// When the terminal on the phone's screen was made, if one is: one
+    /// that is attached, and whose `screen` the phone has been sent.
     fn shown(&self) -> Option<u64> {
         match &self.source {
-            Source::Live(watching) => Some(watching.terminal.created_ms),
+            Source::Live(watching) if self.reason.is_none() => Some(watching.terminal.created_ms),
             _ => None,
         }
     }

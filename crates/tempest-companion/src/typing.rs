@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+use tempest_control::types::AgentKind;
 use tempest_hc::HcTerminal;
 
 use crate::agents::{
@@ -323,8 +324,17 @@ impl Agents {
             Ok((terminal, kind))
         };
         let (mut terminal, mut kind) = find()?;
-        // The slow part first, so that nothing is checked before it and
-        // typed after it.
+        // What is refused anyway is refused before anything is attached.
+        let refuse_shells = |kind: Option<AgentKind>, terminal: &HcTerminal| match kind {
+            _ if self.shell_input() => Ok(()),
+            None => Err(shell_input_off(
+                "Typing into shells is turned off: Settings → Phone on the Mac allows it",
+            )),
+            Some(kind) => may_type(terminal, kind, false),
+        };
+        refuse_shells(kind, &terminal)?;
+        // Then the slow part, so that nothing is checked before it and
+        // typed after it: everything is looked at again from here.
         if keyboard.ready(&terminal)? {
             (terminal, kind) = find()?;
         }

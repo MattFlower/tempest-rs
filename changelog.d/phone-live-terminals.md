@@ -1,4 +1,0 @@
-### Added
-
-- **Phones can watch a terminal live, and type into agents.** The phone connection (Settings → Phone) now lets a paired phone follow an agent or a shell tab as it draws, on this Mac and on SSH hosts, and type into an agent as you would at the keyboard. Watching never resizes or redraws the tab in Tempest: the phone is shown the terminal at the size it has on the Mac. A phone on a slow network skips ahead to the current screen instead of holding anything up. A phone app that can do this will follow.
-- **"Allow typing into shells", in Settings → Phone.** It is off unless you turn it on: a phone can watch your shell tabs but not type into them, and cannot run a shell command through an agent. On, a paired phone can run any command as you, on this Mac and on your SSH hosts. Only the Mac can change it, and turning it off stops shell typing at once, on terminals a phone already has open too.

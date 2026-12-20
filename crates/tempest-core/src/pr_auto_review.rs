@@ -1898,6 +1898,7 @@ fn collect_agent_secrets(agent: ReviewAgentKind, context: &AgentContext<'_>) -> 
         ReviewAgentKind::Claude => context.config.claude_env_var_names.as_ref(),
         ReviewAgentKind::Codex => context.config.codex_env_var_names.as_ref(),
         ReviewAgentKind::Antigravity => context.config.antigravity_env_var_names.as_ref(),
+        ReviewAgentKind::Vibe => context.config.vibe_env_var_names.as_ref(),
     };
     let Some(names) = names else {
         return Vec::new();

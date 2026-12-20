@@ -2258,6 +2258,7 @@ impl AppView {
                             (tempest_core::types::PaneTabKind::Codex, "Codex"),
                             (tempest_core::types::PaneTabKind::Pi, "Pi"),
                             (tempest_core::types::PaneTabKind::Antigravity, "Antigravity"),
+                            (tempest_core::types::PaneTabKind::Vibe, "Mistral Vibe"),
                         ];
                         let agent_row = from.start_agent.then(|| {
                             let mut row = div().flex().items_center().gap_1p5();
@@ -3516,12 +3517,13 @@ impl AppView {
                             );
                         }
 
-                        let agent_choices: [(Option<AgentKind>, &'static str); 5] = [
+                        let agent_choices: [(Option<AgentKind>, &'static str); 6] = [
                             (None, "Default"),
                             (Some(AgentKind::Claude), "Claude"),
                             (Some(AgentKind::Codex), "Codex"),
                             (Some(AgentKind::Pi), "Pi"),
                             (Some(AgentKind::Antigravity), "Antigravity"),
+                            (Some(AgentKind::Vibe), "Mistral Vibe"),
                         ];
                         let mut agent_row = div().flex().flex_wrap().gap_1();
                         for (choice, text) in agent_choices {
@@ -7174,6 +7176,7 @@ impl AppView {
                         ("claude", found("claude", &config.claude_path), false),
                         ("codex", found("codex", &config.codex_path), true),
                         ("agy", found("agy", &config.antigravity_path), true),
+                        ("vibe", found("vibe", &config.vibe_path), true),
                         ("gh", found("gh", &config.gh_path), true),
                     ])
                 })

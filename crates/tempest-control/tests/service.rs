@@ -693,6 +693,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         codex: None,
         pi: None,
         antigravity: None,
+        vibe: None,
     });
     // Put fake_claude_bin into the host helper bin dir via mcp_binary so
     // `prepend_path` resolves our harmless fake `claude` before anything else.

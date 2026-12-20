@@ -1607,6 +1607,7 @@ impl Render for SessionPanel {
             Some(AgentKind::Codex) => "Codex",
             Some(AgentKind::Pi) => "Pi",
             Some(AgentKind::Antigravity) => "Antigravity",
+            Some(AgentKind::Vibe) => "Mistral Vibe",
             None => "Agent",
         };
         let title = self.insights.as_ref().and_then(|insights| insights.title.clone());

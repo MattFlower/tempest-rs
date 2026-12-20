@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{
     antigravity_args_override_settings, antigravity_remote_trust_settings, shell_quote,
+    vibe_args_has_trust,
 };
 use crate::config::{Paths, write_atomic};
 use crate::file_tree::{self, DEFAULT_IGNORED_DIRS, DirEntry};
@@ -1512,6 +1513,9 @@ pub struct HostAgentInjection {
     pub antigravity_settings: Option<String>,
     /// Pi: path to `pi-tempest-extension.ts` on the host.
     pub pi_extension: Option<String>,
+    /// Mistral Vibe: private `--add-dir` directory containing
+    /// `.vibe/plugins/tempest/` (hooks and MCP).
+    pub vibe_add_dir: Option<String>,
 }
 
 /// Everything needed to assemble a remote agent command line.
@@ -1539,6 +1543,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
         "codex" => "codex",
         "pi" => "pi",
         "antigravity" => "agy",
+        "vibe" => "vibe",
         _ => return None,
     };
     let valid_session = spec.session_id.and_then(|id| validate_remote_session_id(spec.kind, id));
@@ -1655,6 +1660,40 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
                 arguments.extend(["--thinking".to_owned(), effort.to_owned()]);
             }
             if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                arguments.extend(["--".to_owned(), prompt.to_owned()]);
+            }
+        }
+        "vibe" => {
+            match (valid_session.as_deref(), spec.resume) {
+                (Some(id), _) => arguments.extend(["--resume".to_owned(), id.to_owned()]),
+                (None, true) => arguments.push("--continue".to_owned()),
+                (None, false) => {}
+            }
+            if let Some(inj) = spec.injection
+                && let Some(dir) = &inj.vibe_add_dir
+            {
+                arguments.extend(["--add-dir".to_owned(), dir.clone()]);
+            }
+            if !vibe_args_has_trust(spec.configured) {
+                arguments.push("--trust".to_owned());
+            }
+            let (head, tail) = match spec.configured.iter().position(|a| a == "--") {
+                Some(pos) => (&spec.configured[..pos], &spec.configured[pos..]),
+                None => (spec.configured, &[][..]),
+            };
+            arguments.extend(head.iter().cloned());
+            if let Some(model) = spec.model {
+                arguments.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            if let Some(effort) = spec.effort {
+                arguments.extend(["--thinking".to_owned(), effort.to_owned()]);
+            }
+            if !tail.is_empty() {
+                arguments.extend(tail.iter().cloned());
+                if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                    arguments.push(prompt.to_owned());
+                }
+            } else if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
                 arguments.extend(["--".to_owned(), prompt.to_owned()]);
             }
         }
@@ -1923,6 +1962,88 @@ id=$1
 case \"$id\" in ''|*/*|.*|*..*) exit 1;; esac
 base=\"${HOME}/.gemini/antigravity-cli\"
 [ -e \"$base/conversations/$id.db\" ] || [ -e \"$base/conversations/$id.pb\" ] || [ -e \"$base/brain/$id\" ]";
+
+/// POSIX `/bin/sh` script (`$1` = session_id) exiting 0 if the Mistral Vibe
+/// session exists under `$VIBE_HOME/logs/session` (or `~/.vibe/logs/session`).
+pub const REMOTE_VIBE_SESSION_EXISTS_SCRIPT: &str = "\
+id=$1
+case \"$id\" in ''|*/*|.*|-*|*..*) exit 1;; esac
+vibe_home=\"${VIBE_HOME:-${HOME}/.vibe}\"
+root=\"$vibe_home/logs/session\"
+[ -d \"$root/unified/$id\" ] && exit 0
+short=$(printf '%s' \"$id\" | cut -c1-8)
+for d in \"$root\"/session_*; do
+  [ -d \"$d\" ] || continue
+  if [ -f \"$d/meta.json\" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1]))
+ sid=d.get(\"session_id\") if isinstance(d,dict) else None
+except Exception:
+ sys.exit(2)
+if isinstance(sid,str) and sid:
+ sys.exit(0 if sid==sys.argv[2] else 1)
+sys.exit(2)' \"$d/meta.json\" \"$id\"; then
+        exit 0
+      elif [ \"$?\" -eq 1 ]; then
+        continue
+      fi
+    elif grep -Fq '\"session_id\"' \"$d/meta.json\"; then
+      flat=$(tr '\\n\\r' '  ' < \"$d/meta.json\")
+      if printf '%s\\n' \"$flat\" | grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"'\"$id\"'\"'; then
+        exit 0
+      elif printf '%s\\n' \"$flat\" | grep -Eq '\"session_id\"[[:space:]]*:[[:space:]]*\"[^\"]+'; then
+        continue
+      fi
+    fi
+  fi
+  case \"$d\" in *\"_$id\"|*\"_$short\") exit 0;; esac
+done
+exit 1";
+
+/// POSIX `/bin/sh` script (`$1` = runtime_dir, `$2` = plugin_dir_name,
+/// `$3` = plugin_json, `$4` = hooks_toml, `$5` = mcp_json, `$6` = mcp_wrapper)
+/// that writes a private (`0700`) Mistral Vibe plugin directory under
+/// `$1/vibe-plugins/$2` and prints its path to stdout.
+pub const REMOTE_VIBE_INJECT_SCRIPT: &str = r#"set -eu
+runtime=$1 name=$2 manifest=$3 hooks=$4 mcp=$5 wrapper=$6
+case "$runtime" in /*) ;; *) exit 22;; esac
+case "$name" in ''|*/*|*..*) exit 22;; esac
+parent="$runtime/vibe-plugins"
+target="$parent/$name"
+umask 077
+mkdir -p -- "$parent"
+chmod 700 "$runtime" "$parent"
+if [ -f "$target/.vibe/plugins/tempest/plugin.json" ]; then
+  printf '%s\n' "$target"
+  exit 0
+fi
+staging="$parent/.staging-$name-$$"
+rm -rf -- "$staging"
+plugin="$staging/.vibe/plugins/tempest"
+mkdir -p -- "$plugin"
+chmod 700 "$staging" "$staging/.vibe" "$staging/.vibe/plugins" "$plugin"
+printf '%s' "$manifest" > "$plugin/plugin.json"
+chmod 600 "$plugin/plugin.json"
+if [ -n "$hooks" ]; then
+  mkdir -p -- "$plugin/ai.mistral.vibe"
+  chmod 700 "$plugin/ai.mistral.vibe"
+  printf '%s' "$hooks" > "$plugin/ai.mistral.vibe/hooks.toml"
+  chmod 600 "$plugin/ai.mistral.vibe/hooks.toml"
+fi
+if [ -n "$mcp" ] && [ -n "$wrapper" ]; then
+  printf '%s' "$mcp" > "$plugin/mcp.json"
+  chmod 600 "$plugin/mcp.json"
+  printf '%s' "$wrapper" > "$plugin/run-mcp.sh"
+  chmod 700 "$plugin/run-mcp.sh"
+fi
+if ! mv -f -- "$staging" "$target" 2>/dev/null; then
+  rm -rf -- "$staging"
+  [ -f "$target/.vibe/plugins/tempest/plugin.json" ] || exit 1
+fi
+printf '%s\n' "$target"
+"#;
 
 /// POSIX `/bin/sh` script (`$1` = file_path) exiting 0 if `$1` is a regular file.
 pub const REMOTE_FILE_EXISTS_SCRIPT: &str = "[ -f \"$1\" ]";
@@ -2786,6 +2907,7 @@ mod tests {
                 "/home/me/.local/share/tempest/runtime/agy-settings-0123456789ab.json".into(),
             ),
             pi_extension: Some("/home/me/.local/share/tempest/runtime/pi.ts".into()),
+            vibe_add_dir: Some("/home/me/.local/share/tempest/runtime/vibe-plugins/abc".into()),
         };
         let claude = host_agent_command(&HostAgentSpec {
             kind: "claude",
@@ -3063,6 +3185,64 @@ mod tests {
                 res.code(),
                 Some(2),
                 "unreadable sessions subtree must exit 2, not 1 (confirmed miss)"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_vibe_session_exists_handles_multiline_meta_without_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let vibe_home = dir.path().join("vibe");
+        let sessions = vibe_home.join("logs/session");
+        let matching_id = "abcdef12-0000-4000-8000-000000000001";
+        let colliding_id = "abcdef12-0000-4000-8000-000000000002";
+        let unified_id = "11111111-2222-3333-4444-555555555555";
+
+        let legacy_dir = sessions.join("session_20261219_abcdef12");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("meta.json"),
+            format!("{{\n  \"session_id\":\n    \"{matching_id}\"\n}}\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(sessions.join("unified").join(unified_id)).unwrap();
+
+        // Construct a PATH containing POSIX utilities without python3 so the
+        // grep fallback is exercised directly.
+        let no_py_bin = dir.path().join("no-py-bin");
+        std::fs::create_dir_all(&no_py_bin).unwrap();
+        for tool in ["cut", "grep", "tr"] {
+            let src = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("missing system binary {tool}"));
+            std::os::unix::fs::symlink(src, no_py_bin.join(tool)).unwrap();
+        }
+
+        let run = |id: &str, path_env: Option<&Path>| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", REMOTE_VIBE_SESSION_EXISTS_SCRIPT, "_", id])
+                .env("VIBE_HOME", &vibe_home);
+            if let Some(p) = path_env {
+                cmd.env("PATH", p);
+            }
+            cmd.status().unwrap()
+        };
+
+        for path_env in [None, Some(no_py_bin.as_path())] {
+            assert!(
+                run(matching_id, path_env).success(),
+                "multiline meta.json matching id must exit 0 (path={path_env:?})"
+            );
+            assert_eq!(
+                run(colliding_id, path_env).code(),
+                Some(1),
+                "colliding short-prefix legacy dir with contradictory multiline meta.json must exit 1 (path={path_env:?})"
+            );
+            assert!(
+                run(unified_id, path_env).success(),
+                "unified session dir must exit 0 (path={path_env:?})"
             );
         }
     }

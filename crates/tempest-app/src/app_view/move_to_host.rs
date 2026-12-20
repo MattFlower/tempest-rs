@@ -359,6 +359,7 @@ fn agent_kind_str(kind: PaneTabKind) -> Option<&'static str> {
         PaneTabKind::Codex => Some("codex"),
         PaneTabKind::Pi => Some("pi"),
         PaneTabKind::Antigravity => Some("antigravity"),
+        PaneTabKind::Vibe => Some("vibe"),
         _ => None,
     }
 }
@@ -369,6 +370,7 @@ fn agent_display_name(kind: PaneTabKind) -> &'static str {
         PaneTabKind::Codex => "Codex",
         PaneTabKind::Pi => "Pi",
         PaneTabKind::Antigravity => "Antigravity",
+        PaneTabKind::Vibe => "Mistral Vibe",
         _ => "Agent",
     }
 }
@@ -379,6 +381,7 @@ fn kind_from_str(kind: &str) -> Option<PaneTabKind> {
         "codex" => Some(PaneTabKind::Codex),
         "pi" => Some(PaneTabKind::Pi),
         "antigravity" => Some(PaneTabKind::Antigravity),
+        "vibe" => Some(PaneTabKind::Vibe),
         _ => None,
     }
 }
@@ -526,6 +529,16 @@ fn inspect_local_agent(
                 if let Some(path) = chosen
                     && let Ok(msgs) = tempest_history::antigravity::parse_file(&path)
                 {
+                    (last_user, last_assistant) = last_user_and_assistant(&msgs);
+                }
+            }
+            PaneTabKind::Vibe => {
+                let vibe_home = std::env::var_os("VIBE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".vibe"));
+                let msgs = tempest_history::parse_vibe_session_by_id(&vibe_home, sid);
+                if !msgs.is_empty() {
                     (last_user, last_assistant) = last_user_and_assistant(&msgs);
                 }
             }

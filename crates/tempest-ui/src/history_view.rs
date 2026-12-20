@@ -77,11 +77,12 @@ pub enum HistoryViewEvent {
     },
 }
 
-const PROVIDERS: [(ProviderId, &str); 4] = [
+const PROVIDERS: [(ProviderId, &str); 5] = [
     (ProviderId::Claude, "Claude"),
     (ProviderId::Codex, "Codex"),
     (ProviderId::Pi, "Pi"),
     (ProviderId::Antigravity, "Antigravity"),
+    (ProviderId::Vibe, "Mistral Vibe"),
 ];
 
 pub struct HistoryView {

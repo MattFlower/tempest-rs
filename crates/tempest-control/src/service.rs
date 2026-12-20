@@ -1118,7 +1118,7 @@ impl Control {
                 403,
                 "not_an_agent",
                 format!(
-                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi, antigravity and vibe tabs can be controlled)"
                 ),
             )),
         }
@@ -1272,7 +1272,7 @@ impl Control {
                 403,
                 "not_an_agent",
                 format!(
-                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi, antigravity and vibe tabs can be controlled)"
                 ),
             )
         })
@@ -2435,6 +2435,7 @@ impl Control {
             AgentKind::Codex => launcher.codex(params),
             AgentKind::Pi => launcher.pi(params),
             AgentKind::Antigravity => launcher.antigravity(params),
+            AgentKind::Vibe => launcher.vibe(params),
         }
         .map_err(|error| {
             ControlError::new(
@@ -2490,6 +2491,7 @@ impl Control {
             AgentKind::Codex => launcher.codex(params),
             AgentKind::Pi => launcher.pi(params),
             AgentKind::Antigravity => launcher.antigravity(params),
+            AgentKind::Vibe => launcher.vibe(params),
         }
         .map_err(|error| {
             ControlError::new(
@@ -2562,19 +2564,6 @@ impl Control {
         };
 
         let terminal_id = uuid::Uuid::new_v4().to_string();
-        let command = self.build_host_command(
-            agent,
-            &LaunchParams {
-                worktree_path: remote_dir.clone(),
-                terminal_id: Some(terminal_id.clone()),
-                plan_mode: params.plan_mode,
-                prompt,
-                model: params.model,
-                effort: params.effort,
-                ..Default::default()
-            },
-        )?;
-        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
             .label
             .map(|label| label.trim().to_owned())
@@ -2605,6 +2594,30 @@ impl Control {
         {
             env.insert(HOST_AGENT_ARGS_ENV.into(), text);
         }
+        let mut mcp_env: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(k, _)| k.starts_with("TEMPEST_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Ok(session) = std::env::var("TEMPEST_HC_SESSION")
+            && !session.trim().is_empty()
+        {
+            mcp_env.insert("TEMPEST_HC_SESSION".into(), session);
+        }
+        let command = self.build_host_command(
+            agent,
+            &LaunchParams {
+                worktree_path: remote_dir.clone(),
+                terminal_id: Some(terminal_id.clone()),
+                plan_mode: params.plan_mode,
+                prompt,
+                model: params.model,
+                effort: params.effort,
+                mcp_env,
+                ..Default::default()
+            },
+        )?;
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         env.extend([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
@@ -2827,7 +2840,7 @@ impl Control {
             return Err(ControlError::new(
                 400,
                 "invalid_agent",
-                "Unsupported agent. Expected one of: claude, codex, pi, antigravity",
+                "Unsupported agent. Expected one of: claude, codex, pi, antigravity, vibe",
             ));
         };
         if params.plan_mode && agent != AgentKind::Claude {
@@ -2902,21 +2915,6 @@ impl Control {
         };
 
         let terminal_id = uuid::Uuid::new_v4().to_string();
-        let command = self.build_command(
-            agent,
-            &LaunchParams {
-                worktree_path: worktree.path.clone(),
-                terminal_id: Some(terminal_id.clone()),
-                plan_mode: params.plan_mode,
-                permission_mode: params.permission_mode,
-                prompt,
-                model: params.model,
-                effort: params.effort,
-                ..Default::default()
-            },
-        )?;
-        // Pi has no hooks to speak of, whatever was injected.
-        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
             .label
             .map(|label| label.trim().to_owned())
@@ -2935,6 +2933,27 @@ impl Control {
         // So the `tempest` command line inside finds the same data.
         env.insert("TEMPEST_CONFIG_DIR".into(), self.paths.root().to_string_lossy().into_owned());
         env.insert("TEMPEST_HC_SESSION".into(), tempest_hc::session_name());
+        let mcp_env: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(k, _)| k.starts_with("TEMPEST_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let command = self.build_command(
+            agent,
+            &LaunchParams {
+                worktree_path: worktree.path.clone(),
+                terminal_id: Some(terminal_id.clone()),
+                plan_mode: params.plan_mode,
+                permission_mode: params.permission_mode,
+                prompt,
+                model: params.model,
+                effort: params.effort,
+                mcp_env,
+                ..Default::default()
+            },
+        )?;
+        // Pi has no hooks to speak of, whatever was injected.
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         env.extend([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),

@@ -295,7 +295,7 @@ impl AppCore {
     ) -> String {
         self.remote_browser_grants.retain(|_, g| g.terminal_id != terminal_id);
         let (grant_id, secret_hex) = generate_remote_browser_token();
-        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
+        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity" | "vibe");
         let agent_label = if !tab_label.trim().is_empty() {
             tab_label
         } else {

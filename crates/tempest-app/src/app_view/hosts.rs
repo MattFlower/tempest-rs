@@ -96,6 +96,7 @@ fn configured_key_names(config: &tempest_core::config::AppConfig) -> Vec<String>
         &config.codex_env_var_names,
         &config.pi_env_var_names,
         &config.antigravity_env_var_names,
+        &config.vibe_env_var_names,
     ]
     .into_iter()
     .flatten()
@@ -116,7 +117,7 @@ const ASK_WITHIN: Duration = Duration::from_secs(20);
 
 /// What can be opened in a folder on a host: what runs there, and the
 /// views that need nothing of the folder's files.
-const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
+const HOST_ITEMS: [(&str, PaneTabKind, bool); 13] = [
     ("Terminal", PaneTabKind::Shell, false),
     ("Claude", PaneTabKind::Claude, false),
     ("Claude (Continue)", PaneTabKind::Claude, true),
@@ -126,6 +127,8 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
     ("Codex (Continue)", PaneTabKind::Codex, true),
     ("Antigravity", PaneTabKind::Antigravity, false),
     ("Antigravity (Continue)", PaneTabKind::Antigravity, true),
+    ("Mistral Vibe", PaneTabKind::Vibe, false),
+    ("Mistral Vibe (Continue)", PaneTabKind::Vibe, true),
     ("Browser", PaneTabKind::Browser, false),
     ("Chat History", PaneTabKind::HistoryViewer, false),
 ];
@@ -713,12 +716,14 @@ impl AppCore {
             PaneTabKind::Claude
             | PaneTabKind::Codex
             | PaneTabKind::Pi
-            | PaneTabKind::Antigravity => {
+            | PaneTabKind::Antigravity
+            | PaneTabKind::Vibe => {
                 let kind = match tab.kind {
                     PaneTabKind::Claude => "claude",
                     PaneTabKind::Codex => "codex",
                     PaneTabKind::Pi => "pi",
-                    _ => "antigravity",
+                    PaneTabKind::Antigravity => "antigravity",
+                    _ => "vibe",
                 };
                 let current_epoch = self.host_launch_epoch.get(machine).copied().unwrap_or(0);
                 // Confirmed alive on the host by an authoritative lookup: attach
@@ -1557,7 +1562,7 @@ impl AppView {
         };
         let detail = if names.is_empty() {
             format!(
-                "No Keychain environment variables are configured in Settings → Environment yet. If you allow this, any variables you add there later will be sent in the environment of Codex, Pi, and Antigravity agents launched on {machine} ({target}).\n\nOnly enable this for a machine you trust."
+                "No Keychain environment variables are configured in Settings → Environment yet. If you allow this, any variables you add there later will be sent in the environment of Claude, Codex, Pi, Antigravity, and Mistral Vibe agents launched on {machine} ({target}).\n\nOnly enable this for a machine you trust."
             )
         } else {
             format!(

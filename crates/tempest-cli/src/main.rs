@@ -258,6 +258,7 @@ fn main() {
         &config.pi_env_var_names,
         &config.codex_env_var_names,
         &config.antigravity_env_var_names,
+        &config.vibe_env_var_names,
     ];
     // Those the settings name now, and those the agent was started with,
     // which the settings may since have stopped naming.

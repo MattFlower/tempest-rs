@@ -378,7 +378,8 @@
         "claude",
         "codex",
         "pi",
-        "antigravity"
+        "antigravity",
+        "vibe"
       ],
       "description": "Which coding agent it is. A phone must treat a value it does not know\nas a generic agent, since new kinds may be added."
     },

@@ -35,6 +35,7 @@ pub enum AgentKind {
     Codex,
     Pi,
     Antigravity,
+    Vibe,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +138,7 @@ pub struct Service {
     claude_dir: PathBuf,
     codex_dir: PathBuf,
     antigravity_brain: PathBuf,
+    vibe_dir: PathBuf,
     artifact_file: Option<ArtifactFile>,
     cache: Lru<CachedParse>,
     transcript_paths: HashMap<(AgentKind, String), String>,
@@ -151,11 +153,17 @@ impl Service {
             claude_dir,
             codex_dir,
             antigravity_brain,
+            vibe_dir: crate::vibe::default_vibe_home(),
             artifact_file: None,
             cache: Lru::new(MAX_CACHED),
             transcript_paths: HashMap::new(),
             misses: HashMap::new(),
         }
+    }
+
+    pub fn with_vibe_dir(mut self, vibe_dir: PathBuf) -> Self {
+        self.vibe_dir = vibe_dir;
+        self
     }
 
     pub fn with_artifact_files(mut self, artifact_file: ArtifactFile) -> Self {
@@ -358,6 +366,7 @@ impl Service {
                     .find(|path| path.exists())
                     .map(|path| path.to_string_lossy().into_owned())
             }
+            AgentKind::Vibe => self.find_vibe_transcript(session_id),
         };
         match &found {
             Some(path) => {
@@ -369,6 +378,11 @@ impl Service {
             }
         }
         found
+    }
+
+    fn find_vibe_transcript(&self, session_id: &str) -> Option<String> {
+        crate::vibe::resolve_session_dir(&self.vibe_dir, session_id)
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
     fn find_claude_transcript(&self, session_id: &str, workspace_path: &str) -> Option<String> {
@@ -454,7 +468,11 @@ impl Service {
     /// Read a transcript, or what was added to it since it was last
     /// read. Returns the cache key to find the result under.
     fn parse(&mut self, aggregator: &Aggregator, kind: AgentKind, path: &str) -> Option<String> {
-        let (mtime, size) = file_stamp(Path::new(path))?;
+        let (mtime, size) = if kind == AgentKind::Vibe {
+            crate::vibe::transcript_stamp(Path::new(path))?
+        } else {
+            file_stamp(Path::new(path))?
+        };
         let known = self.cache.remove(path).filter(|entry| entry.kind == kind);
         if let Some(entry) =
             known.as_ref().filter(|entry| entry.size == size && entry.mtime == mtime)

@@ -42,7 +42,7 @@ pub const TITLE_INSTRUCTIONS: &str = "Naming your worktree: the user finds this 
 pub const INSTRUCTIONS: &str = "You are running inside Tempest, a developer tool with a pane-based UI.
 
 Agent control & multi-agent coordination (works inside sandboxed shells without needing shell permissions):
-- Whenever the user asks to spawn or open a new session/tab, start work in a sibling worktree, or delegate to another coding agent (Claude, Codex, Pi, or Antigravity), prefer launch_agent or create_worktree over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
+- Whenever the user asks to spawn or open a new session/tab, start work in a sibling worktree, or delegate to another coding agent (Claude, Codex, Pi, Antigravity, or Mistral Vibe), prefer launch_agent or create_worktree over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
 - launch_agent defaults to your current worktree and attaches your agent ID automatically so the spawned agent can reply back. Pass notify_on_complete=false for delegated helper sessions (such as code reviews) whose results you collect yourself, so the user is not notified when the helper finishes (permission prompts still notify).
 - Use reply_to_agent to send results or clarifying questions back to the agent that launched or last messaged you.
 - Use send_agent_message to message any running coding-agent tab by ID. It never cuts into text the user is typing there, and it is refused (not typed) when the target is waiting at a permission prompt.
@@ -94,7 +94,7 @@ fn flag(description: &str) -> Value {
 }
 
 fn agent_choice(description: &str) -> Value {
-    json!({ "type": "string", "enum": ["claude", "codex", "pi", "antigravity"], "description": description })
+    json!({ "type": "string", "enum": ["claude", "codex", "pi", "antigravity", "vibe"], "description": description })
 }
 
 /// The tools on offer, given which ones the user has left enabled.
@@ -188,7 +188,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "launch_agent",
-            "Launch a coding agent (claude, codex, pi, or antigravity) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent.",
+            "Launch a coding agent (claude, codex, pi, antigravity, or vibe) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent.",
             false,
             json!({
                 "agent": agent_choice("Coding agent to launch."),
@@ -574,7 +574,7 @@ impl Args<'_> {
                 ControlError::new(
                     400,
                     "invalid_agent",
-                    format!("Unsupported agent '{name}'. Expected one of: claude, codex, pi, antigravity"),
+                    format!("Unsupported agent '{name}'. Expected one of: claude, codex, pi, antigravity, vibe"),
                 )
             }),
         }

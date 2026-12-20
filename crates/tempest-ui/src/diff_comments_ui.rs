@@ -269,13 +269,19 @@ pub fn agent_kind_label(kind: PaneTabKind) -> &'static str {
         PaneTabKind::Codex => "Codex",
         PaneTabKind::Pi => "Pi",
         PaneTabKind::Antigravity => "Antigravity",
+        PaneTabKind::Vibe => "Mistral Vibe",
         _ => "Claude",
     }
 }
 
 /// Every coding agent Tempest can start to receive diff comments.
-pub const STARTABLE_AGENTS: [PaneTabKind; 4] =
-    [PaneTabKind::Claude, PaneTabKind::Codex, PaneTabKind::Pi, PaneTabKind::Antigravity];
+pub const STARTABLE_AGENTS: [PaneTabKind; 5] = [
+    PaneTabKind::Claude,
+    PaneTabKind::Codex,
+    PaneTabKind::Pi,
+    PaneTabKind::Antigravity,
+    PaneTabKind::Vibe,
+];
 
 pub type HunkActionHandler<V> = fn(&mut V, usize, bool, HunkAction, &mut Window, &mut Context<V>);
 pub type UnifiedLineClickHandler<V> = fn(&mut V, usize, usize, bool, bool, bool, &mut Context<V>);
@@ -3248,6 +3254,7 @@ fn agent_kind_slug(kind: AgentKind) -> &'static str {
         AgentKind::Codex => "codex",
         AgentKind::Pi => "pi",
         AgentKind::Antigravity => "antigravity",
+        AgentKind::Vibe => "vibe",
     }
 }
 
@@ -3257,6 +3264,7 @@ fn parse_agent_kind_slug(slug: &str) -> Option<AgentKind> {
         "codex" => Some(AgentKind::Codex),
         "pi" => Some(AgentKind::Pi),
         "antigravity" => Some(AgentKind::Antigravity),
+        "vibe" => Some(AgentKind::Vibe),
         _ => None,
     }
 }

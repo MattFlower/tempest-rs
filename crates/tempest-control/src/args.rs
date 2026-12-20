@@ -571,7 +571,7 @@ fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
 fn scheduled_agent_kind(text: &str, json: bool) -> Result<ScheduledAgent, ArgError> {
     ScheduledAgent::parse(text).ok_or_else(|| ArgError {
         message: format!(
-            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity"
+            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity, vibe"
         ),
         json,
     })
@@ -660,9 +660,13 @@ const SCHEDULE_SPEC_FLAGS: [Flag; 17] = [
 ];
 
 fn agent_kind(text: &str, json: bool) -> Result<AgentKind, ArgError> {
-    AgentKind::parse(text).ok_or_else(|| ArgError {
+    let normalized = match text.trim().to_ascii_lowercase().as_str() {
+        "mistral-vibe" | "mistral_vibe" | "mistralvibe" | "mistral" => "vibe",
+        _ => text,
+    };
+    AgentKind::parse(normalized).ok_or_else(|| ArgError {
         message: format!(
-            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity"
+            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity, vibe"
         ),
         json,
     })
@@ -834,7 +838,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             let Some(agent) = flags.positionals.first() else {
                 return Err(ArgError {
                     message:
-                        "Usage: tempest agent launch <claude|codex|pi|antigravity> [prompt] [options]"
+                        "Usage: tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt] [options]"
                             .into(),
                     json,
                 });
@@ -1295,11 +1299,16 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             for raw in flags.take_all("agent") {
                 let name = raw.trim().to_ascii_lowercase();
                 let Some(agent) = ReviewAgentKind::ALL.into_iter().find(|agent| {
-                    agent.as_str() == name || (name == "agy" && agent.as_str() == "antigravity")
+                    agent.as_str() == name
+                        || (name == "agy" && agent.as_str() == "antigravity")
+                        || (matches!(
+                            name.as_str(),
+                            "mistral-vibe" | "mistral_vibe" | "mistralvibe" | "mistral"
+                        ) && agent.as_str() == "vibe")
                 }) else {
                     return Err(ArgError {
                         message: format!(
-                            "'{raw}' cannot review. Expected: claude, codex, antigravity"
+                            "'{raw}' cannot review. Expected: claude, codex, antigravity, vibe"
                         ),
                         json,
                     });
@@ -1447,7 +1456,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             let json = flags.has("json");
             let Some(name) = flags.positionals.first().cloned() else {
                 return Err(ArgError {
-                    message: "Usage: tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (--hourly <min>|--daily <HH:MM>|--weekdays <HH:MM>|--weekly <day@HH:MM>|--calendar <spec>) [options]".into(),
+                    message: "Usage: tempest schedule add <name> --agent <claude|codex|pi|antigravity|vibe> --prompt <text> (--hourly <min>|--daily <HH:MM>|--weekdays <HH:MM>|--weekly <day@HH:MM>|--calendar <spec>) [options]".into(),
                     json,
                 });
             };
@@ -1469,7 +1478,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             }
             let Some(agent_raw) = flags.take("agent") else {
                 return Err(ArgError {
-                    message: "--agent <claude|codex|pi|antigravity> is required".into(),
+                    message: "--agent <claude|codex|pi|antigravity|vibe> is required".into(),
                     json,
                 });
             };
@@ -2755,6 +2764,18 @@ mod tests {
                 agents: vec![ReviewAgentKind::Codex, ReviewAgentKind::Antigravity],
                 all: true,
                 full: true,
+            }
+        );
+        assert_eq!(
+            command("review --agent vibe -a mistral-vibe"),
+            Command::Review {
+                base: None,
+                worktree: None,
+                request: None,
+                request_file: None,
+                agents: vec![ReviewAgentKind::Vibe, ReviewAgentKind::Vibe],
+                all: false,
+                full: false,
             }
         );
         assert_eq!(

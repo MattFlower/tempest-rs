@@ -98,6 +98,7 @@ pub const COMMANDS: &[Command] = &[
     command("new-pi", "Pi", Tabs, None, true),
     command("new-codex", "Codex", Tabs, None, true),
     command("new-antigravity", "Antigravity", Tabs, None, true),
+    command("new-vibe", "Mistral Vibe", Tabs, None, true),
     command("new-shell", "New Shell Tab", Tabs, Some("cmd+enter"), true),
     command("new-browser", "Browser", Tabs, Some("cmd+shift+b"), true),
     command("history", "Chat History", Tabs, Some("cmd+shift+h"), true),

@@ -1030,7 +1030,7 @@ fn choose_reviewers(
     let pool = if named.is_empty() {
         ReviewAgentKind::available_agents(context.config, context.resolver)
             .into_iter()
-            .filter(|agent| *agent != ReviewAgentKind::Antigravity)
+            .filter(|agent| !matches!(agent, ReviewAgentKind::Antigravity | ReviewAgentKind::Vibe))
             .collect()
     } else {
         named.to_vec()

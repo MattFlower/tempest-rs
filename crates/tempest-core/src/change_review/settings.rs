@@ -36,6 +36,7 @@ const HAIKU: &str = "claude-haiku-5-5";
 
 const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
+const VIBE_EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
 
 /// The model and effort runs of one agent use. `None` is the agent's own
 /// default.
@@ -86,6 +87,7 @@ fn from(agent: ReviewAgentKind, stage: Stage, var: impl Fn(&str) -> Option<Strin
         ReviewAgentKind::Codex => ("CODEX", Some(CODEX_MODEL), CODEX_EFFORT, CODEX_EFFORTS),
         // Its models' names carry their effort.
         ReviewAgentKind::Antigravity => ("ANTIGRAVITY", None, "", &[][..]),
+        ReviewAgentKind::Vibe => ("VIBE", None, "", VIBE_EFFORTS),
     };
     let given = |what: &str| {
         var(&format!("TEMPEST_REVIEW_{prefix}_{what}"))
@@ -93,17 +95,15 @@ fn from(agent: ReviewAgentKind, stage: Stage, var: impl Fn(&str) -> Option<Strin
             .filter(|value| !value.is_empty() && !value.starts_with('-'))
     };
     let reviewer = |what: &str| (stage == Stage::Review).then(|| given(what)).flatten();
+    let known = |effort: &String| allowed.contains(&effort.as_str());
     RunSettings {
         model: reviewer("REVIEWER_MODEL")
             .or_else(|| given("MODEL"))
             .or_else(|| model.map(str::to_owned)),
-        effort: (!pinned.is_empty()).then(|| {
-            let known = |effort: &String| allowed.contains(&effort.as_str());
-            reviewer("REVIEWER_EFFORT")
-                .filter(known)
-                .or_else(|| given("EFFORT").filter(known))
-                .unwrap_or_else(|| pinned.to_owned())
-        }),
+        effort: reviewer("REVIEWER_EFFORT")
+            .filter(known)
+            .or_else(|| given("EFFORT").filter(known))
+            .or_else(|| (!pinned.is_empty()).then(|| pinned.to_owned())),
     }
 }
 
@@ -132,11 +132,24 @@ pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentIn
                 extra.push(format!("--model={model}"));
             }
         }
+        ReviewAgentKind::Vibe => {
+            if let Some(model) = &settings.model {
+                extra.extend(["--model".to_owned(), model.clone()]);
+            }
+            if let Some(effort) = &settings.effort {
+                extra.extend(["--thinking".to_owned(), effort.clone()]);
+            }
+        }
     }
-    // Claude reads its prompt from standard input; Codex's and Antigravity's
-    // last argument is the prompt (`-`, or `--print=`), and it stays last.
+    // Claude and Mistral Vibe read their prompts from standard input; Codex's
+    // and Antigravity's last argument is the prompt (`-`, or `--print=`), and
+    // it stays last.
     let end = invocation.command.len();
-    let at = if invocation.agent == ReviewAgentKind::Claude { end } else { end.saturating_sub(1) };
+    let at = if matches!(invocation.agent, ReviewAgentKind::Claude | ReviewAgentKind::Vibe) {
+        end
+    } else {
+        end.saturating_sub(1)
+    };
     invocation.command.splice(at..at, extra);
     invocation
 }
@@ -260,6 +273,8 @@ mod tests {
             "TEMPEST_REVIEW_CLAUDE_EFFORT" => Some("loud".to_owned()),
             "TEMPEST_REVIEW_CLAUDE_MODEL" => Some("--dangerous".to_owned()),
             "TEMPEST_REVIEW_ANTIGRAVITY_MODEL" => Some("gemini-4-carbon-high".to_owned()),
+            "TEMPEST_REVIEW_VIBE_MODEL" => Some("devstral-2".to_owned()),
+            "TEMPEST_REVIEW_VIBE_EFFORT" => Some("high".to_owned()),
             _ => None,
         };
         let codex = from(ReviewAgentKind::Codex, Stage::Check, vars);
@@ -277,6 +292,14 @@ mod tests {
         let ran =
             apply(invocation(ReviewAgentKind::Antigravity, &["agy", "--mode", "--print=hi"]), &agy);
         assert_eq!(ran.command, ["agy", "--mode", "--model=gemini-4-carbon-high", "--print=hi"]);
+
+        let vibe = from(ReviewAgentKind::Vibe, Stage::Review, vars);
+        let ran =
+            apply(invocation(ReviewAgentKind::Vibe, &["vibe", "-p", "--output", "text"]), &vibe);
+        assert_eq!(
+            ran.command,
+            ["vibe", "-p", "--output", "text", "--model", "devstral-2", "--thinking", "high"]
+        );
     }
 
     #[test]

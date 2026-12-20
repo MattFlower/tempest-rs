@@ -796,7 +796,7 @@ impl AppCore {
         }
         self.browser_tokens.retain(|_, g| g.terminal_id != terminal_id);
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
+        let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity" | "vibe");
         let agent_label =
             if !tab_label.trim().is_empty() { tab_label } else { default_agent_label(Some(kind)) };
         self.browser_tokens.insert(
@@ -972,7 +972,7 @@ impl AppCore {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_agent_label(Some(&hosted.kind)));
             let is_agent =
-                matches!(hosted.kind.as_str(), "claude" | "codex" | "pi" | "antigravity");
+                matches!(hosted.kind.as_str(), "claude" | "codex" | "pi" | "antigravity" | "vibe");
             return Ok(ResolvedBrowserCaller {
                 worktree: pinned_wt.clone(),
                 machine: None,
@@ -3280,6 +3280,7 @@ fn default_agent_label(kind: Option<&str>) -> String {
         Some("codex") => "Codex".into(),
         Some("pi") => "Pi".into(),
         Some("antigravity") => "Antigravity".into(),
+        Some("vibe") => "Mistral Vibe".into(),
         _ => "Agent".into(),
     }
 }

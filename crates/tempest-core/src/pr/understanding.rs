@@ -208,18 +208,21 @@ lenient_enum! {
         Claude => "claude",
         Codex => "codex",
         Antigravity => "antigravity" | "agy",
+        Vibe => "vibe" | "mistral-vibe" | "mistral_vibe" | "mistralvibe" | "mistral",
     }
     default Claude
 }
 
 impl ReviewAgentKind {
-    pub const ALL: [ReviewAgentKind; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
+    pub const ALL: [ReviewAgentKind; 4] =
+        [Self::Claude, Self::Codex, Self::Antigravity, Self::Vibe];
 
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
+            Self::Vibe => "Mistral Vibe",
         }
     }
 
@@ -228,6 +231,7 @@ impl ReviewAgentKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "agy",
+            Self::Vibe => "vibe",
         }
     }
 
@@ -236,6 +240,7 @@ impl ReviewAgentKind {
             Self::Claude => config.claude_path.as_deref(),
             Self::Codex => config.codex_path.as_deref(),
             Self::Antigravity => config.antigravity_path.as_deref(),
+            Self::Vibe => config.vibe_path.as_deref(),
         }
     }
 
@@ -245,6 +250,7 @@ impl ReviewAgentKind {
             Self::Claude => config.claude_env_var_names.as_ref(),
             Self::Codex => config.codex_env_var_names.as_ref(),
             Self::Antigravity => config.antigravity_env_var_names.as_ref(),
+            Self::Vibe => config.vibe_env_var_names.as_ref(),
         }
     }
 
@@ -1995,6 +2001,13 @@ pub fn agent_invocation(
             command.push(format!("--print={prompt}\n\n{ANTIGRAVITY_SHELL_NOTE}"));
             (command, None)
         }
+        // Mistral Vibe reads its headless prompt from stdin when `-p` has no
+        // inline value, and `--enabled-tools read_file` restricts headless mode
+        // strictly to reading files (disabling bash, edit, and write_file).
+        ReviewAgentKind::Vibe => (
+            owned(&["--enabled-tools", "read_file", "-p", "--output", "text"]),
+            Some(prompt.to_owned()),
+        ),
     };
 
     let env = build_agent_env(agent, config, resolver, secrets);
@@ -2084,6 +2097,25 @@ pub fn guide_agent_invocation(
                 }
             }
             (command, None)
+        }
+        ReviewAgentKind::Vibe => {
+            let args: &[&str] = match mode {
+                GuideRunMode::SingleTurn => &[
+                    "--disabled-tools",
+                    "*",
+                    "--max-turns",
+                    "1",
+                    "--thinking",
+                    "low",
+                    "-p",
+                    "--output",
+                    "text",
+                ],
+                GuideRunMode::ReadOnlyFast => {
+                    &["--enabled-tools", "read_file", "--thinking", "low", "-p", "--output", "text"]
+                }
+            };
+            (owned(args), Some(prompt.to_owned()))
         }
     };
 
@@ -3996,6 +4028,7 @@ diff --git a/src/b.rs b/src/b.rs
         bin.script("claude", "", 0);
         bin.script("codex", "", 0);
         bin.script("agy", "", 0);
+        bin.script("vibe", "", 0);
 
         let claude_single = guide_agent_invocation(
             ReviewAgentKind::Claude,
@@ -4090,6 +4123,46 @@ diff --git a/src/b.rs b/src/b.rs
                 .unwrap()
                 .contains("About your shell: you may run only git")
         );
+
+        let vibe_single = guide_agent_invocation(
+            ReviewAgentKind::Vibe,
+            &bin.config,
+            &bin.resolver,
+            None,
+            "prompt",
+            GuideRunMode::SingleTurn,
+        )
+        .unwrap();
+        assert_eq!(
+            &vibe_single.command[1..],
+            &[
+                "--disabled-tools",
+                "*",
+                "--max-turns",
+                "1",
+                "--thinking",
+                "low",
+                "-p",
+                "--output",
+                "text",
+            ]
+        );
+        assert_eq!(vibe_single.stdin.as_deref(), Some("prompt"));
+
+        let vibe_ro = guide_agent_invocation(
+            ReviewAgentKind::Vibe,
+            &bin.config,
+            &bin.resolver,
+            None,
+            "prompt",
+            GuideRunMode::ReadOnlyFast,
+        )
+        .unwrap();
+        assert_eq!(
+            &vibe_ro.command[1..],
+            &["--enabled-tools", "read_file", "--thinking", "low", "-p", "--output", "text"]
+        );
+        assert_eq!(vibe_ro.stdin.as_deref(), Some("prompt"));
     }
 
     #[test]

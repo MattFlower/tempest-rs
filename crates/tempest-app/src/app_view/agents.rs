@@ -61,6 +61,7 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
         Some("codex") => PaneTabKind::Codex,
         Some("pi") => PaneTabKind::Pi,
         Some("antigravity") => PaneTabKind::Antigravity,
+        Some("vibe") => PaneTabKind::Vibe,
         _ => PaneTabKind::Shell,
     };
     let mut tab = default_worktree_tab(Some(kind));
@@ -179,6 +180,7 @@ fn tab_matches_agent_kind(tab_kind: PaneTabKind, kind: &str) -> bool {
             | (PaneTabKind::Codex, "codex")
             | (PaneTabKind::Pi, "pi")
             | (PaneTabKind::Antigravity, "antigravity")
+            | (PaneTabKind::Vibe, "vibe")
     )
 }
 
@@ -1637,6 +1639,7 @@ impl AppCore {
             PaneTabKind::Codex => "codex",
             PaneTabKind::Pi => "pi",
             PaneTabKind::Antigravity => "antigravity",
+            PaneTabKind::Vibe => "vibe",
             // A file in the user's terminal editor.
             PaneTabKind::Editor => {
                 let path = tab.editor_file_path.as_deref()?;
@@ -1680,6 +1683,25 @@ impl AppCore {
         let launch_override = self.launch_overrides.remove(&launch_key);
         let teleport_session_id =
             launch_override.as_ref().and_then(|o| o.teleport_session_id.clone());
+        let mut mcp_env = BTreeMap::new();
+        if tab_kind == PaneTabKind::Vibe {
+            let worktree =
+                self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path);
+            let repo =
+                worktree.and_then(|wt| self.repos.iter().find(|repo| repo.path == wt.repo_path));
+            mcp_env.extend(tempest_core::agents::terminal_context_env(
+                terminal_id,
+                worktree_path,
+                worktree.map(|wt| (wt.id.as_str(), wt.name.as_str())),
+                repo.map(|repo| repo.id.as_str()),
+                kind,
+            ));
+            mcp_env.insert(
+                "TEMPEST_CONFIG_DIR".to_owned(),
+                self.paths.root().to_string_lossy().into_owned(),
+            );
+            mcp_env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
+        }
         let params = LaunchParams {
             worktree_path: worktree_path.to_owned(),
             terminal_id: Some(terminal_id.to_owned()),
@@ -1698,6 +1720,7 @@ impl AppCore {
             effort: launch_override.as_ref().and_then(|o| o.effort.clone()),
             with_channel: tab_kind == PaneTabKind::Claude
                 && self.pr_monitor.store.is_monitoring(worktree_path),
+            mcp_env,
             ..Default::default()
         };
         let tab_id = tab.id.clone();
@@ -2319,7 +2342,7 @@ impl AppView {
                     let is_agent = |terminal: &HcTerminal| {
                         matches!(
                             terminal.labels.get(LABEL_KIND).map(String::as_str),
-                            Some("claude" | "codex" | "pi" | "antigravity")
+                            Some("claude" | "codex" | "pi" | "antigravity" | "vibe")
                         )
                     };
                     let agents = hosted
@@ -2494,6 +2517,7 @@ fn build_command(
         PaneTabKind::Codex => launcher.codex(params),
         PaneTabKind::Pi => launcher.pi(params),
         PaneTabKind::Antigravity => launcher.antigravity(params),
+        PaneTabKind::Vibe => launcher.vibe(params),
         other => return Err(format!("{other:?} tabs do not run a program.")),
     }
     .map_err(|error| error.to_string())

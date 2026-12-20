@@ -1546,6 +1546,7 @@ fn agent_kind_for_pane(kind: PaneTabKind) -> Option<AgentKind> {
         PaneTabKind::Codex => Some(AgentKind::Codex),
         PaneTabKind::Pi => Some(AgentKind::Pi),
         PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
+        PaneTabKind::Vibe => Some(AgentKind::Vibe),
         _ => None,
     }
 }

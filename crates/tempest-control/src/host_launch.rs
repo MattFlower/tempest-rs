@@ -259,6 +259,7 @@ sys.exit(0)
         "antigravity" => (hosts::REMOTE_AGY_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "pi" => (hosts::REMOTE_FILE_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "codex" => (hosts::REMOTE_CODEX_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
+        "vibe" => (hosts::REMOTE_VIBE_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         _ => return Ok(false),
     };
     let mut argv = vec!["/bin/sh", "-c", script, "_"];
@@ -317,6 +318,73 @@ fn probe_remote_codex_trust(
     Some(trust)
 }
 
+/// Build the remote agent environment and a separate non-secret Tempest context
+/// snapshot (captured before Keychain secrets are inserted) safe to write into
+/// Mistral Vibe's plugin `mcp.json`.
+fn build_host_agent_env(
+    req: &HostAgentLaunchRequest<'_>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    use tempest_core::agents::{
+        GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs,
+        MCP_TOOLS_ENV, terminal_context_env,
+    };
+    use tempest_core::config::McpToolConfig;
+
+    let mut env = terminal_context_env(req.terminal_id, req.worktree_path, None, None, req.kind);
+    env.insert("TEMPEST_WORKTREE_NAME".to_owned(), req.folder_name.to_owned());
+    env.insert("TEMPEST_WORKSPACE_NAME".to_owned(), req.folder_name.to_owned());
+    env.insert(HOST_MACHINE_ENV.to_owned(), req.machine.to_owned());
+    env.insert(HOST_FOLDER_ENV.to_owned(), req.remote_folder.to_owned());
+    let resolved_mcp = McpToolConfig::resolved(req.config.mcp_tools.as_ref());
+    if let Ok(text) = serde_json::to_string(&resolved_mcp) {
+        env.insert(MCP_TOOLS_ENV.to_owned(), text);
+    }
+    if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(req.config)) {
+        env.insert(HOST_AGENT_ARGS_ENV.to_owned(), text);
+    }
+    // Snapshot Tempest's own context variables BEFORE any Keychain secrets are
+    // inserted so a user-configured Keychain secret named `TEMPEST_*` can never
+    // leak into Vibe's `mcp.json` or remote shell arguments.
+    let vibe_mcp_env: BTreeMap<String, String> = env
+        .iter()
+        .filter(|(k, _)| k.starts_with("TEMPEST_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    env.extend([
+        ("TERM".to_owned(), "xterm-256color".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+        ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
+        ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+    ]);
+
+    // Forward Keychain variables ONLY when the user explicitly opted in for this host.
+    if req.forward_keys
+        && let Some(secrets) = req.secrets
+    {
+        let names = match req.kind {
+            "claude" => req.config.claude_env_var_names.as_deref(),
+            "codex" => req.config.codex_env_var_names.as_deref(),
+            "pi" => req.config.pi_env_var_names.as_deref(),
+            "antigravity" => req.config.antigravity_env_var_names.as_deref(),
+            "vibe" => req.config.vibe_env_var_names.as_deref(),
+            _ => None,
+        };
+        if let Some(names) = names {
+            let mut sent = Vec::new();
+            for name in names {
+                if let Ok(Some(value)) = secrets.get(name) {
+                    env.insert(name.clone(), value);
+                    sent.push(name.as_str());
+                }
+            }
+            if !sent.is_empty() {
+                env.insert(GIVEN_ENV_NAMES.to_owned(), sent.join(","));
+            }
+        }
+    }
+    (env, vibe_mcp_env)
+}
+
 /// Prepare a coding agent launch on an SSH host: probe helpers if needed,
 /// inject hooks and MCP config when matching helpers are installed, check
 /// remote session existence for resume, and attach Keychain env vars *only*
@@ -345,11 +413,10 @@ pub fn prepare_host_agent_launch_with(
 ) -> Result<PreparedHostAgent, String> {
     use std::path::Path;
     use tempest_core::agents::{
-        ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV,
-        HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV, PI_EXTENSION,
-        antigravity_args_override_settings, antigravity_hooks_json, claude_session_settings,
-        codex_args_override_hooks, codex_hooks_toml, codex_mcp_server_toml, mcp_servers_json,
-        short_hash, terminal_context_env,
+        ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, PI_EXTENSION, antigravity_args_override_settings,
+        antigravity_hooks_json, claude_session_settings, codex_args_override_hooks,
+        codex_hooks_toml, codex_mcp_server_toml, mcp_servers_json, short_hash, vibe_hooks_toml,
+        vibe_mcp_json, vibe_mcp_wrapper_script, vibe_plugin_json,
     };
     use tempest_core::config::McpToolConfig;
     use tempest_core::host_helpers::{
@@ -362,6 +429,7 @@ pub fn prepare_host_agent_launch_with(
         "codex" => req.config.codex_args.as_deref().unwrap_or(&[]),
         "pi" => req.config.pi_args.as_deref().unwrap_or(&[]),
         "antigravity" => req.config.antigravity_args.as_deref().unwrap_or(&[]),
+        "vibe" => req.config.vibe_args.as_deref().unwrap_or(&[]),
         other => return Err(format!("Unsupported host agent kind: {other}")),
     };
 
@@ -377,49 +445,7 @@ pub fn prepare_host_agent_launch_with(
         },
     };
 
-    let mut env = terminal_context_env(req.terminal_id, req.worktree_path, None, None, req.kind);
-    env.insert("TEMPEST_WORKTREE_NAME".to_owned(), req.folder_name.to_owned());
-    env.insert("TEMPEST_WORKSPACE_NAME".to_owned(), req.folder_name.to_owned());
-    env.insert(HOST_MACHINE_ENV.to_owned(), req.machine.to_owned());
-    env.insert(HOST_FOLDER_ENV.to_owned(), req.remote_folder.to_owned());
-    let resolved_mcp = McpToolConfig::resolved(req.config.mcp_tools.as_ref());
-    if let Ok(text) = serde_json::to_string(&resolved_mcp) {
-        env.insert(MCP_TOOLS_ENV.to_owned(), text);
-    }
-    if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(req.config)) {
-        env.insert(HOST_AGENT_ARGS_ENV.to_owned(), text);
-    }
-    env.extend([
-        ("TERM".to_owned(), "xterm-256color".to_owned()),
-        ("COLORTERM".to_owned(), "truecolor".to_owned()),
-        ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
-        ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
-    ]);
-
-    // Forward Keychain variables ONLY when the user explicitly opted in for this host.
-    if req.forward_keys
-        && let Some(secrets) = req.secrets
-    {
-        let names = match req.kind {
-            "claude" => req.config.claude_env_var_names.as_deref(),
-            "codex" => req.config.codex_env_var_names.as_deref(),
-            "pi" => req.config.pi_env_var_names.as_deref(),
-            "antigravity" => req.config.antigravity_env_var_names.as_deref(),
-            _ => None,
-        };
-        if let Some(names) = names {
-            let mut sent = Vec::new();
-            for name in names {
-                if let Ok(Some(value)) = secrets.get(name) {
-                    env.insert(name.clone(), value);
-                    sent.push(name.as_str());
-                }
-            }
-            if !sent.is_empty() {
-                env.insert(GIVEN_ENV_NAMES.to_owned(), sent.join(","));
-            }
-        }
-    }
+    let (mut env, vibe_mcp_env) = build_host_agent_env(req);
 
     // Preserve exact-session vs generic-continue semantics:
     // - If a specific saved `session_id` was requested, verify it exists on the
@@ -670,6 +696,65 @@ pub fn prepare_host_agent_launch_with(
                             env.insert("TEMPEST_HOOK".to_owned(), hook_bin);
                         }
                     }
+                    "vibe" => {
+                        let manifest = vibe_plugin_json();
+                        let hooks_toml = vibe_hooks_toml(Path::new(&hook_bin));
+                        let (mcp_json, mcp_wrapper) = if mcp_enabled {
+                            // Forward only the pre-Keychain Tempest context snapshot into
+                            // Vibe's plugin `mcp.json` (never Keychain secrets).
+                            (
+                                vibe_mcp_json(&vibe_mcp_env),
+                                vibe_mcp_wrapper_script(
+                                    Path::new(&tempest_bin),
+                                    Some(req.remote_cwd),
+                                ),
+                            )
+                        } else {
+                            (String::new(), String::new())
+                        };
+                        let fingerprint =
+                            format!("{manifest}\0{hooks_toml}\0{mcp_json}\0{mcp_wrapper}");
+                        let dir_name = format!("tempest-{}", &short_hash(&fingerprint)[..12]);
+                        match client.exec_argv(
+                            Some(req.machine),
+                            &[
+                                "/bin/sh",
+                                "-c",
+                                hosts::REMOTE_VIBE_INJECT_SCRIPT,
+                                "_",
+                                &runtime_dir,
+                                &dir_name,
+                                &manifest,
+                                &hooks_toml,
+                                &mcp_json,
+                                &mcp_wrapper,
+                            ],
+                            None,
+                            &BTreeMap::new(),
+                            None,
+                            FS_TIMEOUT,
+                        ) {
+                            Ok(out) if out.succeeded() => {
+                                let add_dir = out.text();
+                                if add_dir.starts_with('/') {
+                                    injection.vibe_add_dir = Some(add_dir);
+                                    hooks_active = true;
+                                    mcp_active = mcp_enabled;
+                                } else {
+                                    hooks_disabled_reason = Some(format!(
+                                        "Unexpected Mistral Vibe plugin directory returned by {}",
+                                        req.machine
+                                    ));
+                                }
+                            }
+                            _ => {
+                                hooks_disabled_reason = Some(format!(
+                                    "Failed to write Mistral Vibe plugin directory on {}",
+                                    req.machine
+                                ));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -715,4 +800,79 @@ pub fn prepare_host_agent_launch_with(
         command: AgentCommand { command, env, hooks_active, hooks_disabled_reason, mcp_active },
         probed_helpers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempest_core::agents::{GIVEN_ENV_NAMES, HOST_FOLDER_ENV, HOST_MACHINE_ENV};
+    use tempest_core::config::AppConfig;
+    use tempest_core::secrets::{SecretError, SecretStore};
+
+    struct MapSecrets(BTreeMap<String, String>);
+
+    impl SecretStore for MapSecrets {
+        fn set(&self, _name: &str, _value: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+
+        fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+            Ok(self.0.get(name).cloned())
+        }
+
+        fn delete(&self, _name: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vibe_host_mcp_env_excludes_tempest_prefixed_keychain_secrets() {
+        let config = AppConfig {
+            vibe_env_var_names: Some(vec![
+                "TEMPEST_SERVICE_TOKEN".to_owned(),
+                "TEMPEST_WORKTREE_NAME".to_owned(),
+                "MISTRAL_API_KEY".to_owned(),
+            ]),
+            ..Default::default()
+        };
+        let secrets = MapSecrets(BTreeMap::from([
+            ("TEMPEST_SERVICE_TOKEN".to_owned(), "top-secret-token".to_owned()),
+            ("TEMPEST_WORKTREE_NAME".to_owned(), "secret-overwrite".to_owned()),
+            ("MISTRAL_API_KEY".to_owned(), "mistral-secret".to_owned()),
+        ]));
+
+        let req = HostAgentLaunchRequest {
+            machine: "box",
+            remote_folder: "/srv/app",
+            remote_cwd: "/srv/app",
+            folder_name: "app",
+            worktree_path: "ssh://box/srv/app",
+            terminal_id: "term-1",
+            kind: "vibe",
+            resume: false,
+            session_id: None,
+            require_exact_session: false,
+            expected_session_sha256: None,
+            prompt: None,
+            config: &config,
+            secrets: Some(&secrets),
+            forward_keys: true,
+            known_helpers: None,
+        };
+
+        let (env, vibe_mcp_env) = build_host_agent_env(&req);
+
+        // Agent process still receives forwarded Keychain secrets.
+        assert_eq!(env.get("TEMPEST_SERVICE_TOKEN").map(String::as_str), Some("top-secret-token"));
+        assert_eq!(env.get("MISTRAL_API_KEY").map(String::as_str), Some("mistral-secret"));
+
+        // Vibe's plugin mcp.json snapshot never contains Keychain secrets or secret overrides.
+        assert!(!vibe_mcp_env.contains_key("TEMPEST_SERVICE_TOKEN"));
+        assert!(!vibe_mcp_env.contains_key("MISTRAL_API_KEY"));
+        assert!(!vibe_mcp_env.contains_key(GIVEN_ENV_NAMES));
+        assert_eq!(vibe_mcp_env.get("TEMPEST_WORKTREE_NAME").map(String::as_str), Some("app"));
+        assert_eq!(vibe_mcp_env.get("TEMPEST_TERMINAL_ID").map(String::as_str), Some("term-1"));
+        assert_eq!(vibe_mcp_env.get(HOST_MACHINE_ENV).map(String::as_str), Some("box"));
+        assert_eq!(vibe_mcp_env.get(HOST_FOLDER_ENV).map(String::as_str), Some("/srv/app"));
+    }
 }

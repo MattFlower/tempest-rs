@@ -83,6 +83,10 @@ impl ActivityCapabilities {
                 ),
                 ..Default::default()
             },
+            AgentKind::Vibe if hooks_active == Some(false) => {
+                none("Mistral Vibe launched without Tempest hooks")
+            }
+            AgentKind::Vibe => all,
         }
     }
 }

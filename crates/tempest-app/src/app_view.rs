@@ -133,10 +133,14 @@ const COVERED_COMMANDS: &[&str] = &[
     "run-script",
     "run-pane.toggle",
     "new-claude",
+    "new-claude-omlx",
     "new-pi",
+    "new-pi-omlx",
     "new-codex",
+    "new-codex-omlx",
     "new-antigravity",
     "new-vibe",
+    "new-vibe-omlx",
     "new-shell",
     "split-pane",
     "focus-next",
@@ -206,10 +210,14 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "notifications.toggle-silence",
     "pr-auto-review.toggle",
     "new-claude",
+    "new-claude-omlx",
     "new-pi",
+    "new-pi-omlx",
     "new-codex",
+    "new-codex-omlx",
     "new-antigravity",
     "new-vibe",
+    "new-vibe-omlx",
     "new-shell",
     "close-tab",
     "tab.move-to-new-window",
@@ -2308,6 +2316,15 @@ impl AppView {
                     let tab = default_worktree_tab(Some(kind));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
+            }
+            "new-claude-omlx" | "new-pi-omlx" | "new-codex-omlx" | "new-vibe-omlx" => {
+                let kind = match command_id {
+                    "new-pi-omlx" => PaneTabKind::Pi,
+                    "new-codex-omlx" => PaneTabKind::Codex,
+                    "new-vibe-omlx" => PaneTabKind::Vibe,
+                    _ => PaneTabKind::Claude,
+                };
+                self.open_tab_of_kind_with_omlx(kind, false, true, false, window, cx);
             }
             "close-tab" => self.close_current_tab(window, cx),
             "tab.move-to-new-window" => {

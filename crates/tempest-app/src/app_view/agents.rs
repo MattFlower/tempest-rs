@@ -50,6 +50,9 @@ pub(super) fn launch_labels(
     if let Some(reason) = &launch.hooks_disabled_reason {
         recorded.insert(labels::HOOKS_REASON.to_owned(), reason.clone());
     }
+    if tab.use_omlx {
+        recorded.insert(labels::OMLX.to_owned(), "1".to_owned());
+    }
     recorded
 }
 
@@ -64,7 +67,13 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
         Some("vibe") => PaneTabKind::Vibe,
         _ => PaneTabKind::Shell,
     };
-    let mut tab = default_worktree_tab(Some(kind));
+    let use_omlx =
+        kind.supports_omlx() && terminal.labels.get(labels::OMLX).map(String::as_str) == Some("1");
+    let mut tab = if use_omlx {
+        tempest_core::pane::default_omlx_tab(kind)
+    } else {
+        default_worktree_tab(Some(kind))
+    };
     if let Some(label) = terminal.labels.get(labels::LABEL).filter(|label| !label.is_empty()) {
         tab.label = label.clone();
     }
@@ -1721,6 +1730,7 @@ impl AppCore {
             with_channel: tab_kind == PaneTabKind::Claude
                 && self.pr_monitor.store.is_monitoring(worktree_path),
             mcp_env,
+            use_omlx: tab.use_omlx,
             ..Default::default()
         };
         let tab_id = tab.id.clone();
@@ -3448,5 +3458,50 @@ mod tests {
             assert_eq!(core.attention.waiting().len(), 1);
             assert!(core.performed_effects.contains(&Effect::Badge("1".into())));
         });
+    }
+
+    #[gpui_kit::test]
+    fn omlx_command_opens_labelled_tab_and_adopts_stray_omlx_terminal(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = app_on_repo(cx);
+        let worktree = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("new-claude-omlx", window, cx);
+        });
+
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&worktree).unwrap();
+            let pane = tree.all_panes()[0];
+            let tab = pane.selected_tab().expect("selected oMLX tab");
+            assert_eq!(tab.kind, PaneTabKind::Claude);
+            assert_eq!(tab.label, "Claude (oMLX)");
+            assert!(tab.use_omlx);
+
+            let cmd = tempest_core::agents::AgentCommand {
+                command: vec!["/bin/sh".into()],
+                hooks_active: true,
+                ..Default::default()
+            };
+            let recorded = super::launch_labels(tab, "claude", &cmd);
+            assert_eq!(recorded.get(labels::OMLX).map(String::as_str), Some("1"));
+            assert_eq!(recorded.get(labels::LABEL).map(String::as_str), Some("Claude (oMLX)"));
+        });
+
+        // Adopting a stray terminal launched with `tempest agent launch codex --omlx`
+        // preserves `use_omlx = true` so restarting Tempest keeps it on oMLX.
+        let mut stray = launched_terminal(
+            "local/t-omlx",
+            "omlx-1",
+            &worktree,
+            "codex",
+            "Codex (oMLX)",
+            false,
+            100,
+        );
+        stray.labels.insert(labels::OMLX.to_owned(), "1".to_owned());
+        let adopted = super::tab_for_stray("omlx-1", &stray);
+        assert_eq!(adopted.kind, PaneTabKind::Codex);
+        assert_eq!(adopted.label, "Codex (oMLX)");
+        assert!(adopted.use_omlx);
     }
 }

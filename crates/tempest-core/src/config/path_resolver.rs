@@ -11,6 +11,8 @@ pub enum ResolveError {
     NotExecutable(String),
     #[error("'{0}' not found in PATH")]
     NotFound(String),
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -69,21 +71,35 @@ pub fn resolved_path() -> &'static str {
     PATH.get_or_init(capture_login_shell_path)
 }
 
+/// Default macOS app bundle location for `omlx-cli`.
+pub const OMLX_APP_CLI_PATH: &str = "/Applications/oMLX.app/Contents/MacOS/omlx-cli";
+
 /// Locates binaries on a search path.
 #[derive(Clone, Debug)]
 pub struct PathResolver {
     search_path: String,
+    /// Fallback absolute paths (such as macOS `.app` bundle CLIs) checked only
+    /// by the default resolver, never by synthetic test search paths.
+    omlx_fallbacks: Vec<PathBuf>,
 }
 
 impl Default for PathResolver {
     fn default() -> Self {
-        Self::with_search_path(resolved_path())
+        let home = home_dir();
+        Self {
+            search_path: resolved_path().to_owned(),
+            omlx_fallbacks: vec![
+                home.join(".omlx/bin/omlx"),
+                PathBuf::from(OMLX_APP_CLI_PATH),
+                home.join("Applications/oMLX.app/Contents/MacOS/omlx-cli"),
+            ],
+        }
     }
 }
 
 impl PathResolver {
     pub fn with_search_path(search_path: impl Into<String>) -> Self {
-        Self { search_path: search_path.into() }
+        Self { search_path: search_path.into(), omlx_fallbacks: Vec::new() }
     }
 
     /// The `PATH` this resolver searches, for handing to child processes.
@@ -107,6 +123,30 @@ impl PathResolver {
             .map(|dir| Path::new(dir).join(binary))
             .find(|candidate| is_executable(candidate))
             .ok_or_else(|| ResolveError::NotFound(binary.to_owned()))
+    }
+
+    /// Find `omlx-cli` (or `omlx`): the configured path if one is given,
+    /// otherwise `omlx-cli` or `omlx` on the search path, otherwise standard
+    /// macOS install locations (`~/.omlx/bin/omlx`, `/Applications/oMLX.app/...`).
+    pub fn resolve_omlx(&self, configured: Option<&str>) -> Result<PathBuf, ResolveError> {
+        if let Some(configured) = configured.map(str::trim).filter(|path| !path.is_empty()) {
+            return if is_executable(Path::new(configured)) {
+                Ok(PathBuf::from(configured))
+            } else {
+                Err(ResolveError::NotExecutable(configured.to_owned()))
+            };
+        }
+        for name in ["omlx-cli", "omlx"] {
+            if let Ok(found) = self.resolve(name, None) {
+                return Ok(found);
+            }
+        }
+        for fallback in &self.omlx_fallbacks {
+            if is_executable(fallback) {
+                return Ok(fallback.clone());
+            }
+        }
+        Err(ResolveError::NotFound("omlx-cli".to_owned()))
     }
 }
 
@@ -184,5 +224,28 @@ mod tests {
             path,
             "/usr/bin:/opt/homebrew/bin:/Users/me/.local/bin:/Users/me/.cargo/bin:/usr/local/bin"
         );
+    }
+
+    #[test]
+    fn resolve_omlx_prefers_configured_then_omlx_cli_then_omlx() {
+        let dir = tempfile::tempdir().unwrap();
+        let omlx = executable(dir.path(), "omlx", 0o755);
+        let resolver = PathResolver::with_search_path(dir.path().to_string_lossy());
+        assert_eq!(resolver.resolve_omlx(None), Ok(omlx));
+
+        let omlx_cli = executable(dir.path(), "omlx-cli", 0o755);
+        assert_eq!(resolver.resolve_omlx(None), Ok(omlx_cli));
+
+        let custom = executable(dir.path(), "custom-omlx", 0o755);
+        let non_exec = executable(dir.path(), "non-exec", 0o644);
+        assert_eq!(resolver.resolve_omlx(custom.to_str()), Ok(custom));
+        assert_eq!(
+            resolver.resolve_omlx(non_exec.to_str()),
+            Err(ResolveError::NotExecutable(non_exec.to_string_lossy().into_owned()))
+        );
+
+        // Synthetic search paths must stay isolated from any host `/Applications/oMLX.app`.
+        let empty = PathResolver::with_search_path("");
+        assert_eq!(empty.resolve_omlx(None), Err(ResolveError::NotFound("omlx-cli".into())));
     }
 }

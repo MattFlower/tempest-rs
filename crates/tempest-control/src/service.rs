@@ -1312,6 +1312,7 @@ impl Control {
             user_typing: None,
             created_at: Some(iso8601(agent.terminal.created_ms)),
             notify_on_complete: agent.label(labels::NOTIFY_ON_COMPLETE).as_deref() != Some("0"),
+            omlx: agent.label(labels::OMLX).as_deref() == Some("1"),
         }
     }
 
@@ -1481,6 +1482,16 @@ impl Control {
                 "--plan-mode is only supported for claude",
             ));
         }
+        if params.omlx && params.agent.is_none() {
+            return Err(ControlError::bad_request("omlx requires agent"));
+        }
+        if params.omlx && params.agent.is_some_and(|agent| !agent.supports_omlx()) {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "--omlx is only supported for claude, codex, pi, and vibe",
+            ));
+        }
         let (repos, all) = self.repos_and_worktrees();
         let context = params
             .caller_worktree
@@ -1492,8 +1503,16 @@ impl Control {
         // Which machine: only a plain new worktree of a Git repository can
         // go to a host, where it is made by that machine's own git.
         let want = crate::placement::parse_want(params.place.as_deref());
+        if params.omlx && matches!(want, Want::Host(_)) {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "oMLX local models are only available on this Mac, not on SSH hosts",
+            ));
+        }
         let plain = from_pr.is_none() && from_issue.is_none();
-        let can_go_to_host = plain && repo.vcs_type == tempest_core::types::VcsType::Git;
+        let can_go_to_host =
+            plain && !params.omlx && repo.vcs_type == tempest_core::types::VcsType::Git;
         if let Want::Host(machine) = &want
             && !can_go_to_host
         {
@@ -1658,6 +1677,7 @@ impl Control {
                 model: params.model,
                 effort: params.effort,
                 plan_mode: params.plan_mode,
+                omlx: params.omlx,
                 label: params.label,
                 focus: params.focus,
                 notify_on_complete: params.notify_on_complete,
@@ -2568,7 +2588,9 @@ impl Control {
             .label
             .map(|label| label.trim().to_owned())
             .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| agent.default_label().to_owned());
+            .unwrap_or_else(|| {
+                if params.omlx { agent.omlx_label() } else { agent.default_label().to_owned() }
+            });
         let parent = sender.as_ref().map(|sender| sender.id.clone());
 
         let mut env =
@@ -2614,6 +2636,7 @@ impl Control {
                 model: params.model,
                 effort: params.effort,
                 mcp_env,
+                use_omlx: params.omlx,
                 ..Default::default()
             },
         )?;
@@ -2642,6 +2665,7 @@ impl Control {
             (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
+            (labels::OMLX, params.omlx.then(|| "1".to_owned())),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -2678,6 +2702,7 @@ impl Control {
             ),
             header_attached: header.is_some(),
             notify_on_complete,
+            omlx: false,
         })
     }
 
@@ -2795,6 +2820,7 @@ impl Control {
             (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
+            (labels::OMLX, params.omlx.then(|| "1".to_owned())),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -2830,6 +2856,7 @@ impl Control {
             ),
             header_attached: header.is_some(),
             notify_on_complete,
+            omlx: false,
         })
     }
 
@@ -2850,7 +2877,21 @@ impl Control {
                 format!("--plan-mode is only supported for claude (not {agent})"),
             ));
         }
+        if params.omlx && !agent.supports_omlx() {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                format!("--omlx is not supported for {agent} (supported: claude, codex, pi, vibe)"),
+            ));
+        }
         if let Some(host) = self.caller.host.clone() {
+            if params.omlx {
+                return Err(ControlError::new(
+                    400,
+                    "unsupported_option",
+                    "oMLX local models are only available on this Mac, not on SSH hosts",
+                ));
+            }
             return self.launch_on_host(host, agent, params);
         }
         if let Some((machine, folder)) = params
@@ -2860,6 +2901,13 @@ impl Control {
             .and_then(hosts::parse_host_path)
             .map(|(machine, folder)| (machine.to_owned(), folder.to_owned()))
         {
+            if params.omlx {
+                return Err(ControlError::new(
+                    400,
+                    "unsupported_option",
+                    "oMLX local models are only available on this Mac, not on SSH hosts",
+                ));
+            }
             return self.launch_on_machine(&machine, &folder, agent, params);
         }
         let (repos, worktrees) = self.repos_and_worktrees();
@@ -2919,7 +2967,9 @@ impl Control {
             .label
             .map(|label| label.trim().to_owned())
             .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| agent.default_label().to_owned());
+            .unwrap_or_else(|| {
+                if params.omlx { agent.omlx_label() } else { agent.default_label().to_owned() }
+            });
         let parent = sender.as_ref().map(|sender| sender.id.clone());
 
         let mut env = terminal_context_env(
@@ -2949,6 +2999,7 @@ impl Control {
                 model: params.model,
                 effort: params.effort,
                 mcp_env,
+                use_omlx: params.omlx,
                 ..Default::default()
             },
         )?;
@@ -2979,6 +3030,7 @@ impl Control {
             (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
+            (labels::OMLX, params.omlx.then(|| "1".to_owned())),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -3015,6 +3067,7 @@ impl Control {
             ),
             header_attached: header.is_some(),
             notify_on_complete,
+            omlx: params.omlx,
         })
     }
 

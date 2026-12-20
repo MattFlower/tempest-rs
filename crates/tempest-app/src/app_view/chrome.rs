@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Hsla, MouseButton, SharedString, Window, div, px};
 use tempest_core::attention::Activity;
 use tempest_core::config::ResolvedNotificationsConfig;
-use tempest_core::pane::default_worktree_tab;
+use tempest_core::pane::{default_omlx_tab, default_worktree_tab};
 use tempest_core::types::PaneTabKind;
 
 use super::{AppView, SidebarMode};
@@ -56,6 +56,14 @@ const NEW_ITEMS: [(&str, PaneTabKind, bool); 13] = [
     ("Chat History", PaneTabKind::HistoryViewer, false),
 ];
 
+/// Coding harnesses that can be launched through `omlx-cli launch <tool>` for local models.
+const OMLX_ITEMS: [(&str, PaneTabKind); 4] = [
+    ("Claude (oMLX)", PaneTabKind::Claude),
+    ("Pi (oMLX)", PaneTabKind::Pi),
+    ("Codex (oMLX)", PaneTabKind::Codex),
+    ("Mistral Vibe (oMLX)", PaneTabKind::Vibe),
+];
+
 impl AppView {
     /// The plus at the end of a pane's tabs: a menu of what can be opened
     /// in that pane, as tempest2 has it (the same list as the toolbar's New).
@@ -67,6 +75,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         let pane_id = pane_id.to_owned();
         let on_cloud = self.selected_cloud().is_some();
+        let on_host = self.selected_host().is_some();
+        let omlx_available = self.core.read(cx).omlx_available && !on_cloud && !on_host;
         div()
             .mx_1()
             .flex_none()
@@ -102,6 +112,26 @@ impl AppView {
                                 ),
                             );
                         }
+                        if omlx_available {
+                            menu = menu.separator().label("oMLX (local models)");
+                            for (label, kind) in OMLX_ITEMS {
+                                let (view, pane_id) = (view.clone(), pane_id.clone());
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .icon(Icon::new(tab_icon(kind)))
+                                        .on_click(move |_, window, cx| {
+                                            let (view, pane_id) = (view.clone(), pane_id.clone());
+                                            window.defer(cx, move |window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.open_tab_in_pane_with_omlx(
+                                                        &pane_id, kind, false, true, window, cx,
+                                                    )
+                                                });
+                                            });
+                                        }),
+                                );
+                            }
+                        }
                         menu
                     }),
             )
@@ -117,10 +147,23 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_in_pane_with_omlx(pane_id, kind, resume, false, window, cx);
+    }
+
+    /// Open a tab of a kind in one pane, optionally launching through oMLX.
+    pub(super) fn open_tab_in_pane_with_omlx(
+        &mut self,
+        pane_id: &str,
+        kind: PaneTabKind,
+        resume: bool,
+        use_omlx: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(path) = self.selected.clone() {
             self.focused_panes.insert(path, pane_id.to_owned());
         }
-        self.open_tab_of_kind(kind, resume, false, window, cx);
+        self.open_tab_of_kind_with_omlx(kind, resume, use_omlx, false, window, cx);
     }
 
     /// Open a tab of a kind, in the pane in front or in a new pane beside it.
@@ -132,10 +175,42 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tab_of_kind_with_omlx(kind, resume, false, split, window, cx);
+    }
+
+    /// Open a tab of a kind, optionally launching through oMLX, in the pane in
+    /// front or in a new pane beside it.
+    pub(super) fn open_tab_of_kind_with_omlx(
+        &mut self,
+        kind: PaneTabKind,
+        resume: bool,
+        use_omlx: bool,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if use_omlx {
+            if self.selected_cloud().is_some() {
+                self.notice.set(
+                    "oMLX local models are not available for a Claude Cloud session.".to_owned(),
+                );
+                cx.notify();
+                return;
+            }
+            if self.selected_host().is_some() {
+                self.notice.set(
+                    "oMLX local models are only available on this Mac, not on SSH hosts."
+                        .to_owned(),
+                );
+                cx.notify();
+                return;
+            }
+        }
         if self.tab_refused_on_cloud(kind, cx) {
             return;
         }
-        let mut tab = default_worktree_tab(Some(kind));
+        let mut tab =
+            if use_omlx { default_omlx_tab(kind) } else { default_worktree_tab(Some(kind)) };
         tab.resume = resume;
         if split {
             return self.split_pane_with(tab, window, cx);
@@ -363,6 +438,7 @@ impl AppView {
         }
 
         // New and Split offer the same things, in a tab or in a pane.
+        let omlx_available = self.core.read(cx).omlx_available;
         let menu_of = |split: bool| {
             let view = view.clone();
             move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
@@ -385,6 +461,26 @@ impl AppView {
                             },
                         ),
                     );
+                }
+                if omlx_available {
+                    menu = menu.separator().label("oMLX (local models)");
+                    for (label, kind) in OMLX_ITEMS {
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label).icon(Icon::new(tab_icon(kind))).on_click(
+                                move |_, window, cx| {
+                                    let view = view.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.open_tab_of_kind_with_omlx(
+                                                kind, false, true, split, window, cx,
+                                            )
+                                        });
+                                    });
+                                },
+                            ),
+                        );
+                    }
                 }
                 if !split {
                     let view = view.clone();

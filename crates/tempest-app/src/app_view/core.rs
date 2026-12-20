@@ -482,6 +482,12 @@ pub(crate) struct AppCore {
     pub(super) file_lists: HashMap<String, Arc<Vec<String>>>,
     pub(super) quitting: bool,
     pub(super) installed_apps: Vec<&'static tempest_core::open_in::App>,
+    /// True when `omlx-cli` (or `omlx`) is found via `config.omlx_path`, `PATH`,
+    /// or the standard macOS app bundle locations.
+    pub(super) omlx_available: bool,
+    /// Generation counter for background oMLX availability probes so an older
+    /// probe cannot overwrite a newer `omlx_path` check.
+    pub(super) omlx_probe_gen: u64,
     pub(super) history: crate::ai_context_view::History,
     pub(super) insights_service:
         Arc<parking_lot::Mutex<tempest_history::insights::service::Service>>,
@@ -899,6 +905,8 @@ impl AppCore {
             file_lists: HashMap::new(),
             quitting: false,
             installed_apps: Vec::new(),
+            omlx_available: false,
+            omlx_probe_gen: 0,
             history,
             insights_service,
             pages_to_show: Vec::new(),
@@ -3031,6 +3039,7 @@ impl AppCore {
             let _ = this.update(cx, |this, _| this.installed_apps = apps);
         })
         .detach();
+        self.refresh_omlx_availability(cx);
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
@@ -4369,6 +4378,31 @@ impl AppCore {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    pub(super) fn refresh_omlx_availability(&mut self, cx: &mut Context<Self>) {
+        self.omlx_probe_gen = self.omlx_probe_gen.wrapping_add(1);
+        let probe_gen = self.omlx_probe_gen;
+        let configured = self.config.omlx_path.clone();
+        let expected_path = configured.clone();
+        cx.spawn(async move |this, cx| {
+            let available = cx
+                .background_executor()
+                .spawn(async move {
+                    PathResolver::default().resolve_omlx(configured.as_deref()).is_ok()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.omlx_probe_gen != probe_gen || this.config.omlx_path != expected_path {
+                    return;
+                }
+                if this.omlx_available != available {
+                    this.omlx_available = available;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn expand_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {

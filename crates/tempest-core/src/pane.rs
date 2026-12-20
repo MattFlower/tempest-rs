@@ -90,6 +90,10 @@ pub struct PaneTab {
     /// Transient: this tab came from `session-state.json` on startup, so an
     /// editor tab prefers its saved view state over a stale `editor_line_number`.
     pub restored_from_session: bool,
+    /// Persisted: launch this agent tab through `omlx-cli launch <tool>` so it
+    /// uses locally hosted oMLX models (kept across restarts so local sessions
+    /// never silently resume against cloud APIs).
+    pub use_omlx: bool,
 }
 
 impl PaneTab {
@@ -119,6 +123,7 @@ impl PaneTab {
             gui_launched_terminal: false,
             session_changes: None,
             restored_from_session: false,
+            use_omlx: false,
         }
     }
 
@@ -470,6 +475,16 @@ pub fn default_worktree_tab(kind: Option<PaneTabKind>) -> PaneTab {
     tab
 }
 
+/// A new agent tab configured to launch through oMLX.
+pub fn default_omlx_tab(kind: PaneTabKind) -> PaneTab {
+    let mut tab = default_worktree_tab(Some(kind));
+    if kind.supports_omlx() {
+        tab.use_omlx = true;
+        tab.label = format!("{} (oMLX)", tab.label);
+    }
+    tab
+}
+
 /// A one-pane tree for a new worktree.
 pub fn default_worktree_pane_tree(kind: Option<PaneTabKind>) -> PaneNode {
     PaneNode::Leaf(Pane::new(Some(default_worktree_tab(kind))))
@@ -538,6 +553,9 @@ pub struct PaneTabState {
     /// closed and never seed trusted browser authority across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui_launched_terminal: Option<bool>,
+    /// Persisted: true when this agent tab launches through oMLX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_omlx: Option<bool>,
     /// Set on load, never saved: the tab's terminal is still running.
     #[serde(default, skip_serializing)]
     pub live: Option<bool>,
@@ -633,6 +651,7 @@ impl PaneNode {
                         scrollback_content: None,
                         unseen_done: tab.unseen_done.then_some(true),
                         gui_launched_terminal: tab.gui_launched_terminal.then_some(true),
+                        use_omlx: tab.use_omlx.then_some(true),
                         live: None,
                     });
                 }
@@ -673,6 +692,7 @@ impl PaneNode {
                         tab.shell_cwd = saved.shell_cwd.clone();
                         tab.scrollback_content = saved.scrollback_content.clone();
                         tab.unseen_done = saved.unseen_done == Some(true);
+                        tab.use_omlx = saved.use_omlx == Some(true) && tab.kind.supports_omlx();
                         tab.restored_from_session = true;
                         if tab.needs_terminal() {
                             let live = saved.live == Some(true) && saved.terminal_id.is_some();
@@ -1019,5 +1039,46 @@ mod tests {
         assert_eq!(default_pane_option(Some(PaneTabKind::PrDashboard)).tab_label, "PR Review");
         let kinds: Vec<_> = DEFAULT_PANE_OPTIONS.iter().map(|o| o.kind).collect();
         assert_eq!(kinds, PaneTabKind::DEFAULT_WORKTREE_KINDS);
+    }
+
+    #[test]
+    fn omlx_tabs_persist_across_session_state_and_reject_unsupported_kinds() {
+        let claude = default_omlx_tab(PaneTabKind::Claude);
+        assert!(claude.use_omlx);
+        assert_eq!(claude.label, "Claude (oMLX)");
+
+        let agy = default_omlx_tab(PaneTabKind::Antigravity);
+        assert!(!agy.use_omlx);
+        assert_eq!(agy.label, "Antigravity");
+
+        let plain = default_worktree_tab(Some(PaneTabKind::Codex));
+        assert!(!plain.use_omlx);
+
+        let tree = PaneNode::Leaf(Pane {
+            id: "p1".into(),
+            selected_tab_id: Some(claude.id.clone()),
+            tabs: vec![claude, plain],
+        });
+        let state = tree.to_state();
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["pane"]["tabs"][0]["useOmlx"], json!(true));
+        assert!(json["pane"]["tabs"][1].get("useOmlx").is_none());
+
+        let loaded: PaneNodeState = serde_json::from_value(json).unwrap();
+        let restored = PaneNode::from_state(&loaded);
+        let tabs = &restored.all_panes()[0].tabs;
+        assert!(tabs[0].use_omlx);
+        assert!(!tabs[1].use_omlx);
+
+        // An unsupported kind with stale `useOmlx: true` on disk is ignored.
+        let invalid: PaneNodeState = serde_json::from_value(json!({
+            "type": "leaf",
+            "pane": {
+                "tabs": [{ "kind": "antigravity", "label": "Antigravity", "useOmlx": true }],
+                "selectedTabIndex": 0
+            }
+        }))
+        .unwrap();
+        assert!(!PaneNode::from_state(&invalid).all_panes()[0].tabs[0].use_omlx);
     }
 }

@@ -1623,6 +1623,58 @@ fn strip_antigravity_permission_args(args: &[String]) -> (Vec<String>, Vec<Strin
     (out, tail.to_vec())
 }
 
+/// Pi flags (other than `--model`/`-m`/`--provider`) that take the next token
+/// as a value, so a value like `--name -migration` or `--name --model` is
+/// preserved verbatim and never mistaken for a model flag.
+fn is_pi_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--name"
+            | "--session"
+            | "--session-dir"
+            | "--thinking"
+            | "-e"
+            | "--extension"
+            | "--system-prompt"
+            | "--append-system-prompt"
+            | "--tools"
+            | "--models"
+            | "--mode"
+            | "--api-key"
+            | "--export"
+            | "--skill"
+            | "--prompt-template"
+            | "--theme"
+            | "--fork"
+    )
+}
+
+/// Remove `--model` / `-m` / `--provider` overrides from Pi extra args (before
+/// `--`) when launching through oMLX so configured cloud defaults cannot
+/// override oMLX's `--model omlx/<model>` flag.
+fn strip_pi_model_args(args: &[String]) -> Vec<String> {
+    let (head, tail) = split_at_double_dash(args);
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = head.iter();
+    while let Some(arg) = iter.next() {
+        if matches!(arg.as_str(), "--model" | "-m" | "--provider") {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--model=") || arg.starts_with("--provider=") || arg.starts_with("-m=") {
+            continue;
+        }
+        out.push(arg.clone());
+        if is_pi_value_flag(arg)
+            && let Some(value) = iter.next()
+        {
+            out.push(value.clone());
+        }
+    }
+    out.extend(tail.iter().cloned());
+    out
+}
+
 /// What every agent launch can take.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchParams {
@@ -1647,6 +1699,9 @@ pub struct LaunchParams {
     /// Non-secret Tempest context variables forwarded to MCP servers that do
     /// not inherit the launching terminal's environment (Mistral Vibe).
     pub mcp_env: BTreeMap<String, String>,
+    /// Launch this harness through `omlx-cli launch <tool>` so it uses locally
+    /// hosted models from oMLX. Supported for Claude, Codex, Pi, and Vibe.
+    pub use_omlx: bool,
 }
 
 /// How to ask Codex for hook trust. Replaceable so tests need no Codex.
@@ -1735,6 +1790,62 @@ impl<'a> AgentLauncher<'a> {
         Ok(self.resolver.resolve(name, configured.as_deref())?.to_string_lossy().into_owned())
     }
 
+    fn omlx_binary(&self) -> Result<String, ResolveError> {
+        if self.use_posix_login_shell {
+            return Err(ResolveError::Unsupported(
+                "oMLX local models are only available on this Mac, not on SSH hosts".to_owned(),
+            ));
+        }
+        Ok(self
+            .resolver
+            .resolve_omlx(self.config.omlx_path.as_deref())?
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    /// Wrap a harness invocation (`tool_args`, excluding the harness binary name)
+    /// inside `omlx-cli launch <tool> [--host ...] [--port ...] [--model ...] [-- <tool_args...>]`.
+    fn wrap_omlx(
+        &self,
+        tool: &str,
+        tool_args: &[String],
+        model: Option<&str>,
+    ) -> Result<Vec<String>, ResolveError> {
+        let omlx = self.omlx_binary()?;
+        let mut parts = vec![omlx, "launch".to_owned(), tool.to_owned()];
+        let configured = self.config.omlx.clone().and_then(|c| c.normalized());
+        if let Some(host) = configured.as_ref().and_then(|c| c.host.as_deref()) {
+            parts.extend(["--host".to_owned(), host.to_owned()]);
+        }
+        if let Some(port) = configured.as_ref().and_then(|c| c.port) {
+            parts.extend(["--port".to_owned(), port.to_string()]);
+        }
+        let explicit_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) if m.starts_with('-') || m.chars().any(char::is_control) => {
+                return Err(ResolveError::Unsupported(format!("Invalid oMLX model name: {m:?}")));
+            }
+            other => other,
+        };
+        if explicit_model.is_none()
+            && let Some(default_model) = configured.as_ref().and_then(|c| c.model.as_deref())
+        {
+            parts.extend(["--model".to_owned(), default_model.to_owned()]);
+        }
+        let extra_omlx = self.config.omlx_args.as_deref().unwrap_or(&[]);
+        let (omlx_head, omlx_tail) = split_at_double_dash(extra_omlx);
+        parts.extend(omlx_head.iter().cloned());
+        if let Some(model) = explicit_model {
+            parts.extend(["--model".to_owned(), model.to_owned()]);
+        }
+        let forwarded_tail = omlx_tail.strip_prefix(&["--".to_owned()]).unwrap_or(&[]);
+        if !forwarded_tail.is_empty() || !tool_args.is_empty() {
+            parts.push("--".to_owned());
+            parts.extend(forwarded_tail.iter().cloned());
+            parts.extend(tool_args.iter().cloned());
+        }
+        Ok(parts)
+    }
+
     /// The values of the named variables, from the Keychain. One that is
     /// missing or unreadable is left out, so a partial setup cannot stop
     /// the agent from starting.
@@ -1763,6 +1874,9 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn claude(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
         let mut parts = vec![self.binary("claude", &self.config.claude_path)?];
         match (&params.session_id, params.resume) {
             // A session that no longer exists would make `--resume` fail;
@@ -1791,6 +1905,18 @@ impl<'a> AgentLauncher<'a> {
             mcp_config.is_some() && include_tempest,
             mcp_config.is_some() && params.with_channel,
         )
+        .map(|mut value| {
+            // oMLX injects `{"useAutoModeDuringPlan":false}` only when the
+            // caller does not pass `--settings`. Preserve that safeguard in
+            // Tempest's merged settings file so local prefill does not time out
+            // Claude's plan classifier.
+            if params.use_omlx
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert("useAutoModeDuringPlan".to_owned(), Value::Bool(false));
+            }
+            value
+        })
         .and_then(|value| write_settings_file(self.paths, &value).ok());
         if let Some(settings) = &settings {
             parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
@@ -1831,7 +1957,9 @@ impl<'a> AgentLauncher<'a> {
             }
             parts.extend(self.config.claude_args.iter().cloned());
         }
-        if let Some(model) = &params.model {
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
         if let Some(effort) = &params.effort {
@@ -1845,8 +1973,13 @@ impl<'a> AgentLauncher<'a> {
         } else {
             Self::push_prompt(&mut parts, "--", &params.prompt);
         }
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("claude", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
         Ok(AgentCommand {
-            command: self.wrap_command(&parts),
+            command: self.wrap_command(&command_parts),
             env: self.secret_env(&self.config.claude_env_var_names),
             hooks_active: self.hook_binary.is_some() && settings.is_some(),
             mcp_active: mcp_config.is_some(),
@@ -1952,6 +2085,9 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn codex(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
         let codex = self.binary("codex", &self.config.codex_path)?;
         let user_args = self.config.codex_args.clone().unwrap_or_default();
         let mut parts = vec![codex.clone()];
@@ -2022,7 +2158,9 @@ impl<'a> AgentLauncher<'a> {
         } else {
             parts.extend(user_args);
         }
-        if let Some(model) = &params.model {
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
         if let Some(effort) = &params.effort {
@@ -2039,8 +2177,13 @@ impl<'a> AgentLauncher<'a> {
         } else {
             Self::push_prompt(&mut parts, "--", &params.prompt);
         }
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("codex", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
         Ok(AgentCommand {
-            command: self.wrap_command(&parts),
+            command: self.wrap_command(&command_parts),
             env: self.secret_env(&self.config.codex_env_var_names),
             hooks_active,
             hooks_disabled_reason,
@@ -2049,6 +2192,12 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn antigravity(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            return Err(ResolveError::Unsupported(
+                "oMLX is not supported for Antigravity (supported harnesses: Claude, Codex, Pi, Mistral Vibe)"
+                    .to_owned(),
+            ));
+        }
         let mut parts = vec![self.binary("agy", &self.config.antigravity_path)?];
         match (&params.session_id, params.resume) {
             (Some(id), _) if antigravity_conversation_exists(id) => {
@@ -2181,6 +2330,9 @@ impl<'a> AgentLauncher<'a> {
     }
 
     pub fn pi(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
         let mut parts = vec![self.binary("pi", &self.config.pi_path)?];
         let mut env = self.secret_env(&self.config.pi_env_var_names);
         // Pi reports which session file it is using through its hook extension,
@@ -2206,18 +2358,33 @@ impl<'a> AgentLauncher<'a> {
             (None, true) => parts.push("--continue".to_owned()),
             (None, false) => {}
         }
-        parts.extend(self.config.pi_args.clone().unwrap_or_default());
-        if let Some(model) = &params.model {
+        let pi_args = self.config.pi_args.clone().unwrap_or_default();
+        if params.use_omlx {
+            parts.extend(strip_pi_model_args(&pi_args));
+        } else {
+            parts.extend(pi_args);
+        }
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
         if let Some(effort) = &params.effort {
             parts.extend(["--thinking".to_owned(), effort.clone()]);
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
-        Ok(AgentCommand { command: self.wrap_command(&parts), env, ..Default::default() })
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("pi", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
+        Ok(AgentCommand { command: self.wrap_command(&command_parts), env, ..Default::default() })
     }
 
     pub fn vibe(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        if params.use_omlx {
+            self.omlx_binary()?;
+        }
         let mut parts = vec![self.binary("vibe", &self.config.vibe_path)?];
         match (&params.session_id, params.resume) {
             (Some(id), _) if vibe_session_exists(id) => {
@@ -2318,7 +2485,9 @@ impl<'a> AgentLauncher<'a> {
             parts.extend(head.iter().cloned());
             tail.to_vec()
         };
-        if let Some(model) = &params.model {
+        if !params.use_omlx
+            && let Some(model) = &params.model
+        {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
         if let Some(effort) = &params.effort {
@@ -2332,8 +2501,13 @@ impl<'a> AgentLauncher<'a> {
         } else {
             Self::push_prompt(&mut parts, "--", &params.prompt);
         }
+        let command_parts = if params.use_omlx {
+            self.wrap_omlx("vibe", &parts[1..], params.model.as_deref())?
+        } else {
+            parts
+        };
         Ok(AgentCommand {
-            command: self.wrap_command(&parts),
+            command: self.wrap_command(&command_parts),
             env: self.secret_env(&self.config.vibe_env_var_names),
             hooks_active,
             hooks_disabled_reason,
@@ -3892,5 +4066,241 @@ mod tests {
 
         assert!(live.is_dir(), "live tempest-* plugin directories must never be deleted");
         assert!(!staging.exists(), "abandoned .staging-* directories should be pruned");
+    }
+
+    fn install_fake_omlx(fixture: &Fixture) -> PathBuf {
+        let bin = fixture.dir.path().join("bin").join("omlx-cli");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn omlx_wraps_claude_codex_pi_and_vibe_with_hooks_mcp_and_model() {
+        let mut fixture = Fixture::new();
+        let omlx = install_fake_omlx(&fixture);
+        let omlx_str = omlx.to_string_lossy().into_owned();
+        fixture.config.omlx = Some(crate::config::OmlxConfig {
+            host: Some("127.0.0.1".into()),
+            port: Some(8123),
+            model: Some("default-local".into()),
+        });
+        fixture.config.omlx_args = Some(vec!["--cross-session".into()]);
+
+        let trust: CodexHookTrust =
+            CODEX_HOOK_EVENTS.iter().map(|(k, _, _)| (k.to_string(), "hash".to_owned())).collect();
+        let probe = |_: &Path, _: &str, _: &str| Some(trust.clone());
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            codex_trust: Some(&probe),
+            ..fixture.launcher()
+        };
+
+        // Claude: passes host/port/omlx_args/model to omlx-cli, forwards hooks &
+        // MCP after `--`, merges `useAutoModeDuringPlan: false` into `--settings`,
+        // and does not duplicate `--model` after `--`.
+        let claude = launcher
+            .claude(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                plan_mode: true,
+                model: Some("qwen3.5".into()),
+                effort: Some("high".into()),
+                prompt: Some("fix bug".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(claude.hooks_active && claude.mcp_active);
+        let line = shell_line(&claude);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'claude' '--host' '127.0.0.1' '--port' '8123' '--cross-session' '--model' 'qwen3.5' '--' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "model must not be duplicated: {line}");
+        assert!(after_sep.contains("'--mcp-config'"), "{line}");
+        assert!(after_sep.contains("'--permission-mode' 'plan'"), "{line}");
+        assert!(after_sep.contains("'--effort' 'high'"), "{line}");
+        assert!(after_sep.ends_with("'--' 'fix bug'"), "{line}");
+        let settings_path = value_after(after_sep, "--settings");
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(settings["useAutoModeDuringPlan"], json!(false));
+        assert!(settings.get("hooks").is_some());
+
+        // Codex: keeps resume, hooks, MCP, and effort after `--`, and passes default
+        // model to omlx-cli when `params.model` is omitted.
+        let codex = launcher
+            .codex(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                resume: true,
+                session_id: Some("sess-1".into()),
+                effort: Some("medium".into()),
+                prompt: Some("review".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(codex.hooks_active && codex.mcp_active);
+        let line = shell_line(&codex);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'codex' '--host' '127.0.0.1' '--port' '8123' '--model' 'default-local' '--cross-session' '--' 'resume' 'sess-1' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "{line}");
+        assert!(after_sep.contains("mcp_servers.tempest="), "{line}");
+        assert!(after_sep.contains("hooks="), "{line}");
+        assert!(after_sep.ends_with("'--' 'review'"), "{line}");
+
+        // Pi: passes `--model` to omlx-cli (never duplicated to `pi`) and keeps `-e` & TEMPEST_HOOK.
+        let pi = launcher
+            .pi(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                resume: true,
+                model: Some("gemma3".into()),
+                effort: Some("low".into()),
+                prompt: Some("hello".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pi.env.get("TEMPEST_HOOK").map(String::as_str), Some(HOOK));
+        let line = shell_line(&pi);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'pi' '--host' '127.0.0.1' '--port' '8123' '--cross-session' '--model' 'gemma3' '--' '-e' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "{line}");
+        assert!(after_sep.contains("'--continue'"), "{line}");
+        assert!(after_sep.contains("'--thinking' 'low'"), "{line}");
+        assert!(after_sep.ends_with("'--' 'hello'"), "{line}");
+
+        // Mistral Vibe: passes `--model` to omlx-cli (so oMLX sets VIBE_ACTIVE_MODEL)
+        // and forwards plugin `--add-dir` and `--trust` after `--`.
+        let vibe = launcher
+            .vibe(&LaunchParams {
+                worktree_path: "/ws/app".into(),
+                model: Some("devstral-local".into()),
+                effort: Some("high".into()),
+                prompt: Some("ship it".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(vibe.hooks_active && vibe.mcp_active);
+        let line = shell_line(&vibe);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{omlx_str}' 'launch' 'vibe' '--host' '127.0.0.1' '--port' '8123' '--cross-session' '--model' 'devstral-local' '--' '--add-dir' "
+            )),
+            "{line}"
+        );
+        let after_sep = line.split_once(" '--' ").unwrap().1;
+        assert!(!after_sep.contains("'--model'"), "{line}");
+        assert!(after_sep.contains("'--trust'"), "{line}");
+        assert!(after_sep.contains("'--thinking' 'high'"), "{line}");
+        assert!(after_sep.ends_with("'--' 'ship it'"), "{line}");
+    }
+
+    #[test]
+    fn omlx_without_model_or_extra_args_leaves_interactive_selection_to_omlx() {
+        let mut fixture = Fixture::new();
+        let omlx = install_fake_omlx(&fixture);
+        fixture.config.claude_args = Vec::new();
+        let cmd = fixture
+            .launcher()
+            .claude(&LaunchParams { use_omlx: true, ..Default::default() })
+            .unwrap();
+        assert_eq!(
+            shell_line(&cmd),
+            format!("exec '{}' 'launch' 'claude'", omlx.to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn omlx_rejects_antigravity_ssh_hosts_and_missing_binary() {
+        let fixture = Fixture::new();
+        // Missing omlx-cli fails fast before launching.
+        assert_eq!(
+            fixture.launcher().claude(&LaunchParams { use_omlx: true, ..Default::default() }),
+            Err(ResolveError::NotFound("omlx-cli".into()))
+        );
+
+        let _omlx = install_fake_omlx(&fixture);
+        // Antigravity is not supported by omlx-cli.
+        assert!(matches!(
+            fixture.launcher().antigravity(&LaunchParams { use_omlx: true, ..Default::default() }),
+            Err(ResolveError::Unsupported(_))
+        ));
+
+        // SSH host launches must refuse oMLX rather than falling back to cloud.
+        let host_launcher = AgentLauncher { use_posix_login_shell: true, ..fixture.launcher() };
+        assert!(matches!(
+            host_launcher.claude(&LaunchParams { use_omlx: true, ..Default::default() }),
+            Err(ResolveError::Unsupported(_))
+        ));
+
+        // Per-launch model values with control chars or leading `-` are rejected.
+        assert!(matches!(
+            fixture.launcher().claude(&LaunchParams {
+                use_omlx: true,
+                model: Some("qwen\ncoder".into()),
+                ..Default::default()
+            }),
+            Err(ResolveError::Unsupported(_))
+        ));
+        assert!(matches!(
+            fixture.launcher().claude(&LaunchParams {
+                use_omlx: true,
+                model: Some("-bad".into()),
+                ..Default::default()
+            }),
+            Err(ResolveError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn omlx_pi_strips_configured_model_and_provider_flags_from_pi_args() {
+        let mut fixture = Fixture::new();
+        let _omlx = install_fake_omlx(&fixture);
+        fixture.config.pi_args = Some(vec![
+            "--model".into(),
+            "anthropic/claude-sonnet-4-5".into(),
+            "--provider=anthropic".into(),
+            "-m".into(),
+            "other".into(),
+            "--name".into(),
+            "-migration".into(),
+            "--verbose".into(),
+        ]);
+
+        let omlx_cmd = fixture
+            .launcher()
+            .pi(&LaunchParams {
+                model: Some("local-model".into()),
+                use_omlx: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let omlx_line = shell_line(&omlx_cmd);
+        let after_sep = omlx_line.split_once(" '--' ").unwrap().1;
+        assert!(after_sep.contains("'--name' '-migration' '--verbose'"), "{omlx_line}");
+        assert!(!after_sep.contains("anthropic"), "{omlx_line}");
+        assert!(!after_sep.contains("'--model'"), "{omlx_line}");
+        assert!(!after_sep.contains("'-m'"), "{omlx_line}");
+        assert!(!after_sep.contains("--provider"), "{omlx_line}");
+
+        // Normal Pi launches still keep `piArgs` untouched.
+        let normal_cmd = fixture.launcher().pi(&LaunchParams::default()).unwrap();
+        assert!(shell_line(&normal_cmd).contains("'anthropic/claude-sonnet-4-5'"));
     }
 }

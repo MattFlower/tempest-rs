@@ -208,6 +208,39 @@ pub enum BrowserOriginPolicy {
     Any,
 }
 
+/// Settings for launching coding agents through oMLX (`omlx` in `config.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmlxConfig {
+    /// Optional oMLX server host (passed as `--host`). Unset uses oMLX's settings (`127.0.0.1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Optional oMLX server port (passed as `--port`). Unset uses oMLX's settings (`8000`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Optional default model (passed as `--model` when no per-launch model is given).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl OmlxConfig {
+    pub fn normalized(self) -> Option<Self> {
+        let host = self.host.map(|h| h.trim().to_owned()).filter(|h| {
+            !h.is_empty()
+                && !h.starts_with('-')
+                && !h.chars().any(|c| c.is_whitespace() || c.is_control())
+        });
+        let port = self.port.filter(|p| *p > 0);
+        let model = self
+            .model
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty() && !m.starts_with('-') && !m.chars().any(char::is_control));
+        let cleaned = Self { host, port, model };
+        (cleaned.host.is_some() || cleaned.port.is_some() || cleaned.model.is_some())
+            .then_some(cleaned)
+    }
+}
+
 /// Settings for agent-driven browser panes (`browserAutomation` in `config.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -747,6 +780,9 @@ pub struct AppConfig {
     /// Path to the Mistral Vibe CLI (`vibe`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vibe_path: Option<String>,
+    /// Path to `omlx-cli` (or `omlx`). Left empty, Tempest checks `PATH` and `/Applications/oMLX.app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omlx_path: Option<String>,
     pub claude_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_args: Option<Vec<String>>,
@@ -756,6 +792,12 @@ pub struct AppConfig {
     pub antigravity_args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vibe_args: Option<Vec<String>>,
+    /// Extra arguments passed to `omlx-cli launch <tool>` before `--`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omlx_args: Option<Vec<String>>,
+    /// Optional server host, port, and default model for oMLX launches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omlx: Option<OmlxConfig>,
     /// Names of environment variables passed to each agent at launch. The
     /// values live in the Keychain.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -880,11 +922,14 @@ impl Default for AppConfig {
             codex_path: None,
             antigravity_path: None,
             vibe_path: None,
+            omlx_path: None,
             claude_args: vec!["--dangerously-skip-permissions".to_owned()],
             pi_args: None,
             codex_args: None,
             antigravity_args: None,
             vibe_args: None,
+            omlx_args: None,
+            omlx: None,
             claude_env_var_names: None,
             pi_env_var_names: None,
             codex_env_var_names: None,
@@ -947,11 +992,14 @@ const KNOWN_KEYS: &[&str] = &[
     "codexPath",
     "antigravityPath",
     "vibePath",
+    "omlxPath",
     "claudeArgs",
     "piArgs",
     "codexArgs",
     "antigravityArgs",
     "vibeArgs",
+    "omlxArgs",
+    "omlx",
     "claudeEnvVarNames",
     "piEnvVarNames",
     "codexEnvVarNames",
@@ -1028,6 +1076,11 @@ fn normalize_mcp_tools(raw: &Map<String, Value>) -> Option<McpToolConfig> {
         browser_control: boolean(raw, "browserControl"),
         browser_eval: boolean(raw, "browserEval"),
     })
+}
+
+fn normalize_omlx(raw: &Map<String, Value>) -> Option<OmlxConfig> {
+    let port = raw.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+    OmlxConfig { host: string(raw, "host"), port, model: string(raw, "model") }.normalized()
 }
 
 fn normalize_browser_automation(raw: &Map<String, Value>) -> Option<BrowserAutomationConfig> {
@@ -1190,10 +1243,13 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.codex_path = string(raw, "codexPath");
     config.antigravity_path = string(raw, "antigravityPath");
     config.vibe_path = string(raw, "vibePath");
+    config.omlx_path = string(raw, "omlxPath");
     config.pi_args = string_array(raw, "piArgs");
     config.codex_args = string_array(raw, "codexArgs");
     config.antigravity_args = string_array(raw, "antigravityArgs");
     config.vibe_args = string_array(raw, "vibeArgs");
+    config.omlx_args = string_array(raw, "omlxArgs");
+    config.omlx = section(raw, "omlx").and_then(normalize_omlx);
     config.claude_env_var_names = string_array(raw, "claudeEnvVarNames");
     config.pi_env_var_names = string_array(raw, "piEnvVarNames");
     config.codex_env_var_names = string_array(raw, "codexEnvVarNames");
@@ -1924,5 +1980,63 @@ mod tests {
             AppConfig::load(&paths).linear_auto_pickup_instructions.as_deref(),
             Some("Run tempest review before committing.")
         );
+    }
+
+    #[test]
+    fn omlx_settings_round_trip_and_drop_invalid_values() {
+        assert_eq!(normalize_config(&json!({})).omlx, None);
+        assert_eq!(
+            normalize_config(&json!({
+                "omlx": { "host": "   ", "port": 0, "model": "-flag" }
+            }))
+            .omlx,
+            None
+        );
+        assert_eq!(
+            normalize_config(&json!({
+                "omlx": { "host": "bad host", "port": 70000, "model": "qwen3.5" }
+            }))
+            .omlx,
+            Some(OmlxConfig { host: None, port: None, model: Some("qwen3.5".into()) })
+        );
+        assert_eq!(
+            normalize_config(&json!({
+                "omlx": { "host": "local\u{0000}host" }
+            }))
+            .omlx,
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let config = AppConfig {
+            omlx_path: Some("/Applications/oMLX.app/Contents/MacOS/omlx-cli".into()),
+            omlx_args: Some(vec!["--cross-session".into()]),
+            omlx: Some(OmlxConfig {
+                host: Some("127.0.0.1".into()),
+                port: Some(8080),
+                model: Some("mlx-community/Qwen3-Coder".into()),
+            }),
+            ..AppConfig::default()
+        };
+        config.save(&paths).unwrap();
+        let on_disk = read_json(&paths.config_file()).unwrap();
+        assert_eq!(on_disk["omlxPath"], "/Applications/oMLX.app/Contents/MacOS/omlx-cli");
+        assert_eq!(on_disk["omlxArgs"], json!(["--cross-session"]));
+        assert_eq!(
+            on_disk["omlx"],
+            json!({
+                "host": "127.0.0.1",
+                "port": 8080,
+                "model": "mlx-community/Qwen3-Coder",
+            })
+        );
+        let reloaded = AppConfig::load(&paths);
+        assert_eq!(reloaded.omlx_path, config.omlx_path);
+        assert_eq!(reloaded.omlx_args, config.omlx_args);
+        assert_eq!(reloaded.omlx, config.omlx);
+        assert!(!reloaded.unknown.contains_key("omlx"));
+        assert!(!reloaded.unknown.contains_key("omlxPath"));
+        assert!(!reloaded.unknown.contains_key("omlxArgs"));
     }
 }

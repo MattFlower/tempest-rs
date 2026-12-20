@@ -134,7 +134,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 13] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 9] = [
+const LOCAL_ONLY: [&str; 13] = [
     "change-review.run",
     "change-review.show-last",
     "session-panel.toggle",
@@ -145,6 +145,10 @@ const LOCAL_ONLY: [&str; 9] = [
     "open-workspace-claude-settings",
     "fan-out.start",
     "worktree.move-to-host",
+    "new-claude-omlx",
+    "new-pi-omlx",
+    "new-codex-omlx",
+    "new-vibe-omlx",
 ];
 
 fn state_color(machine: Option<&Machine>) -> Hsla {

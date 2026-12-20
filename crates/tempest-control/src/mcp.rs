@@ -168,6 +168,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "model": text("Optional model name passed to the launched agent CLI."),
                 "effort": text("Optional reasoning/thinking effort level for the launched agent."),
                 "plan_mode": flag("Launch Claude in plan mode (claude only)."),
+                "omlx": flag("Launch the agent through oMLX to use locally hosted models (claude, codex, pi, or vibe only; local Mac only)."),
                 "label": text("Optional tab label for the launched agent."),
                 "focus": flag("When true, switch Tempest's UI focus to the new worktree/tab. Defaults to false (background)."),
                 "notify_on_complete": flag("When false, suppress turn-completion notifications (and Dock/Attention badge counts on completion) for the launched agent — useful for delegated helper sessions such as code reviews whose results you handle yourself. Defaults to true; permission prompts that need user input still notify."),
@@ -198,6 +199,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "model": text("Optional model flag passed to the agent CLI."),
                 "effort": text("Optional reasoning/thinking effort level."),
                 "plan_mode": flag("Start Claude in plan mode (claude only)."),
+                "omlx": flag("Launch the agent through oMLX to use locally hosted models (claude, codex, pi, or vibe only; local Mac only)."),
                 "label": text("Optional tab label."),
                 "focus": flag("When true, focus the newly opened tab. Defaults to false (background tab)."),
                 "notify_on_complete": flag("When false, suppress turn-completion notifications (and Dock/Attention badge counts on completion) for this agent — useful for delegated helper sessions such as code reviews whose results you handle yourself. Defaults to true; permission prompts that need user input still notify."),
@@ -898,6 +900,7 @@ fn call_tool(
                 model: args.text("model")?,
                 effort: args.text("effort")?,
                 plan_mode: args.flag("plan_mode")?,
+                omlx: args.flag("omlx")?,
                 label: args.text("label")?,
                 focus: args.flag("focus")?,
                 notify_on_complete: args.opt_flag("notify_on_complete")?,
@@ -928,6 +931,7 @@ fn call_tool(
                 model: args.text("model")?,
                 effort: args.text("effort")?,
                 plan_mode: args.flag("plan_mode")?,
+                omlx: args.flag("omlx")?,
                 label: args.text("label")?,
                 focus: args.flag("focus")?,
                 notify_on_complete: args.opt_flag("notify_on_complete")?,
@@ -1728,11 +1732,13 @@ mod tests {
         let new = listed.iter().find(|tool| tool["name"] == "create_worktree").unwrap();
         let launch = listed.iter().find(|tool| tool["name"] == "launch_agent").unwrap();
         assert_eq!(launch["inputSchema"]["properties"]["notify_on_complete"]["type"], "boolean");
+        assert_eq!(launch["inputSchema"]["properties"]["omlx"]["type"], "boolean");
         for tool in [new, old] {
             let props = tool["inputSchema"]["properties"].as_object().unwrap();
             assert!(props.contains_key("from_pr"));
             assert!(props.contains_key("from_issue"));
             assert_eq!(props["notify_on_complete"]["type"], "boolean");
+            assert_eq!(props["omlx"]["type"], "boolean");
             assert_eq!(tool["inputSchema"]["required"], json!([]));
         }
     }

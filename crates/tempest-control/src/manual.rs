@@ -8,13 +8,13 @@ Usage:
   tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
       [--title <text>] [--from-pr <n|owner/repo#n|url>] [--from-issue <n|owner/repo#n|url|TEM-9>]
       [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity|vibe>] [--prompt <text>] [--prompt-file <path|->]
-      [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
+      [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
   tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]
 
   tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt]
       [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>]
-      [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
+      [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
   tempest agent list [--worktree <id|name|path>] [--all] [--json]
   tempest agent send <id> [message] [--from <id>] [--no-header] [--raw] [--now] [--no-enter] [--stdin] [--json]
@@ -139,24 +139,26 @@ targets your current worktree and attaches your agent ID automatically.
 ### Repositories & Worktrees
 - `tempest repo list [--json]`
 - `tempest worktree list [--repo <id|name>] [--json]`
-- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity|vibe>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--no-notify] [--json]`
+- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity|vibe>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--focus] [--no-notify] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
   - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
   - `--from-issue` creates a branch named from a GitHub issue or a Linear issue (`TEM-9` or its URL; connect Linear first in the app's Settings → Linear, or set `LINEAR_API_KEY`), links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
   - `--place` says which machine it is made on. `auto` (the default) is this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; `here` is always this Mac; a host's name is that host. A worktree on a host has an `ssh://host/path` path and its agent runs there; it starts from the remote's default branch, so unpushed commits are not in it.
   - `--plan-mode` is Claude-only.
+  - `--omlx` launches the agent through `omlx-cli launch` to use locally hosted oMLX models (supported for `claude`, `codex`, `pi`, and `vibe` on this Mac).
 - `tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]`
   - Gives a worktree (yours by default) a short descriptive title, shown in the sidebar in place of its name. Nothing else about it changes.
   - Give your worktree one once you know what the work is. From an agent's tab, a title the user chose themselves is kept.
 
 ### Agents
-- `tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--no-notify] [--json]`
+- `tempest agent launch <claude|codex|pi|antigravity|vibe> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--omlx] [--label <name>] [--from <id>] [--no-header] [--focus] [--no-notify] [--json]`
   - Launches the agent in a new tab using Tempest's normal per-invocation hooks and keychain env vars.
   - Runs in a background tab without stealing UI focus unless `--focus` is set.
   - Pass `--no-notify` to suppress turn-completion notifications (and Dock/Attention badge counts on completion) — useful for delegated helper sessions such as code reviews whose results you handle yourself. Permission prompts that need user input still notify.
   - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`, Mistral Vibe `--model/--thinking`).
   - `--plan-mode` is Claude-only.
+  - `--omlx` launches the agent through `omlx-cli launch` to use locally hosted oMLX models (supported for `claude`, `codex`, `pi`, and `vibe` on this Mac); `--model` is forwarded to `omlx-cli`.
 - `tempest agent list [--worktree <id|name|path>] [--all] [--json]`
   - Lists agent tabs with live `running`, `activityState`, `activityCapabilities`, `parentAgentId`, and `lastSenderAgentId`.
 - `tempest agent send <id> [message] [--from <id>] [--no-header] [--raw] [--now] [--no-enter] [--stdin] [--json]`

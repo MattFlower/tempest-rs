@@ -47,12 +47,38 @@ need() {
 vm_ssh() {
   local ip="$1"
   shift
-  sshpass -p "$VM_PASS" ssh \
+  local tmpdir="${TMPDIR:-/tmp}"
+  tmpdir="${tmpdir%/}"
+  local askpass
+  askpass="$(mktemp "${tmpdir}/tart-runner-askpass.XXXXXX")" || return 1
+  if ! {
+    cat >"$askpass" <<'EOF' && chmod 700 "$askpass"
+#!/bin/sh
+case "${1:-}" in
+  Password:*|*" Password:"*|*"'s password:"*) printf '%s\n' "$TEMPEST_TART_VM_PASS" ;;
+  *) exit 1 ;;
+esac
+EOF
+  }; then
+    rm -f "$askpass"
+    return 1
+  fi
+  local status=0
+  TEMPEST_TART_VM_PASS="$VM_PASS" \
+  SSH_ASKPASS="$askpass" \
+  SSH_ASKPASS_REQUIRE=force \
+    ssh \
+    -F /dev/null \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
+    -o PubkeyAuthentication=no \
+    -o IdentitiesOnly=yes \
+    -o PreferredAuthentications=keyboard-interactive,password \
     -o LogLevel=ERROR \
     -o ConnectTimeout=5 \
-    "${VM_USER}@${ip}" "$@"
+    "${VM_USER}@${ip}" "$@" || status=$?
+  rm -f "$askpass"
+  return "$status"
 }
 
 wait_for_vm_ssh() {
@@ -147,7 +173,6 @@ EOF
 
 init_base() {
   need tart
-  need sshpass
   need curl
   need jq
 
@@ -166,7 +191,6 @@ init_base() {
 
 provision_base() {
   need tart
-  need sshpass
   need curl
   need jq
 
@@ -318,7 +342,6 @@ EOF
 
 run_loop() {
   need tart
-  need sshpass
   need gh
   need jq
 

@@ -71,7 +71,7 @@ below in **Repository → Settings → Secrets and variables → Actions**:
 
 ```sh
 brew trust openai/tools
-brew install openai/tools/tart hudochenkov/sshpass/sshpass gh jq
+brew install openai/tools/tart gh jq
 gh auth login   # needs repo admin scope to mint short-lived runner registration tokens
 ```
 

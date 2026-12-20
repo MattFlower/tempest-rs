@@ -167,27 +167,29 @@ fn validate_outcome(
     if record.case_id.trim().is_empty() {
         return Err(format!("repair outcome #{idx}: caseId must not be empty"));
     }
+    let safe_case_id = record.case_id.escape_debug().to_string();
     if record.repeat == 0 {
-        return Err(format!("repair outcome #{idx} ({}): repeat must be >= 1", record.case_id));
+        return Err(format!("repair outcome #{idx} ({safe_case_id}): repeat must be >= 1"));
     }
     if record.evidence_kind != RepairEvidenceKind::Executable {
         return Err(format!(
-            "repair outcome #{idx} ({} #{} defect {}): model_approval outcomes cannot be linked as executable repair verification",
-            record.case_id, record.repeat, record.defect_index
+            "repair outcome #{idx} ({safe_case_id} #{} defect {}): model_approval outcomes cannot be linked as executable repair verification",
+            record.repeat, record.defect_index
         ));
     }
     if let Some(attempt_id) = &record.attempt_id {
         if attempt_id.trim().is_empty() {
             return Err(format!(
-                "repair outcome #{idx} ({} #{}): attemptId must not be empty when set",
-                record.case_id, record.repeat
+                "repair outcome #{idx} ({safe_case_id} #{}): attemptId must not be empty when set",
+                record.repeat
             ));
         }
         let key = (record.case_id.clone(), record.repeat, record.defect_index, attempt_id.clone());
         if !seen_attempts.insert(key) {
+            let safe_attempt_id = attempt_id.escape_debug().to_string();
             return Err(format!(
-                "repair outcome #{idx}: duplicate attemptId '{attempt_id}' for {} #{} defect {}",
-                record.case_id, record.repeat, record.defect_index
+                "repair outcome #{idx}: duplicate attemptId '{safe_attempt_id}' for {safe_case_id} #{} defect {}",
+                record.repeat, record.defect_index
             ));
         }
     }
@@ -195,8 +197,8 @@ fn validate_outcome(
         && passed > total
     {
         return Err(format!(
-            "repair outcome #{idx} ({} #{}): pathsPassed ({passed}) exceeds pathsTotal ({total})",
-            record.case_id, record.repeat
+            "repair outcome #{idx} ({safe_case_id} #{}): pathsPassed ({passed}) exceeds pathsTotal ({total})",
+            record.repeat
         ));
     }
     let (effective_passed, effective_total) = if !record.path_outcomes.is_empty() {
@@ -206,16 +208,16 @@ fn validate_outcome(
             && declared_total != total
         {
             return Err(format!(
-                "repair outcome #{idx} ({} #{}): pathsTotal ({declared_total}) does not match pathOutcomes length ({total})",
-                record.case_id, record.repeat
+                "repair outcome #{idx} ({safe_case_id} #{}): pathsTotal ({declared_total}) does not match pathOutcomes length ({total})",
+                record.repeat
             ));
         }
         if let Some(declared_passed) = record.paths_passed
             && declared_passed != passed
         {
             return Err(format!(
-                "repair outcome #{idx} ({} #{}): pathsPassed ({declared_passed}) does not match passing pathOutcomes ({passed})",
-                record.case_id, record.repeat
+                "repair outcome #{idx} ({safe_case_id} #{}): pathsPassed ({declared_passed}) does not match passing pathOutcomes ({passed})",
+                record.repeat
             ));
         }
         (Some(passed), Some(total))
@@ -226,38 +228,38 @@ fn validate_outcome(
         RepairStatus::Partial => {
             if effective_total == Some(0) {
                 return Err(format!(
-                    "repair outcome #{idx} ({} #{}): partial repair cannot have pathsTotal 0",
-                    record.case_id, record.repeat
+                    "repair outcome #{idx} ({safe_case_id} #{}): partial repair cannot have pathsTotal 0",
+                    record.repeat
                 ));
             }
             if effective_passed == Some(0) {
                 return Err(format!(
-                    "repair outcome #{idx} ({} #{}): partial repair must have pathsPassed > 0 (use 'failed' when 0 paths passed)",
-                    record.case_id, record.repeat
+                    "repair outcome #{idx} ({safe_case_id} #{}): partial repair must have pathsPassed > 0 (use 'failed' when 0 paths passed)",
+                    record.repeat
                 ));
             }
             if let (Some(passed), Some(total)) = (effective_passed, effective_total)
                 && passed == total
             {
                 return Err(format!(
-                    "repair outcome #{idx} ({} #{}): partial repair cannot have all {passed}/{total} paths passing (use 'verified')",
-                    record.case_id, record.repeat
+                    "repair outcome #{idx} ({safe_case_id} #{}): partial repair cannot have all {passed}/{total} paths passing (use 'verified')",
+                    record.repeat
                 ));
             }
         }
         RepairStatus::Verified => {
             if effective_total == Some(0) {
                 return Err(format!(
-                    "repair outcome #{idx} ({} #{}): verified repair cannot have pathsTotal 0",
-                    record.case_id, record.repeat
+                    "repair outcome #{idx} ({safe_case_id} #{}): verified repair cannot have pathsTotal 0",
+                    record.repeat
                 ));
             }
             if let (Some(passed), Some(total)) = (effective_passed, effective_total)
                 && passed < total
             {
                 return Err(format!(
-                    "repair outcome #{idx} ({} #{}): verified repair cannot have only {passed}/{total} paths passing (use 'partial')",
-                    record.case_id, record.repeat
+                    "repair outcome #{idx} ({safe_case_id} #{}): verified repair cannot have only {passed}/{total} paths passing (use 'partial')",
+                    record.repeat
                 ));
             }
         }
@@ -266,20 +268,20 @@ fn validate_outcome(
     match record.regressions {
         RegressionStatus::Detected if record.regression_count == Some(0) => {
             return Err(format!(
-                "repair outcome #{idx} ({} #{}): regressions 'detected' cannot have regressionCount 0",
-                record.case_id, record.repeat
+                "repair outcome #{idx} ({safe_case_id} #{}): regressions 'detected' cannot have regressionCount 0",
+                record.repeat
             ));
         }
         RegressionStatus::None if record.regression_count.is_some_and(|n| n > 0) => {
             return Err(format!(
-                "repair outcome #{idx} ({} #{}): regressions 'none' cannot have positive regressionCount",
-                record.case_id, record.repeat
+                "repair outcome #{idx} ({safe_case_id} #{}): regressions 'none' cannot have positive regressionCount",
+                record.repeat
             ));
         }
         RegressionStatus::Missing if record.regression_count.is_some() => {
             return Err(format!(
-                "repair outcome #{idx} ({} #{}): regressions 'missing' cannot declare regressionCount",
-                record.case_id, record.repeat
+                "repair outcome #{idx} ({safe_case_id} #{}): regressions 'missing' cannot declare regressionCount",
+                record.repeat
             ));
         }
         _ => {}
@@ -1047,12 +1049,12 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("verified"), "{err}");
 
-        // Verified with 0/0 paths rejected.
+        // Verified with 0/0 paths rejected; embedded newlines in caseId stay single-line.
         let err = load_repair_outcomes(
             &json!({
                 "schemaVersion": 1,
                 "outcomes": [{
-                    "caseId": "syn-1", "repeat": 1, "defectIndex": 0,
+                    "caseId": "syn-1\nsecond\rline", "repeat": 1, "defectIndex": 0,
                     "repair": "verified", "pathsPassed": 0, "pathsTotal": 0
                 }]
             })
@@ -1060,5 +1062,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("pathsTotal 0"), "{err}");
+        assert!(!err.contains('\n') && !err.contains('\r'), "{err:?}");
+        assert!(err.contains("\\n") && err.contains("\\r"), "{err}");
     }
 }

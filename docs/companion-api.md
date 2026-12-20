@@ -838,7 +838,11 @@ Rules:
   program is killed). The phone sees only heartbeats, then `screen` with
   reason `reattached` and a repaint. If another running terminal has
   taken the id meanwhile (a tab started again), that is the one it
-  finds.
+  finds. Until that `screen` has been sent, what the phone types is
+  refused (`herdr_core_unavailable`): nothing is typed into a terminal
+  the phone has not been shown, and a frame is typed only into the
+  terminal that was on the stream when it arrived (`agent_changed`
+  otherwise).
 
 ### A slow phone
 
@@ -846,7 +850,8 @@ A phone on a bad network must never make herdr-core, the desktop or
 another phone wait. So:
 
 - **The daemon takes herdr-core's bytes as they come**, whatever the
-  phone does, and holds at most 1 MiB for each stream.
+  phone does, and holds at most 1 MiB for each stream that is waiting to
+  be sent, besides the batch (of at most as much again) being sent.
 - **Over that, it drops and resyncs.** Everything held is thrown away
   and nothing more is kept until the phone has caught up. Then the
   daemon attaches again and the phone gets `screen` with reason `lagged`
@@ -916,13 +921,18 @@ Settings → Phone. Otherwise: `shell_input_off`.
    themselves only under their one plain name (`CSI 27 u`, `CSI 127 u`,
    `CSI 99;5 u`); with an alternate key or text of their own they are
    held like any other.
+   A frame with more than 16 held keys is refused whole
+   (`multiline_unsafe`): that is a message, and `send` types those.
 4. **A long draft with a `!` in it is not submitted.** The screen shows
    `!` mode only while the start of the draft is on it. So the daemon
    keeps count of what streams typed into each agent since a line was
-   last submitted (Enter not after a backslash) or cleared (Ctrl-C): the
+   last submitted (Enter not after a backslash), cleared (Ctrl-C), or its
+   terminal replaced: the
    bytes, and 40 more for each key that could move the cursor or add a
    line. Past 256 with a `!` (or `！`, or a byte-order mark) among it,
-   every held key is refused until Ctrl-C clears the draft. Such a
+   every held key is refused until Ctrl-C clears the draft. What is
+   submitted or cleared at the Mac's keyboard is not seen, so a phone may
+   need that Ctrl-C after it. Such a
    message goes through `send`, which is judged by its text.
 5. **Ctrl-G and Ctrl-X are refused**, however they are spelled: Claude
    and Codex open an editor with them, over themselves, and what is

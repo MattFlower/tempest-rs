@@ -56,6 +56,11 @@ pub(super) struct Phone {
     port_edits: u64,
     /// The port as typed, until it is written.
     port_typed: Option<u16>,
+    /// The settings last chosen. Each write takes them from here, one at
+    /// a time, so that whichever write ends last has written the latest:
+    /// a switch turned off is not turned on again by an earlier write
+    /// that was slow.
+    settings_wanted: std::sync::Arc<std::sync::Mutex<Option<Settings>>>,
 }
 
 /// A pairing code and its QR code.
@@ -207,7 +212,15 @@ impl AppCore {
         if self.live {
             seen.settings = settings.clone();
         }
-        self.phone_write(cx, move |files| files.write_settings(&settings));
+        let wanted = self.phone.settings_wanted.clone();
+        *wanted.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(settings);
+        self.phone_write(cx, move |files| {
+            let wanted = wanted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match wanted.as_ref() {
+                Some(settings) => files.write_settings(settings),
+                None => Ok(()),
+            }
+        });
     }
 
     /// The port field changed. Written once it has stayed put, so that

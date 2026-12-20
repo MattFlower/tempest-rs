@@ -315,14 +315,17 @@ impl AttachSink for Unread {
 }
 
 impl Keyboard for Typist {
-    fn write(&mut self, terminal: &HcTerminal, bytes: &[u8]) -> Result<(), Failure> {
+    fn ready(&mut self, terminal: &HcTerminal) -> Result<bool, Failure> {
         let same = |writer: &Writer| {
             writer.address == terminal.address
                 && writer.created_ms == terminal.created_ms
                 && writer.pid == terminal.pid
                 && !writer.gone.load(Ordering::Acquire)
         };
-        if !self.writer.as_ref().is_some_and(same) {
+        if self.writer.as_ref().is_some_and(same) {
+            return Ok(false);
+        }
+        {
             self.writer = None;
             let client = self.streams.client()?;
             let gone = Arc::new(AtomicBool::new(false));
@@ -342,7 +345,15 @@ impl Keyboard for Typist {
                 gone,
             });
         }
-        let writer = self.writer.as_ref().expect("just made");
+        Ok(true)
+    }
+
+    fn write(&mut self, terminal: &HcTerminal, bytes: &[u8]) -> Result<(), Failure> {
+        // Attached before the checks were made, or the checks are stale.
+        if self.ready(terminal)? {
+            return Err(changed());
+        }
+        let writer = self.writer.as_ref().expect("ready");
         writer.attachment.write_checked(bytes).map_err(|_| core_unavailable())
     }
 }
@@ -470,14 +481,25 @@ impl Stream {
         if self.over() {
             return Err(Stop::Session);
         }
+        let (mut ended, mut closed) = (self.granted.ended.clone(), self.conn.closed.clone());
+        let expires = tokio::time::Instant::from(self.granted.expires);
+        let within = self.streams.limits.send_within;
         let sending = self.socket.send(message);
-        match tokio::time::timeout(self.streams.limits.send_within, sending).await {
-            Ok(Ok(())) => {
-                self.spoke = tokio::time::Instant::now();
-                Ok(())
-            }
-            // Gone, or too slow to be worth holding a place for.
-            _ => Err(Stop::Gone),
+        tokio::select! {
+            biased;
+            // A phone that takes nothing does not keep its session's end
+            // from being seen.
+            _ = tokio::time::sleep_until(expires) => Err(Stop::Session),
+            _ = ended.changed() => Err(Stop::Session),
+            _ = closed.changed() => Err(Stop::Session),
+            sent = tokio::time::timeout(within, sending) => match sent {
+                Ok(Ok(())) => {
+                    self.spoke = tokio::time::Instant::now();
+                    Ok(())
+                }
+                // Gone, or too slow to be worth holding a place for.
+                _ => Err(Stop::Gone),
+            },
         }
     }
 
@@ -528,6 +550,10 @@ impl Stream {
         let size = (watching.terminal.cols, watching.terminal.rows);
         for part in parts {
             match part {
+                // The size it was already told, with nothing new to say
+                // of it (herdr-core's first word after an attach).
+                Part::Size(columns, rows)
+                    if self.reason.is_none() && self.told == Some((columns, rows)) => {}
                 Part::Size(columns, rows) => self.announce(columns, rows).await?,
                 Part::Bytes(bytes) => {
                     // A core that does not tell the size: it is the one
@@ -600,7 +626,15 @@ impl Stream {
 
     /// Something the phone typed: judged and typed off this thread, one
     /// at a time.
-    fn type_this(&mut self, bytes: Vec<u8>) {
+    /// When the terminal on the phone's screen was made, if one is.
+    fn shown(&self) -> Option<u64> {
+        match &self.source {
+            Source::Live(watching) => Some(watching.terminal.created_ms),
+            _ => None,
+        }
+    }
+
+    fn type_this(&mut self, bytes: Vec<u8>, shown: u64) {
         let (agents, id, typist) = (self.agents.clone(), self.id.clone(), self.typist.clone());
         let (expires, ended, closed) =
             (self.granted.expires, self.granted.ended.clone(), self.conn.closed.clone());
@@ -610,13 +644,20 @@ impl Stream {
                     && matches!(ended.has_changed(), Ok(false))
                     && matches!(closed.has_changed(), Ok(false))
             };
-            agents.type_bytes(&id, &bytes, &mut *typist.lock(), &live)
+            agents.type_bytes(&id, shown, &bytes, &mut *typist.lock(), &live)
         }));
     }
 
     async fn typed(&mut self, result: Option<Result<(), Failure>>) -> Result<(), Stop> {
         match result {
-            Some(Ok(())) => self.say_hint(None).await,
+            // Typed; which says little of what the next thing would get
+            // (Backspace is typed in `!` mode too).
+            Some(Ok(())) => {
+                if self.hint != Some(None) && self.hinting.is_none() {
+                    self.look_at_typing();
+                }
+                Ok(())
+            }
             Some(Err(Failure(_, "unauthorized", _))) => Err(Stop::Session),
             Some(Err(Failure(_, kind, message))) => {
                 self.say(StreamMessage::Refused { kind: kind.into(), message }).await?;
@@ -684,7 +725,16 @@ impl Stream {
                 _ = self.conn.closed.changed() => return Err(Stop::Session),
                 result = done(&mut self.typing) => self.typed(result).await?,
                 incoming = self.socket.recv(), if self.typing.is_none() => match incoming {
-                    Some(Ok(Message::Binary(bytes))) => self.type_this(bytes.to_vec()),
+                    Some(Ok(Message::Binary(bytes))) => match self.shown() {
+                        Some(shown) => self.type_this(bytes.to_vec(), shown),
+                        // Nothing is typed into what the phone has not
+                        // been shown: the terminal is being found again.
+                        None => {
+                            let Failure(_, kind, _) = core_unavailable();
+                            let message = "The terminal is being attached again; nothing was typed".to_owned();
+                            self.say(StreamMessage::Refused { kind: kind.into(), message }).await?;
+                        }
+                    },
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Err(Stop::Gone),
                     // Nothing is asked of the phone in text yet.
                     Some(Ok(_)) => {}
@@ -693,9 +743,6 @@ impl Stream {
                     if let Some(refused) = result {
                         self.say_hint(refused).await?;
                     }
-                }
-                _ = async { feed.as_ref().expect("live").wake.notified().await }, if feed.is_some() => {
-                    self.drain().await?;
                 }
                 result = async { attaching.expect("attaching").await.ok() }, if attaching.is_some() => {
                     self.source = Source::Waiting(tokio::time::Instant::now());
@@ -731,6 +778,11 @@ impl Stream {
                         self.reason = Some(ScreenReason::Resized);
                         self.attach(0);
                     }
+                }
+                // After the timers, which output without end must not
+                // keep from their turn.
+                _ = async { feed.as_ref().expect("live").wake.notified().await }, if feed.is_some() => {
+                    self.drain().await?;
                 }
                 _ = quiet => self.say(StreamMessage::Heartbeat {}).await?,
             }

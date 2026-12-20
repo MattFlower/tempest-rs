@@ -918,6 +918,11 @@ async fn a_draft_too_long_to_see_is_not_submitted_with_a_bang_in_it() {
         watch.refused(enter, "shell_input_off").await;
     }
     never("submitted unseen", || rig.log().len() != before || rig.in_repo("pwned")).await;
+    // Nor is a frame of more lines than can each be looked at typed at
+    // all: that is a message, for `send`.
+    watch.type_bytes(b"\x03").await;
+    let lines = b"line\r".repeat(17);
+    watch.refused(&lines, "multiline_unsafe").await;
 }
 
 /// A stream lives no longer than its phone's pairing or its session.

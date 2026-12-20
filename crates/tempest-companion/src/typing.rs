@@ -10,11 +10,12 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use tempest_hc::HcTerminal;
 
 use crate::agents::{
-    Agents, changed, core_failure, may_type, not_in_shell_mode, not_running, session_over,
-    shell_input_off,
+    Agents, Streamed, changed, core_failure, failure, may_type, not_in_shell_mode, not_running,
+    session_over, shell_input_off,
 };
 use crate::server::Failure;
 
@@ -25,6 +26,13 @@ const DRAWS_WITHIN: Duration = Duration::from_millis(300);
 /// Where typed bytes go: the stream's own way into the terminal.
 pub trait Keyboard {
     /// Type `bytes` into exactly this `terminal`, or into nothing.
+    /// Make ready to type into `terminal`, which may take a while (an
+    /// attach on an SSH host). Whether anything had to be done: what was
+    /// checked before it is then stale.
+    fn ready(&mut self, _terminal: &HcTerminal) -> Result<bool, Failure> {
+        Ok(false)
+    }
+
     fn write(&mut self, terminal: &HcTerminal, bytes: &[u8]) -> Result<(), Failure>;
 }
 
@@ -194,26 +202,22 @@ fn runs(bytes: &[u8], hold_first: bool) -> (Option<Vec<Run>>, bool) {
     (Some(found), unfinished)
 }
 
-/// What a stream last typed into a terminal, and what it may have left in
-/// the agent's prompt.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Streamed {
-    at: Instant,
-    /// It stopped part-way through an escape sequence.
-    unfinished: bool,
-    /// How much was typed since a line was last submitted: bytes, and
-    /// much more for each key that could move the cursor or add a line.
-    weight: usize,
-    /// A `!` was among it.
-    bang: bool,
-    /// The last byte was a backslash, which makes an Enter a new line.
-    backslash: bool,
-}
-
 /// A draft heavier than this may not all be on screen, so that the screen
 /// cannot show that it does not start with `!`.
 const LONG_DRAFT: usize = 256;
 const KEY_WEIGHT: usize = 40;
+
+/// Whether `typed` holds a `!`, a `！` or a byte-order mark (which Pi trims
+/// off before a `!`), or stops where one of the last two could have begun.
+fn could_hold_a_bang(typed: &[u8]) -> bool {
+    typed.contains(&b'!')
+        || typed.windows(3).any(|three| matches!(three, [0xef, 0xbc, 0x81] | [0xef, 0xbb, 0xbf]))
+        || matches!(typed, [.., 0xef] | [.., 0xef, 0xbc | 0xbb])
+}
+
+/// Keys in one frame that each wait for the screen. More than this is a
+/// message, and `send` types those.
+const MAX_HELD: usize = 16;
 
 impl Agents {
     fn streamed(&self, id: &str) -> Option<(Instant, bool)> {
@@ -235,15 +239,19 @@ impl Agents {
         }
     }
 
-    fn note_streamed(&self, id: &str, typed: &[u8], unfinished: bool) {
+    fn note_streamed(&self, id: &str, terminal: &HcTerminal, typed: &[u8], unfinished: bool) {
         let mut streamed = self.streamed.lock();
         if streamed.len() > 256 {
             streamed.retain(|_, typed| typed.at.elapsed() < Duration::from_secs(60));
         }
-        let before = streamed.get(id).copied();
+        let created_ms = terminal.created_ms;
+        // What was typed into the terminal that was there before is gone
+        // with it.
+        let before = streamed.get(id).copied().filter(|before| before.created_ms == created_ms);
         let (mut weight, mut bang, backslash) = before
             .map_or((0, false, false), |before| (before.weight, before.bang, before.backslash));
-        if matches!(typed, [b'\r'] | [0x03]) && !backslash {
+        let enter = matches!(typed, [b'\r']) && !backslash;
+        if enter || typed.contains(&0x03) || typed == b"\x1b[99;5u" {
             // Enter submits the line, and Ctrl-C clears it.
             (weight, bang) = (0, false);
         } else {
@@ -253,12 +261,12 @@ impl Agents {
                 .filter(|byte| byte.is_ascii_control() && !matches!(byte, 0x7f | 0x08))
                 .count();
             weight = weight.saturating_add(typed.len() + keys * KEY_WEIGHT);
-            // `！` and a byte-order mark start with 0xEF.
-            bang |= typed.iter().any(|byte| matches!(byte, b'!' | 0xef));
+            bang |= could_hold_a_bang(typed);
         }
         let backslash = typed.last() == Some(&b'\\');
         let at = Instant::now();
-        streamed.insert(id.to_owned(), Streamed { at, unfinished, weight, bang, backslash });
+        let typed = Streamed { at, created_ms, unfinished, weight, bang, backslash };
+        streamed.insert(id.to_owned(), typed);
     }
 
     /// Whether typing into terminal `id` would be refused now, and with
@@ -290,6 +298,7 @@ impl Agents {
     pub fn type_bytes(
         &self,
         id: &str,
+        shown: u64,
         bytes: &[u8],
         keyboard: &mut dyn Keyboard,
         live: &dyn Fn() -> bool,
@@ -301,9 +310,23 @@ impl Agents {
         // One frame at a time for each terminal, in turn with `keys`.
         let lock = self.pressing_lock(id);
         let _typing = lock.lock();
-        let (terminal, kind) = self.find_any(&client, id)?;
-        if !terminal.is_live() {
-            return Err(not_running());
+        // The terminal the phone was shown, or none: `shown` is when
+        // that one was made.
+        let find = || {
+            let (terminal, kind) = self.find_any(&client, id)?;
+            if !terminal.is_live() {
+                return Err(not_running());
+            }
+            if terminal.created_ms != shown {
+                return Err(changed());
+            }
+            Ok((terminal, kind))
+        };
+        let (mut terminal, mut kind) = find()?;
+        // The slow part first, so that nothing is checked before it and
+        // typed after it.
+        if keyboard.ready(&terminal)? {
+            (terminal, kind) = find()?;
         }
         let shells = self.shell_input();
         let kind = match kind {
@@ -315,7 +338,7 @@ impl Agents {
                 self.note_typing(id);
                 // Where it stopped is not looked at here; should the
                 // switch go off, the next frame is held to be safe.
-                self.note_streamed(id, bytes, true);
+                self.note_streamed(id, &terminal, bytes, true);
                 return keyboard.write(&terminal, bytes);
             }
             None => {
@@ -332,6 +355,13 @@ impl Agents {
                 "Ctrl-G and Ctrl-X open an editor over the agent, so a phone cannot press them",
             ));
         };
+        if runs.iter().filter(|run| run.held).count() > MAX_HELD {
+            return Err(failure(
+                StatusCode::CONFLICT,
+                "multiline_unsafe",
+                "Too many lines or keys at once to check each on screen: send it as a message",
+            ));
+        }
         // What was found above serves the first run, if nothing is waited
         // for; after that, everything is looked at again.
         let mut found = Some(terminal);
@@ -347,7 +377,7 @@ impl Agents {
             let terminal = match found.take() {
                 Some(terminal) => terminal,
                 None => {
-                    let (terminal, now) = self.find_any(&client, id)?;
+                    let (terminal, now) = find()?;
                     if now != Some(kind) {
                         return Err(changed());
                     }
@@ -371,7 +401,7 @@ impl Agents {
             self.note_typing(id);
             let typed = &bytes[run.bytes];
             keyboard.write(&terminal, typed)?;
-            self.note_streamed(id, typed, index == last && unfinished);
+            self.note_streamed(id, &terminal, typed, index == last && unfinished);
         }
         Ok(())
     }
@@ -401,6 +431,18 @@ mod tests {
                 })
                 .collect()
         })
+    }
+
+    #[test]
+    fn a_bang_is_known_from_wide_letters() {
+        assert!(could_hold_a_bang(b"well done!"));
+        assert!(could_hold_a_bang("！ls".as_bytes()));
+        assert!(could_hold_a_bang("\u{feff}".as_bytes()));
+        // Cut where one could have begun.
+        assert!(could_hold_a_bang(b"abc\xef"));
+        assert!(could_hold_a_bang(b"abc\xef\xbc"));
+        assert!(!could_hold_a_bang("ＡＢＣ fullwidth".as_bytes()));
+        assert!(!could_hold_a_bang("héllo 🎉".as_bytes()));
     }
 
     #[test]

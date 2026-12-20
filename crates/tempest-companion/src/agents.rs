@@ -60,10 +60,32 @@ pub struct Agents {
     files: Files,
     /// When a stream last typed into each terminal, and whether it stopped
     /// part-way through an escape sequence.
-    pub(crate) streamed: Mutex<HashMap<String, crate::typing::Streamed>>,
+    pub(crate) streamed: Mutex<HashMap<String, Streamed>>,
 }
 
-fn failure(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Failure {
+/// What a stream last typed into a terminal, and what it may have left in
+/// the agent's prompt (`typing.rs`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Streamed {
+    pub(crate) at: Instant,
+    /// When the terminal it was typed into was made.
+    pub(crate) created_ms: u64,
+    /// It stopped part-way through an escape sequence.
+    pub(crate) unfinished: bool,
+    /// How much was typed since a line was last submitted: bytes, and
+    /// much more for each key that could move the cursor or add a line.
+    pub(crate) weight: usize,
+    /// A `!` was among it.
+    pub(crate) bang: bool,
+    /// The last byte was a backslash, which makes an Enter a new line.
+    pub(crate) backslash: bool,
+}
+
+pub(crate) fn failure(
+    status: StatusCode,
+    kind: &'static str,
+    message: impl Into<String>,
+) -> Failure {
     Failure(status, kind, message.into())
 }
 
@@ -247,7 +269,9 @@ impl Agents {
         let Some(terminal) =
             found.into_iter().max_by_key(|terminal| (terminal.is_live(), terminal.created_ms))
         else {
-            let remote = self.hub.agent(id).is_some_and(|agent| agent.host.is_some());
+            // An agent's or a shell's: a machine out of reach lists none.
+            let remote = self.hub.agent(id).is_some_and(|agent| agent.host.is_some())
+                || self.hub.terminals().iter().any(|shell| shell.id == id && shell.host.is_some());
             return Err(if remote {
                 host_unreachable()
             } else {
@@ -505,6 +529,8 @@ impl Agents {
         if !shells {
             not_in_shell_mode(&screen)?;
         }
+        // Whether only the switch lets this message be typed.
+        let needs_shells = shells && (runs_in_a_shell(&message) || in_shell_mode(&screen));
         if terminal.reported_state() == Some("blocked") || looks_like_a_prompt(&screen) {
             return Err(needs_input());
         }
@@ -542,7 +568,7 @@ impl Agents {
                     // Allowed into shells when it was asked, perhaps not now.
                     if cut_off(ended)
                         || (!(shells && self.shell_input())
-                            && became_a_shell(&watcher, &address, kind))
+                            && (needs_shells || became_a_shell(&watcher, &address, kind)))
                     {
                         withdrawn.store(true, Ordering::Release);
                         client.hang_up();

@@ -254,6 +254,9 @@ pub trait AttachSink: Send + 'static {
     /// The stream is over. `reason` is the core's, such as
     /// `{"reason":"exited","exit_code":0}`; null if the connection dropped.
     fn closed(&mut self, reason: Value);
+    /// The terminal is this size, and a whole repaint at it follows. Only
+    /// a watcher that asked for it ([`HcClient::watch`]) is told.
+    fn resized(&mut self, _cols: u16, _rows: u16) {}
 }
 
 /// A change the core announced.
@@ -413,6 +416,16 @@ impl Inner {
                     let consumed = (frame.payload.len() as u32).to_le_bytes();
                     if self.send(&wire::frame(channel, CREDIT, &consumed)).is_err() {
                         break;
+                    }
+                }
+                (channel, RESIZE) => {
+                    if let (Some(sink), [c0, c1, r0, r1]) =
+                        (self.streams.lock().get_mut(&channel), frame.payload.as_slice())
+                    {
+                        sink.resized(
+                            u16::from_le_bytes([*c0, *c1]),
+                            u16::from_le_bytes([*r0, *r1]),
+                        );
                     }
                 }
                 (channel, CLOSE) => {
@@ -638,6 +651,12 @@ impl ScratchCore {
     /// running. Dropping this does it again.
     pub fn stop(&self) {
         let _ = self.command().args(["server", "stop"]).output();
+    }
+
+    /// Restart the core, as after an update: its terminals' programs run
+    /// on, and every connection to it drops.
+    pub fn restart(&self) -> bool {
+        self.command().args(["server", "restart"]).output().is_ok_and(|done| done.status.success())
     }
 
     /// Stop the core, then wait (ten seconds at most) for the programs it
@@ -1140,6 +1159,41 @@ impl HcClient {
             .ok_or(HcError::Disconnected)
             .and_then(Self::terminal)?;
         Ok((attachment, bound))
+    }
+
+    /// Watch a terminal as [`HcClient::observe`] does, and be told its size
+    /// ([`AttachSink::resized`]): before the first repaint, and whenever it
+    /// changes, before a whole new repaint at that size. The last of what
+    /// is returned says whether the core, and every core on the way to the
+    /// terminal, does that; one that does not sends neither the sizes nor
+    /// the repaints, and the watcher must follow the size itself.
+    pub fn watch(
+        &self,
+        terminal: &str,
+        history: u32,
+        sink: Box<dyn AttachSink>,
+    ) -> Result<(Attachment, HcTerminal, bool), HcError> {
+        // No size: a watcher has none to impose.
+        let params = json!({
+            "terminal": terminal, "cols": 0, "rows": 0, "history": history,
+            "observe": true, "resize_notifications": true,
+        });
+        let result = self.start_call(
+            "terminal.attach",
+            params,
+            |reply| Pending::Attach(reply, sink),
+            CALL_TIMEOUT,
+        )?;
+        let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
+        let attachment =
+            Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) };
+        let told = result["resize_notifications"].as_bool().unwrap_or(false);
+        let bound = result
+            .get("terminal")
+            .cloned()
+            .ok_or(HcError::Disconnected)
+            .and_then(Self::terminal)?;
+        Ok((attachment, bound, told))
     }
 
     /// Hear about every change to terminals carrying all of `labels`.

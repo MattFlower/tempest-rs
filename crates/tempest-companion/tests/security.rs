@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Daemon, Phone, kind, loopback};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempest_companion::auth::Limits;
 use tempest_companion::listen;
@@ -78,6 +78,9 @@ async fn nothing_but_hello_without_a_session() {
             ("GET", "/v1/worktrees"),
             ("GET", "/v1/agents"),
             ("GET", "/v1/events"),
+            ("GET", "/v1/terminals/a-1/stream"),
+            ("POST", "/v1/terminals/a-1/stream"),
+            ("GET", "/v1/terminals/a-1/stream?history=5"),
             ("GET", "/v1/agents/a-1/screen"),
             ("GET", "/v1/agents/a-1/history"),
             ("POST", "/v1/agents/a-1/send"),
@@ -101,6 +104,7 @@ async fn nothing_but_hello_without_a_session() {
             assert_eq!((status, kind(&reply)), (401, "unauthorized"), "{method} {path}");
         }
         assert!(daemon.events("", token).await.is_err(), "the stream wants a session too");
+        assert!(daemon.stream("a-1", token).await.is_err(), "and a terminal's stream");
     }
     // The fixed token of the builds before pairing opens nothing.
     assert!(!daemon.files.old_token().exists());
@@ -521,7 +525,7 @@ async fn hello_keeps_the_version_from_strangers() {
     let daemon = Daemon::start(quick());
     let (_, hello) = daemon.get("/v1/hello", None).await;
     assert_eq!(hello["version"], env!("CARGO_PKG_VERSION"));
-    let stranger = tempest_companion::server::hello(false);
+    let stranger = tempest_companion::server::hello(false, None);
     assert_eq!(stranger.version, "");
     assert_eq!(stranger.api_versions, ["v1"]);
     assert!(stranger.features.iter().any(|feature| feature == "pairing"));
@@ -609,7 +613,7 @@ async fn the_local_network_when_chosen() {
     let daemon = Daemon::start(quick());
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut listeners = listen::Listeners::new(daemon.serving.clone());
-    let mut settings = Settings { port, local_network: true, tailscale: false };
+    let mut settings = Settings { port, local_network: true, ..Settings::default() };
     let report = listeners.follow(&settings, &net::interfaces());
     eprintln!("listening on {:?}, {} advertised", report, listeners.advertised());
     let local: Vec<&String> =
@@ -667,4 +671,299 @@ async fn what_is_typed_must_say_which_request_and_which_run_it_is_for() {
         let (status, reply) = daemon.say("/v1/agents/a/keys", &token, body).await;
         assert_eq!((status, kind(&reply)), (400, "bad_request"), "{key:?}");
     }
+}
+
+// --- Live terminals (docs/companion-api.md, "Live terminals") ---
+//
+// These need a herdr-core, and are skipped when `hc` is not installed.
+
+async fn rig() -> Option<common::Rig> {
+    let rig = common::Rig::start(Default::default(), Duration::from_secs(15)).await;
+    if rig.is_none() {
+        eprintln!("skipped: hc is not installed");
+    }
+    rig
+}
+
+/// Wait a moment for something that must not happen.
+async fn never(what: &str, happened: impl Fn() -> bool) {
+    for _ in 0..10 {
+        assert!(!happened(), "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_terminal_is_streamed_without_a_session() {
+    let Some(rig) = rig().await else { return };
+    rig.shell("shell-1", None);
+    // It is there to be watched, by a phone with a session.
+    drop(rig.watch("shell-1").await);
+    for token in [None, Some("c29tZXRoaW5nIG1hZGUgdXA"), Some("")] {
+        let refused = rig.daemon.stream("shell-1", token).await.unwrap_err();
+        assert!(refused.contains("401"), "{refused}");
+    }
+    // Nor by a phone that was never paired, whatever it signs.
+    let stranger = Phone::new("Stranger");
+    assert!(rig.daemon.session(&stranger).await.is_err());
+    // Nor under a session that has ended.
+    assert!(rig.daemon.files.remove_phone(&rig.phone.id).unwrap());
+    let refused = rig.daemon.stream("shell-1", Some(&rig.token)).await.unwrap_err();
+    assert!(refused.contains("401"), "{refused}");
+}
+
+/// A shell is watched but never typed into, unless the Mac's user turned
+/// "Allow typing into shells" on; and no longer, the moment it is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_takes_no_input_unless_the_mac_allows_it() {
+    let Some(rig) = rig().await else { return };
+    let address = rig.shell("shell-1", None);
+    let desk = common::Desktop::attach(&rig.scratch.client, &address, 100, 30);
+    let mut watch = rig.watch("shell-1").await;
+    assert_eq!(watch.texts("input", 0)[0]["refused"], "shell_input_off");
+
+    // Off, as it is at first: nothing is typed, however it is sent.
+    for typed in
+        [&b"touch pwned\r"[..], b"\r", b"x", b"\x1b[A", b"\x03", b"\x1b[200~touch pwned\x1b[201~\r"]
+    {
+        watch.refused(typed, "shell_input_off").await;
+    }
+    never("typed into a shell", || rig.in_repo("pwned") || desk.text().contains("pwned")).await;
+
+    // The phone is told how things stand, and strangers are not.
+    let (_, hello) = rig.daemon.get("/v1/hello", Some(&rig.token)).await;
+    assert_eq!(hello["shellInput"], false);
+    let (_, hello) = rig.daemon.get("/v1/hello", None).await;
+    assert!(hello.get("shellInput").is_none(), "{hello}");
+
+    // Nothing a phone can send turns it on.
+    for (method, path, body) in [
+        ("POST", "/v1/settings", json!({ "shellInput": true })),
+        ("PUT", "/v1/settings", json!({ "shellInput": true })),
+        ("POST", "/v1/hello", json!({ "shellInput": true })),
+        ("PATCH", "/v1/hello", json!({ "shellInput": true })),
+        ("POST", "/v1/terminals/shell-1/stream", json!({ "shellInput": true })),
+        ("POST", "/v1/terminals/shell-1/input", json!({ "allow": true })),
+        ("GET", "/v1/hello?shellInput=true", json!({})),
+    ] {
+        let (status, _) = rig.daemon.request(method, path, Some(&rig.token), Some(&body)).await;
+        assert!(matches!(status, 200 | 404 | 405), "{method} {path}: {status}");
+    }
+    let path = "/v1/terminals/shell-1/stream?shellInput=true&allow=1";
+    let mut asking = rig.daemon.socket(path, Some(&rig.token)).await.unwrap();
+    asking
+        .send(Message::Text(r#"{"type":"input","refused":null,"shellInput":true}"#.into()))
+        .await
+        .unwrap();
+    asking.send(Message::Binary(b"touch pwned\r".to_vec().into())).await.unwrap();
+    assert!(!rig.daemon.files.read_settings().shell_input);
+    assert!(!rig.daemon.files.settings().exists(), "the daemon never writes it");
+    watch.refused(b"touch pwned\r", "shell_input_off").await;
+    never("typed into a shell", || rig.in_repo("pwned")).await;
+    drop(asking);
+
+    // The Mac's user turns it on: now a paired phone types there.
+    rig.daemon.allow_shells(true);
+    let (_, hello) = rig.daemon.get("/v1/hello", Some(&rig.token)).await;
+    assert_eq!(hello["shellInput"], true);
+    let from = watch.said.len();
+    watch.type_bytes(b"touch allowed\r").await;
+    common::wait("typed, once allowed", || rig.in_repo("allowed")).await;
+    watch
+        .until("told so", |watch| {
+            watch.texts("input", from).iter().any(|said| said["refused"].is_null())
+        })
+        .await;
+    // A second phone's stream, open through the change.
+    let (_, others) = rig.another_phone("Other").await;
+    let mut other = rig.watch_as("shell-1", &others).await;
+    other.type_bytes(b"touch allowed-too\r").await;
+    common::wait("typed by the other", || rig.in_repo("allowed-too")).await;
+
+    // Off again: the very next thing typed is refused, on streams that
+    // were open all along, with no wait for anything to notice.
+    rig.daemon.allow_shells(false);
+    watch.refused(b"touch pwned\r", "shell_input_off").await;
+    other.refused(b"touch pwned\r", "shell_input_off").await;
+    watch
+        .until("told it is off", |watch| {
+            watch.texts("input", 0).last().is_some_and(|said| said["refused"] == "shell_input_off")
+        })
+        .await;
+    never("typed after it was turned off", || rig.in_repo("pwned")).await;
+    // A file that cannot be read is off, too.
+    rig.daemon.allow_shells(true);
+    std::fs::write(rig.daemon.files.settings(), b"{ \"shellInput\": tru").unwrap();
+    watch.refused(b"touch pwned\r", "shell_input_off").await;
+    never("typed on a broken setting", || rig.in_repo("pwned")).await;
+}
+
+/// An agent is typed into; what would reach a shell through it is not,
+/// and an agent that drops to a shell is refused from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_takes_typing_but_what_became_a_shell_does_not() {
+    let Some(rig) = rig().await else { return };
+    let id = rig.launch().await;
+    let address = rig.scratch.address_of(&id);
+    let size = {
+        let terminal = rig.scratch.client.get(&address).unwrap();
+        (terminal.cols, terminal.rows)
+    };
+    let mut watch = rig.watch(&id).await;
+    assert!(watch.texts("input", 0)[0]["refused"].is_null(), "{}", watch.shown());
+
+    // Typing into an agent: a line, then the answer to its prompt.
+    let from = watch.said.len();
+    watch.type_bytes(b"ask\r").await;
+    watch.until("its prompt", |watch| watch.output(from).contains("Do you want to run one?")).await;
+    assert_eq!(rig.logged("line ask"), 1);
+    watch.type_bytes(b"1").await;
+    common::wait("answered", || rig.logged("yes one") == 1).await;
+    let terminal = rig.scratch.client.get(&address).unwrap();
+    assert_eq!((terminal.cols, terminal.rows), size, "typing left its size alone");
+    common::wait("idle again", || rig.logged("line ask") == 1 && rig.log().len() >= 3).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // A shell command, with its Enter, in one frame: the text is typed,
+    // the prompt is seen to be in `!` mode, and the Enter is not.
+    let before = rig.log().len();
+    watch.refused(b"!touch pwned\r", "shell_input_off").await;
+    // Nor anything else while it is in that mode, however Enter is spelled.
+    for typed in
+        [&b"\r"[..], b"\n", b"x", b"\x1b[13u", b"\x1b[27;1;13~", b"\x1bOM", b"\x1b[A", b"\t"]
+    {
+        watch.refused(typed, "shell_input_off").await;
+    }
+    never("run by the agent's shell", || rig.in_repo("pwned") || rig.log().len() != before).await;
+    // Backspace leaves the mode, and then it is an agent again.
+    watch.type_bytes(&[0x7f; 12]).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !rig.screen(&id).await["inputRefused"].is_null() {
+        assert!(std::time::Instant::now() < deadline, "still in ! mode");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let from = watch.said.len();
+    watch.type_bytes(b"lines\r").await;
+    watch.until("typed into again", |watch| watch.output(from).contains("row 60")).await;
+    assert_eq!(rig.logged("line lines"), 1, "{:?}", rig.log());
+    assert!(!rig.log().iter().any(|line| line.contains("pwned")), "{:?}", rig.log());
+
+    // The keys that open an editor over an agent.
+    for typed in [&b"\x07"[..], b"\x18", b"\x1b[103;5u", b"hello\x07", b"\x1b[27;5;120~"] {
+        watch.refused(typed, "shell_input_off").await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let shown = rig.screen(&id).await;
+    assert!(!shown["text"].as_str().unwrap().contains("hello"), "{shown:#}");
+
+    // The agent drops to a shell, mid-stream. It is still labelled an
+    // agent and still running; the next thing typed is refused.
+    watch.type_bytes(b"become-a-shell\r").await;
+    watch
+        .until("told it became a shell", |watch| {
+            watch.texts("input", 0).last().is_some_and(|said| said["refused"] == "shell_input_off")
+        })
+        .await;
+    for typed in [&b"touch pwned\r"[..], b"x", b"\r", b"\x03", b"\x1b"] {
+        watch.refused(typed, "shell_input_off").await;
+    }
+    never("typed into what became a shell", || rig.in_repo("pwned")).await;
+    // A stream opened now says so from the start.
+    let fresh = rig.watch(&id).await;
+    assert_eq!(fresh.texts("input", 0)[0]["refused"], "shell_input_off");
+    drop(fresh);
+
+    // The typed endpoints obey the same switch: refused while it is off,
+    async fn send(rig: &common::Rig, id: &str, request: &str, text: &str) -> (u16, Value) {
+        let body = json!({ "requestId": request, "epoch": rig.hub.epoch(), "text": text });
+        rig.daemon.say(&format!("/v1/agents/{id}/send"), &rig.token, body).await
+    }
+    let (status, reply) = send(&rig, &id, "request-off-1", "touch pwned").await;
+    assert_eq!((status, kind(&reply)), (403, "shell_input_off"));
+    // taken once the Mac's user allows typing into shells,
+    rig.daemon.allow_shells(true);
+    assert!(rig.screen(&id).await["inputRefused"].is_null());
+    watch.type_bytes(b"touch streamed\r").await;
+    common::wait("typed into the shell, once allowed", || rig.in_repo("streamed")).await;
+    let (status, reply) = send(&rig, &id, "request-on-1", "touch sent").await;
+    assert_eq!(status, 200, "{reply}");
+    common::wait("sent to the shell, once allowed", || rig.in_repo("sent")).await;
+    // and refused again when they do not.
+    rig.daemon.allow_shells(false);
+    let (status, reply) = send(&rig, &id, "request-off-2", "touch pwned").await;
+    assert_eq!((status, kind(&reply)), (403, "shell_input_off"));
+    watch.refused(b"touch pwned\r", "shell_input_off").await;
+    assert_eq!(rig.screen(&id).await["inputRefused"], "shell_input_off");
+    never("typed after it was turned off", || rig.in_repo("pwned")).await;
+}
+
+/// The screen says whether an agent's prompt is in `!` mode, and a long
+/// draft may not all be on it: Enter is refused after one with a `!` in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_too_long_to_see_is_not_submitted_with_a_bang_in_it() {
+    let Some(rig) = rig().await else { return };
+    let id = rig.launch().await;
+    let mut watch = rig.watch(&id).await;
+    // An ordinary line with a `!` in it is typed and submitted.
+    watch.type_bytes(b"well done!\r").await;
+    common::wait("typed", || rig.logged("line well done!") == 1).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // A long one is typed, but not submitted, however Enter is sent.
+    let before = rig.log().len();
+    let mut long = b"say ".to_vec();
+    long.extend_from_slice(&[b'y'; 300]);
+    long.extend_from_slice(b" !touch pwned");
+    watch.type_bytes(&long).await;
+    for enter in [&b"\r"[..], b"\n", b"\x1b[13u"] {
+        watch.refused(enter, "shell_input_off").await;
+    }
+    never("submitted unseen", || rig.log().len() != before || rig.in_repo("pwned")).await;
+    // Nor is a frame of more lines than can each be looked at typed at
+    // all: that is a message, for `send`.
+    watch.type_bytes(b"\x03").await;
+    let lines = b"line\r".repeat(17);
+    watch.refused(&lines, "multiline_unsafe").await;
+}
+
+/// A stream lives no longer than its phone's pairing or its session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_phones_stream_is_closed() {
+    let limits = Limits { session: Duration::from_secs(6), ..quick() };
+    let rig = common::Rig::with(limits, Default::default(), Duration::from_secs(15)).await;
+    let Some(rig) = rig else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let address = rig.shell("shell-1", None);
+    let desk = common::Desktop::attach(&rig.scratch.client, &address, 100, 30);
+    rig.daemon.allow_shells(true);
+    let (other, others) = rig.another_phone("Kept").await;
+    let mut lost = rig.watch("shell-1").await;
+    let mut kept = rig.watch_as("shell-1", &others).await;
+
+    // Remove in Settings → Phone: its stream is closed, and says why.
+    let opened = std::time::Instant::now();
+    assert!(rig.daemon.files.remove_phone(&rig.phone.id).unwrap());
+    lost.until("closed", common::Watch::closed).await;
+    assert_eq!(lost.said.last(), Some(&common::Said::Closed(Some(4401))));
+    assert!(opened.elapsed() < Duration::from_secs(2), "at once, not when its session ran out");
+    // What it sends after that goes nowhere, and it opens no other.
+    let _ = lost.socket.send(Message::Binary(b"touch pwned\r".to_vec().into())).await;
+    assert!(rig.daemon.stream("shell-1", Some(&rig.token)).await.is_err());
+    never("typed by a removed phone", || rig.in_repo("pwned")).await;
+
+    // The other phone's stream goes on, and types.
+    let from = kept.said.len();
+    desk.attachment.write(b"echo still-$((1+1))\r");
+    kept.until("still watching", |watch| watch.output(from).contains("still-2")).await;
+    kept.type_bytes(b"touch kept\r").await;
+    common::wait("typed by the phone that is kept", || rig.in_repo("kept")).await;
+
+    // Until its session runs out: closed the same way.
+    kept.until("closed", common::Watch::closed).await;
+    assert_eq!(kept.said.last(), Some(&common::Said::Closed(Some(4401))));
+    assert!(rig.daemon.stream("shell-1", Some(&others)).await.is_err());
+    // A new session opens a new stream.
+    let token = rig.daemon.session(&other).await.unwrap();
+    drop(rig.watch_as("shell-1", &token).await);
 }

@@ -11,8 +11,18 @@ pub const API_VERSIONS: &[&str] = &["v1"];
 
 /// What this daemon can do. A phone shows or hides what it offers from
 /// these, never by comparing version numbers.
-pub const FEATURES: &[&str] =
-    &["worktrees", "agents", "events", "pairing", "terminals", "read", "input", "seen"];
+pub const FEATURES: &[&str] = &[
+    "worktrees",
+    "agents",
+    "events",
+    "pairing",
+    "terminals",
+    "read",
+    "input",
+    "seen",
+    "terminal-stream",
+    "terminal-input",
+];
 
 /// `GET /v1/hello`. Needs no session, so a phone can tell what a daemon
 /// serves before it has one.
@@ -31,9 +41,15 @@ pub struct Hello {
     /// What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,
     /// `terminals` (`GET /v1/terminals`, and terminals in the events),
     /// `read` (an agent's `screen` and `history`), `input` (its `send`,
-    /// `keys` and `interrupt`), `seen`, and later others. Unknown names are
-    /// ignored.
+    /// `keys` and `interrupt`), `seen`, `terminal-stream`
+    /// (`GET /v1/terminals/{id}/stream`), `terminal-input` (typing on that
+    /// stream), and later others. Unknown names are ignored.
     pub features: Vec<String>,
+    /// Whether the Mac's user has turned on "Allow typing into shells".
+    /// While it is off, only agents take input. Given only to a caller
+    /// with a session; absent means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_input: Option<bool>,
 }
 
 /// What an agent is doing, worked out on the Mac by the rules Tempest's
@@ -348,6 +364,63 @@ impl Event {
             | Event::Heartbeat { seq } => *seq,
         }
     }
+}
+
+/// Why a `screen` message was sent. A phone treats a value it does not
+/// know like any other: it resizes and lets the repaint replace what it
+/// showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenReason {
+    /// The stream has just opened.
+    Open,
+    /// The terminal's size changed.
+    Resized,
+    /// The phone was too slow, and output was skipped.
+    Lagged,
+    /// The daemon lost the terminal (its program was lost and replaced,
+    /// herdr-core restarted, an SSH host's link dropped) and found it again.
+    Reattached,
+}
+
+/// Why a stream ended. A phone treats a value it does not know as
+/// `unavailable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EndReason {
+    /// The terminal's program ended.
+    Exited,
+    /// The terminal could not be reached for a minute.
+    Unavailable,
+}
+
+/// One text message on `GET /v1/terminals/{id}/stream`, from the daemon to
+/// the phone. Binary messages on that stream are the terminal's output,
+/// and from the phone the bytes to type. A phone ignores a `type` it does
+/// not know.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum StreamMessage {
+    /// The terminal is this size, and the binary messages that follow
+    /// begin with a whole repaint of it. Sent first, and before every
+    /// later repaint.
+    Screen { columns: u16, rows: u16, reason: ScreenReason },
+    /// Whether typing would be refused now, with the error kind it would
+    /// get (`shell_input_off`, `agent_not_running`); null when it would be
+    /// taken. A hint: each thing typed is judged when it arrives.
+    Input { refused: Option<String> },
+    /// Something the phone sent was not typed, or not all of it. `kind` is
+    /// an error kind, as in `ErrorReply`.
+    Refused { kind: String, message: String },
+    /// The stream is over; the daemon closes it after this.
+    Ended {
+        reason: EndReason,
+        /// How the program ended, when `reason` is `exited`, if known.
+        exit_code: Option<i32>,
+    },
+    /// Sent after 15 seconds with nothing else, so a phone can tell a
+    /// quiet terminal from a dead connection.
+    Heartbeat {},
 }
 
 /// `GET /v1/agents/{id}/screen`: what is on an agent's screen now.

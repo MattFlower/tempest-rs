@@ -95,7 +95,15 @@ pub fn in_shell_mode(text: &str) -> bool {
     let starts = |line: &str| {
         let line = inside(line);
         let line = line.strip_prefix(['❯', '>', '›']).unwrap_or(line);
-        line.trim_start().starts_with('!')
+        // What an agent trims off first is not always what Rust calls
+        // white space (a byte-order mark, in Pi), and `！` is `!` to some.
+        let unseen = |c: &char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}')
+        };
+        let first = line.chars().find(|c| !unseen(c));
+        matches!(first, Some('!' | '！'))
     };
     match input_box(&lines) {
         Some(found) => {
@@ -473,6 +481,13 @@ mod tests {
 
     #[test]
     fn shell_mode_is_seen() {
+        // Behind what an agent trims off, and as the wide `！`.
+        assert!(in_shell_mode("> \u{feff}!ls"));
+        assert!(in_shell_mode("> \u{200b} ！ls"));
+        assert!(!in_shell_mode("> well done!"));
+        // What can be seen before it makes it a message.
+        assert!(!in_shell_mode("> 🎉!"));
+        assert!(!in_shell_mode("> …!"));
         let idle = |first: &str, footer: &str| {
             format!("! ls\n  ⎿  a.txt\n\n{RULE}\n{first}\n{RULE}\n  ~/app\n  -- INSERT -- {footer}")
         };

@@ -1021,7 +1021,7 @@ fn is_safe_path_component(part: &str) -> bool {
         && part != ".."
         && !part.contains('/')
         && !part.contains('\\')
-        && !part.contains('\0')
+        && !part.chars().any(char::is_control)
 }
 
 /// Ensure `dir` is a private, user-owned, non-symlink directory.
@@ -1968,14 +1968,26 @@ fn validate_capture_report_snapshot(
     {
         return Err("refused: capture reviewers do not match report reviewers".to_owned());
     }
-    let focused_reported = report.focused.as_ref().map_or(0, |f| f.reported);
-    if capture.reviewer_finding_counts[0] < report.reviewers[0].reported
-        || capture.reviewer_finding_counts[1] < report.reviewers[1].reported
-        || capture.reviewer_finding_counts[0] + capture.reviewer_finding_counts[1]
-            != report.reviewers[0].reported + report.reviewers[1].reported + focused_reported
-    {
+    let mut expected_counts = [report.reviewers[0].reported, report.reviewers[1].reported];
+    if let Some(focused) = &report.focused {
+        let focused_prefix = format!("{} ", focused.agent);
+        let Some(focused_idx) = report
+            .reviewers
+            .iter()
+            .rposition(|r| r.agent == focused.agent || r.agent.starts_with(&focused_prefix))
+        else {
+            return Err(
+                "refused: report focused pass agent does not match either reviewer".to_owned()
+            );
+        };
+        expected_counts[focused_idx] =
+            expected_counts[focused_idx]
+                .checked_add(focused.reported)
+                .ok_or_else(|| "refused: reviewer finding count overflow".to_owned())?;
+    }
+    if capture.reviewer_finding_counts != expected_counts {
         return Err(
-            "refused: capture reviewerFindingCounts are inconsistent with report reviewer/focused counts"
+            "refused: capture reviewerFindingCounts do not match report reviewer/focused counts"
                 .to_owned(),
         );
     }
@@ -2534,8 +2546,22 @@ pub fn format_summary(summary: &NonSensitiveSummary, as_json: bool) -> Result<St
             vdiag.marked_for_study_count,
         ));
     }
-    lines.push(format!("out={}", summary.output_path));
+    lines.push(format!("out={}", sanitize_single_line(&summary.output_path)));
     Ok(lines.join("\n"))
+}
+
+fn sanitize_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Execute one CLI invocation from an argument iterator (excluding argv[0]),

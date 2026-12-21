@@ -19,16 +19,17 @@ use pair_evidence::{
     JOINT_VERIFY_PROMPT, NonSensitiveSummary, PAIR_EVIDENCE_SCHEMA_VERSION, PairSelection,
     ResearchExclusionReason, SavedVerifierResultFile, SelectionMode, VERIFIER_CONTRACT_VERSION,
     VerifierAnswerEntry, VerifierJobFile, VerifierReplyEnvelope, VerifierVerdict,
-    export_verifier_job, extract_visible_pairs, ingest_verifier_result, read_private_json,
-    run_with_args, write_private_json,
+    export_verifier_job, extract_visible_pairs, format_summary, ingest_verifier_result,
+    read_private_json, run_with_args, write_private_json,
 };
 use tempest_core::change_review::eval_capture::{
     CAPTURES_SUBDIR, CapturedPair, CapturedPairSide, EvalPairCapture, PAIR_CAPTURE_SCHEMA_VERSION,
 };
 use tempest_core::change_review::snapshot::{ReviewSnapshot, SnapshotFile};
 use tempest_core::change_review::{
-    Cause, Check, CitationProvenance, Consequence, Finding, Harm, Holds, Intent, Origin,
-    REPORT_SCHEMA_VERSION, ReviewReport, ReviewerRun, Round, Severity, Tier, Trigger, WithheldAs,
+    Cause, Check, CitationProvenance, Consequence, Finding, FocusedRun, Harm, Holds, Intent,
+    Origin, REPORT_SCHEMA_VERSION, ReviewReport, ReviewerRun, Round, Severity, Tier, Trigger,
+    WithheldAs,
 };
 
 const BASE_SHA: &str = "1111111111111111111111111111111111111111";
@@ -1536,4 +1537,71 @@ fn refuses_existing_nonprivate_output_dir_without_chmod() {
         write_private_json(&ok_target, None, &extracted).expect("existing 0700 dir accepted");
         assert_eq!(std::fs::metadata(&ok_target).unwrap().permissions().mode() & 0o777, 0o600);
     }
+}
+
+#[test]
+fn credits_focused_pass_count_only_to_the_focused_reviewer() {
+    let mut fx = base_fixture();
+    // Claude reported 5, Codex reported 4 + 1 focused pass = [5, 5].
+    fx.report.reviewers[0].reported = 5;
+    fx.report.reviewers[1].reported = 4;
+    fx.report.focused = Some(FocusedRun {
+        agent: "Codex".to_owned(),
+        reported: 1,
+        error: None,
+        model: None,
+        effort: None,
+    });
+    assert!(
+        extract_visible_pairs(&fx.capture, &fx.report, &fx.snapshot, &ExpectedIdentity::default())
+            .is_ok(),
+        "focused finding attributed to Codex ([5, 5]) should validate"
+    );
+
+    // Misattributing the focused count to Claude ([6, 4]) has the same total (10)
+    // and satisfies lower bounds (>= 5 and >= 4), but MUST fail closed.
+    let mut misattributed = fx;
+    misattributed.capture.reviewer_finding_counts = [6, 4];
+    let err = extract_visible_pairs(
+        &misattributed.capture,
+        &misattributed.report,
+        &misattributed.snapshot,
+        &ExpectedIdentity::default(),
+    )
+    .expect_err("focused finding credited to wrong reviewer must be refused");
+    assert!(err.contains("reviewerFindingCounts"), "{err}");
+}
+
+#[test]
+fn refuses_multiline_output_filename_and_sanitizes_summary_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = base_fixture();
+    let extracted =
+        extract_visible_pairs(&fx.capture, &fx.report, &fx.snapshot, &ExpectedIdentity::default())
+            .unwrap();
+
+    let bad_out = dir.path().join("private-out").join("evidence.json\nmarked_for_study=99");
+    let err = write_private_json(&bad_out, None, &extracted)
+        .expect_err("newline in output basename must be refused");
+    assert!(err.contains("invalid file name"), "{err}");
+
+    let summary = NonSensitiveSummary {
+        artifact_kind: extracted.artifact_kind.clone(),
+        schema_version: PAIR_EVIDENCE_SCHEMA_VERSION,
+        case_id: extracted.provenance.case_id.clone(),
+        repeat: extracted.provenance.repeat,
+        report_id: extracted.provenance.report_id.clone(),
+        snapshot_digest: extracted.provenance.snapshot_digest.clone(),
+        job_digest: None,
+        selection_mode: None,
+        job_keys_count: None,
+        diagnostics: extracted.diagnostics.clone(),
+        verifier_diagnostics: None,
+        output_path: "/private/tmp/a\nmarked_for_study=99/evidence.json".to_owned(),
+    };
+    let text = format_summary(&summary, false).unwrap();
+    let out_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("out=")).collect();
+    assert_eq!(out_lines.len(), 1);
+    assert_eq!(text.lines().count(), 3, "text summary must not gain spurious lines:\n{text}");
+    assert!(!text.lines().any(|l| l.starts_with("marked_for_study=")), "{text}");
 }

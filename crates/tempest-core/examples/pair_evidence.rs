@@ -269,8 +269,8 @@ pub struct PairDiagnostics {
     pub pending_ask_findings_in_report: usize,
 }
 
-/// Non-sensitive provenance header for extracted pair evidence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Provenance header for extracted pair evidence (redacts file paths in `Debug`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PairEvidenceProvenance {
     pub case_id: String,
@@ -286,6 +286,26 @@ pub struct PairEvidenceProvenance {
     pub snapshot_digest: String,
     pub snapshot_diff_truncated: bool,
     pub visible_paired_files: Vec<String>,
+}
+
+impl fmt::Debug for PairEvidenceProvenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairEvidenceProvenance")
+            .field("case_id", &self.case_id)
+            .field("repeat", &self.repeat)
+            .field("split", &self.split)
+            .field("report_id", &self.report_id)
+            .field("report_schema_version", &self.report_schema_version)
+            .field("capture_schema_version", &self.capture_schema_version)
+            .field("base", &self.base)
+            .field("head", &self.head)
+            .field("reviewers", &self.reviewers)
+            .field("pairing_mode", &self.pairing_mode)
+            .field("snapshot_digest", &self.snapshot_digest)
+            .field("snapshot_diff_truncated", &self.snapshot_diff_truncated)
+            .field("visible_paired_files_count", &self.visible_paired_files.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Pending `Ask first` finding context from the saved report.
@@ -836,8 +856,8 @@ impl fmt::Debug for IngestedPairRecord {
     }
 }
 
-/// Non-sensitive provenance header for ingested verified pair evidence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Provenance header for ingested verified pair evidence (redacts file paths in `Debug`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngestedEvidenceProvenance {
     pub case_id: String,
@@ -859,6 +879,30 @@ pub struct IngestedEvidenceProvenance {
     pub run_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub model: Option<String>,
+}
+
+impl fmt::Debug for IngestedEvidenceProvenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IngestedEvidenceProvenance")
+            .field("case_id", &self.case_id)
+            .field("repeat", &self.repeat)
+            .field("split", &self.split)
+            .field("report_id", &self.report_id)
+            .field("report_schema_version", &self.report_schema_version)
+            .field("capture_schema_version", &self.capture_schema_version)
+            .field("base", &self.base)
+            .field("head", &self.head)
+            .field("reviewers", &self.reviewers)
+            .field("pairing_mode", &self.pairing_mode)
+            .field("snapshot_digest", &self.snapshot_digest)
+            .field("job_digest", &self.job_digest)
+            .field("snapshot_diff_truncated", &self.snapshot_diff_truncated)
+            .field("visible_paired_files_count", &self.visible_paired_files.len())
+            .field("selection_mode", &self.selection_mode)
+            .field("run_label", &self.run_label)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Private machine-readable output of `ingest-verifier`.
@@ -1121,9 +1165,10 @@ pub fn extract_visible_pairs(
     let mut seen_slots_a: HashSet<usize> = HashSet::new();
     let mut seen_slots_b: HashSet<usize> = HashSet::new();
 
-    for pair in &capture.accepted_pairs {
+    for (pair_idx, pair) in capture.accepted_pairs.iter().enumerate() {
         validate_pair_entry(
             capture,
+            pair_idx,
             pair,
             &report_by_id,
             &mut seen_finding_ids,
@@ -1135,15 +1180,14 @@ pub fn extract_visible_pairs(
         validated_pairs.push((report_idx, pair, finding));
     }
 
-    for finding in &report.findings {
+    for (idx, finding) in report.findings.iter().enumerate() {
         if finding.corroborated
             && !finding.architecture
             && finding.carried.is_none()
             && !seen_finding_ids.contains(finding.id.as_str())
         {
             return Err(format!(
-                "refused: corroborated report finding '{}' is missing from pair capture",
-                finding.id
+                "refused: corroborated report finding at index {idx} is missing from pair capture"
             ));
         }
     }
@@ -1420,17 +1464,19 @@ pub fn export_verifier_job(
             }
             let mut seen = HashSet::new();
             let mut ordered = Vec::with_capacity(ids.len());
-            for id in ids {
+            for (idx, id) in ids.iter().enumerate() {
                 let trimmed = id.trim();
                 if trimmed.is_empty() {
                     return Err("refused: empty finding id in selection".to_owned());
                 }
                 if !seen.insert(trimmed) {
-                    return Err(format!("refused: duplicate finding id '{trimmed}' in selection"));
+                    return Err(format!(
+                        "refused: duplicate finding id in selection at index {idx}"
+                    ));
                 }
                 let Some(pair) = pair_by_id.get(trimmed) else {
                     return Err(format!(
-                        "refused: finding id '{trimmed}' is not a visible paired finding in report '{}'",
+                        "refused: finding id at index {idx} is not a visible paired finding in report '{}'",
                         extracted.provenance.report_id
                     ));
                 };
@@ -1864,8 +1910,7 @@ fn validate_capture_report_snapshot(
     }
     if capture.split != ALLOWED_CAPTURE_SPLIT {
         return Err(format!(
-            "refused: pair capture split '{}' is outside allowed dev-only scope ('{ALLOWED_CAPTURE_SPLIT}')",
-            capture.split
+            "refused: pair capture split is outside allowed dev-only scope ('{ALLOWED_CAPTURE_SPLIT}')"
         ));
     }
     if capture.repeat == 0 {
@@ -1993,19 +2038,21 @@ fn validate_capture_report_snapshot(
     }
 
     let mut report_ids = HashSet::with_capacity(report.findings.len());
-    for finding in &report.findings {
+    for (idx, finding) in report.findings.iter().enumerate() {
         if finding.id.trim().is_empty() || finding.id != finding.id.trim() {
             return Err("refused: report contains an empty or untrimmed finding id".to_owned());
         }
         if !report_ids.insert(finding.id.as_str()) {
-            return Err(format!("refused: report contains duplicate finding id '{}'", finding.id));
+            return Err(format!("refused: report contains duplicate finding id at index {idx}"));
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_pair_entry<'a>(
     capture: &EvalPairCapture,
+    pair_idx: usize,
     pair: &'a CapturedPair,
     report_by_id: &HashMap<&str, (usize, &Finding)>,
     seen_finding_ids: &mut HashSet<&'a str>,
@@ -2014,73 +2061,69 @@ fn validate_pair_entry<'a>(
     seen_slots_b: &mut HashSet<usize>,
 ) -> Result<(), String> {
     if pair.pre_sort_id.trim().is_empty() || pair.pre_sort_id != pair.pre_sort_id.trim() {
-        return Err("refused: captured pair has empty or untrimmed preSortId".to_owned());
+        return Err(format!(
+            "refused: captured pair at index {pair_idx} has empty or untrimmed preSortId"
+        ));
     }
     if pair.finding_id.trim().is_empty() || pair.finding_id != pair.finding_id.trim() {
-        return Err("refused: captured pair has empty or untrimmed findingId".to_owned());
+        return Err(format!(
+            "refused: captured pair at index {pair_idx} has empty or untrimmed findingId"
+        ));
     }
     if !seen_pre_sort_ids.insert(pair.pre_sort_id.as_str()) {
-        return Err(format!("refused: duplicate preSortId '{}' in pair capture", pair.pre_sort_id));
+        return Err(format!("refused: duplicate preSortId in pair capture at index {pair_idx}"));
     }
     if !seen_finding_ids.insert(pair.finding_id.as_str()) {
         return Err(format!(
-            "refused: duplicate final findingId '{}' in pair capture",
-            pair.finding_id
+            "refused: duplicate final findingId in pair capture at index {pair_idx}"
         ));
     }
     if pair.slot_a >= capture.reviewer_finding_counts[0]
         || pair.slot_b >= capture.reviewer_finding_counts[1]
     {
         return Err(format!(
-            "refused: captured pair '{}' has out-of-bounds reviewer slot",
-            pair.finding_id
+            "refused: captured pair at index {pair_idx} has out-of-bounds reviewer slot"
         ));
     }
     if !seen_slots_a.insert(pair.slot_a) || !seen_slots_b.insert(pair.slot_b) {
         return Err(format!(
-            "refused: captured pair '{}' reuses a reviewer slot (pairing must be 1-to-1)",
-            pair.finding_id
+            "refused: captured pair at index {pair_idx} reuses a reviewer slot (pairing must be 1-to-1)"
         ));
     }
 
-    validate_side(&pair.side_a, 0, pair.slot_a, &capture.reviewers[0], &pair.finding_id)?;
-    validate_side(&pair.side_b, 1, pair.slot_b, &capture.reviewers[1], &pair.finding_id)?;
+    validate_side(&pair.side_a, 0, pair.slot_a, &capture.reviewers[0], pair_idx)?;
+    validate_side(&pair.side_b, 1, pair.slot_b, &capture.reviewers[1], pair_idx)?;
 
     if pair.lead_reviewer > 1 {
         return Err(format!(
-            "refused: captured pair '{}' has invalid leadReviewer {}",
-            pair.finding_id, pair.lead_reviewer
+            "refused: captured pair at index {pair_idx} has invalid leadReviewer {}",
+            pair.lead_reviewer
         ));
     }
     if pair.lead_agent != capture.reviewers[pair.lead_reviewer] {
         return Err(format!(
-            "refused: captured pair '{}' leadAgent does not match leadReviewer",
-            pair.finding_id
+            "refused: captured pair at index {pair_idx} leadAgent does not match leadReviewer"
         ));
     }
 
     let Some(&(_, finding)) = report_by_id.get(pair.finding_id.as_str()) else {
         return Err(format!(
-            "refused: captured pair final findingId '{}' not found in saved report",
-            pair.finding_id
+            "refused: captured pair at index {pair_idx} final findingId not found in saved report"
         ));
     };
     if tier_as_str(finding.tier) != pair.final_tier {
         return Err(format!(
-            "refused: captured pair '{}' finalTier does not match settled report tier",
-            pair.finding_id
+            "refused: captured pair at index {pair_idx} finalTier does not match settled report tier"
         ));
     }
     if finding.architecture || finding.carried.is_some() {
         return Err(format!(
-            "refused: report finding '{}' is architecture or carried, cannot match captured pair",
-            pair.finding_id
+            "refused: report finding for captured pair at index {pair_idx} is architecture or carried, cannot match captured pair"
         ));
     }
     if !finding.corroborated {
         return Err(format!(
-            "refused: report finding '{}' is not corroborated, cannot match captured pair",
-            pair.finding_id
+            "refused: report finding for captured pair at index {pair_idx} is not corroborated, cannot match captured pair"
         ));
     }
     if finding.reviewers.len() != 2
@@ -2088,8 +2131,7 @@ fn validate_pair_entry<'a>(
         || finding.reviewers[1] != capture.reviewers[1]
     {
         return Err(format!(
-            "refused: report finding '{}' reviewers do not match capture reviewers",
-            pair.finding_id
+            "refused: report finding for captured pair at index {pair_idx} reviewers do not match capture reviewers"
         ));
     }
 
@@ -2101,16 +2143,14 @@ fn validate_pair_entry<'a>(
         || finding.severity.as_str() != lead_side.severity
     {
         return Err(format!(
-            "refused: report finding '{}' does not match native captured lead fields (possible pre-sort or stale ID)",
-            pair.finding_id
+            "refused: report finding for captured pair at index {pair_idx} does not match native captured lead fields (possible pre-sort or stale ID)"
         ));
     }
     let expected_grounded = pair.side_a.grounded || pair.side_b.grounded;
     let expected_focused = pair.side_a.focused || pair.side_b.focused;
     if finding.grounded != expected_grounded || finding.focused != expected_focused {
         return Err(format!(
-            "refused: report finding '{}' grounded/focused flags do not match captured pair sides",
-            pair.finding_id
+            "refused: report finding for captured pair at index {pair_idx} grounded/focused flags do not match captured pair sides"
         ));
     }
     Ok(())
@@ -2121,19 +2161,19 @@ fn validate_side(
     expected_reviewer: usize,
     expected_slot: usize,
     expected_agent: &str,
-    finding_id: &str,
+    pair_idx: usize,
 ) -> Result<(), String> {
     if side.reviewer != expected_reviewer
         || side.slot != expected_slot
         || side.agent != expected_agent
     {
         return Err(format!(
-            "refused: captured pair '{finding_id}' side metadata does not match reviewer slot"
+            "refused: captured pair at index {pair_idx} side metadata does not match reviewer slot"
         ));
     }
     if !matches!(side.severity.as_str(), "nit" | "minor" | "major" | "blocker") {
         return Err(format!(
-            "refused: captured pair '{finding_id}' side has unrecognized severity"
+            "refused: captured pair at index {pair_idx} side has unrecognized severity"
         ));
     }
     Ok(())
@@ -2367,10 +2407,11 @@ where
         "extract" => Subcommand::Extract,
         "export-verifier" => Subcommand::ExportVerifier,
         "ingest-verifier" => Subcommand::IngestVerifier,
-        other => {
-            return Err(format!(
-                "unknown subcommand '{other}' (expected extract, export-verifier, or ingest-verifier)"
-            ));
+        _ => {
+            return Err(
+                "unknown subcommand (expected extract, export-verifier, or ingest-verifier)"
+                    .to_owned(),
+            );
         }
     };
 
@@ -2399,7 +2440,7 @@ where
                 let raw = value()?;
                 let n = raw
                     .parse::<usize>()
-                    .map_err(|_| format!("--repeat must be a positive integer, not '{raw}'"))?;
+                    .map_err(|_| "--repeat must be a positive integer".to_owned())?;
                 if n == 0 {
                     return Err("--repeat must be >= 1".to_owned());
                 }
@@ -2414,7 +2455,7 @@ where
             "--verifier-result" => verifier_result = Some(PathBuf::from(value()?)),
             "--out" => out = PathBuf::from(value()?),
             "--summary-json" => summary_json = true,
-            other => return Err(format!("unknown option '{other}'")),
+            _ => return Err("unknown option".to_owned()),
         }
     }
 

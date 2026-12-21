@@ -1615,3 +1615,86 @@ fn refuses_multiline_output_filename_and_sanitizes_summary_path() {
         format_summary(&literal_summary, false).unwrap(),
     );
 }
+
+#[test]
+fn validation_errors_and_debug_output_never_echo_private_values_or_filenames() {
+    let fx = base_fixture();
+
+    // F4: Debug output on extracted and ingested artifacts must NOT print snapshot filenames.
+    let extracted =
+        extract_visible_pairs(&fx.capture, &fx.report, &fx.snapshot, &ExpectedIdentity::default())
+            .unwrap();
+    let ext_dbg = format!("{extracted:?}");
+    for path in ["src/poller.rs", "src/cache.rs", "src/helper.rs"] {
+        assert!(!ext_dbg.contains(path), "extracted Debug leaked filename {path}: {ext_dbg}");
+    }
+    let job = export_verifier_job(&extracted, &PairSelection::ResearchCandidates).unwrap();
+    let saved = saved_envelope(
+        &job,
+        vec![VerifierAnswerEntry {
+            key: "K1".to_owned(),
+            verdict: VerifierVerdict::Additional,
+            reason: "Early return skips clearing stale_warning.".to_owned(),
+            test: "Call poll_mergeability with pending_ci=true and ok=true.".to_owned(),
+            file: "src/poller.rs".to_owned(),
+            quote: "state.stale_warning = None;".to_owned(),
+        }],
+    );
+    let ingested = ingest_verifier_result(&extracted, &job, &saved).unwrap();
+    let ing_dbg = format!("{ingested:?}");
+    for path in ["src/poller.rs", "src/cache.rs", "src/helper.rs"] {
+        assert!(!ing_dbg.contains(path), "ingested Debug leaked filename {path}: {ing_dbg}");
+    }
+
+    // F2 & F3: Untrusted split, preSortId, findingId, and --finding-ids values must never be echoed.
+    let mut bad_split = base_fixture();
+    bad_split.capture.split = "CANARY_SPLIT_SECRET".to_owned();
+    let err = extract_visible_pairs(
+        &bad_split.capture,
+        &bad_split.report,
+        &bad_split.snapshot,
+        &ExpectedIdentity::default(),
+    )
+    .unwrap_err();
+    assert!(!err.contains("CANARY_SPLIT_SECRET"), "{err}");
+
+    let mut bad_presort = base_fixture();
+    bad_presort.capture.accepted_pairs[0].pre_sort_id = "CANARY_PRESORT_SECRET".to_owned();
+    bad_presort.capture.accepted_pairs[1].pre_sort_id = "CANARY_PRESORT_SECRET".to_owned();
+    let err = extract_visible_pairs(
+        &bad_presort.capture,
+        &bad_presort.report,
+        &bad_presort.snapshot,
+        &ExpectedIdentity::default(),
+    )
+    .unwrap_err();
+    assert!(!err.contains("CANARY_PRESORT_SECRET"), "{err}");
+
+    let mut bad_finding_id = base_fixture();
+    bad_finding_id.capture.accepted_pairs[0].finding_id = "CANARY_FINDING_ID_SECRET".to_owned();
+    let err = extract_visible_pairs(
+        &bad_finding_id.capture,
+        &bad_finding_id.report,
+        &bad_finding_id.snapshot,
+        &ExpectedIdentity::default(),
+    )
+    .unwrap_err();
+    assert!(!err.contains("CANARY_FINDING_ID_SECRET"), "{err}");
+
+    let err = export_verifier_job(
+        &extracted,
+        &PairSelection::ExplicitFindingIds(vec!["CANARY_PASTED_TITLE_SECRET".to_owned()]),
+    )
+    .unwrap_err();
+    assert!(!err.contains("CANARY_PASTED_TITLE_SECRET"), "{err}");
+
+    let err = export_verifier_job(
+        &extracted,
+        &PairSelection::ExplicitFindingIds(vec![
+            "CANARY_DUP_ID_SECRET".to_owned(),
+            "CANARY_DUP_ID_SECRET".to_owned(),
+        ]),
+    )
+    .unwrap_err();
+    assert!(!err.contains("CANARY_DUP_ID_SECRET"), "{err}");
+}

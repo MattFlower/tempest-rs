@@ -1604,4 +1604,14 @@ fn refuses_multiline_output_filename_and_sanitizes_summary_path() {
     assert_eq!(out_lines.len(), 1);
     assert_eq!(text.lines().count(), 3, "text summary must not gain spurious lines:\n{text}");
     assert!(!text.lines().any(|l| l.starts_with("marked_for_study=")), "{text}");
+
+    // Tab vs literal `\t` in directory names must stay distinct in text summaries.
+    let mut tab_summary = summary.clone();
+    tab_summary.output_path = "/private/tmp/run\t1/evidence.json".to_owned();
+    let mut literal_summary = summary;
+    literal_summary.output_path = "/private/tmp/run\\t1/evidence.json".to_owned();
+    assert_ne!(
+        format_summary(&tab_summary, false).unwrap(),
+        format_summary(&literal_summary, false).unwrap(),
+    );
 }

@@ -2553,7 +2553,7 @@ pub fn format_summary(summary: &NonSensitiveSummary, as_json: bool) -> Result<St
 fn sanitize_single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if ch.is_control() {
+        if ch == '\\' || ch.is_control() {
             for esc in ch.escape_default() {
                 out.push(esc);
             }

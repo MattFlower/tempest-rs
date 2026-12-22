@@ -548,6 +548,58 @@ cargo run --release -p tempest-core --example review_eval -- \
   overlap with Tempest's data directory, the reviewed worktree, or the source
   `--repo` checkout, or resuming over existing reports without matching pair
   captures) fails closed before running reviewers.
+- **Offline paired regression evidence (`examples/pair_evidence.rs`):**
+  an example-only offline evaluator (zero provider calls; zero changes to live
+  behavior, prompts, report/grade schemas, permissions, pairing/credit,
+  re-review, defaults, or UI) consuming `review_eval --capture-pairs` dev v1
+  captures together with the saved full v2 `ReviewReport` and matching
+  `ReviewSnapshot`:
+  ```sh
+  # Extract visible pairs (Fix, Ask, Follow-up) and exact snapshot sources:
+  cargo run -p tempest-core --example pair_evidence -- extract \
+      --eval-dir <scratch eval dir> --case <case_id> [--repeat 1] \
+      --out <private dir>/extracted.json [--summary-json]
+
+  # Export a digest-bound joint verifier job (retaining all visible paired files):
+  cargo run -p tempest-core --example pair_evidence -- export-verifier \
+      --eval-dir <scratch eval dir> --case <case_id> [--repeat 1] \
+      [--finding-ids F4,F1 | --candidates-only] \
+      --out <private dir>/job.json [--summary-json]
+
+  # Ingest a saved offline verifier result bound to exact jobDigest & snapshotDigest:
+  cargo run -p tempest-core --example pair_evidence -- ingest-verifier \
+      --eval-dir <scratch eval dir> --case <case_id> [--repeat 1] \
+      --job <private dir>/job.json --verifier-result <private dir>/result.json \
+      --out <private dir>/ingested.json [--summary-json]
+  ```
+  Explicit file flags (`--capture FILE --report FILE --snapshot FILE [--case ID] [--repeat N]`)
+  are supported as an alternative to `--eval-dir`. Validation fails closed on
+  non-`dev` splits, re-reviews, mismatched/stale/ambiguous IDs, reviewer slots,
+  pre-sort vs final settled `findingId` mismatches, or missing/empty/truncated
+  snapshot files; both `skipped`-with-zero and `model`-with-zero accepted pair
+  captures extract cleanly (while `export-verifier` refuses empty selections).
+  All visible tiers (`Fix`, `Ask`, `FollowUp`) are retained as visible pairs and
+  verifier inputs (while `Withheld` pairs are counted and excluded), and
+  `sources` always retains exact snapshot contents for all visible paired files
+  in the same report even when exporting a subset. `ingest-verifier` enforces
+  the research `joint-verify-v1` contract via typed `Deserialize` +
+  `deny_unknown_fields` (rejecting repeated JSON object keys inside `reply` and
+  `rawReply`, wrong key sets, invalid verdicts, `test`/`reason` mixing, and
+  quotes that are not verbatim contiguous 12–240 character substrings of an
+  exact supplied file), keeps secondary evidence strictly separate from
+  immutable lead accounts and authorization, marks only qualifying `Fix`
+  candidates (`Fix`, checked `holds == yes`, `grounded`, `same_file`,
+  `non_security`) for study (`isResearchCandidate` / `markedForStudy`), and
+  emits downstream comparison arms (`leadOnly`, `leadPlusTest`,
+  `leadPlusTestAndReason`). All outputs are written atomically with mode `0600`
+  inside a private `0700` user-owned directory (refusing any existing
+  non-private directory without modifying its permissions), refusing any
+  pre-existing `--out` file (preserving existing bytes), symlinks, real Tempest
+  data directories, and the reviewed worktree; `jobDigest` binds the full
+  deterministic extracted context (including `pendingAsks`, slots, tiers, and
+  eligibility) alongside the verifier selection, mapping, and prompt;
+  stdout/stderr and error messages never echo private source, scenarios,
+  titles, requests, or quotes.
 - **Other ways to review** can be measured on the same cases: `--agent
   antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
   those commands as they ship, graded by their own ratings.

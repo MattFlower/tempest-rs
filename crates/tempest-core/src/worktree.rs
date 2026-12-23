@@ -3296,4 +3296,44 @@ mod tests {
             "all_repo_worktree_paths should still include offline linked worktree: {all_paths:?}"
         );
     }
+
+    #[test]
+    fn add_repo_on_jj_repo_includes_default_worktree() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let mut manager = fixture.manager();
+
+        for (dir_name, init_cmd) in [
+            ("jj-colocated", "jj --quiet git init --colocate ."),
+            ("jj-noncolocated", "jj --quiet git init --no-colocate ."),
+        ] {
+            let repo_dir = fixture.root.join(dir_name);
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            sh(&repo_dir, init_cmd);
+
+            let repo_path = repo_dir.to_str().unwrap();
+            let repo = manager.add_repo(repo_path).unwrap();
+            assert_eq!(repo.vcs_type, VcsType::Jj);
+
+            let initial = manager.worktrees(&repo.id);
+            let initial_summary: Vec<(&str, &str)> =
+                initial.iter().map(|w| (w.name.as_str(), w.path.as_str())).collect();
+            assert_eq!(
+                initial_summary,
+                [("default", repo_path)],
+                "{dir_name}: newly added jj repository must include its default worktree"
+            );
+
+            let created = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+            let refreshed = manager.refresh_worktrees(&repo.id);
+            let names: Vec<&str> = refreshed.iter().map(|w| w.name.as_str()).collect();
+            assert!(
+                names.contains(&"default") && names.contains(&created.worktree.name.as_str()),
+                "{dir_name}: refreshed jj worktrees should include both default and new workspace: {names:?}"
+            );
+        }
+    }
 }

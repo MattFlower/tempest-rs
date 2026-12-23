@@ -121,16 +121,129 @@ const BOOKMARK_TEMPLATE: &str =
 /// repo-relative path without trimming spaces or formatting renames as `{a => b}`.
 pub(crate) const CHANGED_FILES_TEMPLATE: &str = r#"status_char ++ "\x00" ++ path ++ "\x03""#;
 
+const WORKSPACE_LIST_TEMPLATE: &str = r#"name ++ "\x00" ++ target.change_id() ++ "\n""#;
+
+pub(crate) fn is_unsupported_template_flag(err: &VcsError) -> bool {
+    let msg = err.0.as_str();
+    (msg.contains("'-T'") || msg.contains("'--template'"))
+        && (msg.contains("unexpected argument") || msg.contains("wasn't expected"))
+}
+
+fn decode_jj_quoted_string(after_open_quote: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = after_open_quote.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &after_open_quote[idx + 1..])),
+            '\\' => match chars.next()?.1 {
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'n' => out.push('\n'),
+                '0' => out.push('\0'),
+                'e' => out.push('\x1b'),
+                'x' => {
+                    let hi = chars.next()?.1.to_digit(16)?;
+                    let lo = chars.next()?.1.to_digit(16)?;
+                    out.push(char::from((hi * 16 + lo) as u8));
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Decode a single Jujutsu `RefSymbol` formatted by `jj` templates (bare
+/// identifier or double-quoted string with `jj` backslash escapes).
+pub(crate) fn parse_ref_symbol(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(quoted) = trimmed.strip_prefix('"') else {
+        return Some(trimmed.to_owned());
+    };
+    let (name, rest) = decode_jj_quoted_string(quoted)?;
+    rest.trim().is_empty().then_some(name)
+}
+
+/// Split one line of default `jj workspace list` output into its decoded
+/// workspace name and the text following `:`. Handles both older Jujutsu
+/// (`name: <change-id> ...`) and Jujutsu 0.45+ (`name (current): <path> <change-id> ...`),
+/// including double-quoted workspace names with spaces, colons, or `(current)`.
+pub(crate) fn split_workspace_line(line: &str) -> Option<(String, &str)> {
+    let line = line.trim_start();
+    if let Some(quoted) = line.strip_prefix('"') {
+        let (name, rest) = decode_jj_quoted_string(quoted)?;
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("(current)").map(str::trim_start).unwrap_or(rest);
+        let after_colon = rest.strip_prefix(':')?;
+        return (!name.is_empty()).then_some((name, after_colon));
+    }
+    let (before_colon, after_colon) = line.split_once(':')?;
+    let name = before_colon.trim();
+    let name = name.strip_suffix(" (current)").unwrap_or(name).trim_end();
+    (!name.is_empty()).then(|| (name.to_owned(), after_colon))
+}
+
+fn is_jj_change_id_token(token: &str) -> bool {
+    token.len() >= 8 && token.bytes().all(|b| matches!(b, b'k'..=b'z'))
+}
+
+fn is_hex_commit_token(token: &str) -> bool {
+    token.len() >= 6 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Parse `jj workspace list -T WORKSPACE_LIST_TEMPLATE` output
+/// (`<RefSymbol>\0<change_id>\n`).
+fn parse_workspace_list_template(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (raw_name, change_id) = line.split_once('\0')?;
+            let name = parse_ref_symbol(raw_name)?;
+            let change_id = change_id.trim();
+            (!name.is_empty() && !change_id.is_empty()).then(|| (name, change_id.to_owned()))
+        })
+        .collect()
+}
+
 /// Each workspace's name and the change it is on, from `jj workspace list`
-/// (`name: changeid commitid description`).
+/// (`name: changeid commitid description`, or `name (current): <path> changeid commitid ...`
+/// in Jujutsu 0.44+).
 pub fn parse_workspace_list(output: &str) -> Vec<(String, String)> {
     output
         .lines()
         .filter_map(|line| {
-            let (name, rest) = line.split_once(':')?;
-            let change_id = rest.split_whitespace().next()?;
-            let name = name.trim();
-            (!name.is_empty()).then(|| (name.to_owned(), change_id.to_owned()))
+            let (name, rest) = split_workspace_line(line)?;
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let is_path_start =
+                |tok: &str| tok == "." || tok == ".." || tok.contains('/') || tok.contains('\\');
+            let is_pair = |i: usize| {
+                i + 1 < tokens.len()
+                    && is_jj_change_id_token(tokens[i])
+                    && is_hex_commit_token(tokens[i + 1])
+            };
+            // Pre-0.44 lines have no leading workspace path and start directly
+            // with `<change_id> ...`, even when abbreviated shorter than 8 chars.
+            let change_id = if let Some(&first) = tokens.first()
+                && !is_path_start(first)
+            {
+                Some(first)
+            } else if let Some(mut idx) = (1..tokens.len().saturating_sub(1)).find(|&i| is_pair(i))
+            {
+                // When a workspace path containing spaces ends with ID-shaped
+                // words immediately before the real `<change_id> <commit_id>`,
+                // advance across any contiguous ID pairs.
+                while is_pair(idx + 2) {
+                    idx += 2;
+                }
+                Some(tokens[idx])
+            } else {
+                tokens.iter().copied().find(|tok| !is_path_start(tok))
+            }?;
+            Some((name, change_id.to_owned()))
         })
         .collect()
 }
@@ -294,10 +407,22 @@ impl<'a> JjChanges<'a> {
         let revset = revset.filter(|revset| !revset.trim().is_empty()).unwrap_or(DEFAULT_REVSET);
         let output = self.run(&["log", "--color=never", "-r", revset, "-T", LOG_TEMPLATE])?;
         // Without the workspace list the log is still worth showing.
-        let workspaces = self
-            .run(&["workspace", "list"])
-            .map(|list| parse_workspace_list(&list))
-            .unwrap_or_default();
+        let workspaces = match self.run(&[
+            "--no-pager",
+            "--color=never",
+            "workspace",
+            "list",
+            "--ignore-working-copy",
+            "-T",
+            WORKSPACE_LIST_TEMPLATE,
+        ]) {
+            Ok(list) => parse_workspace_list_template(&list),
+            Err(err) if is_unsupported_template_flag(&err) => self
+                .run(&["--no-pager", "--color=never", "workspace", "list", "--ignore-working-copy"])
+                .map(|list| parse_workspace_list(&list))
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
         Ok(parse_log(&output, &workspaces))
     }
 
@@ -676,13 +801,48 @@ mod tests {
         );
 
         let workspaces = parse_workspace_list(
-            "default: kkmpptxz aaa111 (no description set)\nfix-login: zzzzyyyy bbb222 Fix: the login\n",
+            "default: kkmpptxz aaa111 (no description set)\n\
+             fix-login: zzzzyyyy bbb222 Fix: the login\n\
+             short-id: wxyz deadbeef refer to nkktsxox 4fbd0b6e\n",
         );
         assert_eq!(
             workspaces,
             [
                 ("default".to_owned(), "kkmpptxz".to_owned()),
-                ("fix-login".to_owned(), "zzzzyyyy".to_owned())
+                ("fix-login".to_owned(), "zzzzyyyy".to_owned()),
+                ("short-id".to_owned(), "wxyz".to_owned()),
+            ]
+        );
+
+        // Jujutsu 0.45+ format with `(current)` and workspace root paths (including spaces
+        // and ID-shaped words inside the path).
+        let modern_workspaces = parse_workspace_list(
+            "default (current): . kkmpptxz aaa111 (no description set)\n\
+             \"with space\": ../ws/with space zzzzyyyy bbb222 Fix: the login\n\
+             feature: ../ws/topic wxyz dead kkmpptxz 1a2b3c4d Fix login\n\
+             adjacent: ../ws/topic kkkkkkkk deadbeef nkktsxox 4fbd0b6e (empty)\n\
+             \"foo (current)\" (current): . nkktsxox 4fbd0b6e (empty)\n",
+        );
+        assert_eq!(
+            modern_workspaces,
+            [
+                ("default".to_owned(), "kkmpptxz".to_owned()),
+                ("with space".to_owned(), "zzzzyyyy".to_owned()),
+                ("feature".to_owned(), "kkmpptxz".to_owned()),
+                ("adjacent".to_owned(), "nkktsxox".to_owned()),
+                ("foo (current)".to_owned(), "nkktsxox".to_owned()),
+            ]
+        );
+
+        let templated_workspaces = parse_workspace_list_template(
+            "default\0kkmpptxzrsvw\n\"with space\"\0zzzzyyyy1234\n\"a\\\"b\\\\c\"\0nkktsxox\n",
+        );
+        assert_eq!(
+            templated_workspaces,
+            [
+                ("default".to_owned(), "kkmpptxzrsvw".to_owned()),
+                ("with space".to_owned(), "zzzzyyyy1234".to_owned()),
+                (r#"a"b\c"#.to_owned(), "nkktsxox".to_owned()),
             ]
         );
 

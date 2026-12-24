@@ -1970,11 +1970,6 @@ fn run_review_inner(
         p.detail = Some("Saving review report and file snapshots".to_owned());
     });
 
-    if let Some(review_snapshot) = &mut review_snapshot {
-        snapshot::augment_snapshot_for_findings(worktree, &findings, review_snapshot);
-        let _ = snapshot::save_snapshot(paths, review_snapshot);
-    }
-
     let saved_request = request
         .request
         .map(str::trim)
@@ -2022,11 +2017,8 @@ fn run_review_inner(
         findings,
         notes,
     };
-    if !request.skip_report_save {
-        save_report(paths, &report)?;
-    }
 
-    if let Some(capture_cfg) = &request.eval_capture {
+    let eval_capture_payload = if let Some(capture_cfg) = &request.eval_capture {
         if earlier.is_some() {
             return Err("evaluation pair capture is not allowed during re-reviews".to_owned());
         }
@@ -2092,6 +2084,31 @@ fn run_review_inner(
         };
         let (file_name, bytes) =
             capture_cfg.serialize_capture(paths.root(), &scope.worktree, request.full, &capture)?;
+        Some((capture_cfg, capture, file_name, bytes))
+    } else {
+        None
+    };
+
+    if let Some(review_snapshot) = &mut review_snapshot {
+        snapshot::augment_snapshot_for_findings(worktree, &report.findings, review_snapshot);
+        if let Some((_, capture, _, _)) = &eval_capture_payload {
+            snapshot::augment_snapshot_for_eval_capture(
+                &scope.worktree,
+                report.reviewed_tree.as_deref(),
+                capture,
+                review_snapshot,
+            )?;
+            snapshot::save_snapshot(paths, review_snapshot)?;
+        } else {
+            let _ = snapshot::save_snapshot(paths, review_snapshot);
+        }
+    }
+
+    if !request.skip_report_save {
+        save_report(paths, &report)?;
+    }
+
+    if let Some((capture_cfg, _, file_name, bytes)) = eval_capture_payload {
         write_atomic_private_under(
             &capture_cfg.eval_dir,
             &[eval_capture::CAPTURES_SUBDIR],

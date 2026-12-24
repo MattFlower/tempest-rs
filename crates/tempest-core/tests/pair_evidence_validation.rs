@@ -1698,3 +1698,479 @@ fn validation_errors_and_debug_output_never_echo_private_values_or_filenames() {
     .unwrap_err();
     assert!(!err.contains("CANARY_DUP_ID_SECRET"), "{err}");
 }
+
+#[cfg(unix)]
+fn run_git_sh(dir: &Path, script: &str) -> String {
+    let out = std::process::Command::new("sh")
+        .args(["-c", script])
+        .current_dir(dir)
+        .output()
+        .expect("run sh");
+    assert!(
+        out.status.success(),
+        "script failed: {script}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[cfg(unix)]
+fn install_stand_in_agent(
+    bin_dir: &Path,
+    state_dir: &Path,
+    name: &str,
+    review_json: &serde_json::Value,
+    pairing_json: &serde_json::Value,
+    check_json: &serde_json::Value,
+    reading_json: &serde_json::Value,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = state_dir.display().to_string();
+    std::fs::write(format!("{root}/{name}.review"), review_json.to_string()).unwrap();
+    std::fs::write(format!("{root}/{name}.pairing"), pairing_json.to_string()).unwrap();
+    std::fs::write(format!("{root}/{name}.check"), check_json.to_string()).unwrap();
+    std::fs::write(format!("{root}/{name}.reading"), reading_json.to_string()).unwrap();
+    std::fs::write(format!("{root}/{name}.empty"), r#"{"findings":[]}"#).unwrap();
+
+    let script = format!(
+        "#!/bin/sh\n\
+         prompt=$(/bin/cat)\n\
+         case \"$prompt\" in\n\
+         'Two reviewers reviewed'*) /bin/cat '{root}/{name}.pairing' ;;\n\
+         'You are doing one focused pass'*) /bin/cat '{root}/{name}.empty' ;;\n\
+         'You are deciding which review findings'*) /bin/cat '{root}/{name}.check' ;;\n\
+         'You are helping order'*) /bin/cat '{root}/{name}.empty' ;;\n\
+         'You are checking whether an edit'*) /bin/cat '{root}/{name}.empty' ;;\n\
+         'You are helping decide which review findings'*) /bin/cat '{root}/{name}.reading' ;;\n\
+         *) /bin/cat '{root}/{name}.review' ;;\n\
+         esac\n"
+    );
+    let path = bin_dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_capture_path_preserves_different_file_unchanged_secondary_source_for_native_extraction() {
+    use serde_json::json;
+    use tempest_core::change_review::{self, EvalCaptureConfig, ReviewRequest, snapshot};
+    use tempest_core::config::{AppConfig, PathResolver, Paths};
+    use tempest_core::pr::understanding::{AgentContext, ProcessRunner};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+    let unchanged_caller_src = "\
+pub fn call_poller(state: &mut State) -> bool {
+    poll_mergeability(state, true)
+}
+";
+    let withheld_only_src = "\
+pub fn minor_style_helper() -> usize { 0 }
+";
+
+    // Base commit: all four files exist.
+    std::fs::write(repo_dir.join("src/poller.rs"), "pub fn poll_mergeability() -> bool { true }\n")
+        .unwrap();
+    std::fs::write(repo_dir.join("src/cache.rs"), "pub fn evict_oldest() {}\n").unwrap();
+    std::fs::write(repo_dir.join("src/unchanged_caller.rs"), unchanged_caller_src).unwrap();
+    std::fs::write(repo_dir.join("src/withheld_only.rs"), withheld_only_src).unwrap();
+    run_git_sh(
+        &repo_dir,
+        "git init -q -b main && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m base",
+    );
+
+    // Feature branch: only src/poller.rs and src/cache.rs change;
+    // src/unchanged_caller.rs and src/withheld_only.rs remain UNCHANGED.
+    run_git_sh(&repo_dir, "git checkout -q -b change");
+    std::fs::write(repo_dir.join("src/poller.rs"), POLLER_SRC).unwrap();
+    std::fs::write(repo_dir.join("src/cache.rs"), CACHE_SRC).unwrap();
+    run_git_sh(
+        &repo_dir,
+        "git add src/poller.rs src/cache.rs && git -c user.name=t -c user.email=t@example.invalid commit -q -m change",
+    );
+    let repo_root = std::fs::canonicalize(&repo_dir).unwrap();
+
+    let agent_dir = tmp.path().join("agents");
+    let bin_dir = agent_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // Pair 0 (different-file Fix): Codex (lead, grounded) cites changed src/poller.rs;
+    // Claude (non-lead, ungrounded) cites UNCHANGED src/unchanged_caller.rs with caused_by_file src/poller.rs.
+    // Pair 1 (same-file Fix, independent eligible research candidate): both cite changed src/cache.rs.
+    // Pair 2 (Withheld): both cite UNCHANGED src/withheld_only.rs as a minor style nit.
+    let claude_review = json!({
+        "summary": "Reviewed change and callers.",
+        "findings": [
+            {
+                "title": "Poll early return affects unchanged caller",
+                "file": "src/unchanged_caller.rs", "line": 2,
+                "caused_by_file": "src/poller.rs", "caused_by_line": 2,
+                "failure_scenario": "Calling call_poller while pending_ci is true skips clearing stale_warning.",
+                "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+                "evidence": "ungrounded secondary quote", "rule": "", "security": false
+            },
+            {
+                "title": "Cache eviction removes only one entry",
+                "file": "src/cache.rs", "line": 3,
+                "caused_by_file": "src/cache.rs", "caused_by_line": 3,
+                "failure_scenario": "evict_oldest leaves multiple excess entries when entries.len() > limit + 1.",
+                "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+                "evidence": "entries.remove(0);", "rule": "", "security": false
+            },
+            {
+                "title": "Minor naming nit in withheld helper",
+                "file": "src/withheld_only.rs", "line": 1,
+                "caused_by_file": "src/poller.rs", "caused_by_line": 2,
+                "failure_scenario": "Style nit only.",
+                "consequence": "style", "trigger": "normal_use", "origin": "introduced",
+                "evidence": "minor_style_helper", "rule": "", "security": false
+            }
+        ]
+    });
+    let codex_review = json!({
+        "summary": "Reviewed diff.",
+        "findings": [
+            {
+                "title": "Early return skips mergeability update",
+                "file": "src/poller.rs", "line": 2,
+                "caused_by_file": "src/poller.rs", "caused_by_line": 2,
+                "failure_scenario": "When pending_ci is true, poll_mergeability returns false before updating state.",
+                "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+                "evidence": "if state.pending_ci {", "rule": "", "security": false
+            },
+            {
+                "title": "Single eviction leaves cache over limit",
+                "file": "src/cache.rs", "line": 2,
+                "caused_by_file": "src/cache.rs", "caused_by_line": 2,
+                "failure_scenario": "evict_oldest only removes one item per call instead of trimming down to limit.",
+                "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+                "evidence": "if entries.len() > limit {", "rule": "", "security": false
+            },
+            {
+                "title": "Minor style nit in withheld helper",
+                "file": "src/withheld_only.rs", "line": 1,
+                "caused_by_file": "src/poller.rs", "caused_by_line": 2,
+                "failure_scenario": "Style nit only.",
+                "consequence": "style", "trigger": "normal_use", "origin": "introduced",
+                "evidence": "minor_style_helper", "rule": "", "security": false
+            }
+        ]
+    });
+    let pairs = json!({
+        "pairs": [
+            { "a": "A1", "b": "B1" },
+            { "a": "A2", "b": "B2" },
+            { "a": "A3", "b": "B3" }
+        ]
+    });
+    let checks = json!({
+        "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "confirmed" },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "none", "why": "confirmed" }
+        ]
+    });
+    let readings = json!({
+        "findings": [
+            { "key": "F1", "reading": "one" },
+            { "key": "F2", "reading": "one" }
+        ]
+    });
+    install_stand_in_agent(
+        &bin_dir,
+        &agent_dir,
+        "claude",
+        &claude_review,
+        &pairs,
+        &checks,
+        &readings,
+    );
+    install_stand_in_agent(
+        &bin_dir,
+        &agent_dir,
+        "codex",
+        &codex_review,
+        &json!({ "pairs": [] }),
+        &json!({ "findings": [] }),
+        &json!({ "findings": [] }),
+    );
+
+    let config = AppConfig::default();
+    let mut search_path = vec![bin_dir.clone()];
+    if let Some(sys_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&sys_path) {
+            if dir.join("git").is_file() {
+                search_path.push(dir);
+                break;
+            }
+        }
+    }
+    let resolver = PathResolver::with_search_path(
+        std::env::join_paths(&search_path).unwrap().to_string_lossy().into_owned(),
+    );
+    let context = AgentContext {
+        config: &config,
+        resolver: &resolver,
+        secrets: None,
+        runner: &ProcessRunner,
+    };
+
+    // 1. Live / non-capture review snapshot remains unchanged (omits unchanged secondary-only & withheld-only files).
+    let live_data = tmp.path().join("live-data");
+    let live_report = change_review::run_review(
+        &context,
+        &Paths::new(live_data.clone()),
+        &repo_root,
+        &ReviewRequest {
+            base: Some("main"),
+            id: Some("cr-live-unchanged"),
+            full: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let live_snap = snapshot::load_snapshot(&Paths::new(live_data), &live_report.id).unwrap();
+    assert!(!live_snap.files.contains_key("src/unchanged_caller.rs"));
+    assert!(!live_snap.files.contains_key("src/withheld_only.rs"));
+
+    // 2. Actual dev capture path (matching review_eval --capture-pairs directory layout).
+    let eval_dir = tmp.path().join("eval-out");
+    std::fs::create_dir_all(&eval_dir).unwrap();
+    let eval_dir = std::fs::canonicalize(&eval_dir).unwrap();
+    let eval_data = eval_dir.join("data");
+
+    let captured_report = change_review::run_review(
+        &context,
+        &Paths::new(eval_data.clone()),
+        &repo_root,
+        &ReviewRequest {
+            base: Some("main"),
+            id: Some("cr-dev-cap-native"),
+            full: true,
+            eval_capture: Some(EvalCaptureConfig {
+                eval_dir: eval_dir.clone(),
+                split: "dev".to_owned(),
+                case_id: "case-diff-sec".to_owned(),
+                repeat: 1,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(live_report.findings, captured_report.findings);
+
+    // Save report into review_eval's reports/<case>.<repeat>.json layout and run NATIVE pair_evidence!
+    std::fs::create_dir_all(eval_dir.join("reports")).unwrap();
+    std::fs::write(
+        eval_dir.join("reports/case-diff-sec.1.json"),
+        serde_json::to_vec_pretty(&captured_report).unwrap(),
+    )
+    .unwrap();
+
+    // Confirm saved snapshot has exact bytes for unchanged secondary-only file and omits withheld-only.
+    let saved_snap = snapshot::load_snapshot(&Paths::new(eval_data), &captured_report.id).unwrap();
+    assert_eq!(
+        saved_snap.files.get("src/unchanged_caller.rs").unwrap().content,
+        unchanged_caller_src
+    );
+    assert!(!saved_snap.files.contains_key("src/withheld_only.rs"));
+
+    // Run native `pair_evidence extract` and `export-verifier --candidates-only`!
+    let out_dir = tmp.path().join("private-out");
+    let extracted_out = out_dir.join("extracted.json");
+    let (extract_summary, _) = run_with_args(&[
+        "extract".to_owned(),
+        "--eval-dir".to_owned(),
+        eval_dir.to_string_lossy().into_owned(),
+        "--case".to_owned(),
+        "case-diff-sec".to_owned(),
+        "--repeat".to_owned(),
+        "1".to_owned(),
+        "--out".to_owned(),
+        extracted_out.to_string_lossy().into_owned(),
+    ])
+    .expect("native pair_evidence extract should succeed with preserved secondary source");
+    assert_eq!(extract_summary.diagnostics.visible_pairs, 2);
+    assert_eq!(extract_summary.diagnostics.withheld_pairs, 1);
+    assert_eq!(extract_summary.diagnostics.visible_paired_files_count, 3);
+    assert_eq!(extract_summary.diagnostics.research_candidates, 1);
+
+    let extracted: ExtractedPairEvidenceFile =
+        read_private_json(&extracted_out, "extracted").unwrap();
+    assert_eq!(extracted.sources.get("src/poller.rs").map(String::as_str), Some(POLLER_SRC));
+    assert_eq!(extracted.sources.get("src/cache.rs").map(String::as_str), Some(CACHE_SRC));
+    assert_eq!(
+        extracted.sources.get("src/unchanged_caller.rs").map(String::as_str),
+        Some(unchanged_caller_src)
+    );
+    assert!(!extracted.sources.contains_key("src/withheld_only.rs"));
+
+    let diff_pair = extracted.pairs.iter().find(|p| p.lead.file == "src/poller.rs").unwrap();
+    assert_eq!(diff_pair.other.file, "src/unchanged_caller.rs");
+    assert!(!diff_pair.eligibility.is_research_candidate);
+    assert!(
+        diff_pair.eligibility.exclusion_reasons.contains(&ResearchExclusionReason::DifferentFiles)
+    );
+
+    let same_pair = extracted.pairs.iter().find(|p| p.lead.file == "src/cache.rs").unwrap();
+    assert_eq!(same_pair.other.file, "src/cache.rs");
+    assert!(same_pair.eligibility.is_research_candidate);
+
+    // Export verifier job for eligible research candidates: retains ALL 3 visible paired sources.
+    let job_out = out_dir.join("job.json");
+    let (job_summary, _) = run_with_args(&[
+        "export-verifier".to_owned(),
+        "--eval-dir".to_owned(),
+        eval_dir.to_string_lossy().into_owned(),
+        "--case".to_owned(),
+        "case-diff-sec".to_owned(),
+        "--repeat".to_owned(),
+        "1".to_owned(),
+        "--candidates-only".to_owned(),
+        "--out".to_owned(),
+        job_out.to_string_lossy().into_owned(),
+    ])
+    .expect("native pair_evidence export-verifier should succeed");
+    assert_eq!(job_summary.job_keys_count, Some(1));
+    let job: VerifierJobFile = read_private_json(&job_out, "job").unwrap();
+    assert_eq!(job.payload.sources.len(), 3);
+    assert!(job.payload.sources.contains_key("src/unchanged_caller.rs"));
+    assert!(!job.payload.sources.contains_key("src/withheld_only.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_capture_helper_restores_missing_secondary_source_and_preserves_fail_closed_limits() {
+    use tempest_core::change_review::snapshot::augment_snapshot_for_eval_capture;
+
+    const FILE_CAP_BYTES: usize = 512 * 1024;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("source-repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+    let hist_secondary = "pub fn hist_caller() -> usize { 101 }\n";
+    let oversized_secondary = "z".repeat(FILE_CAP_BYTES + 64);
+
+    std::fs::write(repo_dir.join("src/poller.rs"), POLLER_SRC).unwrap();
+    std::fs::write(repo_dir.join("src/cache.rs"), CACHE_SRC).unwrap();
+    std::fs::write(repo_dir.join("src/helper.rs"), HELPER_SRC).unwrap();
+    std::fs::write(repo_dir.join("src/unchanged_secondary.rs"), hist_secondary).unwrap();
+    std::fs::write(repo_dir.join("src/oversized_secondary.rs"), &oversized_secondary).unwrap();
+    std::fs::write(repo_dir.join("src/filtered_secondary.cfg"), "SECRET=do-not-archive\n").unwrap();
+    std::fs::write(repo_dir.join(".gitattributes"), "src/filtered_secondary.cfg filter=redact\n")
+        .unwrap();
+    std::os::unix::fs::symlink("unchanged_secondary.rs", repo_dir.join("src/symlink_secondary.rs"))
+        .unwrap();
+    run_git_sh(
+        &repo_dir,
+        "git init -q -b main && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m reviewed",
+    );
+    let reviewed_tree = run_git_sh(&repo_dir, "git rev-parse HEAD^{tree}").trim().to_owned();
+    let commit_oid = run_git_sh(&repo_dir, "git rev-parse HEAD").trim().to_owned();
+
+    // Advance the repo and dirty the working copy with conflicting bytes and conflicting
+    // .gitattributes: augment_snapshot_for_eval_capture(Some(&reviewed_tree)) must strictly
+    // read the recorded tree OID and ignore conflicting working-copy bytes/attributes!
+    std::fs::write(repo_dir.join("src/unchanged_secondary.rs"), "LIVE_HEAD_MUST_NOT_BE_USED\n")
+        .unwrap();
+    std::fs::remove_file(repo_dir.join(".gitattributes")).unwrap();
+    run_git_sh(
+        &repo_dir,
+        "git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m newer",
+    );
+    std::fs::write(repo_dir.join("src/unchanged_secondary.rs"), "CONFLICTING_DIRTY_BYTES\n")
+        .unwrap();
+    std::fs::write(repo_dir.join(".gitattributes"), "src/unchanged_secondary.rs filter=redact\n")
+        .unwrap();
+
+    // Build a pre-fix saved (capture, report, snapshot) where a visible pair's non-lead side
+    // cites unchanged src/unchanged_secondary.rs, which is MISSING from snapshot.files.
+    let set_non_lead_file = |fx: &mut SyntheticFixture, path: &str| {
+        let pair = &mut fx.capture.accepted_pairs[0];
+        if pair.lead_reviewer == 0 {
+            pair.side_b.file = path.to_owned();
+        } else {
+            pair.side_a.file = path.to_owned();
+        }
+    };
+    let mut fx = base_fixture();
+    set_non_lead_file(&mut fx, "src/unchanged_secondary.rs");
+    assert!(!fx.snapshot.files.contains_key("src/unchanged_secondary.rs"));
+
+    // Before augmentation: native pair_evidence rightly refuses the entire review.
+    let err =
+        extract_visible_pairs(&fx.capture, &fx.report, &fx.snapshot, &ExpectedIdentity::default())
+            .unwrap_err();
+    assert!(err.contains("missing from snapshot"), "{err}");
+
+    // Missing reviewed_tree, arbitrary refs, and commit OIDs fail closed.
+    for bad in [None, Some("HEAD"), Some("main"), Some(commit_oid.as_str())] {
+        let mut snap_copy = fx.snapshot.clone();
+        assert!(
+            augment_snapshot_for_eval_capture(&repo_dir, bad, &fx.capture, &mut snap_copy).is_err(),
+            "bad={bad:?}"
+        );
+        assert!(!snap_copy.files.contains_key("src/unchanged_secondary.rs"));
+    }
+
+    // Exercise the actual capture helper bound to the recorded reviewedTree OID.
+    let mut augmented_snap = fx.snapshot.clone();
+    augment_snapshot_for_eval_capture(
+        &repo_dir,
+        Some(&reviewed_tree),
+        &fx.capture,
+        &mut augmented_snap,
+    )
+    .unwrap();
+    assert_eq!(
+        augmented_snap.files.get("src/unchanged_secondary.rs").unwrap().content,
+        hist_secondary
+    );
+    assert!(!augmented_snap.files.contains_key("src/withheld_only.rs"));
+
+    // Native extraction now succeeds cleanly!
+    let extracted = extract_visible_pairs(
+        &fx.capture,
+        &fx.report,
+        &augmented_snap,
+        &ExpectedIdentity::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        extracted.sources.get("src/unchanged_secondary.rs").map(String::as_str),
+        Some(hist_secondary)
+    );
+    assert!(!extracted.sources.contains_key("src/withheld_only.rs"));
+
+    // Safeguard failure modes: clean-filtered, symlink, missing, and oversized (>512 KiB)
+    // secondary files MUST still cause native pair_evidence extraction to fail closed.
+    for (bad_path, expected_err) in [
+        ("src/filtered_secondary.cfg", "missing from snapshot"),
+        ("src/symlink_secondary.rs", "missing from snapshot"),
+        ("src/does_not_exist.rs", "missing from snapshot"),
+        ("src/oversized_secondary.rs", "truncated in snapshot"),
+    ] {
+        let mut bad_fx = base_fixture();
+        set_non_lead_file(&mut bad_fx, bad_path);
+        let mut snap_copy = bad_fx.snapshot.clone();
+        augment_snapshot_for_eval_capture(
+            &repo_dir,
+            Some(&reviewed_tree),
+            &bad_fx.capture,
+            &mut snap_copy,
+        )
+        .unwrap();
+        let err = extract_visible_pairs(
+            &bad_fx.capture,
+            &bad_fx.report,
+            &snap_copy,
+            &ExpectedIdentity::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains(expected_err), "path={bad_path}: {err}");
+    }
+}

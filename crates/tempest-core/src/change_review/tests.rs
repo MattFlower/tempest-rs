@@ -3450,3 +3450,539 @@ fn eval_pair_capture_fails_closed_before_running_reviewers_on_invalid_scope() {
     let err = agents.review_again(repo.path(), &in_worktree).unwrap_err();
     assert!(err.contains("worktree"), "{err}");
 }
+
+#[test]
+fn eval_pair_capture_preserves_unchanged_secondary_only_sources_and_keeps_live_snapshots_unchanged()
+{
+    let agents = Agents::new();
+    let repo = repository();
+    let repo_root = std::fs::canonicalize(repo.path()).unwrap();
+
+    // Seed unchanged tracked files on main before the branch change:
+    // - src/unchanged_fix_secondary.rs: cited ONLY by non-lead of a Fix pair
+    // - src/unchanged_ask_secondary.rs: cited ONLY by non-lead of an Ask pair
+    // - src/unchanged_followup_secondary.rs: cited ONLY by non-lead of a FollowUp pair
+    // - src/withheld_only.rs: cited ONLY by a Withheld accepted pair
+    // - src/same_file.rs: changed in the branch alongside src/lib.rs
+    let fix_sec_orig = "pub fn unchanged_fix_caller() -> usize { 42 }\n";
+    let ask_sec_orig = "pub fn unchanged_ask_caller() -> bool { true }\n";
+    let follow_sec_orig = "pub fn unchanged_followup_caller() -> &'static str { \"old\" }\n";
+    let withheld_only_orig = "pub fn withheld_only_helper() {}\n";
+
+    std::fs::write(repo_root.join("src/unchanged_fix_secondary.rs"), fix_sec_orig).unwrap();
+    std::fs::write(repo_root.join("src/unchanged_ask_secondary.rs"), ask_sec_orig).unwrap();
+    std::fs::write(repo_root.join("src/unchanged_followup_secondary.rs"), follow_sec_orig).unwrap();
+    std::fs::write(repo_root.join("src/withheld_only.rs"), withheld_only_orig).unwrap();
+    std::fs::write(repo_root.join("src/same_file.rs"), "pub fn same_file() -> usize { 1 }\n")
+        .unwrap();
+    super::scope::tests::sh(
+        &repo_root,
+        "git stash push -q -- src/lib.rs && git checkout -q main && git add src/unchanged_fix_secondary.rs src/unchanged_ask_secondary.rs src/unchanged_followup_secondary.rs src/withheld_only.rs src/same_file.rs && git commit -q -m 'base unchanged files' && git checkout -q - && git merge -q --no-edit main && git stash pop -q",
+    );
+    std::fs::write(repo_root.join("src/same_file.rs"), "pub fn same_file() -> usize { 2 }\n")
+        .unwrap();
+    super::scope::tests::sh(&repo_root, "git add src/same_file.rs && git commit -q -m 'edit same'");
+
+    // Claude (reviewer 0) reports the unchanged secondary files (ungrounded or non-lead),
+    // Codex (reviewer 1) reports the changed files (grounded lead).
+    let claude = review(json!([
+        {
+            "title": "Different-file Fix defect",
+            "file": "src/unchanged_fix_secondary.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_SECONDARY_FIX_SCENARIO",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A0", "rule": "", "security": false
+        },
+        {
+            "title": "Same-file Fix defect",
+            "file": "src/same_file.rs", "line": 1,
+            "caused_by_file": "src/same_file.rs", "caused_by_line": 1,
+            "failure_scenario": "Claude same-file scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "same_file() -> usize { 2 }", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file Ask defect",
+            "file": "src/unchanged_ask_secondary.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_SECONDARY_ASK_SCENARIO",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A2", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file FollowUp defect",
+            "file": "src/unchanged_followup_secondary.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "PRIVATE_SECONDARY_FOLLOWUP_SCENARIO",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "not in file A3", "rule": "", "security": false
+        },
+        {
+            "title": "Withheld minor nit",
+            "file": "src/withheld_only.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Minor nit in withheld-only file.",
+            "consequence": "style", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "withheld_only_helper", "rule": "", "security": false
+        }
+    ]));
+    let codex = review(json!([
+        {
+            "title": "Different-file Fix defect",
+            "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Lead Codex Fix scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Same-file Fix defect",
+            "file": "src/same_file.rs", "line": 1,
+            "caused_by_file": "src/same_file.rs", "caused_by_line": 1,
+            "failure_scenario": "Codex same-file scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "same_file() -> usize { 2 }", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file Ask defect",
+            "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Lead Codex Ask scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Different-file FollowUp defect",
+            "file": "src/lib.rs", "line": 20,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Lead Codex FollowUp scenario.",
+            "consequence": "wrong_result", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "line twenty", "rule": "", "security": false
+        },
+        {
+            "title": "Withheld minor nit",
+            "file": "src/withheld_only.rs", "line": 1,
+            "caused_by_file": "src/lib.rs", "caused_by_line": 20,
+            "failure_scenario": "Codex minor nit in withheld-only file.",
+            "consequence": "style", "trigger": "normal_use", "origin": "introduced",
+            "evidence": "withheld_only_helper", "rule": "", "security": false
+        }
+    ]));
+    let pairs = json!({
+        "pairs": [
+            { "a": "A1", "b": "B1" },
+            { "a": "A2", "b": "B2" },
+            { "a": "A3", "b": "B3" },
+            { "a": "A4", "b": "B4" },
+            { "a": "A5", "b": "B5" }
+        ]
+    });
+    agents.install("claude", &claude, &pairs, 0);
+    agents.install("codex", &codex, &NO_PAIRS(), 0);
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "fix diff-file" },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "none", "why": "fix same-file" },
+            { "key": "F3", "holds": "yes", "cause": "new_path", "intent": "none", "why": "ask diff-file" },
+            { "key": "F4", "holds": "yes", "cause": "before", "intent": "none", "why": "followup diff-file" }
+        ] }),
+    );
+    agents.readings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "reading": "one" },
+            { "key": "F2", "reading": "one" }
+        ] }),
+    );
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F3", "harm": "limited", "because": "Limited." },
+            { "key": "F4", "harm": "limited", "because": "Limited." }
+        ] }),
+    );
+
+    let paths = Paths::new(agents.dir.path().join("data"));
+
+    // 1. Ordinary/live review (eval_capture = None): unchanged secondary-only files
+    // and withheld-only files MUST NOT be added to the live snapshot.
+    let stock = agents
+        .review(
+            &repo_root,
+            &ReviewRequest {
+                base: Some("main"),
+                id: Some("cr-live-snapshot-unchanged"),
+                full: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let live_snap = snapshot::load_snapshot(&paths, &stock.id).unwrap();
+    assert!(live_snap.files.contains_key("src/lib.rs"));
+    assert!(live_snap.files.contains_key("src/same_file.rs"));
+    assert!(!live_snap.files.contains_key("src/unchanged_fix_secondary.rs"));
+    assert!(!live_snap.files.contains_key("src/unchanged_ask_secondary.rs"));
+    assert!(!live_snap.files.contains_key("src/unchanged_followup_secondary.rs"));
+    assert!(!live_snap.files.contains_key("src/withheld_only.rs"));
+
+    // 2. Opt-in dev capture review: mutate an unchanged secondary file on disk
+    // MID-REVIEW to prove augmentation reads exact review-start Git bytes, never live disk.
+    let eval_dir = tempfile::tempdir().unwrap();
+    let mutated_path = repo_root.join("src/unchanged_fix_secondary.rs");
+    let mutate_mid_review = |stage: &str| {
+        if stage == "Reviewing" {
+            let _ = std::fs::write(&mutated_path, "LIVE_POST_EDIT_MUST_NOT_BE_ARCHIVED\n");
+        }
+    };
+    let captured_report = agents
+        .review(
+            &repo_root,
+            &ReviewRequest {
+                base: Some("main"),
+                id: Some("cr-dev-capture-secondary"),
+                full: true,
+                on_stage: Some(&mutate_mid_review),
+                eval_capture: Some(EvalCaptureConfig {
+                    eval_dir: eval_dir.path().to_path_buf(),
+                    split: "dev".to_owned(),
+                    case_id: "syn-secondary-001".to_owned(),
+                    repeat: 1,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Live findings, ranking, notes, and harm_stage remain byte-identical to stock.
+    assert_eq!(stock.findings, captured_report.findings);
+    assert_eq!(stock.notes, captured_report.notes);
+    assert_eq!(stock.harm_stage, captured_report.harm_stage);
+
+    let snap_path =
+        agents.dir.path().join("data/change-reviews/cr-dev-capture-secondary.snapshot.json");
+    assert_eq!(std::fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let dev_snap = snapshot::load_snapshot(&paths, &captured_report.id).unwrap();
+
+    // Visible accepted pair sources preserved for ALL visible tiers (Fix, Ask, FollowUp)
+    // using exact review-start bytes (not the mid-review live disk edit!).
+    assert_eq!(dev_snap.files.get("src/unchanged_fix_secondary.rs").unwrap().content, fix_sec_orig);
+    assert!(!dev_snap.files.get("src/unchanged_fix_secondary.rs").unwrap().truncated);
+    assert_eq!(dev_snap.files.get("src/unchanged_ask_secondary.rs").unwrap().content, ask_sec_orig);
+    assert_eq!(
+        dev_snap.files.get("src/unchanged_followup_secondary.rs").unwrap().content,
+        follow_sec_orig
+    );
+    assert!(dev_snap.files.contains_key("src/lib.rs"));
+    assert!(dev_snap.files.contains_key("src/same_file.rs"));
+
+    // Withheld-only path MUST NOT be archived into the snapshot.
+    assert!(!dev_snap.files.contains_key("src/withheld_only.rs"));
+}
+
+#[test]
+fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
+    use std::collections::BTreeMap;
+
+    let repo = repository();
+    let repo_root = std::fs::canonicalize(repo.path()).unwrap();
+
+    // Seed clean-filtered, binary (NUL past 8 KiB), invalid UTF-8, symlink, executable,
+    // normal unchanged, oversized (>512 KiB), and withheld-only files.
+    std::fs::write(repo_root.join(".gitattributes"), "filtered.cfg filter=redact\n").unwrap();
+    std::fs::write(repo_root.join(".gitignore"), ".env.local\n").unwrap();
+    std::fs::write(repo_root.join("filtered.cfg"), "SECRET=raw-plaintext\n").unwrap();
+    std::fs::write(repo_root.join(".env.local"), "PRIVATE_TOKEN=never-archive\n").unwrap();
+    std::fs::write(repo_root.join("untracked_live.rs"), "LIVE_UNTRACKED_BYTES\n").unwrap();
+    let mut late_nul = vec![b'a'; 9_000];
+    late_nul.push(0);
+    std::fs::write(repo_root.join("late_nul.txt"), &late_nul).unwrap();
+    std::fs::write(repo_root.join("bad_utf8.txt"), [0x61, 0xff, 0xfe, 0x0a]).unwrap();
+    std::fs::write(repo_root.join("unchanged_ok.rs"), "pub fn ok() -> usize { 7 }\n").unwrap();
+    std::fs::write(repo_root.join("exec_helper.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(
+        repo_root.join("exec_helper.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(repo_root.join("shared_withheld_and_fix.rs"), "pub fn shared() {}\n").unwrap();
+    std::fs::write(repo_root.join("withheld_only.rs"), "pub fn withheld_only() {}\n").unwrap();
+    // Oversized text file (> MAX_FILE_BYTES = 512 KiB) with a multi-byte UTF-8 boundary.
+    let mut oversized = "x".repeat(snapshot::MAX_FILE_BYTES - 1);
+    oversized.push('é'); // 2-byte UTF-8 char straddling MAX_FILE_BYTES boundary
+    oversized.push_str("tail\n");
+    std::fs::write(repo_root.join("oversized.rs"), &oversized).unwrap();
+    std::os::unix::fs::symlink("unchanged_ok.rs", repo_root.join("link_to_ok.rs")).unwrap();
+
+    super::scope::tests::sh(
+        &repo_root,
+        "git add .gitattributes .gitignore filtered.cfg late_nul.txt bad_utf8.txt unchanged_ok.rs exec_helper.sh shared_withheld_and_fix.rs withheld_only.rs oversized.rs link_to_ok.rs && git commit -q -m 'safeguard fixtures'",
+    );
+    let git_out = |args: &[&str]| -> String {
+        let out =
+            std::process::Command::new("git").args(args).current_dir(&repo_root).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let hist_commit = git_out(&["rev-parse", "HEAD"]);
+    let hist_tree = git_out(&["rev-parse", "HEAD^{tree}"]);
+    let base_commit = git_out(&["rev-parse", "main"]);
+
+    let make_side = |reviewer: usize, slot: usize, file: &str| CapturedPairSide {
+        reviewer,
+        agent: if reviewer == 0 { "Claude" } else { "Codex" }.to_owned(),
+        slot,
+        grounded: true,
+        shown: true,
+        severity: "major".to_owned(),
+        focused: false,
+        file: file.to_owned(),
+        line: 1,
+        title: "CANARY_SECRET_TITLE".to_owned(),
+        failure_scenario: "CANARY_SECRET_SCENARIO".to_owned(),
+    };
+    let make_pair = |idx: usize, tier: &str, file_a: &str, file_b: &str| CapturedPair {
+        slot_a: idx,
+        slot_b: idx,
+        lead_reviewer: 0,
+        lead_agent: "Claude".to_owned(),
+        pre_sort_id: format!("F{}", idx + 1),
+        finding_id: format!("F{}", idx + 1),
+        final_tier: tier.to_owned(),
+        side_a: make_side(0, idx, file_a),
+        side_b: make_side(1, idx, file_b),
+    };
+    let make_capture = |split: &str, pairs: Vec<CapturedPair>| EvalPairCapture {
+        schema_version: eval_capture::PAIR_CAPTURE_SCHEMA_VERSION,
+        case_id: "syn-safeguards".to_owned(),
+        repeat: 1,
+        split: split.to_owned(),
+        report_id: "cr-safeguard-1".to_owned(),
+        base: base_commit.clone(),
+        head: hist_commit.clone(),
+        reviewers: ["Claude".to_owned(), "Codex".to_owned()],
+        pairing_mode: "model".to_owned(),
+        reviewer_finding_counts: [pairs.len(), pairs.len()],
+        accepted_pairs: pairs,
+    };
+    let make_snapshot = || snapshot::ReviewSnapshot {
+        review_id: "cr-safeguard-1".to_owned(),
+        worktree: repo_root.to_string_lossy().into_owned(),
+        base: base_commit.clone(),
+        head: hist_commit.clone(),
+        diff_text: String::new(),
+        diff_truncated: false,
+        files: BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            snapshot::SnapshotFile { content: "changed\n".to_owned(), truncated: false },
+        )]),
+    };
+
+    // 1. Fail closed on non-dev split, wrong schema, mismatched IDs/SHAs, bad tier,
+    //    missing reviewedTree, arbitrary refs (HEAD/main), and non-tree OIDs (commit SHA).
+    let valid_pairs = vec![make_pair(0, "fix", "src/lib.rs", "unchanged_ok.rs")];
+    for bad_split in ["heldout", "legacy", "prod", ""] {
+        let mut snap = make_snapshot();
+        let err = snapshot::augment_snapshot_for_eval_capture(
+            &repo_root,
+            Some(&hist_tree),
+            &make_capture(bad_split, valid_pairs.clone()),
+            &mut snap,
+        )
+        .unwrap_err();
+        assert!(!err.contains("CANARY_SECRET"), "{err}");
+        assert!(!snap.files.contains_key("unchanged_ok.rs"));
+    }
+    {
+        let mut cap = make_capture("dev", valid_pairs.clone());
+        cap.schema_version = 99;
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    {
+        let mut cap = make_capture("dev", valid_pairs.clone());
+        cap.report_id = "cr-other".to_owned();
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    {
+        let mut cap = make_capture("dev", valid_pairs.clone());
+        cap.head = "deadbeef".to_owned();
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    {
+        let cap =
+            make_capture("dev", vec![make_pair(0, "bogus_tier", "src/lib.rs", "unchanged_ok.rs")]);
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(&hist_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err()
+        );
+    }
+    // Missing reviewedTree (None) MUST fail closed (no snapshot.head fallback!).
+    {
+        let cap = make_capture("dev", valid_pairs.clone());
+        let mut snap = make_snapshot();
+        let err = snapshot::augment_snapshot_for_eval_capture(&repo_root, None, &cap, &mut snap)
+            .unwrap_err();
+        assert!(err.contains("reviewedTree"), "{err}");
+        assert!(!snap.files.contains_key("unchanged_ok.rs"));
+    }
+    // Arbitrary refs (HEAD, main, HEAD^{tree}), commit OIDs, and missing OIDs MUST fail closed!
+    for bad_tree in [
+        "",
+        "HEAD",
+        "main",
+        "HEAD^{tree}",
+        "--option",
+        hist_commit.as_str(),
+        "0000000000000000000000000000000000000000",
+    ] {
+        let cap = make_capture("dev", valid_pairs.clone());
+        let mut snap = make_snapshot();
+        assert!(
+            snapshot::augment_snapshot_for_eval_capture(
+                &repo_root,
+                Some(bad_tree),
+                &cap,
+                &mut snap
+            )
+            .is_err(),
+            "bad_tree={bad_tree:?}"
+        );
+        assert!(!snap.files.contains_key("unchanged_ok.rs"));
+    }
+
+    // 2. Conflicting live working-copy bytes AND conflicting working-copy .gitattributes
+    //    (remove .gitattributes and overwrite unchanged_ok.rs on a newer commit AND in dirty
+    //    working tree): augment_snapshot_for_eval_capture(Some(&hist_tree)) MUST still read
+    //    exact hist_tree bytes and enforce hist_tree's .gitattributes!
+    std::fs::remove_file(repo_root.join(".gitattributes")).unwrap();
+    std::fs::write(repo_root.join("unchanged_ok.rs"), "LIVE_EDITED_NEWER_COMMIT\n").unwrap();
+    super::scope::tests::sh(&repo_root, "git add -A && git commit -q -m 'live newer commit'");
+    // Also add conflicting dirty working-copy .gitattributes marking unchanged_ok.rs as filtered:
+    // because we strictly query --source <hist_tree>, live working-copy attributes must NOT interfere!
+    std::fs::write(repo_root.join(".gitattributes"), "unchanged_ok.rs filter=redact\n").unwrap();
+    std::fs::write(repo_root.join("unchanged_ok.rs"), "LIVE_DIRTY_WORKING_COPY\n").unwrap();
+
+    let safeguard_pairs = vec![
+        make_pair(0, "fix", "src/lib.rs", "unchanged_ok.rs"),
+        make_pair(1, "fix", "src/lib.rs", "exec_helper.sh"),
+        make_pair(2, "fix", "src/lib.rs", "filtered.cfg"),
+        make_pair(3, "fix", "src/lib.rs", "late_nul.txt"),
+        make_pair(4, "fix", "src/lib.rs", "bad_utf8.txt"),
+        make_pair(5, "fix", "src/lib.rs", "link_to_ok.rs"),
+        make_pair(6, "fix", "src/lib.rs", "src"),
+        make_pair(7, "fix", "src/lib.rs", "untracked_live.rs"),
+        make_pair(8, "fix", "src/lib.rs", ".env.local"),
+        make_pair(9, "fix", "src/lib.rs", "../escape.rs"),
+        make_pair(10, "fix", "src/lib.rs", "/etc/passwd"),
+        make_pair(11, "fix", "src/lib.rs", ".git/config"),
+        make_pair(12, "fix", "src/lib.rs", "sub/.GIT/HEAD"),
+        make_pair(13, "fix", "src/lib.rs", "src\\backslash.rs"),
+        make_pair(14, "fix", "src/lib.rs", "oversized.rs"),
+        make_pair(15, "withheld", "src/lib.rs", "withheld_only.rs"),
+        make_pair(16, "withheld", "src/lib.rs", "shared_withheld_and_fix.rs"),
+        make_pair(17, "ask", "src/lib.rs", "shared_withheld_and_fix.rs"),
+    ];
+    let cap = make_capture("dev", safeguard_pairs);
+    let mut snap = make_snapshot();
+    snapshot::augment_snapshot_for_eval_capture(&repo_root, Some(&hist_tree), &cap, &mut snap)
+        .unwrap();
+
+    // Valid regular/executable/shared files preserved with exact hist_tree bytes.
+    assert_eq!(snap.files.get("unchanged_ok.rs").unwrap().content, "pub fn ok() -> usize { 7 }\n");
+    assert!(!snap.files.get("unchanged_ok.rs").unwrap().truncated);
+    assert_eq!(snap.files.get("exec_helper.sh").unwrap().content, "#!/bin/sh\necho ok\n");
+    assert_eq!(
+        snap.files.get("shared_withheld_and_fix.rs").unwrap().content,
+        "pub fn shared() {}\n"
+    );
+
+    // Oversized file capped cleanly at UTF-8 boundary <= MAX_FILE_BYTES with truncated=true.
+    let over = snap.files.get("oversized.rs").unwrap();
+    assert!(over.truncated);
+    assert_eq!(over.content.len(), snapshot::MAX_FILE_BYTES - 1);
+
+    // All unsafe, clean-filtered, binary, symlink, directory, untracked, gitignored,
+    // and withheld-only paths MUST NOT be present.
+    for forbidden in [
+        "filtered.cfg",
+        "late_nul.txt",
+        "bad_utf8.txt",
+        "link_to_ok.rs",
+        "src",
+        "untracked_live.rs",
+        ".env.local",
+        "../escape.rs",
+        "/etc/passwd",
+        ".git/config",
+        "sub/.GIT/HEAD",
+        "src\\backslash.rs",
+        "withheld_only.rs",
+    ] {
+        assert!(!snap.files.contains_key(forbidden), "forbidden path archived: {forbidden}");
+    }
+
+    // 3. Total byte budget (MAX_TOTAL_FILE_BYTES = 4 MiB) is never exceeded.
+    let mut near_cap = make_snapshot();
+    near_cap.files.insert(
+        "filler.txt".to_owned(),
+        snapshot::SnapshotFile {
+            content: "a".repeat(snapshot::MAX_TOTAL_FILE_BYTES - 16),
+            truncated: false,
+        },
+    );
+    let budget_cap = make_capture(
+        "dev",
+        vec![
+            make_pair(0, "fix", "src/lib.rs", "exec_helper.sh"),
+            make_pair(1, "fix", "src/lib.rs", "unchanged_ok.rs"),
+        ],
+    );
+    snapshot::augment_snapshot_for_eval_capture(
+        &repo_root,
+        Some(&hist_tree),
+        &budget_cap,
+        &mut near_cap,
+    )
+    .unwrap();
+    let total_bytes: usize = near_cap.files.values().map(|f| f.content.len()).sum();
+    assert!(total_bytes <= snapshot::MAX_TOTAL_FILE_BYTES, "total_bytes={total_bytes}");
+    // exec_helper.sh (sorted before unchanged_ok.rs) hits remaining 8-byte cap -> truncated=true;
+    // unchanged_ok.rs hits exhausted budget -> omitted.
+    let exec_trunc = near_cap.files.get("exec_helper.sh").unwrap();
+    assert!(exec_trunc.truncated);
+    assert!(!near_cap.files.contains_key("unchanged_ok.rs"));
+}

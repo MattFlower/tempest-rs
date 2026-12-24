@@ -437,7 +437,12 @@ impl VcsProvider for JjProvider {
         branch: Option<&str>,
         use_existing_branch: bool,
     ) -> Result<(), VcsError> {
-        self.jj.run(&["workspace", "add", path_str(at_path), "--name", name], &self.repo_path)?;
+        // Named, because jj's own default moved: from 0.48 it is the closest
+        // immutable commit, which leaves out commits not yet pushed.
+        self.jj.run(
+            &["workspace", "add", path_str(at_path), "--name", name, "-r", "@-"],
+            &self.repo_path,
+        )?;
         if let Some(branch) = branch.filter(|_| use_existing_branch) {
             self.jj.run(&["git", "import"], at_path)?;
             self.jj.run(&["new", branch], at_path)?;

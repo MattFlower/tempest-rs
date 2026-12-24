@@ -3804,7 +3804,7 @@ mod tests {
         fs::write(repo.join("local/skip.txt"), "skip\n").unwrap();
 
         let dst = root.join("jj-ws");
-        sh(&repo, &format!("jj --quiet workspace add '{}' --name feature", dst.display()));
+        sh(&repo, &format!("jj --quiet workspace add '{}' --name feature -r @-", dst.display()));
 
         let report =
             copy_worktree_includes(&repo, &dst, VcsType::Jj, &tool("jj"), CopyLimits::default())
@@ -3818,7 +3818,7 @@ mod tests {
 
         // Failing `jj` must fail closed and copy nothing.
         let dst2 = root.join("jj-ws-fail");
-        sh(&repo, &format!("jj --quiet workspace add '{}' --name fail-ws", dst2.display()));
+        sh(&repo, &format!("jj --quiet workspace add '{}' --name fail-ws -r @-", dst2.display()));
         let bad_jj = Tool::new("jj", Some("/usr/bin/false".into()), resolver());
         let fail_report =
             copy_worktree_includes(&repo, &dst2, VcsType::Jj, &bad_jj, CopyLimits::default())
@@ -4134,7 +4134,7 @@ mod tests {
         fs::write(repo.join("cfg/secret.env"), "S=1\n").unwrap();
 
         let dst = root.join("jj-mixed-ws");
-        sh(&repo, &format!("jj --quiet workspace add '{}' --name feat", dst.display()));
+        sh(&repo, &format!("jj --quiet workspace add '{}' --name feat -r @-", dst.display()));
 
         let report =
             copy_worktree_includes(&repo, &dst, VcsType::Jj, &tool("jj"), CopyLimits::default())

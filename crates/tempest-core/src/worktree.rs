@@ -2444,6 +2444,29 @@ mod tests {
     }
 
     #[test]
+    fn jj_worktree_starts_from_unpushed_commits_and_copies_ignored_files() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        // Nothing here is immutable, as in a repository with unpushed commits.
+        sh(
+            &repo_path,
+            "jj --quiet git init . && printf '.env\\n' > .gitignore && printf '.env\\n' > .worktreeinclude && echo one > file.txt && jj --quiet describe -m unpushed && jj --quiet new && echo TOKEN=hello > .env",
+        );
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+
+        let created = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+        assert!(Path::new(&created.worktree.path).join("file.txt").exists());
+        let report = created.include_report.as_ref().expect("include report present");
+        assert_eq!(report.copied, [".env"], "{report:?}");
+    }
+
+    #[test]
     fn archiving_jj_worktree_forgets_bookmark_when_requested() {
         if !has("jj") {
             eprintln!("skipped: jj is not installed");

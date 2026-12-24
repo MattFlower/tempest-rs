@@ -68,6 +68,8 @@ ask() {
   printf '\033[H\033[2J'
   status working
 }
+# Ctrl-C clears the line, as in an agent, and does not end it.
+trap '' INT
 status idle
 echo ready
 while IFS= read -r line; do
@@ -81,9 +83,9 @@ while IFS= read -r line; do
     lines) i=0; while [ $i -lt 60 ]; do i=$((i + 1)); echo "row $i"; done;;
     bang) printf '\033[H\033[2J! ';;
     trust) status idle; printf '\033[H\033[2J Trust this?\n › 1. Yes\n   2. No\n'; IFS= read -r x; echo "trusted $x" >> "$log";;
-    become-a-shell) status idle; exec /bin/sh -i;;
-    soon-a-shell) status idle; sleep 6; exec /bin/sh -i;;
-    start-a-shell) status idle; /bin/sh -i;;
+    become-a-shell) status idle; trap - INT; exec /bin/sh -i;;
+    soon-a-shell) status idle; sleep 6; trap - INT; exec /bin/sh -i;;
+    start-a-shell) status idle; (trap - INT; exec /bin/sh -i);;
     quit) exit 0;;
   esac
   echo "did $line"

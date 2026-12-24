@@ -3825,6 +3825,7 @@ impl BrowserView {
         };
 
         if let Some(page) = &self.page {
+            page.keep_from_keyboard(self.control.is_agent_driving());
             if !self.control.is_agent_driving() {
                 // The user's page belongs in its pane.
                 page.return_home();
@@ -5198,6 +5199,7 @@ pub async fn run_agent_action(
         }));
     }
 
+    native::note_agent_input();
     wake_page(&browser, WAKE_TIMEOUT, cx).await;
     verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let rx = browser.update(cx, |b, cx| b.call_agent_helper(method, args, Some(verb), cx));
@@ -5209,6 +5211,34 @@ pub async fn run_agent_action(
             return Err(err);
         }
     };
+    if let Some((x, y)) = val.get("native").and_then(|at| {
+        Some((at.get("x").and_then(|v| v.as_f64())?, at.get("y").and_then(|v| v.as_f64())?))
+    }) {
+        let still = verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx);
+        let sent = still.is_ok()
+            && browser.read_with(cx, |b, _| b.page.as_ref().is_some_and(|p| p.click_at(x, y)));
+        if still.is_ok() {
+            let rx = browser.update(cx, |b, cx| {
+                b.call_agent_helper("finishClick", serde_json::json!({ "sent": sent }), None, cx)
+            });
+            match await_with_timeout(cx, Duration::from_secs(5), rx).await {
+                // The click was made. That its page is gone, or too busy with
+                // it to answer, does not make it fail.
+                Err(err)
+                    if sent
+                        && matches!(
+                            err.code.as_str(),
+                            "timeout" | "js_error" | "agent_helper_missing"
+                        ) => {}
+                Err(err) => {
+                    browser.update(cx, |b, cx| b.clear_action_verb(cx));
+                    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+                    return Err(err);
+                }
+                Ok(_) => {}
+            }
+        }
+    }
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
     verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let detail = val.get("detail").and_then(|v| v.as_str()).map(str::to_owned);
@@ -5352,6 +5382,7 @@ pub async fn run_agent_eval(
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<EvalResponse, BrowserError> {
     verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+    native::note_agent_input();
     wake_page(&browser, WAKE_TIMEOUT, cx).await;
     verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let rx = browser.update(cx, |b, cx| {
@@ -6270,6 +6301,19 @@ mod native {
     /// has been given a new frame by GPUI in the meantime.
     const PARKED_ORIGIN: f64 = 16.0;
 
+    /// `CGPoint`, as AppKit takes it.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    // SAFETY: the layout and encoding of CGPoint on a 64-bit Mac.
+    unsafe impl Encode for CgPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
     /// `CGRect`, as WebKit takes it.
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -6373,6 +6417,72 @@ mod native {
         menu_actions: RefCell<HashMap<isize, ContextMenuAction>>,
     }
 
+    thread_local! {
+        /// Set while an agent's own click is handed to its page, which the
+        /// input gate otherwise keeps from it.
+        static AGENT_CLICKING: Cell<bool> = const { Cell::new(false) };
+        /// Whether an agent, rather than the user, was the last to act on a
+        /// page. Decides whose paste menu [`dismiss_agents_paste_menus`] sees.
+        static LAST_INPUT_BY_AGENT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Close the "Paste" menu WebKit opens when a page an agent acts on reads
+    /// the clipboard. Nobody may see it, and the page stands still until it is
+    /// closed. The page is told it may not read the clipboard.
+    fn dismiss_agents_paste_menus() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let block = RcBlock::new(|note: *mut AnyObject| {
+                if !LAST_INPUT_BY_AGENT.get() {
+                    return;
+                }
+                // SAFETY: AppKit posts this on the main thread, about a live
+                // NSMenu.
+                unsafe {
+                    let menu: *mut AnyObject = msg_send![note, object];
+                    let owner: *mut AnyObject = msg_send![menu, delegate];
+                    if owner.is_null()
+                        || (*owner).class().name().to_bytes() != b"WKDOMPasteMenuDelegate"
+                    {
+                        return;
+                    }
+                    // Not at once: a menu still opening ignores it. In the
+                    // common modes, which a menu's own loop runs.
+                    let Some(modes) = ns_string("kCFRunLoopCommonModes") else { return };
+                    let modes: Retained<AnyObject> =
+                        msg_send![class!(NSArray), arrayWithObject: &*modes];
+                    let _: () = msg_send![
+                        menu,
+                        performSelector: sel!(cancelTrackingWithoutAnimation),
+                        withObject: std::ptr::null_mut::<AnyObject>(),
+                        afterDelay: 0f64,
+                        inModes: &*modes
+                    ];
+                }
+            });
+            // SAFETY: main thread. The centre copies the block, and the
+            // observer is kept for as long as the app runs.
+            unsafe {
+                let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+                let Some(name) = ns_string("NSMenuDidBeginTrackingNotification") else { return };
+                let observer: Retained<AnyObject> = msg_send![
+                    center,
+                    addObserverForName: &*name,
+                    object: std::ptr::null_mut::<AnyObject>(),
+                    queue: std::ptr::null_mut::<AnyObject>(),
+                    usingBlock: &*block
+                ];
+                std::mem::forget(observer);
+            }
+        });
+    }
+
+    /// Note that an agent acts on a page.
+    pub fn note_agent_input() {
+        dismiss_agents_paste_menus();
+        LAST_INPUT_BY_AGENT.set(true);
+    }
+
     /// A `WKWebView` subclass whose `willOpenMenu:withEvent:` lets our delegate
     /// tailor WebKit's native context menu before it opens.
     fn web_view_class() -> &'static AnyClass {
@@ -6443,7 +6553,11 @@ mod native {
                     ) {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                             if is_agent_driving_view(this) {
-                                return;
+                                if !AGENT_CLICKING.get() {
+                                    return;
+                                }
+                            } else {
+                                LAST_INPUT_BY_AGENT.set(false);
                             }
                             let _: () = msg_send![super(this, class!(WKWebView)), $sel: event];
                         }));
@@ -6474,6 +6588,7 @@ mod native {
                     if is_agent_driving_view(this) {
                         return Bool::NO;
                     }
+                    LAST_INPUT_BY_AGENT.set(false);
                     msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event]
                 }))
                 .unwrap_or(Bool::NO)
@@ -8616,6 +8731,77 @@ mod native {
             }
         }
 
+        /// Keep a page an agent clicks in from taking the keyboard from what
+        /// the user is typing in: WebKit makes the page first responder when
+        /// a click focuses a field.
+        pub fn keep_from_keyboard(&self, keep: bool) {
+            if responds(&self.web_view, sel!(_setShouldSuppressFirstResponderChanges:)) {
+                // SAFETY: WebKit private API (macOS 10.13), just checked for.
+                unsafe {
+                    let _: () = msg_send![
+                        &*self.web_view,
+                        _setShouldSuppressFirstResponderChanges: Bool::new(keep)
+                    ];
+                }
+            }
+        }
+
+        /// Click at a point of the page, in CSS pixels, as a mouse would: the
+        /// page gets trusted events. The user's pointer stays where it is.
+        /// False if the click could not be made.
+        pub fn click_at(&self, x: f64, y: f64) -> bool {
+            // Without it the click could take the user's keyboard.
+            if !responds(&self.web_view, sel!(_setShouldSuppressFirstResponderChanges:)) {
+                return false;
+            }
+            const MOVED: usize = 5;
+            const DOWN: usize = 1;
+            const UP: usize = 2;
+            let view = &*self.web_view;
+            // SAFETY: AppKit and WebKit on the main thread, with live objects.
+            unsafe {
+                let win: *mut AnyObject = msg_send![view, window];
+                if win.is_null() {
+                    return false;
+                }
+                let number: isize = msg_send![win, windowNumber];
+                let zoom: f64 = msg_send![view, pageZoom];
+                // WKWebView counts from the top, as the page does.
+                let at = CgPoint { x: x * zoom, y: y * zoom };
+                let at: CgPoint = msg_send![
+                    view,
+                    convertPoint: at,
+                    toView: std::ptr::null_mut::<AnyObject>()
+                ];
+                let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+                let now: f64 = msg_send![info, systemUptime];
+                let event = |kind: usize| -> Option<Retained<AnyObject>> {
+                    msg_send![
+                        class!(NSEvent),
+                        mouseEventWithType: kind,
+                        location: at,
+                        modifierFlags: 0usize,
+                        timestamp: now,
+                        windowNumber: number,
+                        context: std::ptr::null_mut::<AnyObject>(),
+                        eventNumber: 0isize,
+                        clickCount: isize::from(kind != MOVED),
+                        pressure: if kind == DOWN { 1f32 } else { 0f32 }
+                    ]
+                };
+                let (Some(moved), Some(down), Some(up)) = (event(MOVED), event(DOWN), event(UP))
+                else {
+                    return false;
+                };
+                AGENT_CLICKING.set(true);
+                let _: () = msg_send![view, mouseMoved: &*moved];
+                let _: () = msg_send![view, mouseDown: &*down];
+                let _: () = msg_send![view, mouseUp: &*up];
+                AGENT_CLICKING.set(false);
+            }
+            true
+        }
+
         /// Move the page to the off-screen window (approach 4 in
         /// `docs/phase0-spikes.md`), where WebKit keeps it running. False if it
         /// could not be moved. [`Self::return_home`] undoes it.
@@ -8845,6 +9031,8 @@ mod native {
 
     pub(super) struct Page;
 
+    pub fn note_agent_input() {}
+
     /// There are no requests where there are no pages.
     pub struct Request;
 
@@ -8913,6 +9101,10 @@ mod native {
             true
         }
         pub fn park(&self) -> bool {
+            false
+        }
+        pub fn keep_from_keyboard(&self, _: bool) {}
+        pub fn click_at(&self, _: f64, _: f64) -> bool {
             false
         }
         pub fn return_home(&self) {}

@@ -231,7 +231,7 @@ All existing `show_webpage`, `show_markdown`, and `show_mermaid_diagram` tools r
 
 | Capability | CDP / Chromium (Orca, T3, Claude Desktop) | Tempest 3 `WKWebView` | Practical Impact & Mitigation |
 | --- | --- | --- | --- |
-| **`isTrusted: true` input events** | Native browser input pipeline (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`). | JS `.click()` / `dispatchEvent()` sets `isTrusted: false`. | Works for ~95% of app UI (React/Vue/forms/links), but **not** for user-gesture-gated APIs (clipboard write, `<input type="file">`, native `<select>` popups, `:hover` CSS pseudo-states, some anti-bot widgets). Optional Phase 4 fallback: synthesize AppKit `NSEvent`s directly to `WKWebView` for visible tabs (temporarily lifting the `isTrusted` input shield during dispatch). |
+| **`isTrusted: true` input events** | Native browser input pipeline (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`). | JS `.click()` / `dispatchEvent()` sets `isTrusted: false`. | Works for ~95% of app UI (React/Vue/forms/links), but **not** for user-gesture-gated APIs (clipboard write, `<input type="file">`, native `<select>` popups, `:hover` CSS pseudo-states, some anti-bot widgets). **Clicks are trusted since 24 Dec 2026** (see Phase 4); typing and key presses are still JS events. |
 | **Network bodies, headers & interception** | Full `Network` / `Fetch` domain (response bodies, request mocking, offline/throttling). | No public `WKWebView` API for full HTTP bodies/interception. | Page-world `fetch`/XHR wrapper + `PerformanceResourceTiming` reports failed requests (URL, method, status, duration), covering most dev debugging. Full HAR/mocking stays in `@playwright/mcp`. |
 | **Native Accessibility Tree** | `Accessibility.getFullAXTree` reads Blink's native AX tree (including closed shadow roots). | No public Obj-C API to dump WebKit's AX tree. | DOM-derived JS accessibility snapshot covers standard ARIA, forms, and open shadow DOM; misses closed shadow roots and some browser-native widgets. |
 | **Cross-origin `<iframe>` piercing** | CDP OOPIF target attachment crosses origins seamlessly. | Same-Origin Policy blocks main-frame JS from inspecting cross-origin iframes. | Local dev apps rarely need cross-origin iframe driving (embedded OAuth/payment frames are handled via `browser_request_user`). |
@@ -502,7 +502,11 @@ Checking against `CLAUDE.md`'s five architectural rules:
 
 - Multi-pin batch annotations (drop multiple numbered pins with comments on a page before sending once, Codex/Orca style).
 - Best-effort React/Vue/Svelte component & dev-server source-location hints.
-- Experiment with AppKit `NSEvent` synthesis for `isTrusted: true` clicks on visible tabs if real-world workflows hit JS-event limits (with narrow per-action shield bypass).
+- **Done 24 Dec 2026: trusted clicks.** `browser_click` hands `mouseMoved:`, `mouseDown:` and `mouseUp:` to the `WKWebView` (`Page::click_at`), on screen or parked. `click` in `agent_overlay.js` picks the point and lets the events through the shield; `finishClick` waits for them, and falls back to the JS click only if none arrived. Learned on the way:
+  - The shield must not block `submit`: the browser fires it trusted for a synthetic click too, so forms could not be submitted.
+  - Focusing a field makes the page first responder, which takes the keyboard from the terminal. `_setShouldSuppressFirstResponderChanges:` (private) prevents it while an agent drives. WebKit then fires `focusin`/`focusout` but not `focus`/`blur`, so the overlay fires those.
+  - A page that reads the clipboard opens WebKit's Paste menu and stands still until it is closed, seen or not. It is cancelled one turn after it opens; cancelling it at once does nothing.
+  - Not clicked natively: `<select>`, date, colour and file inputs, frames, covered elements, and pages zoomed by pinching.
 - Optional remote SSH screenshot upload via `hc.exec` and integration with future SSH port forwarding.
 
 ---

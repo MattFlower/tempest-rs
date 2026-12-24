@@ -193,10 +193,22 @@
     "paste",
     "drop",
     "dragstart",
-    "submit",
   ];
+  // `submit` is not in the list: the browser itself fires it, trusted, for an
+  // agent's click too, and a person cannot cause one without a blocked event.
+
+  // The agent's own click on its way through WebKit (see `click`), whose
+  // events are trusted. A person's never get this far meanwhile: the native
+  // gate keeps them out of the page.
+  let nativeClick = null;
+  const CLICK_EVENTS = new Set(["pointerdown", "pointerup", "mousedown", "mouseup", "click"]);
   const shieldHandler = (event) => {
     if (!driving) return;
+    if (nativeClick && event.isTrusted && CLICK_EVENTS.has(event.type)) {
+      nativeClick.arrived = true;
+      if (event.type === "click") nativeClick.landed();
+      return;
+    }
     if (event.isTrusted) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -204,6 +216,23 @@
   };
   for (const name of BLOCKED_EVENTS) {
     window.addEventListener(name, shieldHandler, true);
+  }
+
+  // An agent's page is kept from the keyboard, so WebKit counts it as not
+  // focused: it moves the focus and fires `focusin` and `focusout`, but not
+  // `focus` and `blur`. Fire those here when the browser did not.
+  const firedByBrowser = { focus: null, blur: null };
+  for (const [name, bubbling] of [["focus", "focusin"], ["blur", "focusout"]]) {
+    window.addEventListener(name, (event) => {
+      if (event.isTrusted) firedByBrowser[name] = event.composedPath()[0];
+    }, true);
+    window.addEventListener(bubbling, (event) => {
+      const target = event.composedPath()[0];
+      const fired = firedByBrowser[name] === target;
+      firedByBrowser[name] = null;
+      if (!driving || !event.isTrusted || fired) return;
+      target.dispatchEvent(new FocusEvent(name, { composed: true, relatedTarget: event.relatedTarget }));
+    }, true);
   }
 
   // Re-attach overlay if DOM wasn't ready when setDriving(true) ran.
@@ -495,6 +524,37 @@
     return { ok: false, code: "invalid_request", message: "Specify ref, selector, or x/y coordinates." };
   };
 
+  // Controls that answer a real click with a native menu, picker or panel,
+  // which nobody may be there to close, and frames, whose content is not
+  // the element the agent named.
+  const NATIVE_UI =
+    "select,option,iframe,frame,object,embed," +
+    ["file", "color", "date", "datetime-local", "month", "week", "time"]
+      .map((type) => `input[type=${type}]`)
+      .join(",");
+
+  // Whether a real click at the point would reach `el`, and is safe to make.
+  const takesNativeClick = (el, x, y) => {
+    if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) return false;
+    if (window.visualViewport && window.visualViewport.scale !== 1) return false;
+    const label = el.closest("label");
+    if (el.closest(NATIVE_UI) || (label && label.control && label.control.matches(NATIVE_UI))) return false;
+    const hit = el.getRootNode().elementFromPoint(x, y);
+    return !!hit && el.contains(hit) && !hit.closest(NATIVE_UI);
+  };
+
+  const syntheticClick = (el, cx, cy) => {
+    const common = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    el.dispatchEvent(new PointerEvent("pointerdown", { ...common, pointerId: 1, pointerType: "mouse" }));
+    el.dispatchEvent(new MouseEvent("mousedown", common));
+    if (typeof el.focus === "function") {
+      try { el.focus({ preventScroll: true }); } catch (_) {}
+    }
+    el.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0, pointerId: 1, pointerType: "mouse" }));
+    el.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent("click", { ...common, buttons: 0 }));
+  };
+
   const setNativeValue = (el, value) => {
     const proto =
       el instanceof HTMLTextAreaElement
@@ -758,19 +818,46 @@
           : { ok: false, code: "stale_ref", message: "Target element disconnected before click completed." };
       }
 
-      const common = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
-      el.dispatchEvent(new PointerEvent("pointerdown", { ...common, pointerId: 1, pointerType: "mouse" }));
-      el.dispatchEvent(new MouseEvent("mousedown", common));
-      if (typeof el.focus === "function") {
-        try { el.focus({ preventScroll: true }); } catch (_) {}
+      const detail = `Clicked ${el.tagName.toLowerCase()}`;
+      if (takesNativeClick(el, cx, cy)) {
+        // The caller clicks at `native` through WebKit, then calls
+        // `finishClick`.
+        const click = { el, cx, cy, arrived: false };
+        click.done = new Promise((resolve) => { click.landed = resolve; });
+        nativeClick = click;
+        this.setBusy(false);
+        return { ok: true, detail, native: { x: cx, y: cy } };
       }
-      el.dispatchEvent(new PointerEvent("pointerup", { ...common, buttons: 0, pointerId: 1, pointerType: "mouse" }));
-      el.dispatchEvent(new MouseEvent("mouseup", { ...common, buttons: 0 }));
-      el.dispatchEvent(new MouseEvent("click", { ...common, buttons: 0 }));
+      syntheticClick(el, cx, cy);
 
       this.setBusy(false);
       clearHighlightLater();
-      return { ok: true, detail: `Clicked ${el.tagName.toLowerCase()}` };
+      return { ok: true, detail };
+    },
+
+    // Second half of a native click. `sent` is false when it could not be made.
+    async finishClick({ sent } = {}) {
+      const click = nativeClick;
+      // A click that loaded another document leaves nothing to finish here.
+      if (!click) return { ok: true };
+      if (sent) await Promise.race([click.done, sleep(500)]);
+      // Lets the page's own handlers for the click finish.
+      await sleep(0);
+      if (nativeClick === click) nativeClick = null;
+      clearHighlightLater();
+      if (!driving) {
+        return click.arrived
+          ? { ok: true }
+          : { ok: false, code: "user_driving", message: "The user took control before the click completed." };
+      }
+      // Never both: a page that saw any of the real click is not clicked again.
+      if (!click.arrived) {
+        if (!click.el.isConnected) {
+          return { ok: false, code: "stale_ref", message: "Target element disconnected before click completed." };
+        }
+        syntheticClick(click.el, click.cx, click.cy);
+      }
+      return { ok: true };
     },
 
     async type({ ref, selector, text, clear, submit } = {}) {

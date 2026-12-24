@@ -2388,7 +2388,7 @@ impl AppView {
                                 return;
                             }
                         };
-                        let OpenedAgentTab { tab_id, view, load_rx } = opened;
+                        let OpenedAgentTab { tab_id, view, load_rx, live: _live } = opened;
                         if let Some(rx) = load_rx
                             && let Err(err) = crate::browser_view::await_load_or_cancel(
                                 cx,
@@ -2460,9 +2460,10 @@ impl AppView {
                         return;
                     }
                 };
-                let OpenedAgentTab { tab_id, view, load_rx } = opened;
+                let OpenedAgentTab { tab_id, view, load_rx, live } = opened;
                 let worktree_path = resolved.worktree;
                 cx.spawn_in(window, async move |_, cx| {
+                    let _live = live;
                     if let Some(rx) = load_rx
                         && let Err(err) = crate::browser_view::await_load_or_cancel(
                             cx,
@@ -2720,7 +2721,8 @@ impl AppView {
                             return;
                         }
                     };
-                let resp = view.update(cx, |b, _| b.query_console(tab_id, level, since, clear));
+                let resp =
+                    view.update(cx, |b, cx| b.query_console(tab_id, level, since, clear, cx));
                 let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
             }
 
@@ -3243,7 +3245,8 @@ impl AppView {
             cx.notify();
         });
         cx.notify();
-        Ok(OpenedAgentTab { tab_id, view, load_rx })
+        let live = view.update(cx, |v, cx| v.hold_live(cx));
+        Ok(OpenedAgentTab { tab_id, view, load_rx, live })
     }
 }
 
@@ -3260,6 +3263,8 @@ struct OpenedAgentTab {
     tab_id: String,
     view: Entity<BrowserView>,
     load_rx: Option<futures::channel::oneshot::Receiver<Result<(), String>>>,
+    /// Keeps the page running while it loads.
+    live: crate::browser_view::AgentUseGuard,
 }
 
 struct ResolvedBrowserCaller {

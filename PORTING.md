@@ -20,6 +20,7 @@ Branch followed: git main
 | 2026-12-04 | `5f8899d0` (no new commits) | Nothing to port. Session for worktrees on SSH hosts and placement when this Mac is busy, which tempest2's `main` does not have (stages 2 and 2b of its `ssh-remotes` design). |
 | 2026-12-04 | `5f8899d0` (no new commits) | Nothing to port. Session for SSH host port forwarding into browser panes and agent browser driving on SSH hosts, which is new in tempest3. |
 | 2026-12-10 | `5f8899d0..1038b1f5` | Nothing to port (README only). Session for Claude Cloud sessions as worktrees, which are new in tempest3. |
+| 2026-12-24 | `1038b1f5` (no new commits) | Nothing to port. Session for keeping agents' browser pages running while their panes are not drawn, which is new in tempest3. |
 
 ## Port map
 

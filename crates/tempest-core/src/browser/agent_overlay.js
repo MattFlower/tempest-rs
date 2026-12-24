@@ -897,7 +897,7 @@
     },
 
     wait({ selector, text, networkIdle, timeoutMs } = {}) {
-      const limit = Math.max(100, Math.min(Number(timeoutMs) || 10000, 60000));
+      const limit = Math.max(1, Math.min(Number(timeoutMs) || 10000, 60000));
       const started = performance.now();
 
       return new Promise((resolve) => {

@@ -15,6 +15,14 @@ use crate::types::VcsType;
 
 const WORKSPACE_NAME_TEMPLATE: &str = r#"name ++ "\n""#;
 
+fn is_direct_child_name(name: &str) -> bool {
+    if name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!((components.next(), components.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
 pub struct JjProvider {
     repo_path: PathBuf,
     jj: Tool,
@@ -397,12 +405,16 @@ impl JjProvider {
         };
         Ok(names
             .into_iter()
-            .map(|name| {
+            .filter_map(|name| {
                 if name == "default" || current_renamed.as_deref() == Some(name.as_str()) {
-                    WorktreeEntry { name: "default".to_owned(), path: self.repo_path.clone() }
-                } else {
+                    Some(WorktreeEntry { name: "default".to_owned(), path: self.repo_path.clone() })
+                } else if is_direct_child_name(&name) {
                     let path = worktree_root.join(&name);
-                    WorktreeEntry { name, path }
+                    Some(WorktreeEntry { name, path })
+                } else {
+                    // Reject absolute, nested, or traversal workspace names so
+                    // `worktree_root.join(&name)` can never escape `worktree_root`.
+                    None
                 }
             })
             .collect())
@@ -1033,6 +1045,34 @@ mod tests {
         let forgotten_summary: Vec<(&str, &Path)> =
             forgotten_entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
         assert_eq!(forgotten_summary, [("feature", feature.as_path())]);
+    }
+
+    #[test]
+    fn non_child_workspace_names_cannot_escape_worktree_root() {
+        let (_guard, root) = scratch();
+        let repo = root.join("app");
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&workspaces).unwrap();
+
+        let shim = root.join("jj-escape.sh");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\ncat <<'EOF'\ndefault\n\"/tmp/escaped-abs\"\n\"../escaped-rel\"\n\"nested/ws\"\n\"back\\\\slash\"\n\".\"\n\"..\"\nvalid-offline\nEOF\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let jj = JjProvider::new(&repo, tool(&shim.to_string_lossy()));
+        let listed = jj.list_worktrees(&workspaces).unwrap();
+        assert_eq!(listed, [WorktreeEntry { name: "default".to_owned(), path: repo.clone() }]);
+
+        let all_paths = jj.all_worktree_paths(&workspaces).unwrap();
+        assert_eq!(all_paths, vec![repo, workspaces.join("valid-offline")]);
     }
 
     #[test]

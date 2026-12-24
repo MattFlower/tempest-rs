@@ -352,7 +352,12 @@ fn preview_and_worktree_cap_never_invoke_an_agent() {
     fixture(&root);
     let paths = Paths::new(t.path().join("state"));
     let resolver = PathResolver::default();
-    let config = AppConfig::default();
+    // Two reviewers, whether or not this machine has their agents installed.
+    let config = AppConfig {
+        claude_path: Some("/usr/bin/true".into()),
+        codex_path: Some("/usr/bin/false".into()),
+        ..Default::default()
+    };
     let runner = Runner { mode: "", calls: Default::default() };
     let ctx = AgentContext { config: &config, resolver: &resolver, runner: &runner, secrets: None };
     let mut opt = GardenOptions {
@@ -380,6 +385,7 @@ fn preview_and_worktree_cap_never_invoke_an_agent() {
     opt.dry_run = false;
     let ordinary = garden(&root, &opt, &paths, &ctx).unwrap();
     assert_eq!(ordinary.len(), 1, "unrelated arch/ branches consumed slots");
+    assert_eq!(ordinary[0].status, "survived", "{}", ordinary[0].detail);
     for n in 1..=2 {
         git(
             &root,

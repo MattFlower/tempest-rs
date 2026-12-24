@@ -13,6 +13,16 @@ use super::{
 };
 use crate::types::VcsType;
 
+const WORKSPACE_NAME_TEMPLATE: &str = r#"name ++ "\n""#;
+
+fn is_direct_child_name(name: &str) -> bool {
+    if name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!((components.next(), components.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
 pub struct JjProvider {
     repo_path: PathBuf,
     jj: Tool,
@@ -303,6 +313,112 @@ impl JjProvider {
         }
         Ok(self.bookmarks_at("@", true, &self.repo_path)?.iter().any(|name| name == bookmark))
     }
+
+    /// Workspace names registered in this repository. Uses `-T` so user
+    /// `templates.workspace_list` settings and default output changes (such as
+    /// ` (current)` and workspace roots in Jujutsu 0.44+) do not affect parsing;
+    /// falls back to the default format on older `jj` binaries without `-T`.
+    fn workspace_names(&self) -> Result<Vec<String>, VcsError> {
+        let templated = self.jj.run(
+            &[
+                "--no-pager",
+                "--color=never",
+                "workspace",
+                "list",
+                "--ignore-working-copy",
+                "-T",
+                WORKSPACE_NAME_TEMPLATE,
+            ],
+            &self.repo_path,
+        );
+        match templated {
+            Ok(output) => {
+                Ok(output.lines().filter_map(super::jj_changes::parse_ref_symbol).collect())
+            }
+            Err(err) if super::jj_changes::is_unsupported_template_flag(&err) => {
+                let output = self.jj.run(
+                    &["--no-pager", "--color=never", "workspace", "list", "--ignore-working-copy"],
+                    &self.repo_path,
+                )?;
+                Ok(output
+                    .lines()
+                    .map(parse_workspace_name)
+                    .filter(|name| !name.is_empty())
+                    .collect())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Ask Jujutsu which registered workspace is the current one at
+    /// `self.repo_path` (used only when the main workspace was renamed away
+    /// from `"default"`). Uses `current_workspace` on Jujutsu 0.45+, falling
+    /// back to an unambiguous single `target.current_working_copy()` match on
+    /// Jujutsu 0.32–0.44.
+    fn current_workspace_name(&self) -> Option<String> {
+        let primary = self.jj.run(
+            &[
+                "--no-pager",
+                "--color=never",
+                "workspace",
+                "list",
+                "--ignore-working-copy",
+                "-T",
+                r#"if(current_workspace, name ++ "\n")"#,
+            ],
+            &self.repo_path,
+        );
+        let output = match primary {
+            Ok(out) => out,
+            Err(_) => self
+                .jj
+                .run(
+                    &[
+                        "--no-pager",
+                        "--color=never",
+                        "workspace",
+                        "list",
+                        "--ignore-working-copy",
+                        "-T",
+                        r#"if(target.current_working_copy(), name ++ "\n")"#,
+                    ],
+                    &self.repo_path,
+                )
+                .ok()?,
+        };
+        let mut names = output.lines().filter_map(super::jj_changes::parse_ref_symbol);
+        let only = names.next()?;
+        names.next().is_none().then_some(only)
+    }
+
+    /// Resolve every workspace entry: the repository's own workspace is named
+    /// `"default"` and lives at `self.repo_path`; the rest live under
+    /// `worktree_root`.
+    fn workspace_entries(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
+        let names = self.workspace_names()?;
+        let current_renamed = if !names.iter().any(|name| name == "default")
+            && self.repo_path.join(".jj").join("repo").is_dir()
+        {
+            self.current_workspace_name()
+        } else {
+            None
+        };
+        Ok(names
+            .into_iter()
+            .filter_map(|name| {
+                if name == "default" || current_renamed.as_deref() == Some(name.as_str()) {
+                    Some(WorktreeEntry { name: "default".to_owned(), path: self.repo_path.clone() })
+                } else if is_direct_child_name(&name) {
+                    let path = worktree_root.join(&name);
+                    Some(WorktreeEntry { name, path })
+                } else {
+                    // Reject absolute, nested, or traversal workspace names so
+                    // `worktree_root.join(&name)` can never escape `worktree_root`.
+                    None
+                }
+            })
+            .collect())
+    }
 }
 
 impl VcsProvider for JjProvider {
@@ -553,21 +669,9 @@ impl VcsProvider for JjProvider {
     }
 
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
-        let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
-        Ok(output
-            .lines()
-            .map(parse_workspace_name)
-            .filter(|name| !name.is_empty())
-            .map(|name| {
-                // jj does not record where a workspace lives. The default one
-                // is the repository; the rest are where Tempest puts them.
-                let path = if name == "default" {
-                    self.repo_path.clone()
-                } else {
-                    worktree_root.join(&name)
-                };
-                WorktreeEntry { name, path }
-            })
+        Ok(self
+            .workspace_entries(worktree_root)?
+            .into_iter()
             // A workspace made elsewhere is not at that place, and whatever
             // is there instead is not ours to show, or to archive.
             .filter(|entry| entry.name == "default" || self.is_own_workspace(&entry.path))
@@ -575,26 +679,18 @@ impl VcsProvider for JjProvider {
     }
 
     fn all_worktree_paths(&self, worktree_root: &Path) -> Result<Vec<PathBuf>, VcsError> {
-        let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
-        Ok(output
-            .lines()
-            .map(parse_workspace_name)
-            .filter(|name| !name.is_empty())
-            .map(|name| {
-                let path = if name == "default" {
-                    self.repo_path.clone()
-                } else {
-                    worktree_root.join(&name)
-                };
-                (name, path)
-            })
+        Ok(self
+            .workspace_entries(worktree_root)?
+            .into_iter()
             // Include existing workspaces belonging to this repository plus
             // missing/offline paths under this repo's worktree root, while
             // skipping existing directories belonging to something else.
-            .filter(|(name, path)| {
-                name == "default" || !path.exists() || self.is_own_workspace(path)
+            .filter(|entry| {
+                entry.name == "default"
+                    || !entry.path.exists()
+                    || self.is_own_workspace(&entry.path)
             })
-            .map(|(_, path)| path)
+            .map(|entry| entry.path)
             .collect())
     }
 
@@ -764,27 +860,11 @@ fn parse_bookmark_options(output: &str) -> Vec<BranchOption> {
 }
 
 /// The workspace name from one line of `jj workspace list`
-/// (`name: <change-id> <description>`). jj double-quotes names with spaces
-/// or special characters and backslash-escapes quotes and backslashes inside.
+/// (`name: <change-id> <description>`, or `name (current): <path> <change-id> ...`
+/// in Jujutsu 0.45+). jj double-quotes names with spaces or special characters
+/// and backslash-escapes quotes and backslashes inside.
 pub fn parse_workspace_name(line: &str) -> String {
-    let line = line.trim_start();
-    let Some(quoted) = line.strip_prefix('"') else {
-        return line.split_once(':').map(|(name, _)| name.trim().to_owned()).unwrap_or_default();
-    };
-    let mut name = String::new();
-    let mut chars = quoted.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return name,
-            '\\' => match chars.next() {
-                Some(escaped) => name.push(escaped),
-                None => name.push('\\'),
-            },
-            other => name.push(other),
-        }
-    }
-    // The closing quote never came.
-    String::new()
+    super::jj_changes::split_workspace_line(line).map(|(name, _)| name).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -814,15 +894,185 @@ mod tests {
             parse_workspace_name("default: qpvuntsm 1a2b3c4d (empty) (no description set)"),
             "default"
         );
+        assert_eq!(
+            parse_workspace_name(
+                "default (current): . qpvuntsm 1a2b3c4d (empty) (no description set)"
+            ),
+            "default"
+        );
         assert_eq!(parse_workspace_name("  feature-x: abc def"), "feature-x");
+        assert_eq!(parse_workspace_name("  feature-x (current): . abc def"), "feature-x");
         assert_eq!(parse_workspace_name(r#""with space": abc def"#), "with space");
+        assert_eq!(parse_workspace_name(r#""with space" (current): . abc def"#), "with space");
+        assert_eq!(
+            parse_workspace_name(r#""foo (current)": ../ws/parens vlurxvyn 8c2da994"#),
+            "foo (current)"
+        );
+        assert_eq!(
+            parse_workspace_name(r#""foo (current)" (current): . vlurxvyn 8c2da994"#),
+            "foo (current)"
+        );
+        assert_eq!(parse_workspace_name(r#""my:ws": ../ws/c oknypwuw 78136dc9"#), "my:ws");
         assert_eq!(
             parse_workspace_name(r#""quote \" and \\ slash": abc"#),
             r#"quote " and \ slash"#
         );
+        assert_eq!(parse_workspace_name(r#""a\tb\nc\rd\x1be\x7ff": abc"#), "a\tb\nc\rd\x1be\x7ff");
         assert_eq!(parse_workspace_name(r#""unterminated"#), "");
+        assert_eq!(parse_workspace_name(r#""quoted without colon""#), "");
         assert_eq!(parse_workspace_name("no colon here"), "");
+        assert_eq!(parse_workspace_name(": missing name"), "");
         assert_eq!(parse_workspace_name(""), "");
+
+        assert_eq!(
+            super::super::jj_changes::parse_ref_symbol("default").as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            super::super::jj_changes::parse_ref_symbol("  feat-1\r").as_deref(),
+            Some("feat-1")
+        );
+        assert_eq!(
+            super::super::jj_changes::parse_ref_symbol(r#""with space""#).as_deref(),
+            Some("with space")
+        );
+        assert_eq!(
+            super::super::jj_changes::parse_ref_symbol(r#""quote \" and \\ slash""#).as_deref(),
+            Some(r#"quote " and \ slash"#)
+        );
+        assert_eq!(
+            super::super::jj_changes::parse_ref_symbol(r#""a\tb\x1fb""#).as_deref(),
+            Some("a\tb\x1fb")
+        );
+        assert_eq!(super::super::jj_changes::parse_ref_symbol(""), None);
+        assert_eq!(super::super::jj_changes::parse_ref_symbol(r#""unterminated"#), None);
+        assert_eq!(super::super::jj_changes::parse_ref_symbol(r#""trailing" junk"#), None);
+    }
+
+    #[test]
+    fn list_worktrees_handles_custom_template_renamed_main_and_old_jj_fallback() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let (_guard, root) = scratch();
+        let repo = root.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "jj --quiet git init . && echo one > file.txt && jj --quiet describe -m first && jj --quiet new",
+        );
+
+        struct CleanupDir(Option<PathBuf>);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        // Override both `templates.workspace_list` and `ui.color` in repo config
+        // to prove `-T` + `--color=never` stays immune to user formatting config.
+        sh(&repo, r#"jj --quiet config set --repo templates.workspace_list '"BROKEN\n"'"#);
+        sh(&repo, r#"jj --quiet config set --repo ui.color '"always"'"#);
+        let repo_config_dir = tool("jj")
+            .run(&["config", "path", "--repo"], &repo)
+            .ok()
+            .and_then(|out| PathBuf::from(out.trim()).parent().map(Path::to_path_buf))
+            .filter(|dir| {
+                dir.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some("repos")
+            });
+        let _cleanup_jj_config = CleanupDir(repo_config_dir);
+
+        let jj = JjProvider::new(&repo, tool("jj"));
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let feature = workspaces.join("feature");
+        jj.create_worktree("feature", &feature, None, false).unwrap();
+
+        let entries = jj.list_worktrees(&workspaces).unwrap();
+        let summary: Vec<(&str, &Path)> =
+            entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
+        assert_eq!(summary, [("default", repo.as_path()), ("feature", feature.as_path())]);
+        assert_eq!(
+            jj.all_worktree_paths(&workspaces).unwrap(),
+            vec![repo.clone(), feature.clone()]
+        );
+
+        // Simulate an older `jj` binary (< 0.32) that rejects `-T` on
+        // `workspace list`, and ensure the fallback strips `(current)` too.
+        let old_jj_shim = root.join("old-jj.sh");
+        std::fs::write(
+            &old_jj_shim,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-T\" ]; then\n    echo \"error: unexpected argument '-T' found\" >&2\n    exit 2\n  fi\ndone\nprintf 'default (current): . qpvuntsm 1a2b3c4d (empty)\\nfeature: ../workspaces/feature zzzzyyyy 99887766 (empty)\\n'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&old_jj_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_jj = JjProvider::new(&repo, tool(&old_jj_shim.to_string_lossy()));
+        let fallback_entries = old_jj.list_worktrees(&workspaces).unwrap();
+        let fallback_summary: Vec<(&str, &Path)> =
+            fallback_entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
+        assert_eq!(fallback_summary, [("default", repo.as_path()), ("feature", feature.as_path())]);
+
+        // Renaming the main workspace away from `default` still exposes the
+        // repository checkout as `default` in both `list_worktrees` and
+        // `all_worktree_paths`.
+        sh(&repo, "jj --quiet workspace rename laptop");
+        let renamed_entries = jj.list_worktrees(&workspaces).unwrap();
+        let renamed_summary: Vec<(&str, &Path)> =
+            renamed_entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
+        assert!(
+            renamed_summary.contains(&("default", repo.as_path()))
+                && renamed_summary.contains(&("feature", feature.as_path()))
+                && renamed_summary.len() == 2,
+            "renamed main workspace should still appear as default: {renamed_summary:?}"
+        );
+        let renamed_paths = jj.all_worktree_paths(&workspaces).unwrap();
+        assert!(
+            renamed_paths.contains(&repo)
+                && renamed_paths.contains(&feature)
+                && renamed_paths.len() == 2,
+            "all_worktree_paths should map renamed main workspace to repo path: {renamed_paths:?}"
+        );
+
+        // Forgetting the main workspace must NOT fabricate a `default` entry.
+        sh(&repo, "jj --quiet workspace forget laptop");
+        let forgotten_entries = jj.list_worktrees(&workspaces).unwrap();
+        let forgotten_summary: Vec<(&str, &Path)> =
+            forgotten_entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
+        assert_eq!(forgotten_summary, [("feature", feature.as_path())]);
+    }
+
+    #[test]
+    fn non_child_workspace_names_cannot_escape_worktree_root() {
+        let (_guard, root) = scratch();
+        let repo = root.join("app");
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&workspaces).unwrap();
+
+        let shim = root.join("jj-escape.sh");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\ncat <<'EOF'\ndefault\n\"/tmp/escaped-abs\"\n\"../escaped-rel\"\n\"nested/ws\"\n\"back\\\\slash\"\n\".\"\n\"..\"\nvalid-offline\nEOF\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let jj = JjProvider::new(&repo, tool(&shim.to_string_lossy()));
+        let listed = jj.list_worktrees(&workspaces).unwrap();
+        assert_eq!(listed, [WorktreeEntry { name: "default".to_owned(), path: repo.clone() }]);
+
+        let all_paths = jj.all_worktree_paths(&workspaces).unwrap();
+        assert_eq!(all_paths, vec![repo, workspaces.join("valid-offline")]);
     }
 
     #[test]

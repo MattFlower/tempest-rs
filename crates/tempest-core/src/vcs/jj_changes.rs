@@ -121,16 +121,136 @@ const BOOKMARK_TEMPLATE: &str =
 /// repo-relative path without trimming spaces or formatting renames as `{a => b}`.
 pub(crate) const CHANGED_FILES_TEMPLATE: &str = r#"status_char ++ "\x00" ++ path ++ "\x03""#;
 
+const WORKSPACE_LIST_TEMPLATE: &str =
+    r#"name ++ "\x00" ++ target.change_id() ++ "\x00" ++ target.commit_id() ++ "\n""#;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceTarget {
+    name: String,
+    change_id: String,
+    commit_id: Option<String>,
+}
+
+pub(crate) fn is_unsupported_template_flag(err: &VcsError) -> bool {
+    let msg = err.0.as_str();
+    (msg.contains("'-T'") || msg.contains("'--template'"))
+        && (msg.contains("unexpected argument") || msg.contains("wasn't expected"))
+}
+
+fn decode_jj_quoted_string(after_open_quote: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = after_open_quote.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &after_open_quote[idx + 1..])),
+            '\\' => match chars.next()?.1 {
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'n' => out.push('\n'),
+                '0' => out.push('\0'),
+                'e' => out.push('\x1b'),
+                'x' => {
+                    let hi = chars.next()?.1.to_digit(16)?;
+                    let lo = chars.next()?.1.to_digit(16)?;
+                    out.push(char::from((hi * 16 + lo) as u8));
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Decode a single Jujutsu `RefSymbol` formatted by `jj` templates (bare
+/// identifier or double-quoted string with `jj` backslash escapes).
+pub(crate) fn parse_ref_symbol(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(quoted) = trimmed.strip_prefix('"') else {
+        return Some(trimmed.to_owned());
+    };
+    let (name, rest) = decode_jj_quoted_string(quoted)?;
+    rest.trim().is_empty().then_some(name)
+}
+
+/// Split one line of default `jj workspace list` output into its decoded
+/// workspace name and the text following `:`. Handles both older Jujutsu
+/// (`name: <change-id> ...`) and Jujutsu 0.45+ (`name (current): <path> <change-id> ...`),
+/// including double-quoted workspace names with spaces, colons, or `(current)`.
+pub(crate) fn split_workspace_line(line: &str) -> Option<(String, &str)> {
+    let line = line.trim_start();
+    if let Some(quoted) = line.strip_prefix('"') {
+        let (name, rest) = decode_jj_quoted_string(quoted)?;
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("(current)").map(str::trim_start).unwrap_or(rest);
+        let after_colon = rest.strip_prefix(':')?;
+        return (!name.is_empty()).then_some((name, after_colon));
+    }
+    let (before_colon, after_colon) = line.split_once(':')?;
+    let name = before_colon.trim();
+    let name = name.strip_suffix(" (current)").unwrap_or(name).trim_end();
+    (!name.is_empty()).then(|| (name.to_owned(), after_colon))
+}
+
+fn is_jj_change_id_token(token: &str) -> bool {
+    token.len() >= 8 && token.bytes().all(|b| matches!(b, b'k'..=b'z'))
+}
+
+fn is_hex_commit_token(token: &str) -> bool {
+    token.len() >= 6 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Parse `jj workspace list -T WORKSPACE_LIST_TEMPLATE` output
+/// (`<RefSymbol>\0<change_id>\0<commit_id>\n`).
+fn parse_workspace_list_template(output: &str) -> Vec<WorkspaceTarget> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\0');
+            let raw_name = parts.next()?;
+            let change_id = parts.next()?.trim();
+            let commit_id = parts.next().map(str::trim).filter(|id| !id.is_empty());
+            let name = parse_ref_symbol(raw_name)?;
+            (!name.is_empty() && !change_id.is_empty()).then(|| WorkspaceTarget {
+                name,
+                change_id: change_id.to_owned(),
+                commit_id: commit_id.map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
 /// Each workspace's name and the change it is on, from `jj workspace list`
-/// (`name: changeid commitid description`).
+/// (`name: changeid commitid description`, or `name (current): <path> changeid commitid ...`
+/// in Jujutsu 0.44+).
 pub fn parse_workspace_list(output: &str) -> Vec<(String, String)> {
     output
         .lines()
         .filter_map(|line| {
-            let (name, rest) = line.split_once(':')?;
-            let change_id = rest.split_whitespace().next()?;
-            let name = name.trim();
-            (!name.is_empty()).then(|| (name.to_owned(), change_id.to_owned()))
+            let (name, rest) = split_workspace_line(line)?;
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let is_path_start =
+                |tok: &str| tok == "." || tok == ".." || tok.contains('/') || tok.contains('\\');
+            let is_pair = |i: usize| {
+                i + 1 < tokens.len()
+                    && is_jj_change_id_token(tokens[i])
+                    && is_hex_commit_token(tokens[i + 1])
+            };
+            // Pre-0.44 lines have no leading workspace path and start directly
+            // with `<change_id> ...`, even when abbreviated shorter than 8 chars.
+            let change_id = if let Some(&first) = tokens.first()
+                && !is_path_start(first)
+            {
+                Some(first)
+            } else if let Some(idx) = (1..tokens.len().saturating_sub(1)).find(|&i| is_pair(i)) {
+                Some(tokens[idx])
+            } else {
+                tokens.iter().copied().find(|tok| !is_path_start(tok))
+            }?;
+            Some((name, change_id.to_owned()))
         })
         .collect()
 }
@@ -139,6 +259,18 @@ pub fn parse_workspace_list(output: &str) -> Vec<(String, String)> {
 /// `workspaces` are names and change ids, matched by prefix: the two
 /// commands abbreviate ids to different lengths.
 pub fn parse_log(output: &str, workspaces: &[(String, String)]) -> Log {
+    let targets: Vec<WorkspaceTarget> = workspaces
+        .iter()
+        .map(|(name, change_id)| WorkspaceTarget {
+            name: name.clone(),
+            change_id: change_id.clone(),
+            commit_id: None,
+        })
+        .collect();
+    parse_log_with_targets(output, &targets)
+}
+
+fn parse_log_with_targets(output: &str, workspaces: &[WorkspaceTarget]) -> Log {
     let mut log = Log::default();
     let mut trailing: Vec<String> = Vec::new();
     for line in output.split('\n') {
@@ -160,8 +292,26 @@ pub fn parse_log(output: &str, workspaces: &[(String, String)]) -> Log {
             continue;
         }
         let change_id = parts[0].to_owned();
+        let commit_id = parts[1].to_owned();
         let revision = Revision {
-            commit_id: parts[1].to_owned(),
+            working_copies: workspaces
+                .iter()
+                .filter(|ws| match ws.commit_id.as_deref() {
+                    // Match by commit ID when known so divergent commits sharing
+                    // a change ID never both receive the same workspace badge.
+                    Some(ws_commit) => {
+                        !commit_id.is_empty()
+                            && (commit_id.starts_with(ws_commit)
+                                || ws_commit.starts_with(&commit_id))
+                    }
+                    None => {
+                        change_id.starts_with(ws.change_id.as_str())
+                            || ws.change_id.starts_with(&change_id)
+                    }
+                })
+                .map(|ws| ws.name.clone())
+                .collect(),
+            commit_id,
             description: parts[2].to_owned(),
             author: parts[3].to_owned(),
             email: parts[4].to_owned(),
@@ -170,11 +320,6 @@ pub fn parse_log(output: &str, workspaces: &[(String, String)]) -> Log {
                 .split(',')
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned)
-                .collect(),
-            working_copies: workspaces
-                .iter()
-                .filter(|(_, id)| change_id.starts_with(id.as_str()) || id.starts_with(&change_id))
-                .map(|(name, _)| name.clone())
                 .collect(),
             is_working_copy: parts[7] == "true",
             is_empty: parts[8] == "true",
@@ -294,11 +439,32 @@ impl<'a> JjChanges<'a> {
         let revset = revset.filter(|revset| !revset.trim().is_empty()).unwrap_or(DEFAULT_REVSET);
         let output = self.run(&["log", "--color=never", "-r", revset, "-T", LOG_TEMPLATE])?;
         // Without the workspace list the log is still worth showing.
-        let workspaces = self
-            .run(&["workspace", "list"])
-            .map(|list| parse_workspace_list(&list))
-            .unwrap_or_default();
-        Ok(parse_log(&output, &workspaces))
+        let workspaces = match self.run(&[
+            "--no-pager",
+            "--color=never",
+            "workspace",
+            "list",
+            "--ignore-working-copy",
+            "-T",
+            WORKSPACE_LIST_TEMPLATE,
+        ]) {
+            Ok(list) => parse_workspace_list_template(&list),
+            Err(err) if is_unsupported_template_flag(&err) => self
+                .run(&["--no-pager", "--color=never", "workspace", "list", "--ignore-working-copy"])
+                .map(|list| {
+                    parse_workspace_list(&list)
+                        .into_iter()
+                        .map(|(name, change_id)| WorkspaceTarget {
+                            name,
+                            change_id,
+                            commit_id: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        Ok(parse_log_with_targets(&output, &workspaces))
     }
 
     /// A revision's whole description, not just its first line.
@@ -641,6 +807,47 @@ mod tests {
         assert_eq!(bottom.bookmarks, ["main"]);
         assert_eq!(bottom.trailing_graph_lines, ["│", "~"]);
         assert_eq!(parse_log("", &[]), Log::default());
+
+        // Divergent commits share a change ID but have distinct commit IDs; only
+        // the commit checked out by the workspace gets its badge.
+        let divergent_output = [
+            row(
+                "@  ",
+                &[
+                    "kkmpptxz",
+                    "aaa11111",
+                    "First divergent",
+                    "Alice",
+                    "alice@example.com",
+                    "1 minute ago",
+                    "",
+                    "true",
+                    "false",
+                    "false",
+                ],
+            ),
+            row(
+                "○  ",
+                &[
+                    "kkmpptxz",
+                    "bbb22222",
+                    "Second divergent",
+                    "Alice",
+                    "alice@example.com",
+                    "1 minute ago",
+                    "",
+                    "false",
+                    "false",
+                    "false",
+                ],
+            ),
+        ]
+        .join("\n");
+        let divergent_targets =
+            parse_workspace_list_template("feature\0kkmpptxzrsvw\0aaa111119999\n");
+        let divergent_log = parse_log_with_targets(&divergent_output, &divergent_targets);
+        assert_eq!(divergent_log.revisions[0].working_copies, ["feature"]);
+        assert!(divergent_log.revisions[1].working_copies.is_empty());
     }
 
     #[test]
@@ -676,13 +883,60 @@ mod tests {
         );
 
         let workspaces = parse_workspace_list(
-            "default: kkmpptxz aaa111 (no description set)\nfix-login: zzzzyyyy bbb222 Fix: the login\n",
+            "default: kkmpptxz aaa111 (no description set)\n\
+             fix-login: zzzzyyyy bbb222 Fix: the login\n\
+             short-id: wxyz deadbeef refer to nkktsxox 4fbd0b6e\n",
         );
         assert_eq!(
             workspaces,
             [
                 ("default".to_owned(), "kkmpptxz".to_owned()),
-                ("fix-login".to_owned(), "zzzzyyyy".to_owned())
+                ("fix-login".to_owned(), "zzzzyyyy".to_owned()),
+                ("short-id".to_owned(), "wxyz".to_owned()),
+            ]
+        );
+
+        // Jujutsu 0.45+ format with `(current)` and workspace root paths (including spaces,
+        // short ID-shaped path words, and descriptions that begin with two IDs).
+        let modern_workspaces = parse_workspace_list(
+            "default (current): . kkmpptxz aaa111 (no description set)\n\
+             \"with space\": ../ws/with space zzzzyyyy bbb222 Fix: the login\n\
+             feature: ../ws/topic wxyz dead kkmpptxz 1a2b3c4d Fix login\n\
+             desc-ids (current): . kkmpptxz aaa111 nkktsxox deadbeef fixes login\n\
+             \"foo (current)\" (current): . nkktsxox 4fbd0b6e (empty)\n",
+        );
+        assert_eq!(
+            modern_workspaces,
+            [
+                ("default".to_owned(), "kkmpptxz".to_owned()),
+                ("with space".to_owned(), "zzzzyyyy".to_owned()),
+                ("feature".to_owned(), "kkmpptxz".to_owned()),
+                ("desc-ids".to_owned(), "kkmpptxz".to_owned()),
+                ("foo (current)".to_owned(), "nkktsxox".to_owned()),
+            ]
+        );
+
+        let templated_workspaces = parse_workspace_list_template(
+            "default\0kkmpptxzrsvw\0aaa11111\n\"with space\"\0zzzzyyyy1234\0bbb22222\n\"a\\\"b\\\\c\"\0nkktsxox\n",
+        );
+        assert_eq!(
+            templated_workspaces,
+            [
+                WorkspaceTarget {
+                    name: "default".to_owned(),
+                    change_id: "kkmpptxzrsvw".to_owned(),
+                    commit_id: Some("aaa11111".to_owned()),
+                },
+                WorkspaceTarget {
+                    name: "with space".to_owned(),
+                    change_id: "zzzzyyyy1234".to_owned(),
+                    commit_id: Some("bbb22222".to_owned()),
+                },
+                WorkspaceTarget {
+                    name: r#"a"b\c"#.to_owned(),
+                    change_id: "nkktsxox".to_owned(),
+                    commit_id: None,
+                },
             ]
         );
 

@@ -156,11 +156,8 @@ fn record(fixtures: &[(&str, Value)]) {
 /// afresh when it reads again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_phone_is_dropped_behind_and_shown_the_screen_afresh() {
-    let limits = Limits {
-        buffer: 256 * 1024,
-        resync_every: Duration::from_millis(200),
-        ..Limits::default()
-    };
+    const RESYNC_EVERY: Duration = Duration::from_millis(200);
+    let limits = Limits { buffer: 256 * 1024, resync_every: RESYNC_EVERY, ..Limits::default() };
     let Some(rig) = Rig::start(limits, BEAT).await else {
         eprintln!("skipped: hc is not installed");
         return;
@@ -201,7 +198,9 @@ async fn a_slow_phone_is_dropped_behind_and_shown_the_screen_afresh() {
     assert_eq!(size_of(&rig, &address), (100, 30));
 
     // The slow phone reads at last: some of the flood, then that it
-    // lagged, then the screen as it is now.
+    // lagged, then the screen as it is now. It may have lagged more than
+    // once: the first time can come before its socket is full, and the
+    // screen sent then is followed by more of the flood than it takes.
     slow.until("lagged", |watch| !screens(watch, slow_from, "lagged").is_empty()).await;
     let lagged = slow
         .said
@@ -209,7 +208,11 @@ async fn a_slow_phone_is_dropped_behind_and_shown_the_screen_afresh() {
         .rposition(|said| matches!(said, Said::Text(text) if text["reason"] == "lagged"))
         .unwrap();
     slow.until("the screen as it is", |watch| watch.output(lagged).contains("flood-2-over")).await;
-    assert_eq!(screens(&slow, lagged, "lagged"), [(100, 30)]);
+    let repaints = screens(&slow, slow_from, "lagged");
+    assert!(repaints.iter().all(|size| *size == (100, 30)), "{repaints:?}");
+    // But no more often than it can be worth.
+    let most = started.elapsed().as_millis() / RESYNC_EVERY.as_millis() + 1;
+    assert!(repaints.len() as u128 <= most, "{} repaints, not {most}", repaints.len());
     let got = slow.output(slow_from).len();
     assert!(got < FLOOD / 2, "most of it was dropped, not kept: {got}");
     // And it is live again.

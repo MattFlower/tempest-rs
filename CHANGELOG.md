@@ -13,6 +13,12 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.53.1] - 2026-12-24
+
+### Fixed
+
+- **Show the `default` worktree for Jujutsu repositories.** Adding a Jujutsu repository on Jujutsu 0.45 and newer omitted its `default` worktree (and dropped the `default` working-copy badge in the Jujutsu view) because `jj workspace list` began annotating the active workspace with `(current)` and its root path; Tempest now reads workspaces with an explicit template and handles both formats.
+
 ## [0.53.0] - 2026-12-20
 
 ### Added

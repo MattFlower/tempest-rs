@@ -62,6 +62,7 @@ impl AppCore {
         let perf_was = self.config.performance_logging.clone();
         let review_telemetry_was = self.config.review_telemetry.clone();
         let browser_auto_was = self.config.browser_automation.clone();
+        let computer_use_was = self.config.computer_use.clone();
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         let notifications_was = self.config.notifications.clone();
         let pr_auto_review_was = self.config.pr_auto_review.clone();
@@ -99,6 +100,9 @@ impl AppCore {
                     }
                 }
             });
+        }
+        if computer_use_was != self.config.computer_use {
+            self.computer_use_changed(cx);
         }
         if browser_auto_was != self.config.browser_automation {
             let next = self.config.browser_automation.clone();
@@ -327,7 +331,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
-        let page_ix = page_index_for(page);
+        let page_ix = page_index_for(page)
+            .filter(|ix| *ix != COMPUTER_USE_PAGE || self.core.read(cx).computer.available);
         if !self.settings_open {
             let existing = {
                 let core = self.core.read(cx);
@@ -1825,7 +1830,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                 )),
         );
 
-    vec![
+    let mut pages = vec![
         general,
         editor,
         notifications_page,
@@ -1839,7 +1844,11 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         super::linear::linear_page(view),
         super::claude_cloud::claude_cloud_page(view),
         pr_auto_review_page(view, app),
-    ]
+    ];
+    if app.computer.available {
+        pages.push(super::computer::computer_use_page(view));
+    }
+    pages
 }
 
 impl AppCore {
@@ -2286,6 +2295,9 @@ fn render_repo_list_setting(
     })
 }
 
+/// The last page, since only a build with the driver has it.
+pub(super) const COMPUTER_USE_PAGE: usize = 13;
+
 /// Map `TEMPEST_SETTINGS_PAGE` (page name or 0-based index) to its page
 /// index in [`pages`], for smoke runs.
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
@@ -2307,6 +2319,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "linear" => Some(10),
         "claude-cloud" | "claude cloud" | "cloud" => Some(11),
         "pr-auto-review" | "pr auto-review" | "auto-review" | "autoreview" => Some(12),
+        "computer-use" | "computer use" => Some(COMPUTER_USE_PAGE),
         _ => None,
     }
 }

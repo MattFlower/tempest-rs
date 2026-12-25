@@ -19,6 +19,7 @@ qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 serde_json = "1.0.154"
 tempest-browser = { path = "../tempest-browser" }
 tempest-claude-cloud = { path = "../tempest-claude-cloud" }
+tempest-computer = { path = "../tempest-computer" }
 tempest-control = { path = "../tempest-control" }
 tempest-core = { path = "../tempest-core" }
 tempest-linear = { path = "../tempest-linear" }

@@ -505,6 +505,7 @@ pub(crate) struct AppCore {
     pub(super) browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     pub(super) browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
     pub(super) browser_server: Option<crate::browser_server::BrowserServer>,
+    pub(super) computer: super::computer::Computer,
     pub(super) browser_tokens: HashMap<String, browser::BrowserTokenGrant>,
     pub(super) trusted_terminal_worktrees: HashMap<String, String>,
     pub(super) browser_cli_token: Option<String>,
@@ -928,6 +929,7 @@ impl AppCore {
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
             browser_server: None,
+            computer: Default::default(),
             browser_tokens: HashMap::new(),
             trusted_terminal_worktrees: HashMap::new(),
             browser_cli_token,
@@ -2968,6 +2970,7 @@ impl AppCore {
             previous,
             core_missing,
             fan_out_runs,
+            computer_included,
         } = loaded;
         self.loaded = true;
         #[cfg(test)]
@@ -3006,6 +3009,7 @@ impl AppCore {
         self.cloud_worktrees_loaded(cloud_worktrees);
         self.moved_worktrees = moved_worktrees;
         self.fan_out_runs = fan_out_runs;
+        self.computer.available = computer_included;
         self.issue_links = issue_links;
         self.pr_checkouts = pr_checkouts;
         self.diff_comments.merge_from_disk(diff_comments);
@@ -3067,6 +3071,7 @@ impl AppCore {
             self.watch_port_forwards(cx);
             self.watch_for_updates(cx);
             self.watch_phone(cx);
+            self.watch_computer(cx);
         }
         cx.spawn(async move |this, cx| {
             let apps = cx

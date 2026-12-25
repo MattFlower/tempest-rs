@@ -241,6 +241,30 @@ impl OmlxConfig {
     }
 }
 
+/// Agents' use of Mac apps (`computerUse` in `config.json`). Not in tempest2.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseConfig {
+    /// Off unless `true`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    /// The user pressed Stop, and has not let agents go on since. Kept,
+    /// because agents outlive a restart of Tempest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<ApprovedApp>,
+}
+
+/// A Mac app the user lets agents use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ApprovedApp {
+    /// Its bundle identifier.
+    pub id: String,
+    /// What to call it.
+    pub name: String,
+}
+
 /// Settings for agent-driven browser panes (`browserAutomation` in `config.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -825,6 +849,8 @@ pub struct AppConfig {
     pub mcp_tools: Option<McpToolConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_automation: Option<BrowserAutomationConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<ComputerUseConfig>,
     /// Command id → keystroke ("cmd+shift+p", or a chord "cmd+k cmd+s").
     /// `None` unbinds the command's default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -941,6 +967,7 @@ impl Default for AppConfig {
             theme: None,
             mcp_tools: None,
             browser_automation: None,
+            computer_use: None,
             keybindings: None,
             lsp_disabled: None,
             subscription_quotas_disabled: None,
@@ -1011,6 +1038,7 @@ const KNOWN_KEYS: &[&str] = &[
     "theme",
     "mcpTools",
     "browserAutomation",
+    "computerUse",
     "keybindings",
     "lspDisabled",
     "subscriptionQuotasDisabled",
@@ -1108,6 +1136,23 @@ fn normalize_browser_automation(raw: &Map<String, Value>) -> Option<BrowserAutom
         overlay_color,
         overlay_animations: boolean(raw, "overlayAnimations"),
         eval_on_remote_origins: boolean(raw, "evalOnRemoteOrigins"),
+    })
+}
+
+fn normalize_computer_use(raw: &Map<String, Value>) -> Option<ComputerUseConfig> {
+    let mut apps: Vec<ApprovedApp> = Vec::new();
+    for app in raw.get("apps").and_then(Value::as_array).into_iter().flatten() {
+        let Some(app) = app.as_object() else { continue };
+        let Some(id) = non_empty_string(app, "id") else { continue };
+        if !apps.iter().any(|known| known.id.eq_ignore_ascii_case(&id)) {
+            let name = non_empty_string(app, "name").unwrap_or_else(|| id.clone());
+            apps.push(ApprovedApp { id, name });
+        }
+    }
+    unless_empty(ComputerUseConfig {
+        enabled: boolean(raw, "enabled") == Some(true),
+        stopped: boolean(raw, "stopped") == Some(true),
+        apps,
     })
 }
 
@@ -1274,6 +1319,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.mcp_tools = section(raw, "mcpTools").and_then(normalize_mcp_tools);
     config.browser_automation =
         section(raw, "browserAutomation").and_then(normalize_browser_automation);
+    config.computer_use = section(raw, "computerUse").and_then(normalize_computer_use);
     config.keybindings = section(raw, "keybindings").map(normalize_keybindings);
     config.lsp_disabled = boolean(raw, "lspDisabled");
     config.subscription_quotas_disabled = boolean(raw, "subscriptionQuotasDisabled");
@@ -1829,6 +1875,22 @@ mod tests {
         assert!(McpToolConfig::any_enabled(Some(&one_unset)));
         let browser_only = McpToolConfig { browser_control: Some(true), ..all_off };
         assert!(McpToolConfig::any_enabled(Some(&browser_only)));
+    }
+
+    #[test]
+    fn computer_use_is_off_unless_the_settings_plainly_say_otherwise() {
+        let read = |raw: Value| normalize_config(&json!({ "computerUse": raw })).computer_use;
+        assert_eq!(read(json!({ "enabled": "yes", "apps": "all" })), None);
+        let raw = json!({
+            "enabled": true,
+            "stopped": true,
+            "apps": [{ "id": "a.b", "name": "B" }, { "id": "A.b" }, { "id": "" }, 7, { "id": "c.d" }],
+        });
+        let config = read(raw).unwrap();
+        assert!(config.enabled && config.stopped);
+        let app = |id: &str, name: &str| ApprovedApp { id: id.into(), name: name.into() };
+        assert_eq!(config.apps, [app("a.b", "B"), app("c.d", "c.d")]);
+        assert_eq!(read(serde_json::to_value(&config).unwrap()), Some(config));
     }
 
     #[test]

@@ -26,6 +26,10 @@
 # profile (xcrun notarytool store-credentials) to notarise and staple the
 # app and the disk image with; the release workflow notarises with its own
 # secrets instead.
+#
+# A stable bundle also holds the cua-driver of scripts/fetch-cua-driver.sh, for
+# computer use, and cannot be made without it. CUA_DRIVER names the driver for
+# a dev bundle, which otherwise has no computer use, nor any sign of it.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -48,6 +52,9 @@ if [ "$channel" = stable ]; then
 else
     built="${CARGO_TARGET_DIR:-target}/release"
 fi
+if [ "$channel" = stable ] && [ -z "${CUA_DRIVER:-}" ]; then
+    CUA_DRIVER=$(scripts/fetch-cua-driver.sh)
+fi
 cargo build --release --workspace
 
 rm -rf "$app"
@@ -56,6 +63,11 @@ cp "$built/tempest-app" "$app/Contents/MacOS/tempest-app"
 cp "$built/tempest" "$app/Contents/MacOS/tempest"
 cp "$built/tempest-hook" "$app/Contents/MacOS/tempest-hook"
 cp "$built/tempest-companion" "$app/Contents/MacOS/tempest-companion"
+# For computer use (docs/computer-use.md): the driver, as its makers signed it.
+if [ -n "${CUA_DRIVER:-}" ]; then
+    cp "$CUA_DRIVER" "$app/Contents/MacOS/cua-driver"
+    cp packaging/cua-driver-licenses.txt "$app/Contents/Resources/"
+fi
 # The release profile keeps line tables for profiling; a shipped app does
 # without them.
 strip -S "$app/Contents/MacOS/tempest-app" "$app/Contents/MacOS/tempest" \

@@ -11,6 +11,7 @@ pub mod html_preview_view;
 pub mod keys;
 pub mod lsp;
 pub mod markdown_diff_view;
+pub mod menu_bar_sign;
 pub mod mermaid_render;
 pub mod native;
 pub mod theme;

@@ -16,6 +16,7 @@ mod change_review;
 mod chrome;
 mod claude_cloud;
 mod cloud_worktrees;
+mod computer;
 pub(crate) mod core;
 mod core_install;
 mod cutover;
@@ -351,6 +352,8 @@ pub(crate) struct Loaded {
     core_missing: bool,
     /// Recorded multi-agent fan-out runs.
     fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
+    /// This build has what computer use needs.
+    computer_included: bool,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -444,6 +447,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         previous,
         core_missing,
         fan_out_runs,
+        computer_included: live && tempest_computer::is_included(),
     }
 }
 
@@ -2197,6 +2201,10 @@ impl AppView {
                         let page_ix = std::env::var("TEMPEST_SETTINGS_PAGE")
                             .ok()
                             .and_then(|wanted| settings::page_index_for(&wanted))
+                            .filter(|ix| {
+                                *ix != settings::COMPUTER_USE_PAGE
+                                    || self.core.read(cx).computer.available
+                            })
                             .unwrap_or(0);
                         self.settings_state = Some(cx.new(|cx| {
                             let mut state =
@@ -7312,6 +7320,7 @@ impl Render for AppView {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_outside))
             .child(self.render_title_bar(cx))
+            .children(self.render_computer_bar(cx))
             .child(body)
             .child(self.render_status_bar(cx))
             .children(self.render_debug_card(cx))

@@ -9,6 +9,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 
 - `crates/tempest-core`: config, pane tree, session state, secrets, VCS detection. No UI dependency.
 - `crates/tempest-hc`: client for herdr-core (`hc`), which hosts terminals so they outlive the app. Its tests start a scratch core and are skipped without `hc`.
+- `crates/tempest-computer`: agents' use of the Mac apps the user approved, through a pinned cua-driver the app starts (`docs/computer-use.md`; read it before touching `policy.rs`, `keys.rs`, `view.rs` or `control.rs`). Only in a bundle with the driver: every stable one, and a dev one built with `CUA_DRIVER`. No UI dependency.
 - `crates/tempest-control`: agent control (launch, send, read, wait, inbox) carried out against herdr-core, and the `tempest` command line's parsing and output. No UI dependency, and no server: see PLAN.md Phase 4.
 - `crates/tempest-cli`: the `tempest` binary, a thin shell over `tempest-control`.
 - `crates/tempest-lsp`: language servers: recipes, installers, processes and the registry that keeps them told about open files. No UI dependency; `tempest-ui/src/lsp.rs` adapts it to the editor.
@@ -60,7 +61,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_TERMINAL_FIND=text opens the search bar of the terminal in front and looks for it
 # TEMPEST_RUN_COMMANDS=run-script with TEMPEST_RUN_SCRIPT=name runs that script in the Run pane
 # TEMPEST_EDITOR_SHOW=references|rename|symbols|signature|code-actions|code-action-apply with TEMPEST_OPEN_FILE=path:line does that in the editor once its language server is ready ("@7" puts the cursor at that column first, "+4" waits four more seconds)
-# TEMPEST_SETTINGS_PAGE=general|editor|notifications|agents|environment|ssh-hosts|keyboard|programs|diagnostics|phone (or 0-based index) selects that page when open-settings runs
+# TEMPEST_SETTINGS_PAGE=general|editor|notifications|agents|environment|ssh-hosts|keyboard|programs|diagnostics|phone|computer-use (or 0-based index) selects that page when open-settings runs
 # TEMPEST_RUN_COMMANDS=debug.phone-on (or debug.phone-off) does what the switch in Settings → Phone does. It registers a real LaunchAgent: from the dev bundle only, and turn it off again afterwards
 # TEMPEST_KEYCHAIN_SERVICE=name overrides the Keychain service for agent environment variables (use a scratch service name in tests/smoke runs and delete the item afterwards)
 # TEMPEST_MARKDOWN_SELECT=selector selects that element's text in a rendered markdown viewer once loaded, opening the Ask bar through the real selection watcher

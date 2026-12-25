@@ -1061,7 +1061,7 @@ impl AppCore {
         ))
     }
 
-    fn tab_label_for_terminal(&self, terminal_id: &str) -> Option<String> {
+    pub(super) fn tab_label_for_terminal(&self, terminal_id: &str) -> Option<String> {
         self.trees
             .values()
             .chain(self.windows.iter().filter_map(|w| w.detached_tree.as_ref()))

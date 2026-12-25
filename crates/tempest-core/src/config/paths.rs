@@ -90,6 +90,12 @@ impl Paths {
         self.bounded_socket("pr-channel.sock", "p")
     }
 
+    /// Unix domain socket for agents' computer use (`computer.sock`, `0600`),
+    /// there only while the user has it on (`docs/computer-use.md`).
+    pub fn computer_socket(&self) -> PathBuf {
+        self.bounded_socket("computer.sock", "c")
+    }
+
     fn bounded_socket(&self, filename: &str, tag: &str) -> PathBuf {
         let direct = self.root.join(filename);
         if direct.as_os_str().len() <= 96 {

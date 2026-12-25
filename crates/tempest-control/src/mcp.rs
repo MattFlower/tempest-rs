@@ -7,7 +7,7 @@
 //! they can call these.
 
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -712,13 +712,19 @@ fn show_markdown(
 
 enum McpContent {
     Text(String),
-    Image { data: String, mime_type: String },
+    Image {
+        data: String,
+        mime_type: String,
+    },
+    /// A block that is MCP content already.
+    Raw(Value),
 }
 
 impl McpContent {
     fn into_json(self) -> Value {
         match self {
             Self::Text(text) => json!({ "type": "text", "text": text }),
+            Self::Raw(block) => block,
             Self::Image { data, mime_type } => {
                 json!({ "type": "image", "data": data, "mimeType": mime_type })
             }
@@ -1236,11 +1242,21 @@ impl Server<'_> {
         self.reviews.as_mut().filter(|reviews| local && reviews.offers(review::START_TOOL))
     }
 
+    /// Where computer use listens. It is not for an agent on an SSH host, which is not to reach into this Mac.
+    fn computer(&self) -> Option<PathBuf> {
+        let root = self.pages.parent().unwrap_or(self.pages);
+        let socket = Paths::new(root).computer_socket();
+        (self.host_machine.is_none() && crate::computer::is_on(&socket)).then_some(socket)
+    }
+
     /// Every tool on offer.
     fn offered(&mut self) -> Vec<Value> {
         let mut offered = tools(self.config.as_ref());
         if let Some(reviews) = self.reviews() {
             offered.extend(review::tools(reviews.mode));
+        }
+        if self.computer().is_some() {
+            offered.extend(crate::computer::tools());
         }
         offered
     }
@@ -1331,8 +1347,13 @@ impl Server<'_> {
                 let args = message["params"]["arguments"].as_object().unwrap_or(&none);
                 let on_host = self.host_machine.is_some();
                 let browser = self.browser_client();
+                let computer = self.computer().filter(|_| crate::computer::is_tool(name));
                 let called = match self.reviews().filter(|reviews| reviews.offers(name)) {
                     Some(reviews) => reviews.call(name, args).map(json_text),
+                    None if computer.is_some() => {
+                        crate::computer::call(&computer.unwrap_or_default(), name, args)
+                            .map(|blocks| blocks.into_iter().map(McpContent::Raw).collect())
+                    }
                     None => call_tool(name, args, self.connect, &browser, self.pages, on_host),
                 };
                 let (content, failed) = match called {

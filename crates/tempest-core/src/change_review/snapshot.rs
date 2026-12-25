@@ -821,6 +821,7 @@ fn run_git_bytes_bounded(
     git: &Path,
     args: &[&str],
     max_bytes: usize,
+    check_lookahead_nul: bool,
 ) -> GitShowResult {
     if max_bytes == 0 || !worktree.is_dir() {
         return GitShowResult::Unavailable;
@@ -868,7 +869,7 @@ fn run_git_bytes_bounded(
     if !read_ok {
         return GitShowResult::Unavailable;
     }
-    if buf.contains(&0) {
+    if check_lookahead_nul && buf.contains(&0) {
         return GitShowResult::Binary;
     }
     if hit_cap {
@@ -883,12 +884,12 @@ fn run_git_bytes_bounded(
 /// Stream at most `max_bytes + 1` bytes from `git show <spec>` so a huge blob
 /// in git history is never buffered in full just to truncate it.
 fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitShowResult {
-    run_git_bytes_bounded(worktree, Path::new("git"), &["show", spec], max_bytes)
+    run_git_bytes_bounded(worktree, Path::new("git"), &["show", spec], max_bytes, false)
 }
 
 /// Stream at most `max_bytes + 1` bytes from `git cat-file blob <oid>`.
 fn run_git_cat_file_bounded(repo: &Path, git: &Path, oid: &str, max_bytes: usize) -> GitShowResult {
-    run_git_bytes_bounded(repo, git, &["cat-file", "blob", oid], max_bytes)
+    run_git_bytes_bounded(repo, git, &["cat-file", "blob", oid], max_bytes, true)
 }
 
 /// Find `rel_path` in `diff_text` and accurately determine whether *this*

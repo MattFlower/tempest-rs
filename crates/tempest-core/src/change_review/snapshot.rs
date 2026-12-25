@@ -430,7 +430,11 @@ fn validate_capture_relative_path(path: &str) -> Option<String> {
     Some(path.to_owned())
 }
 
-fn verify_reviewed_tree_oid(repo: &Path, reviewed_tree: Option<&str>) -> Result<String, String> {
+fn verify_reviewed_tree_oid(
+    repo: &Path,
+    git: &Path,
+    reviewed_tree: Option<&str>,
+) -> Result<String, String> {
     let Some(tree_oid) = reviewed_tree.filter(|t| !t.is_empty()) else {
         return Err(
             "evaluation pair snapshot augmentation refused: missing reviewedTree OID".to_owned()
@@ -441,7 +445,7 @@ fn verify_reviewed_tree_oid(repo: &Path, reviewed_tree: Option<&str>) -> Result<
             "evaluation pair snapshot augmentation refused: invalid reviewedTree OID".to_owned()
         );
     }
-    let Some(obj_type) = run_git_readonly(repo, &["cat-file", "-t", tree_oid]) else {
+    let Some(obj_type) = run_git_readonly_with(repo, git, &["cat-file", "-t", tree_oid]) else {
         return Err(
             "evaluation pair snapshot augmentation refused: unavailable reviewedTree object"
                 .to_owned(),
@@ -499,6 +503,7 @@ fn parse_check_attr_complete(
 
 fn clean_filtered_paths_at_tree(
     repo: &Path,
+    git: &Path,
     tree_oid: &str,
     paths: &[String],
 ) -> Result<HashSet<String>, String> {
@@ -506,9 +511,10 @@ fn clean_filtered_paths_at_tree(
     if paths.is_empty() {
         return Ok(out_set);
     }
+    let git_bin = git.to_string_lossy().into_owned();
     for chunk in paths.chunks(200) {
         let mut command = vec![
-            "git".to_owned(),
+            git_bin.clone(),
             "--literal-pathspecs".to_owned(),
             "check-attr".to_owned(),
             "--source".to_owned(),
@@ -537,6 +543,7 @@ fn clean_filtered_paths_at_tree(
 
 fn ls_tree_regular_blobs(
     repo: &Path,
+    git: &Path,
     tree_oid: &str,
     paths: &[String],
 ) -> Result<BTreeMap<String, String>, String> {
@@ -544,10 +551,11 @@ fn ls_tree_regular_blobs(
     if paths.is_empty() {
         return Ok(blobs);
     }
+    let git_bin = git.to_string_lossy().into_owned();
     for chunk in paths.chunks(200) {
         let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();
         let mut command = vec![
-            "git".to_owned(),
+            git_bin.clone(),
             "--literal-pathspecs".to_owned(),
             "ls-tree".to_owned(),
             "-z".to_owned(),
@@ -632,6 +640,22 @@ pub fn augment_snapshot_for_eval_capture(
     capture: &EvalPairCapture,
     snapshot: &mut ReviewSnapshot,
 ) -> Result<(), String> {
+    augment_snapshot_for_eval_capture_with_git(
+        worktree,
+        Path::new("git"),
+        reviewed_tree,
+        capture,
+        snapshot,
+    )
+}
+
+pub(crate) fn augment_snapshot_for_eval_capture_with_git(
+    worktree: &Path,
+    git: &Path,
+    reviewed_tree: Option<&str>,
+    capture: &EvalPairCapture,
+    snapshot: &mut ReviewSnapshot,
+) -> Result<(), String> {
     if capture.schema_version != PAIR_CAPTURE_SCHEMA_VERSION {
         return Err(
             "evaluation pair snapshot augmentation refused: unsupported pair capture schemaVersion"
@@ -662,8 +686,8 @@ pub fn augment_snapshot_for_eval_capture(
         );
     }
 
-    let tree_oid = verify_reviewed_tree_oid(worktree, reviewed_tree)?;
-    let git_root = run_git_readonly(worktree, &["rev-parse", "--show-toplevel"])
+    let tree_oid = verify_reviewed_tree_oid(worktree, git, reviewed_tree)?;
+    let git_root = run_git_readonly_with(worktree, git, &["rev-parse", "--show-toplevel"])
         .map(|s| PathBuf::from(s.trim_end_matches(['\r', '\n'])))
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| worktree.to_path_buf());
@@ -700,14 +724,14 @@ pub fn augment_snapshot_for_eval_capture(
     }
     candidate_paths.sort();
 
-    let filtered = clean_filtered_paths_at_tree(&git_root, &tree_oid, &candidate_paths)?;
+    let filtered = clean_filtered_paths_at_tree(&git_root, git, &tree_oid, &candidate_paths)?;
     let unfiltered_paths: Vec<String> =
         candidate_paths.into_iter().filter(|rel| !filtered.contains(rel)).collect();
     if unfiltered_paths.is_empty() {
         return Ok(());
     }
 
-    let blob_oids = ls_tree_regular_blobs(&git_root, &tree_oid, &unfiltered_paths)?;
+    let blob_oids = ls_tree_regular_blobs(&git_root, git, &tree_oid, &unfiltered_paths)?;
     let mut total_bytes: usize = snapshot.files.values().map(|f| f.content.len()).sum();
 
     for rel in unfiltered_paths {
@@ -718,7 +742,8 @@ pub fn augment_snapshot_for_eval_capture(
             break;
         }
         let remaining = MAX_TOTAL_FILE_BYTES.saturating_sub(total_bytes).min(MAX_FILE_BYTES);
-        if let GitShowResult::Text(snap) = run_git_cat_file_bounded(&git_root, oid, remaining) {
+        if let GitShowResult::Text(snap) = run_git_cat_file_bounded(&git_root, git, oid, remaining)
+        {
             total_bytes += snap.content.len();
             snapshot.files.insert(rel, snap);
         }
@@ -754,11 +779,15 @@ pub fn load_snapshot(paths: &Paths, review_id: &str) -> Option<ReviewSnapshot> {
 }
 
 fn run_git_readonly(worktree: &Path, args: &[&str]) -> Option<String> {
+    run_git_readonly_with(worktree, Path::new("git"), args)
+}
+
+fn run_git_readonly_with(worktree: &Path, git: &Path, args: &[&str]) -> Option<String> {
     if !worktree.is_dir() {
         return None;
     }
     let mut command = Vec::with_capacity(args.len() + 1);
-    command.push("git".to_owned());
+    command.push(git.to_string_lossy().into_owned());
     command.extend(args.iter().map(|s| (*s).to_owned()));
     let out = run_with_timeout(&command, None, Some(worktree), None, GIT_SHOW_TIMEOUT)?;
     if out.timed_out || out.exit_code != Some(0) {
@@ -775,11 +804,16 @@ enum GitShowResult {
 
 /// Stream at most `max_bytes + 1` bytes from `git <args...>` so a huge blob
 /// in git history is never buffered in full just to truncate it.
-fn run_git_bytes_bounded(worktree: &Path, args: &[&str], max_bytes: usize) -> GitShowResult {
+fn run_git_bytes_bounded(
+    worktree: &Path,
+    git: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> GitShowResult {
     if max_bytes == 0 || !worktree.is_dir() {
         return GitShowResult::Unavailable;
     }
-    let Ok(mut child) = Command::new("git")
+    let Ok(mut child) = Command::new(git)
         .args(args)
         .current_dir(worktree)
         .stdin(Stdio::null())
@@ -822,6 +856,9 @@ fn run_git_bytes_bounded(worktree: &Path, args: &[&str], max_bytes: usize) -> Gi
     if !read_ok {
         return GitShowResult::Unavailable;
     }
+    if buf.contains(&0) {
+        return GitShowResult::Binary;
+    }
     if hit_cap {
         buf.truncate(max_bytes);
     }
@@ -834,12 +871,12 @@ fn run_git_bytes_bounded(worktree: &Path, args: &[&str], max_bytes: usize) -> Gi
 /// Stream at most `max_bytes + 1` bytes from `git show <spec>` so a huge blob
 /// in git history is never buffered in full just to truncate it.
 fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitShowResult {
-    run_git_bytes_bounded(worktree, &["show", spec], max_bytes)
+    run_git_bytes_bounded(worktree, Path::new("git"), &["show", spec], max_bytes)
 }
 
 /// Stream at most `max_bytes + 1` bytes from `git cat-file blob <oid>`.
-fn run_git_cat_file_bounded(repo: &Path, oid: &str, max_bytes: usize) -> GitShowResult {
-    run_git_bytes_bounded(repo, &["cat-file", "blob", oid], max_bytes)
+fn run_git_cat_file_bounded(repo: &Path, git: &Path, oid: &str, max_bytes: usize) -> GitShowResult {
+    run_git_bytes_bounded(repo, git, &["cat-file", "blob", oid], max_bytes)
 }
 
 /// Find `rel_path` in `diff_text` and accurately determine whether *this*

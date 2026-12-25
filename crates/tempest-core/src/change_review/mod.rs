@@ -2092,8 +2092,9 @@ fn run_review_inner(
     if let Some(review_snapshot) = &mut review_snapshot {
         snapshot::augment_snapshot_for_findings(worktree, &report.findings, review_snapshot);
         if let Some((_, capture, _, _)) = &eval_capture_payload {
-            snapshot::augment_snapshot_for_eval_capture(
+            snapshot::augment_snapshot_for_eval_capture_with_git(
                 &scope.worktree,
+                &git,
                 report.reviewed_tree.as_deref(),
                 capture,
                 review_snapshot,

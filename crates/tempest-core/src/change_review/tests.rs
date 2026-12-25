@@ -3713,11 +3713,15 @@ fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
     oversized.push('é'); // 2-byte UTF-8 char straddling MAX_FILE_BYTES boundary
     oversized.push_str("tail\n");
     std::fs::write(repo_root.join("oversized.rs"), &oversized).unwrap();
+    // Binary blob whose NUL byte lands right on the lookahead byte (MAX_FILE_BYTES + 1).
+    let mut lookahead_nul = vec![b'a'; snapshot::MAX_FILE_BYTES];
+    lookahead_nul.push(0);
+    std::fs::write(repo_root.join("lookahead_nul.bin"), &lookahead_nul).unwrap();
     std::os::unix::fs::symlink("unchanged_ok.rs", repo_root.join("link_to_ok.rs")).unwrap();
 
     super::scope::tests::sh(
         &repo_root,
-        "git add .gitattributes .gitignore filtered.cfg late_nul.txt bad_utf8.txt unchanged_ok.rs exec_helper.sh shared_withheld_and_fix.rs withheld_only.rs oversized.rs link_to_ok.rs && git commit -q -m 'safeguard fixtures'",
+        "git add .gitattributes .gitignore filtered.cfg late_nul.txt bad_utf8.txt unchanged_ok.rs exec_helper.sh shared_withheld_and_fix.rs withheld_only.rs oversized.rs lookahead_nul.bin link_to_ok.rs && git commit -q -m 'safeguard fixtures'",
     );
     let git_out = |args: &[&str]| -> String {
         let out =
@@ -3912,9 +3916,10 @@ fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
         make_pair(12, "fix", "src/lib.rs", "sub/.GIT/HEAD"),
         make_pair(13, "fix", "src/lib.rs", "src\\backslash.rs"),
         make_pair(14, "fix", "src/lib.rs", "oversized.rs"),
-        make_pair(15, "withheld", "src/lib.rs", "withheld_only.rs"),
-        make_pair(16, "withheld", "src/lib.rs", "shared_withheld_and_fix.rs"),
-        make_pair(17, "ask", "src/lib.rs", "shared_withheld_and_fix.rs"),
+        make_pair(15, "fix", "src/lib.rs", "lookahead_nul.bin"),
+        make_pair(16, "withheld", "src/lib.rs", "withheld_only.rs"),
+        make_pair(17, "withheld", "src/lib.rs", "shared_withheld_and_fix.rs"),
+        make_pair(18, "ask", "src/lib.rs", "shared_withheld_and_fix.rs"),
     ];
     let cap = make_capture("dev", safeguard_pairs);
     let mut snap = make_snapshot();
@@ -3940,6 +3945,7 @@ fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
     for forbidden in [
         "filtered.cfg",
         "late_nul.txt",
+        "lookahead_nul.bin",
         "bad_utf8.txt",
         "link_to_ok.rs",
         "src",
@@ -3985,4 +3991,19 @@ fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
     let exec_trunc = near_cap.files.get("exec_helper.sh").unwrap();
     assert!(exec_trunc.truncated);
     assert!(!near_cap.files.contains_key("unchanged_ok.rs"));
+
+    // 4. Configured git executable is honored by augment_snapshot_for_eval_capture_with_git.
+    let missing_git = repo_root.join("nonexistent-git-binary");
+    let mut git_snap = make_snapshot();
+    assert!(
+        snapshot::augment_snapshot_for_eval_capture_with_git(
+            &repo_root,
+            &missing_git,
+            Some(&hist_tree),
+            &make_capture("dev", valid_pairs),
+            &mut git_snap,
+        )
+        .is_err()
+    );
+    assert!(!git_snap.files.contains_key("unchanged_ok.rs"));
 }

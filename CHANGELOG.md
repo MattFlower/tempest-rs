@@ -13,6 +13,56 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.54.0] - 2026-12-24
+
+### Added
+
+- **Agents click like a person does.** A click an agent makes in its browser
+  tab now reaches the page as real mouse input, so pages that ignore scripted
+  clicks respond, and menus and buttons that react to the pointer do too.
+  Drop-down lists, date, colour and file fields, frames, and elements covered
+  by something else are still clicked the old way.
+- **Agents can use the Mac apps you choose.** Turn it on in **Settings →
+  Computer Use**; it is off until you do. Agents can then read, click and type
+  in the apps on your list, normally without bringing them in front of what
+  you are doing. macOS has to allow Tempest Accessibility and Screen Recording
+  first, and the page shows whether it does. Agents that are already running
+  can use apps once they are restarted.
+  - An agent that needs another app asks, and you allow it or not in Tempest.
+    What you allow is allowed to every agent, and an agent can do in that app
+    what you can, sites you are signed in to included. Some apps, such as
+    terminals and Finder, can never be used.
+  - While an agent uses an app, a bar in Tempest and an item in the Mac's menu
+    bar say which agent and which app. **Stop** ends it at once, and no agent
+    can use an app again until you choose **Let Agents Go On**.
+  - Agents cannot use shortcuts that act on the Mac itself, such as locking
+    the screen or logging out, nor an app's menu bar.
+  - Tempest is about 26 MB larger for it. The driver that does this is
+    [cua-driver](https://github.com/trycua/cua), whose usage reporting and
+    update checks Tempest turns off.
+
+### Fixed
+
+- **Agents can use their browser tabs while you look at something else.** A
+  page an agent was driving stopped running when its pane was not on screen:
+  with another worktree selected, a panel such as the Worktree Manager open, or
+  Tempest hidden or minimized. Clicks landed, but dialogs never faded in,
+  content that loads as it is shown never came, and screenshots caught the page
+  halfway. Such a page now keeps running out of sight while the agent uses it,
+  for every browser tool, and is back in its pane as soon as you look at it. It
+  pauses again about 30 seconds after the agent's last action.
+- Agents can submit forms in their browser tabs. The page never heard of the
+  submission, although the agent was told its click had worked.
+- An agent that clicks or types into a field of a page beside your terminal no
+  longer takes the keyboard away from the terminal.
+- An agent's browser tab no longer hangs when the page asks to read the
+  clipboard. The page is told that it may not.
+- **New worktrees of a Jujutsu repository include your unpushed commits again.**
+  With jj 0.48, a new worktree started from the closest pushed commit, so
+  commits you had not pushed were missing from it. Files listed in
+  `.worktreeinclude`, such as `.env`, were also not copied when the
+  `.gitignore` that covers them was in one of those commits.
+
 ## [0.53.1] - 2026-12-24
 
 ### Fixed

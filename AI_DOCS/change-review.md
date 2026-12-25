@@ -542,12 +542,24 @@ cargo run --release -p tempest-core --example review_eval -- \
   `findingId` via `pre_to_final`. Captures are written atomically with mode
   `0600` inside `<eval_dir>/captures/<case_id>.<repeat>.json` (`0700`,
   `O_NOFOLLOW`), leaving `ReviewReport`, `summary.json`, report notes,
-  telemetry, and logs untouched and byte-identical to stock. Invalid scope
-  (non-`dev` split such as `heldout` or `legacy`, non-full / re-review,
-  `--raw`, invalid `caseId` or `repeat`, relative or symlinked capture paths,
-  overlap with Tempest's data directory, the reviewed worktree, or the source
-  `--repo` checkout, or resuming over existing reports without matching pair
-  captures) fails closed before running reviewers.
+  telemetry, and logs untouched and byte-identical to stock. Before saving the
+  dev capture's `ReviewSnapshot`, `snapshot::augment_snapshot_for_eval_capture`
+  also preserves exact reviewed bytes for both original sides (`side_a.file`,
+  `side_b.file`) of every visible (`Fix`, `Ask`, `FollowUp`) accepted pair so
+  unchanged files cited only by the non-lead reviewer are present for native
+  `pair_evidence` extraction. It is strictly bound to the recorded
+  `report.reviewedTree` Git tree OID (failing closed on missing, arbitrary-ref,
+  non-tree, or unavailable OIDs — never falling back to `HEAD` or reading live
+  working-copy bytes/attributes), excludes withheld-only paths, and enforces
+  path validation, complete `git check-attr --source <tree_oid>` clean-filter
+  responses, regular-blob (`100644`/`100755`) mode checks, strict UTF-8 /
+  no-NUL text checks, and the existing per-file (512 KiB) and total (4 MiB)
+  snapshot byte budgets; ordinary/live review snapshots remain untouched.
+  Invalid scope (non-`dev` split such as `heldout` or `legacy`, non-full /
+  re-review, `--raw`, invalid `caseId` or `repeat`, relative or symlinked
+  capture paths, overlap with Tempest's data directory, the reviewed worktree,
+  or the source `--repo` checkout, or resuming over existing reports without
+  matching pair captures) fails closed before running reviewers.
 - **Offline paired regression evidence (`examples/pair_evidence.rs`):**
   an example-only offline evaluator (zero provider calls; zero changes to live
   behavior, prompts, report/grade schemas, permissions, pairing/credit,

@@ -5,14 +5,15 @@
 //! saving the diff and file contents as they stood when the review ran lets
 //! the Change Reviews screen open file links at their exact review-time state.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::eval_capture::{ALLOWED_CAPTURE_SPLIT, EvalPairCapture, PAIR_CAPTURE_SCHEMA_VERSION};
 use super::scope::{ChangeScope, relative_path};
 use super::{Finding, REVIEWS_DIR, ReviewReport, Tier, reviews_dir, valid_id};
 use crate::config::{Paths, write_atomic_private_under};
@@ -23,9 +24,9 @@ use crate::vcs::git_changes::ChangeType;
 /// Cap on the saved unified diff text (2 MiB).
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// Cap per snapshotted file (512 KiB).
-const MAX_FILE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 512 * 1024;
 /// Cap across all snapshotted files in one review (4 MiB).
-const MAX_TOTAL_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_FILE_BYTES: usize = 4 * 1024 * 1024;
 const GIT_SHOW_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One file's text captured when a review ran.
@@ -404,6 +405,365 @@ pub fn augment_snapshot_for_findings(
     }
 }
 
+fn is_strict_git_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_capture_relative_path(path: &str) -> Option<String> {
+    if path.is_empty()
+        || path != path.trim()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return None;
+    }
+    for segment in path.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.eq_ignore_ascii_case(".git")
+        {
+            return None;
+        }
+    }
+    Some(path.to_owned())
+}
+
+fn verify_reviewed_tree_oid(
+    repo: &Path,
+    git: &Path,
+    reviewed_tree: Option<&str>,
+) -> Result<String, String> {
+    let Some(tree_oid) = reviewed_tree.filter(|t| !t.is_empty()) else {
+        return Err(
+            "evaluation pair snapshot augmentation refused: missing reviewedTree OID".to_owned()
+        );
+    };
+    if !repo.is_dir() || !is_strict_git_oid(tree_oid) {
+        return Err(
+            "evaluation pair snapshot augmentation refused: invalid reviewedTree OID".to_owned()
+        );
+    }
+    let Some(obj_type) = run_git_readonly_with(repo, git, &["cat-file", "-t", tree_oid]) else {
+        return Err(
+            "evaluation pair snapshot augmentation refused: unavailable reviewedTree object"
+                .to_owned(),
+        );
+    };
+    if obj_type.trim() != "tree" {
+        return Err(
+            "evaluation pair snapshot augmentation refused: reviewedTree OID is not a git tree"
+                .to_owned(),
+        );
+    }
+    Ok(tree_oid.to_owned())
+}
+
+fn parse_check_attr_complete(
+    stdout: &[u8],
+    expected_paths: &[String],
+) -> Result<HashSet<String>, String> {
+    let Some(body) = stdout.strip_suffix(&[0]) else {
+        return Err(
+            "evaluation pair snapshot augmentation refused: incomplete git filter attribute response"
+                .to_owned(),
+        );
+    };
+    let fields: Vec<&[u8]> = body.split(|&b| b == 0).collect();
+    let (tuples, remainder) = fields.as_chunks::<3>();
+    if !remainder.is_empty() || tuples.len() != expected_paths.len() {
+        return Err(
+            "evaluation pair snapshot augmentation refused: incomplete git filter attribute response"
+                .to_owned(),
+        );
+    }
+    let mut out_set = HashSet::new();
+    for (expected, [path_b, attr_b, val_b]) in expected_paths.iter().zip(tuples) {
+        let (Ok(path_s), Ok(attr_s), Ok(val_s)) =
+            (std::str::from_utf8(path_b), std::str::from_utf8(attr_b), std::str::from_utf8(val_b))
+        else {
+            return Err(
+                "evaluation pair snapshot augmentation refused: invalid git filter attribute output"
+                    .to_owned(),
+            );
+        };
+        if path_s != expected.as_str() || attr_s != "filter" || val_s.is_empty() {
+            return Err(
+                "evaluation pair snapshot augmentation refused: mismatched git filter attribute response"
+                    .to_owned(),
+            );
+        }
+        if !matches!(val_s, "unspecified" | "unset") {
+            out_set.insert(path_s.to_owned());
+        }
+    }
+    Ok(out_set)
+}
+
+fn clean_filtered_paths_at_tree(
+    repo: &Path,
+    git: &Path,
+    tree_oid: &str,
+    paths: &[String],
+) -> Result<HashSet<String>, String> {
+    let mut out_set = HashSet::new();
+    if paths.is_empty() {
+        return Ok(out_set);
+    }
+    let git_bin = git.to_string_lossy().into_owned();
+    for chunk in paths.chunks(200) {
+        let mut command = vec![
+            git_bin.clone(),
+            "--literal-pathspecs".to_owned(),
+            "check-attr".to_owned(),
+            "--source".to_owned(),
+            tree_oid.to_owned(),
+            "-z".to_owned(),
+            "filter".to_owned(),
+            "--".to_owned(),
+        ];
+        command.extend(chunk.iter().cloned());
+        let Some(out) = run_with_timeout(&command, None, Some(repo), None, GIT_SHOW_TIMEOUT) else {
+            return Err(
+                "evaluation pair snapshot augmentation refused: failed to query git filter attributes"
+                    .to_owned(),
+            );
+        };
+        if out.timed_out || out.exit_code != Some(0) {
+            return Err(
+                "evaluation pair snapshot augmentation refused: failed to query git filter attributes"
+                    .to_owned(),
+            );
+        }
+        out_set.extend(parse_check_attr_complete(out.stdout.as_bytes(), chunk)?);
+    }
+    Ok(out_set)
+}
+
+fn ls_tree_regular_blobs(
+    repo: &Path,
+    git: &Path,
+    tree_oid: &str,
+    paths: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut blobs = BTreeMap::new();
+    if paths.is_empty() {
+        return Ok(blobs);
+    }
+    let git_bin = git.to_string_lossy().into_owned();
+    for chunk in paths.chunks(200) {
+        let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+        let mut command = vec![
+            git_bin.clone(),
+            "--literal-pathspecs".to_owned(),
+            "ls-tree".to_owned(),
+            "-z".to_owned(),
+            "--full-tree".to_owned(),
+            tree_oid.to_owned(),
+            "--".to_owned(),
+        ];
+        command.extend(chunk.iter().cloned());
+        let Some(out) = run_with_timeout(&command, None, Some(repo), None, GIT_SHOW_TIMEOUT) else {
+            return Err(
+                "evaluation pair snapshot augmentation refused: failed to inspect git tree"
+                    .to_owned(),
+            );
+        };
+        if out.timed_out || out.exit_code != Some(0) {
+            return Err(
+                "evaluation pair snapshot augmentation refused: failed to inspect git tree"
+                    .to_owned(),
+            );
+        }
+        if out.stdout.is_empty() {
+            continue;
+        }
+        let Some(body) = out.stdout.as_bytes().strip_suffix(&[0]) else {
+            return Err(
+                "evaluation pair snapshot augmentation refused: incomplete git tree output"
+                    .to_owned(),
+            );
+        };
+        for record in body.split(|&b| b == 0) {
+            let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                return Err(
+                    "evaluation pair snapshot augmentation refused: malformed git tree output"
+                        .to_owned(),
+                );
+            };
+            let (Ok(meta), Ok(path)) =
+                (std::str::from_utf8(&record[..tab]), std::str::from_utf8(&record[tab + 1..]))
+            else {
+                return Err(
+                    "evaluation pair snapshot augmentation refused: invalid git tree output"
+                        .to_owned(),
+                );
+            };
+            let mut fields = meta.split_whitespace();
+            let (Some(mode), Some(kind), Some(oid), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(
+                    "evaluation pair snapshot augmentation refused: malformed git tree entry"
+                        .to_owned(),
+                );
+            };
+            if !is_strict_git_oid(oid) {
+                return Err("evaluation pair snapshot augmentation refused: invalid git blob OID"
+                    .to_owned());
+            }
+            if kind == "blob" && matches!(mode, "100644" | "100755") && requested.contains(path) {
+                blobs.insert(path.to_owned(), oid.to_owned());
+            }
+        }
+    }
+    Ok(blobs)
+}
+
+/// Dev-only capture helper: ensure `snapshot.files` preserves exact reviewed
+/// source bytes for BOTH original sides (`side_a.file`, `side_b.file`) of every
+/// visible (`fix`, `ask`, `follow_up`) accepted pair in `capture`, without
+/// touching ordinary/live review snapshots or including withheld-only paths.
+///
+/// Strictly bound to the recorded Git tree OID (`reviewed_tree` — never an
+/// arbitrary ref, never `snapshot.head`, and never live working-copy bytes or
+/// live working-copy `.gitattributes`). Fails closed if `reviewed_tree` is
+/// absent, invalid, or not a Git tree object, or if Git filter attribute
+/// responses are incomplete. Enforces path validation, `.gitattributes` clean
+/// filtering at `reviewed_tree`, regular-blob mode checks (rejecting symlinks,
+/// submodules, and directories), strict UTF-8 / no-NUL text checks, and
+/// `MAX_FILE_BYTES` / `MAX_TOTAL_FILE_BYTES` budgets.
+pub fn augment_snapshot_for_eval_capture(
+    worktree: &Path,
+    reviewed_tree: Option<&str>,
+    capture: &EvalPairCapture,
+    snapshot: &mut ReviewSnapshot,
+) -> Result<(), String> {
+    augment_snapshot_for_eval_capture_with_git(
+        worktree,
+        Path::new("git"),
+        reviewed_tree,
+        capture,
+        snapshot,
+    )
+}
+
+pub(crate) fn augment_snapshot_for_eval_capture_with_git(
+    worktree: &Path,
+    git: &Path,
+    reviewed_tree: Option<&str>,
+    capture: &EvalPairCapture,
+    snapshot: &mut ReviewSnapshot,
+) -> Result<(), String> {
+    if capture.schema_version != PAIR_CAPTURE_SCHEMA_VERSION {
+        return Err(
+            "evaluation pair snapshot augmentation refused: unsupported pair capture schemaVersion"
+                .to_owned(),
+        );
+    }
+    if capture.split != ALLOWED_CAPTURE_SPLIT {
+        return Err(format!(
+            "evaluation pair snapshot augmentation refused: split is outside allowed dev-only scope ('{ALLOWED_CAPTURE_SPLIT}')"
+        ));
+    }
+    if capture.report_id.is_empty() || capture.report_id != snapshot.review_id {
+        return Err(
+            "evaluation pair snapshot augmentation refused: capture reportId does not match snapshot reviewId"
+                .to_owned(),
+        );
+    }
+    if capture.base.is_empty() || capture.base != snapshot.base {
+        return Err(
+            "evaluation pair snapshot augmentation refused: capture base does not match snapshot base"
+                .to_owned(),
+        );
+    }
+    if capture.head.is_empty() || capture.head != snapshot.head {
+        return Err(
+            "evaluation pair snapshot augmentation refused: capture head does not match snapshot head"
+                .to_owned(),
+        );
+    }
+
+    let tree_oid = verify_reviewed_tree_oid(worktree, git, reviewed_tree)?;
+    let git_root = run_git_readonly_with(worktree, git, &["rev-parse", "--show-toplevel"])
+        .map(|s| PathBuf::from(s.trim_end_matches(['\r', '\n'])))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| worktree.to_path_buf());
+
+    let mut seen_raw: BTreeSet<&str> = BTreeSet::new();
+    let mut visible_paths: Vec<String> = Vec::new();
+    for pair in &capture.accepted_pairs {
+        match pair.final_tier.as_str() {
+            "fix" | "ask" | "follow_up" => {}
+            "withheld" => continue,
+            _ => {
+                return Err(
+                    "evaluation pair snapshot augmentation refused: unrecognized finalTier in pair capture"
+                        .to_owned(),
+                );
+            }
+        }
+        for raw in [pair.side_a.file.as_str(), pair.side_b.file.as_str()] {
+            if !seen_raw.insert(raw) {
+                continue;
+            }
+            let Some(rel) = validate_capture_relative_path(raw) else {
+                continue;
+            };
+            visible_paths.push(rel);
+        }
+    }
+
+    if visible_paths.is_empty() {
+        return Ok(());
+    }
+    visible_paths.sort();
+
+    let filtered = clean_filtered_paths_at_tree(&git_root, git, &tree_oid, &visible_paths)?;
+    let mut unfiltered_paths = Vec::with_capacity(visible_paths.len());
+    for rel in visible_paths {
+        if filtered.contains(&rel) {
+            snapshot.files.remove(&rel);
+        } else {
+            unfiltered_paths.push(rel);
+        }
+    }
+    if unfiltered_paths.is_empty() {
+        return Ok(());
+    }
+
+    let blob_oids = ls_tree_regular_blobs(&git_root, git, &tree_oid, &unfiltered_paths)?;
+    for rel in &unfiltered_paths {
+        if !blob_oids.contains_key(rel) {
+            snapshot.files.remove(rel);
+        }
+    }
+
+    let mut total_bytes: usize = snapshot.files.values().map(|f| f.content.len()).sum();
+
+    for rel in unfiltered_paths {
+        if snapshot.files.contains_key(&rel) {
+            continue;
+        }
+        let Some(oid) = blob_oids.get(&rel) else {
+            continue;
+        };
+        if total_bytes >= MAX_TOTAL_FILE_BYTES {
+            break;
+        }
+        let remaining = MAX_TOTAL_FILE_BYTES.saturating_sub(total_bytes).min(MAX_FILE_BYTES);
+        if let GitShowResult::Text(snap) = run_git_cat_file_bounded(&git_root, git, oid, remaining)
+        {
+            total_bytes += snap.content.len();
+            snapshot.files.insert(rel, snap);
+        }
+    }
+
+    Ok(())
+}
+
 /// Save a review's snapshot beside its report (private `0600`).
 pub fn save_snapshot(paths: &Paths, snapshot: &ReviewSnapshot) -> Result<(), String> {
     if !valid_id(&snapshot.review_id) {
@@ -431,11 +791,15 @@ pub fn load_snapshot(paths: &Paths, review_id: &str) -> Option<ReviewSnapshot> {
 }
 
 fn run_git_readonly(worktree: &Path, args: &[&str]) -> Option<String> {
+    run_git_readonly_with(worktree, Path::new("git"), args)
+}
+
+fn run_git_readonly_with(worktree: &Path, git: &Path, args: &[&str]) -> Option<String> {
     if !worktree.is_dir() {
         return None;
     }
     let mut command = Vec::with_capacity(args.len() + 1);
-    command.push("git".to_owned());
+    command.push(git.to_string_lossy().into_owned());
     command.extend(args.iter().map(|s| (*s).to_owned()));
     let out = run_with_timeout(&command, None, Some(worktree), None, GIT_SHOW_TIMEOUT)?;
     if out.timed_out || out.exit_code != Some(0) {
@@ -450,14 +814,20 @@ enum GitShowResult {
     Unavailable,
 }
 
-/// Stream at most `max_bytes + 1` bytes from `git show <spec>` so a huge blob
+/// Stream at most `max_bytes + 1` bytes from `git <args...>` so a huge blob
 /// in git history is never buffered in full just to truncate it.
-fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitShowResult {
+fn run_git_bytes_bounded(
+    worktree: &Path,
+    git: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    check_lookahead_nul: bool,
+) -> GitShowResult {
     if max_bytes == 0 || !worktree.is_dir() {
         return GitShowResult::Unavailable;
     }
-    let Ok(mut child) = Command::new("git")
-        .args(["show", spec])
+    let Ok(mut child) = Command::new(git)
+        .args(args)
         .current_dir(worktree)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -499,6 +869,9 @@ fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitSho
     if !read_ok {
         return GitShowResult::Unavailable;
     }
+    if check_lookahead_nul && buf.contains(&0) {
+        return GitShowResult::Binary;
+    }
     if hit_cap {
         buf.truncate(max_bytes);
     }
@@ -506,6 +879,17 @@ fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitSho
         Some(content) => GitShowResult::Text(SnapshotFile { content, truncated: hit_cap }),
         None => GitShowResult::Binary,
     }
+}
+
+/// Stream at most `max_bytes + 1` bytes from `git show <spec>` so a huge blob
+/// in git history is never buffered in full just to truncate it.
+fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitShowResult {
+    run_git_bytes_bounded(worktree, Path::new("git"), &["show", spec], max_bytes, false)
+}
+
+/// Stream at most `max_bytes + 1` bytes from `git cat-file blob <oid>`.
+fn run_git_cat_file_bounded(repo: &Path, git: &Path, oid: &str, max_bytes: usize) -> GitShowResult {
+    run_git_bytes_bounded(repo, git, &["cat-file", "blob", oid], max_bytes, true)
 }
 
 /// Find `rel_path` in `diff_text` and accurately determine whether *this*
@@ -673,4 +1057,36 @@ pub fn load_file_at_review(
     }
 
     Err(format!("Could not load '{rel}' from the review snapshot, git history, or disk."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_check_attr_complete;
+
+    #[test]
+    fn check_attr_parser_requires_complete_matching_responses() {
+        let paths = vec!["src/a.rs".to_owned(), "src/b.cfg".to_owned()];
+
+        let ok = parse_check_attr_complete(
+            b"src/a.rs\0filter\0unspecified\0src/b.cfg\0filter\0redact\0",
+            &paths,
+        )
+        .unwrap();
+        assert!(!ok.contains("src/a.rs"));
+        assert!(ok.contains("src/b.cfg"));
+
+        // Empty output, missing trailing NUL, truncated tuple, missing second path,
+        // mismatched path, wrong attribute name, and empty value all fail closed.
+        for bad in [
+            &b""[..],
+            b"src/a.rs\0filter\0unspecified\0src/b.cfg\0filter\0redact",
+            b"src/a.rs\0filter\0unspecified\0",
+            b"src/a.rs\0filter\0unspecified\0src/b.cfg\0filter\0",
+            b"src/a.rs\0filter\0unspecified\0src/other.cfg\0filter\0unspecified\0",
+            b"src/a.rs\0diff\0unspecified\0src/b.cfg\0filter\0redact\0",
+            b"src/a.rs\0filter\0\0src/b.cfg\0filter\0redact\0",
+        ] {
+            assert!(parse_check_attr_complete(bad, &paths).is_err(), "bad={bad:?}");
+        }
+    }
 }

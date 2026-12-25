@@ -693,7 +693,7 @@ pub(crate) fn augment_snapshot_for_eval_capture_with_git(
         .unwrap_or_else(|| worktree.to_path_buf());
 
     let mut seen_raw: BTreeSet<&str> = BTreeSet::new();
-    let mut candidate_paths: Vec<String> = Vec::new();
+    let mut visible_paths: Vec<String> = Vec::new();
     for pair in &capture.accepted_pairs {
         match pair.final_tier.as_str() {
             "fix" | "ask" | "follow_up" => {}
@@ -712,29 +712,41 @@ pub(crate) fn augment_snapshot_for_eval_capture_with_git(
             let Some(rel) = validate_capture_relative_path(raw) else {
                 continue;
             };
-            if snapshot.files.contains_key(&rel) {
-                continue;
-            }
-            candidate_paths.push(rel);
+            visible_paths.push(rel);
         }
     }
 
-    if candidate_paths.is_empty() {
+    if visible_paths.is_empty() {
         return Ok(());
     }
-    candidate_paths.sort();
+    visible_paths.sort();
 
-    let filtered = clean_filtered_paths_at_tree(&git_root, git, &tree_oid, &candidate_paths)?;
-    let unfiltered_paths: Vec<String> =
-        candidate_paths.into_iter().filter(|rel| !filtered.contains(rel)).collect();
+    let filtered = clean_filtered_paths_at_tree(&git_root, git, &tree_oid, &visible_paths)?;
+    let mut unfiltered_paths = Vec::with_capacity(visible_paths.len());
+    for rel in visible_paths {
+        if filtered.contains(&rel) {
+            snapshot.files.remove(&rel);
+        } else {
+            unfiltered_paths.push(rel);
+        }
+    }
     if unfiltered_paths.is_empty() {
         return Ok(());
     }
 
     let blob_oids = ls_tree_regular_blobs(&git_root, git, &tree_oid, &unfiltered_paths)?;
+    for rel in &unfiltered_paths {
+        if !blob_oids.contains_key(rel) {
+            snapshot.files.remove(rel);
+        }
+    }
+
     let mut total_bytes: usize = snapshot.files.values().map(|f| f.content.len()).sum();
 
     for rel in unfiltered_paths {
+        if snapshot.files.contains_key(&rel) {
+            continue;
+        }
         let Some(oid) = blob_oids.get(&rel) else {
             continue;
         };

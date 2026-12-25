@@ -4006,4 +4006,45 @@ fn eval_pair_capture_snapshot_enforces_safeguards_failures_and_budgets() {
         .is_err()
     );
     assert!(!git_snap.files.contains_key("unchanged_ok.rs"));
+
+    // 5. Pre-existing snapshot entries (e.g. inserted earlier by finding augmentation from HEAD)
+    //    for visible paired paths MUST still pass reviewedTree filter and regular-blob checks:
+    //    clean-filtered, symlinked, and deleted/missing entries are scrubbed while valid entries stay.
+    let mut pre_snap = make_snapshot();
+    pre_snap.files.insert(
+        "filtered.cfg".to_owned(),
+        snapshot::SnapshotFile { content: "SECRET=from-head\n".to_owned(), truncated: false },
+    );
+    pre_snap.files.insert(
+        "link_to_ok.rs".to_owned(),
+        snapshot::SnapshotFile { content: "unchanged_ok.rs".to_owned(), truncated: false },
+    );
+    pre_snap.files.insert(
+        "deleted_in_reviewed_tree.rs".to_owned(),
+        snapshot::SnapshotFile { content: "stale HEAD bytes\n".to_owned(), truncated: false },
+    );
+    let pre_cap = make_capture(
+        "dev",
+        vec![
+            make_pair(0, "fix", "src/lib.rs", "filtered.cfg"),
+            make_pair(1, "fix", "src/lib.rs", "link_to_ok.rs"),
+            make_pair(2, "fix", "src/lib.rs", "deleted_in_reviewed_tree.rs"),
+            make_pair(3, "fix", "src/lib.rs", "unchanged_ok.rs"),
+        ],
+    );
+    snapshot::augment_snapshot_for_eval_capture(
+        &repo_root,
+        Some(&hist_tree),
+        &pre_cap,
+        &mut pre_snap,
+    )
+    .unwrap();
+    assert!(pre_snap.files.contains_key("src/lib.rs"));
+    assert_eq!(
+        pre_snap.files.get("unchanged_ok.rs").unwrap().content,
+        "pub fn ok() -> usize { 7 }\n"
+    );
+    assert!(!pre_snap.files.contains_key("filtered.cfg"));
+    assert!(!pre_snap.files.contains_key("link_to_ok.rs"));
+    assert!(!pre_snap.files.contains_key("deleted_in_reviewed_tree.rs"));
 }

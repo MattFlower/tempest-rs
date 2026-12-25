@@ -2146,17 +2146,27 @@ fn offline_capture_helper_restores_missing_secondary_source_and_preserves_fail_c
     );
     assert!(!extracted.sources.contains_key("src/withheld_only.rs"));
 
-    // Safeguard failure modes: clean-filtered, symlink, missing, and oversized (>512 KiB)
-    // secondary files MUST still cause native pair_evidence extraction to fail closed.
-    for (bad_path, expected_err) in [
-        ("src/filtered_secondary.cfg", "missing from snapshot"),
-        ("src/symlink_secondary.rs", "missing from snapshot"),
-        ("src/does_not_exist.rs", "missing from snapshot"),
-        ("src/oversized_secondary.rs", "truncated in snapshot"),
+    // Safeguard failure modes: clean-filtered, symlink, missing/deleted, and oversized (>512 KiB)
+    // secondary files — including pre-populated entries from finding augmentation — MUST still
+    // cause native pair_evidence extraction to fail closed.
+    for (bad_path, pre_populate, expected_err) in [
+        ("src/filtered_secondary.cfg", false, "missing from snapshot"),
+        ("src/filtered_secondary.cfg", true, "missing from snapshot"),
+        ("src/symlink_secondary.rs", false, "missing from snapshot"),
+        ("src/symlink_secondary.rs", true, "missing from snapshot"),
+        ("src/does_not_exist.rs", false, "missing from snapshot"),
+        ("src/does_not_exist.rs", true, "missing from snapshot"),
+        ("src/oversized_secondary.rs", false, "truncated in snapshot"),
     ] {
         let mut bad_fx = base_fixture();
         set_non_lead_file(&mut bad_fx, bad_path);
         let mut snap_copy = bad_fx.snapshot.clone();
+        if pre_populate {
+            snap_copy.files.insert(
+                bad_path.to_owned(),
+                SnapshotFile { content: "prepopulated-from-head\n".to_owned(), truncated: false },
+            );
+        }
         augment_snapshot_for_eval_capture(
             &repo_dir,
             Some(&reviewed_tree),
@@ -2171,6 +2181,6 @@ fn offline_capture_helper_restores_missing_secondary_source_and_preserves_fail_c
             &ExpectedIdentity::default(),
         )
         .unwrap_err();
-        assert!(err.contains(expected_err), "path={bad_path}: {err}");
+        assert!(err.contains(expected_err), "path={bad_path} pre={pre_populate}: {err}");
     }
 }

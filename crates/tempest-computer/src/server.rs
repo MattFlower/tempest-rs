@@ -297,6 +297,24 @@ fn open(app: &str) -> Result<Value, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn same_user(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: writes one ucred of ours for a socket that is open.
+    unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut size,
+        ) == 0
+            && cred.uid == libc::geteuid()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn same_user(stream: &UnixStream) -> bool {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: writes two integers of ours for a socket that is open.

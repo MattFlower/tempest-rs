@@ -16,6 +16,7 @@
 //!   rotates refresh tokens on every refresh.
 //! - [`api`]: a typed client over Linear's GraphQL API: the signed-in person,
 //!   one issue, and issue search by criteria.
+//! - `images`: downloading the images an issue shows, for its agent.
 //! - [`provider`]: the [`tempest_core::issue::IssueProvider`] for either, and
 //!   which of the two a repository uses.
 //!
@@ -25,6 +26,7 @@ pub mod api;
 pub mod claude;
 pub mod credentials;
 mod http;
+mod images;
 pub mod oauth;
 pub mod provider;
 pub mod ptrack;

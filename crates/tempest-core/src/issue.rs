@@ -13,6 +13,7 @@
 //! Everything on [`GithubIssueProvider`] and `tempest_linear`'s provider
 //! runs a subprocess or a request and blocks; call it off the main thread.
 
+pub mod images;
 pub mod linear;
 pub mod ptrack;
 
@@ -29,6 +30,7 @@ use serde_json::Value;
 use crate::config::{IssueTracker, Paths, home_dir, to_pretty_json, write_atomic};
 use crate::pr::Tools;
 use crate::vcs::{Output, VcsError};
+pub use images::{DownloadedImages, SavedImages};
 
 /// Maximum length of a generated worktree or branch name for an issue.
 const MAX_ISSUE_NAME_LEN: usize = 50;
@@ -757,8 +759,9 @@ fn format_issue_comments(issue: &IssueDetail, view_hint: &str) -> (Option<String
 }
 
 /// Build an initial agent prompt from an issue, marking the title, body, and
-/// any comments explicitly as quoted untrusted material.
-pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
+/// any comments explicitly as quoted untrusted material, and saying where the
+/// images it shows were saved.
+pub fn issue_agent_prompt(issue: &IssueDetail, images: &SavedImages) -> String {
     let slug = &issue.repo_slug;
     let number = issue.number;
     let author = format_author_name(issue.source, &issue.author, "the issue author");
@@ -827,10 +830,11 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
          Title (quoted):\n\
          {}\n\n\
          Description (quoted):\n\
-         {body_section}{truncated_note}{}",
+         {body_section}{truncated_note}{}{}",
         issue.source.display_name(),
         quote_lines(&clean_title),
         comments_section.unwrap_or_default(),
+        images.prompt_section(&view_hint),
     )
 }
 
@@ -873,11 +877,12 @@ fn ptrack_pr_line(label: &str) -> String {
 /// request, plus any global and repository-configured additional instructions).
 pub fn auto_pickup_agent_prompt(
     issue: &IssueDetail,
+    images: &SavedImages,
     request_pr: bool,
     global_instructions: Option<&str>,
     repo_instructions: Option<&str>,
 ) -> String {
-    let mut prompt = issue_agent_prompt(issue);
+    let mut prompt = issue_agent_prompt(issue, images);
     if request_pr {
         match pr_reference(issue) {
             Some(reference) => {
@@ -1505,7 +1510,7 @@ mod tests {
             comments: Vec::new(),
             comments_truncated: false,
         };
-        let prompt = issue_agent_prompt(&issue);
+        let prompt = issue_agent_prompt(&issue, &SavedImages::default());
         assert!(prompt.contains("GitHub issue owner/repo#42"));
         assert!(prompt.contains("@alice"));
         assert!(prompt.contains("quoted issue content"));
@@ -1519,13 +1524,16 @@ mod tests {
 
         // Huge body is bounded with a clear truncation notice.
         let huge = IssueDetail { body: "a".repeat(MAX_PROMPT_BODY_CHARS + 500), ..issue.clone() };
-        let huge_prompt = issue_agent_prompt(&huge);
+        let huge_prompt = issue_agent_prompt(&huge, &SavedImages::default());
         assert!(huge_prompt.contains("truncated at"));
         assert!(huge_prompt.contains("gh issue view 42 --repo owner/repo"));
 
         // Empty body gets a placeholder.
         let empty = IssueDetail { body: "   ".into(), ..issue };
-        assert!(issue_agent_prompt(&empty).contains("> (No description provided.)"));
+        assert!(
+            issue_agent_prompt(&empty, &SavedImages::default())
+                .contains("> (No description provided.)")
+        );
     }
 
     #[test]
@@ -1588,7 +1596,7 @@ mod tests {
     #[test]
     fn linear_issue_prompt_and_pr_closing_line() {
         let issue = linear_detail();
-        let prompt = issue_agent_prompt(&issue);
+        let prompt = issue_agent_prompt(&issue, &SavedImages::default());
         assert!(
             prompt.starts_with(
                 "Work on Linear issue TEM-9 (https://linear.app/acme/issue/TEM-9/new-session)."
@@ -1665,7 +1673,7 @@ mod tests {
             url: "http://localhost:7878/issue/TEM-9".into(),
             ..linear_detail()
         };
-        let prompt = auto_pickup_agent_prompt(&issue, true, None, None);
+        let prompt = auto_pickup_agent_prompt(&issue, &SavedImages::default(), true, None, None);
         assert!(
             prompt.starts_with("Work on ptrack issue TEM-9 (http://localhost:7878/issue/TEM-9)."),
             "{prompt}"
@@ -1694,16 +1702,23 @@ mod tests {
     fn auto_pickup_agent_prompt_combines_global_and_repository_instructions() {
         let issue = linear_detail();
 
-        let plain = auto_pickup_agent_prompt(&issue, false, None, None);
+        let plain = auto_pickup_agent_prompt(&issue, &SavedImages::default(), false, None, None);
         assert!(plain.contains("This ticket was picked up automatically."));
         assert!(!plain.contains("Additional instructions:"));
         assert!(!plain.contains("Repository instructions:"));
 
-        let blank = auto_pickup_agent_prompt(&issue, false, Some("  \n\t "), Some("   "));
+        let blank = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            Some("  \n\t "),
+            Some("   "),
+        );
         assert_eq!(blank, plain);
 
         let control_only = auto_pickup_agent_prompt(
             &issue,
+            &SavedImages::default(),
             false,
             Some("\u{0007}\x1b[31m\x1b]8;;https://example.test\x07\x1b]8;;\x07"),
             Some("\u{0007} \x1b"),
@@ -1712,6 +1727,7 @@ mod tests {
 
         let global_only = auto_pickup_agent_prompt(
             &issue,
+            &SavedImages::default(),
             false,
             Some(
                 "  Run\r\ntests\x1b[31m first.\nRead \x1b]8;;https://example.test/runbook?token=secret\x07the runbook\x1b]8;;\x07.  ",
@@ -1729,12 +1745,19 @@ mod tests {
         assert!(!global_only.contains("]8;;"));
         assert!(!global_only.contains("Repository instructions:"));
 
-        let repo_only = auto_pickup_agent_prompt(&issue, false, None, Some("Check CHANGELOG.md."));
+        let repo_only = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            None,
+            Some("Check CHANGELOG.md."),
+        );
         assert!(!repo_only.contains("Additional instructions:"));
         assert!(repo_only.contains("\n\nRepository instructions:\nCheck CHANGELOG.md."));
 
         let both = auto_pickup_agent_prompt(
             &issue,
+            &SavedImages::default(),
             false,
             Some("Always open a draft PR."),
             Some("Run cargo clippy."),
@@ -1748,13 +1771,25 @@ mod tests {
     fn auto_pickup_agent_prompt_optionally_requests_pull_request() {
         let issue = linear_detail();
 
-        let without_pr = auto_pickup_agent_prompt(&issue, false, None, Some("Run cargo test."));
+        let without_pr = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            None,
+            Some("Run cargo test."),
+        );
         assert!(without_pr.contains("picked up automatically"), "{without_pr}");
         assert!(without_pr.contains("leave your work cleanly committed."), "{without_pr}");
         assert!(!without_pr.contains("open a pull request"), "{without_pr}");
         assert!(without_pr.contains("Repository instructions:\nRun cargo test."), "{without_pr}");
 
-        let with_pr = auto_pickup_agent_prompt(&issue, true, None, Some("Run cargo test."));
+        let with_pr = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            true,
+            None,
+            Some("Run cargo test."),
+        );
         assert!(with_pr.contains("picked up automatically"), "{with_pr}");
         assert!(with_pr.contains("push your branch, and open a pull request"), "{with_pr}");
         assert!(with_pr.contains("Closes TEM-9"), "{with_pr}");
@@ -1764,7 +1799,8 @@ mod tests {
         // (which would close an unrelated GitHub issue).
         for empty_id in [None, Some(String::new()), Some("   ".into())] {
             let empty = IssueDetail { identifier: empty_id, ..issue.clone() };
-            let prompt = auto_pickup_agent_prompt(&empty, true, None, None);
+            let prompt =
+                auto_pickup_agent_prompt(&empty, &SavedImages::default(), true, None, None);
             assert!(prompt.contains("push your branch, and open a pull request."), "{prompt}");
             assert!(!prompt.contains("Closes "), "{prompt}");
         }
@@ -1777,7 +1813,8 @@ mod tests {
             "https://linear.app/acme/issue/TEM-9",
         ] {
             let malformed = IssueDetail { identifier: Some(bad_id.into()), ..issue.clone() };
-            let prompt = auto_pickup_agent_prompt(&malformed, true, None, None);
+            let prompt =
+                auto_pickup_agent_prompt(&malformed, &SavedImages::default(), true, None, None);
             assert!(prompt.contains("push your branch, and open a pull request."), "{prompt}");
             assert!(!prompt.contains("Closes "), "{prompt}");
         }
@@ -1845,7 +1882,13 @@ mod tests {
             },
         ];
 
-        let prompt = auto_pickup_agent_prompt(&issue, false, None, Some("Run cargo test."));
+        let prompt = auto_pickup_agent_prompt(
+            &issue,
+            &SavedImages::default(),
+            false,
+            None,
+            Some("Run cargo test."),
+        );
         assert!(prompt.contains("comments were written by their listed authors"), "{prompt}");
         assert!(prompt.contains("newer comments or updates"), "{prompt}");
         assert!(prompt.contains("Comments (quoted):"), "{prompt}");
@@ -1879,7 +1922,7 @@ mod tests {
             created_at: "2026-12-01T10:00:00Z".into(),
             ..Default::default()
         }];
-        let single_prompt = issue_agent_prompt(&single_large);
+        let single_prompt = issue_agent_prompt(&single_large, &SavedImages::default());
         assert!(!single_prompt.contains("[Comment truncated.]"), "{single_prompt}");
 
         // When total comments exceed MAX_PROMPT_COMMENTS_CHARS, huge comments are
@@ -1929,7 +1972,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let bounded = issue_agent_prompt(&overflowing);
+        let bounded = issue_agent_prompt(&overflowing, &SavedImages::default());
         assert!(bounded.contains("LatestHuge"), "newest comment must be kept");
         assert!(bounded.contains("[Comment truncated.]"), "huge comment capped per-comment");
         assert!(!bounded.contains("EarlyBig"), "earlier comment omitted");
@@ -1949,7 +1992,7 @@ mod tests {
             ..Default::default()
         }];
         tracker_truncated.comments_truncated = true;
-        let trunc_prompt = issue_agent_prompt(&tracker_truncated);
+        let trunc_prompt = issue_agent_prompt(&tracker_truncated, &SavedImages::default());
         assert!(trunc_prompt.contains("earlier comments were not fetched"), "{trunc_prompt}");
     }
 
@@ -2003,7 +2046,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let prompt = issue_agent_prompt(&late_reply_issue);
+        let prompt = issue_agent_prompt(&late_reply_issue, &SavedImages::default());
         assert!(prompt.contains("FINAL_DECISION"), "newest reply must be kept: {prompt}");
         assert!(prompt.contains("ROOT_C") && prompt.contains("ROOT_E"), "{prompt}");
         assert!(!prompt.contains("ROOT_A") && !prompt.contains("ROOT_B"), "{prompt}");
@@ -2036,7 +2079,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let esc_prompt = issue_agent_prompt(&esc_issue);
+        let esc_prompt = issue_agent_prompt(&esc_issue, &SavedImages::default());
         assert!(!esc_prompt.contains("Nobody"), "ESC-wrapped whitespace body must be skipped");
         assert!(esc_prompt.contains("Comment by someone (2026-12-07T10:00:00Z):"), "{esc_prompt}");
         assert_eq!(esc_prompt.matches("Real note").count(), 1, "duplicate comment ID must dedup");
@@ -2052,7 +2095,7 @@ mod tests {
             ..Default::default()
         }];
         all_blank_truncated.comments_truncated = true;
-        let blank_trunc_prompt = issue_agent_prompt(&all_blank_truncated);
+        let blank_trunc_prompt = issue_agent_prompt(&all_blank_truncated, &SavedImages::default());
         assert!(
             blank_trunc_prompt.contains("Earlier comments were not fetched"),
             "{blank_trunc_prompt}"
@@ -2080,7 +2123,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let tz_prompt = issue_agent_prompt(&tz_issue);
+        let tz_prompt = issue_agent_prompt(&tz_issue, &SavedImages::default());
         let pos_early = tz_prompt.find("EARLIER_AT_08Z").unwrap();
         let pos_late = tz_prompt.find("LATER_AT_09Z").unwrap();
         assert!(pos_early < pos_late, "08:00Z (+02:00) must sort before 09:00Z: {tz_prompt}");
@@ -2101,7 +2144,7 @@ mod tests {
             created_at: "2026-12-07T15:00:00Z".into(),
             ..Default::default()
         }];
-        let inline_prompt = issue_agent_prompt(&inline_osc_issue);
+        let inline_prompt = issue_agent_prompt(&inline_osc_issue, &SavedImages::default());
         assert!(
             inline_prompt.contains(
                 "> Quoted passage:\n> > Drop legacy spec\n> > second line\n>\n> See report and defer this."

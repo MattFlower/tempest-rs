@@ -72,6 +72,9 @@ struct State {
     comments_repeat_cursor: bool,
     /// Ignore `$first` on comment reads and return all comments on one final page.
     comments_ignore_limit: bool,
+    /// Files by path (`/images/1`, `/files/1`), for who is signed in or has
+    /// their address signed (`?signature=ok`).
+    files: HashMap<String, Vec<u8>>,
     requests: Vec<Recorded>,
 }
 
@@ -205,6 +208,12 @@ impl FakeLinear {
                 .or_insert_with(|| default_team_states(team_key));
         }
         state.issues.push(issue);
+    }
+
+    /// Keep a file: ptrack's images are at `/images/ID`, and Linear's files
+    /// under `/files/` ([`Endpoints::files`]).
+    pub fn add_file(&self, path: &str, data: &[u8]) {
+        self.state.lock().unwrap().files.insert(path.to_owned(), data.to_vec());
     }
 
     /// Add a comment to an issue identified by its identifier (`TEM-9`) or ID.
@@ -455,6 +464,24 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
         authorization: authorization.clone(),
         body: body.clone(),
     });
+    let (file, query) = path.split_once('?').unwrap_or((&path, ""));
+    if file.starts_with("/images/") || file.starts_with("/files/") {
+        let allowed = query == "signature=ok" || is_authorized(&state, authorization.as_deref());
+        let (status, data) = match state.files.get(file) {
+            _ if !allowed => (401, b"{}".to_vec()),
+            Some(data) => (200, data.clone()),
+            None => (404, b"{}".to_vec()),
+        };
+        drop(state);
+        let mut stream = stream;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        let _ = stream.write_all(&data);
+        return;
+    }
     let (status, reply) = match path.as_str() {
         "/graphql" => graphql(&mut state, authorization.as_deref(), &body),
         "/oauth/token" => token(&mut state, &body),
@@ -478,13 +505,16 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
     );
 }
 
-fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, Value) {
-    let authorized = match authorization {
+fn is_authorized(state: &State, authorization: Option<&str>) -> bool {
+    match authorization {
         Some(value) if value.starts_with("Bearer ") => value[7..] == state.access_token,
         Some(value) => state.api_keys.iter().any(|key| key == value),
         None => false,
-    };
-    if !authorized {
+    }
+}
+
+fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, Value) {
+    if !is_authorized(state, authorization) {
         return (
             401,
             json!({ "errors": [{ "message": "Authentication required, not authenticated",

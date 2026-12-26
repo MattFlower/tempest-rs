@@ -775,6 +775,74 @@ mod tests {
         assert_eq!(linear.issue_state("TEM-10").as_deref(), Some("Todo"));
     }
 
+    /// The agent can open what the ticket shows, whichever tracker it is from,
+    /// and the user hears of what it cannot.
+    #[gpui_kit::test]
+    fn a_ticket_picked_up_brings_its_images(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (linear, ptrack, repo) = connect_both(&view, cx);
+        let png = b"\x89PNG\r\n\x1a\n";
+        linear.add_file("/files/a/b", png);
+        ptrack.add_file("/images/10cd", png);
+        let in_linear = format!("![image.png]({}/a/b)", linear.endpoints.files);
+        linear.add_issue(issue_json("LIN-1", "With an image", &in_linear, "me/lin-1"));
+        ptrack.add_issue(ptrack_issue_json(
+            "PTR-1",
+            "With images",
+            "![image.png](/images/10cd) ![gone](/images/20)",
+            "me/ptr-1",
+        ));
+        for (tracker, team, address, notice) in [
+            (IssueTracker::Linear, "LIN", format!("{}/a/b", linear.endpoints.files), None),
+            (
+                IssueTracker::Ptrack,
+                "PTR",
+                "/images/10cd".to_owned(),
+                Some("The agent did not get 1 image of ptrack issue PTR-1: ptrack: HTTP 404"),
+            ),
+        ] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    let config = Some(LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        team_key: Some(team.into()),
+                        max_concurrent: Some(3),
+                        ..Default::default()
+                    });
+                    let mut settings =
+                        RepoSettings { issue_tracker: Some(tracker), ..Default::default() };
+                    match tracker {
+                        IssueTracker::Linear => settings.linear = config,
+                        IssueTracker::Ptrack => settings.ptrack = config,
+                    }
+                    let manager = core.manager.clone().unwrap();
+                    manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+                    core.repo_settings.insert(repo.path.clone(), settings);
+                    core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+                });
+            });
+            let id = format!("{team}-1");
+            eventually(cx, "picked up", |cx| {
+                view.read_with(cx, |app, cx| worktree_of(app, &repo, tracker, &id, cx).is_some())
+            });
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let made = worktree_of(app, &repo, tracker, &id, cx).unwrap();
+                let image = format!("{}/.tempest/issue-images/image-1.png", made.path);
+                assert_eq!(std::fs::read(&image).unwrap(), png);
+                let prompt = core.first_prompts.iter().find(|((path, _), _)| *path == made.path);
+                let prompt = prompt.expect("the agent's prompt").1;
+                let line = format!("\n- @{image} (image.png, shown as {address})");
+                assert!(prompt.contains(&line), "{prompt}");
+                let told = core.notice.as_deref().unwrap_or_default();
+                match notice {
+                    Some(notice) => assert!(told.contains(notice), "{told}"),
+                    None => assert!(!told.contains("did not get"), "{told}"),
+                }
+            });
+        }
+    }
+
     /// What keeps a ticket from being picked up is work on that ticket, or on
     /// one of the same identifier in the same repository.
     #[gpui_kit::test]

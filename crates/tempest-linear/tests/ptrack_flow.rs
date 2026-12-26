@@ -121,7 +121,7 @@ fn issues_are_listed_fetched_claimed_and_moved() {
     assert_eq!((detail.source, &detail.url), (IssueSource::Ptrack, &url));
     assert_eq!(detail.branch_name.as_deref(), Some("matt/tem-9-new-session"));
     assert_eq!(detail.comments[0].body, "Mind the gap.");
-    let prompt = tempest_core::issue::issue_agent_prompt(&detail);
+    let prompt = tempest_core::issue::issue_agent_prompt(&detail, &Default::default());
     assert!(prompt.starts_with(&format!("Work on ptrack issue TEM-9 ({url}).")), "{prompt}");
     assert!(prompt.contains("ptrack's tools") && !prompt.contains("Linear"), "{prompt}");
 
@@ -375,4 +375,114 @@ fn work_begun_on_one_server_never_reaches_another() {
     assert_eq!(second.issue_state("TEM-9").as_deref(), Some("Todo"));
     client.connect_ptrack(&first.address(), "ptk_test").unwrap();
     assert!(matches!(move_it(&client), Ok(StateTransition::Moved { .. })));
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// The issue's images, saved in a scratch worktree, as the agent is told.
+fn prompt_with_images(client: &LinearClient, id: &str) -> (tempfile::TempDir, String) {
+    let issue = client.issue(id).unwrap().unwrap();
+    let detail = tempest_linear::provider::detail(client.tracker(), &issue);
+    let worktree = tempfile::tempdir().unwrap();
+    let images = client.download_images(&detail).save(worktree.path());
+    let prompt = tempest_core::issue::issue_agent_prompt(&detail, &images);
+    (worktree, prompt)
+}
+
+fn saved(worktree: &tempfile::TempDir, name: &str) -> Option<Vec<u8>> {
+    std::fs::read(worktree.path().join(".tempest/issue-images").join(name)).ok()
+}
+
+#[test]
+fn images_in_a_ptrack_issue_are_downloaded_from_its_server_only() {
+    let fake = FakeLinear::start_ptrack();
+    let other = FakeLinear::start_ptrack();
+    let body = format!(
+        "![image.png](/images/10cd)\n![b]({}/images/20ab)\n![gone](/images/30)\n\
+         ![out]({}/images/1) ![up](/images/../graphql) ![web](https://example.com/images/1)",
+        fake.address(),
+        other.address()
+    );
+    fake.add_issue(ptrack_issue_json("PTR-1", "Multi-Select", &body, ""));
+    fake.add_comment(
+        "PTR-1",
+        comment_json("c1", "Ada", "![c](/images/40)", "2026-12-06T10:00:00Z"),
+    );
+    for (path, more) in [("/images/10cd", b"a"), ("/images/20ab", b"b"), ("/images/40", b"c")] {
+        fake.add_file(path, &[PNG, more].concat());
+    }
+    let client = connected(&fake);
+    let (worktree, prompt) = prompt_with_images(&client, "PTR-1");
+    assert_eq!(saved(&worktree, "image-1.png").unwrap(), [PNG, b"a"].concat());
+    assert_eq!(saved(&worktree, "image-2.png").unwrap(), [PNG, b"b"].concat());
+    assert_eq!(saved(&worktree, "image-4.png").unwrap(), [PNG, b"c"].concat());
+    assert!(prompt.contains("image-1.png (image.png, shown as /images/10cd)"), "{prompt}");
+    assert!(prompt.contains("- gone, shown as /images/30: ptrack: HTTP 404"), "{prompt}");
+    assert!(!prompt.contains("- out") && !prompt.contains("- web"), "{prompt}");
+    assert!(other.requests().is_empty(), "the key stays with its own server");
+    let asked: Vec<_> = fake.requests().into_iter().filter(|r| r.path != "/graphql").collect();
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert!(asked.iter().all(|request| request.authorization.as_deref() == Some("ptk_test")));
+
+    // Connected to another server since: its images of the same address are not asked for.
+    let issue = client.issue("PTR-1").unwrap().unwrap();
+    let detail = tempest_linear::provider::detail(IssueTracker::Ptrack, &issue);
+    other.accept_ptrack_key("ptk_other", FULL);
+    client.connect_ptrack(&other.address(), "ptk_other").unwrap();
+    let before = (fake.requests().len(), other.requests().len());
+    let images = client.download_images(&detail).save(worktree.path());
+    assert!(images.warning(&detail).unwrap().contains("Tempest is now connected to"), "{images:?}");
+    assert_eq!((fake.requests().len(), other.requests().len()), before);
+}
+
+#[test]
+fn images_in_a_linear_issue_are_downloaded_with_each_kind_of_sign_in() {
+    let fake = FakeLinear::start();
+    let files = fake.endpoints.files.clone();
+    fake.add_file("/files/a/b", PNG);
+    let body = format!("![shot]({files}/a/b) ![evil]({files}.example/a/b)");
+    fake.add_issue(issue_json("TEM-9", "New session", &body, ""));
+
+    let (worktree, prompt) = prompt_with_images(&linear_with_key(&fake), "TEM-9");
+    assert_eq!(saved(&worktree, "image-1.png").as_deref(), Some(PNG), "{prompt}");
+    assert!(!prompt.contains("could not get"), "{prompt}");
+
+    // An access token that ran out since the issue was read is refreshed.
+    let store = |credentials| Arc::new(MemoryStore::with(Saved { credentials, account: None }));
+    let oauth = LinearClient::new(Auth::new(
+        store(Credentials::OAuth {
+            access_token: fake.access_token(),
+            refresh_token: fake.refresh_token(),
+            expires_at: u64::MAX,
+            scope: "read,write".into(),
+        }),
+        fake.endpoints.clone(),
+    ));
+    let issue = oauth.issue("TEM-9").unwrap().unwrap();
+    let detail = tempest_linear::provider::detail(IssueTracker::Linear, &issue);
+    fake.expire_access_token();
+    let images = oauth.download_images(&detail).save(worktree.path());
+    assert_eq!(images.warning(&detail), None);
+    assert_eq!(fake.refreshes(), 1);
+
+    // Through Claude there is no sign-in to send, but a signed address.
+    let claude = LinearClient::new(Auth::new(
+        store(Credentials::Claude { mcp_server: None }),
+        fake.endpoints.clone(),
+    ));
+    let signed = tempest_core::issue::IssueDetail {
+        body: format!(
+            r#"<linear-image quality="preview">{{"attrs":{{"src":"{files}/a/b?signature=ok"}}}}</linear-image>
+            ![late]({files}/a/c?signature=old)"#
+        ),
+        ..detail
+    };
+    let worktree = tempfile::tempdir().unwrap();
+    let images = claude.download_images(&signed).save(worktree.path());
+    assert_eq!(saved(&worktree, "image-1.png").as_deref(), Some(PNG));
+    assert_eq!(
+        images.warning(&signed).as_deref(),
+        Some("The agent did not get 1 image of Linear issue TEM-9: Linear: HTTP 401")
+    );
+    assert_eq!(fake.requests().last().unwrap().authorization, None);
 }

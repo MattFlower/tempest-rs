@@ -1729,6 +1729,63 @@ exit 1
 }
 
 #[test]
+fn an_agent_started_on_an_issue_gets_its_images() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let given = scratch.dir.path().join("given");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 60\n",
+        given.display()
+    );
+    scratch.use_agent("claude", &script);
+    let ptrack = tempest_linear::fake::FakeLinear::start_ptrack();
+    ptrack.accept_ptrack_key("ptk_test", &["read", "issues:create"]);
+    for (id, body) in [("PTR-1", "![image.png](/images/10cd)"), ("PTR-2", "![b](/images/10cd)")] {
+        ptrack.add_issue(tempest_linear::fake::ptrack_issue_json(id, "Multi-Select", body, ""));
+    }
+    ptrack.add_file("/images/10cd", b"\x89PNG\r\n\x1a\n");
+    let client = tempest_linear::LinearClient::new(tempest_linear::Auth::ptrack(
+        std::sync::Arc::new(tempest_linear::credentials::MemoryStore::default()),
+    ));
+    client.connect_ptrack(&ptrack.address(), "ptk_test").unwrap();
+    let mut control = scratch.control(None);
+    control.set_issue_provider(tempest_linear::LinearIssueProvider::new(client));
+    let created = control
+        .create_worktree(CreateWorktreeParams {
+            from_issue: Some("ptrack:PTR-1".into()),
+            agent: Some(AgentKind::Claude),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.warnings, Vec::<String>::new());
+    let image = format!("{}/.tempest/issue-images/image-1.png", created.worktree.path);
+    assert!(Path::new(&image).is_file());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !given.exists() {
+        assert!(Instant::now() < deadline, "the agent was not started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let given = std::fs::read_to_string(&given).unwrap();
+    assert!(given.contains(&format!("- @{image} (image.png")), "{given}");
+
+    // Without an agent to look at them, none are fetched.
+    let asked = |ptrack: &tempest_linear::fake::FakeLinear| {
+        ptrack.requests().iter().filter(|request| request.path.starts_with("/images/")).count()
+    };
+    assert_eq!(asked(&ptrack), 1);
+    let alone = control
+        .create_worktree(CreateWorktreeParams {
+            from_issue: Some("ptrack:PTR-2".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!Path::new(&alone.worktree.path).join(".tempest").exists());
+    assert_eq!(asked(&ptrack), 1);
+}
+
+#[test]
 fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_local_fallback() {
     let Some(scratch) = Scratch::start() else {
         eprintln!("skipped: hc is not installed");

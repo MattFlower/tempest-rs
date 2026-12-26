@@ -42,7 +42,7 @@ pub struct LinearClient {
     claude_claim_attachments_unsupported: Arc<Mutex<Option<ClaudeConnectionSnapshot>>>,
     /// The ptrack server this client is for, whichever is connected by the
     /// time it asks. `None`: whichever is connected.
-    server: Option<String>,
+    pub(crate) server: Option<String>,
 }
 
 /// The signed-in person.
@@ -751,7 +751,7 @@ impl LinearClient {
         self.auth.tracker()
     }
 
-    fn api_error(&self, text: impl Into<String>) -> Error {
+    pub(crate) fn api_error(&self, text: impl Into<String>) -> Error {
         Error::Api(self.tracker(), text.into())
     }
 
@@ -831,8 +831,9 @@ impl LinearClient {
         Ok(answer)
     }
 
-    /// Run a query and read its `data` into `T`.
-    pub fn query<T: DeserializeOwned>(&self, query: &str, variables: Value) -> Result<T> {
+    /// The sign-in to ask with now, which for ptrack is only one for the
+    /// server this client is for.
+    pub(crate) fn credentials(&self) -> Result<Credentials> {
         let credentials = self.auth.current()?;
         if let Some(server) = &self.server
             && credentials.server_address() != Some(server)
@@ -842,7 +843,12 @@ impl LinearClient {
                 credentials.server_address().unwrap_or("another tracker")
             )));
         }
-        self.query_as(credentials, query, variables)
+        Ok(credentials)
+    }
+
+    /// Run a query and read its `data` into `T`.
+    pub fn query<T: DeserializeOwned>(&self, query: &str, variables: Value) -> Result<T> {
+        self.query_as(self.credentials()?, query, variables)
     }
 
     fn query_as<T: DeserializeOwned>(

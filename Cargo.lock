@@ -7965,6 +7965,7 @@ dependencies = [
  "serde_json",
  "tempest-core",
  "tempest-linear",
+ "tempfile",
  "thiserror 2.0.21",
  "ureq",
 ]

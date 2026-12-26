@@ -605,10 +605,13 @@ impl Answer {
     /// This answer without the secret it was asked with, should the server
     /// have repeated it: what went wrong is shown to people and logged.
     fn without_secret(self, authorization: &str) -> Self {
-        let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization).to_owned();
-        let clean = |text: String| {
-            claude::redact_secrets(&text, &Default::default(), std::slice::from_ref(&secret))
-        };
+        let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization);
+        // No key is this short, and one that was could be a word of the
+        // message, which is also read for what went wrong.
+        if secret.len() < 8 {
+            return self;
+        }
+        let clean = |text: String| text.replace(secret, "[REDACTED]");
         match self {
             Answer::Refused(text) => Answer::Refused(clean(text)),
             Answer::Forbidden(text) => Answer::Forbidden(clean(text)),

@@ -46,6 +46,7 @@ fn connecting_checks_the_address_the_key_and_what_it_may_do() {
     fake.accept_ptrack_key("ptk_full", FULL);
     fake.accept_ptrack_key("ptk_readonly", &["read"]);
     fake.accept_ptrack_key("ptk_noread", &["issues:create"]);
+    fake.accept_ptrack_key("found", FULL);
     fake.add_issue(ptrack_issue_json("TEM-9", "New session", "", ""));
 
     let client = unconnected();
@@ -73,6 +74,9 @@ fn connecting_checks_the_address_the_key_and_what_it_may_do() {
     assert_eq!(error, "ptrack: Database unavailable for [REDACTED]");
     assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
     fake.set_update_error(None);
+    // Which must not hide what the message says, whatever the key.
+    client.connect_ptrack(&fake.address(), "found").unwrap();
+    assert!(client.auth().has_write_scope().unwrap());
 
     // The server is named by its address, which may be pasted from a page of it.
     let pasted = format!("{}/issue/TEM-9", fake.address());

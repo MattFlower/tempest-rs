@@ -1119,11 +1119,12 @@ mod tests {
         assert_eq!(page_index_for("phone"), Some(9));
         assert_eq!(page_index_for("9"), Some(9));
         assert_eq!(page_index_for("linear"), Some(10));
-        assert_eq!(page_index_for("claude-cloud"), Some(11));
-        assert_eq!(page_index_for("11"), Some(11));
-        assert_eq!(page_index_for("pr-auto-review"), Some(12));
+        assert_eq!(page_index_for("ptrack"), Some(11));
+        assert_eq!(page_index_for("claude-cloud"), Some(12));
         assert_eq!(page_index_for("12"), Some(12));
-        assert_eq!(page_index_for("13"), None);
+        assert_eq!(page_index_for("pr-auto-review"), Some(13));
+        assert_eq!(page_index_for("13"), Some(13));
+        assert_eq!(page_index_for("14"), None);
 
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));

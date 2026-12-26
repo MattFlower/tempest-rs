@@ -9,13 +9,17 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, Focusable as _, IntoElement, KeyBinding, MouseButton,
-    Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable as _, IntoElement, KeyBinding,
+    MouseButton, Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img,
+    prelude::*, px,
 };
-use tempest_core::config::{LinearRepoConfig, LinearTicketScope, RepoSettings};
+use tempest_core::config::{
+    IssueTracker, LinearRepoConfig, LinearTicketScope, PerTracker, RepoSettings,
+};
 use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
 };
+use tempest_core::issue::LinkedIssue;
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
@@ -138,14 +142,16 @@ pub(super) struct FanOutContestantRow {
 pub(super) enum NewWorktreeMode {
     Blank,
     Issue,
-    /// From a Linear issue (`TEM-9`).
-    Linear,
+    /// From an issue in Linear or ptrack (`TEM-9`).
+    Tracker(IssueTracker),
     Pr,
     /// A Claude Code Cloud session.
     Cloud,
 }
 
+#[derive(Default)]
 pub(super) enum IssuePickerState {
+    #[default]
     Idle,
     Loading,
     Ready(Vec<tempest_core::issue::IssueSummary>),
@@ -157,8 +163,8 @@ pub(super) struct NewWorktreeFrom {
     pub source_ref: Entity<InputState>,
     /// Open GitHub issues, for From Issue.
     pub issues: IssuePickerState,
-    /// Open Linear issues, for From Linear.
-    pub linear_issues: IssuePickerState,
+    /// Open issues in each tracker, for From Linear and From ptrack.
+    pub tracker_issues: Box<PerTracker<IssuePickerState>>,
     pub start_agent: bool,
     pub agent_kind: tempest_core::types::PaneTabKind,
     /// Where a blank worktree is made, when there is a host it could go to.
@@ -173,7 +179,7 @@ impl NewWorktreeFrom {
     pub(super) fn picker_mut(&mut self, mode: NewWorktreeMode) -> Option<&mut IssuePickerState> {
         match mode {
             NewWorktreeMode::Issue => Some(&mut self.issues),
-            NewWorktreeMode::Linear => Some(&mut self.linear_issues),
+            NewWorktreeMode::Tracker(tracker) => Some(&mut self.tracker_issues[tracker]),
             NewWorktreeMode::Blank | NewWorktreeMode::Pr | NewWorktreeMode::Cloud => None,
         }
     }
@@ -183,11 +189,12 @@ struct ArchiveOutcome {
     repo_id: String,
     worktrees: Vec<Worktree>,
     archived: tempest_core::worktree::ArchivedWorktree,
-    linear_warning: Option<String>,
-    cleared_linear_id: Option<String>,
+    ticket_warning: Option<String>,
+    /// A ticket moved to Done.
+    done_ticket: Option<LinkedIssue>,
 }
 
-/// Inputs for the Linear section of Repository Settings.
+/// Inputs for one tracker's settings in Repository Settings.
 pub(super) struct LinearRepoInputs {
     pub team_key: Entity<InputState>,
     pub label: Entity<InputState>,
@@ -195,6 +202,22 @@ pub(super) struct LinearRepoInputs {
     pub in_progress_status: Entity<InputState>,
     pub done_status: Entity<InputState>,
     pub extra_prompt: Entity<TextareaState>,
+}
+
+impl LinearRepoInputs {
+    /// `config` with what is typed here.
+    fn read(&self, config: Option<LinearRepoConfig>, cx: &App) -> LinearRepoConfig {
+        let typed = |input: &Entity<InputState>| Some(input.read(cx).value().to_string());
+        LinearRepoConfig {
+            team_key: typed(&self.team_key),
+            label: typed(&self.label),
+            available_status: typed(&self.available_status),
+            in_progress_status: typed(&self.in_progress_status),
+            done_status: typed(&self.done_status),
+            extra_prompt: Some(self.extra_prompt.read(cx).value().to_string()),
+            ..config.unwrap_or_default()
+        }
+    }
 }
 
 pub(super) enum Dialog {
@@ -250,7 +273,10 @@ pub(super) enum Dialog {
         draft: Box<RepoSettings>,
         prepare: Entity<TextareaState>,
         archive: Entity<TextareaState>,
-        linear: Box<LinearRepoInputs>,
+        /// The tracker whose settings are shown, and which the repository
+        /// uses once this is saved. The other's are kept.
+        tracker: IssueTracker,
+        tracker_inputs: Box<PerTracker<LinearRepoInputs>>,
         /// In-place editor for adding or editing a custom script, when open.
         script_editor: Option<Box<ScriptEditorState>>,
         /// Scroll state for the dialog body so opening the script editor brings it into view.
@@ -344,7 +370,7 @@ pub(super) enum Dialog {
         contestants: Vec<FanOutContestantRow>,
         scroll: gpui_kit::ScrollHandle,
     },
-    /// Shown when clicking a repository's Linear auto-pickup toggle before
+    /// Shown when clicking a repository's auto-pickup toggle before
     /// automatic pickup has been configured for that repository.
     LinearAutoNotConfigured { repo: SourceRepo },
 }
@@ -364,6 +390,15 @@ pub(super) struct DialogState {
 pub(super) struct ContextMenu {
     pub position: Point<Pixels>,
     pub worktree: Worktree,
+}
+
+/// What New Worktree says of an issue that is not from the tab it was typed in.
+pub(super) fn in_another_tab(tracker: Option<IssueTracker>) -> String {
+    let (source, tab) = match tracker {
+        Some(tracker) => (tracker.name(), tracker.name()),
+        None => ("GitHub", "Issue"),
+    };
+    format!("That looks like a {source} issue — switch to From {tab}.")
 }
 
 /// The characters a worktree name may not contain, as in tempest2.
@@ -608,10 +643,21 @@ impl AppView {
             return false;
         };
         match &state.dialog {
-            Dialog::RepoSettings { prepare, archive, linear, script_editor, .. } => {
+            Dialog::RepoSettings {
+                prepare,
+                archive,
+                tracker,
+                tracker_inputs,
+                script_editor,
+                ..
+            } => {
                 prepare.read(cx).focus_handle(cx).is_focused(window)
                     || archive.read(cx).focus_handle(cx).is_focused(window)
-                    || linear.extra_prompt.read(cx).focus_handle(cx).is_focused(window)
+                    || tracker_inputs[*tracker]
+                        .extra_prompt
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
                     || script_editor.as_ref().is_some_and(|editor| {
                         editor.command.read(cx).focus_handle(cx).is_focused(window)
                     })
@@ -696,7 +742,7 @@ impl AppView {
             mode: NewWorktreeMode::Blank,
             source_ref,
             issues: IssuePickerState::Idle,
-            linear_issues: IssuePickerState::Idle,
+            tracker_issues: Default::default(),
             start_agent,
             agent_kind,
             place: self.initial_place(&repo, cx),
@@ -934,13 +980,14 @@ impl AppView {
         let repo_path = repo.path.clone();
         let focus_target = match mode {
             NewWorktreeMode::Blank | NewWorktreeMode::Cloud => name.clone(),
-            NewWorktreeMode::Issue | NewWorktreeMode::Linear | NewWorktreeMode::Pr => {
+            NewWorktreeMode::Issue | NewWorktreeMode::Tracker(_) | NewWorktreeMode::Pr => {
                 from.source_ref.clone()
             }
         };
         let placeholder = match mode {
             NewWorktreeMode::Issue => "Issue #42, owner/repo#42, or GitHub URL",
-            NewWorktreeMode::Linear => "Linear issue TEM-9, or its URL",
+            NewWorktreeMode::Tracker(IssueTracker::Linear) => "Linear issue TEM-9, or its URL",
+            NewWorktreeMode::Tracker(IssueTracker::Ptrack) => "ptrack issue TEM-9, or its URL",
             NewWorktreeMode::Pr => "PR #142, owner/repo#142, or GitHub URL",
             NewWorktreeMode::Blank | NewWorktreeMode::Cloud => "",
         };
@@ -1038,7 +1085,7 @@ impl AppView {
                 ..
             }) => {
                 let repo = repo.clone();
-                self.open_repo_settings_linear(repo, window, cx);
+                self.open_repo_settings_tracker(repo, window, cx);
                 return;
             }
             _ => {}
@@ -1129,7 +1176,7 @@ impl AppView {
                     self.close_dialog(window, cx);
                     self.check_out_pr(repo_id, slug, number, window, cx);
                 }
-                mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Linear) => {
+                mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Tracker(_)) => {
                     let typed = from.source_ref.read(cx).value().trim().to_owned();
                     if tempest_core::issue::detect_github_url_kind(&typed)
                         == Some(tempest_core::issue::DetectedUrlKind::PullRequest)
@@ -1139,34 +1186,70 @@ impl AppView {
                             cx,
                         );
                     }
-                    let linear_ref = tempest_core::issue::linear::parse_linear_target(&typed);
-                    let parsed = if mode == NewWorktreeMode::Linear {
-                        if tempest_core::issue::parse_issue_target(&typed).is_some() {
-                            return self.fail_dialog(
-                                "That looks like a GitHub issue — switch to From Issue.",
-                                cx,
-                            );
-                        }
-                        linear_ref.ok_or("Enter a Linear issue ID such as TEM-9, or its URL")
-                    } else {
-                        if linear_ref.is_some() {
-                            return self.fail_dialog(
-                                "That looks like a Linear issue — switch to From Linear.",
-                                cx,
-                            );
-                        }
-                        tempest_core::issue::parse_issue_target(&typed)
-                            .ok_or("Enter an issue number, owner/repo#n, or GitHub issue URL")
+                    let wanted = match mode {
+                        NewWorktreeMode::Tracker(tracker) => Some(tracker),
+                        _ => None,
                     };
-                    let issue_ref = match parsed {
-                        Ok(issue_ref) => issue_ref,
-                        Err(error) => return self.fail_dialog(error, cx),
+                    // An ID alone is in the tracker of the tab it is typed in.
+                    // This one has none, and which it is can take the Keychain.
+                    if wanted.is_none()
+                        && tempest_core::issue::linear::parse_identifier(&typed).is_some()
+                    {
+                        state.busy = true;
+                        state.error = None;
+                        let dialog_id = state.id;
+                        let core = self.core.read(cx);
+                        let trackers = core.trackers.clone();
+                        let settings =
+                            core.repo_settings.get(&repo.path).cloned().unwrap_or_default();
+                        cx.spawn(async move |this, cx| {
+                            let tracker = cx
+                                .background_executor()
+                                .spawn(
+                                    async move { tempest_linear::tracker_of(&trackers, &settings) },
+                                )
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.dialog.as_ref().is_none_or(|open| open.id != dialog_id) {
+                                    return;
+                                }
+                                this.fail_dialog(in_another_tab(Some(tracker)), cx);
+                                // Not what is there now, if that was changed.
+                                if let Some(DialogState {
+                                    dialog: Dialog::New { from, .. },
+                                    error,
+                                    ..
+                                }) = &mut this.dialog
+                                    && from.source_ref.read(cx).value().trim() != typed
+                                {
+                                    *error = None;
+                                }
+                            });
+                        })
+                        .detach();
+                        return cx.notify();
+                    }
+                    let bare = || wanted.unwrap_or_default();
+                    let Some(issue_ref) = tempest_core::issue::parse_any_issue_target(&typed, bare)
+                    else {
+                        let error = match wanted {
+                            Some(tracker) => {
+                                format!("Enter a {tracker} issue ID such as TEM-9, or its URL")
+                            }
+                            None => "Enter an issue number, owner/repo#n, or GitHub issue URL"
+                                .to_owned(),
+                        };
+                        return self.fail_dialog(error, cx);
                     };
+                    let found = issue_ref.source.tracker();
+                    if found != wanted {
+                        return self.fail_dialog(in_another_tab(found), cx);
+                    }
                     let Some(provider) = self.core.read(cx).issue_provider(mode) else {
                         return;
                     };
-                    let linear_client = (mode == NewWorktreeMode::Linear)
-                        .then(|| self.core.read(cx).linear.client().clone());
+                    let ticket_client =
+                        wanted.map(|tracker| self.core.read(cx).trackers[tracker].client().clone());
                     let repo_id = repo.id.clone();
                     let repo_path = repo.path.clone();
                     let start_agent = from.start_agent;
@@ -1183,31 +1266,31 @@ impl AppView {
                                         std::path::Path::new(&repo_path),
                                         &issue_ref,
                                     )?;
-                                    let (mut created, linear_cfg) = {
+                                    let (mut created, settings) = {
                                         let mut manager = manager.lock();
                                         let created = manager
                                             .create_worktree_from_issue(
                                                 &repo_id, None, None, &detail,
                                             )
                                             .map_err(|error| error.0)?;
-                                        let linear_cfg = manager
-                                            .repo_settings(&repo_path)
-                                            .linear
-                                            .unwrap_or_default();
-                                        (created, linear_cfg)
+                                        (created, manager.repo_settings(&repo_path))
                                     };
-                                    if let Some(client) = linear_client
-                                        && detail.source
-                                            == tempest_core::issue::IssueSource::Linear
-                                        && linear_cfg.should_move_to_in_progress()
+                                    if let Some(client) = ticket_client
                                         && let Some(identifier) = detail.identifier.as_deref()
                                     {
-                                        let target = linear_cfg.effective_in_progress_status();
-                                        if let Err(error) =
-                                            client.update_issue_state_by_name(identifier, target)
+                                        let tracker = client.tracker();
+                                        let config = settings
+                                            .tracker_config(tracker)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let target = config.effective_in_progress_status();
+                                        if config.should_move_to_in_progress()
+                                            && let Err(error) = client
+                                                .on_server_of(&detail.url)
+                                                .update_issue_state_by_name(identifier, target)
                                         {
                                             created.warnings.push(format!(
-                                                "Could not move Linear issue {identifier} to \"{target}\": {error}"
+                                                "Could not move {tracker} issue {identifier} to \"{target}\": {error}"
                                             ));
                                         }
                                     }
@@ -1378,7 +1461,8 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
-                linear,
+                tracker,
+                tracker_inputs,
                 script_editor,
                 ..
             } => {
@@ -1390,20 +1474,22 @@ impl AppView {
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
                 if !*scripts {
-                    let mut linear_cfg = settings.linear.take().unwrap_or_default();
-                    linear_cfg.team_key = Some(linear.team_key.read(cx).value().to_string());
-                    linear_cfg.label = Some(linear.label.read(cx).value().to_string());
-                    linear_cfg.available_status =
-                        Some(linear.available_status.read(cx).value().to_string());
-                    linear_cfg.in_progress_status =
-                        Some(linear.in_progress_status.read(cx).value().to_string());
-                    linear_cfg.done_status = Some(linear.done_status.read(cx).value().to_string());
-                    linear_cfg.extra_prompt =
-                        Some(linear.extra_prompt.read(cx).value().to_string());
-                    if let Err(error) = linear_cfg.validate() {
+                    let chosen = *tracker;
+                    for each in IssueTracker::ALL {
+                        let config = settings.tracker_config_mut(each);
+                        *config = tracker_inputs[each].read(config.take(), cx).normalized();
+                    }
+                    // One neither picked nor set up here is not chosen.
+                    if draft.issue_tracker.is_some() || settings.tracker_config(chosen).is_some() {
+                        settings.choose_tracker(chosen);
+                    }
+                    // Pickup is off in the other one now, so nothing hidden
+                    // can be wrong.
+                    if let Some(Err(error)) =
+                        settings.tracker_config(chosen).map(LinearRepoConfig::validate)
+                    {
                         return self.fail_dialog(error, cx);
                     }
-                    settings.linear = linear_cfg.normalized();
                 }
                 // Commit an open in-place script form unless it is a completely
                 // blank new-script form.
@@ -2079,6 +2165,7 @@ impl AppView {
                 };
                 let mode_bar = div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .child(mode_tab("new-worktree-mode-blank", "Blank", NewWorktreeMode::Blank, cx))
@@ -2091,7 +2178,13 @@ impl AppView {
                     .child(mode_tab(
                         "new-worktree-mode-linear",
                         "From Linear",
-                        NewWorktreeMode::Linear,
+                        NewWorktreeMode::Tracker(IssueTracker::Linear),
+                        cx,
+                    ))
+                    .child(mode_tab(
+                        "new-worktree-mode-ptrack",
+                        "From ptrack",
+                        NewWorktreeMode::Tracker(IssueTracker::Ptrack),
                         cx,
                     ))
                     .child(mode_tab("new-worktree-mode-pr", "From PR", NewWorktreeMode::Pr, cx))
@@ -2162,10 +2255,14 @@ impl AppView {
                             "Create",
                         )
                     }
-                    mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Linear) => {
-                        let linear = mode == NewWorktreeMode::Linear;
+                    NewWorktreeMode::Issue | NewWorktreeMode::Tracker(_) => {
+                        let tracker = match from.mode {
+                            NewWorktreeMode::Tracker(tracker) => Some(tracker),
+                            _ => None,
+                        };
                         let query = from.source_ref.read(cx).value().to_string();
-                        let picker_state = if linear { &from.linear_issues } else { &from.issues };
+                        let picker_state =
+                            tracker.map_or(&from.issues, |tracker| &from.tracker_issues[tracker]);
                         let picker: AnyElement = match picker_state {
                             IssuePickerState::Idle | IssuePickerState::Loading => div()
                                 .text_size(px(11.))
@@ -2183,24 +2280,29 @@ impl AppView {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child(if linear {
-                                            "No open Linear issues assigned to or created by you."
-                                        } else {
-                                            "No open issues assigned to or created by you."
+                                        .child(match tracker {
+                                            Some(tracker) => format!(
+                                                "No open {tracker} issues assigned to or created by you."
+                                            ),
+                                            None => "No open issues assigned to or created by you."
+                                                .to_owned(),
                                         })
                                         .into_any_element()
                                 } else if matches.is_empty() {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child(if linear {
+                                        .child(if tracker.is_some() {
                                             "No matching open issues (you can still enter any ID or URL)."
                                         } else {
                                             "No matching open issues (you can still enter any number or URL)."
                                         })
                                         .into_any_element()
                                 } else {
-                                    let selected = tempest_core::issue::parse_any_issue_target(&query)
+                                    let selected =
+                                        tempest_core::issue::parse_any_issue_target(&query, || {
+                                            tracker.unwrap_or_default()
+                                        })
                                         .map(|r| r.label());
                                     let mut list = div()
                                         .id("new-worktree-issue-picker")
@@ -2306,10 +2408,14 @@ impl AppView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(label(if linear {
-                                    "Linear issue (ID such as TEM-9, or URL)"
-                                } else {
-                                    "GitHub issue (number, owner/repo#n, or URL)"
+                                .child(label(match tracker {
+                                    Some(IssueTracker::Linear) => {
+                                        "Linear issue (ID such as TEM-9, or URL)"
+                                    }
+                                    Some(IssueTracker::Ptrack) => {
+                                        "ptrack issue (ID such as TEM-9, or URL)"
+                                    }
+                                    None => "GitHub issue (number, owner/repo#n, or URL)",
                                 }))
                                 .child(
                                     div()
@@ -2556,7 +2662,8 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
-                linear,
+                tracker,
+                tracker_inputs,
                 script_editor,
                 scroll,
                 declared,
@@ -3187,16 +3294,17 @@ impl AppView {
                 }
                 let global_include_off =
                     self.core.read(cx).config.worktree_include_disabled == Some(true);
-                let linear_section = (!*scripts).then(|| {
-                    let linear_cfg = draft.linear.clone().unwrap_or_default();
-                    let (teams_result, teams_loading, has_global_linear_instructions) = {
+                let tracker = *tracker;
+                let tracker_section = (!*scripts).then(|| {
+                    let config = draft.tracker_config(tracker).cloned().unwrap_or_default();
+                    let inputs = &tracker_inputs[tracker];
+                    let (teams_result, teams_loading, has_global_instructions) = {
                         let core = self.core.read(cx);
                         (
-                            core.linear_auto.teams.clone(),
-                            core.linear_auto.teams_loading,
+                            core.linear_auto.teams[tracker].clone(),
+                            core.linear_auto.teams_loading[tracker],
                             core.config
-                                .linear_auto_pickup_instructions
-                                .as_deref()
+                                .auto_pickup_instructions(tracker)
                                 .and_then(tempest_core::issue::sanitize_instructions)
                                 .is_some(),
                         )
@@ -3207,7 +3315,7 @@ impl AppView {
                             Some(Err(err)) => (Vec::new(), Some(err.clone())),
                             None => (Vec::new(), None),
                         };
-                    let selected_team = linear.team_key.read(cx).value().trim().to_ascii_uppercase();
+                    let selected_team = inputs.team_key.read(cx).value().trim().to_ascii_uppercase();
                     let state_names: Vec<String> = if let Some(team) =
                         teams.iter().find(|t| t.key.eq_ignore_ascii_case(&selected_team))
                     {
@@ -3259,7 +3367,7 @@ impl AppView {
 
                     let mut team_chips = div().flex().flex_wrap().gap_1();
                     if !teams.is_empty() {
-                        let target = linear.team_key.clone();
+                        let target = inputs.team_key.clone();
                         team_chips = team_chips.child(
                             Button::new("repo-linear-team-any")
                                 .outline()
@@ -3276,7 +3384,7 @@ impl AppView {
                         );
                         for team in &teams {
                             let active = selected_team.eq_ignore_ascii_case(&team.key);
-                            let target = linear.team_key.clone();
+                            let target = inputs.team_key.clone();
                             let key = team.key.clone();
                             team_chips = team_chips.child(
                                 Button::new(SharedString::from(format!(
@@ -3298,16 +3406,34 @@ impl AppView {
                         }
                     }
 
-                    let move_in_progress = linear_cfg.should_move_to_in_progress();
-                    let move_done = linear_cfg.should_move_to_done();
-                    let auto_pickup = linear_cfg.is_auto_pickup_enabled();
-                    let request_pr = linear_cfg.should_request_pr();
-                    let max_concurrent = linear_cfg.effective_max_concurrent();
-                    let scope = linear_cfg.effective_scope();
-                    let selected_agent = linear_cfg.agent;
-                    let avail_val = linear.available_status.read(cx).value().to_string();
-                    let in_prog_val = linear.in_progress_status.read(cx).value().to_string();
-                    let done_val = linear.done_status.read(cx).value().to_string();
+                    let move_in_progress = config.should_move_to_in_progress();
+                    let move_done = config.should_move_to_done();
+                    let auto_pickup = config.is_auto_pickup_enabled();
+                    let request_pr = config.should_request_pr();
+                    let max_concurrent = config.effective_max_concurrent();
+                    let scope = config.effective_scope();
+                    let selected_agent = config.agent;
+                    let avail_val = inputs.available_status.read(cx).value().to_string();
+                    let in_prog_val = inputs.in_progress_status.read(cx).value().to_string();
+                    let done_val = inputs.done_status.read(cx).value().to_string();
+
+                    let mut tracker_row = div().flex().gap_1();
+                    for choice in IssueTracker::ALL {
+                        let id = format!("repo-tracker-{}", choice.key());
+                        let selector = id.clone();
+                        tracker_row = tracker_row.child(
+                            Button::new(SharedString::from(id))
+                                .debug_selector(move || selector.clone())
+                                .outline()
+                                .xsmall()
+                                .when(choice == tracker, |btn| btn.primary())
+                                .disabled(busy)
+                                .label(choice.name())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose_repo_tracker(choice, cx);
+                                })),
+                        );
+                    }
 
                     let mut section = div()
                         .mt_2()
@@ -3322,17 +3448,25 @@ impl AppView {
                                 .text_size(px(12.))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
-                                .child("Linear"),
+                                .child("Issue tracker"),
+                        )
+                        .child(tracker_row)
+                        .child(
+                            div().text_size(px(11.)).text_color(theme::overlay()).child(
+                                "Automatic pickup takes this repository's tickets from here only, and an ID alone, such as TEM-9, means one here. Each tracker keeps its own settings below.",
+                            ),
                         )
                         .child(label("Team key (optional, e.g. TEM)"))
-                        .child(field(&linear.team_key))
+                        .child(field(&inputs.team_key))
                         .when(!teams.is_empty(), |s| s.child(team_chips))
                         .when(teams_loading && teams.is_empty(), |s| {
                             s.child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme::overlay())
-                                    .child("Loading teams and workflow statuses from Linear…"),
+                                    .child(format!(
+                                        "Loading teams and workflow statuses from {tracker}…"
+                                    )),
                             )
                         })
                         .children(teams_error.map(|err| {
@@ -3350,7 +3484,7 @@ impl AppView {
                                         .child(if not_connected {
                                             err
                                         } else {
-                                            format!("Could not load Linear teams: {err}")
+                                            format!("Could not load {tracker} teams: {err}")
                                         }),
                                 )
                                 .when(!not_connected, |row| {
@@ -3360,9 +3494,9 @@ impl AppView {
                                             .xsmall()
                                             .disabled(busy || teams_loading)
                                             .label("Retry")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.core.update(cx, |core, cx| {
-                                                    core.load_linear_teams(cx);
+                                                    core.load_tracker_teams(tracker, cx);
                                                 });
                                             })),
                                     )
@@ -3375,7 +3509,7 @@ impl AppView {
                                 .checked(move_in_progress)
                                 .disabled(busy)
                                 .label("Move ticket to In Progress status when a worktree is created")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         busy: false,
                                         dialog: Dialog::RepoSettings { draft, .. },
@@ -3383,8 +3517,7 @@ impl AppView {
                                     }) = &mut this.dialog
                                     {
                                         draft
-                                            .linear
-                                            .get_or_insert_with(Default::default)
+                                            .edit_tracker_config(tracker)
                                             .move_to_in_progress = Some(*checked);
                                         cx.notify();
                                     }
@@ -3393,7 +3526,7 @@ impl AppView {
                         .when(move_in_progress, |s| {
                             let chips = state_chips(
                                 "repo-linear-in-progress-chip",
-                                linear.in_progress_status.clone(),
+                                inputs.in_progress_status.clone(),
                                 in_prog_val,
                                 &state_names,
                                 cx,
@@ -3405,7 +3538,7 @@ impl AppView {
                                     .flex_col()
                                     .gap_1()
                                     .child(label("In Progress status"))
-                                    .child(field(&linear.in_progress_status))
+                                    .child(field(&inputs.in_progress_status))
                                     .children(chips),
                             )
                         })
@@ -3416,7 +3549,7 @@ impl AppView {
                                 .checked(move_done)
                                 .disabled(busy)
                                 .label("Move ticket to Done status when a worktree is archived")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         busy: false,
                                         dialog: Dialog::RepoSettings { draft, .. },
@@ -3424,8 +3557,7 @@ impl AppView {
                                     }) = &mut this.dialog
                                     {
                                         draft
-                                            .linear
-                                            .get_or_insert_with(Default::default)
+                                            .edit_tracker_config(tracker)
                                             .move_to_done = Some(*checked);
                                         cx.notify();
                                     }
@@ -3434,7 +3566,7 @@ impl AppView {
                         .when(move_done, |s| {
                             let chips = state_chips(
                                 "repo-linear-done-chip",
-                                linear.done_status.clone(),
+                                inputs.done_status.clone(),
                                 done_val,
                                 &state_names,
                                 cx,
@@ -3446,7 +3578,7 @@ impl AppView {
                                     .flex_col()
                                     .gap_1()
                                     .child(label("Done status"))
-                                    .child(field(&linear.done_status))
+                                    .child(field(&inputs.done_status))
                                     .children(chips),
                             )
                         })
@@ -3456,8 +3588,8 @@ impl AppView {
                                 .small()
                                 .checked(auto_pickup)
                                 .disabled(busy)
-                                .label("Automatically pick up available Linear tickets")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                .label(format!("Automatically pick up available {tracker} tickets"))
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     let previously_configured = match &this.dialog {
                                         Some(DialogState {
                                             busy: false,
@@ -3468,7 +3600,7 @@ impl AppView {
                                             .read(cx)
                                             .repo_settings
                                             .get(&repo.path)
-                                            .and_then(|s| s.linear.as_ref())
+                                            .and_then(|s| s.tracker_config(tracker))
                                             .is_some_and(LinearRepoConfig::is_auto_pickup_configured),
                                         _ => return,
                                     };
@@ -3478,13 +3610,12 @@ impl AppView {
                                         ..
                                     }) = &mut this.dialog
                                     {
-                                        let linear =
-                                            draft.linear.get_or_insert_with(Default::default);
+                                        let config = draft.edit_tracker_config(tracker);
                                         if *checked {
-                                            linear.auto_pickup = Some(true);
+                                            config.auto_pickup = Some(true);
                                             scroll.scroll_to_bottom();
                                         } else {
-                                            linear.auto_pickup =
+                                            config.auto_pickup =
                                                 if previously_configured { Some(false) } else { None };
                                         }
                                         cx.notify();
@@ -3495,7 +3626,7 @@ impl AppView {
                     if auto_pickup {
                         let avail_chips = state_chips(
                             "repo-linear-available-chip",
-                            linear.available_status.clone(),
+                            inputs.available_status.clone(),
                             avail_val,
                             &state_names,
                             cx,
@@ -3520,8 +3651,7 @@ impl AppView {
                                         ..
                                     }) = &mut this.dialog
                                     {
-                                        draft.linear.get_or_insert_with(Default::default).scope =
-                                            Some(option);
+                                        draft.edit_tracker_config(tracker).scope = Some(option);
                                         cx.notify();
                                     }
                                 })),
@@ -3555,8 +3685,7 @@ impl AppView {
                                         ..
                                     }) = &mut this.dialog
                                     {
-                                        draft.linear.get_or_insert_with(Default::default).agent =
-                                            choice;
+                                        draft.edit_tracker_config(tracker).agent = choice;
                                         cx.notify();
                                     }
                                 })),
@@ -3570,7 +3699,7 @@ impl AppView {
                                 .flex_col()
                                 .gap_2()
                                 .child(label("Available status (only tickets in this status are picked up)"))
-                                .child(field(&linear.available_status))
+                                .child(field(&inputs.available_status))
                                 .children(avail_chips)
                                 .child(
                                     div()
@@ -3593,7 +3722,7 @@ impl AppView {
                                                         .xsmall()
                                                         .disabled(busy || max_concurrent <= 1)
                                                         .label("-")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                             if let Some(DialogState {
                                                                 busy: false,
                                                                 dialog:
@@ -3603,11 +3732,8 @@ impl AppView {
                                                                 ..
                                                             }) = &mut this.dialog
                                                             {
-                                                                let cfg = draft
-                                                                    .linear
-                                                                    .get_or_insert_with(
-                                                                        Default::default,
-                                                                    );
+                                                                let cfg =
+                                                                    draft.edit_tracker_config(tracker);
                                                                 let cur =
                                                                     cfg.effective_max_concurrent();
                                                                 cfg.max_concurrent =
@@ -3636,7 +3762,7 @@ impl AppView {
                                                                     >= LinearRepoConfig::MAX_CONCURRENT_CAP,
                                                         )
                                                         .label("+")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                             if let Some(DialogState {
                                                                 busy: false,
                                                                 dialog:
@@ -3646,11 +3772,8 @@ impl AppView {
                                                                 ..
                                                             }) = &mut this.dialog
                                                             {
-                                                                let cfg = draft
-                                                                    .linear
-                                                                    .get_or_insert_with(
-                                                                        Default::default,
-                                                                    );
+                                                                let cfg =
+                                                                    draft.edit_tracker_config(tracker);
                                                                 let cur =
                                                                     cfg.effective_max_concurrent();
                                                                 cfg.max_concurrent = Some(
@@ -3667,7 +3790,7 @@ impl AppView {
                                 .child(label("Which tickets to pick up"))
                                 .child(scope_row)
                                 .child(label("Required label (optional)"))
-                                .child(field(&linear.label))
+                                .child(field(&inputs.label))
                                 .child(label("Agent"))
                                 .child(agent_row)
                                 .child(
@@ -3677,7 +3800,7 @@ impl AppView {
                                         .checked(request_pr)
                                         .disabled(busy)
                                         .label("Ask the agent to open a pull request when done")
-                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                             if let Some(DialogState {
                                                 busy: false,
                                                 dialog: Dialog::RepoSettings { draft, .. },
@@ -3685,8 +3808,7 @@ impl AppView {
                                             }) = &mut this.dialog
                                             {
                                                 draft
-                                                    .linear
-                                                    .get_or_insert_with(Default::default)
+                                                    .edit_tracker_config(tracker)
                                                     .request_pr = Some(*checked);
                                                 cx.notify();
                                             }
@@ -3697,21 +3819,25 @@ impl AppView {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child(if has_global_linear_instructions {
-                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository, after your global instructions from Settings → Linear."
+                                        .child(if has_global_instructions {
+                                            format!(
+                                                "Appended to the initial agent prompt for tickets picked up automatically in this repository, after your global instructions from Settings → {tracker}."
+                                            )
                                         } else {
-                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository."
+                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository.".to_owned()
                                         }),
                                 )
                                 .child(
-                                    area(&linear.extra_prompt, 96.)
+                                    area(&inputs.extra_prompt, 96.)
                                         .debug_selector(|| "repo-linear-extra-prompt".to_owned()),
                                 )
                                 .when(!move_in_progress, |s| {
                                     let warning = if !move_done {
-                                        "Moving to In Progress and Done are both disabled: tickets stay in Available after pickup and archive, so another machine—or Tempest after a restart—will pick them up again."
+                                        "Moving to In Progress and Done are both disabled: tickets stay in Available after pickup and archive, so another machine—or Tempest after a restart—will pick them up again.".to_owned()
                                     } else {
-                                        "Moving to In Progress is disabled: Linear will not prevent another machine from picking up the same ticket."
+                                        format!(
+                                            "Moving to In Progress is disabled: {tracker} will not prevent another machine from picking up the same ticket."
+                                        )
                                     };
                                     s.child(
                                         div()
@@ -3761,7 +3887,7 @@ impl AppView {
                                 cx,
                                 |settings, on| settings.disable_lsp = Some(!on),
                             ))
-                            .children(linear_section)
+                            .children(tracker_section)
                     })
                     .into_any_element();
                 let scrollable = div()
@@ -4373,7 +4499,7 @@ impl AppView {
                             .text_size(px(12.))
                             .text_color(theme::text())
                             .child(format!(
-                                "Automatic pickup of Linear tickets is not configured for {} yet.",
+                                "Automatic pickup of tickets is not configured for {} yet.",
                                 repo.name
                             )),
                     )
@@ -4382,11 +4508,11 @@ impl AppView {
                             .text_size(px(11.))
                             .text_color(theme::overlay())
                             .child(
-                                "Enable it in Repository Settings to choose your Linear team, workflow statuses, concurrency limit, and agent.",
+                                "Enable it in Repository Settings to choose the tracker they are in (Linear or ptrack), your team, workflow statuses, concurrency limit, and agent.",
                             ),
                     )
                     .into_any_element();
-                ("Automatic Linear Ticket Pickup".into(), body, "Open Repository Settings")
+                ("Automatic Ticket Pickup".into(), body, "Open Repository Settings")
             }
         };
 
@@ -4396,7 +4522,12 @@ impl AppView {
         );
         let card = div()
             .track_focus(&state.focus)
-            .w(if is_tall { px(580.) } else { px(440.) })
+            .w(match &state.dialog {
+                _ if is_tall => px(580.),
+                // Room for its row of tabs.
+                Dialog::New { .. } => px(490.),
+                _ => px(440.),
+            })
             .when(is_tall, |card| card.max_h_full())
             .p_4()
             .flex()
@@ -4522,14 +4653,13 @@ impl AppView {
         };
         let (new_in, refresh, remove) = (repo.id.clone(), repo.id.clone(), repo.clone());
         let managed = repo.clone();
-        let (linear_auto_on, linear_paused) = {
+        // The tracker automatic pickup is on for, and whether it is paused.
+        let pickup = {
             let core = self.core.read(cx);
-            let on = core
-                .repo_settings
+            core.repo_settings
                 .get(&repo.path)
-                .and_then(|s| s.linear.as_ref())
-                .is_some_and(LinearRepoConfig::is_auto_pickup_enabled);
-            (on, core.linear_auto.paused)
+                .and_then(RepoSettings::auto_pickup)
+                .map(|(tracker, _)| (tracker, core.linear_auto.paused[tracker]))
         };
         let list = div()
             .min_w(px(180.))
@@ -4550,28 +4680,30 @@ impl AppView {
                     this.open_new_worktree(&new_in, window, cx);
                 },
             )))
-            .when(linear_auto_on && !linear_paused, |menu| {
-                let repo_path = repo.path.clone();
-                menu.child(item("repo-check-linear", "Check for Linear Tickets", false).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.repo_menu = None;
-                        this.core.update(cx, |core, cx| {
-                            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
-                        });
-                    }),
-                ))
-            })
-            .when(linear_auto_on && linear_paused, |menu| {
-                menu.child(
-                    div()
-                        .id("repo-check-linear-paused")
+            .children(pickup.map(|(tracker, paused)| {
+                if paused {
+                    return div()
+                        .id("repo-check-tickets-paused")
                         .px_3()
                         .py_1p5()
                         .text_size(px(12.))
                         .text_color(theme::overlay())
-                        .child("Check for Linear Tickets (paused)"),
-                )
-            })
+                        .child(format!("Check for {tracker} Tickets (paused)"));
+                }
+                let repo_path = repo.path.clone();
+                let label = match tracker {
+                    IssueTracker::Linear => "Check for Linear Tickets",
+                    IssueTracker::Ptrack => "Check for ptrack Tickets",
+                };
+                item("repo-check-tickets", label, false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.repo_menu = None;
+                        this.core.update(cx, |core, cx| {
+                            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+                        });
+                    },
+                ))
+            }))
             .child(item("repo-settings", "Repository Settings…", false).on_click(cx.listener({
                 let repo = repo.clone();
                 move |this, _, window, cx| {
@@ -4626,14 +4758,71 @@ impl AppView {
         self.open_repo_dialog(repo, false, false, window, cx);
     }
 
-    /// Open a repository's settings scrolled directly to its Linear section.
-    pub(super) fn open_repo_settings_linear(
+    /// Open a repository's settings scrolled directly to its issue tracker.
+    pub(super) fn open_repo_settings_tracker(
         &mut self,
         repo: SourceRepo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.open_repo_dialog(repo, false, true, window, cx);
+    }
+
+    /// Show another tracker's settings in Repository Settings, and use it from
+    /// when they are saved.
+    fn choose_repo_tracker(&mut self, choice: IssueTracker, cx: &mut Context<Self>) {
+        if let Some(DialogState {
+            busy: false,
+            error,
+            dialog: Dialog::RepoSettings { draft, tracker, .. },
+            ..
+        }) = &mut self.dialog
+        {
+            *tracker = choice;
+            draft.issue_tracker = Some(choice);
+            *error = None;
+            self.core.update(cx, |core, cx| core.load_tracker_teams(choice, cx));
+            cx.notify();
+        }
+    }
+
+    /// Show the settings of the only tracker connected, in a repository that
+    /// has not chosen one, unless one is picked or filled in first. The
+    /// sign-ins are in the Keychain, so they are not read on this thread.
+    fn suggest_repo_tracker(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog_id) = self.dialog.as_ref().map(|state| state.id) else {
+            return;
+        };
+        let trackers = self.core.read(cx).trackers.clone();
+        cx.spawn(async move |this, cx| {
+            let suggested = cx
+                .background_executor()
+                .spawn(
+                    async move { tempest_linear::tracker_of(&trackers, &RepoSettings::default()) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState {
+                    id,
+                    busy: false,
+                    dialog: Dialog::RepoSettings { draft, tracker, tracker_inputs, .. },
+                    ..
+                }) = &mut this.dialog
+                    && *id == dialog_id
+                    && *tracker != suggested
+                    && draft.issue_tracker.is_none()
+                    && tracker_inputs[*tracker]
+                        .read(draft.tracker_config(*tracker).cloned(), cx)
+                        .normalized()
+                        .is_none()
+                {
+                    *tracker = suggested;
+                    this.core.update(cx, |core, cx| core.load_tracker_teams(suggested, cx));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Run → Manage Scripts…: which scripts Run Script offers, and the
@@ -4651,7 +4840,7 @@ impl AppView {
         &mut self,
         repo: SourceRepo,
         scripts: bool,
-        scroll_to_linear: bool,
+        scroll_to_tracker: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4681,47 +4870,52 @@ impl AppView {
                 state
             })
         };
-        let linear_cfg = draft.linear.as_ref();
-        let linear = Box::new(LinearRepoInputs {
+        let mut inputs = |config: Option<&LinearRepoConfig>| LinearRepoInputs {
             team_key: input(
-                linear_cfg.and_then(|l| l.team_key.as_deref()),
+                config.and_then(|l| l.team_key.as_deref()),
                 "e.g. TEM (any team)",
                 window,
                 cx,
             ),
             label: input(
-                linear_cfg.and_then(|l| l.label.as_deref()),
+                config.and_then(|l| l.label.as_deref()),
                 "e.g. agent (optional)",
                 window,
                 cx,
             ),
             available_status: input(
-                linear_cfg.and_then(|l| l.available_status.as_deref()),
+                config.and_then(|l| l.available_status.as_deref()),
                 LinearRepoConfig::DEFAULT_AVAILABLE_STATUS,
                 window,
                 cx,
             ),
             in_progress_status: input(
-                linear_cfg.and_then(|l| l.in_progress_status.as_deref()),
+                config.and_then(|l| l.in_progress_status.as_deref()),
                 LinearRepoConfig::DEFAULT_IN_PROGRESS_STATUS,
                 window,
                 cx,
             ),
             done_status: input(
-                linear_cfg.and_then(|l| l.done_status.as_deref()),
+                config.and_then(|l| l.done_status.as_deref()),
                 LinearRepoConfig::DEFAULT_DONE_STATUS,
                 window,
                 cx,
             ),
             extra_prompt: area(
-                linear_cfg.and_then(|l| l.extra_prompt.as_deref()).unwrap_or_default(),
+                config.and_then(|l| l.extra_prompt.as_deref()).unwrap_or_default(),
                 "e.g. Run cargo test before committing, or follow repository guidelines.",
                 window,
                 cx,
             ),
+        };
+        let chosen = draft.chosen_tracker().is_some();
+        let tracker = draft.tracker();
+        let tracker_inputs = Box::new(PerTracker {
+            linear: inputs(draft.linear.as_ref()),
+            ptrack: inputs(draft.ptrack.as_ref()),
         });
         let scroll = gpui_kit::ScrollHandle::new();
-        if scroll_to_linear && !scripts {
+        if scroll_to_tracker && !scripts {
             scroll.scroll_to_bottom();
         }
         self.open_dialog(
@@ -4731,7 +4925,8 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
-                linear,
+                tracker,
+                tracker_inputs,
                 script_editor: None,
                 scroll,
                 declared: Vec::new(),
@@ -4740,7 +4935,10 @@ impl AppView {
             cx,
         );
         if !scripts {
-            self.core.update(cx, |core, cx| core.load_linear_teams(cx));
+            self.core.update(cx, |core, cx| core.load_tracker_teams(tracker, cx));
+            if !chosen {
+                self.suggest_repo_tracker(cx);
+            }
             return;
         }
         // What the build files declare, so that single scripts can be
@@ -6124,7 +6322,7 @@ fn matching_branches<'a>(branches: impl IntoIterator<Item = &'a str>, typed: &st
 }
 
 impl AppCore {
-    /// Where the issues for From Issue (GitHub) or From Linear come from;
+    /// Where the issues for From Issue (GitHub) or a tracker come from;
     /// `None` for the other modes.
     pub(super) fn issue_provider(
         &self,
@@ -6134,7 +6332,7 @@ impl AppCore {
             NewWorktreeMode::Issue => {
                 Some(Box::new(tempest_core::issue::GithubIssueProvider::new(self.pr_tools())))
             }
-            NewWorktreeMode::Linear => Some(Box::new(self.linear.clone())),
+            NewWorktreeMode::Tracker(tracker) => Some(Box::new(self.trackers[tracker].clone())),
             NewWorktreeMode::Blank | NewWorktreeMode::Pr | NewWorktreeMode::Cloud => None,
         }
     }
@@ -6618,8 +6816,8 @@ impl AppCore {
                                 repo_id,
                                 worktrees,
                                 archived,
-                                linear_warning: None,
-                                cleared_linear_id: None,
+                                ticket_warning: None,
+                                done_ticket: None,
                             })
                         })
                         .await
@@ -6640,9 +6838,9 @@ impl AppCore {
             return;
         }
 
-        // Capture the linked issue and Linear client BEFORE `forget_worktree`
+        // Capture the linked issue BEFORE `forget_worktree`
         // clears `self.issue_links` in memory.
-        let linear_client = self.linear.client().clone();
+        let trackers = self.trackers.clone();
         let fallback_linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         // Its terminals go first, so nothing is running inside the
@@ -6653,35 +6851,35 @@ impl AppCore {
                 let worktree = worktree.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let (repo_id, archived, linear_cfg) = {
+                        let (repo_id, archived, settings) = {
                             let mut manager = manager.lock();
                             let archived = manager.archive_worktree_deleting_branch(
                                 &worktree.id,
                                 expected_branch.as_deref(),
                             )?;
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
-                            let linear_cfg =
-                                manager.repo_settings(&worktree.repo_path).linear.unwrap_or_default();
-                            (repo_id, archived, linear_cfg)
+                            (repo_id, archived, manager.repo_settings(&worktree.repo_path))
                         };
                         let linked = archived.removed_issue_link.clone().or(fallback_linked_issue);
-                        let (linear_warning, cleared_linear_id) = if let Some(linked) = linked
-                            && linked.source == tempest_core::issue::IssueSource::Linear
-                            && linear_cfg.should_move_to_done()
+                        // In the tracker it came from, whichever the repository
+                        // uses now.
+                        let (ticket_warning, done_ticket) = if let Some(linked) = linked
+                            && let Some(tracker) = linked.source.tracker()
+                            && let config =
+                                settings.tracker_config(tracker).cloned().unwrap_or_default()
+                            && config.should_move_to_done()
                             && let Some(identifier) = linked.identifier.as_deref()
                         {
-                            let target = linear_cfg.effective_done_status();
-                            let expected_workspace =
-                                tempest_core::issue::linear::linear_url_workspace(&linked.url);
-                            match linear_client.update_issue_state_to_done(
+                            let target = config.effective_done_status();
+                            match trackers[tracker].client().update_issue_state_to_done(
                                 identifier,
-                                expected_workspace.as_deref(),
+                                linked.workspace().as_deref(),
                                 target,
                             ) {
-                                Ok(done) => (done.cleanup_warning, Some(identifier.to_owned())),
+                                Ok(done) => (done.cleanup_warning, Some(linked)),
                                 Err(error) => (
                                     Some(format!(
-                                        "Archived {}, but could not move Linear issue {identifier} to \"{target}\": {error}",
+                                        "Archived {}, but could not move {tracker} issue {identifier} to \"{target}\": {error}",
                                         worktree.name
                                     )),
                                     None,
@@ -6690,7 +6888,7 @@ impl AppCore {
                         } else {
                             (None, None)
                         };
-                        // Re-read the worktree list after the Linear network call so
+                        // Re-read the worktree list after the network call so
                         // worktrees added in the meantime are never overwritten by a
                         // pre-request snapshot.
                         let worktrees = manager.lock().worktrees(&repo_id);
@@ -6698,8 +6896,8 @@ impl AppCore {
                             repo_id,
                             worktrees,
                             archived,
-                            linear_warning,
-                            cleared_linear_id,
+                            ticket_warning,
+                            done_ticket,
                         })
                     })
                     .await
@@ -6749,8 +6947,8 @@ impl AppCore {
                         repo_id,
                         worktrees,
                         archived,
-                        linear_warning,
-                        cleared_linear_id,
+                        ticket_warning,
+                        done_ticket,
                     }) => {
                         let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
                             this.forget_worktree_preserving_dirty(
@@ -6770,16 +6968,16 @@ impl AppCore {
                         {
                             this.schedule_save(cx);
                         }
-                        if let Some(id) = cleared_linear_id {
-                            this.clear_local_linear_claim(&id);
+                        if let Some(ticket) = done_ticket {
+                            this.clear_local_claim(&ticket);
                         }
-                        // A freed slot may let automatic Linear pickup claim the
+                        // A freed slot may let automatic pickup claim the
                         // next available ticket right away.
                         this.trigger_linear_pickup_for_repo(&worktree.repo_path, false, cx);
                         let mut warnings: Vec<String> = [
                             archived.branch_delete_error,
                             archived.issue_link_error,
-                            linear_warning,
+                            ticket_warning,
                         ]
                         .into_iter()
                         .flatten()
@@ -9520,7 +9718,7 @@ exit 1
 
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.linear = tempest_linear::LinearIssueProvider::new(
+                core.trackers.linear = tempest_linear::LinearIssueProvider::new(
                     tempest_linear::LinearClient::new(auth),
                 );
             });
@@ -9539,19 +9737,16 @@ exit 1
 
         view.update_in(cx, |app, window, cx| {
             app.open_new_worktree(&repo.id, window, cx);
-            app.set_new_worktree_mode(NewWorktreeMode::Linear, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Tracker(IssueTracker::Linear), window, cx);
         });
         eventually(cx, "open Linear issues loaded in picker", |cx| {
             view.read_with(cx, |app, _| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    return false;
+                };
                 matches!(
-                    &app.dialog,
-                    Some(DialogState {
-                        dialog: Dialog::New {
-                            from: NewWorktreeFrom { linear_issues: IssuePickerState::Ready(list), .. },
-                            ..
-                        },
-                        ..
-                    }) if list.len() == 1 && list[0].label() == "TEM-9"
+                    &from.tracker_issues.linear,
+                    IssuePickerState::Ready(list) if list.len() == 1 && list[0].label() == "TEM-9"
                 )
             })
         });

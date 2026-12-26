@@ -1,14 +1,20 @@
 //! Creating worktrees from tracked issues, remembering the link between a
 //! worktree and its issue, and prefilling pull-request closing keywords.
 //!
-//! Two trackers are supported: GitHub (via `gh`) and Linear (its GraphQL API,
-//! see [`linear`]). Callers go through [`IssueProvider`] and [`IssueSource`],
-//! so a third can be added without changing them or persisted links.
+//! Three trackers are supported: GitHub (via `gh`), Linear (its GraphQL API,
+//! see [`linear`]) and ptrack, a self-hosted tracker that answers the same API
+//! (see [`ptrack`]). Callers go through [`IssueProvider`] and [`IssueSource`],
+//! so another can be added without changing them or persisted links.
 //!
-//! Everything on [`GithubIssueProvider`] and [`linear::LinearIssueProvider`]
-//! runs a subprocess and blocks; call it off the main thread.
+//! An identifier such as `TEM-9` does not say whether it is Linear's or
+//! ptrack's: issues imported into ptrack keep their identifiers and their UUIDs.
+//! Whatever keeps or compares one also keeps its [`IssueSource`].
+//!
+//! Everything on [`GithubIssueProvider`] and `tempest_linear`'s provider
+//! runs a subprocess or a request and blocks; call it off the main thread.
 
 pub mod linear;
+pub mod ptrack;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -20,7 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{Paths, home_dir, to_pretty_json, write_atomic};
+use crate::config::{IssueTracker, Paths, home_dir, to_pretty_json, write_atomic};
 use crate::pr::Tools;
 use crate::vcs::{Output, VcsError};
 
@@ -56,13 +62,34 @@ const ISSUE_LIST_LIMIT: &str = "30";
 pub enum IssueSource {
     Github,
     Linear,
+    Ptrack,
 }
 
 impl IssueSource {
     pub fn display_name(self) -> &'static str {
         match self {
             IssueSource::Github => "GitHub",
-            IssueSource::Linear => "Linear",
+            IssueSource::Linear | IssueSource::Ptrack => {
+                self.tracker().map_or("", IssueTracker::name)
+            }
+        }
+    }
+
+    /// The tracker of tickets this is, which GitHub's issues are not.
+    pub fn tracker(self) -> Option<IssueTracker> {
+        match self {
+            IssueSource::Github => None,
+            IssueSource::Linear => Some(IssueTracker::Linear),
+            IssueSource::Ptrack => Some(IssueTracker::Ptrack),
+        }
+    }
+}
+
+impl From<IssueTracker> for IssueSource {
+    fn from(tracker: IssueTracker) -> Self {
+        match tracker {
+            IssueTracker::Linear => IssueSource::Linear,
+            IssueTracker::Ptrack => IssueSource::Ptrack,
         }
     }
 }
@@ -84,12 +111,13 @@ pub struct IssueRef {
     /// `origin` remote.
     pub repo_slug: Option<String>,
     pub number: u64,
-    /// The tracker's own identifier, such as Linear's `TEM-9`. `None` for
+    /// The tracker's own identifier (`TEM-9` in Linear and ptrack). `None` for
     /// GitHub, whose issues are known by number.
     pub identifier: Option<String>,
     /// The Linear workspace a pasted address named (`acme` in
-    /// `linear.app/acme/issue/TEM-9`), lowercase, so the issue fetched can
-    /// be checked to be that one. `None` for an identifier alone, and GitHub.
+    /// `linear.app/acme/issue/TEM-9`), lowercase, or the ptrack server it was
+    /// on, so the issue fetched can be checked to be that one. `None` for an
+    /// identifier alone, and GitHub.
     pub workspace: Option<String>,
 }
 
@@ -119,7 +147,7 @@ pub struct IssueSummary {
     pub labels: Vec<String>,
     #[serde(default)]
     pub updated_at: String,
-    /// The tracker's own identifier (Linear's `TEM-9`); `None` for GitHub.
+    /// The tracker's own identifier (`TEM-9`); `None` for GitHub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
 }
@@ -168,7 +196,7 @@ pub struct IssueDetail {
     pub author: String,
     #[serde(default)]
     pub labels: Vec<String>,
-    /// The tracker's own identifier (Linear's `TEM-9`); `None` for GitHub.
+    /// The tracker's own identifier (`TEM-9`); `None` for GitHub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
     /// The branch name the tracker suggests for the issue (Linear's
@@ -203,7 +231,7 @@ impl IssueDetail {
 
     /// Directory name for a worktree made from this issue:
     /// `issue-42-fix-login-timeout` for GitHub, `tem-9-fix-login-timeout`
-    /// for Linear.
+    /// for Linear and ptrack.
     pub fn worktree_name(&self) -> String {
         match self.identifier.as_deref().filter(|id| !id.is_empty()) {
             Some(id) => named_worktree(&issue_slug(id, MAX_ISSUE_NAME_LEN), &self.title),
@@ -250,7 +278,7 @@ pub struct LinkedIssue {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_slug: Option<String>,
-    /// The tracker's own identifier (Linear's `TEM-9`); `None` for GitHub.
+    /// The tracker's own identifier (`TEM-9`); `None` for GitHub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
 }
@@ -259,6 +287,24 @@ impl LinkedIssue {
     /// How the issue is named to people: `TEM-9` or `#42`.
     pub fn label(&self) -> String {
         issue_label(self.identifier.as_deref(), self.number)
+    }
+
+    /// The ticket's identifier, for a link to Linear or ptrack.
+    pub fn ticket(&self) -> Option<&str> {
+        self.source.tracker().and(self.identifier.as_deref())
+    }
+
+    /// The Linear workspace or ptrack server the issue is in, by its address.
+    pub fn workspace(&self) -> Option<String> {
+        url_workspace(self.source.tracker()?, &self.url)
+    }
+}
+
+/// The Linear workspace or ptrack server in the address of an issue in `tracker`.
+pub fn url_workspace(tracker: IssueTracker, url: &str) -> Option<String> {
+    match tracker {
+        IssueTracker::Linear => linear::linear_url_workspace(url),
+        IssueTracker::Ptrack => ptrack::url_address(url),
     }
 }
 
@@ -359,12 +405,35 @@ pub fn parse_issue_target(text: &str) -> Option<IssueRef> {
     Some(IssueRef::github(Some(format!("{owner}/{repo}")), number))
 }
 
-/// Parse a reference to an issue in either tracker: a Linear identifier or
-/// URL (see [`linear::parse_linear_target`]) or any GitHub form
-/// [`parse_issue_target`] accepts. The two never overlap: a Linear
-/// identifier always has letters before its `-`.
-pub fn parse_any_issue_target(text: &str) -> Option<IssueRef> {
-    linear::parse_linear_target(text).or_else(|| parse_issue_target(text))
+/// Parse a reference to an issue in `tracker`: its identifier or its address.
+pub fn parse_tracker_target(tracker: IssueTracker, text: &str) -> Option<IssueRef> {
+    match tracker {
+        IssueTracker::Linear => linear::parse_linear_target(text),
+        IssueTracker::Ptrack => ptrack::parse_ptrack_target(text),
+    }
+}
+
+/// Parse a reference to an issue in any tracker: `linear:TEM-9`,
+/// `ptrack:TEM-9`, an issue's address in either, `TEM-9` alone, or any GitHub
+/// form [`parse_issue_target`] accepts. An identifier alone is in whichever
+/// tracker `bare` says, which is asked only then. GitHub's forms never
+/// overlap with it: an identifier always has letters before its `-`.
+pub fn parse_any_issue_target(text: &str, bare: impl FnOnce() -> IssueTracker) -> Option<IssueRef> {
+    let text = text.trim();
+    let named = text.split_once(':').and_then(|(prefix, rest)| {
+        let tracker =
+            IssueTracker::ALL.into_iter().find(|t| prefix.eq_ignore_ascii_case(t.name()))?;
+        Some((tracker, rest))
+    });
+    if let Some((tracker, rest)) = named {
+        return parse_tracker_target(tracker, rest);
+    }
+    if linear::parse_identifier(text).is_some() {
+        return parse_tracker_target(bare(), text);
+    }
+    linear::parse_linear_target(text)
+        .or_else(|| ptrack::parse_ptrack_target(text))
+        .or_else(|| parse_issue_target(text))
 }
 
 /// Turn an issue title into a lowercase ASCII hyphen-separated slug of at most
@@ -419,14 +488,14 @@ fn quote_lines(text: &str) -> String {
 }
 
 /// Format a person's display name for prompts (`@login` on GitHub, plain name
-/// on Linear, or `fallback` when empty after stripping control characters).
+/// elsewhere, or `fallback` when empty after stripping control characters).
 fn format_author_name(source: IssueSource, raw: &str, fallback: &str) -> String {
     let cleaned = sanitize_issue_text(raw).replace('\n', " ");
     let name = cleaned.trim();
     if name.is_empty() {
         fallback.to_owned()
     } else if source == IssueSource::Github {
-        // GitHub authors are logins; Linear gives a person's name.
+        // GitHub authors are logins; the others give a person's name.
         format!("@{name}")
     } else {
         name.to_owned()
@@ -704,12 +773,13 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
         IssueSource::Github => {
             (format!("{slug}#{number}"), format!("`gh issue view {number} --repo {slug}`"))
         }
-        IssueSource::Linear => {
+        IssueSource::Linear | IssueSource::Ptrack => {
             let label = sanitize_issue_text(&issue.label()).replace('\n', " ");
+            let tracker = issue.source.display_name();
             let hint = if clean_url.is_empty() {
-                "Linear's tools, if you have them,".to_owned()
+                format!("{tracker}'s tools, if you have them,")
             } else {
-                format!("Linear's tools, if you have them, or {clean_url}")
+                format!("{tracker}'s tools, if you have them, or {clean_url}")
             };
             (label, hint)
         }
@@ -773,18 +843,28 @@ pub fn sanitize_instructions(text: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Validated closing target for a PR description (`TEM-9` for Linear, `#42` for
-/// GitHub), or `None` when the issue has no safe, well-formed closing reference.
-fn pr_closing_reference(issue: &IssueDetail) -> Option<String> {
-    match issue.source {
-        IssueSource::Linear => issue
+/// The line that ties a PR to its issue: `Closes TEM-9` for Linear, whose
+/// GitHub integration reads it, `Closes #42` for GitHub, and `ptrack: TEM-9`
+/// for ptrack. Nothing on GitHub acts for ptrack, and a closing keyword there
+/// would close Linear's issue of the same identifier instead. `None` when the
+/// issue has no safe, well-formed reference.
+fn pr_reference(issue: &IssueDetail) -> Option<String> {
+    let identifier = || {
+        issue
             .identifier
             .as_deref()
-            .and_then(linear::parse_linear_target)
-            .filter(|parsed| parsed.workspace.is_none())
-            .and_then(|parsed| parsed.identifier),
-        IssueSource::Github => (issue.number > 0).then(|| format!("#{}", issue.number)),
+            .and_then(linear::parse_identifier)
+            .map(|(identifier, _)| identifier)
+    };
+    match issue.source {
+        IssueSource::Linear => identifier().map(|identifier| format!("Closes {identifier}")),
+        IssueSource::Ptrack => identifier().map(|identifier| ptrack_pr_line(&identifier)),
+        IssueSource::Github => (issue.number > 0).then(|| format!("Closes #{}", issue.number)),
     }
+}
+
+fn ptrack_pr_line(label: &str) -> String {
+    format!("ptrack: {label}")
 }
 
 /// Build an initial agent prompt for a ticket picked up automatically, keeping
@@ -799,13 +879,13 @@ pub fn auto_pickup_agent_prompt(
 ) -> String {
     let mut prompt = issue_agent_prompt(issue);
     if request_pr {
-        match pr_closing_reference(issue) {
-            Some(closing_ref) => {
+        match pr_reference(issue) {
+            Some(reference) => {
                 prompt.push_str(&format!(
                     "\n\nThis ticket was picked up automatically. Work on it until completion: \
                      implement the changes, verify them with the relevant tests and checks, \
                      leave your work cleanly committed, push your branch, and open a pull \
-                     request (include `Closes {closing_ref}` in the pull request description)."
+                     request (include `{reference}` in the pull request description)."
                 ));
             }
             None => {
@@ -840,7 +920,8 @@ pub fn auto_pickup_agent_prompt(
 /// For a GitHub issue that is `Closes #n` (when the issue is known to belong
 /// to `repo_origin_slug`) or `Closes owner/repo#n` (for cross-repo issues or
 /// when the repository's origin slug is unknown). For a Linear issue it is
-/// `Closes TEM-9`, which Linear's GitHub integration reads.
+/// `Closes TEM-9`, which Linear's GitHub integration reads. For a ptrack issue
+/// it is `ptrack: TEM-9`, which closes nothing (see [`pr_reference`]).
 pub fn prefill_pr_body(
     existing_body: &str,
     issue: &LinkedIssue,
@@ -853,6 +934,19 @@ pub fn prefill_pr_body(
                 return existing_body.to_owned();
             }
             format!("Closes {label}")
+        }
+        IssueSource::Ptrack => {
+            // Only an identifier goes in, whatever the kept link says.
+            let Some((identifier, _)) =
+                issue.identifier.as_deref().and_then(linear::parse_identifier)
+            else {
+                return existing_body.to_owned();
+            };
+            let line = ptrack_pr_line(&identifier);
+            if existing_body.lines().any(|own| own.trim().eq_ignore_ascii_case(&line)) {
+                return existing_body.to_owned();
+            }
+            line
         }
         IssueSource::Github => {
             let issue_slug = issue.repo_slug.as_deref().filter(|s| !s.is_empty());
@@ -1520,6 +1614,80 @@ mod tests {
         assert_eq!(old.identifier, None);
         assert_eq!(old.label(), "#4");
         assert!(!serde_json::to_string(&old).unwrap().contains("identifier"));
+    }
+
+    #[test]
+    fn an_identifier_is_in_the_tracker_asked_for_unless_it_names_one() {
+        let parsed = |text: &str, bare: IssueTracker| {
+            parse_any_issue_target(text, || bare).map(|r| (r.source, r.label(), r.workspace))
+        };
+        for (text, source, workspace) in [
+            ("linear:tem-9", IssueSource::Linear, None),
+            ("LINEAR: TEM-9", IssueSource::Linear, None),
+            ("https://linear.app/acme/issue/TEM-9/x", IssueSource::Linear, Some("acme")),
+            ("ptrack:TEM-9", IssueSource::Ptrack, None),
+            (
+                "http://localhost:7878/issue/TEM-9",
+                IssueSource::Ptrack,
+                Some("http://localhost:7878"),
+            ),
+            (
+                "ptrack:http://localhost:7878/issue/TEM-9",
+                IssueSource::Ptrack,
+                Some("http://localhost:7878"),
+            ),
+        ] {
+            for bare in IssueTracker::ALL {
+                assert_eq!(
+                    parsed(text, bare),
+                    Some((source, "TEM-9".into(), workspace.map(str::to_owned))),
+                    "{text:?}"
+                );
+            }
+        }
+        let alone = |bare| parsed(" tem-9 ", bare).unwrap().0;
+        assert_eq!(alone(IssueTracker::Linear), IssueSource::Linear);
+        assert_eq!(alone(IssueTracker::Ptrack), IssueSource::Ptrack);
+        // GitHub's forms ask nothing about trackers.
+        let github = |text: &str| parse_any_issue_target(text, || panic!("asked for {text:?}"));
+        assert_eq!(github("owner/repo#4"), Some(IssueRef::github(Some("owner/repo".into()), 4)));
+        assert_eq!(github("#4").unwrap().source, IssueSource::Github);
+        assert_eq!(github("https://github.com/o/r/issues/4").unwrap().number, 4);
+        for bad in ["ptrack:", "ptrack:4", "ptrack:owner/repo#4", "other:TEM-9", "nonsense"] {
+            assert_eq!(github(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_ptrack_issue_never_carries_a_closing_keyword() {
+        let issue = IssueDetail {
+            source: IssueSource::Ptrack,
+            url: "http://localhost:7878/issue/TEM-9".into(),
+            ..linear_detail()
+        };
+        let prompt = auto_pickup_agent_prompt(&issue, true, None, None);
+        assert!(
+            prompt.starts_with("Work on ptrack issue TEM-9 (http://localhost:7878/issue/TEM-9)."),
+            "{prompt}"
+        );
+        assert!(prompt.contains("(include `ptrack: TEM-9` in the pull"), "{prompt}");
+        assert!(!prompt.contains("Closes"), "{prompt}");
+
+        let linked = issue.to_linked();
+        assert_eq!(linked.ticket(), Some("TEM-9"));
+        assert_eq!(linked.workspace().as_deref(), Some("http://localhost:7878"));
+        assert_eq!(prefill_pr_body("", &linked, Some("owner/repo")), "ptrack: TEM-9");
+        assert_eq!(prefill_pr_body("Summary", &linked, None), "Summary\n\nptrack: TEM-9");
+        assert_eq!(prefill_pr_body("Ptrack: tem-9", &linked, None), "Ptrack: tem-9");
+        for identifier in [Some("TEM-9\nImported note".to_owned()), None] {
+            let damaged = LinkedIssue { identifier, ..linked.clone() };
+            assert_eq!(prefill_pr_body("Summary", &damaged, None), "Summary");
+        }
+
+        let kept = serde_json::to_string(&linked).unwrap();
+        assert!(kept.contains(r#""source":"ptrack""#), "{kept}");
+        assert_eq!(serde_json::from_str::<LinkedIssue>(&kept).unwrap(), linked);
+        assert_eq!(linear_detail().to_linked().workspace().as_deref(), Some("acme"));
     }
 
     #[test]

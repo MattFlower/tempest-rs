@@ -21,6 +21,7 @@ Branch followed: git main
 | 2026-12-04 | `5f8899d0` (no new commits) | Nothing to port. Session for SSH host port forwarding into browser panes and agent browser driving on SSH hosts, which is new in tempest3. |
 | 2026-12-10 | `5f8899d0..1038b1f5` | Nothing to port (README only). Session for Claude Cloud sessions as worktrees, which are new in tempest3. |
 | 2026-12-24 | `1038b1f5` (no new commits) | Nothing to port. Session for keeping agents' browser pages running while their panes are not drawn, which is new in tempest3. |
+| 2026-12-26 | `1038b1f5` (no new commits) | Nothing to port. Session for ptrack as an issue tracker beside Linear, which is new in tempest3: `ptrack:TEM-9` and ptrack addresses for `--from-issue`, `issueTracker` and `ptrack` in `repo-settings.json`, `ptrackAutoPickupInstructions` in `config.json`, `PTRACK_API_KEY` with `PTRACK_URL`. |
 
 ## Port map
 

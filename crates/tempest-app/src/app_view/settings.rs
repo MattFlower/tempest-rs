@@ -17,9 +17,9 @@ use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effecti
 use tempest_core::config::{
     AppConfig, AutoReviewRepoPolicy, ChangeReviewMode, DEFAULT_AUTO_REVIEW_COOLDOWN_MINUTES,
     DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_MAX_AUTO_REVIEWS,
-    DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS, MAX_PERF_THRESHOLD_MS,
-    McpToolConfig, NotificationsConfig, PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit,
-    WorktreeOrder,
+    DEFAULT_MAX_CONCURRENT_AUTO_REVIEWS, DEFAULT_SLOW_TASK_THRESHOLD_MS, IssueTracker,
+    MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig, PerformanceLoggingConfig,
+    PrDefaultsConfig, SessionsOnQuit, WorktreeOrder,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -386,7 +386,7 @@ impl AppView {
         if !self.settings_open {
             return;
         }
-        self.save_linear_instructions(cx);
+        self.save_pickup_instructions(cx);
         self.settings_open = false;
         let handle = self.window_handle;
         self.core.update(cx, |core, _| {
@@ -1842,6 +1842,8 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         diagnostics_page(view, app),
         super::phone::phone_page(view),
         super::linear::linear_page(view),
+        super::ptrack::ptrack_page(view)
+            .group(super::linear::auto_pickup_group(view, IssueTracker::Ptrack)),
         super::claude_cloud::claude_cloud_page(view),
         pr_auto_review_page(view, app),
     ];
@@ -2296,14 +2298,14 @@ fn render_repo_list_setting(
 }
 
 /// The last page, since only a build with the driver has it.
-pub(super) const COMPUTER_USE_PAGE: usize = 13;
+pub(super) const COMPUTER_USE_PAGE: usize = 14;
 
 /// Map `TEMPEST_SETTINGS_PAGE` (page name or 0-based index) to its page
 /// index in [`pages`], for smoke runs.
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 13).then_some(index);
+        return (index < COMPUTER_USE_PAGE).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -2317,8 +2319,9 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "diagnostics" => Some(8),
         "phone" => Some(9),
         "linear" => Some(10),
-        "claude-cloud" | "claude cloud" | "cloud" => Some(11),
-        "pr-auto-review" | "pr auto-review" | "auto-review" | "autoreview" => Some(12),
+        "ptrack" => Some(11),
+        "claude-cloud" | "claude cloud" | "cloud" => Some(12),
+        "pr-auto-review" | "pr auto-review" | "auto-review" | "autoreview" => Some(13),
         "computer-use" | "computer use" => Some(COMPUTER_USE_PAGE),
         _ => None,
     }

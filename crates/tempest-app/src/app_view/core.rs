@@ -552,16 +552,18 @@ pub(crate) struct AppCore {
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     pub(super) issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     pub(super) pr_checkouts: BTreeMap<String, tempest_core::worktree::PrCheckoutLink>,
-    /// Asks Linear about issues for New Worktree's From Linear; tests give
-    /// a stand-in.
-    pub(super) linear: tempest_linear::LinearIssueProvider,
+    /// Ask Linear and ptrack about issues for New Worktree's From Linear and
+    /// From ptrack; tests give stand-ins.
+    pub(super) trackers: tempest_linear::Providers,
     /// What Settings → Linear shows.
     pub(super) linear_settings: super::linear::LinearSettings,
+    /// What Settings → ptrack shows.
+    pub(super) ptrack_settings: super::ptrack::PtrackSettings,
     /// Client for Claude Code Cloud & Anthropic Managed Agents sessions.
     pub(super) cloud_client: tempest_claude_cloud::CloudClient,
     /// What Settings → Claude Cloud shows.
     pub(super) claude_cloud_settings: super::claude_cloud::ClaudeCloudSettings,
-    /// Automatic Linear ticket pickup loop state and cached teams/workflow states.
+    /// Automatic ticket pickup loop state and cached teams/workflow states.
     pub(super) linear_auto: super::linear_auto::LinearAutoState,
     /// Where Linear sends the browser back to; tests use 0 (any free port).
     pub(super) linear_redirect_port: u16,
@@ -836,21 +838,28 @@ impl AppCore {
             crate::editor_view::WorktreeGuardRegistry::new(paths.clone()),
         ));
 
-        // Tests never read the real Keychain, reach Linear, or run Claude.
+        // Tests never read the real Keychain, reach a tracker, or run Claude.
         #[cfg(not(test))]
-        let linear = tempest_linear::LinearIssueProvider::new(
-            tempest_linear::LinearClient::from_paths(&paths),
-        );
+        let trackers = tempest_linear::providers_from_paths(&paths);
         #[cfg(test)]
-        let linear = tempest_linear::LinearIssueProvider::new(
-            tempest_linear::LinearClient::with_claude_runner(
-                tempest_linear::Auth::new(
-                    Arc::new(tempest_linear::credentials::MemoryStore::default()),
+        let trackers = {
+            let unconnected = |auth| {
+                tempest_linear::LinearIssueProvider::new(
+                    tempest_linear::LinearClient::with_claude_runner(
+                        auth,
+                        Arc::new(tempest_linear::claude::DisabledClaudeRunner),
+                    ),
+                )
+            };
+            let store = || Arc::new(tempest_linear::credentials::MemoryStore::default());
+            tempest_linear::Providers {
+                linear: unconnected(tempest_linear::Auth::new(
+                    store(),
                     tempest_linear::Endpoints::at("http://127.0.0.1:9"),
-                ),
-                Arc::new(tempest_linear::claude::DisabledClaudeRunner),
-            ),
-        );
+                )),
+                ptrack: unconnected(tempest_linear::Auth::ptrack(store())),
+            }
+        };
 
         Self {
             manager: None,
@@ -964,8 +973,9 @@ impl AppCore {
             repo_settings: HashMap::new(),
             issue_links: BTreeMap::new(),
             pr_checkouts: BTreeMap::new(),
-            linear,
+            trackers,
             linear_settings: Default::default(),
+            ptrack_settings: Default::default(),
             cloud_client: tempest_claude_cloud::CloudClient::system(),
             claude_cloud_settings: Default::default(),
             linear_auto: Default::default(),

@@ -1564,7 +1564,7 @@ exit 1
         });
     let auth = tempest_linear::Auth::new(std::sync::Arc::new(store), linear.endpoints.clone());
     let mut ctrl = scratch.control(None);
-    ctrl.set_linear_provider(tempest_linear::LinearIssueProvider::new(
+    ctrl.set_issue_provider(tempest_linear::LinearIssueProvider::new(
         tempest_linear::LinearClient::new(auth),
     ));
     let linear_created = ctrl
@@ -1582,6 +1582,56 @@ exit 1
     assert_eq!(linked.label(), "TEM-9");
     assert_eq!(linked.source, tempest_core::issue::IssueSource::Linear);
     assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("In Progress"));
+
+    // 3b. ptrack has a TEM-9 of its own. Named, or alone once the repository
+    //     chose ptrack, that is the one, and only it moves.
+    let ptrack = tempest_linear::fake::FakeLinear::start_ptrack();
+    ptrack.accept_ptrack_key("ptk_test", &["read", "issues:create"]);
+    ptrack.add_issue(tempest_linear::fake::ptrack_issue_json(
+        "TEM-9",
+        "Another issue",
+        "From ptrack.",
+        "matt/tem-9-another",
+    ));
+    ptrack.add_issue(tempest_linear::fake::ptrack_issue_json("TEM-10", "One more", "", ""));
+    let client = tempest_linear::LinearClient::new(tempest_linear::Auth::ptrack(
+        std::sync::Arc::new(tempest_linear::credentials::MemoryStore::default()),
+    ));
+    client.connect_ptrack(&ptrack.address(), "ptk_test").unwrap();
+    ctrl.set_issue_provider(tempest_linear::LinearIssueProvider::new(client));
+    linear.set_issue_state("TEM-9", "Todo");
+    let ptrack_created = ctrl
+        .create_worktree(tempest_control::types::CreateWorktreeParams {
+            from_issue: Some("ptrack:TEM-9".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ptrack_created.worktree.name, "tem-9-another-issue");
+    let linked = ptrack_created.issue.as_ref().expect("ptrack issue linked");
+    assert_eq!(linked.source, tempest_core::issue::IssueSource::Ptrack);
+    assert_eq!(linked.url, format!("{}/issue/TEM-9", ptrack.address()));
+    assert_eq!(ptrack.issue_state("TEM-9").as_deref(), Some("In Progress"));
+    assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("Todo"));
+
+    let repo_path = ctrl.manager().repos()[0].path.clone();
+    let mut settings = ctrl.manager().repo_settings(&repo_path);
+    settings.issue_tracker = Some(tempest_core::config::IssueTracker::Ptrack);
+    settings.ptrack = Some(tempest_core::config::LinearRepoConfig {
+        in_progress_status: Some("In Review".into()),
+        ..Default::default()
+    });
+    ctrl.manager().save_repo_settings(&repo_path, &settings).unwrap();
+    let alone = ctrl
+        .create_worktree(tempest_control::types::CreateWorktreeParams {
+            from_issue: Some("tem-10".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(alone.issue.unwrap().source, tempest_core::issue::IssueSource::Ptrack);
+    assert_eq!(ptrack.issue_state("TEM-10").as_deref(), Some("In Review"));
+    settings.issue_tracker = None;
+    settings.ptrack = None;
+    ctrl.manager().save_repo_settings(&repo_path, &settings).unwrap();
 
     // 4. Create from Linear issue TEM-39 through Claude JSON mode (no API key
     //    or OAuth token): fetches the issue and moves it to In Progress via Claude.
@@ -1656,7 +1706,7 @@ exit 1
         std::sync::Arc::new(claude_store),
         tempest_linear::Endpoints::at("http://127.0.0.1:9"),
     );
-    ctrl.set_linear_provider(tempest_linear::LinearIssueProvider::new(
+    ctrl.set_issue_provider(tempest_linear::LinearIssueProvider::new(
         tempest_linear::LinearClient::with_claude_runner(claude_auth, claude_runner),
     ));
     let claude_created = ctrl

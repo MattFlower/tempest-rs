@@ -805,6 +805,7 @@ impl SessionPanel {
         let open_label = match issue.source {
             tempest_core::issue::IssueSource::Github => "Open on GitHub",
             tempest_core::issue::IssueSource::Linear => "Open in Linear",
+            tempest_core::issue::IssueSource::Ptrack => "Open in ptrack",
         };
         let more =
             Button::new("issue-menu").ghost().xsmall().icon(IconName::Ellipsis).dropdown_menu(
@@ -832,10 +833,10 @@ impl SessionPanel {
 
         let subtitle = match &issue.repo_slug {
             Some(slug) if !slug.is_empty() => format!("{slug}#{} · issue", issue.number),
-            _ if issue.source == tempest_core::issue::IssueSource::Linear => {
-                format!("{} · Linear issue", issue.label())
-            }
-            _ => format!("#{} · issue", issue.number),
+            _ => match issue.source.tracker() {
+                Some(tracker) => format!("{} · {tracker} issue", issue.label()),
+                None => format!("#{} · issue", issue.number),
+            },
         };
         let open_url = issue.url.clone();
         div()

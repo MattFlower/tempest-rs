@@ -46,6 +46,7 @@ mod pr_auto_review;
 mod pr_monitor;
 mod pr_triage;
 mod pr_watch;
+mod ptrack;
 mod run;
 mod scheduled_work;
 mod session_manager;
@@ -79,7 +80,9 @@ use gpui_kit::{
     size,
 };
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome};
-use tempest_core::config::{PathResolver, Paths, WorktreeOrder};
+use tempest_core::config::{
+    IssueTracker, PathResolver, Paths, PerTracker, RepoSettings, WorktreeOrder,
+};
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState};
@@ -605,8 +608,12 @@ pub struct AppView {
     linear_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Optional custom Claude MCP server name (Settings → Linear).
     linear_claude_server_input: Option<Entity<gpui_kit::component::input::InputState>>,
-    /// Global additional instructions for automatic Linear ticket pickup (Settings → Linear).
-    linear_instructions_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    /// Global additional instructions for automatic ticket pickup (Settings →
+    /// Linear, Settings → ptrack).
+    pickup_instructions_inputs:
+        PerTracker<Option<Entity<gpui_kit::component::input::TextareaState>>>,
+    /// Where a ptrack server and its API key are typed (Settings → ptrack).
+    ptrack_inputs: Option<ptrack::PtrackInputs>,
     /// Where an Anthropic Managed Agents API key is pasted (Settings → Claude Cloud).
     claude_cloud_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Where each agent's extra arguments are typed.
@@ -854,7 +861,8 @@ impl AppView {
             env_inputs: None,
             linear_key_input: None,
             linear_claude_server_input: None,
-            linear_instructions_input: None,
+            pickup_instructions_inputs: PerTracker::default(),
+            ptrack_inputs: None,
             claude_cloud_key_input: None,
             argument_inputs: None,
             pr_auto_review_inputs: None,
@@ -2227,30 +2235,21 @@ impl AppView {
                         self.linear_key_input = Some(linear::key_input(window, cx));
                         self.linear_claude_server_input =
                             Some(linear::claude_server_input(window, cx));
-                        self.linear_instructions_input =
-                            Some(linear::instructions_input(&config, window, cx));
+                        for tracker in IssueTracker::ALL {
+                            self.pickup_instructions_inputs[tracker] =
+                                Some(linear::instructions_input(tracker, &config, window, cx));
+                        }
+                        self.ptrack_inputs = Some(ptrack::PtrackInputs::new(window, cx));
                         self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
                         self.pr_auto_review_inputs =
                             Some(settings::new_pr_auto_review_inputs(window, cx));
-                    } else if let Some(input) = self.linear_instructions_input.clone() {
-                        let expected = self
-                            .core
-                            .read(cx)
-                            .config
-                            .linear_auto_pickup_instructions
-                            .as_deref()
-                            .and_then(tempest_core::issue::sanitize_instructions)
-                            .unwrap_or_default();
-                        let current =
-                            tempest_core::issue::sanitize_instructions(&input.read(cx).value())
-                                .unwrap_or_default();
-                        if current != expected {
-                            input.update(cx, |input, cx| input.set_value(expected, window, cx));
-                        }
+                    } else {
+                        self.show_pickup_instructions(window, cx);
                     }
                     // Each time Settings opens: the sign-in may have changed
                     // (the command line, a Keychain unlocked since).
                     self.load_linear_connection_for_settings(window, cx);
+                    self.load_ptrack_connection(window, cx);
                     self.core.update(cx, |core, cx| {
                         core.load_claude_cloud_status(cx);
                     });
@@ -5122,7 +5121,7 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Toggle automatic Linear ticket pickup for `repo`, or explain how to set
+    /// Toggle automatic ticket pickup for `repo`, or explain how to set
     /// it up when it has not been configured yet.
     pub(super) fn toggle_repo_linear_auto_pickup(
         &mut self,
@@ -5139,7 +5138,7 @@ impl AppView {
                     core.set_repo_linear_auto_pickup(repo.path.clone(), true, cx)
                 });
                 if let Err(error) = result {
-                    self.open_repo_settings_linear(repo, window, cx);
+                    self.open_repo_settings_tracker(repo, window, cx);
                     self.fail_dialog(error, cx);
                 }
             }
@@ -5246,25 +5245,25 @@ impl AppView {
                 worktrees.len() + self.core.read(cx).cloud_worktrees.of_repo(&repo.path).count();
             let (linear_auto_badge, linear_toggle) = {
                 let core = self.core.read(cx);
-                let badge = core
-                    .repo_settings
-                    .get(&repo.path)
-                    .and_then(|s| s.linear.as_ref())
-                    .filter(|c| c.is_auto_pickup_enabled())
-                    .map(|cfg| {
-                        let active = core.active_linear_identifiers(&repo.id).len();
-                        let max = cfg.effective_max_concurrent();
-                        let has_err = core
-                            .linear_auto
-                            .status
-                            .get(&repo.path)
-                            .and_then(|s| s.last_error.as_ref())
-                            .is_some();
-                        let paused = core.linear_auto.paused;
-                        (active, max, has_err, paused)
-                    });
-                let toggle =
-                    linear_auto_toggle_presentation(core.linear_auto_toggle_state(&repo.path));
+                let badge =
+                    core.repo_settings.get(&repo.path).and_then(RepoSettings::auto_pickup).map(
+                        |(tracker, cfg)| {
+                            let active = core.active_ticket_identifiers(&repo.id).len();
+                            let max = cfg.effective_max_concurrent();
+                            let has_err = core
+                                .linear_auto
+                                .status
+                                .get(&repo.path)
+                                .and_then(|s| s.last_error.as_ref())
+                                .is_some();
+                            let paused = core.linear_auto.paused[tracker];
+                            (active, max, has_err, paused)
+                        },
+                    );
+                let toggle = linear_auto_toggle_presentation(
+                    core.repo_tracker(&repo.path),
+                    core.linear_auto_toggle_state(&repo.path),
+                );
                 (badge, toggle)
             };
             let group = SharedString::from(format!("repo-row-{}", repo.id));
@@ -5363,14 +5362,16 @@ impl AppView {
                                     .group_hover(group.clone(), |style| style.visible())
                             })
                             .hover(move |style| style.bg(theme::surface1()).text_color(hover_color))
-                            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.context_menu = None;
                                     this.repo_menu = None;
-                                    this.open_repo_settings_linear(
+                                    this.open_repo_settings_tracker(
                                         repo_for_right_click.clone(),
                                         window,
                                         cx,
@@ -7338,18 +7339,20 @@ impl Render for AppView {
     }
 }
 
-/// Visual presentation for a repository's sidebar Linear auto-pickup toggle.
-#[derive(Clone, Copy, Debug)]
+/// Visual presentation for a repository's sidebar auto-pickup toggle.
+#[derive(Clone, Debug)]
 struct LinearAutoTogglePresentation {
     icon: IconName,
     color: gpui_kit::Hsla,
     hover_color: gpui_kit::Hsla,
-    tooltip: &'static str,
+    tooltip: SharedString,
     always_visible: bool,
 }
 
-/// Icon, colour, tooltip, and visibility for a repository's Linear auto-pickup toggle.
+/// Icon, colour, tooltip, and visibility for a repository's auto-pickup
+/// toggle, which is for the tracker the repository has chosen.
 fn linear_auto_toggle_presentation(
+    tracker: IssueTracker,
     state: linear_auto::LinearAutoToggleState,
 ) -> LinearAutoTogglePresentation {
     match state {
@@ -7358,7 +7361,7 @@ fn linear_auto_toggle_presentation(
                 icon: IconName::Zap,
                 color: theme::overlay(),
                 hover_color: theme::text(),
-                tooltip: "Automatic Linear ticket pickup paused globally — click to disable for this repository (right-click for settings)",
+                tooltip: format!("Automatic {tracker} ticket pickup paused globally — click to disable for this repository (right-click for settings)").into(),
                 always_visible: true,
             }
         }
@@ -7367,7 +7370,7 @@ fn linear_auto_toggle_presentation(
                 icon: IconName::Zap,
                 color: theme::red(),
                 hover_color: theme::red(),
-                tooltip: "Automatic Linear ticket pickup enabled (error) — click to disable (right-click for settings)",
+                tooltip: format!("Automatic {tracker} ticket pickup enabled (error) — click to disable (right-click for settings)").into(),
                 always_visible: true,
             }
         }
@@ -7378,21 +7381,21 @@ fn linear_auto_toggle_presentation(
             icon: IconName::Zap,
             color: theme::blue(),
             hover_color: theme::blue(),
-            tooltip: "Automatic Linear ticket pickup enabled — click to disable (right-click for settings)",
+            tooltip: format!("Automatic {tracker} ticket pickup enabled — click to disable (right-click for settings)").into(),
             always_visible: true,
         },
         linear_auto::LinearAutoToggleState::Disabled => LinearAutoTogglePresentation {
             icon: IconName::ZapOff,
             color: theme::overlay(),
             hover_color: theme::text(),
-            tooltip: "Automatic Linear ticket pickup disabled — click to enable (right-click for settings)",
+            tooltip: format!("Automatic {tracker} ticket pickup disabled — click to enable (right-click for settings)").into(),
             always_visible: true,
         },
         linear_auto::LinearAutoToggleState::Unconfigured => LinearAutoTogglePresentation {
             icon: IconName::ZapOff,
             color: theme::overlay(),
             hover_color: theme::text(),
-            tooltip: "Automatic Linear ticket pickup not configured — click to set up",
+            tooltip: "Automatic ticket pickup not configured — click to set up".into(),
             always_visible: false,
         },
     }
@@ -7625,40 +7628,45 @@ mod tests {
     fn linear_auto_toggle_presentation_matches_all_states() {
         use linear_auto::LinearAutoToggleState;
 
-        let enabled = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
-            globally_paused: false,
-            has_error: false,
-        });
+        let enabled = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Enabled { globally_paused: false, has_error: false },
+        );
         assert_eq!(enabled.icon.path().as_ref(), "icons/zap.svg");
         assert_eq!(enabled.color, theme::blue());
         assert!(enabled.always_visible);
+        assert!(enabled.tooltip.contains("Automatic ptrack ticket pickup enabled"));
         assert!(enabled.tooltip.contains("click to disable"));
 
-        let errored = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
-            globally_paused: false,
-            has_error: true,
-        });
+        let errored = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Enabled { globally_paused: false, has_error: true },
+        );
         assert_eq!(errored.icon.path().as_ref(), "icons/zap.svg");
         assert_eq!(errored.color, theme::red());
         assert!(errored.always_visible);
         assert!(errored.tooltip.contains("error"));
 
-        let paused = linear_auto_toggle_presentation(LinearAutoToggleState::Enabled {
-            globally_paused: true,
-            has_error: false,
-        });
+        let paused = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Enabled { globally_paused: true, has_error: false },
+        );
         assert_eq!(paused.icon.path().as_ref(), "icons/zap.svg");
         assert_eq!(paused.color, theme::overlay());
         assert!(paused.always_visible);
         assert!(paused.tooltip.contains("paused globally"));
 
-        let disabled = linear_auto_toggle_presentation(LinearAutoToggleState::Disabled);
+        let disabled =
+            linear_auto_toggle_presentation(IssueTracker::Ptrack, LinearAutoToggleState::Disabled);
         assert_eq!(disabled.icon.path().as_ref(), "icons/zap-off.svg");
         assert_eq!(disabled.color, theme::overlay());
         assert!(disabled.always_visible);
         assert!(disabled.tooltip.contains("click to enable"));
 
-        let unconfigured = linear_auto_toggle_presentation(LinearAutoToggleState::Unconfigured);
+        let unconfigured = linear_auto_toggle_presentation(
+            IssueTracker::Ptrack,
+            LinearAutoToggleState::Unconfigured,
+        );
         assert_eq!(unconfigured.icon.path().as_ref(), "icons/zap-off.svg");
         assert_eq!(unconfigured.color, theme::overlay());
         assert!(!unconfigured.always_visible);

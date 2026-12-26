@@ -11,7 +11,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::{Paths, home_dir, read_json, to_pretty_json, write_atomic};
+use super::{IssueTracker, Paths, home_dir, read_json, to_pretty_json, write_atomic};
 use crate::types::PaneTabKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -405,6 +405,25 @@ impl ResolvedPerformanceLoggingConfig {
 }
 
 impl AppConfig {
+    /// Instructions for every ticket picked up from `tracker`, in any repository.
+    pub fn auto_pickup_instructions(&self, tracker: IssueTracker) -> Option<&str> {
+        match tracker {
+            IssueTracker::Linear => self.linear_auto_pickup_instructions.as_deref(),
+            IssueTracker::Ptrack => self.ptrack_auto_pickup_instructions.as_deref(),
+        }
+    }
+
+    pub fn set_auto_pickup_instructions(
+        &mut self,
+        tracker: IssueTracker,
+        instructions: Option<String>,
+    ) {
+        match tracker {
+            IssueTracker::Linear => self.linear_auto_pickup_instructions = instructions,
+            IssueTracker::Ptrack => self.ptrack_auto_pickup_instructions = instructions,
+        }
+    }
+
     /// Toggle `performanceLogging.enabled`, writing the same block shape as tempest2.
     pub fn set_performance_logging_enabled(&mut self, enabled: bool) {
         let resolved = PerformanceLoggingConfig::resolve(self.performance_logging.as_ref());
@@ -900,7 +919,7 @@ pub struct AppConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_auto_review: Option<PrAutoReviewConfig>,
     /// Global cap on concurrently active (not idle) agents when starting a
-    /// multi-agent fan-out run or picking up a Linear ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
+    /// multi-agent fan-out run or picking up a ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_agents: Option<usize>,
     /// Turn off copying gitignored files matched by `.worktreeinclude` into
@@ -931,6 +950,9 @@ pub struct AppConfig {
     /// automatically picked-up Linear tickets across all repositories.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linear_auto_pickup_instructions: Option<String>,
+    /// The same for tickets picked up from ptrack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ptrack_auto_pickup_instructions: Option<String>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -992,6 +1014,7 @@ impl Default for AppConfig {
             change_review_second_opinion: None,
             placement: None,
             linear_auto_pickup_instructions: None,
+            ptrack_auto_pickup_instructions: None,
             unknown: Map::new(),
         }
     }
@@ -1063,6 +1086,7 @@ const KNOWN_KEYS: &[&str] = &[
     "changeReviewSecondOpinion",
     "placement",
     "linearAutoPickupInstructions",
+    "ptrackAutoPickupInstructions",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -1376,6 +1400,9 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
     config.linear_auto_pickup_instructions = string(raw, "linearAutoPickupInstructions")
+        .as_deref()
+        .and_then(crate::issue::sanitize_instructions);
+    config.ptrack_auto_pickup_instructions = string(raw, "ptrackAutoPickupInstructions")
         .as_deref()
         .and_then(crate::issue::sanitize_instructions);
 
@@ -2040,6 +2067,18 @@ mod tests {
         );
         assert_eq!(
             AppConfig::load(&paths).linear_auto_pickup_instructions.as_deref(),
+            Some("Run tempest review before committing.")
+        );
+
+        // ptrack's are its own.
+        let mut config = AppConfig::load(&paths);
+        assert_eq!(config.auto_pickup_instructions(IssueTracker::Ptrack), None);
+        config.set_auto_pickup_instructions(IssueTracker::Ptrack, Some("Use my server.".into()));
+        config.save(&paths).unwrap();
+        let config = AppConfig::load(&paths);
+        assert_eq!(config.auto_pickup_instructions(IssueTracker::Ptrack), Some("Use my server."));
+        assert_eq!(
+            config.auto_pickup_instructions(IssueTracker::Linear),
             Some("Run tempest review before committing.")
         );
     }

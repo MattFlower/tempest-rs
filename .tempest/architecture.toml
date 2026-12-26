@@ -57,6 +57,7 @@ paths = [
     "crates/tempest-app/src/app_view/pr.rs",
     "crates/tempest-app/src/app_view/pr_triage.rs",
     "crates/tempest-app/src/app_view/pr_watch.rs",
+    "crates/tempest-app/src/app_view/ptrack.rs",
     "crates/tempest-app/src/app_view/run.rs",
     "crates/tempest-app/src/app_view/scheduled_work.rs",
     "crates/tempest-app/src/app_view/session_manager.rs",
@@ -150,6 +151,8 @@ entrypoints = [
     "crates/tempest-cli/src/main.rs",
     "crates/tempest-control/src/lib.rs",
     "crates/tempest-core/src/browser/mod.rs",
+    "crates/tempest-linear/src/fake.rs",
+    "crates/tempest-linear/src/lib.rs",
 ]
 allow_deps = [
     "pr-review",

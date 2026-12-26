@@ -1,9 +1,10 @@
-//! HTTPS to Linear, and where its endpoints are.
+//! HTTP(S) to Linear or ptrack, and where Linear's endpoints are.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
+use tempest_core::config::IssueTracker;
 
 use crate::{Error, Result};
 
@@ -50,7 +51,7 @@ impl Endpoints {
 
 /// One shared client: rustls with ring, trusting what macOS trusts, and
 /// answering every status rather than turning 4xx into an error, since
-/// Linear explains itself in the body.
+/// they explain themselves in the body.
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -84,29 +85,35 @@ impl Reply {
 }
 
 fn read(
+    tracker: IssueTracker,
     result: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Reply> {
-    let mut response = result.map_err(|error| Error::Network(error.to_string()))?;
+    let mut response = result.map_err(|error| Error::Network(tracker, error.to_string()))?;
     let status = response.status().as_u16();
     let body = response
         .body_mut()
         .with_config()
         .limit(16 * 1024 * 1024)
         .read_to_string()
-        .map_err(|error| Error::Network(error.to_string()))?;
+        .map_err(|error| Error::Network(tracker, error.to_string()))?;
     Ok(Reply { status, body })
 }
 
 /// POST a JSON body, with an `Authorization` header if given.
-pub(crate) fn post_json(url: &str, authorization: Option<&str>, body: &Value) -> Result<Reply> {
+pub(crate) fn post_json(
+    tracker: IssueTracker,
+    url: &str,
+    authorization: Option<&str>,
+    body: &Value,
+) -> Result<Reply> {
     let mut request = agent().post(url);
     if let Some(authorization) = authorization {
         request = request.header("Authorization", authorization);
     }
-    read(request.send_json(body))
+    read(tracker, request.send_json(body))
 }
 
-/// POST a form (`application/x-www-form-urlencoded`).
+/// POST a form (`application/x-www-form-urlencoded`) to Linear.
 pub(crate) fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<Reply> {
-    read(agent().post(url).send_form(fields.iter().copied()))
+    read(IssueTracker::Linear, agent().post(url).send_form(fields.iter().copied()))
 }

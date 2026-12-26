@@ -1,0 +1,378 @@
+//! Connecting to a ptrack server and working with its issues, against the
+//! stand-in, including beside a Linear with the same identifiers.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tempest_core::config::{IssueTracker, LinearRepoConfig, PerTracker, RepoSettings};
+use tempest_core::issue::{IssueProvider, IssueSource, parse_any_issue_target};
+use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
+use tempest_linear::fake::{FakeLinear, comment_json, issue_json, ptrack_issue_json};
+use tempest_linear::provider::{default_tracker, tracker_of};
+use tempest_linear::{
+    Auth, ClaimOutcome, Connection, Credentials, Error, LinearClient, LinearIssueProvider,
+    StateTransition,
+};
+
+const FULL: &[&str] = &["read", "issues:create"];
+
+fn unconnected() -> LinearClient {
+    LinearClient::new(Auth::ptrack(Arc::new(MemoryStore::default())))
+}
+
+fn connected(fake: &FakeLinear) -> LinearClient {
+    fake.accept_ptrack_key("ptk_test", FULL);
+    let client = unconnected();
+    client.connect_ptrack(&fake.address(), "ptk_test").unwrap();
+    client
+}
+
+fn linear_with_key(fake: &FakeLinear) -> LinearClient {
+    fake.accept_api_key("lin_api_test");
+    LinearClient::new(Auth::new(
+        Arc::new(MemoryStore::with(Saved {
+            credentials: Credentials::ApiKey { key: "lin_api_test".into() },
+            account: None,
+        })),
+        fake.endpoints.clone(),
+    ))
+}
+
+#[test]
+fn connecting_checks_the_address_the_key_and_what_it_may_do() {
+    let fake = FakeLinear::start_ptrack();
+    fake.accept_ptrack_key("ptk_full", FULL);
+    fake.accept_ptrack_key("ptk_readonly", &["read"]);
+    fake.accept_ptrack_key("ptk_noread", &["issues:create"]);
+    fake.accept_ptrack_key("found", FULL);
+    fake.add_issue(ptrack_issue_json("TEM-9", "New session", "", ""));
+
+    let client = unconnected();
+    assert_eq!(
+        client.issue("TEM-9").unwrap_err().to_string(),
+        "Tempest is not connected to ptrack. Connect it in Settings → ptrack."
+    );
+
+    // Nothing is kept until everything checks out.
+    for (address, key, why) in [
+        ("tracker.example.com", "ptk_full", "starting with http:// or https://"),
+        (fake.address().as_str(), "ptk_wrong", "did not accept that key"),
+        (fake.address().as_str(), "ptk_noread", "\"Read\" and \"Create and update issues\""),
+        ("http://127.0.0.1:9", "ptk_full", "Could not reach ptrack"),
+    ] {
+        let error = client.connect_ptrack(address, key).unwrap_err().to_string();
+        assert!(error.contains(why), "{address} {key}: {error}");
+        assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
+    }
+
+    // A failure that says nothing about the key is not taken for permission,
+    // and a server that repeats the key does not get it shown.
+    fake.set_update_error(Some("Database unavailable for ptk_full"));
+    let error = client.connect_ptrack(&fake.address(), "ptk_full").unwrap_err().to_string();
+    assert_eq!(error, "ptrack: Database unavailable for [REDACTED]");
+    assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
+    fake.set_update_error(None);
+    // Which must not hide what the message says, whatever the key.
+    client.connect_ptrack(&fake.address(), "found").unwrap();
+    assert!(client.auth().has_write_scope().unwrap());
+
+    // The server is named by its address, which may be pasted from a page of it.
+    let pasted = format!("{}/issue/TEM-9", fake.address());
+    let Connection::ApiKey(Some(account)) = client.connect_ptrack(&pasted, " ptk_full \n").unwrap()
+    else {
+        panic!("expected an account");
+    };
+    assert_eq!((account.name.as_str(), account.organization), ("Matt", fake.address()));
+    assert_eq!(client.auth().server_address().unwrap(), Some(fake.address()));
+    assert!(client.auth().has_write_scope().unwrap());
+
+    // A key that cannot change issues connects, and is known to be read-only.
+    client.connect_ptrack(&fake.address(), "ptk_readonly").unwrap();
+    assert!(!client.auth().has_write_scope().unwrap());
+    let error = client.update_issue_state_by_name("TEM-9", "Done").unwrap_err().to_string();
+    assert!(error.contains("\"Create and update issues\""), "{error}");
+    assert!(!error.contains("Linear"), "{error}");
+    assert_eq!(fake.issue_state("TEM-9").as_deref(), Some("Todo"));
+
+    client.auth().disconnect().unwrap();
+    assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
+    assert_eq!(client.auth().server_address().unwrap(), None);
+}
+
+#[test]
+fn issues_are_listed_fetched_claimed_and_moved() {
+    let fake = FakeLinear::start_ptrack();
+    fake.add_issue(ptrack_issue_json("TEM-9", "New session", "Do it.", "matt/tem-9-new-session"));
+    fake.add_comment(
+        "TEM-9",
+        comment_json("c1", "Ada", "Mind the gap.", "2026-12-06T10:00:00.000Z"),
+    );
+    let client = connected(&fake);
+    let url = format!("{}/issue/TEM-9", fake.address());
+
+    // Addresses are the connected server's own, not what it guessed.
+    let provider = LinearIssueProvider::new(client.clone());
+    let listed = provider.list_open_issues(Path::new("/")).unwrap();
+    assert_eq!((listed[0].source, &listed[0].url), (IssueSource::Ptrack, &url));
+    let reference = parse_any_issue_target(&url, || IssueTracker::Linear).unwrap();
+    let detail = provider.fetch_issue(Path::new("/"), &reference).unwrap();
+    assert_eq!((detail.source, &detail.url), (IssueSource::Ptrack, &url));
+    assert_eq!(detail.branch_name.as_deref(), Some("matt/tem-9-new-session"));
+    assert_eq!(detail.comments[0].body, "Mind the gap.");
+    let prompt = tempest_core::issue::issue_agent_prompt(&detail);
+    assert!(prompt.starts_with(&format!("Work on ptrack issue TEM-9 ({url}).")), "{prompt}");
+    assert!(prompt.contains("ptrack's tools") && !prompt.contains("Linear"), "{prompt}");
+
+    let missing = parse_any_issue_target("ptrack:TEM-99", || IssueTracker::Linear).unwrap();
+    assert_eq!(
+        provider.fetch_issue(Path::new("/"), &missing).unwrap_err(),
+        "No ptrack issue TEM-99 found."
+    );
+
+    let config = LinearRepoConfig { team_key: Some("TEM".into()), ..Default::default() };
+    assert_eq!(client.find_available_issues(&config).unwrap().len(), 1);
+    let claimed = client
+        .claim_issue_for_worktree(
+            "TEM-9",
+            "Todo",
+            Some("in progress"),
+            "this-mac",
+            "claim-1",
+            Duration::ZERO,
+        )
+        .unwrap();
+    let ClaimOutcome::Claimed { issue, claim_attachment_id: Some(_), .. } = claimed else {
+        panic!("expected a claim: {claimed:?}");
+    };
+    assert_eq!(issue.summary.url, url);
+    assert_eq!(fake.issue_state("TEM-9").as_deref(), Some("In Progress"));
+    assert_eq!(fake.attachment_claim_id("TEM-9").as_deref(), Some("claim-1"));
+
+    // Archived: only if the worktree's issue is on the connected server.
+    let elsewhere = client
+        .update_issue_state_to_done("TEM-9", Some("https://other.example"), "Done")
+        .unwrap_err()
+        .to_string();
+    assert!(elsewhere.contains("ptrack server \"https://other.example\""), "{elsewhere}");
+    let done = client.update_issue_state_to_done("TEM-9", Some(&fake.address()), "Done").unwrap();
+    assert!(matches!(done.transition, StateTransition::Moved { .. }));
+    assert_eq!(fake.issue_state("TEM-9").as_deref(), Some("Done"));
+    assert_eq!(fake.attachment_claim_id("TEM-9"), None);
+
+    let missing = client.update_issue_state_by_name("TEM-9", "Shipped").unwrap_err();
+    assert!(missing.to_string().starts_with("ptrack team TEM has no status named"), "{missing}");
+}
+
+#[test]
+fn a_link_to_another_server_is_not_asked_about() {
+    let fake = FakeLinear::start_ptrack();
+    fake.add_issue(ptrack_issue_json("TEM-9", "New session", "", ""));
+    let other = FakeLinear::start_ptrack();
+    other.add_issue(ptrack_issue_json("TEM-9", "Another issue", "", ""));
+    let provider = LinearIssueProvider::new(connected(&fake));
+    let link = |server: &FakeLinear| {
+        parse_any_issue_target(&format!("{}/issue/TEM-9", server.address()), || {
+            IssueTracker::Linear
+        })
+        .unwrap()
+    };
+    let error = provider.fetch_issue(Path::new("/"), &link(&other)).unwrap_err();
+    assert!(error.contains(&other.address()) && error.contains(&fake.address()), "{error}");
+    assert!(other.requests().is_empty(), "the key stays with its own server");
+
+    let nowhere = LinearIssueProvider::new(unconnected());
+    let error = nowhere.fetch_issue(Path::new("/"), &link(&fake)).unwrap_err();
+    assert!(error.contains("connect it in Settings → ptrack"), "{error}");
+}
+
+#[test]
+fn the_same_identifier_is_another_issue_in_each_tracker() {
+    let linear = FakeLinear::start();
+    linear.add_issue(issue_json("TEM-9", "In Linear", "", ""));
+    let ptrack = FakeLinear::start_ptrack();
+    ptrack.add_issue(ptrack_issue_json("TEM-9", "In ptrack", "", ""));
+    let providers = PerTracker {
+        linear: LinearIssueProvider::new(linear_with_key(&linear)),
+        ptrack: LinearIssueProvider::new(connected(&ptrack)),
+    };
+    let title = |text: &str, settings: &RepoSettings| {
+        let reference = parse_any_issue_target(text, || tracker_of(&providers, settings)).unwrap();
+        let provider = &providers[reference.source.tracker().unwrap()];
+        provider.fetch_issue(Path::new("/"), &reference).unwrap().title
+    };
+    let unset = RepoSettings::default();
+    let chosen = |tracker| RepoSettings { issue_tracker: Some(tracker), ..Default::default() };
+
+    // Alone it is the repository's tracker's; named, it is what it says.
+    assert_eq!(title("tem-9", &unset), "In Linear");
+    assert_eq!(title("tem-9", &chosen(IssueTracker::Linear)), "In Linear");
+    assert_eq!(title("tem-9", &chosen(IssueTracker::Ptrack)), "In ptrack");
+    assert_eq!(title("ptrack:TEM-9", &unset), "In ptrack");
+    assert_eq!(title("Linear:tem-9", &chosen(IssueTracker::Ptrack)), "In Linear");
+    assert_eq!(
+        title("https://linear.app/acme/issue/TEM-9/x", &chosen(IssueTracker::Ptrack)),
+        "In Linear"
+    );
+
+    // Each provider refuses the other's.
+    let reference = parse_any_issue_target("linear:TEM-9", || IssueTracker::Ptrack).unwrap();
+    assert!(providers.ptrack.fetch_issue(Path::new("/"), &reference).is_err());
+
+    // A move in one leaves the other alone.
+    providers.ptrack.client().update_issue_state_by_name("TEM-9", "Done").unwrap();
+    assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("Todo"));
+}
+
+#[test]
+fn a_repository_that_chose_no_tracker_uses_the_only_one_connected() {
+    let none = Connection::NotConnected;
+    let some = Connection::ApiKey(None);
+    for (linear, ptrack, expected) in [
+        (Some(&none), Some(&none), IssueTracker::Linear),
+        (Some(&some), Some(&none), IssueTracker::Linear),
+        (Some(&some), Some(&some), IssueTracker::Linear),
+        (Some(&none), Some(&some), IssueTracker::Ptrack),
+        (Some(&none), Some(&Connection::Environment), IssueTracker::Ptrack),
+        // A Keychain that would not say changes nothing.
+        (None, Some(&some), IssueTracker::Linear),
+        (Some(&none), None, IssueTracker::Linear),
+    ] {
+        assert_eq!(default_tracker(linear, ptrack), expected, "{linear:?} {ptrack:?}");
+    }
+
+    let ptrack = FakeLinear::start_ptrack();
+    let providers = PerTracker {
+        linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+            Arc::new(MemoryStore::default()),
+            ptrack.endpoints.clone(),
+        ))),
+        ptrack: LinearIssueProvider::new(connected(&ptrack)),
+    };
+    assert_eq!(tracker_of(&providers, &RepoSettings::default()), IssueTracker::Ptrack);
+    // Set up for Linear before there was a choice: still Linear.
+    let before = RepoSettings { linear: Some(LinearRepoConfig::default()), ..Default::default() };
+    assert_eq!(tracker_of(&providers, &before), IssueTracker::Linear);
+}
+
+#[test]
+fn a_revoked_key_says_where_to_connect_again() {
+    let fake = FakeLinear::start_ptrack();
+    let client = LinearClient::new(Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Ptrack {
+            address: fake.address(),
+            key: "ptk_revoked".into(),
+            can_write: true,
+        },
+        account: None,
+    }))));
+    let error = client.viewer().unwrap_err();
+    assert!(matches!(error, Error::SignInExpired(IssueTracker::Ptrack, _)), "{error:?}");
+    assert!(error.to_string().ends_with("Connect again in Settings → ptrack."), "{error}");
+    // One request: there is nothing to refresh a key with.
+    assert_eq!(fake.requests().len(), 1);
+}
+
+/// A sign-in to one server that becomes one to another after some reads.
+struct Switching {
+    before: Saved,
+    after: Saved,
+    reads: AtomicUsize,
+    switch_after: usize,
+}
+
+impl CredentialStore for Switching {
+    fn load(&self) -> tempest_linear::Result<Option<Saved>> {
+        let switched = self.reads.fetch_add(1, Ordering::SeqCst) >= self.switch_after;
+        Ok(Some(if switched { self.after.clone() } else { self.before.clone() }))
+    }
+
+    fn save(&self, _: &Saved) -> tempest_linear::Result<()> {
+        unreachable!("nothing connects here")
+    }
+
+    fn clear(&self) -> tempest_linear::Result<()> {
+        unreachable!("nothing disconnects here")
+    }
+
+    fn lock(&self) -> tempest_linear::Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+}
+
+/// Two servers that both have a `TEM-9`, with the same UUID as after an import,
+/// and Tempest is connected to the second at any point of the work on the first's.
+#[test]
+fn work_begun_on_one_server_never_reaches_another() {
+    type Work = fn(&LinearClient);
+    let read: Work = |client| {
+        if let Ok(Some(issue)) = client.issue("TEM-9") {
+            let from = if issue.summary.title == "On the first" { "first" } else { "second" };
+            assert!(issue.comments.iter().all(|comment| comment.body == from), "{issue:?}");
+        }
+    };
+    let start: Work = |client| {
+        let _ = client.update_issue_state_by_name("TEM-9", "In Progress");
+    };
+    let finish: Work = |client| {
+        let _ = client.update_issue_state_to_done("TEM-9", None, "Done");
+    };
+    let claim: Work = |client| {
+        let target = Some("In Progress");
+        let _ = client.claim_issue_for_worktree("TEM-9", "Todo", target, "i", "c", Duration::ZERO);
+    };
+    for (name, work) in [("read", read), ("start", start), ("finish", finish), ("claim", claim)] {
+        for switch_after in 1.. {
+            let (first, second) = (FakeLinear::start_ptrack(), FakeLinear::start_ptrack());
+            let sign_in = |fake: &FakeLinear, place: &str| {
+                fake.accept_ptrack_key("ptk_test", FULL);
+                fake.add_issue(ptrack_issue_json("TEM-9", &format!("On the {place}"), "", ""));
+                fake.add_comment("TEM-9", comment_json("c1", "Ann", place, "2026-12-01T10:00:00Z"));
+                Saved {
+                    credentials: Credentials::Ptrack {
+                        address: fake.address(),
+                        key: "ptk_test".into(),
+                        can_write: true,
+                    },
+                    account: None,
+                }
+            };
+            let store = Arc::new(Switching {
+                before: sign_in(&first, "first"),
+                after: sign_in(&second, "second"),
+                reads: AtomicUsize::new(0),
+                switch_after,
+            });
+            work(&LinearClient::new(Auth::ptrack(store.clone())));
+            assert!(second.requests().is_empty(), "{name}, connected after {switch_after} reads");
+            if store.reads.load(Ordering::SeqCst) <= switch_after {
+                assert!(switch_after > 2, "{name} takes several requests");
+                break;
+            }
+        }
+    }
+
+    // Nor does what follows from an issue that was read before.
+    let (first, second) = (FakeLinear::start_ptrack(), FakeLinear::start_ptrack());
+    first.add_issue(ptrack_issue_json("TEM-9", "On the first", "", ""));
+    second.add_issue(ptrack_issue_json("TEM-9", "On the second", "", ""));
+    let client = connected(&first);
+    let issue = client.issue("TEM-9").unwrap().unwrap();
+    second.accept_ptrack_key("ptk_test", FULL);
+    client.connect_ptrack(&second.address(), "ptk_test").unwrap();
+    let move_it = |client: &LinearClient| {
+        client.on_server_of(&issue.summary.url).update_issue_state_by_name("TEM-9", "In Progress")
+    };
+    assert_eq!(
+        move_it(&client).unwrap_err().to_string(),
+        format!(
+            "ptrack: Tempest is now connected to {}, and this issue is on {}.",
+            second.address(),
+            first.address()
+        )
+    );
+    assert_eq!(second.issue_state("TEM-9").as_deref(), Some("Todo"));
+    client.connect_ptrack(&first.address(), "ptk_test").unwrap();
+    assert!(matches!(move_it(&client), Ok(StateTransition::Moved { .. })));
+}

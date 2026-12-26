@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom, SystemRandom};
+use tempest_core::config::IssueTracker::Linear;
 
 use crate::credentials::{Credentials, now_secs};
 use crate::http::{self, Endpoints};
@@ -335,16 +336,17 @@ fn read_tokens(reply: http::Reply) -> Result<Credentials> {
         let invalid_grant =
             json.as_ref().and_then(|j| j["error"].as_str()) == Some("invalid_grant");
         return Err(if invalid_grant || reply.status == 401 {
-            Error::SignInExpired(detail)
+            Error::SignInExpired(Linear, detail)
         } else {
-            Error::Api(detail)
+            Error::Api(Linear, detail)
         });
     }
-    let json = json.ok_or_else(|| Error::Network("Linear's token answer was not JSON.".into()))?;
+    let json =
+        json.ok_or_else(|| Error::Network(Linear, "Linear's token answer was not JSON.".into()))?;
     let access_token = json["access_token"].as_str().filter(|t| !t.is_empty());
     let refresh_token = json["refresh_token"].as_str().filter(|t| !t.is_empty());
     let (Some(access_token), Some(refresh_token)) = (access_token, refresh_token) else {
-        return Err(Error::Api("Linear's token answer had no tokens.".into()));
+        return Err(Error::Api(Linear, "Linear's token answer had no tokens.".into()));
     };
     let expires_in = json["expires_in"].as_u64().unwrap_or(24 * 60 * 60);
     // `scope` is a space-separated string (an array for apps made before
@@ -403,7 +405,7 @@ pub fn revoke(endpoints: &Endpoints, token: &str, hint: &str) -> Result<()> {
     let reply = http::post_form(&endpoints.revoke, &[("token", token), ("token_type_hint", hint)])?;
     match reply.status {
         200 | 400 | 401 => Ok(()),
-        status => Err(Error::Api(format!("revoking the sign-in answered HTTP {status}"))),
+        status => Err(Error::Api(Linear, format!("revoking the sign-in answered HTTP {status}"))),
     }
 }
 

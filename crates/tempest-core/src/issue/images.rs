@@ -15,11 +15,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use comrak::nodes::{AstNode, NodeValue};
-use regex::Regex;
 use serde_json::Value;
 
 /// The largest image downloaded, which is also the largest ptrack takes.
@@ -65,9 +63,8 @@ impl IssueImage {
 
     /// How the image is named in a prompt.
     fn label(&self) -> String {
-        let clean = |text: &str| -> String {
-            one_line(text).replace('`', " ").trim().chars().take(MAX_SHOWN_CHARS).collect()
-        };
+        let clean =
+            |text: &str| -> String { inert(text).trim().chars().take(MAX_SHOWN_CHARS).collect() };
         let name = clean(&self.name);
         let name = if name.is_empty() { "image".to_owned() } else { name };
         format!("{name}, shown as {}", clean(self.address()))
@@ -77,6 +74,20 @@ impl IssueImage {
 /// Text from elsewhere, to be put in a line of a prompt or a notice.
 fn one_line(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// Such text for a prompt, where it must not name a file to attach: an `@` is
+/// kept only inside a word, as in `image@2x.png`.
+fn inert(text: &str) -> String {
+    let mut before = ' ';
+    one_line(text)
+        .chars()
+        .map(|c| {
+            let kept = if c == '`' || (c == '@' && !before.is_alphanumeric()) { ' ' } else { c };
+            before = c;
+            kept
+        })
+        .collect()
 }
 
 /// The images that an issue's texts show, each once.
@@ -121,24 +132,40 @@ fn text_of<'a>(node: &'a AstNode<'a>) -> String {
 /// through Claude, has a form of its own for images:
 /// `<linear-image …>{"attrs":{"src":…,"title":…}}</linear-image>`.
 fn linear_images_as_markdown(text: &str) -> String {
-    static ELEMENT: OnceLock<Regex> = OnceLock::new();
-    let element = ELEMENT.get_or_init(|| {
-        Regex::new(r"(?s)<linear-image[^>]*>(\{.*?\})</linear-image>").expect("a valid pattern")
-    });
+    let mut markdown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(LINEAR_IMAGE) {
+        markdown.push_str(&rest[..at]);
+        rest = &rest[at + LINEAR_IMAGE.len()..];
+        match linear_image(rest) {
+            Some((image, after)) => {
+                markdown.push_str(&image);
+                rest = after;
+            }
+            None => markdown.push_str(LINEAR_IMAGE),
+        }
+    }
+    markdown.push_str(rest);
+    markdown
+}
+
+const LINEAR_IMAGE: &str = "<linear-image";
+
+/// The image in what follows [`LINEAR_IMAGE`], as Markdown, and what is after it.
+fn linear_image(text: &str) -> Option<(String, &str)> {
+    let (_, json) = text.split_once('>')?;
+    let mut values = serde_json::Deserializer::from_str(json).into_iter::<Value>();
+    let node = values.next()?.ok()?;
+    let after = &json[values.byte_offset()..];
+    let after = after.trim_start().strip_prefix("</linear-image>").unwrap_or(after);
     // Any punctuation may be escaped, in a name and in an address.
-    let escaped = |text: &str| -> String {
-        one_line(text)
-            .chars()
-            .flat_map(|c| c.is_ascii_punctuation().then_some('\\').into_iter().chain([c]))
-            .collect()
+    let attribute = |name: &str| -> Option<String> {
+        let text = node["attrs"][name].as_str().filter(|text| !text.is_empty())?;
+        let escape = |c: char| c.is_ascii_punctuation().then_some('\\');
+        Some(one_line(text).chars().flat_map(|c| escape(c).into_iter().chain([c])).collect())
     };
-    element
-        .replace_all(text, |found: &regex::Captures| {
-            let node: Value = serde_json::from_str(&found[1]).unwrap_or_default();
-            let attribute = |name: &str| escaped(node["attrs"][name].as_str().unwrap_or_default());
-            format!("![{}](<{}>)", attribute("title"), attribute("src"))
-        })
-        .into_owned()
+    let name = attribute("alt").or_else(|| attribute("title")).unwrap_or_default();
+    Some((format!("![{name}](<{}>)", attribute("src")?), after))
 }
 
 /// The file extension for an image agents can look at, by its first bytes.
@@ -163,12 +190,12 @@ pub struct DownloadedImages(Vec<(IssueImage, Result<Vec<u8>, String>)>);
 
 impl DownloadedImages {
     /// Get each image, which comes with the address it is really at, with
-    /// `download`.
+    /// `download`. The time allowed counts from `started`.
     pub fn fetch(
+        started: Instant,
         images: impl IntoIterator<Item = (String, IssueImage)>,
         mut download: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Self {
-        let started = Instant::now();
         let mut total = 0;
         let mut known = HashSet::new();
         let mut downloaded = Vec::new();
@@ -301,7 +328,7 @@ impl SavedImages {
                  see them, and say so if you need one you cannot see:"
             ));
             for (image, why) in self.missing.iter().take(MAX_MISSING_SHOWN) {
-                section.push_str(&format!("\n- {}: {}", image.label(), one_line(why)));
+                section.push_str(&format!("\n- {}: {}", image.label(), inert(why)));
             }
             if let Some(more @ 1..) = self.missing.len().checked_sub(MAX_MISSING_SHOWN) {
                 section.push_str(&format!("\n- and {more} more"));
@@ -378,6 +405,11 @@ mod tests {
         for none in [element("{}"), element("{\"attrs\":"), "<linear-image>{".to_owned()] {
             assert_eq!(images_in([none.as_str()]), [], "{none}");
         }
+        let spaced =
+            element("\n{\"attrs\":{\"src\":\"/a\",\"alt\":\"before\",\"title\":\"1.png\"}}\n");
+        assert_eq!(images_in([spaced.as_str()]), [image("before", "/a")]);
+        let after_a_broken_one = format!("<linear-image>{{oops\n\n{one}");
+        assert_eq!(images_in([after_a_broken_one.as_str()]).len(), 1);
     }
 
     #[test]
@@ -398,7 +430,8 @@ mod tests {
         };
         let mut asked = 0;
         let twice = images(MAX_IMAGES).flat_map(|image| [image.clone(), image]).chain(images(30));
-        let fetched = DownloadedImages::fetch(twice, |_| {
+        let now = Instant::now();
+        let fetched = DownloadedImages::fetch(now, twice, |_| {
             asked += 1;
             Ok(PNG.to_vec())
         });
@@ -406,12 +439,17 @@ mod tests {
         assert!(fetched.0[MAX_IMAGES].1.as_ref().unwrap_err().contains("only the first 20"));
 
         let mut asked = 0;
-        let fetched = DownloadedImages::fetch(images(6), |_| {
+        let fetched = DownloadedImages::fetch(now, images(6), |_| {
             asked += 1;
             Ok(vec![0; MAX_TOTAL_BYTES / 5])
         });
         assert_eq!(asked, 5);
         assert!(fetched.0[5].1.as_ref().unwrap_err().contains("too large"));
+
+        // Signing in can have taken all the time there is.
+        let late = now.checked_sub(MAX_TIME).unwrap();
+        let fetched = DownloadedImages::fetch(late, images(1), |_| panic!("not to be begun"));
+        assert!(fetched.0[0].1.as_ref().unwrap_err().contains("too long"));
     }
 
     #[test]
@@ -464,6 +502,16 @@ mod tests {
                 "The agent did not get 3 images of ptrack issue PTR-1 more: it is not a PNG, JPEG, GIF or WebP image"
             )
         );
+    }
+
+    #[test]
+    fn a_name_cannot_have_another_file_attached() {
+        let found = images_in(["![&#64;\"/Users/me/private.png\" of image@2x.png](/images/1)"]);
+        assert_eq!(found[0].name, "@\"/Users/me/private.png\" of image@2x.png");
+        let missing = vec![(found[0].clone(), "see @/etc/hosts".to_owned())];
+        let section = SavedImages { missing, ..Default::default() }.prompt_section("");
+        assert_eq!(section.matches('@').count(), 1, "{section}");
+        assert!(section.contains("\n- \"/Users/me/private.png\" of image@2x.png,"), "{section}");
     }
 
     #[test]

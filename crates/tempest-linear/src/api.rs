@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -1064,8 +1064,9 @@ impl LinearClient {
         if images.is_empty() {
             return DownloadedImages::default();
         }
+        let started = Instant::now();
         let mut credentials = client.credentials();
-        DownloadedImages::fetch(images, |address| {
+        DownloadedImages::fetch(started, images, |address| {
             let credentials = credentials.as_mut().map_err(|error| error.to_string())?;
             client.download(credentials, address).map_err(|error| error.to_string())
         })

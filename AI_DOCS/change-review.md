@@ -329,6 +329,17 @@ names. Models are named
 by id, because an alias such as `haiku` can be pointed elsewhere in the
 user's settings. Why these: "Models and effort" below.
 
+Every Codex run of a review, a replayed stage and the second opinion
+included, uses neither the user's saved memories nor Codex's session history
+(`-c features.memories=false` and `--ephemeral`, added in `settings.rs`).
+With `memories = true` in `~/.codex/config.toml`, a reviewer is told about
+`~/.codex/memories` and searches it, so what it reads would depend on whose
+machine it runs on; and a saved review session can become input to later
+memories. This is for repeatable reviews: no result was seen to change
+because of a memory (2026-12-26). `--no-read-memories` does the same, but an
+older Codex may reject a flag it does not know. PR understanding shares
+`agent_invocation` and gets neither option from it.
+
 Reviewers never see the conversation that wrote the change, only the diff,
 the base's rules and the request.
 
@@ -899,7 +910,7 @@ An opt-in shadow trial (`change_review/second_opinion.rs`) measures whether an i
 - **How to opt in:** turn on **Second-opinion shadow trial for follow-ups** under **Settings → Agents → Change Review**, or set `"changeReviewSecondOpinion": true` in `config.json`.
 - **When it runs:** only after normal settlement (`decide::settle`) and saving on **complete first reviews** (no earlier saved review for the same worktree and base, and both reviewers, focused pass when run, pairing, all main check findings, and all reading findings finished cleanly). Re-reviews, `--full`/fallback re-runs of an already-reviewed change on the same base, incomplete reviews, carried findings, and architecture checks are skipped.
 - **Eligibility:** focused Follow-ups (`tier == follow_up`, `focused == true`) in newly added tracked files of the reviewed diff (`git diff -M`, so renames and untracked files outside the diff are excluded) whose first check answered `holds=yes`, `cause=before`, and `intent!=stated`. Prior owner decisions have already been moved to `Withheld` (`already_decided`) by `decide::settle` and are excluded. Complete first reviews with a fresh snapshot and zero eligible findings skip the model call and are counted as `empty` reviews; stale snapshots are recorded as `stale_snapshot` even when zero findings qualify.
-- **Independent check:** runs `codex exec --sandbox read-only --skip-git-repo-check --ephemeral` with `gpt-6.1-terra` at `medium` effort, using the standard read-only checker context, request, and candidate claims plus the route comparison question (`prompt::route_check_prompt`), without the first checker's verdict. Uses normal checker batch limits (`CHECK_BATCH` / `MAX_CHECKED`) and timeout (`CHECK_TIMEOUT`). Never falls back to another agent or model automatically.
+- **Independent check:** runs `codex exec --sandbox read-only --skip-git-repo-check --ephemeral -c features.memories=false` with `gpt-6.1-terra` at `medium` effort, using the standard read-only checker context, request, and candidate claims plus the route comparison question (`prompt::route_check_prompt`), without the first checker's verdict. Uses normal checker batch limits (`CHECK_BATCH` / `MAX_CHECKED`) and timeout (`CHECK_TIMEOUT`). Never falls back to another agent or model automatically.
 - **Recording and isolation:** a confirmed new route (`new_path`) or faulty edit (`change`) that would place in **Ask first** or **Fix** is recorded only as `would_ask`; other valid answers are recorded as `keep_follow_up`, leaving the Follow-up untouched. Missing answers, malformed answers, stale snapshots (worktree `HEAD` or tracked tree changed before the call or differed when the call finished), timeouts, unavailable models, and runner errors are isolated under `failureKind` separately from negative decisions.
 - **Local metrics and privacy:** appended to `change-review-second-opinion.jsonl` (mode `0600`, rotated at 10 MiB to `.1`) in Tempest's data directory. Stores only review and finding IDs, model/effort, route classification (`holds`, `cause`, `intent`, `rawTier`), proposed action, elapsed time, isolated failure kinds, empty-review records, and subsequent owner decisions (`session`, `ticket`, `here`, `discard`, `undo`) recorded via `handle_follow_up` or `tempest review follow-up` while the trial remains enabled. Never writes source code, file paths, prompts, requests, ticket references, or raw responses.
 - **How to inspect results:**

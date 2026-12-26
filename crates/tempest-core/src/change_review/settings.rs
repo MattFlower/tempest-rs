@@ -14,6 +14,9 @@
 //! `gpt-6.3-astra`, with Fix as clean (`AI_DOCS/change-review.md`). Pinning it
 //! keeps a new Codex default from changing reviews unmeasured.
 //!
+//! For the same reason Codex runs without the user's saved memories, and
+//! leaves no session behind ([`CODEX_IMPERSONAL`]).
+//!
 //! For measuring, `TEMPEST_REVIEW_CLAUDE_MODEL`, `TEMPEST_REVIEW_CLAUDE_EFFORT`,
 //! `TEMPEST_REVIEW_CODEX_MODEL` and `TEMPEST_REVIEW_CODEX_EFFORT` override
 //! them for every run of that agent in a review;
@@ -31,6 +34,14 @@ use crate::pr::understanding::{AgentContext, AgentInvocation, ReviewAgentKind, a
 
 pub const CODEX_EFFORT: &str = "medium";
 pub const CODEX_MODEL: &str = "gpt-6.2-astra";
+
+/// What keeps a review's Codex runs apart from the user's own sessions. With
+/// memories on in `~/.codex/config.toml`, a reviewer is told about
+/// `~/.codex/memories` and searches it, and a saved review session can become
+/// input to later memories. Memories are turned off by config key, because an
+/// older Codex may reject a flag it does not know (`--no-read-memories`).
+const CODEX_IMPERSONAL: [&str; 3] = ["--ephemeral", "-c", "features.memories=false"];
+
 const OPUS: &str = "claude-opus-5-5";
 const HAIKU: &str = "claude-haiku-5-5";
 
@@ -107,8 +118,9 @@ fn from(agent: ReviewAgentKind, stage: Stage, var: impl Fn(&str) -> Option<Strin
     }
 }
 
-/// `invocation` with the model and effort set on its command line.
-pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentInvocation {
+/// `invocation` with the model and effort set on its command line, and Codex
+/// kept from the user's memories and session history.
+fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentInvocation {
     let mut extra = Vec::new();
     match invocation.agent {
         ReviewAgentKind::Claude => {
@@ -120,6 +132,7 @@ pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentIn
             }
         }
         ReviewAgentKind::Codex => {
+            extra.extend(CODEX_IMPERSONAL.map(str::to_owned));
             if let Some(model) = &settings.model {
                 extra.extend(["-m".to_owned(), model.clone()]);
             }
@@ -154,40 +167,41 @@ pub fn apply(mut invocation: AgentInvocation, settings: &RunSettings) -> AgentIn
     invocation
 }
 
-/// The read-only invocation of `agent` a review uses.
+/// The read-only invocation of `agent` a review uses at `stage`.
 pub fn invocation(
     context: &AgentContext<'_>,
     agent: ReviewAgentKind,
     stage: Stage,
     prompt: &str,
 ) -> Result<AgentInvocation, String> {
+    invocation_with(context, agent, &for_agent(agent, stage), prompt)
+}
+
+/// The read-only invocation of `agent` a review uses, told to use `settings`.
+/// Every agent run of a review, and of a replayed stage, is made here.
+pub fn invocation_with(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    settings: &RunSettings,
+    prompt: &str,
+) -> Result<AgentInvocation, String> {
     let invocation =
         agent_invocation(agent, context.config, context.resolver, context.secrets, prompt)?;
-    Ok(apply(invocation, &for_agent(agent, stage)))
+    Ok(apply(invocation, settings))
 }
 
 /// The pinned read-only Codex invocation for the opt-in shadow second opinion
-/// (`gpt-6.1-terra` at `medium` effort). Passes `--ephemeral` so Codex does not
-/// persist shadow prompts or raw answers in session history. Never falls back
-/// to another agent or model, and ignores general reviewer/checker overrides.
+/// (`gpt-6.1-terra` at `medium` effort). Never falls back to another agent or
+/// model, and ignores general reviewer/checker overrides.
 pub fn second_opinion_invocation(
     context: &AgentContext<'_>,
     prompt: &str,
 ) -> Result<AgentInvocation, String> {
-    let mut invocation = agent_invocation(
-        ReviewAgentKind::Codex,
-        context.config,
-        context.resolver,
-        context.secrets,
-        prompt,
-    )?;
-    let at = invocation.command.len().saturating_sub(1);
-    invocation.command.insert(at, "--ephemeral".to_owned());
     let pinned = RunSettings {
         model: Some(super::second_opinion::SECOND_OPINION_MODEL.to_owned()),
         effort: Some(super::second_opinion::SECOND_OPINION_EFFORT.to_owned()),
     };
-    Ok(apply(invocation, &pinned))
+    invocation_with(context, ReviewAgentKind::Codex, &pinned, prompt)
 }
 
 /// Run `agent` on `prompt` as a review does, and return what it printed.
@@ -256,6 +270,9 @@ mod tests {
             [
                 "codex",
                 "exec",
+                "--ephemeral",
+                "-c",
+                "features.memories=false",
                 "-m",
                 "gpt-6.2-astra",
                 "-c",
@@ -282,7 +299,18 @@ mod tests {
         let ran = apply(invocation(ReviewAgentKind::Codex, &["codex", "exec", "-"]), &codex);
         assert_eq!(
             ran.command,
-            ["codex", "exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"high\"", "-"]
+            [
+                "codex",
+                "exec",
+                "--ephemeral",
+                "-c",
+                "features.memories=false",
+                "-m",
+                "gpt-6.3-astra",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-"
+            ]
         );
         // An effort it does not know, or a model that would read as a flag,
         // is ignored.

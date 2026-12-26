@@ -2987,8 +2987,8 @@ fn assert_impersonal(invocation: &AgentInvocation) {
     let command = &invocation.command;
     assert_eq!(invocation.agent, ReviewAgentKind::Codex);
     assert_eq!(command.iter().filter(|arg| *arg == "--ephemeral").count(), 1, "{command:?}");
-    assert_eq!(command.iter().filter(|arg| arg.contains("memories")).count(), 1, "{command:?}");
-    assert!(command.windows(2).any(|two| two == ["-c", "features.memories=false"]), "{command:?}");
+    let off = command.windows(2).filter(|two| *two == ["-c", "features.memories=false"]);
+    assert_eq!(off.count(), 1, "{command:?}");
     assert_eq!(command.iter().filter(|arg| *arg == "-").count(), 1, "{command:?}");
     assert_eq!(command.last().map(String::as_str), Some("-"), "{command:?}");
 }

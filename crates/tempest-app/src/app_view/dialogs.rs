@@ -1210,8 +1210,19 @@ impl AppView {
                                 )
                                 .await;
                             let _ = this.update(cx, |this, cx| {
-                                if this.dialog.as_ref().is_some_and(|open| open.id == dialog_id) {
-                                    this.fail_dialog(in_another_tab(Some(tracker)), cx);
+                                if this.dialog.as_ref().is_none_or(|open| open.id != dialog_id) {
+                                    return;
+                                }
+                                this.fail_dialog(in_another_tab(Some(tracker)), cx);
+                                // Not what is there now, if that was changed.
+                                if let Some(DialogState {
+                                    dialog: Dialog::New { from, .. },
+                                    error,
+                                    ..
+                                }) = &mut this.dialog
+                                    && from.source_ref.read(cx).value().trim() != typed
+                                {
+                                    *error = None;
                                 }
                             });
                         })

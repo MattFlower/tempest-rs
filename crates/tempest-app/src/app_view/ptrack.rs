@@ -112,10 +112,10 @@ impl AppCore {
         })
     }
 
-    /// Show what a look begun in `round` found. A step started or ended since
-    /// says how it left the connection itself.
+    /// Show what a look begun in `round` found. A step under way, or ended
+    /// since, says how it left the connection itself.
     fn show_ptrack_look(&mut self, round: u64, seen: PtrackSettings, cx: &mut Context<Self>) {
-        if self.ptrack_settings.round == round {
+        if self.ptrack_settings.busy.is_none() && self.ptrack_settings.round == round {
             self.ptrack_settings = PtrackSettings { round, ..seen };
             cx.notify();
         }
@@ -518,6 +518,10 @@ mod tests {
                 let seen = look(core.trackers.ptrack.client().auth());
                 let round = core.ptrack_settings.round;
                 core.disconnect_ptrack(cx);
+                // Nor does a look begun during a step let another one start.
+                let during = look(core.trackers.ptrack.client().auth());
+                core.show_ptrack_look(core.ptrack_settings.round, during, cx);
+                assert_eq!(core.ptrack_settings.busy, Some("Disconnecting…"));
                 (round, seen)
             })
         });
@@ -585,6 +589,20 @@ mod tests {
             });
         };
         pointed_to(IssueTracker::Linear, cx);
+        // It is about what was typed, not about what replaced it since.
+        assert_eq!(submit(NewWorktreeMode::Issue, "TEM-9", cx), None);
+        view.update_in(cx, |app, window, cx| {
+            let state = app.dialog.as_ref().unwrap();
+            assert!(state.busy);
+            let Dialog::New { from, .. } = &state.dialog else {
+                panic!("New Worktree expected");
+            };
+            from.source_ref.clone().update(cx, |input, cx| input.set_value("42", window, cx));
+        });
+        eventually(cx, "ready for another try", |cx| {
+            view.read_with(cx, |app, _| !app.dialog.as_ref().unwrap().busy)
+        });
+        view.read_with(cx, |app, _| assert_eq!(app.dialog.as_ref().unwrap().error, None));
         let both = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 let both = core.trackers.clone();

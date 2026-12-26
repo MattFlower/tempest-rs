@@ -3,11 +3,12 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tempest_core::config::{IssueTracker, LinearRepoConfig, PerTracker, RepoSettings};
 use tempest_core::issue::{IssueProvider, IssueSource, parse_any_issue_target};
-use tempest_linear::credentials::{MemoryStore, Saved};
+use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
 use tempest_linear::fake::{FakeLinear, comment_json, issue_json, ptrack_issue_json};
 use tempest_linear::provider::{default_tracker, tracker_of};
 use tempest_linear::{
@@ -65,10 +66,11 @@ fn connecting_checks_the_address_the_key_and_what_it_may_do() {
         assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
     }
 
-    // A failure that says nothing about the key is not taken for permission.
-    fake.set_update_error(Some("Database unavailable"));
+    // A failure that says nothing about the key is not taken for permission,
+    // and a server that repeats the key does not get it shown.
+    fake.set_update_error(Some("Database unavailable for ptk_full"));
     let error = client.connect_ptrack(&fake.address(), "ptk_full").unwrap_err().to_string();
-    assert!(error.contains("Database unavailable"), "{error}");
+    assert_eq!(error, "ptrack: Database unavailable for [REDACTED]");
     assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
     fake.set_update_error(None);
 
@@ -266,4 +268,107 @@ fn a_revoked_key_says_where_to_connect_again() {
     assert!(error.to_string().ends_with("Connect again in Settings → ptrack."), "{error}");
     // One request: there is nothing to refresh a key with.
     assert_eq!(fake.requests().len(), 1);
+}
+
+/// A sign-in to one server that becomes one to another after some reads.
+struct Switching {
+    before: Saved,
+    after: Saved,
+    reads: AtomicUsize,
+    switch_after: usize,
+}
+
+impl CredentialStore for Switching {
+    fn load(&self) -> tempest_linear::Result<Option<Saved>> {
+        let switched = self.reads.fetch_add(1, Ordering::SeqCst) >= self.switch_after;
+        Ok(Some(if switched { self.after.clone() } else { self.before.clone() }))
+    }
+
+    fn save(&self, _: &Saved) -> tempest_linear::Result<()> {
+        unreachable!("nothing connects here")
+    }
+
+    fn clear(&self) -> tempest_linear::Result<()> {
+        unreachable!("nothing disconnects here")
+    }
+
+    fn lock(&self) -> tempest_linear::Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+}
+
+/// Two servers that both have a `TEM-9`, with the same UUID as after an import,
+/// and Tempest is connected to the second at any point of the work on the first's.
+#[test]
+fn work_begun_on_one_server_never_reaches_another() {
+    type Work = fn(&LinearClient);
+    let read: Work = |client| {
+        if let Ok(Some(issue)) = client.issue("TEM-9") {
+            let from = if issue.summary.title == "On the first" { "first" } else { "second" };
+            assert!(issue.comments.iter().all(|comment| comment.body == from), "{issue:?}");
+        }
+    };
+    let start: Work = |client| {
+        let _ = client.update_issue_state_by_name("TEM-9", "In Progress");
+    };
+    let finish: Work = |client| {
+        let _ = client.update_issue_state_to_done("TEM-9", None, "Done");
+    };
+    let claim: Work = |client| {
+        let target = Some("In Progress");
+        let _ = client.claim_issue_for_worktree("TEM-9", "Todo", target, "i", "c", Duration::ZERO);
+    };
+    for (name, work) in [("read", read), ("start", start), ("finish", finish), ("claim", claim)] {
+        for switch_after in 1.. {
+            let (first, second) = (FakeLinear::start_ptrack(), FakeLinear::start_ptrack());
+            let sign_in = |fake: &FakeLinear, place: &str| {
+                fake.accept_ptrack_key("ptk_test", FULL);
+                fake.add_issue(ptrack_issue_json("TEM-9", &format!("On the {place}"), "", ""));
+                fake.add_comment("TEM-9", comment_json("c1", "Ann", place, "2026-12-01T10:00:00Z"));
+                Saved {
+                    credentials: Credentials::Ptrack {
+                        address: fake.address(),
+                        key: "ptk_test".into(),
+                        can_write: true,
+                    },
+                    account: None,
+                }
+            };
+            let store = Arc::new(Switching {
+                before: sign_in(&first, "first"),
+                after: sign_in(&second, "second"),
+                reads: AtomicUsize::new(0),
+                switch_after,
+            });
+            work(&LinearClient::new(Auth::ptrack(store.clone())));
+            assert!(second.requests().is_empty(), "{name}, connected after {switch_after} reads");
+            if store.reads.load(Ordering::SeqCst) <= switch_after {
+                assert!(switch_after > 2, "{name} takes several requests");
+                break;
+            }
+        }
+    }
+
+    // Nor does what follows from an issue that was read before.
+    let (first, second) = (FakeLinear::start_ptrack(), FakeLinear::start_ptrack());
+    first.add_issue(ptrack_issue_json("TEM-9", "On the first", "", ""));
+    second.add_issue(ptrack_issue_json("TEM-9", "On the second", "", ""));
+    let client = connected(&first);
+    let issue = client.issue("TEM-9").unwrap().unwrap();
+    second.accept_ptrack_key("ptk_test", FULL);
+    client.connect_ptrack(&second.address(), "ptk_test").unwrap();
+    let move_it = |client: &LinearClient| {
+        client.on_server_of(&issue.summary.url).update_issue_state_by_name("TEM-9", "In Progress")
+    };
+    assert_eq!(
+        move_it(&client).unwrap_err().to_string(),
+        format!(
+            "ptrack: Tempest is now connected to {}, and this issue is on {}.",
+            second.address(),
+            first.address()
+        )
+    );
+    assert_eq!(second.issue_state("TEM-9").as_deref(), Some("Todo"));
+    client.connect_ptrack(&first.address(), "ptk_test").unwrap();
+    assert!(matches!(move_it(&client), Ok(StateTransition::Moved { .. })));
 }

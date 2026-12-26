@@ -41,6 +41,12 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   address on another server is refused before anything is sent. In Settings a
   typed key stays beside the address it was typed for
   (`show_ptrack_address`), never beside the one a reload fills in.
+- **Work on an issue stays on one server.** The sign-in is read again for each
+  request and can be another server's by then, with an issue of the same
+  identifier or UUID. `LinearClient`'s operations of several requests hold on
+  to the server they began on (`on_connected_server`); what follows from an
+  issue read before uses `on_server_of(url)`. A request for another server than
+  the connected one is refused before it is sent.
 - **Issue addresses are rewritten** to the connected address
   (`ptrack::set_issue_urls`). ptrack makes them from the request, and an
   archived worktree's ticket is only moved if its server

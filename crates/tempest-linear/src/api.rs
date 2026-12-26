@@ -40,6 +40,9 @@ pub struct LinearClient {
     /// attachments, avoiding an extra headless Claude call on every subsequent
     /// ticket pickup until credentials change.
     claude_claim_attachments_unsupported: Arc<Mutex<Option<ClaudeConnectionSnapshot>>>,
+    /// The ptrack server this client is for, whichever is connected by the
+    /// time it asks. `None`: whichever is connected.
+    server: Option<String>,
 }
 
 /// The signed-in person.
@@ -598,6 +601,25 @@ pub(crate) enum Answer {
     Failed(Error),
 }
 
+impl Answer {
+    /// This answer without the secret it was asked with, should the server
+    /// have repeated it: what went wrong is shown to people and logged.
+    fn without_secret(self, authorization: &str) -> Self {
+        let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization).to_owned();
+        let clean = |text: String| {
+            claude::redact_secrets(&text, &Default::default(), std::slice::from_ref(&secret))
+        };
+        match self {
+            Answer::Refused(text) => Answer::Refused(clean(text)),
+            Answer::Forbidden(text) => Answer::Forbidden(clean(text)),
+            Answer::Failed(Error::Api(tracker, text)) => {
+                Answer::Failed(Error::Api(tracker, clean(text)))
+            }
+            answer => answer,
+        }
+    }
+}
+
 fn read_answer(tracker: IssueTracker, reply: &http::Reply) -> Answer {
     let Some(json) = reply.json() else {
         return Answer::Failed(Error::Network(
@@ -633,7 +655,35 @@ impl LinearClient {
     /// A client with a custom [`ClaudeRunner`] (used by tests to avoid running
     /// the real `claude` CLI).
     pub fn with_claude_runner(auth: Auth, claude: Arc<dyn ClaudeRunner>) -> Self {
-        Self { auth, claude, claude_claim_attachments_unsupported: Arc::new(Mutex::new(None)) }
+        Self {
+            auth,
+            claude,
+            claude_claim_attachments_unsupported: Arc::new(Mutex::new(None)),
+            server: None,
+        }
+    }
+
+    /// This client, for the ptrack server connected now and no other. For work
+    /// that takes several requests: another server can have an issue with the
+    /// same identifier, or an imported one with the same UUID, and Tempest can
+    /// be connected to it in between.
+    pub fn on_connected_server(&self) -> Result<Self> {
+        let mut client = self.clone();
+        if self.tracker() == IssueTracker::Ptrack && self.server.is_none() {
+            client.server = self.auth.current()?.server_address().map(str::to_owned);
+        }
+        Ok(client)
+    }
+
+    /// This client, for the ptrack server in an issue's address and no other.
+    pub fn on_server_of(&self, issue_url: &str) -> Self {
+        let mut client = self.clone();
+        if self.tracker() == IssueTracker::Ptrack
+            && let Some(server) = tempest_core::issue::url_workspace(self.tracker(), issue_url)
+        {
+            client.server = Some(server);
+        }
+        client
     }
 
     fn is_claude_claim_attachments_unsupported(&self, snapshot: &ClaudeConnectionSnapshot) -> bool {
@@ -771,7 +821,7 @@ impl LinearClient {
         };
         let authorization = credentials.authorization();
         let reply = http::post_json(self.tracker(), &url, Some(&authorization), body)?;
-        let mut answer = read_answer(self.tracker(), &reply);
+        let mut answer = read_answer(self.tracker(), &reply).without_secret(&authorization);
         if let (Some(address), Answer::Data(data)) = (server, &mut answer) {
             ptrack::set_issue_urls(data, address);
         }
@@ -780,7 +830,16 @@ impl LinearClient {
 
     /// Run a query and read its `data` into `T`.
     pub fn query<T: DeserializeOwned>(&self, query: &str, variables: Value) -> Result<T> {
-        self.query_as(self.auth.current()?, query, variables)
+        let credentials = self.auth.current()?;
+        if let Some(server) = &self.server
+            && credentials.server_address() != Some(server)
+        {
+            return Err(self.api_error(format!(
+                "Tempest is now connected to {}, and this issue is on {server}.",
+                credentials.server_address().unwrap_or("another tracker")
+            )));
+        }
+        self.query_as(credentials, query, variables)
     }
 
     fn query_as<T: DeserializeOwned>(
@@ -834,10 +893,11 @@ impl LinearClient {
     /// Comments are fetched in a separate query so a comment error or timeout
     /// never disguises an existing issue as missing or blocks worktree creation.
     pub fn issue(&self, id: &str) -> Result<Option<Issue>> {
-        let fetched = if let Some(mcp_server) = self.claude_mode()? {
-            claude::issue_without_comments(&*self.claude, mcp_server.as_deref(), id)?
+        let client = self.on_connected_server()?;
+        let fetched = if let Some(mcp_server) = client.claude_mode()? {
+            claude::issue_without_comments(&*client.claude, mcp_server.as_deref(), id)?
         } else {
-            match self.query::<IssueData>(&issue_query(), json!({ "id": id })) {
+            match client.query::<IssueData>(&issue_query(), json!({ "id": id })) {
                 Ok(data) => data.issue,
                 // An unknown issue is answered with an error, not null.
                 Err(Error::Api(_, message))
@@ -851,7 +911,7 @@ impl LinearClient {
         match fetched {
             Some(mut issue) => {
                 let (comments, comments_truncated, _warning) =
-                    self.load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
+                    client.load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
                 issue.comments = comments;
                 issue.comments_truncated = comments_truncated;
                 Ok(Some(issue))
@@ -864,11 +924,12 @@ impl LinearClient {
     /// [`MAX_ISSUE_COMMENTS`], newest pages first as Linear orders them).
     /// Returns `(comments, truncated)`.
     pub fn issue_comments(&self, id: &str) -> Result<(Vec<Comment>, bool)> {
-        if let Some(mcp_server) = self.claude_mode()? {
-            return claude::issue_comments(&*self.claude, mcp_server.as_deref(), id);
+        let client = self.on_connected_server()?;
+        if let Some(mcp_server) = client.claude_mode()? {
+            return claude::issue_comments(&*client.claude, mcp_server.as_deref(), id);
         }
         let mut comments = Vec::new();
-        let truncated = self.fetch_comments_from(id, None, &mut comments)?;
+        let truncated = client.fetch_comments_from(id, None, &mut comments)?;
         Ok((comments, truncated))
     }
 
@@ -1262,17 +1323,18 @@ impl LinearClient {
         issue_id_or_identifier: &str,
         target_state_name: &str,
     ) -> Result<StateTransition> {
-        let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
-            return Err(self.no_such_issue(issue_id_or_identifier));
+        let client = self.on_connected_server()?;
+        let Some(found) = client.issue_with_team_states(issue_id_or_identifier)? else {
+            return Err(client.no_such_issue(issue_id_or_identifier));
         };
-        let target = self.resolve_team_state(&found.team, target_state_name)?;
+        let target = client.resolve_team_state(&found.team, target_state_name)?;
         if (!found.issue.summary.state.id.is_empty() && found.issue.summary.state.id == target.id)
             || eq_ignore_case_trimmed(&found.issue.summary.state.name, &target.name)
         {
             return Ok(StateTransition::Unchanged { issue: found.issue });
         }
         let previous_state = found.issue.summary.state.name.clone();
-        let updated = self.update_issue_state_expecting(
+        let updated = client.update_issue_state_expecting(
             &found.issue.summary.id,
             &target.id,
             Some(&target.name),
@@ -1291,18 +1353,19 @@ impl LinearClient {
         expected_workspace: Option<&str>,
         target_state_name: &str,
     ) -> Result<DoneTransition> {
-        let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
-            return Err(self.no_such_issue(issue_id_or_identifier));
+        let client = self.on_connected_server()?;
+        let Some(found) = client.issue_with_team_states(issue_id_or_identifier)? else {
+            return Err(client.no_such_issue(issue_id_or_identifier));
         };
         if let Some(expected) = expected_workspace.map(str::trim).filter(|s| !s.is_empty()) {
             let actual =
-                tempest_core::issue::url_workspace(self.tracker(), &found.issue.summary.url);
+                tempest_core::issue::url_workspace(client.tracker(), &found.issue.summary.url);
             if actual.as_deref() != Some(expected) {
-                let place = match self.tracker() {
+                let place = match client.tracker() {
                     IssueTracker::Linear => "Linear workspace",
                     IssueTracker::Ptrack => "ptrack server",
                 };
-                return Err(self.api_error(format!(
+                return Err(client.api_error(format!(
                     "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {issue_id_or_identifier} is a different issue.",
                     actual.unwrap_or_default()
                 )));
@@ -1317,7 +1380,7 @@ impl LinearClient {
         let transition = if matches!(kind, "completed" | "canceled") {
             StateTransition::SkippedTerminal { issue: found.issue }
         } else {
-            let target = self.resolve_team_state(&found.team, target_state_name)?;
+            let target = client.resolve_team_state(&found.team, target_state_name)?;
             if (!found.issue.summary.state.id.is_empty()
                 && found.issue.summary.state.id == target.id)
                 || eq_ignore_case_trimmed(&found.issue.summary.state.name, &target.name)
@@ -1325,7 +1388,7 @@ impl LinearClient {
                 StateTransition::Unchanged { issue: found.issue }
             } else {
                 let previous_state = found.issue.summary.state.name.clone();
-                let updated = self.update_issue_state_expecting(
+                let updated = client.update_issue_state_expecting(
                     &found.issue.summary.id,
                     &target.id,
                     Some(&target.name),
@@ -1334,7 +1397,7 @@ impl LinearClient {
             }
         };
         let cleanup_warning = claim_att_id.and_then(|att_id| {
-            self.delete_attachment(&att_id).err().map(|err| {
+            client.delete_attachment(&att_id).err().map(|err| {
                 format!(
                     "Could not remove Tempest claim attachment on {issue_id_or_identifier}: {err}"
                 )
@@ -1358,7 +1421,8 @@ impl LinearClient {
         claim_id: &str,
         verify_delay: Duration,
     ) -> Result<ClaimOutcome> {
-        let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
+        let client = self.on_connected_server()?;
+        let Some(found) = client.issue_with_team_states(issue_id_or_identifier)? else {
             return Ok(ClaimOutcome::NotFound);
         };
         if !eq_ignore_case_trimmed(&found.issue.summary.state.name, expected_available_status) {
@@ -1367,10 +1431,11 @@ impl LinearClient {
             });
         }
         let Some(target_name) = target_in_progress_status else {
-            let (comments, comments_truncated, comments_warning) = self.load_comments_best_effort(
-                &found.issue.summary.id,
-                &found.issue.summary.identifier,
-            );
+            let (comments, comments_truncated, comments_warning) = client
+                .load_comments_best_effort(
+                    &found.issue.summary.id,
+                    &found.issue.summary.identifier,
+                );
             let mut issue = found.issue;
             issue.comments = comments;
             issue.comments_truncated = comments_truncated;
@@ -1381,9 +1446,9 @@ impl LinearClient {
                 comments_warning,
             });
         };
-        let target = self.resolve_team_state(&found.team, target_name)?;
+        let target = client.resolve_team_state(&found.team, target_name)?;
         let attachment_id =
-            self.upsert_claim_attachment(&found.issue.summary.id, instance_id, claim_id)?;
+            client.upsert_claim_attachment(&found.issue.summary.id, instance_id, claim_id)?;
 
         let (updated, previous_state_id) = if !found.issue.summary.state.id.is_empty()
             && found.issue.summary.state.id == target.id
@@ -1392,7 +1457,7 @@ impl LinearClient {
         } else {
             let prev = (!found.issue.summary.state.id.is_empty())
                 .then(|| found.issue.summary.state.id.clone());
-            match self.update_issue_state_expecting(
+            match client.update_issue_state_expecting(
                 &found.issue.summary.id,
                 &target.id,
                 Some(&target.name),
@@ -1402,12 +1467,12 @@ impl LinearClient {
                     let mut rollback_notes = Vec::new();
                     if let Some(prev_id) = &prev
                         && let Err(rb_err) =
-                            self.update_issue_state(&found.issue.summary.id, prev_id)
+                            client.update_issue_state(&found.issue.summary.id, prev_id)
                     {
                         rollback_notes.push(format!("could not restore previous status: {rb_err}"));
                     }
                     if let Some(att_id) = &attachment_id
-                        && let Err(del_err) = self.delete_attachment(att_id)
+                        && let Err(del_err) = client.delete_attachment(att_id)
                     {
                         rollback_notes
                             .push(format!("could not remove claim attachment: {del_err}"));
@@ -1416,7 +1481,7 @@ impl LinearClient {
                         return Err(error);
                     }
                     return Err(Error::Api(
-                        self.tracker(),
+                        client.tracker(),
                         format!("{error}; rollback incomplete ({})", rollback_notes.join("; ")),
                     ));
                 }
@@ -1428,7 +1493,7 @@ impl LinearClient {
                 std::thread::sleep(verify_delay);
             }
 
-            let current_claim = match self.read_claim_attachment(&updated.summary.id) {
+            let current_claim = match client.read_claim_attachment(&updated.summary.id) {
                 Ok(ClaimAttachmentRead::Supported(claim)) => Some(claim),
                 Ok(ClaimAttachmentRead::Unsupported) => None,
                 Err(verify_err) => {
@@ -1437,11 +1502,11 @@ impl LinearClient {
                     // stranded in In Progress without a worktree.
                     let mut rollback_notes = Vec::new();
                     if let Some(prev_id) = &previous_state_id
-                        && let Err(rb_err) = self.update_issue_state(&updated.summary.id, prev_id)
+                        && let Err(rb_err) = client.update_issue_state(&updated.summary.id, prev_id)
                     {
                         rollback_notes.push(format!("could not restore previous status: {rb_err}"));
                     }
-                    if let Err(del_err) = self.delete_attachment(att_id) {
+                    if let Err(del_err) = client.delete_attachment(att_id) {
                         rollback_notes
                             .push(format!("could not remove claim attachment: {del_err}"));
                     }
@@ -1449,7 +1514,7 @@ impl LinearClient {
                         return Err(verify_err);
                     }
                     return Err(Error::Api(
-                        self.tracker(),
+                        client.tracker(),
                         format!(
                             "{verify_err}; rollback incomplete ({})",
                             rollback_notes.join("; ")
@@ -1474,7 +1539,7 @@ impl LinearClient {
         }
 
         let (comments, comments_truncated, comments_warning) =
-            self.load_comments_best_effort(&updated.summary.id, &updated.summary.identifier);
+            client.load_comments_best_effort(&updated.summary.id, &updated.summary.identifier);
         let mut updated = updated;
         updated.comments = comments;
         updated.comments_truncated = comments_truncated;

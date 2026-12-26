@@ -1286,6 +1286,7 @@ impl AppView {
                                         let target = config.effective_in_progress_status();
                                         if config.should_move_to_in_progress()
                                             && let Err(error) = client
+                                                .on_server_of(&detail.url)
                                                 .update_issue_state_by_name(identifier, target)
                                         {
                                             created.warnings.push(format!(

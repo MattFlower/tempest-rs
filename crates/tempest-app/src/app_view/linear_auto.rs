@@ -1007,8 +1007,14 @@ impl AppCore {
                         };
                     }
 
-                    let candidates = match client.find_available_issues(&linear_cfg) {
-                        Ok(issues) => issues,
+                    // The tickets found are claimed, and given back if need be,
+                    // on the server they were found on.
+                    let found = client.on_connected_server().and_then(|client| {
+                        let issues = client.find_available_issues(&linear_cfg)?;
+                        Ok((client, issues))
+                    });
+                    let (client, candidates) = match found {
+                        Ok(found) => found,
                         Err(LinearError::NotConnected(_)) => {
                             return PollOutcome {
                                 tracker,

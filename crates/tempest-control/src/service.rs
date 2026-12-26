@@ -1665,8 +1665,10 @@ impl Control {
                 let config = settings.tracker_config(tracker).cloned().unwrap_or_default();
                 let target = config.effective_in_progress_status();
                 if config.should_move_to_in_progress()
-                    && let Err(error) =
-                        trackers[tracker].client().update_issue_state_by_name(identifier, target)
+                    && let Err(error) = trackers[tracker]
+                        .client()
+                        .on_server_of(&detail.url)
+                        .update_issue_state_by_name(identifier, target)
                 {
                     created.warnings.push(format!(
                         "Could not move {tracker} issue {identifier} to \"{target}\": {error}"

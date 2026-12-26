@@ -109,7 +109,8 @@ impl LinearClient {
 
     /// Whether the key may change issues. There is no way to ask, so this
     /// changes nothing on an issue that does not exist: a key that may is told
-    /// the issue is missing, one that may not is refused first.
+    /// the issue is missing, one that may not is refused first. Any other
+    /// answer says nothing about the key.
     fn can_change_issues(&self, credentials: &Credentials) -> Result<bool> {
         let probe = json!({
             "query": "mutation($id: String!) { issueUpdate(id: $id, input: {}) { success } }",
@@ -117,7 +118,12 @@ impl LinearClient {
         });
         match self.ask(credentials, &probe)? {
             Answer::Forbidden(_) => Ok(false),
-            Answer::Data(_) | Answer::Failed(Error::Api(..)) => Ok(true),
+            Answer::Data(_) => Ok(true),
+            Answer::Failed(Error::Api(_, message))
+                if message.to_ascii_lowercase().contains("not found") =>
+            {
+                Ok(true)
+            }
             Answer::Failed(error) => Err(error),
             Answer::Refused(detail) => Err(Error::SignInExpired(self.tracker(), detail)),
         }

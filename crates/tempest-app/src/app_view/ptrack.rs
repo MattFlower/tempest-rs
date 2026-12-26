@@ -31,6 +31,9 @@ pub(super) struct PtrackSettings {
     pub busy: Option<&'static str>,
     /// Why the last attempt failed.
     pub error: Option<String>,
+    /// Goes up when a step starts and when it ends, so that a look at the
+    /// connection begun before then is known to be out of date.
+    round: u64,
 }
 
 /// Where a server's address and an API key for it are typed.
@@ -38,6 +41,8 @@ pub(super) struct PtrackSettings {
 pub(super) struct PtrackInputs {
     pub address: Entity<InputState>,
     pub key: Entity<InputState>,
+    /// The address Tempest last filled in. Another one there was typed.
+    filled: String,
 }
 
 impl PtrackInputs {
@@ -48,16 +53,23 @@ impl PtrackInputs {
                     .placeholder("Server address, e.g. http://localhost:7878")
             }),
             key: cx.new(|cx| InputState::new(window, cx).placeholder("ptk_…").masked(true)),
+            filled: String::new(),
         }
     }
 }
 
 /// The kept connection, as the page shows it. Reads the Keychain.
-fn look(auth: &tempest_linear::Auth) -> tempest_linear::Result<PtrackSettings> {
-    Ok(PtrackSettings {
-        connection: Some(Ok(auth.connection()?)),
-        address: auth.server_address()?,
-        can_write: auth.has_write_scope()?,
+fn look(auth: &tempest_linear::Auth) -> PtrackSettings {
+    let read = || -> tempest_linear::Result<PtrackSettings> {
+        Ok(PtrackSettings {
+            connection: Some(Ok(auth.connection()?)),
+            address: auth.server_address()?,
+            can_write: auth.has_write_scope()?,
+            ..Default::default()
+        })
+    };
+    read().unwrap_or_else(|error| PtrackSettings {
+        connection: Some(Err(error.to_string())),
         ..Default::default()
     })
 }
@@ -76,32 +88,37 @@ impl AppCore {
         }
         self.ptrack_settings.busy = Some(busy);
         self.ptrack_settings.error = None;
+        self.ptrack_settings.round += 1;
         cx.notify();
         let client = self.trackers.ptrack.client().clone();
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let (outcome, seen) = cx
                 .background_executor()
-                .spawn(async move {
-                    step(&client)?;
-                    look(client.auth())
-                })
+                .spawn(async move { (step(&client), look(client.auth())) })
                 .await;
             let worked = outcome.is_ok();
             let _ = this.update(cx, |this, cx| {
-                match outcome {
-                    Ok(settings) => {
-                        this.ptrack_settings = settings;
-                        this.linear_auto.teams.ptrack = None;
-                    }
-                    Err(error) => {
-                        this.ptrack_settings.busy = None;
-                        this.ptrack_settings.error = Some(error.to_string());
-                    }
+                this.ptrack_settings = PtrackSettings {
+                    error: outcome.err().map(|error| error.to_string()),
+                    round: this.ptrack_settings.round + 1,
+                    ..seen
+                };
+                if worked {
+                    this.linear_auto.teams.ptrack = None;
                 }
                 cx.notify();
             });
             worked
         })
+    }
+
+    /// Show what a look begun in `round` found. A step started or ended since
+    /// says how it left the connection itself.
+    fn show_ptrack_look(&mut self, round: u64, seen: PtrackSettings, cx: &mut Context<Self>) {
+        if self.ptrack_settings.round == round {
+            self.ptrack_settings = PtrackSettings { round, ..seen };
+            cx.notify();
+        }
     }
 
     /// Check a server's address and a key for it, then keep them.
@@ -137,12 +154,16 @@ impl AppView {
         };
         let address = inputs.address.read(cx).value().to_string();
         let key = inputs.key.read(cx).value().to_string();
-        let connected = self.core.update(cx, |core, cx| core.connect_ptrack(address, key, cx));
+        let connected =
+            self.core.update(cx, |core, cx| core.connect_ptrack(address.clone(), key, cx));
         cx.spawn_in(window, async move |this, cx| {
             // A key that was not kept stays, to try again: ptrack shows it once.
             if connected.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     inputs.key.update(cx, |input, cx| input.set_value("", window, cx));
+                    if let Some(inputs) = &mut this.ptrack_inputs {
+                        inputs.filled = address;
+                    }
                     this.show_ptrack_address(window, cx);
                 });
             }
@@ -150,33 +171,30 @@ impl AppView {
         .detach();
     }
 
-    /// Fill in the address of the server Tempest is connected to, unless one
-    /// is being typed.
+    /// Fill in the address of the server Tempest is connected to, unless
+    /// another was typed or a key was: a key is for the address beside it, and
+    /// must not end up beside another server's.
     fn show_ptrack_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(inputs) = &self.ptrack_inputs
+        if let Some(inputs) = &mut self.ptrack_inputs
             && let Some(address) = self.core.read(cx).ptrack_settings.address.clone()
             && !inputs.address.read(cx).focus_handle(cx).is_focused(window)
+            && inputs.address.read(cx).value().as_ref() == inputs.filled
+            && inputs.key.read(cx).value().is_empty()
         {
+            inputs.filled = address.clone();
             inputs.address.update(cx, |input, cx| input.set_value(address, window, cx));
         }
     }
 
     /// Look at the kept connection again, each time Settings opens.
     pub(super) fn load_ptrack_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let auth = self.core.read(cx).trackers.ptrack.client().auth().clone();
+        let core = self.core.read(cx);
+        let auth = core.trackers.ptrack.client().auth().clone();
+        let round = core.ptrack_settings.round;
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx.background_executor().spawn(async move { look(&auth) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.core.update(cx, |core, cx| {
-                    // A step under way says how it ended itself.
-                    if core.ptrack_settings.busy.is_none() {
-                        core.ptrack_settings = loaded.unwrap_or_else(|error| PtrackSettings {
-                            connection: Some(Err(error.to_string())),
-                            ..Default::default()
-                        });
-                        cx.notify();
-                    }
-                });
+                this.core.update(cx, |core, cx| core.show_ptrack_look(round, loaded, cx));
                 this.show_ptrack_address(window, cx);
             });
         })
@@ -351,7 +369,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::app_view::dialogs::{Dialog, DialogState, NewWorktreeMode};
+    use crate::app_view::dialogs::{Dialog, DialogState, NewWorktreeMode, in_another_tab};
     use crate::app_view::test_support::{app_on_repo, app_on_repo_in_root, eventually};
     use crate::app_view::{SourceRepo, Worktree};
 
@@ -468,16 +486,54 @@ mod tests {
         assert_eq!(connect(&address, "ptk_read", cx), None);
         view.read_with(cx, |app, cx| assert!(!app.core.read(cx).ptrack_settings.can_write));
 
-        view.update(cx, |app, cx| {
-            app.core.update(cx, |core, cx| core.disconnect_ptrack(cx));
+        // A key that was not kept stays with the address it was typed for, also
+        // when Settings opens again and finds the other server connected.
+        let fields = |cx: &mut VisualTestContext| {
+            inputs.address.read_with(cx, |address, cx| {
+                (address.value().to_string(), inputs.key.read(cx).value().to_string())
+            })
+        };
+        let look_again = |cx: &mut VisualTestContext| {
+            view.update_in(cx, |app, window, cx| app.load_ptrack_connection(window, cx));
+            cx.run_until_parked();
+        };
+        let other = "http://127.0.0.1:9";
+        assert!(connect(other, "ptk_other", cx).unwrap().contains("Could not reach"));
+        look_again(cx);
+        assert_eq!(fields(cx), (other.to_owned(), "ptk_other".to_owned()));
+        view.read_with(cx, |app, cx| {
+            let state = &app.core.read(cx).ptrack_settings;
+            assert_eq!(state.address.as_deref(), Some(address.as_str()), "still connected");
         });
-        eventually(cx, "disconnected", |cx| {
+        // Nor does a look that ends between typing the two change the address.
+        view.update_in(cx, |_, window, cx| {
+            inputs.key.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        look_again(cx);
+        assert_eq!(fields(cx), (other.to_owned(), String::new()));
+
+        // What a look found before disconnecting is not shown after it.
+        let (round, seen) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                let seen = look(core.trackers.ptrack.client().auth());
+                let round = core.ptrack_settings.round;
+                core.disconnect_ptrack(cx);
+                (round, seen)
+            })
+        });
+        assert_eq!(seen.address.as_deref(), Some(address.as_str()));
+        let disconnected = |cx: &mut VisualTestContext| {
             view.read_with(cx, |app, cx| {
                 let state = &app.core.read(cx).ptrack_settings;
                 state.address.is_none()
                     && matches!(state.connection, Some(Ok(Connection::NotConnected)))
             })
+        };
+        eventually(cx, "disconnected", disconnected);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.show_ptrack_look(round, seen, cx));
         });
+        assert!(disconnected(cx));
     }
 
     #[gpui_kit::test]
@@ -515,6 +571,31 @@ mod tests {
         ] {
             assert_eq!(submit(mode, &text, cx), Some(format!("That looks like {tab}")), "{text}");
         }
+
+        // From Issue is GitHub's. It names the tab of the repository's tracker:
+        // Linear with both connected and none chosen, or the only one there is.
+        let pointed_to = |tracker: IssueTracker, cx: &mut VisualTestContext| {
+            assert_eq!(submit(NewWorktreeMode::Issue, "TEM-9", cx), None);
+            let expected = in_another_tab(Some(tracker));
+            eventually(cx, "pointed to the tracker's tab", |cx| {
+                view.read_with(cx, |app, _| {
+                    let state = app.dialog.as_ref().unwrap();
+                    !state.busy && state.error.as_deref() == Some(expected.as_str())
+                })
+            });
+        };
+        pointed_to(IssueTracker::Linear, cx);
+        let both = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let both = core.trackers.clone();
+                let nowhere = tempest_linear::Endpoints::at("http://127.0.0.1:9");
+                let nothing = Arc::new(MemoryStore::default());
+                core.trackers.linear = provider(Auth::new(nothing, nowhere));
+                both
+            })
+        });
+        pointed_to(IssueTracker::Ptrack, cx);
+        view.update(cx, |app, cx| app.core.update(cx, |core, _| core.trackers = both));
 
         // An ID alone is in the tab's own tracker, and only that one is told.
         assert_eq!(submit(in_ptrack, "TEM-9", cx), None);
@@ -674,6 +755,59 @@ mod tests {
             ptrack.issue_state("TEM-9").as_deref() == Some("Done")
         });
         assert_eq!(linear.issue_state("TEM-10").as_deref(), Some("Todo"));
+    }
+
+    /// What keeps a ticket from being picked up is work on that ticket, or on
+    /// one of the same identifier in the same repository.
+    #[gpui_kit::test]
+    fn only_the_same_ticket_or_a_copy_here_is_passed_over(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let (linear, ptrack, repo) = connect_both(&view, cx);
+        ptrack.add_issue(ptrack_issue_json("PT-1", "On this server", "Take it", "me/pt-1"));
+        let elsewhere = scratch.config.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                // On disk only, as the command line leaves them until the app
+                // notices: another repository's worktree from a server used
+                // before, and one here from Linear's TEM-9.
+                let link = |source: &str, number: u32, id: &str, url: &str| {
+                    serde_json::json!({
+                        "source": source, "number": number, "title": "Under way",
+                        "identifier": id, "url": url,
+                    })
+                };
+                let links = serde_json::json!({
+                    elsewhere.to_string_lossy():
+                        link("ptrack", 1, "PT-1", "http://old.example.com/issue/PT-1"),
+                    scratch.worktree.as_str():
+                        link("linear", 9, "TEM-9", "https://linear.app/acme/issue/TEM-9/x"),
+                });
+                std::fs::write(scratch.config.join("issue-links.json"), links.to_string()).unwrap();
+                let settings = RepoSettings {
+                    issue_tracker: Some(IssueTracker::Ptrack),
+                    ptrack: Some(LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        max_concurrent: Some(3),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let manager = core.manager.clone().unwrap();
+                manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+                assert!(core.active_ticket_identifiers(&repo.id).is_empty());
+                core.repo_settings.insert(repo.path.clone(), settings);
+                core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+            });
+        });
+        eventually(cx, "PT-1 picked up", |cx| {
+            view.read_with(cx, |app, cx| {
+                worktree_of(app, &repo, IssueTracker::Ptrack, "PT-1", cx).is_some()
+            })
+        });
+        assert_eq!(ptrack.issue_state("PT-1").as_deref(), Some("In Progress"));
+        assert_eq!(ptrack.issue_state("TEM-9").as_deref(), Some("Todo"), "a copy waits");
+        assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("Todo"));
     }
 
     #[gpui_kit::test]

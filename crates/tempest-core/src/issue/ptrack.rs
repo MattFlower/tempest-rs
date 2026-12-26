@@ -29,14 +29,14 @@ fn split_address(text: &str) -> Option<(String, &str)> {
         !host.is_empty()
             && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     };
-    let valid = match host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
-        Some(address) => address.parse::<std::net::Ipv6Addr>().is_ok(),
-        None => named(host),
+    let host = match host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+        // The same address can be written with its zeros or without.
+        Some(address) => format!("[{}]", address.parse::<std::net::Ipv6Addr>().ok()?),
+        None => named(host).then(|| host.to_ascii_lowercase())?,
     };
-    if !valid || port == Some(0) {
+    if port == Some(0) {
         return None;
     }
-    let host = host.to_ascii_lowercase();
     let server = match port.filter(|port| *port != default_port) {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
@@ -110,6 +110,8 @@ mod tests {
             ("http://mini.local:80/", "http://mini.local"),
             ("https://tracker.example.com:80", "https://tracker.example.com:80"),
             ("http://[::1]:7878/graphql", "http://[::1]:7878"),
+            ("http://[0:0:0:0:0:0:0:1]:7878", "http://[::1]:7878"),
+            ("http://[FD00::0A]", "http://[fd00::a]"),
             ("http://localhost:7878/issue/TEM-9?x=1", "http://localhost:7878"),
             ("http://localhost:7878/mcp", "http://localhost:7878"),
         ] {

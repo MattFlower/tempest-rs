@@ -19,6 +19,7 @@ use tempest_core::config::{
 use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
 };
+use tempest_core::issue::LinkedIssue;
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
@@ -190,7 +191,7 @@ struct ArchiveOutcome {
     archived: tempest_core::worktree::ArchivedWorktree,
     ticket_warning: Option<String>,
     /// A ticket moved to Done.
-    done_ticket: Option<(IssueTracker, String)>,
+    done_ticket: Option<LinkedIssue>,
 }
 
 /// Inputs for one tracker's settings in Repository Settings.
@@ -389,6 +390,15 @@ pub(super) struct DialogState {
 pub(super) struct ContextMenu {
     pub position: Point<Pixels>,
     pub worktree: Worktree,
+}
+
+/// What New Worktree says of an issue that is not from the tab it was typed in.
+pub(super) fn in_another_tab(tracker: Option<IssueTracker>) -> String {
+    let (source, tab) = match tracker {
+        Some(tracker) => (tracker.name(), tracker.name()),
+        None => ("GitHub", "Issue"),
+    };
+    format!("That looks like a {source} issue — switch to From {tab}.")
 }
 
 /// The characters a worktree name may not contain, as in tempest2.
@@ -1181,8 +1191,34 @@ impl AppView {
                         _ => None,
                     };
                     // An ID alone is in the tracker of the tab it is typed in.
-                    let bare =
-                        || wanted.unwrap_or_else(|| self.core.read(cx).repo_tracker(&repo.path));
+                    // This one has none, and which it is can take the Keychain.
+                    if wanted.is_none()
+                        && tempest_core::issue::linear::parse_identifier(&typed).is_some()
+                    {
+                        state.busy = true;
+                        state.error = None;
+                        let dialog_id = state.id;
+                        let core = self.core.read(cx);
+                        let trackers = core.trackers.clone();
+                        let settings =
+                            core.repo_settings.get(&repo.path).cloned().unwrap_or_default();
+                        cx.spawn(async move |this, cx| {
+                            let tracker = cx
+                                .background_executor()
+                                .spawn(
+                                    async move { tempest_linear::tracker_of(&trackers, &settings) },
+                                )
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.dialog.as_ref().is_some_and(|open| open.id == dialog_id) {
+                                    this.fail_dialog(in_another_tab(Some(tracker)), cx);
+                                }
+                            });
+                        })
+                        .detach();
+                        return cx.notify();
+                    }
+                    let bare = || wanted.unwrap_or_default();
                     let Some(issue_ref) = tempest_core::issue::parse_any_issue_target(&typed, bare)
                     else {
                         let error = match wanted {
@@ -1196,12 +1232,7 @@ impl AppView {
                     };
                     let found = issue_ref.source.tracker();
                     if found != wanted {
-                        let source = issue_ref.source.display_name();
-                        let tab = found.map_or("Issue", IssueTracker::name);
-                        return self.fail_dialog(
-                            format!("That looks like a {source} issue — switch to From {tab}."),
-                            cx,
-                        );
+                        return self.fail_dialog(in_another_tab(found), cx);
                     }
                     let Some(provider) = self.core.read(cx).issue_provider(mode) else {
                         return;
@@ -6833,9 +6864,7 @@ impl AppCore {
                                 linked.workspace().as_deref(),
                                 target,
                             ) {
-                                Ok(done) => {
-                                    (done.cleanup_warning, Some((tracker, identifier.to_owned())))
-                                }
+                                Ok(done) => (done.cleanup_warning, Some(linked)),
                                 Err(error) => (
                                     Some(format!(
                                         "Archived {}, but could not move {tracker} issue {identifier} to \"{target}\": {error}",
@@ -6927,8 +6956,8 @@ impl AppCore {
                         {
                             this.schedule_save(cx);
                         }
-                        if let Some((tracker, id)) = done_ticket {
-                            this.clear_local_claim(tracker, &id);
+                        if let Some(ticket) = done_ticket {
+                            this.clear_local_claim(&ticket);
                         }
                         // A freed slot may let automatic pickup claim the
                         // next available ticket right away.

@@ -65,6 +65,13 @@ fn connecting_checks_the_address_the_key_and_what_it_may_do() {
         assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
     }
 
+    // A failure that says nothing about the key is not taken for permission.
+    fake.set_update_error(Some("Database unavailable"));
+    let error = client.connect_ptrack(&fake.address(), "ptk_full").unwrap_err().to_string();
+    assert!(error.contains("Database unavailable"), "{error}");
+    assert_eq!(client.auth().connection().unwrap(), Connection::NotConnected);
+    fake.set_update_error(None);
+
     // The server is named by its address, which may be pasted from a page of it.
     let pasted = format!("{}/issue/TEM-9", fake.address());
     let Connection::ApiKey(Some(account)) = client.connect_ptrack(&pasted, " ptk_full \n").unwrap()

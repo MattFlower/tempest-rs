@@ -5,9 +5,9 @@
 //! creates worktrees for them, and launches agents to work on them until
 //! completion.
 //!
-//! A ticket is known by its tracker and identifier together ([`Ticket`]): both
-//! trackers can have a `TEM-9`. One already picked up stays with the tracker it
-//! came from, whatever its repository chooses later.
+//! A ticket is known by its tracker, its ptrack server and its identifier
+//! together ([`Ticket`]): each can have a `TEM-9`. One already picked up stays
+//! with the tracker it came from, whatever its repository chooses later.
 //!
 //! Also provides cached loading of teams and workflow states for
 //! Repository Settings. All HTTP calls, Git/Jujutsu commands, and agent
@@ -26,7 +26,9 @@ use tempest_core::config::{
     IssueTracker, LinearRepoConfig, Paths, PerTracker, RepoSettings, write_atomic_private_under,
 };
 use tempest_core::fan_out::reserve_agent_slots;
-use tempest_core::issue::{IssueDetail, IssueLinkStore, LinkedIssue, auto_pickup_agent_prompt};
+use tempest_core::issue::{
+    IssueDetail, IssueLinkStore, LinkedIssue, auto_pickup_agent_prompt, url_workspace,
+};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
 use tempest_core::types::{AgentKind, PaneTabKind};
@@ -42,11 +44,29 @@ const POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a ticket whose worktree creation failed is skipped before retrying.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
-/// A ticket's tracker and its identifier, in uppercase.
-type Ticket = (IssueTracker, String);
+/// One ticket, told apart from others of the same identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Ticket {
+    tracker: IssueTracker,
+    /// The server it is on, in ptrack. Linear is one place.
+    server: Option<String>,
+    /// Its identifier, in uppercase.
+    id: String,
+}
 
-fn linked_ticket(link: &LinkedIssue) -> Option<Ticket> {
-    Some((link.source.tracker()?, link.identifier.as_ref()?.to_ascii_uppercase()))
+impl Ticket {
+    fn new(tracker: IssueTracker, identifier: &str, url: &str) -> Self {
+        Self { tracker, server: ticket_server(tracker, url), id: identifier.to_ascii_uppercase() }
+    }
+
+    fn linked(link: &LinkedIssue) -> Option<Self> {
+        Some(Self::new(link.source.tracker()?, link.identifier.as_ref()?, &link.url))
+    }
+}
+
+/// The ptrack server in a ticket's address.
+fn ticket_server(tracker: IssueTracker, url: &str) -> Option<String> {
+    (tracker == IssueTracker::Ptrack).then(|| url_workspace(tracker, url)).flatten()
 }
 
 /// Live status of automatic ticket pickup for one repository.
@@ -429,7 +449,7 @@ impl AppCore {
             .into_iter()
             .flatten()
             .filter_map(|wt| self.issue_links.get(&wt.path))
-            .filter_map(|link| linked_ticket(link).map(|(_, id)| id))
+            .filter_map(|link| Ticket::linked(link).map(|ticket| ticket.id))
             .collect()
     }
 
@@ -596,8 +616,10 @@ impl AppCore {
     /// Forget a ticket from `locally_claimed` once its tracker has moved it
     /// to a completed/terminal state on archive so an intentionally reopened
     /// ticket can be picked up again.
-    pub(super) fn clear_local_claim(&self, tracker: IssueTracker, identifier: &str) {
-        self.linear_auto.locally_claimed.lock().remove(&(tracker, identifier.to_ascii_uppercase()));
+    pub(super) fn clear_local_claim(&self, link: &LinkedIssue) {
+        if let Some(ticket) = Ticket::linked(link) {
+            self.linear_auto.locally_claimed.lock().remove(&ticket);
+        }
     }
 
     /// Stop any in-flight pickup batch for `repo_path` before it claims another
@@ -1035,22 +1057,29 @@ impl AppCore {
                             .iter()
                             .filter(|(wt_path, _)| Path::new(wt_path).exists())
                             .filter_map(|(wt_path, link)| {
-                                Some((canon(wt_path), linked_ticket(link)?))
+                                Some((canon(wt_path), Ticket::linked(link)?))
                             })
                             .collect()
                     };
 
-                    // Another repository's ticket of the other tracker is not this
-                    // one, whatever its identifier.
-                    let same_tracker = |links: &HashMap<std::path::PathBuf, Ticket>| {
-                        links
-                            .values()
-                            .filter(|(own, _)| *own == tracker)
-                            .map(|(_, id)| id.clone())
-                            .collect::<Vec<_>>()
-                    };
+                    // Identifiers not to take: those linked in the same place, and
+                    // any this repository is working on, most likely as a copy.
+                    // Another repository's ticket from elsewhere is not this one,
+                    // whatever its identifier.
+                    let server =
+                        candidates.first().and_then(|first| ticket_server(tracker, &first.url));
+                    let taken_ids =
+                        |links: &HashMap<std::path::PathBuf, Ticket>, own: &[Worktree]| {
+                            let here = own.iter().filter_map(|wt| links.get(&canon(&wt.path)));
+                            links
+                                .values()
+                                .filter(|link| link.tracker == tracker && link.server == server)
+                                .chain(here)
+                                .map(|link| link.id.clone())
+                                .collect::<HashSet<_>>()
+                        };
                     let mut known_ids = active_links;
-                    known_ids.extend(same_tracker(&load_live_disk_links()));
+                    known_ids.extend(taken_ids(&load_live_disk_links(), &[]));
 
                     let mut picked = Vec::new();
                     let mut bad_teams: HashSet<String> = HashSet::new();
@@ -1076,7 +1105,7 @@ impl AppCore {
                         // Atomically claim this identifier across all repositories
                         // in this Tempest process (and check `locally_claimed`
                         // under lock when In Progress transitions are disabled).
-                        let ticket = (tracker, id_upper.clone());
+                        let ticket = Ticket::new(tracker, &id_upper, &candidate.url);
                         let _in_process_guard = {
                             if !move_to_in_progress && locally_claimed.lock().contains(&ticket) {
                                 continue;
@@ -1095,15 +1124,15 @@ impl AppCore {
                         // worktrees created concurrently via CLI/MCP or manually
                         // never push automatic pickup over `max_concurrent`.
                         let live_links = load_live_disk_links();
-                        known_ids.extend(same_tracker(&live_links));
+                        let live_wts = manager.lock().current_worktrees(&repo.id);
+                        known_ids.extend(taken_ids(&live_links, &live_wts));
                         if known_ids.contains(&id_upper) {
                             continue;
                         }
-                        let repo_active_count = {
-                            let mgr = manager.lock();
-                            let wts = mgr.current_worktrees(&repo.id);
-                            wts.iter().filter(|wt| live_links.contains_key(&canon(&wt.path))).count()
-                        };
+                        let repo_active_count = live_wts
+                            .iter()
+                            .filter(|wt| live_links.contains_key(&canon(&wt.path)))
+                            .count();
                         if repo_active_count >= max_concurrent {
                             break;
                         }
@@ -1208,16 +1237,19 @@ impl AppCore {
                         enum CreateAttempt {
                             Created(Box<tempest_core::worktree::CreatedWorktree>),
                             AlreadyLinked,
+                            CopyLinked,
                             CapacityFull,
                             Failed(String),
                         }
                         let attempt = {
                             let mut mgr = manager.lock();
                             let live_links_now = load_live_disk_links();
+                            let live_wts = mgr.current_worktrees(&repo.id);
                             if live_links_now.values().any(|own| *own == ticket) {
                                 CreateAttempt::AlreadyLinked
+                            } else if taken_ids(&live_links_now, &live_wts).contains(&id_upper) {
+                                CreateAttempt::CopyLinked
                             } else {
-                                let live_wts = mgr.current_worktrees(&repo.id);
                                 let repo_active_now = live_wts
                                     .iter()
                                     .filter(|wt| live_links_now.contains_key(&canon(&wt.path)))
@@ -1255,6 +1287,29 @@ impl AppCore {
                         let created = match attempt {
                             CreateAttempt::Created(created) => *created,
                             CreateAttempt::AlreadyLinked => {
+                                known_ids.insert(id_upper);
+                                continue;
+                            }
+                            // Nothing works on this one, so give it back.
+                            CreateAttempt::CopyLinked => {
+                                let rb_errs = rollback_linear_claim(
+                                    &client,
+                                    &issue.summary.id,
+                                    previous_state_id.as_deref(),
+                                    claim_attachment_id.as_deref(),
+                                );
+                                if !rb_errs.is_empty() {
+                                    failed_issues.push((
+                                        id_upper.clone(),
+                                        append_rollback_errors(
+                                            tracker,
+                                            format!(
+                                                "This repository began work on another {id_upper} before worktree creation"
+                                            ),
+                                            rb_errs,
+                                        ),
+                                    ));
+                                }
                                 known_ids.insert(id_upper);
                                 continue;
                             }
@@ -1493,7 +1548,7 @@ impl AppCore {
                         this.linear_auto
                             .locally_claimed
                             .lock()
-                            .insert((tracker, id.to_ascii_uppercase()));
+                            .insert(Ticket::new(tracker, id, &item.detail.url));
                     }
                     this.issue_links.insert(item.worktree.path.clone(), item.detail.to_linked());
                     this.reconcile_linear_tab(

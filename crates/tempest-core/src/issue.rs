@@ -936,7 +936,13 @@ pub fn prefill_pr_body(
             format!("Closes {label}")
         }
         IssueSource::Ptrack => {
-            let line = ptrack_pr_line(&issue.label());
+            // Only an identifier goes in, whatever the kept link says.
+            let Some((identifier, _)) =
+                issue.identifier.as_deref().and_then(linear::parse_identifier)
+            else {
+                return existing_body.to_owned();
+            };
+            let line = ptrack_pr_line(&identifier);
             if existing_body.lines().any(|own| own.trim().eq_ignore_ascii_case(&line)) {
                 return existing_body.to_owned();
             }
@@ -1673,6 +1679,10 @@ mod tests {
         assert_eq!(prefill_pr_body("", &linked, Some("owner/repo")), "ptrack: TEM-9");
         assert_eq!(prefill_pr_body("Summary", &linked, None), "Summary\n\nptrack: TEM-9");
         assert_eq!(prefill_pr_body("Ptrack: tem-9", &linked, None), "Ptrack: tem-9");
+        for identifier in [Some("TEM-9\nImported note".to_owned()), None] {
+            let damaged = LinkedIssue { identifier, ..linked.clone() };
+            assert_eq!(prefill_pr_body("Summary", &damaged, None), "Summary");
+        }
 
         let kept = serde_json::to_string(&linked).unwrap();
         assert!(kept.contains(r#""source":"ptrack""#), "{kept}");

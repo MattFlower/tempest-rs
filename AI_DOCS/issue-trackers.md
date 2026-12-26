@@ -13,7 +13,8 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
 
 - **An issue Tempest already knows** carries its `IssueSource` in
   `issue-links.json`, `linear-pending-launches.json` and every claim
-  (`Ticket` in `linear_auto.rs`). Everything done to it later (Done on
+  (`Ticket` in `linear_auto.rs`, which in ptrack also has the server: one used
+  before can have had the same identifiers). Everything done to it later (Done on
   archive, a rollback) uses that tracker and *that tracker's* settings,
   whatever the repository has chosen since. A record without a source is from
   Linear.
@@ -37,7 +38,9 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
 
 - **The address is part of the sign-in** (`Credentials::Ptrack`), http or
   https on any port. The key is only ever sent to that address: an issue
-  address on another server is refused before anything is sent.
+  address on another server is refused before anything is sent. In Settings a
+  typed key stays beside the address it was typed for
+  (`show_ptrack_address`), never beside the one a reload fills in.
 - **Issue addresses are rewritten** to the connected address
   (`ptrack::set_issue_urls`). ptrack makes them from the request, and an
   archived worktree's ticket is only moved if its server

@@ -144,8 +144,9 @@ session, a ticket, a fix here, or nothing. Easy to get wrong:
   checks, and are withheld as `already_decided`. Reviewers
   word one problem differently each time, so nothing simpler matches; a wrong
   match hides a real problem, which is why they are counted and not dropped.
-- **Tempest does not file the ticket; the agent does**, told where: Linear
-  when the repository has a team key in its settings, else GitHub. Many
+- **Tempest does not file the ticket; the agent does**, told where: the
+  repository's issue tracker (Linear or ptrack) when it has a team key in its
+  settings, else GitHub. Many
   follow-ups are possible leaks, so for a security finding the agent is told
   to ask again before filing one that others can read (marked security, or a
   secret or private data leak). A fix here is remembered only once the agent

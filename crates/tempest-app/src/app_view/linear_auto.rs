@@ -1,11 +1,16 @@
-//! Automatic Linear ticket pickup: continually watches repositories that have
-//! Linear auto-pickup enabled, claims "Available" tickets up to each
-//! repository's concurrency limit (transitioning them to "In Progress" so
-//! nothing else picks them up twice), creates worktrees for them, and launches
-//! agents to work on them until completion.
+//! Automatic ticket pickup from Linear or ptrack: continually watches
+//! repositories that have it enabled, in the one tracker each has chosen,
+//! claims "Available" tickets up to each repository's concurrency limit
+//! (transitioning them to "In Progress" so nothing else picks them up twice),
+//! creates worktrees for them, and launches agents to work on them until
+//! completion.
 //!
-//! Also provides cached loading of Linear teams and workflow states for
-//! Repository Settings. All Linear HTTP calls, Git/Jujutsu commands, and agent
+//! A ticket is known by its tracker and identifier together ([`Ticket`]): both
+//! trackers can have a `TEM-9`. One already picked up stays with the tracker it
+//! came from, whatever its repository chooses later.
+//!
+//! Also provides cached loading of teams and workflow states for
+//! Repository Settings. All HTTP calls, Git/Jujutsu commands, and agent
 //! launches run off the main thread.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,9 +22,11 @@ use std::time::{Duration, Instant};
 use gpui_kit::Context;
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::LaunchAgentParams;
-use tempest_core::config::{LinearRepoConfig, Paths, write_atomic_private_under};
+use tempest_core::config::{
+    IssueTracker, LinearRepoConfig, Paths, PerTracker, RepoSettings, write_atomic_private_under,
+};
 use tempest_core::fan_out::reserve_agent_slots;
-use tempest_core::issue::{IssueDetail, IssueLinkStore, IssueSource, auto_pickup_agent_prompt};
+use tempest_core::issue::{IssueDetail, IssueLinkStore, LinkedIssue, auto_pickup_agent_prompt};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
 use tempest_core::types::{AgentKind, PaneTabKind};
@@ -35,7 +42,14 @@ const POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a ticket whose worktree creation failed is skipped before retrying.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
-/// Live status of automatic Linear ticket pickup for one repository.
+/// A ticket's tracker and its identifier, in uppercase.
+type Ticket = (IssueTracker, String);
+
+fn linked_ticket(link: &LinkedIssue) -> Option<Ticket> {
+    Some((link.source.tracker()?, link.identifier.as_ref()?.to_ascii_uppercase()))
+}
+
+/// Live status of automatic ticket pickup for one repository.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RepoPickupStatus {
     pub last_checked_ms: Option<u64>,
@@ -48,12 +62,12 @@ pub(super) struct RepoPickupStatus {
     pub max_concurrent: usize,
 }
 
-/// Process-wide state for automatic Linear ticket pickup and team/state lookup.
+/// Process-wide state for automatic ticket pickup and team/state lookup.
 pub(super) struct LinearAutoState {
-    /// Unique ID for this Tempest process, written into Linear claim attachments
+    /// Unique ID for this Tempest process, written into claim attachments
     /// so competing machines can tell whose claim survived.
     pub instance_id: String,
-    /// How long to wait after writing a Linear claim attachment before verifying
+    /// How long to wait after writing a claim attachment before verifying
     /// it was not overwritten by another Tempest instance.
     pub claim_verify_delay: Duration,
     /// Repository paths with a poll/pickup task currently running off the main thread.
@@ -64,30 +78,30 @@ pub(super) struct LinearAutoState {
     /// Per-repository cancellation flag signaled when repository settings change
     /// so an in-flight batch stops before claiming more tickets.
     pub in_flight_cancel: HashMap<String, Arc<AtomicBool>>,
-    /// Uppercase issue identifiers currently being claimed by any repository
+    /// Tickets currently being claimed by any repository
     /// worker in this Tempest process, preventing overlapping repositories from
     /// picking up the same ticket concurrently.
-    pub in_process_claims: Arc<parking_lot::Mutex<HashSet<String>>>,
+    pub in_process_claims: Arc<parking_lot::Mutex<HashSet<Ticket>>>,
     /// Last time each repository was polled.
     pub last_poll: HashMap<String, Instant>,
     /// Repositories scheduled to poll on the next tick (e.g. after archive or settings save).
     pub due_now: HashSet<String>,
-    /// Per-repository status shown in Settings → Linear and the sidebar.
+    /// Per-repository status shown in Settings and the sidebar.
     pub status: HashMap<String, RepoPickupStatus>,
     /// `(repo_path, uppercase_issue_id)` on cooldown after a local creation or
     /// per-team workflow state failure.
     pub cooldowns: HashMap<(String, String), (Instant, String)>,
-    /// Uppercase issue identifiers already picked up when `move_to_in_progress` is off,
+    /// Tickets already picked up when `move_to_in_progress` is off,
     /// shared across repositories and cleared when a ticket is transitioned to Done.
-    pub locally_claimed: Arc<parking_lot::Mutex<HashSet<String>>>,
-    /// Temporarily pause automatic pickup across all repositories.
-    pub paused: bool,
+    pub locally_claimed: Arc<parking_lot::Mutex<HashSet<Ticket>>>,
+    /// Temporarily pause automatic pickup from a tracker, across all repositories.
+    pub paused: PerTracker<bool>,
     /// Shared pause signal read by in-flight workers before each ticket claim.
-    pub paused_flag: Arc<AtomicBool>,
-    /// Cached Linear teams and their workflow states for Repository Settings.
-    pub teams: Option<Result<Vec<TeamWithStates>, String>>,
+    pub paused_flag: PerTracker<Arc<AtomicBool>>,
+    /// Cached teams and their workflow states for Repository Settings.
+    pub teams: PerTracker<Option<Result<Vec<TeamWithStates>, String>>>,
     /// Whether a team/state fetch is currently in flight.
-    pub teams_loading: bool,
+    pub teams_loading: PerTracker<bool>,
     /// Repositories whose durable pending-launch store has been checked at least
     /// once since startup so crashed worktrees recover even at capacity.
     pub recovered_on_startup: HashSet<String>,
@@ -102,7 +116,7 @@ pub(super) struct LinearAutoState {
     pub pending_auto_pickup_save: HashMap<String, bool>,
 }
 
-/// Sidebar toggle state for a repository's automatic Linear ticket pickup.
+/// Sidebar toggle state for a repository's automatic ticket pickup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinearAutoToggleState {
     /// Automatic pickup has never been configured for this repository.
@@ -130,10 +144,10 @@ impl Default for LinearAutoState {
             status: HashMap::new(),
             cooldowns: HashMap::new(),
             locally_claimed: Arc::new(parking_lot::Mutex::new(HashSet::new())),
-            paused: false,
-            paused_flag: Arc::new(AtomicBool::new(false)),
-            teams: None,
-            teams_loading: false,
+            paused: PerTracker::default(),
+            paused_flag: PerTracker::default(),
+            teams: PerTracker::default(),
+            teams_loading: PerTracker::default(),
             recovered_on_startup: HashSet::new(),
             has_pending_launches: HashSet::new(),
             saving_auto_pickup: HashSet::new(),
@@ -142,7 +156,7 @@ impl Default for LinearAutoState {
     }
 }
 
-/// What Settings → Linear shows while the global limit on active agents
+/// What Settings shows while the global limit on active agents
 /// keeps pickup from starting another agent.
 fn agent_cap_wait_message(active: usize, cap: usize) -> String {
     format!(
@@ -150,12 +164,13 @@ fn agent_cap_wait_message(active: usize, cap: usize) -> String {
     )
 }
 
-/// Durable record of a newly created Linear worktree whose agent has not yet
+/// Durable record of a newly created ticket worktree whose agent has not yet
 /// finished launching. Persisted to `linear-pending-launches.json` so a crash
 /// or restart between `create_worktree_from_issue` and `control.launch` resumes
 /// the agent instead of stranding a pickup slot.
 #[derive(Clone, Debug)]
 struct PendingLinearLaunch {
+    tracker: IssueTracker,
     repo_id: String,
     repo_path: String,
     worktree_path: String,
@@ -168,6 +183,7 @@ struct PendingLinearLaunch {
 impl PendingLinearLaunch {
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
+            "tracker": self.tracker,
             "repoId": self.repo_id,
             "repoPath": self.repo_path,
             "worktreePath": self.worktree_path,
@@ -180,6 +196,11 @@ impl PendingLinearLaunch {
 
     fn from_json(v: &serde_json::Value) -> Option<Self> {
         Some(Self {
+            // Linear was the only one before this was recorded.
+            tracker: match v.get("tracker") {
+                Some(tracker) => serde_json::from_value(tracker.clone()).ok()?,
+                None => IssueTracker::Linear,
+            },
             repo_id: v["repoId"].as_str()?.to_owned(),
             repo_path: v["repoPath"].as_str()?.to_owned(),
             worktree_path: v["worktreePath"].as_str()?.to_owned(),
@@ -265,49 +286,64 @@ fn unique_issue_names(
     (format!("{base_wt}-{suffix}"), format!("{base_branch}-{suffix}"))
 }
 
-/// Best-effort rollback of a Linear claim when local worktree creation or
+/// Best-effort rollback of a claim when local worktree creation or
 /// agent launch fails. Returns any rollback failure messages so callers surface
 /// incomplete compensation rather than silently leaving a ticket In Progress.
 fn rollback_linear_claim(
-    linear_client: &tempest_linear::LinearClient,
+    client: &tempest_linear::LinearClient,
     issue_id: &str,
     previous_state_id: Option<&str>,
     claim_attachment_id: Option<&str>,
 ) -> Vec<String> {
+    let tracker = client.tracker();
     let mut errors = Vec::new();
     if let Some(prev_state_id) = previous_state_id
-        && let Err(err) = linear_client.update_issue_state(issue_id, prev_state_id)
+        && let Err(err) = client.update_issue_state(issue_id, prev_state_id)
     {
-        errors.push(format!("could not restore previous Linear status: {err}"));
+        errors.push(format!("could not restore previous {tracker} status: {err}"));
     }
     if let Some(att_id) = claim_attachment_id
-        && let Err(err) = linear_client.delete_attachment(att_id)
+        && let Err(err) = client.delete_attachment(att_id)
     {
-        errors.push(format!("could not remove Linear claim marker: {err}"));
+        errors.push(format!("could not remove {tracker} claim marker: {err}"));
     }
     errors
 }
 
-fn append_rollback_errors(base: String, rollback_errors: Vec<String>) -> String {
+fn append_rollback_errors(
+    tracker: IssueTracker,
+    base: String,
+    rollback_errors: Vec<String>,
+) -> String {
     if rollback_errors.is_empty() {
         base
     } else {
         format!(
-            "{base} (rollback incomplete: {}; ticket may still be In Progress in Linear)",
+            "{base} (rollback incomplete: {}; ticket may still be In Progress in {tracker})",
             rollback_errors.join("; ")
         )
     }
 }
 
-/// RAII guard that releases an issue identifier from `in_process_claims` when dropped.
+/// A tracker's settings for a repository with automatic pickup turned on or off.
+fn with_auto_pickup(
+    config: Option<LinearRepoConfig>,
+    enabled: bool,
+) -> Result<Option<LinearRepoConfig>, String> {
+    let config = LinearRepoConfig { auto_pickup: Some(enabled), ..config.unwrap_or_default() };
+    config.validate()?;
+    Ok(config.normalized())
+}
+
+/// RAII guard that releases a ticket from `in_process_claims` when dropped.
 struct InProcessClaimGuard {
-    claims: Arc<parking_lot::Mutex<HashSet<String>>>,
-    id: String,
+    claims: Arc<parking_lot::Mutex<HashSet<Ticket>>>,
+    ticket: Ticket,
 }
 
 impl Drop for InProcessClaimGuard {
     fn drop(&mut self) {
-        self.claims.lock().remove(&self.id);
+        self.claims.lock().remove(&self.ticket);
     }
 }
 
@@ -320,6 +356,7 @@ struct PickedUpTicket {
 }
 
 struct RecoveredLaunch {
+    tracker: IssueTracker,
     worktree_path: String,
     issue_label: String,
     issue_title: String,
@@ -328,6 +365,7 @@ struct RecoveredLaunch {
 }
 
 struct PollOutcome {
+    tracker: IssueTracker,
     repo_id: String,
     repo_path: String,
     repo_name: String,
@@ -343,7 +381,7 @@ struct PollOutcome {
 }
 
 impl AppCore {
-    /// Start the process-wide background loop for automatic Linear ticket pickup.
+    /// Start the process-wide background loop for automatic ticket pickup.
     pub(super) fn start_linear_auto(&mut self, cx: &mut Context<Self>) {
         if !self.live {
             return;
@@ -359,51 +397,63 @@ impl AppCore {
         self._tasks.push(task);
     }
 
-    /// Fetch Linear teams and their workflow states off the main thread for
-    /// Repository Settings status pickers.
-    pub(super) fn load_linear_teams(&mut self, cx: &mut Context<Self>) {
-        if self.linear_auto.teams_loading {
+    /// Fetch a tracker's teams and their workflow states off the main thread
+    /// for Repository Settings status pickers.
+    pub(super) fn load_tracker_teams(&mut self, tracker: IssueTracker, cx: &mut Context<Self>) {
+        if self.linear_auto.teams_loading[tracker] {
             return;
         }
-        self.linear_auto.teams_loading = true;
-        let client = self.linear.client().clone();
+        self.linear_auto.teams_loading[tracker] = true;
+        let client = self.trackers[tracker].client().clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { client.list_teams().map_err(|err| err.to_string()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.linear_auto.teams_loading = false;
-                this.linear_auto.teams = Some(result);
+                this.linear_auto.teams_loading[tracker] = false;
+                this.linear_auto.teams[tracker] = Some(result);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Uppercase identifiers of Linear issues currently linked to worktrees of `repo_id`.
-    pub(super) fn active_linear_identifiers(&self, repo_id: &str) -> HashSet<String> {
+    /// Uppercase identifiers of the tickets currently linked to worktrees of
+    /// `repo_id`. A repository that changed its tracker counts those it took
+    /// from the one before, and does not take a ticket of the same identifier
+    /// while it is still working on one: most likely it is a copy.
+    pub(super) fn active_ticket_identifiers(&self, repo_id: &str) -> HashSet<String> {
         self.worktrees
             .get(repo_id)
             .into_iter()
             .flatten()
             .filter_map(|wt| self.issue_links.get(&wt.path))
-            .filter(|link| link.source == IssueSource::Linear)
-            .filter_map(|link| link.identifier.as_ref().map(|id| id.to_ascii_uppercase()))
+            .filter_map(|link| linked_ticket(link).map(|(_, id)| id))
             .collect()
     }
 
-    /// Pause or resume automatic Linear ticket pickup across all repositories.
-    pub(super) fn set_linear_auto_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
-        self.linear_auto.paused = paused;
-        self.linear_auto.paused_flag.store(paused, Ordering::SeqCst);
+    /// The tracker chosen for a repository; Linear when none was.
+    pub(super) fn repo_tracker(&self, repo_path: &str) -> IssueTracker {
+        self.repo_settings.get(repo_path).map(RepoSettings::tracker).unwrap_or_default()
+    }
+
+    /// Pause or resume automatic pickup from `tracker` across all repositories.
+    pub(super) fn set_auto_pickup_paused(
+        &mut self,
+        tracker: IssueTracker,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.linear_auto.paused[tracker] = paused;
+        self.linear_auto.paused_flag[tracker].store(paused, Ordering::SeqCst);
         if !paused {
             for repo in self.repos.clone() {
                 if self
                     .repo_settings
                     .get(&repo.path)
-                    .and_then(|s| s.linear.as_ref())
-                    .is_some_and(LinearRepoConfig::is_auto_pickup_enabled)
+                    .and_then(RepoSettings::auto_pickup)
+                    .is_some_and(|(chosen, _)| chosen == tracker)
                 {
                     self.linear_auto.due_now.insert(repo.path);
                 }
@@ -413,9 +463,11 @@ impl AppCore {
         cx.notify();
     }
 
-    /// Sidebar toggle state for `repo_path`'s automatic Linear ticket pickup.
+    /// Sidebar toggle state for `repo_path`'s automatic ticket pickup.
     pub(super) fn linear_auto_toggle_state(&self, repo_path: &str) -> LinearAutoToggleState {
-        let Some(cfg) = self.repo_settings.get(repo_path).and_then(|s| s.linear.as_ref()) else {
+        let tracker = self.repo_tracker(repo_path);
+        let Some(cfg) = self.repo_settings.get(repo_path).and_then(|s| s.tracker_config(tracker))
+        else {
             return LinearAutoToggleState::Unconfigured;
         };
         if cfg.is_auto_pickup_enabled() {
@@ -425,7 +477,10 @@ impl AppCore {
                 .get(repo_path)
                 .and_then(|s| s.last_error.as_ref())
                 .is_some();
-            LinearAutoToggleState::Enabled { globally_paused: self.linear_auto.paused, has_error }
+            LinearAutoToggleState::Enabled {
+                globally_paused: self.linear_auto.paused[tracker],
+                has_error,
+            }
         } else if cfg.is_auto_pickup_configured() {
             LinearAutoToggleState::Disabled
         } else {
@@ -433,8 +488,9 @@ impl AppCore {
         }
     }
 
-    /// Enable or disable automatic Linear ticket pickup for one repository and
-    /// persist the change to `repo-settings.json` off the main thread.
+    /// Enable or disable automatic ticket pickup for one repository, from the
+    /// tracker it has chosen, and persist the change to `repo-settings.json`
+    /// off the main thread.
     pub(super) fn set_repo_linear_auto_pickup(
         &mut self,
         repo_path: String,
@@ -442,10 +498,8 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let mut settings = self.repo_settings.get(&repo_path).cloned().unwrap_or_default();
-        let mut linear = settings.linear.take().unwrap_or_default();
-        linear.auto_pickup = Some(enabled);
-        linear.validate()?;
-        settings.linear = linear.normalized();
+        let config = settings.tracker_config_mut(settings.tracker());
+        *config = with_auto_pickup(config.take(), enabled)?;
         self.repo_settings.insert(repo_path.clone(), settings);
 
         self.cancel_linear_pickup_for_repo(&repo_path);
@@ -481,12 +535,11 @@ impl AppCore {
                     let mut manager = manager.lock();
                     let previous = manager.repo_settings(&path);
                     let mut latest = previous.clone();
-                    let mut linear = latest.linear.take().unwrap_or_default();
-                    linear.auto_pickup = Some(enabled);
-                    if let Err(err) = linear.validate() {
-                        return Err((err, previous));
+                    let config = latest.tracker_config_mut(latest.tracker());
+                    match with_auto_pickup(config.take(), enabled) {
+                        Ok(changed) => *config = changed,
+                        Err(err) => return Err((err, previous)),
                     }
-                    latest.linear = linear.normalized();
                     manager
                         .save_repo_settings(&path, &latest)
                         .map(|()| latest)
@@ -506,12 +559,8 @@ impl AppCore {
                         let was_enabled = this
                             .repo_settings
                             .get(&repo_path)
-                            .and_then(|s| s.linear.as_ref())
-                            .is_some_and(LinearRepoConfig::is_auto_pickup_enabled);
-                        let now_enabled = kept
-                            .linear
-                            .as_ref()
-                            .is_some_and(LinearRepoConfig::is_auto_pickup_enabled);
+                            .is_some_and(|s| s.auto_pickup().is_some());
+                        let now_enabled = kept.auto_pickup().is_some();
                         this.repo_settings.insert(repo_path.clone(), kept);
                         if was_enabled != now_enabled {
                             this.cancel_linear_pickup_for_repo(&repo_path);
@@ -524,9 +573,12 @@ impl AppCore {
                     }
                     Err((error, previous)) => {
                         let entry = this.repo_settings.entry(repo_path.clone()).or_default();
-                        let mut linear = entry.linear.take().unwrap_or_default();
-                        linear.auto_pickup = previous.linear.and_then(|l| l.auto_pickup);
-                        entry.linear = linear.normalized();
+                        let tracker = entry.tracker();
+                        let config = entry.tracker_config_mut(tracker);
+                        let mut restored = config.take().unwrap_or_default();
+                        restored.auto_pickup =
+                            previous.tracker_config(tracker).and_then(|c| c.auto_pickup);
+                        *config = restored.normalized();
                         this.cancel_linear_pickup_for_repo(&repo_path);
                         this.trigger_linear_pickup_for_repo(&repo_path, true, cx);
                         this.show_notice(
@@ -541,11 +593,11 @@ impl AppCore {
         .detach();
     }
 
-    /// Forget a ticket from `locally_claimed` once Linear has transitioned it
+    /// Forget a ticket from `locally_claimed` once its tracker has moved it
     /// to a completed/terminal state on archive so an intentionally reopened
     /// ticket can be picked up again.
-    pub(super) fn clear_local_linear_claim(&self, identifier: &str) {
-        self.linear_auto.locally_claimed.lock().remove(&identifier.to_ascii_uppercase());
+    pub(super) fn clear_local_claim(&self, tracker: IssueTracker, identifier: &str) {
+        self.linear_auto.locally_claimed.lock().remove(&(tracker, identifier.to_ascii_uppercase()));
     }
 
     /// Stop any in-flight pickup batch for `repo_path` before it claims another
@@ -556,7 +608,7 @@ impl AppCore {
         }
     }
 
-    /// Trigger an immediate Linear check for `repo_path` (e.g. after archiving a
+    /// Trigger an immediate check for `repo_path` (e.g. after archiving a
     /// worktree, saving Repository Settings, or clicking "Check Now").
     /// When `clear_cooldowns` is true, failed-ticket cooldowns and prior errors
     /// for `repo_path` only are cleared first.
@@ -569,16 +621,11 @@ impl AppCore {
         let Some(repo) = self.repos.iter().find(|r| r.path == repo_path).cloned() else {
             return;
         };
-        let Some(cfg) = self
-            .repo_settings
-            .get(&repo.path)
-            .and_then(|s| s.linear.clone())
-            .filter(|c| c.is_auto_pickup_enabled())
-        else {
+        let Some((tracker, cfg)) = self.auto_pickup_config(&repo.path) else {
             self.linear_auto.status.remove(repo_path);
             return;
         };
-        if self.linear_auto.paused {
+        if self.linear_auto.paused[tracker] {
             return;
         }
         if clear_cooldowns {
@@ -591,14 +638,18 @@ impl AppCore {
             self.linear_auto.due_now.insert(repo.path);
             return;
         }
-        self.poll_linear_repo(repo, cfg, cx);
+        self.poll_linear_repo(repo, tracker, cfg, cx);
+    }
+
+    /// The tracker automatic pickup takes a repository's tickets from, and its
+    /// settings there, when it is on.
+    fn auto_pickup_config(&self, repo_path: &str) -> Option<(IssueTracker, LinearRepoConfig)> {
+        let (tracker, config) = self.repo_settings.get(repo_path)?.auto_pickup()?;
+        Some((tracker, config.clone()))
     }
 
     /// Poll every enabled repository that is due.
     pub(super) fn poll_linear_auto(&mut self, cx: &mut Context<Self>) {
-        if self.linear_auto.paused {
-            return;
-        }
         let now = Instant::now();
         self.linear_auto
             .cooldowns
@@ -609,11 +660,13 @@ impl AppCore {
         self.linear_auto.status.retain(|path, _| active_paths.contains(path));
 
         for repo in repos {
-            let cfg = self.repo_settings.get(&repo.path).and_then(|s| s.linear.clone());
-            let Some(cfg) = cfg.filter(LinearRepoConfig::is_auto_pickup_enabled) else {
+            let Some((tracker, cfg)) = self.auto_pickup_config(&repo.path) else {
                 self.linear_auto.status.remove(&repo.path);
                 continue;
             };
+            if self.linear_auto.paused[tracker] {
+                continue;
+            }
             // Leave `due_now` intact while a batch is already running so
             // completion sees the queued recheck request.
             if self.linear_auto.in_flight_repos.contains(&repo.path) {
@@ -626,16 +679,17 @@ impl AppCore {
                 .get(&repo.path)
                 .is_none_or(|last| now.saturating_duration_since(*last) >= POLL_INTERVAL);
             if forced || elapsed_due {
-                self.poll_linear_repo(repo, cfg, cx);
+                self.poll_linear_repo(repo, tracker, cfg, cx);
             }
         }
     }
 
-    /// Poll Linear for one repository and pick up available tickets up to its
+    /// Poll its tracker for one repository and pick up available tickets up to its
     /// configured concurrency cap.
     pub(super) fn poll_linear_repo(
         &mut self,
         repo: SourceRepo,
+        tracker: IssueTracker,
         linear_cfg: LinearRepoConfig,
         cx: &mut Context<Self>,
     ) {
@@ -645,7 +699,7 @@ impl AppCore {
         let Some(manager) = self.manager.clone() else {
             return;
         };
-        let active_links = self.active_linear_identifiers(&repo.id);
+        let active_links = self.active_ticket_identifiers(&repo.id);
         let max_concurrent = linear_cfg.effective_max_concurrent();
         let global_cap =
             tempest_core::fan_out::effective_agent_cap(self.config.max_concurrent_agents);
@@ -666,7 +720,7 @@ impl AppCore {
             status.last_checked_ms = Some(now_ms());
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             if changed {
-                self.show_notice(format!("Linear auto-pickup for {}: {err}", repo.name), cx);
+                self.show_notice(format!("{tracker} auto-pickup for {}: {err}", repo.name), cx);
             }
             cx.notify();
             return;
@@ -682,9 +736,9 @@ impl AppCore {
         }
 
         if self.live && self.host.is_none() {
-            let err =
-                "Automatic Linear ticket pickup requires herdr-core (hc) so agents can run in the background."
-                    .to_owned();
+            let err = format!(
+                "Automatic {tracker} ticket pickup requires herdr-core (hc) so agents can run in the background."
+            );
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             let changed = status.last_error.as_deref() != Some(err.as_str());
             status.last_error = Some(err.clone());
@@ -748,16 +802,16 @@ impl AppCore {
         let instance_id = self.linear_auto.instance_id.clone();
         let claim_verify_delay = self.linear_auto.claim_verify_delay;
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let paused_flag = self.linear_auto.paused_flag.clone();
+        let paused_flag = self.linear_auto.paused_flag[tracker].clone();
         let max_concurrent_agents = self.config.max_concurrent_agents;
-        let global_extra_prompt = self.config.linear_auto_pickup_instructions.clone();
+        let global_extra_prompt = self.config.auto_pickup_instructions(tracker).map(str::to_owned);
 
         self.linear_auto.in_flight_repos.insert(repo.path.clone());
         self.linear_auto.in_flight_slots.insert(repo.path.clone(), slots);
         self.linear_auto.in_flight_cancel.insert(repo.path.clone(), cancel_flag.clone());
         self.linear_auto.last_poll.insert(repo.path.clone(), now);
 
-        let linear_client = self.linear.client().clone();
+        let client = self.trackers[tracker].client().clone();
         let host = self.host.clone();
         let paths = self.paths.clone();
         let hook_binary = self.hook_binary.clone();
@@ -877,6 +931,7 @@ impl AppCore {
                                     tab.terminal_id = Some(launched.id);
                                     tab.reattach = true;
                                     recovered.push(RecoveredLaunch {
+                                        tracker: entry.tracker,
                                         worktree_path: entry.worktree_path,
                                         issue_label: entry.issue_label,
                                         issue_title: entry.issue_title,
@@ -901,6 +956,7 @@ impl AppCore {
                             let tab =
                                 default_worktree_tab(Some(entry.agent_kind.to_pane_tab_kind()));
                             recovered.push(RecoveredLaunch {
+                                tracker: entry.tracker,
                                 worktree_path: entry.worktree_path,
                                 issue_label: entry.issue_label,
                                 issue_title: entry.issue_title,
@@ -911,9 +967,10 @@ impl AppCore {
                     }
 
                     // If we only ran to check/recover pending launches (repository
-                    // already at capacity or global cap full), skip polling Linear.
+                    // already at capacity or global cap full), skip polling the tracker.
                     if slots == 0 {
                         return PollOutcome {
+                            tracker,
                             repo_id: repo.id,
                             repo_path: repo.path,
                             repo_name: repo.name,
@@ -928,10 +985,11 @@ impl AppCore {
                         };
                     }
 
-                    let candidates = match linear_client.find_available_issues(&linear_cfg) {
+                    let candidates = match client.find_available_issues(&linear_cfg) {
                         Ok(issues) => issues,
-                        Err(LinearError::NotConnected) => {
+                        Err(LinearError::NotConnected(_)) => {
                             return PollOutcome {
+                                tracker,
                                 repo_id: repo.id,
                                 repo_path: repo.path,
                                 repo_name: repo.name,
@@ -941,15 +999,15 @@ impl AppCore {
                                 has_remaining_pending,
                                 worktrees: None,
                                 failed_issues,
-                                error: Some(
-                                    "Not connected to Linear. Connect in Settings → Linear."
-                                        .to_owned(),
-                                ),
+                                error: Some(format!(
+                                    "Not connected to {tracker}. Connect in Settings → {tracker}."
+                                )),
                                 waiting: None,
                             };
                         }
                         Err(err) => {
                             return PollOutcome {
+                                tracker,
                                 repo_id: repo.id,
                                 repo_path: repo.path,
                                 repo_name: repo.name,
@@ -965,32 +1023,34 @@ impl AppCore {
                         }
                     };
 
-                    // Helper to collect live Linear links from `issue-links.json`,
+                    // Helper to collect live ticket links from `issue-links.json`,
                     // keyed by canonicalized path and ignoring stale links whose
                     // worktree directories were deleted outside Tempest.
                     let canon = |p: &str| {
                         std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p))
                     };
-                    let load_live_disk_links = || -> HashMap<std::path::PathBuf, String> {
+                    let load_live_disk_links = || -> HashMap<std::path::PathBuf, Ticket> {
                         IssueLinkStore::load(&paths)
                             .all()
                             .iter()
-                            .filter(|(wt_path, link)| {
-                                link.source == IssueSource::Linear && Path::new(wt_path).exists()
-                            })
+                            .filter(|(wt_path, _)| Path::new(wt_path).exists())
                             .filter_map(|(wt_path, link)| {
-                                Some((
-                                    canon(wt_path),
-                                    link.identifier.as_ref()?.to_ascii_uppercase(),
-                                ))
+                                Some((canon(wt_path), linked_ticket(link)?))
                             })
                             .collect()
                     };
 
+                    // Another repository's ticket of the other tracker is not this
+                    // one, whatever its identifier.
+                    let same_tracker = |links: &HashMap<std::path::PathBuf, Ticket>| {
+                        links
+                            .values()
+                            .filter(|(own, _)| *own == tracker)
+                            .map(|(_, id)| id.clone())
+                            .collect::<Vec<_>>()
+                    };
                     let mut known_ids = active_links;
-                    for id in load_live_disk_links().values() {
-                        known_ids.insert(id.clone());
-                    }
+                    known_ids.extend(same_tracker(&load_live_disk_links()));
 
                     let mut picked = Vec::new();
                     let mut bad_teams: HashSet<String> = HashSet::new();
@@ -1016,19 +1076,18 @@ impl AppCore {
                         // Atomically claim this identifier across all repositories
                         // in this Tempest process (and check `locally_claimed`
                         // under lock when In Progress transitions are disabled).
+                        let ticket = (tracker, id_upper.clone());
                         let _in_process_guard = {
-                            if !move_to_in_progress
-                                && locally_claimed.lock().contains(&id_upper)
-                            {
+                            if !move_to_in_progress && locally_claimed.lock().contains(&ticket) {
                                 continue;
                             }
                             let mut active_claims = in_process_claims.lock();
-                            if !active_claims.insert(id_upper.clone()) {
+                            if !active_claims.insert(ticket.clone()) {
                                 continue;
                             }
                             InProcessClaimGuard {
                                 claims: in_process_claims.clone(),
-                                id: id_upper.clone(),
+                                ticket: ticket.clone(),
                             }
                         };
 
@@ -1036,9 +1095,7 @@ impl AppCore {
                         // worktrees created concurrently via CLI/MCP or manually
                         // never push automatic pickup over `max_concurrent`.
                         let live_links = load_live_disk_links();
-                        for id in live_links.values() {
-                            known_ids.insert(id.clone());
-                        }
+                        known_ids.extend(same_tracker(&live_links));
                         if known_ids.contains(&id_upper) {
                             continue;
                         }
@@ -1052,7 +1109,7 @@ impl AppCore {
                         }
 
                         // In live mode, reserve a cross-process global agent slot
-                        // before claiming in Linear so concurrent Fan-Out or CLI
+                        // before claiming the ticket so concurrent Fan-Out or CLI
                         // launches cannot exceed `max_concurrent_agents`.
                         let mut slot_reservation = if let Some(session_host) = &host {
                             let client = session_host.client().clone();
@@ -1093,14 +1150,14 @@ impl AppCore {
                             None
                         };
 
-                        // Claim in Linear FIRST (when enabled) using our unique
+                        // Claim in the tracker FIRST (when enabled) using our unique
                         // instance + claim ID attachment and post-write verify so
                         // competing Tempest instances never both claim the same ticket.
                         let target_status =
                             move_to_in_progress.then_some(in_progress_status.as_str());
                         let claim_id = uuid::Uuid::new_v4().to_string();
                         let (issue, previous_state_id, claim_attachment_id, comments_warning) =
-                            match linear_client.claim_issue_for_worktree(
+                            match client.claim_issue_for_worktree(
                                 &candidate.identifier,
                                 &available_status,
                                 target_status,
@@ -1142,10 +1199,10 @@ impl AppCore {
                             }
                         };
 
-                        let detail = tempest_linear::provider::detail(&issue);
+                        let detail = tempest_linear::provider::detail(tracker, &issue);
                         // Re-check repository capacity under the manager lock right
                         // before creation (in case a manual/CLI/MCP worktree was
-                        // created during the Linear claim & verify delay), and pick
+                        // created during the claim & verify delay), and pick
                         // a non-colliding worktree/branch name if a previous archive
                         // kept the issue's Git branch.
                         enum CreateAttempt {
@@ -1157,7 +1214,7 @@ impl AppCore {
                         let attempt = {
                             let mut mgr = manager.lock();
                             let live_links_now = load_live_disk_links();
-                            if live_links_now.values().any(|id| id == &id_upper) {
+                            if live_links_now.values().any(|own| *own == ticket) {
                                 CreateAttempt::AlreadyLinked
                             } else {
                                 let live_wts = mgr.current_worktrees(&repo.id);
@@ -1203,7 +1260,7 @@ impl AppCore {
                             }
                             CreateAttempt::CapacityFull => {
                                 let rb_errs = rollback_linear_claim(
-                                    &linear_client,
+                                    &client,
                                     &issue.summary.id,
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
@@ -1212,6 +1269,7 @@ impl AppCore {
                                     failed_issues.push((
                                         id_upper,
                                         append_rollback_errors(
+                                            tracker,
                                             "Repository reached its concurrent ticket limit before worktree creation"
                                                 .to_owned(),
                                             rb_errs,
@@ -1222,13 +1280,15 @@ impl AppCore {
                             }
                             CreateAttempt::Failed(err_msg) => {
                                 let rb_errs = rollback_linear_claim(
-                                    &linear_client,
+                                    &client,
                                     &issue.summary.id,
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
-                                failed_issues
-                                    .push((id_upper, append_rollback_errors(err_msg, rb_errs)));
+                                failed_issues.push((
+                                    id_upper,
+                                    append_rollback_errors(tracker, err_msg, rb_errs),
+                                ));
                                 continue;
                             }
                         };
@@ -1246,6 +1306,7 @@ impl AppCore {
                             // herdr-core so a crash or restart before launch
                             // finishes resumes the agent on the next startup.
                             let pending_record = PendingLinearLaunch {
+                                tracker,
                                 repo_id: repo.id.clone(),
                                 repo_path: repo.path.clone(),
                                 worktree_path: created.worktree.path.clone(),
@@ -1303,7 +1364,7 @@ impl AppCore {
                                 }
                                 Err(err) => {
                                     // Clean up the fresh worktree and roll back the
-                                    // Linear status so a transient herdr-core error
+                                    // ticket's status so a transient herdr-core error
                                     // does not permanently occupy a pickup slot.
                                     let cleaned = manager
                                         .lock()
@@ -1314,7 +1375,7 @@ impl AppCore {
                                             map.remove(&created.worktree.path);
                                         });
                                         let rb_errs = rollback_linear_claim(
-                                            &linear_client,
+                                            &client,
                                             &issue.summary.id,
                                             previous_state_id.as_deref(),
                                             claim_attachment_id.as_deref(),
@@ -1322,6 +1383,7 @@ impl AppCore {
                                         failed_issues.push((
                                             id_upper,
                                             append_rollback_errors(
+                                                tracker,
                                                 format!("Could not start agent: {}", err.message),
                                                 rb_errs,
                                             ),
@@ -1351,7 +1413,7 @@ impl AppCore {
 
                         known_ids.insert(id_upper.clone());
                         if !move_to_in_progress {
-                            locally_claimed.lock().insert(id_upper);
+                            locally_claimed.lock().insert(ticket);
                         }
 
                         let warnings: Vec<String> =
@@ -1373,6 +1435,7 @@ impl AppCore {
                     let worktrees =
                         (!picked.is_empty()).then(|| manager.lock().worktrees(&repo.id));
                     PollOutcome {
+                        tracker,
                         repo_id: repo.id,
                         repo_path: repo.path,
                         repo_name: repo.name,
@@ -1414,11 +1477,12 @@ impl AppCore {
 
                 let mut notices = Vec::new();
                 let mut last_picked = None;
+                let tracker = outcome.tracker;
                 for rec in outcome.recovered {
                     this.reconcile_linear_tab(rec.worktree_path, rec.tab, rec.first_prompt, cx);
                     notices.push(format!(
-                        "Resumed agent for Linear issue {} ({}) in {}.",
-                        rec.issue_label, rec.issue_title, outcome.repo_name
+                        "Resumed agent for {} issue {} ({}) in {}.",
+                        rec.tracker, rec.issue_label, rec.issue_title, outcome.repo_name
                     ));
                 }
                 for item in outcome.picked {
@@ -1426,7 +1490,10 @@ impl AppCore {
                     if !outcome.move_to_in_progress
                         && let Some(id) = &item.detail.identifier
                     {
-                        this.linear_auto.locally_claimed.lock().insert(id.to_ascii_uppercase());
+                        this.linear_auto
+                            .locally_claimed
+                            .lock()
+                            .insert((tracker, id.to_ascii_uppercase()));
                     }
                     this.issue_links.insert(item.worktree.path.clone(), item.detail.to_linked());
                     this.reconcile_linear_tab(
@@ -1436,7 +1503,7 @@ impl AppCore {
                         cx,
                     );
                     notices.push(format!(
-                        "Picked up Linear issue {label} ({}) in {}.",
+                        "Picked up {tracker} issue {label} ({}) in {}.",
                         item.detail.title, outcome.repo_name
                     ));
                     if let Some(warn) = item.warning {
@@ -1454,11 +1521,11 @@ impl AppCore {
                         .insert((outcome.repo_path.clone(), id), (now, err));
                 }
 
-                let active_count = this.active_linear_identifiers(&outcome.repo_id).len();
+                let active_count = this.active_ticket_identifiers(&outcome.repo_id).len();
                 let max_concurrent = this
                     .repo_settings
                     .get(&outcome.repo_path)
-                    .and_then(|s| s.linear.as_ref())
+                    .and_then(|s| s.tracker_config(s.tracker()))
                     .map(LinearRepoConfig::effective_max_concurrent)
                     .unwrap_or(LinearRepoConfig::DEFAULT_MAX_CONCURRENT);
                 let new_error = outcome.error.or(first_failure);
@@ -1477,7 +1544,7 @@ impl AppCore {
                     this.show_notice(notices.join("\n"), cx);
                 } else if error_changed && let Some(err) = new_error {
                     this.show_notice(
-                        format!("Linear auto-pickup for {}: {err}", outcome.repo_name),
+                        format!("{tracker} auto-pickup for {}: {err}", outcome.repo_name),
                         cx,
                     );
                 }
@@ -1558,7 +1625,7 @@ mod tests {
 
     use gpui_kit::TestAppContext;
     use serde_json::json;
-    use tempest_core::config::LinearRepoConfig;
+    use tempest_core::config::{IssueTracker, LinearRepoConfig};
     use tempest_linear::credentials::{MemoryStore, Saved};
     use tempest_linear::fake::{FakeLinear, comment_json, issue_json};
     use tempest_linear::{Auth, Credentials, LinearClient, LinearIssueProvider};
@@ -1580,7 +1647,7 @@ mod tests {
         let auth = Auth::new(Arc::new(store), fake.endpoints.clone());
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.linear = LinearIssueProvider::new(LinearClient::new(auth));
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(auth));
             });
         });
     }
@@ -1600,6 +1667,27 @@ mod tests {
             created_ms: 0,
             notify_on_complete: true,
         }
+    }
+
+    #[test]
+    fn a_launch_left_by_an_older_version_is_from_linear() {
+        let launch = |tracker| super::PendingLinearLaunch {
+            tracker,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: "/w".into(),
+            issue_label: "TEM-9".into(),
+            issue_title: "Task".into(),
+            agent_kind: tempest_core::types::AgentKind::Claude,
+            prompt: "Do it".into(),
+        };
+        let read = |value: &serde_json::Value| {
+            super::PendingLinearLaunch::from_json(value).map(|launch| launch.tracker)
+        };
+        let mut kept = launch(IssueTracker::Ptrack).to_json();
+        assert_eq!(read(&kept), Some(IssueTracker::Ptrack));
+        kept.as_object_mut().unwrap().remove("tracker");
+        assert_eq!(read(&kept), Some(IssueTracker::Linear));
     }
 
     #[gpui_kit::test]
@@ -1649,7 +1737,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).contains("TEM-1")
+                    && core.active_ticket_identifiers(&repo.id).contains("TEM-1")
             })
         });
         view.read_with(cx, |app, cx| {
@@ -1702,18 +1790,21 @@ mod tests {
         });
         eventually(cx, "Linear teams loaded for Repository Settings", |cx| {
             view.read_with(cx, |app, cx| {
-                matches!(app.core.read(cx).linear_auto.teams, Some(Ok(ref teams)) if !teams.is_empty())
+                matches!(app.core.read(cx).linear_auto.teams.linear, Some(Ok(ref teams)) if !teams.is_empty())
             })
         });
         view.update_in(cx, |app, window, cx| {
-            let Some(DialogState { dialog: Dialog::RepoSettings { draft, linear, .. }, .. }) =
-                &mut app.dialog
+            let Some(DialogState {
+                dialog: Dialog::RepoSettings { draft, tracker_inputs, .. },
+                ..
+            }) = &mut app.dialog
             else {
                 panic!("Repository Settings dialog expected");
             };
             let cfg = draft.linear.get_or_insert_with(Default::default);
             cfg.auto_pickup = Some(true);
             cfg.max_concurrent = Some(2);
+            let linear = &tracker_inputs.linear;
             linear.team_key.update(cx, |i, cx| i.set_value("TEM", window, cx));
             linear.available_status.update(cx, |i, cx| i.set_value("Ready", window, cx));
             linear.in_progress_status.update(cx, |i, cx| i.set_value("Working", window, cx));
@@ -1727,12 +1818,12 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).len() == 2
+                    && core.active_ticket_identifiers(&repo.id).len() == 2
             })
         });
 
         let active_ids =
-            view.read_with(cx, |app, cx| app.core.read(cx).active_linear_identifiers(&repo.id));
+            view.read_with(cx, |app, cx| app.core.read(cx).active_ticket_identifiers(&repo.id));
         assert!(active_ids.contains("TEM-2"), "urgent ticket picked up: {active_ids:?}");
         assert!(active_ids.contains("TEM-1"), "second highest picked up: {active_ids:?}");
         assert!(!active_ids.contains("TEM-3"), "capped at 2 concurrent");
@@ -1798,7 +1889,7 @@ mod tests {
                 && view.read_with(cx, |app, cx| {
                     let core = app.core.read(cx);
                     !core.linear_auto.in_flight_repos.contains(&repo.path)
-                        && core.active_linear_identifiers(&repo.id).contains("TEM-3")
+                        && core.active_ticket_identifiers(&repo.id).contains("TEM-3")
                 })
         });
     }
@@ -1839,7 +1930,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).contains("TEM-20")
+                    && core.active_ticket_identifiers(&repo.id).contains("TEM-20")
             })
         });
         // Ticket stayed in Todo because move_to_in_progress is disabled.
@@ -1923,7 +2014,7 @@ mod tests {
         });
         // No worktree was created because claiming in Linear failed.
         view.read_with(cx, |app, cx| {
-            assert!(app.core.read(cx).active_linear_identifiers(&repo.id).is_empty());
+            assert!(app.core.read(cx).active_ticket_identifiers(&repo.id).is_empty());
         });
 
         // Once Linear accepts updates again, retrying claims TEM-30 cleanly.
@@ -1936,7 +2027,7 @@ mod tests {
         eventually(cx, "TEM-30 picked up once write succeeds", |cx| {
             fake.issue_state("TEM-30").as_deref() == Some("In Progress")
                 && view.read_with(cx, |app, cx| {
-                    app.core.read(cx).active_linear_identifiers(&repo.id).contains("TEM-30")
+                    app.core.read(cx).active_ticket_identifiers(&repo.id).contains("TEM-30")
                 })
         });
     }
@@ -2038,7 +2129,7 @@ mod tests {
                 && view.read_with(cx, |app, cx| {
                     let core = app.core.read(cx);
                     !core.linear_auto.in_flight_repos.contains(&repo.path)
-                        && core.active_linear_identifiers(&repo.id).contains("TEM-40")
+                        && core.active_ticket_identifiers(&repo.id).contains("TEM-40")
                 })
         });
         assert_eq!(fake.issue_state("OPS-1").as_deref(), Some("Ready"));
@@ -2083,12 +2174,12 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).contains("TEM-51")
+                    && core.active_ticket_identifiers(&repo.id).contains("TEM-51")
             })
         });
         view.read_with(cx, |app, cx| {
             assert!(
-                !app.core.read(cx).active_linear_identifiers(&repo.id).contains("TEM-50"),
+                !app.core.read(cx).active_ticket_identifiers(&repo.id).contains("TEM-50"),
                 "lost claim must not create a worktree"
             );
         });
@@ -2143,7 +2234,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).contains("TEM-52")
+                    && core.active_ticket_identifiers(&repo.id).contains("TEM-52")
             })
         });
         let wt_52 = view.read_with(cx, |app, cx| {
@@ -2178,7 +2269,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).contains("TEM-52")
+                    && core.active_ticket_identifiers(&repo.id).contains("TEM-52")
             })
         });
     }
@@ -2239,7 +2330,7 @@ mod tests {
         // F4: Triggering pickup while paused must not clear cooldowns or last_error.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.set_linear_auto_paused(true, cx);
+                core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
                 core.linear_auto.cooldowns.insert(
                     (repo1.path.clone(), "EMPTY-1".to_owned()),
                     (std::time::Instant::now(), "prior failure".to_owned()),
@@ -2265,7 +2356,7 @@ mod tests {
         // finishes without using the slot, repo2 must wake immediately and pick up OPS-7.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.set_linear_auto_paused(false, cx);
+                core.set_auto_pickup_paused(IssueTracker::Linear, false, cx);
             });
         });
         eventually(cx, "repo2 wakes after empty repo1 releases global slot", |cx| {
@@ -2274,7 +2365,7 @@ mod tests {
                     let core = app.core.read(cx);
                     !core.linear_auto.in_flight_repos.contains(&repo1.path)
                         && !core.linear_auto.in_flight_repos.contains(&repo2.path)
-                        && core.active_linear_identifiers(&repo2.id).contains("OPS-7")
+                        && core.active_ticket_identifiers(&repo2.id).contains("OPS-7")
                 })
         });
 
@@ -2294,6 +2385,7 @@ mod tests {
                     map.insert(
                         ops_wt_path.clone(),
                         super::PendingLinearLaunch {
+                            tracker: IssueTracker::Linear,
                             repo_id: repo2.id.clone(),
                             repo_path: repo2.path.clone(),
                             worktree_path: ops_wt_path.clone(),
@@ -2375,7 +2467,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).contains("TEM-18")
+                    && core.active_ticket_identifiers(&repo.id).contains("TEM-18")
             })
         });
 
@@ -2423,7 +2515,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
-                    && core.active_linear_identifiers(&repo.id).contains("TEM-19")
+                    && core.active_ticket_identifiers(&repo.id).contains("TEM-19")
             })
         });
 
@@ -2518,7 +2610,7 @@ mod tests {
                 && view.read_with(cx, |app, cx| {
                     let core = app.core.read(cx);
                     !core.linear_auto.in_flight_repos.contains(&repo.path)
-                        && core.active_linear_identifiers(&repo.id).contains("TEM-19")
+                        && core.active_ticket_identifiers(&repo.id).contains("TEM-19")
                 })
         });
 
@@ -2584,7 +2676,7 @@ mod tests {
                 && view.read_with(cx, |app, cx| {
                     let core = app.core.read(cx);
                     !core.linear_auto.in_flight_repos.contains(&repo.path)
-                        && core.active_linear_identifiers(&repo.id).contains("TEM-20")
+                        && core.active_ticket_identifiers(&repo.id).contains("TEM-20")
                 })
         });
         view.read_with(cx, |app, cx| {
@@ -2728,7 +2820,7 @@ mod tests {
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
                     auth,
                     runner.clone(),
                 ));
@@ -2747,7 +2839,7 @@ mod tests {
                 && view.read_with(cx, |app, cx| {
                     let core = app.core.read(cx);
                     !core.linear_auto.in_flight_repos.contains(&repo.path)
-                        && core.active_linear_identifiers(&repo.id).contains("TEM-39")
+                        && core.active_ticket_identifiers(&repo.id).contains("TEM-39")
                 })
         });
 
@@ -2874,7 +2966,7 @@ mod tests {
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
                     auth,
                     runner.clone(),
                 ));
@@ -2892,7 +2984,7 @@ mod tests {
         eventually(cx, "TEM-44 and TEM-45 picked up without attachment support", |cx| {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
-                let active = core.active_linear_identifiers(&repo.id);
+                let active = core.active_ticket_identifiers(&repo.id);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
                     && active.contains("TEM-44")
                     && active.contains("TEM-45")
@@ -3154,7 +3246,7 @@ mod tests {
                     .unwrap();
                 core.repo_settings.insert(repo.path.clone(), empty);
             });
-            app.open_repo_settings_linear(repo.clone(), window, cx);
+            app.open_repo_settings_tracker(repo.clone(), window, cx);
         });
         cx.run_until_parked();
         let cb = cx.debug_bounds("repo-linear-auto-pickup").expect("auto-pickup checkbox");
@@ -3261,7 +3353,7 @@ mod tests {
                     in_progress_status: Some("équipe".into()),
                     ..Default::default()
                 };
-                core.poll_linear_repo(repo.clone(), cfg, cx);
+                core.poll_linear_repo(repo.clone(), IssueTracker::Linear, cfg, cx);
             });
         });
         cx.run_until_parked();

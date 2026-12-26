@@ -9,7 +9,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Finding, RawFinding, ReviewReport, Tier, load_report, scope};
-use crate::config::{AppConfig, Paths, RepoSettingsStore, write_atomic_private_under};
+use crate::config::{
+    AppConfig, IssueTracker, Paths, RepoSettingsStore, write_atomic_private_under,
+};
 
 /// One file a decision, so that two sessions deciding at once cannot undo
 /// each other's. Not in the folder of reviews, whose files are all reviews.
@@ -88,11 +90,13 @@ pub fn repository(report: &ReviewReport) -> String {
     report.repository.clone().unwrap_or_else(|| repository_of(Path::new(&report.worktree)))
 }
 
-/// The Linear team a repository's tickets go to, when it has one in its
-/// settings. Otherwise they are GitHub issues.
-pub fn linear_team(paths: &Paths, repo: &str) -> Option<String> {
-    let linear = RepoSettingsStore::load(paths).get(repo).linear?;
-    linear.effective_team_key().map(str::to_owned)
+/// The tracker a repository's tickets go to and the team there, when its
+/// settings name one. Otherwise they are GitHub issues.
+pub fn ticket_team(paths: &Paths, repo: &str) -> Option<(IssueTracker, String)> {
+    let settings = RepoSettingsStore::load(paths).get(repo);
+    let tracker = settings.tracker();
+    let team = settings.tracker_config(tracker)?.effective_team_key()?.to_owned();
+    Some((tracker, team))
 }
 
 /// A review's follow-up by its id.

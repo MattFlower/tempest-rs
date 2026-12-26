@@ -1,4 +1,5 @@
-//! What a sign-in to Linear leaves, where it is kept, and keeping it fresh.
+//! What a sign-in to Linear or ptrack leaves, where it is kept, and keeping
+//! it fresh.
 //!
 //! A sign-in is either OAuth tokens ("Connect with Linear") or a personal
 //! API key pasted into Settings → Linear. It is kept as one Keychain item,
@@ -7,6 +8,11 @@
 //! for a development build). With none kept, `LINEAR_API_KEY` in the
 //! environment is used, which suits the command line on a machine without
 //! the app.
+//!
+//! ptrack's is a server's address and one of its API keys, kept the same way in
+//! an item and files of its own (`tempest-ptrack`, `ptrack-auth.lock`), or
+//! `PTRACK_URL` and `PTRACK_API_KEY` in the environment. The two are kept
+//! together so that nothing outside the Keychain says where the key is sent.
 //!
 //! Linear rotates refresh tokens: the first refresh with one makes it
 //! useless. The app and every `tempest` process share the item, so a
@@ -25,18 +31,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tempest_core::config::{Paths, write_atomic_private_under};
+use tempest_core::config::{IssueTracker, Paths, write_atomic_private_under};
 use tempest_core::secrets::{MacKeychain, SecretError, SecretStore};
 
 use crate::http::Endpoints;
-use crate::oauth;
 use crate::{Error, Result};
+use crate::{oauth, ptrack};
 
 /// The environment variable read when no sign-in is kept.
 pub const API_KEY_VAR: &str = "LINEAR_API_KEY";
-
-/// The Keychain account the sign-in is kept under.
-const KEYCHAIN_ACCOUNT: &str = "LINEAR_SIGN_IN";
 
 /// Refresh this long before a token runs out.
 const REFRESH_MARGIN_SECS: u64 = 5 * 60;
@@ -45,7 +48,7 @@ pub(crate) fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// What is sent to Linear to say who is asking.
+/// What is sent to say who is asking.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Credentials {
@@ -69,6 +72,15 @@ pub enum Credentials {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mcp_server: Option<String>,
     },
+    /// An API key of a ptrack server.
+    #[serde(rename = "ptrack", rename_all = "camelCase")]
+    Ptrack {
+        /// The server, in the form `tempest_core::issue::ptrack` keeps it.
+        address: String,
+        key: String,
+        /// Whether the key could change issues when it was checked.
+        can_write: bool,
+    },
 }
 
 impl std::fmt::Debug for Credentials {
@@ -83,19 +95,32 @@ impl std::fmt::Debug for Credentials {
             Credentials::Claude { mcp_server } => {
                 f.debug_struct("Claude").field("mcp_server", mcp_server).finish()
             }
+            Credentials::Ptrack { address, can_write, .. } => f
+                .debug_struct("Ptrack")
+                .field("address", address)
+                .field("can_write", can_write)
+                .finish_non_exhaustive(),
         }
     }
 }
 
 impl Credentials {
     /// The `Authorization` header: `Bearer <token>` for OAuth, the key as
-    /// it is for a personal API key. Empty for [`Credentials::Claude`], which
+    /// it is for an API key. Empty for [`Credentials::Claude`], which
     /// does not send HTTP requests to Linear directly.
     pub fn authorization(&self) -> String {
         match self {
             Credentials::OAuth { access_token, .. } => format!("Bearer {access_token}"),
-            Credentials::ApiKey { key } => key.clone(),
+            Credentials::ApiKey { key } | Credentials::Ptrack { key, .. } => key.clone(),
             Credentials::Claude { .. } => String::new(),
+        }
+    }
+
+    /// The ptrack server these are for.
+    pub fn server_address(&self) -> Option<&str> {
+        match self {
+            Credentials::Ptrack { address, .. } => Some(address),
+            _ => None,
         }
     }
 
@@ -107,10 +132,11 @@ impl Credentials {
     /// Whether these credentials include write permission for updating Linear
     /// issue statuses. Personal API keys and Claude connectors carry whatever
     /// permissions the user granted them, so only read-only OAuth grants
-    /// return `false`.
+    /// return `false`, and ptrack keys found to be read-only.
     pub fn has_write_scope(&self) -> bool {
         match self {
             Credentials::ApiKey { .. } | Credentials::Claude { .. } => true,
+            Credentials::Ptrack { can_write, .. } => *can_write,
             Credentials::OAuth { scope, .. } => {
                 scope.split(|c: char| c.is_whitespace() || c == ',').any(|s| s == "write")
             }
@@ -118,14 +144,14 @@ impl Credentials {
     }
 }
 
-/// Who signed in, as Linear named them when they did.
+/// Who signed in, as the tracker named them when they did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub name: String,
     #[serde(default)]
     pub email: String,
-    /// The workspace.
+    /// The workspace, or the address of the ptrack server.
     pub organization: String,
     /// The workspace's part of Linear addresses (`linear.app/<urlKey>`).
     #[serde(default)]
@@ -140,7 +166,7 @@ pub struct Saved {
     pub account: Option<Account>,
 }
 
-/// How Tempest is connected to Linear, for Settings and the command line.
+/// How Tempest is connected to a tracker, for Settings and the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
     NotConnected,
@@ -150,7 +176,7 @@ pub enum Connection {
     ApiKey(Option<Account>),
     /// Through Claude Code's Linear connector (JSON mode).
     Claude(Option<Account>),
-    /// Through `LINEAR_API_KEY` in the environment.
+    /// Through a key in the environment.
     Environment,
 }
 
@@ -170,15 +196,17 @@ pub trait CredentialStore: Send + Sync {
     }
 }
 
-/// The Keychain item, and `linear-auth.lock` in the data folder.
+/// The Keychain item, and its lock file in the data folder.
 pub struct KeychainStore {
+    tracker: IssueTracker,
+    /// The Keychain account the sign-in is kept under.
+    account: &'static str,
+    rev_name: &'static str,
     keychain: MacKeychain,
     root_dir: PathBuf,
     lock_file: PathBuf,
     rev_file: PathBuf,
 }
-
-const REVISION_FILE: &str = "linear-auth.rev";
 
 fn random_revision_token() -> String {
     let mut bytes = [0u8; 16];
@@ -197,58 +225,70 @@ fn random_revision_token() -> String {
 impl KeychainStore {
     /// This channel's item; `TEMPEST_KEYCHAIN_SERVICE` moves it, for tests
     /// and smoke runs.
-    pub fn new(paths: &Paths) -> Self {
+    pub fn new(paths: &Paths, tracker: IssueTracker) -> Self {
+        let (suffix, account, lock_name, rev_name) = match tracker {
+            IssueTracker::Linear => {
+                ("linear", "LINEAR_SIGN_IN", "linear-auth.lock", "linear-auth.rev")
+            }
+            IssueTracker::Ptrack => {
+                ("ptrack", "PTRACK_SIGN_IN", "ptrack-auth.lock", "ptrack-auth.rev")
+            }
+        };
         let service = match tempest_core::secrets::keychain_service_override() {
-            Some(service) => format!("{service}-linear"),
-            None => format!("{}-linear", tempest_core::config::default_dir_name()),
+            Some(service) => format!("{service}-{suffix}"),
+            None => format!("{}-{suffix}", tempest_core::config::default_dir_name()),
         };
         let root_dir = paths.root().to_path_buf();
         Self {
+            tracker,
+            account,
+            rev_name,
             keychain: MacKeychain::new(service),
-            lock_file: root_dir.join("linear-auth.lock"),
-            rev_file: root_dir.join(REVISION_FILE),
+            lock_file: root_dir.join(lock_name),
+            rev_file: root_dir.join(rev_name),
             root_dir,
         }
     }
 
     fn bump_revision(&self) -> Result<()> {
         let token = random_revision_token();
-        write_atomic_private_under(&self.root_dir, &[], REVISION_FILE, token.as_bytes())
+        write_atomic_private_under(&self.root_dir, &[], self.rev_name, token.as_bytes())
             .map(|_| ())
             .map_err(|error| {
-                Error::Store(format!("could not update {}: {error}", self.rev_file.display()))
+                self.error(format!("could not update {}: {error}", self.rev_file.display()))
             })
     }
-}
 
-fn store_error(error: SecretError) -> Error {
-    Error::Store(error.to_string())
+    fn error(&self, text: impl ToString) -> Error {
+        Error::Store(self.tracker, text.to_string())
+    }
 }
 
 impl CredentialStore for KeychainStore {
     fn load(&self) -> Result<Option<Saved>> {
-        match self.keychain.get(KEYCHAIN_ACCOUNT) {
+        match self.keychain.get(self.account) {
             Ok(Some(text)) => serde_json::from_str(&text)
                 .map(Some)
-                .map_err(|error| Error::Store(format!("the kept sign-in is unreadable: {error}"))),
+                .map_err(|error| self.error(format!("the kept sign-in is unreadable: {error}"))),
             Ok(None) | Err(SecretError::Unsupported) => Ok(None),
-            Err(error) => Err(store_error(error)),
+            Err(error) => Err(self.error(error)),
         }
     }
 
     fn save(&self, saved: &Saved) -> Result<()> {
-        self.keychain.set(KEYCHAIN_ACCOUNT, &ascii_json(saved)?).map_err(store_error)?;
+        let text = ascii_json(saved).map_err(|error| self.error(error))?;
+        self.keychain.set(self.account, &text).map_err(|error| self.error(error))?;
         self.bump_revision()
     }
 
     fn clear(&self) -> Result<()> {
-        self.keychain.delete(KEYCHAIN_ACCOUNT).map_err(store_error)?;
+        self.keychain.delete(self.account).map_err(|error| self.error(error))?;
         self.bump_revision()
     }
 
     fn lock(&self) -> Result<Box<dyn Send>> {
         FileLock::acquire(&self.lock_file).map(|lock| Box::new(lock) as Box<dyn Send>).map_err(
-            |error| Error::Store(format!("could not lock {}: {error}", self.lock_file.display())),
+            |error| self.error(format!("could not lock {}: {error}", self.lock_file.display())),
         )
     }
 
@@ -265,8 +305,8 @@ impl CredentialStore for KeychainStore {
 /// "José") is written `\u00e9`. `security` hands back a password holding
 /// other bytes in hexadecimal, which would make the item unreadable; the
 /// escapes read back as the same text.
-pub(crate) fn ascii_json(saved: &Saved) -> Result<String> {
-    let text = serde_json::to_string(saved).map_err(|error| Error::Store(error.to_string()))?;
+fn ascii_json(saved: &Saved) -> serde_json::Result<String> {
+    let text = serde_json::to_string(saved)?;
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_ascii() {
@@ -388,13 +428,14 @@ pub(crate) struct ClaudeConnectionSnapshot {
 }
 
 /// The sign-in in use: where it is kept, and Linear's addresses for
-/// refreshing it.
+/// refreshing it (a ptrack sign-in has its server's in it).
 #[derive(Clone)]
 pub struct Auth {
+    tracker: IssueTracker,
     store: Arc<dyn CredentialStore>,
     endpoints: Endpoints,
     client_id: String,
-    /// Whether `LINEAR_API_KEY` in the environment counts.
+    /// Whether a key in the environment counts.
     use_environment: bool,
     /// Monotonic counter bumped whenever credentials are saved or disconnected,
     /// used by `LinearClient` to invalidate per-connection capability caches.
@@ -403,7 +444,10 @@ pub struct Auth {
 
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Auth").field("endpoints", &self.endpoints).finish_non_exhaustive()
+        f.debug_struct("Auth")
+            .field("tracker", &self.tracker)
+            .field("endpoints", &self.endpoints)
+            .finish_non_exhaustive()
     }
 }
 
@@ -418,20 +462,41 @@ impl Auth {
     pub fn from_paths(paths: &Paths) -> Self {
         Self {
             use_environment: true,
-            ..Self::new(Arc::new(KeychainStore::new(paths)), Endpoints::default())
+            ..Self::new(
+                Arc::new(KeychainStore::new(paths, IssueTracker::Linear)),
+                Endpoints::default(),
+            )
         }
+    }
+
+    /// This channel's kept ptrack sign-in.
+    pub fn ptrack_from_paths(paths: &Paths) -> Self {
+        Self {
+            use_environment: true,
+            ..Self::ptrack(Arc::new(KeychainStore::new(paths, IssueTracker::Ptrack)))
+        }
+    }
+
+    /// A ptrack sign-in kept in `store`.
+    pub fn ptrack(store: Arc<dyn CredentialStore>) -> Self {
+        Self { tracker: IssueTracker::Ptrack, ..Self::new(store, Endpoints::default()) }
     }
 
     /// A sign-in kept in `store`, against `endpoints`. `LINEAR_API_KEY` in
     /// the environment is used only by [`Auth::from_env`].
     pub fn new(store: Arc<dyn CredentialStore>, endpoints: Endpoints) -> Self {
         Self {
+            tracker: IssueTracker::Linear,
             store,
             endpoints,
             client_id: oauth::CLIENT_ID.to_owned(),
             use_environment: false,
             generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn tracker(&self) -> IssueTracker {
+        self.tracker
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -459,8 +524,8 @@ impl Auth {
                 }))
             }
             Some(_) => Ok(None),
-            None if self.environment_key().is_some() => Ok(None),
-            None => Err(Error::NotConnected),
+            None if self.environment()?.is_some() => Ok(None),
+            None => Err(Error::NotConnected(self.tracker)),
         }
     }
 
@@ -468,29 +533,41 @@ impl Auth {
         &self.endpoints
     }
 
-    fn environment_key(&self) -> Option<String> {
+    /// What the environment says to connect with, when no sign-in is kept.
+    fn environment(&self) -> Result<Option<Credentials>> {
         if !self.use_environment {
-            return None;
+            return Ok(None);
         }
-        std::env::var(API_KEY_VAR)
-            .ok()
-            .map(|key| key.trim().to_owned())
-            .filter(|key| !key.is_empty())
+        let variable = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        match self.tracker {
+            IssueTracker::Linear => {
+                Ok(variable(API_KEY_VAR).map(|key| Credentials::ApiKey { key }))
+            }
+            IssueTracker::Ptrack => {
+                ptrack::from_variables(variable(ptrack::API_KEY_VAR), variable(ptrack::ADDRESS_VAR))
+            }
+        }
     }
 
-    /// How Tempest is connected, without asking Linear.
+    /// How Tempest is connected, without asking the tracker.
     pub fn connection(&self) -> Result<Connection> {
         Ok(match self.store.load()? {
             Some(Saved { credentials: Credentials::OAuth { .. }, account }) => {
                 Connection::OAuth(account)
             }
-            Some(Saved { credentials: Credentials::ApiKey { .. }, account }) => {
-                Connection::ApiKey(account)
-            }
+            Some(Saved {
+                credentials: Credentials::ApiKey { .. } | Credentials::Ptrack { .. },
+                account,
+            }) => Connection::ApiKey(account),
             Some(Saved { credentials: Credentials::Claude { .. }, account }) => {
                 Connection::Claude(account)
             }
-            None if self.environment_key().is_some() => Connection::Environment,
+            None if self.environment()?.is_some() => Connection::Environment,
             None => Connection::NotConnected,
         })
     }
@@ -506,6 +583,15 @@ impl Auth {
         }
     }
 
+    /// The ptrack server Tempest is connected to.
+    pub fn server_address(&self) -> Result<Option<String>> {
+        let credentials = match self.store.load()? {
+            Some(saved) => Some(saved.credentials),
+            None => self.environment()?,
+        };
+        Ok(credentials.and_then(|c| c.server_address().map(str::to_owned)))
+    }
+
     /// The signed-in person cached alongside the stored credentials, if any.
     pub fn account(&self) -> Result<Option<Account>> {
         Ok(self.store.load()?.and_then(|saved| saved.account))
@@ -517,7 +603,7 @@ impl Auth {
     pub fn has_write_scope(&self) -> Result<bool> {
         Ok(match self.store.load()? {
             Some(saved) => saved.credentials.has_write_scope(),
-            None => self.environment_key().is_some(),
+            None => self.environment()?.is_some(),
         })
     }
 
@@ -528,20 +614,19 @@ impl Auth {
                 self.refresh(&saved.credentials)
             }
             Some(saved) => Ok(saved.credentials),
-            None => match self.environment_key() {
-                Some(key) => Ok(Credentials::ApiKey { key }),
-                None => Err(Error::NotConnected),
-            },
+            None => self.environment()?.ok_or(Error::NotConnected(self.tracker)),
         }
     }
 
-    /// Linear refused `used`: refresh if it was an OAuth token (it may have
+    /// The tracker refused `used`: refresh if it was an OAuth token (it may have
     /// been revoked or run out early), or say the key is no good.
     pub fn after_refusal(&self, used: &Credentials, detail: &str) -> Result<Credentials> {
         match used {
             Credentials::OAuth { .. } => self.refresh(used),
-            Credentials::ApiKey { .. } => Err(Error::SignInExpired(detail.to_owned())),
-            Credentials::Claude { .. } => Err(Error::Api(detail.to_owned())),
+            Credentials::ApiKey { .. } | Credentials::Ptrack { .. } => {
+                Err(Error::SignInExpired(self.tracker, detail.to_owned()))
+            }
+            Credentials::Claude { .. } => Err(Error::Api(self.tracker, detail.to_owned())),
         }
     }
 
@@ -549,7 +634,7 @@ impl Auth {
     fn refresh(&self, stale: &Credentials) -> Result<Credentials> {
         let _lock = self.store.lock()?;
         let Some(saved) = self.store.load()? else {
-            return Err(Error::NotConnected);
+            return Err(Error::NotConnected(self.tracker));
         };
         if &saved.credentials != stale
             && !saved.credentials.expires_within(now_secs(), REFRESH_MARGIN_SECS)
@@ -597,8 +682,8 @@ impl Auth {
     /// Revoke an OAuth sign-in at Linear, then forget it. If Linear cannot
     /// be told, the sign-in is kept and the error says so: forgetting it
     /// would leave Tempest authorized at Linear with nothing here to revoke
-    /// it with. A personal API key is only forgotten (it is revoked in
-    /// Linear's own settings).
+    /// it with. An API key is only forgotten (it is revoked in the tracker's
+    /// own settings).
     pub fn disconnect(&self) -> Result<()> {
         let _lock = self.store.lock()?;
         if let Some(Saved { credentials: Credentials::OAuth { refresh_token, .. }, .. }) =
@@ -660,7 +745,7 @@ mod tests {
     fn not_connected_without_a_sign_in() {
         let auth = Auth::new(Arc::new(MemoryStore::default()), Endpoints::at("http://127.0.0.1:1"));
         assert_eq!(auth.connection().unwrap(), Connection::NotConnected);
-        assert_eq!(auth.current().unwrap_err(), Error::NotConnected);
+        assert_eq!(auth.current().unwrap_err(), Error::NotConnected(IssueTracker::Linear));
     }
 
     #[test]
@@ -672,7 +757,7 @@ mod tests {
         );
         let dir = std::env::temp_dir().join(unique);
         fs::create_dir_all(&dir).unwrap();
-        let store = KeychainStore::new(&Paths::new(dir.clone()));
+        let store = KeychainStore::new(&Paths::new(dir.clone()), IssueTracker::Linear);
 
         // Missing file before first save is a known empty revision.
         assert_eq!(store.revision().as_deref(), Some(""));

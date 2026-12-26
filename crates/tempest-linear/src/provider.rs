@@ -1,21 +1,54 @@
-//! Linear behind [`tempest_core::issue::IssueProvider`]: what New Worktree's
-//! From Linear and `--from-issue TEM-9` use.
+//! Linear and ptrack behind [`tempest_core::issue::IssueProvider`]: what New
+//! Worktree's From Linear and From ptrack, and `--from-issue TEM-9`, use.
 
 use std::path::Path;
 
+use tempest_core::config::{IssueTracker, Paths, PerTracker, RepoSettings};
 use tempest_core::issue::{
     IssueComment, IssueDetail, IssueProvider, IssueRef, IssueSource, IssueSummary,
 };
 
 use crate::api::{self, IssueQuery, LinearClient};
+use crate::credentials::Connection;
+
+/// Both trackers' providers, as the app and the command line hold them.
+pub type Providers = PerTracker<LinearIssueProvider>;
+
+/// Both trackers with the sign-ins kept for them.
+pub fn from_paths(paths: &Paths) -> Providers {
+    PerTracker {
+        linear: LinearIssueProvider::new(LinearClient::from_paths(paths)),
+        ptrack: LinearIssueProvider::new(LinearClient::ptrack_from_paths(paths)),
+    }
+}
+
+/// The tracker a repository's tickets are in: the one chosen in its settings,
+/// or else the only one connected, or else Linear. Reads the Keychain when
+/// none was chosen.
+pub fn tracker_of(providers: &Providers, settings: &RepoSettings) -> IssueTracker {
+    settings.chosen_tracker().unwrap_or_else(|| {
+        default_tracker(
+            providers.linear.client.auth().connection().ok().as_ref(),
+            providers.ptrack.client.auth().connection().ok().as_ref(),
+        )
+    })
+}
+
+/// The tracker of a repository that has not chosen one, by how each is
+/// connected (`None`: that could not be read).
+pub fn default_tracker(linear: Option<&Connection>, ptrack: Option<&Connection>) -> IssueTracker {
+    let only_ptrack = linear == Some(&Connection::NotConnected)
+        && ptrack.is_some_and(|ptrack| *ptrack != Connection::NotConnected);
+    if only_ptrack { IssueTracker::Ptrack } else { IssueTracker::Linear }
+}
 
 /// Issues asked for per page.
 const PAGE_SIZE: u32 = 100;
 
-/// The most issues From Linear lists (and searches as you type).
+/// The most issues From Linear and From ptrack list (and searches as you type).
 const LIST_LIMIT: usize = 250;
 
-/// Linear issues for the signed-in person.
+/// One tracker's issues for the signed-in person.
 #[derive(Clone, Debug)]
 pub struct LinearIssueProvider {
     client: LinearClient,
@@ -37,9 +70,9 @@ impl LinearIssueProvider {
     }
 }
 
-fn summary(issue: &api::IssueSummary) -> IssueSummary {
+fn summary(tracker: IssueTracker, issue: &api::IssueSummary) -> IssueSummary {
     IssueSummary {
-        source: IssueSource::Linear,
+        source: tracker.into(),
         repo_slug: String::new(),
         number: issue.number as u64,
         title: issue.title.clone(),
@@ -64,10 +97,10 @@ fn comment(comment: &api::Comment) -> IssueComment {
 }
 
 /// The issue as Tempest's worktree code takes it.
-pub fn detail(issue: &api::Issue) -> IssueDetail {
+pub fn detail(tracker: IssueTracker, issue: &api::Issue) -> IssueDetail {
     let s = &issue.summary;
     IssueDetail {
-        source: IssueSource::Linear,
+        source: tracker.into(),
         repo_slug: String::new(),
         number: s.number as u64,
         title: s.title.clone(),
@@ -85,10 +118,10 @@ pub fn detail(issue: &api::Issue) -> IssueDetail {
 
 impl IssueProvider for LinearIssueProvider {
     fn source(&self) -> IssueSource {
-        IssueSource::Linear
+        self.client.tracker().into()
     }
 
-    /// Open issues assigned to or created by the signed-in person. Linear
+    /// Open issues assigned to or created by the signed-in person. The
     /// issues belong to teams, not repositories, so `repo_path` is not used.
     fn list_open_issues(&self, _repo_path: &Path) -> Result<Vec<IssueSummary>, String> {
         const MAX_PAGES: usize = 100;
@@ -103,7 +136,7 @@ impl IssueProvider for LinearIssueProvider {
                 .client
                 .search_issues(&query, PAGE_SIZE, after.as_deref())
                 .map_err(|error| error.to_string())?;
-            issues.extend(page.nodes.iter().map(summary));
+            issues.extend(page.nodes.iter().map(|issue| summary(self.client.tracker(), issue)));
             match page.next {
                 Some(next)
                     if pages < MAX_PAGES
@@ -120,15 +153,37 @@ impl IssueProvider for LinearIssueProvider {
     }
 
     fn fetch_issue(&self, _repo_path: &Path, reference: &IssueRef) -> Result<IssueDetail, String> {
-        let (IssueSource::Linear, Some(identifier)) = (reference.source, &reference.identifier)
-        else {
-            return Err("Not a Linear issue.".to_owned());
+        let tracker = self.client.tracker();
+        let Some(identifier) = &reference.identifier else {
+            return Err(format!("Not a {tracker} issue."));
         };
+        if reference.source.tracker() != Some(tracker) {
+            return Err(format!("Not a {tracker} issue."));
+        }
+        // An address on another server is never asked about there: the key is
+        // for the connected one.
+        if let (IssueTracker::Ptrack, Some(wanted)) = (tracker, &reference.workspace) {
+            let connected =
+                self.client.auth().server_address().map_err(|error| error.to_string())?;
+            match connected {
+                Some(connected) if connected == *wanted => {}
+                Some(connected) => {
+                    return Err(format!(
+                        "That link is to an issue on {wanted}, but Tempest is connected to the ptrack server {connected}."
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{wanted} is not a tracker Tempest is connected to. If it is your ptrack server, connect it in Settings → ptrack."
+                    ));
+                }
+            }
+        }
         match self.client.issue(identifier) {
             Ok(Some(issue)) => {
                 // A link names its workspace; the same identifier in the
                 // connected workspace would be another issue.
-                let found = tempest_core::issue::linear::linear_url_workspace(&issue.summary.url);
+                let found = tempest_core::issue::url_workspace(tracker, &issue.summary.url);
                 if let Some(wanted) = &reference.workspace
                     && found.as_ref().is_some_and(|found| found != wanted)
                 {
@@ -137,9 +192,9 @@ impl IssueProvider for LinearIssueProvider {
                         found.unwrap_or_default()
                     ));
                 }
-                Ok(detail(&issue))
+                Ok(detail(tracker, &issue))
             }
-            Ok(None) => Err(format!("No Linear issue {identifier} found.")),
+            Ok(None) => Err(format!("No {tracker} issue {identifier} found.")),
             Err(error) => Err(error.to_string()),
         }
     }

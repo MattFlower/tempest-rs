@@ -889,15 +889,14 @@ pub struct Control {
     /// helper address and immediately before `attach_checked`, allowing tests
     /// to rebind an SSH alias between helper creation and attach.
     before_helper_attach_hook: Option<HelperAttachHook>,
-    /// Asks Linear about issues for `from_issue`; tests give a stand-in.
-    linear: tempest_linear::LinearIssueProvider,
+    /// Ask Linear and ptrack about issues for `from_issue`; tests give
+    /// stand-ins.
+    trackers: tempest_linear::Providers,
 }
 
 impl Control {
     pub fn new(hc: HcClient, paths: Paths, caller: Caller) -> Control {
-        let linear = tempest_linear::LinearIssueProvider::new(
-            tempest_linear::LinearClient::from_paths(&paths),
-        );
+        let trackers = tempest_linear::provider::from_paths(&paths);
         Control {
             hc,
             paths,
@@ -916,7 +915,7 @@ impl Control {
             before_machine_id_lookup_hook: None,
             after_remote_ack_hook: None,
             before_helper_attach_hook: None,
-            linear,
+            trackers,
         }
     }
 
@@ -945,9 +944,10 @@ impl Control {
     }
 
     #[doc(hidden)]
-    /// Use `provider` for Linear issues instead of Linear's API.
-    pub fn set_linear_provider(&mut self, provider: tempest_linear::LinearIssueProvider) {
-        self.linear = provider;
+    /// Use `provider` for its tracker's issues.
+    pub fn set_issue_provider(&mut self, provider: tempest_linear::LinearIssueProvider) {
+        let tracker = provider.client().tracker();
+        self.trackers[tracker] = provider;
     }
 
     pub fn set_before_helper_attach_hook(&mut self, hook: Option<HelperAttachHook>) {
@@ -1623,16 +1623,19 @@ impl Control {
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
         } else if let Some(issue_spec) = from_issue {
-            let issue_ref =
-                tempest_core::issue::parse_any_issue_target(&issue_spec).ok_or_else(|| {
-                    ControlError::bad_request(format!(
-                        "Invalid issue reference '{issue_spec}'. Expected a number, owner/repo#n, GitHub issue URL, Linear issue ID (TEM-9) or Linear issue URL."
-                    ))
-                })?;
-            let linear = self.linear.clone();
+            let trackers = self.trackers.clone();
             let manager = self.manager();
-            let detail = match issue_ref.source {
-                tempest_core::issue::IssueSource::Github => {
+            let settings = manager.repo_settings(&repo.path);
+            let issue_ref = tempest_core::issue::parse_any_issue_target(&issue_spec, || {
+                tempest_linear::provider::tracker_of(&trackers, &settings)
+            })
+            .ok_or_else(|| {
+                ControlError::bad_request(format!(
+                    "Invalid issue reference '{issue_spec}'. Expected a number, owner/repo#n, GitHub issue URL, or an issue in Linear or ptrack: its ID (TEM-9, linear:TEM-9 or ptrack:TEM-9) or URL."
+                ))
+            })?;
+            let detail = match issue_ref.source.tracker() {
+                None => {
                     let tools = tempest_core::pr::Tools::new(manager.config(), manager.resolver());
                     let provider = tempest_core::issue::GithubIssueProvider::new(tools);
                     tempest_core::issue::IssueProvider::fetch_issue(
@@ -1641,13 +1644,11 @@ impl Control {
                         &issue_ref,
                     )
                 }
-                tempest_core::issue::IssueSource::Linear => {
-                    tempest_core::issue::IssueProvider::fetch_issue(
-                        &linear,
-                        Path::new(&repo.path),
-                        &issue_ref,
-                    )
-                }
+                Some(tracker) => tempest_core::issue::IssueProvider::fetch_issue(
+                    &trackers[tracker],
+                    Path::new(&repo.path),
+                    &issue_ref,
+                ),
             }
             .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
             let mut created = manager
@@ -1658,15 +1659,17 @@ impl Control {
                     &detail,
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?;
-            let linear_cfg = manager.repo_settings(&repo.path).linear.unwrap_or_default();
-            if detail.source == tempest_core::issue::IssueSource::Linear
-                && linear_cfg.should_move_to_in_progress()
-                && let Some(identifier) = detail.identifier.as_deref()
+            if let (Some(tracker), Some(identifier)) =
+                (detail.source.tracker(), detail.identifier.as_deref())
             {
-                let target = linear_cfg.effective_in_progress_status();
-                if let Err(error) = linear.client().update_issue_state_by_name(identifier, target) {
+                let config = settings.tracker_config(tracker).cloned().unwrap_or_default();
+                let target = config.effective_in_progress_status();
+                if config.should_move_to_in_progress()
+                    && let Err(error) =
+                        trackers[tracker].client().update_issue_state_by_name(identifier, target)
+                {
                     created.warnings.push(format!(
-                        "Could not move Linear issue {identifier} to \"{target}\": {error}"
+                        "Could not move {tracker} issue {identifier} to \"{target}\": {error}"
                     ));
                 }
             }

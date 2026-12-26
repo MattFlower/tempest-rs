@@ -26,6 +26,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tempest_core::config::IssueTracker::Linear;
 use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::process::run_with_timeout;
 use tempest_core::secrets::{MacKeychain, SecretStore};
@@ -215,7 +216,7 @@ impl ClaudeRunner for ProcessClaudeRunner {
             .resolve("claude", config.claude_path.as_deref())
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|error| {
-                Error::Api(format!(
+                Error::Api(Linear, format!(
                     "Claude Code is not available ({error}). Install Claude Code or set its path in Settings → Programs."
                 ))
             })
@@ -254,7 +255,7 @@ impl ClaudeRunner for ProcessClaudeRunner {
             Some(&invocation.stdin),
             timeout,
         )
-        .ok_or_else(|| Error::Network("Could not start Claude Code.".into()))?;
+        .ok_or_else(|| Error::Network(Linear, "Could not start Claude Code.".into()))?;
         Ok(ClaudeOutput {
             stdout: ran.stdout,
             stderr: ran.stderr,
@@ -644,7 +645,7 @@ fn inspect_envelope_object(
     if is_error {
         let detail = envelope_error_text(&map)
             .unwrap_or_else(|| "Claude reported an error while talking to Linear.".into());
-        return Err(Error::Api(append_denied_hint(detail, &denied)));
+        return Err(Error::Api(Linear, append_denied_hint(detail, &denied)));
     }
     if let Some(structured) = map.get("structured_output")
         && !structured.is_null()
@@ -656,7 +657,7 @@ fn inspect_envelope_object(
     }
     if let Some(result_text) = map.get("result").and_then(Value::as_str) {
         let (payload, mut inner_denied) = parse_claude_envelope_at(result_text, depth + 1)
-            .map_err(|err| Error::Api(append_denied_hint(err.to_string(), &denied)))?;
+            .map_err(|err| Error::Api(Linear, append_denied_hint(err.to_string(), &denied)))?;
         for s in denied {
             if !inner_denied.contains(&s) {
                 inner_denied.push(s);
@@ -665,27 +666,27 @@ fn inspect_envelope_object(
         return Ok(Some((payload, inner_denied)));
     }
     if map.contains_key("type") || map.contains_key("subtype") || map.contains_key("is_error") {
-        return Err(Error::Api(append_denied_hint(
-            "Claude did not return structured Linear data.".into(),
-            &denied,
-        )));
+        return Err(Error::Api(
+            Linear,
+            append_denied_hint("Claude did not return structured Linear data.".into(), &denied),
+        ));
     }
     Ok(None)
 }
 
 fn parse_claude_envelope_at(raw: &str, depth: usize) -> Result<(Value, Vec<String>)> {
     if depth > 4 {
-        return Err(Error::Api("No JSON object found in Claude's reply.".into()));
+        return Err(Error::Api(Linear, "No JSON object found in Claude's reply.".into()));
     }
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        return Err(Error::Api("Claude returned an empty response.".into()));
+        return Err(Error::Api(Linear, "Claude returned an empty response.".into()));
     }
 
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
         return match inspect_envelope_object(map, depth)? {
             Some(found) => Ok(found),
-            None => Err(Error::Api("Claude did not return structured Linear data.".into())),
+            None => Err(Error::Api(Linear, "Claude did not return structured Linear data.".into())),
         };
     }
 
@@ -710,7 +711,7 @@ fn parse_claude_envelope_at(raw: &str, depth: usize) -> Result<(Value, Vec<Strin
         }
     }
 
-    Err(Error::Api("No JSON object found in Claude's reply.".into()))
+    Err(Error::Api(Linear, "No JSON object found in Claude's reply.".into()))
 }
 
 /// Parse Claude's `--output-format json` stdout into `(payload, denied_mcp_servers)`.
@@ -737,16 +738,19 @@ fn build_prompt(task: &str, params: &Value, schema: &Value, mcp_server: Option<&
 /// fields are omitted in compatibility mode.
 fn check_payload_ok(payload: &Value, denied: &[String]) -> Result<()> {
     let Some(obj) = payload.as_object() else {
-        return Err(Error::Api(append_denied_hint(
-            "Claude did not return a JSON object.".into(),
-            denied,
-        )));
+        return Err(Error::Api(
+            Linear,
+            append_denied_hint("Claude did not return a JSON object.".into(), denied),
+        ));
     };
     let Some(ok) = obj.get("ok").and_then(Value::as_bool) else {
-        return Err(Error::Api(append_denied_hint(
-            "Claude returned a Linear answer without an \"ok\" field.".into(),
-            denied,
-        )));
+        return Err(Error::Api(
+            Linear,
+            append_denied_hint(
+                "Claude returned a Linear answer without an \"ok\" field.".into(),
+                denied,
+            ),
+        ));
     };
     if ok {
         return Ok(());
@@ -758,7 +762,7 @@ fn check_payload_ok(payload: &Value, denied: &[String]) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| "Claude could not complete the Linear request.".into());
-    Err(Error::Api(append_denied_hint(detail, denied)))
+    Err(Error::Api(Linear, append_denied_hint(detail, denied)))
 }
 
 /// Run one structured Linear request through Claude, deserializing into `T`.
@@ -810,10 +814,13 @@ fn call_claude<T: DeserializeOwned>(
     };
 
     if ran.timed_out {
-        return Err(Error::Network(format!(
-            "Claude Code did not finish talking to Linear within {} seconds.",
-            CLAUDE_TIMEOUT.as_secs()
-        )));
+        return Err(Error::Network(
+            Linear,
+            format!(
+                "Claude Code did not finish talking to Linear within {} seconds.",
+                CLAUDE_TIMEOUT.as_secs()
+            ),
+        ));
     }
 
     let redact = |msg: &str| redact_secrets(msg, &env, &extra_secrets);
@@ -821,12 +828,14 @@ fn call_claude<T: DeserializeOwned>(
     if ran.exit_code != Some(0) {
         if !ran.stdout.trim().is_empty() {
             match parse_claude_envelope(&ran.stdout) {
-                Err(Error::Api(msg)) if msg != "No JSON object found in Claude's reply." => {
-                    return Err(Error::Api(redact(&msg)));
+                Err(Error::Api(Linear, msg))
+                    if msg != "No JSON object found in Claude's reply." =>
+                {
+                    return Err(Error::Api(Linear, redact(&msg)));
                 }
                 Ok((payload, denied)) => {
-                    if let Err(Error::Api(msg)) = check_payload_ok(&payload, &denied) {
-                        return Err(Error::Api(redact(&msg)));
+                    if let Err(Error::Api(Linear, msg)) = check_payload_ok(&payload, &denied) {
+                        return Err(Error::Api(Linear, redact(&msg)));
                     }
                 }
                 _ => {}
@@ -837,15 +846,18 @@ fn call_claude<T: DeserializeOwned>(
         // can never leak a surviving prefix or suffix fragment.
         let said = head_and_tail_chars(&redact(said.trim()), 600);
         let code = ran.exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
-        return Err(Error::Api(if said.is_empty() {
-            format!("Claude Code exited with {code}.")
-        } else {
-            format!("Claude Code exited with {code}: {said}")
-        }));
+        return Err(Error::Api(
+            Linear,
+            if said.is_empty() {
+                format!("Claude Code exited with {code}.")
+            } else {
+                format!("Claude Code exited with {code}: {said}")
+            },
+        ));
     }
 
     let (mut payload, denied) = parse_claude_envelope(&ran.stdout).map_err(|err| match err {
-        Error::Api(msg) => Error::Api(redact(&msg)),
+        Error::Api(Linear, msg) => Error::Api(Linear, redact(&msg)),
         other => other,
     })?;
     // Redact any echoed secret values from payload strings before validation or
@@ -853,14 +865,17 @@ fn call_claude<T: DeserializeOwned>(
     // diagnostics can leak credentials.
     redact_json_strings(&mut payload, &env, &extra_secrets);
     check_payload_ok(&payload, &denied).map_err(|err| match err {
-        Error::Api(msg) => Error::Api(redact(&msg)),
+        Error::Api(Linear, msg) => Error::Api(Linear, redact(&msg)),
         other => other,
     })?;
     let parsed: T = serde_json::from_value(payload).map_err(|error| {
-        Error::Api(redact(&append_denied_hint(
-            format!("Claude returned a Linear answer Tempest could not read: {error}"),
-            &denied,
-        )))
+        Error::Api(
+            Linear,
+            redact(&append_denied_hint(
+                format!("Claude returned a Linear answer Tempest could not read: {error}"),
+                &denied,
+            )),
+        )
     })?;
     Ok((parsed, denied))
 }
@@ -1502,10 +1517,13 @@ fn verify_requested_issue(requested: &str, issue: &Issue) -> Result<()> {
     if matches_identifier || matches_id {
         return Ok(());
     }
-    Err(Error::Api(format!(
-        "Claude returned Linear issue {} instead of requested {wanted}.",
-        issue.summary.identifier
-    )))
+    Err(Error::Api(
+        Linear,
+        format!(
+            "Claude returned Linear issue {} instead of requested {wanted}.",
+            issue.summary.identifier
+        ),
+    ))
 }
 
 /// Deduplicate comments by trimmed non-empty ID and enforce `MAX_ISSUE_COMMENTS`,
@@ -1538,12 +1556,13 @@ Retrieve the currently authenticated Linear user ('me' / viewer) and their Linea
 Populate `viewer.id`, `viewer.name`, `viewer.email`, `viewer.organizationName`, and `viewer.urlKey` (the workspace slug in `https://linear.app/<urlKey>/...`; if not returned on the user object, inspect one team or issue URL to get `urlKey`).
 If Linear tools are unavailable or fail, set `ok` to false and explain why in `error`.";
     let (reply, _): (ViewerReply, _) = call_claude(runner, mcp_server, task, &json!({}), &schema)?;
-    let wire = reply
-        .viewer
-        .ok_or_else(|| Error::Api("Claude returned no Linear viewer information.".into()))?;
+    let wire = reply.viewer.ok_or_else(|| {
+        Error::Api(Linear, "Claude returned no Linear viewer information.".into())
+    })?;
     let name = wire.name.trim().to_owned();
     if name.is_empty() || name.contains("[REDACTED]") {
         return Err(Error::Api(
+Linear,
             "Claude returned an invalid Linear viewer name. Verify your Linear connector is signed in."
                 .into(),
         ));
@@ -1582,7 +1601,10 @@ Use numeric priority (0 none, 1 urgent, 2 high, 3 medium, 4 low) and lowercase s
     let issue = reply
         .issue
         .ok_or_else(|| {
-            Error::Api(format!("Claude marked Linear issue {id} as found but returned no data."))
+            Error::Api(
+                Linear,
+                format!("Claude marked Linear issue {id} as found but returned no data."),
+            )
         })?
         .into_issue();
     verify_requested_issue(id, &issue)?;
@@ -1614,7 +1636,10 @@ If the Linear tools do not expose issue attachments at all, set `attachments` to
     let issue = reply
         .issue
         .ok_or_else(|| {
-            Error::Api(format!("Claude marked Linear issue {id} as found but returned no data."))
+            Error::Api(
+                Linear,
+                format!("Claude marked Linear issue {id} as found but returned no data."),
+            )
         })?
         .into_issue();
     verify_requested_issue(id, &issue)?;
@@ -1683,6 +1708,7 @@ fn filter_summaries_locally(
     let me_id = viewer_id.map(str::trim).filter(|s| !s.is_empty());
     if query.mine != Mine::Any && me_id.is_none() {
         return Err(Error::Api(
+Linear,
             "Claude did not return the signed-in Linear user ID needed to verify ownership filters."
                 .into(),
         ));
@@ -1849,7 +1875,7 @@ Return the updated issue in `issue`. If the update fails, set `ok` to false and 
     let updated = reply
         .issue
         .ok_or_else(|| {
-            Error::Api("Claude updated the Linear issue but returned no issue data.".into())
+            Error::Api(Linear, "Claude updated the Linear issue but returned no issue data.".into())
         })?
         .into_issue();
     verify_requested_issue(issue_id, &updated)?;
@@ -1863,10 +1889,13 @@ Return the updated issue in `issue`. If the update fails, set `ok` to false and 
             })
     };
     if !state_ok {
-        return Err(Error::Api(format!(
-            "Linear issue {} remained in \"{}\" after requesting status update.",
-            updated.summary.identifier, updated.summary.state.name
-        )));
+        return Err(Error::Api(
+            Linear,
+            format!(
+                "Linear issue {} remained in \"{}\" after requesting status update.",
+                updated.summary.identifier, updated.summary.state.name
+            ),
+        ));
     }
     Ok(updated)
 }
@@ -1960,8 +1989,9 @@ Only set `ok` to false if a Linear tool call actually fails (for example authent
             None => ClaimAttachmentUpsert::Unsupported,
         });
     }
-    let id = attachment_id
-        .ok_or_else(|| Error::Api("Claude saved the claim attachment without an ID.".into()))?;
+    let id = attachment_id.ok_or_else(|| {
+        Error::Api(Linear, "Claude saved the claim attachment without an ID.".into())
+    })?;
     Ok(ClaimAttachmentUpsert::Created(id))
 }
 
@@ -1987,7 +2017,7 @@ pub struct DisabledClaudeRunner;
 #[cfg(any(test, feature = "test-support"))]
 impl ClaudeRunner for DisabledClaudeRunner {
     fn resolve_binary(&self) -> Result<String> {
-        Err(Error::Api("Claude runner is disabled in this test.".into()))
+        Err(Error::Api(Linear, "Claude runner is disabled in this test.".into()))
     }
 
     fn build_env(&self) -> BTreeMap<String, String> {
@@ -1999,7 +2029,7 @@ impl ClaudeRunner for DisabledClaudeRunner {
     }
 
     fn run(&self, _invocation: &ClaudeInvocation, _timeout: Duration) -> Result<ClaudeOutput> {
-        Err(Error::Api("Claude runner is disabled in this test.".into()))
+        Err(Error::Api(Linear, "Claude runner is disabled in this test.".into()))
     }
 }
 

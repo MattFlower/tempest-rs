@@ -1,4 +1,5 @@
-//! A typed client over Linear's GraphQL API.
+//! A typed client over Linear's GraphQL API, or a ptrack server's, which
+//! answers the same queries.
 //!
 //! Each query is a constant here with the Rust types its answer is read
 //! into, so a field Linear stops sending turns into an error naming it rather
@@ -13,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tempest_core::config::{LinearRepoConfig, LinearTicketScope, Paths};
+use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope, Paths};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
 pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
@@ -26,8 +27,8 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::http;
 use crate::{Error, Result};
+use crate::{http, ptrack};
 
 /// A client for the signed-in person.
 #[derive(Clone, Debug)]
@@ -588,19 +589,21 @@ struct IssuesData {
 }
 
 /// What a GraphQL answer says, if not its data.
-enum Answer {
+pub(crate) enum Answer {
     Data(Value),
-    /// Linear did not accept who was asking.
+    /// The tracker did not accept who was asking.
     Refused(String),
+    /// Whoever is asking may not do that.
+    Forbidden(String),
     Failed(Error),
 }
 
-fn read_answer(reply: &http::Reply) -> Answer {
+fn read_answer(tracker: IssueTracker, reply: &http::Reply) -> Answer {
     let Some(json) = reply.json() else {
-        return Answer::Failed(Error::Network(format!(
-            "Linear answered HTTP {} with something other than JSON",
-            reply.status
-        )));
+        return Answer::Failed(Error::Network(
+            tracker,
+            format!("{tracker} answered HTTP {} with something other than JSON", reply.status),
+        ));
     };
     if let Some(error) = json["errors"].as_array().and_then(|errors| errors.first()) {
         let message = error["message"].as_str().unwrap_or("unknown error").to_owned();
@@ -609,18 +612,16 @@ fn read_answer(reply: &http::Reply) -> Answer {
             return Answer::Refused(message);
         }
         if reply.status == 403 || code == "FORBIDDEN" {
-            return Answer::Failed(Error::Api(format!(
-                "Linear refused this action ({message}). If Tempest was connected read-only, reconnect in Settings → Linear."
-            )));
+            return Answer::Forbidden(message);
         }
-        return Answer::Failed(Error::Api(message));
+        return Answer::Failed(Error::Api(tracker, message));
     }
     if reply.status == 401 {
         return Answer::Refused(format!("HTTP {}", reply.status));
     }
     match json.get("data") {
         Some(data) if !data.is_null() => Answer::Data(data.clone()),
-        _ => Answer::Failed(Error::Api(format!("HTTP {} and no data", reply.status))),
+        _ => Answer::Failed(Error::Api(tracker, format!("HTTP {} and no data", reply.status))),
     }
 }
 
@@ -680,8 +681,44 @@ impl LinearClient {
         )
     }
 
+    /// The ptrack sign-in kept in this channel's Keychain item.
+    pub fn ptrack_from_paths(paths: &Paths) -> Self {
+        Self::with_claude_runner(
+            Auth::ptrack_from_paths(paths),
+            Arc::new(ProcessClaudeRunner::new(paths.clone())),
+        )
+    }
+
     pub fn auth(&self) -> &Auth {
         &self.auth
+    }
+
+    /// Which tracker this is a client of.
+    pub fn tracker(&self) -> IssueTracker {
+        self.auth.tracker()
+    }
+
+    fn api_error(&self, text: impl Into<String>) -> Error {
+        Error::Api(self.tracker(), text.into())
+    }
+
+    fn forbidden(&self, message: &str) -> Error {
+        let tracker = self.tracker();
+        let hint = match tracker {
+            IssueTracker::Linear => {
+                "If Tempest was connected read-only, reconnect in Settings → Linear."
+            }
+            IssueTracker::Ptrack => "Connect with another key in Settings → ptrack.",
+        };
+        self.api_error(format!("{tracker} refused this action ({message}). {hint}"))
+    }
+
+    fn unreadable(&self, error: serde_json::Error) -> Error {
+        self.api_error(format!("an answer Tempest could not read: {error}"))
+    }
+
+    fn no_such_issue(&self, id: &str) -> Error {
+        self.api_error(format!("No {} issue {id} found.", self.tracker()))
     }
 
     /// Returns `Ok(Some(mcp_server))` when connected through Claude Code,
@@ -693,7 +730,9 @@ impl LinearClient {
                 let validated = claude::validate_stored_mcp_server(mcp_server.as_deref())?;
                 Ok(Some(validated))
             }
-            Credentials::OAuth { .. } | Credentials::ApiKey { .. } => Ok(None),
+            Credentials::OAuth { .. } | Credentials::ApiKey { .. } | Credentials::Ptrack { .. } => {
+                Ok(None)
+            }
         }
     }
 
@@ -701,25 +740,42 @@ impl LinearClient {
     /// refuses them.
     fn send(&self, credentials: Credentials, body: &Value) -> Result<Value> {
         if matches!(credentials, Credentials::Claude { .. }) {
-            return Err(Error::Api(
-                "Direct Linear GraphQL queries are not available while connected via Claude."
-                    .into(),
+            return Err(self.api_error(
+                "Direct Linear GraphQL queries are not available while connected via Claude.",
             ));
         }
         let mut credentials = credentials;
         for attempt in 0..2 {
-            let authorization = credentials.authorization();
-            let reply = http::post_json(&self.auth.endpoints().api, Some(&authorization), body)?;
-            match read_answer(&reply) {
+            match self.ask(&credentials, body)? {
                 Answer::Data(data) => return Ok(data),
                 Answer::Failed(error) => return Err(error),
+                Answer::Forbidden(message) => return Err(self.forbidden(&message)),
                 Answer::Refused(detail) if attempt == 0 => {
                     credentials = self.auth.after_refusal(&credentials, &detail)?;
                 }
-                Answer::Refused(detail) => return Err(Error::SignInExpired(detail)),
+                Answer::Refused(detail) => {
+                    return Err(Error::SignInExpired(self.tracker(), detail));
+                }
             }
         }
         unreachable!("the loop returns on its second pass")
+    }
+
+    /// One request with `credentials`, which for ptrack also say where to:
+    /// a key only ever goes to the server it was given for.
+    pub(crate) fn ask(&self, credentials: &Credentials, body: &Value) -> Result<Answer> {
+        let server = credentials.server_address();
+        let url = match server {
+            Some(address) => ptrack::api_url(address),
+            None => self.auth.endpoints().api.clone(),
+        };
+        let authorization = credentials.authorization();
+        let reply = http::post_json(self.tracker(), &url, Some(&authorization), body)?;
+        let mut answer = read_answer(self.tracker(), &reply);
+        if let (Some(address), Answer::Data(data)) = (server, &mut answer) {
+            ptrack::set_issue_urls(data, address);
+        }
+        Ok(answer)
     }
 
     /// Run a query and read its `data` into `T`.
@@ -734,8 +790,7 @@ impl LinearClient {
         variables: Value,
     ) -> Result<T> {
         let data = self.send(credentials, &json!({ "query": query, "variables": variables }))?;
-        serde_json::from_value(data)
-            .map_err(|error| Error::Api(format!("an answer Tempest could not read: {error}")))
+        serde_json::from_value(data).map_err(|error| self.unreadable(error))
     }
 
     /// The signed-in person.
@@ -752,14 +807,23 @@ impl LinearClient {
         if let Credentials::Claude { mcp_server } = credentials {
             return claude::viewer(&*self.claude, mcp_server.as_deref());
         }
-        let body = json!({ "query": VIEWER_QUERY, "variables": {} });
-        let reply =
-            http::post_json(&self.auth.endpoints().api, Some(&credentials.authorization()), &body)?;
-        match read_answer(&reply) {
-            Answer::Data(data) => serde_json::from_value::<ViewerData>(data)
-                .map(|data| data.viewer)
-                .map_err(|error| Error::Api(format!("an answer Tempest could not read: {error}"))),
-            Answer::Refused(detail) => Err(Error::SignInExpired(detail)),
+        self.query_unkept::<ViewerData>(credentials, VIEWER_QUERY, json!({}))
+            .map(|data| data.viewer)
+    }
+
+    /// Run a query with credentials that are not kept yet.
+    pub(crate) fn query_unkept<T: DeserializeOwned>(
+        &self,
+        credentials: &Credentials,
+        query: &str,
+        variables: Value,
+    ) -> Result<T> {
+        match self.ask(credentials, &json!({ "query": query, "variables": variables }))? {
+            Answer::Data(data) => {
+                serde_json::from_value(data).map_err(|error| self.unreadable(error))
+            }
+            Answer::Refused(detail) => Err(Error::SignInExpired(self.tracker(), detail)),
+            Answer::Forbidden(message) => Err(self.forbidden(&message)),
             Answer::Failed(error) => Err(error),
         }
     }
@@ -775,8 +839,10 @@ impl LinearClient {
         } else {
             match self.query::<IssueData>(&issue_query(), json!({ "id": id })) {
                 Ok(data) => data.issue,
-                // Linear answers an unknown issue with an error, not null.
-                Err(Error::Api(message)) if message.to_ascii_lowercase().contains("not found") => {
+                // An unknown issue is answered with an error, not null.
+                Err(Error::Api(_, message))
+                    if message.to_ascii_lowercase().contains("not found") =>
+                {
                     None
                 }
                 Err(error) => return Err(error),
@@ -835,8 +901,9 @@ impl LinearClient {
                 json!({ "id": id, "first": page_size, "after": after }),
             )?;
             let Some(conn) = data.issue.map(|i| i.comments) else {
-                return Err(Error::Api(format!(
-                    "Linear did not return issue {id} while loading comments."
+                return Err(self.api_error(format!(
+                    "{} did not return issue {id} while loading comments.",
+                    self.tracker()
                 )));
             };
 
@@ -885,6 +952,7 @@ impl LinearClient {
                 ),
             };
         }
+        let tracker = self.tracker();
         let mut comments = Vec::new();
         match self.fetch_comments_from(issue_id, None, &mut comments) {
             Ok(truncated) => (comments, truncated, None),
@@ -894,7 +962,7 @@ impl LinearClient {
                         comments,
                         false,
                         Some(format!(
-                            "Could not fetch comments for Linear issue {identifier}: {err}"
+                            "Could not fetch comments for {tracker} issue {identifier}: {err}"
                         )),
                     )
                 } else {
@@ -902,7 +970,7 @@ impl LinearClient {
                         comments,
                         true,
                         Some(format!(
-                            "Could not fetch all comments for Linear issue {identifier}: {err}"
+                            "Could not fetch all comments for {tracker} issue {identifier}: {err}"
                         )),
                     )
                 }
@@ -1001,21 +1069,18 @@ impl LinearClient {
             Ok(data) => match data.issue {
                 Some(raw) => {
                     let team: TeamWithStates = serde_json::from_value(raw["team"].clone())
-                        .map_err(|error| {
-                            Error::Api(format!("an answer Tempest could not read: {error}"))
-                        })?;
+                        .map_err(|error| self.unreadable(error))?;
                     let attachments: AttachmentsConnection = raw
                         .get("attachments")
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                         .unwrap_or_default();
-                    let issue: Issue = serde_json::from_value(raw).map_err(|error| {
-                        Error::Api(format!("an answer Tempest could not read: {error}"))
-                    })?;
+                    let issue: Issue =
+                        serde_json::from_value(raw).map_err(|error| self.unreadable(error))?;
                     Ok(Some(IssueWithTeamStates { issue, team, attachments: attachments.nodes }))
                 }
                 None => Ok(None),
             },
-            Err(Error::Api(message)) if message.to_ascii_lowercase().contains("not found") => {
+            Err(Error::Api(_, message)) if message.to_ascii_lowercase().contains("not found") => {
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -1047,10 +1112,15 @@ impl LinearClient {
             json!({ "id": issue_id, "stateId": state_id }),
         )?;
         if !data.issue_update.success {
-            return Err(Error::Api("Linear did not update the issue status.".into()));
+            return Err(
+                self.api_error(format!("{} did not update the issue status.", self.tracker()))
+            );
         }
         data.issue_update.issue.ok_or_else(|| {
-            Error::Api("Linear updated the issue but returned no issue data.".into())
+            self.api_error(format!(
+                "{} updated the issue but returned no issue data.",
+                self.tracker()
+            ))
         })
     }
 
@@ -1078,9 +1148,8 @@ impl LinearClient {
                 ClaimAttachmentUpsert::Created(id) => Ok(Some(id)),
                 ClaimAttachmentUpsert::Unsupported => {
                     if !self.mark_claude_claim_attachments_unsupported(snapshot) {
-                        return Err(Error::Api(
-                            "Linear connection changed while claiming the issue; retry with the current connection."
-                                .into(),
+                        return Err(self.api_error(
+                            "Linear connection changed while claiming the issue; retry with the current connection.",
                         ));
                     }
                     Ok(None)
@@ -1099,22 +1168,31 @@ impl LinearClient {
                         Ok(ClaimAttachmentRead::Supported(Some(att))) if att.id == id
                     );
                     if !is_verified_claim {
-                        return Err(Error::Api(format!(
-                            "Claude reported claim attachments are unsupported but returned unverified attachment ID {id}; left untouched."
-                        )));
+                        return Err(Error::Api(
+                            self.tracker(),
+                            format!(
+                                "Claude reported claim attachments are unsupported but returned unverified attachment ID {id}; left untouched."
+                            ),
+                        ));
                     }
                     if let Err(del_err) = claude::delete_attachment(
                         &*self.claude,
                         snapshot.mcp_server.as_deref(),
                         &id,
                     ) {
-                        return Err(Error::Api(format!(
-                            "Claude reported claim attachments are unsupported but returned attachment ID {id}; cleanup failed ({del_err})."
-                        )));
+                        return Err(Error::Api(
+                            self.tracker(),
+                            format!(
+                                "Claude reported claim attachments are unsupported but returned attachment ID {id}; cleanup failed ({del_err})."
+                            ),
+                        ));
                     }
-                    Err(Error::Api(format!(
-                        "Claude reported claim attachments are unsupported but returned attachment ID {id} (removed)."
-                    )))
+                    Err(Error::Api(
+                        self.tracker(),
+                        format!(
+                            "Claude reported claim attachments are unsupported but returned attachment ID {id} (removed)."
+                        ),
+                    ))
                 }
             };
         }
@@ -1132,15 +1210,17 @@ impl LinearClient {
         let data: AttachmentCreateData =
             self.query(ATTACHMENT_CREATE_MUTATION, json!({ "input": input }))?;
         if !data.attachment_create.success {
-            return Err(Error::Api("Linear did not save the Tempest claim attachment.".into()));
+            return Err(self.api_error(format!(
+                "{} did not save the Tempest claim attachment.",
+                self.tracker()
+            )));
         }
-        data.attachment_create
-            .attachment
-            .map(|a| Some(a.id))
-            .ok_or_else(|| Error::Api("Linear saved the claim attachment without an ID.".into()))
+        data.attachment_create.attachment.map(|a| Some(a.id)).ok_or_else(|| {
+            self.api_error(format!("{} saved the claim attachment without an ID.", self.tracker()))
+        })
     }
 
-    /// Delete a Linear attachment by ID.
+    /// Delete an attachment by ID.
     pub fn delete_attachment(&self, attachment_id: &str) -> Result<()> {
         if let Some(mcp_server) = self.claude_mode()? {
             return claude::delete_attachment(&*self.claude, mcp_server.as_deref(), attachment_id);
@@ -1148,7 +1228,10 @@ impl LinearClient {
         let data: AttachmentDeleteData =
             self.query(ATTACHMENT_DELETE_MUTATION, json!({ "id": attachment_id }))?;
         if !data.attachment_delete.success {
-            return Err(Error::Api("Linear did not delete the Tempest claim attachment.".into()));
+            return Err(self.api_error(format!(
+                "{} did not delete the Tempest claim attachment.",
+                self.tracker()
+            )));
         }
         Ok(())
     }
@@ -1180,9 +1263,9 @@ impl LinearClient {
         target_state_name: &str,
     ) -> Result<StateTransition> {
         let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
-            return Err(Error::Api(format!("No Linear issue {issue_id_or_identifier} found.")));
+            return Err(self.no_such_issue(issue_id_or_identifier));
         };
-        let target = resolve_team_state(&found.team, target_state_name)?;
+        let target = self.resolve_team_state(&found.team, target_state_name)?;
         if (!found.issue.summary.state.id.is_empty() && found.issue.summary.state.id == target.id)
             || eq_ignore_case_trimmed(&found.issue.summary.state.name, &target.name)
         {
@@ -1209,14 +1292,18 @@ impl LinearClient {
         target_state_name: &str,
     ) -> Result<DoneTransition> {
         let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
-            return Err(Error::Api(format!("No Linear issue {issue_id_or_identifier} found.")));
+            return Err(self.no_such_issue(issue_id_or_identifier));
         };
         if let Some(expected) = expected_workspace.map(str::trim).filter(|s| !s.is_empty()) {
             let actual =
-                tempest_core::issue::linear::linear_url_workspace(&found.issue.summary.url);
+                tempest_core::issue::url_workspace(self.tracker(), &found.issue.summary.url);
             if actual.as_deref() != Some(expected) {
-                return Err(Error::Api(format!(
-                    "This worktree belongs to Linear workspace \"{expected}\", but Tempest is connected to \"{}\", where {issue_id_or_identifier} is a different issue.",
+                let place = match self.tracker() {
+                    IssueTracker::Linear => "Linear workspace",
+                    IssueTracker::Ptrack => "ptrack server",
+                };
+                return Err(self.api_error(format!(
+                    "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {issue_id_or_identifier} is a different issue.",
                     actual.unwrap_or_default()
                 )));
             }
@@ -1230,7 +1317,7 @@ impl LinearClient {
         let transition = if matches!(kind, "completed" | "canceled") {
             StateTransition::SkippedTerminal { issue: found.issue }
         } else {
-            let target = resolve_team_state(&found.team, target_state_name)?;
+            let target = self.resolve_team_state(&found.team, target_state_name)?;
             if (!found.issue.summary.state.id.is_empty()
                 && found.issue.summary.state.id == target.id)
                 || eq_ignore_case_trimmed(&found.issue.summary.state.name, &target.name)
@@ -1294,7 +1381,7 @@ impl LinearClient {
                 comments_warning,
             });
         };
-        let target = resolve_team_state(&found.team, target_name)?;
+        let target = self.resolve_team_state(&found.team, target_name)?;
         let attachment_id =
             self.upsert_claim_attachment(&found.issue.summary.id, instance_id, claim_id)?;
 
@@ -1328,10 +1415,10 @@ impl LinearClient {
                     if rollback_notes.is_empty() {
                         return Err(error);
                     }
-                    return Err(Error::Api(format!(
-                        "{error}; rollback incomplete ({})",
-                        rollback_notes.join("; ")
-                    )));
+                    return Err(Error::Api(
+                        self.tracker(),
+                        format!("{error}; rollback incomplete ({})", rollback_notes.join("; ")),
+                    ));
                 }
             }
         };
@@ -1361,10 +1448,13 @@ impl LinearClient {
                     if rollback_notes.is_empty() {
                         return Err(verify_err);
                     }
-                    return Err(Error::Api(format!(
-                        "{verify_err}; rollback incomplete ({})",
-                        rollback_notes.join("; ")
-                    )));
+                    return Err(Error::Api(
+                        self.tracker(),
+                        format!(
+                            "{verify_err}; rollback incomplete ({})",
+                            rollback_notes.join("; ")
+                        ),
+                    ));
                 }
             };
             if let Some(current_claim) = current_claim {
@@ -1397,7 +1487,7 @@ impl LinearClient {
         })
     }
 
-    /// Find "Available" issues matching a repository's Linear configuration,
+    /// Find "Available" issues matching a repository's configuration,
     /// ordered by priority (Urgent → High → Medium → Low → None) and then
     /// lowest issue number first. Pages through all matching issues so older
     /// high-priority tickets beyond the first few pages are not starved.
@@ -1430,6 +1520,36 @@ impl LinearClient {
         issues.retain(|issue| eq_ignore_case_trimmed(&issue.state.name, wanted_state));
         sort_available_issues(&mut issues);
         Ok(issues)
+    }
+
+    /// Find a workflow state in `team` by name (exact trimmed match first, then
+    /// case-insensitive trimmed match).
+    fn resolve_team_state<'a>(
+        &self,
+        team: &'a TeamWithStates,
+        target_name: &str,
+    ) -> Result<&'a WorkflowState> {
+        let wanted = target_name.trim();
+        if wanted.is_empty() {
+            return Err(
+                self.api_error(format!("No target {} status is configured.", self.tracker()))
+            );
+        }
+        if let Some(exact) = team.states.nodes.iter().find(|s| s.name.trim() == wanted) {
+            return Ok(exact);
+        }
+        if let Some(ci) = team.states.nodes.iter().find(|s| eq_ignore_case_trimmed(&s.name, wanted))
+        {
+            return Ok(ci);
+        }
+        let available: Vec<String> =
+            team.sorted_states().into_iter().map(|s| s.name.clone()).collect();
+        Err(Error::MissingWorkflowState {
+            tracker: self.tracker(),
+            team_key: team.key.clone(),
+            state_name: wanted.to_owned(),
+            available,
+        })
     }
 }
 
@@ -1471,30 +1591,6 @@ pub fn sort_available_issues(issues: &mut [IssueSummary]) {
             .then_with(|| a.number.total_cmp(&b.number))
             .then_with(|| a.identifier.cmp(&b.identifier))
     });
-}
-
-/// Find a workflow state in `team` by name (exact trimmed match first, then
-/// case-insensitive trimmed match).
-fn resolve_team_state<'a>(
-    team: &'a TeamWithStates,
-    target_name: &str,
-) -> Result<&'a WorkflowState> {
-    let wanted = target_name.trim();
-    if wanted.is_empty() {
-        return Err(Error::Api("No target Linear status is configured.".into()));
-    }
-    if let Some(exact) = team.states.nodes.iter().find(|s| s.name.trim() == wanted) {
-        return Ok(exact);
-    }
-    if let Some(ci) = team.states.nodes.iter().find(|s| eq_ignore_case_trimmed(&s.name, wanted)) {
-        return Ok(ci);
-    }
-    let available: Vec<String> = team.sorted_states().into_iter().map(|s| s.name.clone()).collect();
-    Err(Error::MissingWorkflowState {
-        team_key: team.key.clone(),
-        state_name: wanted.to_owned(),
-        available,
-    })
 }
 
 #[cfg(test)]

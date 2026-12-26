@@ -143,7 +143,9 @@ targets your current worktree and attaches your agent ID automatically.
   - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
   - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
-  - `--from-issue` creates a branch named from a GitHub issue or a Linear issue (`TEM-9` or its URL; connect Linear first in the app's Settings → Linear, or set `LINEAR_API_KEY`), links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
+  - `--from-issue` creates a branch named from a GitHub issue, a Linear issue or an issue in ptrack, a self-hosted tracker (`TEM-9` or its URL), links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
+    - Connect Linear first in the app's Settings → Linear, or set `LINEAR_API_KEY`. Connect ptrack in Settings → ptrack, or set `PTRACK_URL` (its address, such as `http://localhost:7878`) and `PTRACK_API_KEY`.
+    - Both can have a `TEM-9`. Alone, it is in the tracker chosen in the repository's settings; with none chosen, in the one that is connected, or Linear when both are. `linear:TEM-9` and `ptrack:TEM-9` name one, and so does a URL.
   - `--place` says which machine it is made on. `auto` (the default) is this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; `here` is always this Mac; a host's name is that host. A worktree on a host has an `ssh://host/path` path and its agent runs there; it starts from the remote's default branch, so unpushed commits are not in it.
   - `--plan-mode` is Claude-only.
   - `--omlx` launches the agent through `omlx-cli launch` to use locally hosted oMLX models (supported for `claude`, `codex`, `pi`, and `vibe` on this Mac).
@@ -199,7 +201,7 @@ targets your current worktree and attaches your agent ID automatically.
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
 - `tempest review follow-up <review-id> <id> [session|ticket|here|discard|undo] [<reference>] [--json]`
-  - **Follow-ups** are problems a review found that the change did not cause. The user decides what to do with each; ask, and never choose for them. With no action it shows one in full. `session` and `ticket` say what to start or where to file it (Linear when the repository has a team key in Repository Settings, else GitHub); run it again with the worktree's name or the ticket's address to record it. `here` is for a fix in this session, in a commit of its own; run it again with the commit's hash once it is made. `discard` drops it. What is chosen is remembered and later reviews do not raise it again; `undo` forgets it.
+  - **Follow-ups** are problems a review found that the change did not cause. The user decides what to do with each; ask, and never choose for them. With no action it shows one in full. `session` and `ticket` say what to start or where to file it (the repository's tracker, Linear or ptrack, when it has a team key there in Repository Settings, else GitHub); run it again with the worktree's name or the ticket's address to record it. `here` is for a fix in this session, in a commit of its own; run it again with the commit's hash once it is made. `discard` drops it. What is chosen is remembered and later reviews do not raise it again; `undo` forgets it.
 - `tempest review stats [--unredacted] [--json]`
   - Summarizes local opt-in PR Review and Change Review statistics (redacted by default; opt in under Settings → Diagnostics → Review statistics).
 - `tempest review stats export [path] [--unredacted] [--json]`

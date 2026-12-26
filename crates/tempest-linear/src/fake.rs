@@ -2,6 +2,9 @@
 //! issue, issue search), the token endpoint (code exchange with PKCE, and
 //! refresh with rotation, as Linear does) and revocation. Built with the
 //! `test-support` feature.
+//!
+//! [`FakeLinear::start_ptrack`] stands in for a ptrack server instead: the
+//! same API, with ptrack's viewer, addresses, permissions and refusals.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -40,6 +43,9 @@ struct State {
     competing_claims: HashMap<String, (String, String)>,
     /// Accepted API keys.
     api_keys: Vec<String>,
+    /// What a ptrack key may do (`read`, `issues:create`); one not here may
+    /// do everything.
+    key_scopes: HashMap<String, Vec<String>>,
     access_token: String,
     refresh_token: String,
     /// Scope granted by OAuth token responses (default `"read,write"`).
@@ -128,7 +134,37 @@ pub fn issue_json(identifier: &str, title: &str, description: &str, branch: &str
     })
 }
 
+/// An issue as a ptrack server returns it. ptrack guesses its address from
+/// the request, here wrongly, so tests see that Tempest makes its own.
+pub fn ptrack_issue_json(identifier: &str, title: &str, description: &str, branch: &str) -> Value {
+    let mut issue = issue_json(identifier, title, description, branch);
+    issue["url"] = json!(format!("https://guessed.example/issue/{identifier}"));
+    issue
+}
+
 impl FakeLinear {
+    /// A stand-in ptrack server. Give it issues of [`ptrack_issue_json`].
+    pub fn start_ptrack() -> Self {
+        let fake = Self::start();
+        fake.state.lock().unwrap().viewer = json!({
+            "id": "user-1", "name": "Matt", "email": "",
+            "organization": { "name": "ptrack", "urlKey": "ptrack" }
+        });
+        fake
+    }
+
+    /// Its address, as a person would enter it for a ptrack server.
+    pub fn address(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Accept this ptrack key, which may do only what `scopes` say.
+    pub fn accept_ptrack_key(&self, key: &str, scopes: &[&str]) {
+        let mut state = self.state.lock().unwrap();
+        state.api_keys.push(key.to_owned());
+        state.key_scopes.insert(key.to_owned(), scopes.iter().map(|s| (*s).to_owned()).collect());
+    }
+
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake Linear");
         let port = listener.local_addr().unwrap().port();
@@ -459,6 +495,22 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
     let query = request["query"].as_str().unwrap_or_default();
     if query.contains("viewer") {
         return (200, json!({ "data": { "viewer": state.viewer } }));
+    }
+    let (scope, permission) = if query.trim_start().starts_with("mutation") {
+        ("issues:create", "Create and update issues")
+    } else {
+        ("read", "Read")
+    };
+    if let Some(scopes) = authorization.and_then(|key| state.key_scopes.get(key))
+        && !scopes.iter().any(|own| own == scope)
+    {
+        let message = format!(
+            "This API key isn't allowed to do that. It needs the permission \"{permission}\"."
+        );
+        return (
+            200,
+            json!({ "data": null, "errors": [{ "message": message, "extensions": { "code": "FORBIDDEN" } }] }),
+        );
     }
     if query.contains("attachmentCreate(") {
         let is_oauth = authorization.is_some_and(|v| v.starts_with("Bearer "));

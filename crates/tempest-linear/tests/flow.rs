@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tempest_core::config::{LinearRepoConfig, LinearTicketScope};
+use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope};
 use tempest_core::issue::{IssueProvider, IssueSource};
 use tempest_linear::credentials::MemoryStore;
 use tempest_linear::fake::{FakeLinear, browser_get, comment_json, issue_json};
@@ -126,7 +126,7 @@ fn tokens_about_to_run_out_are_refreshed_once_across_threads() {
     auth.disconnect().unwrap();
     assert_eq!(fake.revoked(), [refresh_token]);
     assert_eq!(auth.connection().unwrap(), Connection::NotConnected);
-    assert_eq!(client.issue("TEM-1").unwrap_err(), Error::NotConnected);
+    assert_eq!(client.issue("TEM-1").unwrap_err(), Error::NotConnected(IssueTracker::Linear));
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn personal_api_keys_are_sent_as_they_are_and_refusals_say_so() {
     let good = Credentials::ApiKey { key: "lin_api_good".into() };
     assert_eq!(client.viewer_for(&good).unwrap().name, "Matt");
     let bad = Credentials::ApiKey { key: "lin_api_bad".into() };
-    assert!(matches!(client.viewer_for(&bad), Err(Error::SignInExpired(_))));
+    assert!(matches!(client.viewer_for(&bad), Err(Error::SignInExpired(..))));
 
     auth.save(good, None).unwrap();
     assert!(matches!(auth.connection().unwrap(), Connection::ApiKey(None)));
@@ -203,7 +203,7 @@ fn the_browser_hears_connected_only_once_the_sign_in_is_kept() {
     let (page, outcome) = std::thread::scope(|scope| {
         let page = scope.spawn(|| fake.approve(&url));
         let outcome = sign_in.finish_with(Duration::from_secs(10), &|| false, |_| {
-            Err::<(), _>(Error::Store("the Keychain is locked".into()))
+            Err::<(), _>(Error::Store(IssueTracker::Linear, "the Keychain is locked".into()))
         });
         (page.join().unwrap(), outcome)
     });

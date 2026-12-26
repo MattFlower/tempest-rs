@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tempest_core::change_review::follow_ups::{self, Action};
 use tempest_core::change_review::{self, Consequence, Harm, ReviewReport, ReviewRequest, Tier};
-use tempest_core::config::{AppConfig, ChangeReviewMode, PathResolver, Paths};
+use tempest_core::config::{AppConfig, ChangeReviewMode, IssueTracker, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner, ReviewAgentKind};
 use tempest_core::review_stats::ReviewSource;
 
@@ -157,15 +157,23 @@ pub fn follow_up(
             return Ok(value);
         }
         (Action::Ticket, None) => {
-            let team = follow_ups::linear_team(paths, &repo);
-            let readers = match team {
-                Some(_) => "who can see that Linear team",
-                None => "`gh repo view --json visibility`",
+            let team = follow_ups::ticket_team(paths, &repo);
+            let readers = match &team {
+                Some((tracker, _)) => format!("who can see that {tracker} team"),
+                None => "`gh repo view --json visibility`".to_owned(),
             };
             let tracker = match team {
-                Some(team) => format!(
-                    "Create it in Linear, in team {team}, with your Linear tools. If you have none, say so to the user; do not file it on GitHub instead."
-                ),
+                Some((tracker, team)) => {
+                    let missing = match tracker {
+                        IssueTracker::Linear => "",
+                        IssueTracker::Ptrack => {
+                            ", who can add their ptrack server's own MCP server (at /mcp on it)"
+                        }
+                    };
+                    format!(
+                        "Create it in {tracker}, in team {team}, with your {tracker} tools. If you have none, say so to the user{missing}; do not file it on GitHub instead."
+                    )
+                }
                 None => format!("Create it with `gh issue create`, run in {repo}."),
             };
             let caution = if found.security || found.consequence == Consequence::SecretLeak {
@@ -720,6 +728,17 @@ mod tests {
             next.contains("in Linear, in team TEM") && !next.contains("gh repo view"),
             "{next}"
         );
+
+        // One that chose ptrack keeps them there, in the team it has there.
+        let mut chosen = settings.get("/w");
+        chosen.issue_tracker = Some(IssueTracker::Ptrack);
+        chosen.ptrack =
+            Some(LinearRepoConfig { team_key: Some("PT".into()), ..Default::default() });
+        settings.set("/w", &chosen);
+        settings.save(&paths).unwrap();
+        let ticket = call(json!({ "action": "ticket" })).unwrap();
+        let next = ticket["next"].as_str().unwrap();
+        assert!(next.contains("in ptrack, in team PT") && !next.contains("Linear"), "{next}");
 
         let filed = call(json!({ "action": "ticket", "reference": "TEM-9" })).unwrap();
         assert_eq!(filed["recorded"], true);

@@ -1716,13 +1716,22 @@ mod tests {
         let names: Vec<_> = issue.images().into_iter().map(|image| image.name).collect();
         assert_eq!(names, ["a", "b"]);
 
-        // Nor is anything hidden in a name or an address once it is decoded.
+        // Nor is anything hidden in a name once it is decoded, and an address
+        // with something hidden in it does not become that of another image.
         let link = r"\u001b]8;;https://example.org/internal\u0007";
+        let linear = |src: &str, alt: &str| {
+            let json = format!(r#"{{"attrs":{{"src":"{src}","alt":"{alt}"}}}}"#);
+            format!("<linear-image>{json}</linear-image>\n\n")
+        };
         let issue = IssueDetail {
-            body: format!(
-                "<linear-image>{{\"attrs\":{{\"src\":\"/images/1{link}\",\"alt\":\"{link}chart\"}}}}\
-                 </linear-image>\n\n![&#27;\\]0;hidden&#7;plan](/images/2&#27;]0;hidden&#7;)"
-            ),
+            body: [
+                linear("/images/1", &format!("{link}chart")),
+                "![&#27;\\]0;hidden&#7;plan](/images/2)\n\n".into(),
+                linear("/images/a\\u001b]0;hidden\u{7}b", "wrong"),
+                "![wrong](</images/a&#27;]0;hidden\u{7}b>)\n\n".into(),
+                "![none](<&#27;]0;hidden&#7;>)".into(),
+            ]
+            .concat(),
             ..linear_detail()
         };
         let found: Vec<_> =

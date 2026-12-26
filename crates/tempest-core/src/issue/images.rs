@@ -105,16 +105,23 @@ pub fn images_in<'a>(
     images
 }
 
-/// The images in one Markdown text. Names and addresses are made visible again
-/// once they are read: Markdown and JSON can both spell out a control character.
+/// Whether an image can be at `url`. Markdown and JSON can both spell out a
+/// control character. An address with one is none: what is left of it without
+/// can be the address of another image.
+fn is_address(url: &str) -> bool {
+    !url.is_empty() && !url.contains(char::is_control)
+}
+
+/// The images in one Markdown text. What a name hides is left out once it is
+/// read, since it can be spelled out there too.
 fn images_in_text(text: &str, visible: fn(&str) -> String) -> Vec<IssueImage> {
     let text = linear_images_as_markdown(&visible(text), visible);
     let arena = comrak::Arena::new();
     let root = comrak::parse_document(&arena, &text, &comrak::Options::default());
     root.descendants()
         .filter_map(|node| match &node.data.borrow().value {
-            NodeValue::Image(link) if !link.url.is_empty() => {
-                Some(IssueImage { name: visible(&text_of(node)), url: visible(&link.url) })
+            NodeValue::Image(link) if is_address(&link.url) => {
+                Some(IssueImage { name: visible(&text_of(node)), url: link.url.clone() })
             }
             _ => None,
         })
@@ -167,15 +174,19 @@ fn linear_image(text: &str, visible: fn(&str) -> String) -> Option<(String, &str
     let mut values = serde_json::Deserializer::from_str(json).into_iter::<Value>();
     let node = values.next()?.ok()?;
     let after = json[values.byte_offset()..].trim_start().strip_prefix("</linear-image>")?;
+    let attribute = |name: &str| node["attrs"][name].as_str();
     // Any punctuation may be escaped, in a name and in an address.
-    let attribute = |name: &str| -> Option<String> {
-        let text = one_line(&visible(node["attrs"][name].as_str()?));
+    let escaped = |text: &str| -> String {
         let escape = |c: char| c.is_ascii_punctuation().then_some('\\');
-        let text = Some(text).filter(|text| !text.is_empty())?;
-        Some(text.chars().flat_map(|c| escape(c).into_iter().chain([c])).collect())
+        text.chars().flat_map(|c| escape(c).into_iter().chain([c])).collect()
     };
-    let name = attribute("alt").or_else(|| attribute("title")).unwrap_or_default();
-    Some((format!("![{name}](<{}>)", attribute("src")?), after))
+    let name = ["alt", "title"]
+        .into_iter()
+        .filter_map(|name| Some(one_line(&visible(attribute(name)?))))
+        .find(|name| !name.is_empty())
+        .unwrap_or_default();
+    let url = attribute("src").filter(|url| is_address(url))?;
+    Some((format!("![{}](<{}>)", escaped(&name), escaped(url)), after))
 }
 
 /// The file extension for an image agents can look at, by its first bytes.

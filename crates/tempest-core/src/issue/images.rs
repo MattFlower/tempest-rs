@@ -164,7 +164,8 @@ fn linear_images_as_markdown(text: &str, visible: fn(&str) -> String) -> String 
 const LINEAR_IMAGE: &str = "<linear-image";
 
 /// The image in what follows [`LINEAR_IMAGE`], as Markdown, and what is after it.
-/// An element with no address is nothing: its JSON is not Markdown to be read.
+/// One with no address stays an image with none: its JSON is not Markdown to be
+/// read, and without it the text on either side could become an image.
 fn linear_image(text: &str, visible: fn(&str) -> String) -> Option<(String, &str)> {
     // No further than the next element, or many broken ones would take long.
     let (attributes, json) = text.split_at(text.find(['<', '>'])?);
@@ -186,10 +187,8 @@ fn linear_image(text: &str, visible: fn(&str) -> String) -> Option<(String, &str
         .filter_map(|name| Some(one_line(&visible(attribute(name)?))))
         .find(|name| !name.is_empty())
         .unwrap_or_default();
-    let image = attribute("src")
-        .filter(|url| is_address(url))
-        .map(|url| format!("![{}](<{}>)", escaped(&name), escaped(url)));
-    Some((image.unwrap_or_default(), after))
+    let url = attribute("src").filter(|url| is_address(url)).unwrap_or_default();
+    Some((format!("![{}](<{}>)", escaped(&name), escaped(url)), after))
 }
 
 /// The file extension for an image agents can look at, by its first bytes.
@@ -443,7 +442,7 @@ mod tests {
         }
         for src in [r#""src":"/a\tb","#, r#""src":"","#, ""] {
             let json = format!(r#"{{"attrs":{{{src}"alt":"![sample](/other)"}}}}"#);
-            let text = format!("Screenshot: <linear-image>{json}</linear-image>, ![b](/b)");
+            let text = format!("See!<linear-image>{json}</linear-image>[a link](/a) ![b](/b)");
             assert_eq!(images_in([text.as_str()]), [image("b", "/b")], "{text}");
         }
         let json = "{\"attrs\":{\"src\":\"/a\"}}";

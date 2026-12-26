@@ -1302,7 +1302,8 @@ impl AppView {
                                     let worktrees = manager.lock().worktrees(&repo_id);
                                     let images = images
                                         .save(std::path::Path::new(&created.worktree.path));
-                                    created.warnings.extend(images.warning(&detail));
+                                    created.warnings.extend(images.warning(
+ detail.source.display_name(), &detail.label()));
                                     let initial_prompt = start_agent.then(|| {
                                         tempest_core::issue::issue_agent_prompt(&detail, &images)
                                     });

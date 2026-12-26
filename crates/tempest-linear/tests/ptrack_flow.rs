@@ -398,8 +398,8 @@ fn images_in_a_ptrack_issue_are_downloaded_from_its_server_only() {
     let fake = FakeLinear::start_ptrack();
     let other = FakeLinear::start_ptrack();
     let body = format!(
-        "![image.png](/images/10cd)\n![b]({}/images/20ab)\n![gone](/images/30)\n\
-         ![out]({}/images/1) ![up](/images/../graphql) ![web](https://example.com/images/1)",
+        "![image.png](/images/10cd) ![same]({0}/images/10cd)\n![b]({0}/images/20ab)\n![gone](/images/30)\n\
+         ![out]({1}/images/1) ![up](/images/../graphql) ![web](https://example.com/images/1)",
         fake.address(),
         other.address()
     );
@@ -431,7 +431,13 @@ fn images_in_a_ptrack_issue_are_downloaded_from_its_server_only() {
     client.connect_ptrack(&other.address(), "ptk_other").unwrap();
     let before = (fake.requests().len(), other.requests().len());
     let images = client.download_images(&detail).save(worktree.path());
-    assert!(images.warning(&detail).unwrap().contains("Tempest is now connected to"), "{images:?}");
+    assert!(
+        images
+            .warning(client.tracker().name(), "PTR-1")
+            .unwrap()
+            .contains("Tempest is now connected to"),
+        "{images:?}"
+    );
     assert_eq!((fake.requests().len(), other.requests().len()), before);
 }
 
@@ -461,8 +467,8 @@ fn images_in_a_linear_issue_are_downloaded_with_each_kind_of_sign_in() {
     let issue = oauth.issue("TEM-9").unwrap().unwrap();
     let detail = tempest_linear::provider::detail(IssueTracker::Linear, &issue);
     fake.expire_access_token();
-    let images = oauth.download_images(&detail).save(worktree.path());
-    assert_eq!(images.warning(&detail), None);
+    let images = oauth.download_images(&detail).save(tempfile::tempdir().unwrap().path());
+    assert_eq!(images.warning("Linear", "TEM-9"), None);
     assert_eq!(fake.refreshes(), 1);
 
     // Through Claude there is no sign-in to send, but a signed address.
@@ -481,7 +487,7 @@ fn images_in_a_linear_issue_are_downloaded_with_each_kind_of_sign_in() {
     let images = claude.download_images(&signed).save(worktree.path());
     assert_eq!(saved(&worktree, "image-1.png").as_deref(), Some(PNG));
     assert_eq!(
-        images.warning(&signed).as_deref(),
+        images.warning("Linear", "TEM-9").as_deref(),
         Some("The agent did not get 1 image of Linear issue TEM-9: Linear: HTTP 401")
     );
     assert_eq!(fake.requests().last().unwrap().authorization, None);

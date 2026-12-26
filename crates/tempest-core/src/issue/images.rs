@@ -7,20 +7,33 @@
 //! (`tempest_linear`'s `download_images`) and saves them where every agent may
 //! read without asking: in the worktree, in a folder that ignores itself, so
 //! they are not committed and go when the worktree does.
+//!
+//! Nothing here knows an issue, only its label and its texts, which come
+//! without the control sequences that could hide an image from the reader.
 
+use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use comrak::nodes::{AstNode, NodeValue};
+use regex::Regex;
 use serde_json::Value;
 
-use super::{IssueDetail, sanitize_issue_text};
+/// The largest image downloaded, which is also the largest ptrack takes.
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
-/// The most images saved for one issue.
-pub const MAX_IMAGES: usize = 20;
+/// No image is begun after this many, this much data or this much time. An
+/// agent is waiting.
+const MAX_IMAGES: usize = 20;
+const MAX_TOTAL_BYTES: usize = 100 * 1024 * 1024;
+const MAX_TIME: Duration = Duration::from_secs(60);
 
 /// The folder they are saved in, in the worktree.
-const FOLDER: [&str; 2] = [".tempest", "issue-images"];
+const PARENT: &str = ".tempest";
+const FOLDER: &str = "issue-images";
 
 /// An image is given to the agent as `@path`. Mistral Vibe, whose tool for
 /// reading files does not take images, attaches those to the prompt; the
@@ -29,8 +42,10 @@ const FOLDER: [&str; 2] = [".tempest", "issue-images"];
 const MAX_ATTACHED: usize = 8;
 const MAX_ATTACHED_BYTES: usize = 7 * 1024 * 1024;
 
-/// How much of an image's name and address is repeated in a prompt.
+/// How much is repeated in a prompt: of a name or an address, and of the images
+/// that could not be had.
 const MAX_SHOWN_CHARS: usize = 200;
+const MAX_MISSING_SHOWN: usize = 10;
 
 /// An image in an issue's description or one of its comments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,11 +63,10 @@ impl IssueImage {
         self.url.split('?').next().unwrap_or_default()
     }
 
-    /// How the image is named in a prompt or a notice.
+    /// How the image is named in a prompt.
     fn label(&self) -> String {
         let clean = |text: &str| -> String {
-            let line = sanitize_issue_text(text).replace(['\n', '`'], " ");
-            line.trim().chars().take(MAX_SHOWN_CHARS).collect()
+            one_line(text).replace('`', " ").trim().chars().take(MAX_SHOWN_CHARS).collect()
         };
         let name = clean(&self.name);
         let name = if name.is_empty() { "image".to_owned() } else { name };
@@ -60,12 +74,15 @@ impl IssueImage {
     }
 }
 
-/// The images `issue` shows, each once: the description's, then the comments'.
-pub fn images_in(issue: &IssueDetail) -> Vec<IssueImage> {
+/// Text from elsewhere, to be put in a line of a prompt or a notice.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// The images that an issue's texts show, each once.
+pub fn images_in<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<IssueImage> {
     let mut images: Vec<IssueImage> = Vec::new();
-    let texts =
-        std::iter::once(&issue.body).chain(issue.comments.iter().map(|comment| &comment.body));
-    for image in texts.flat_map(|text| images_in_text(text)) {
+    for image in texts.into_iter().flat_map(images_in_text) {
         if !images.iter().any(|known| known.address() == image.address()) {
             images.push(image);
         }
@@ -73,66 +90,68 @@ pub fn images_in(issue: &IssueDetail) -> Vec<IssueImage> {
     images
 }
 
-/// Images in Markdown (`![name](address)`), and in the form Linear's own tools
-/// give them to agents, which is how they arrive when Tempest is connected
-/// through Claude: `<linear-image …>{"attrs":{"src":…}}</linear-image>`.
+/// The images in one Markdown text.
 fn images_in_text(text: &str) -> Vec<IssueImage> {
-    let mut images = Vec::new();
-    let mut from = 0;
-    while let Some(found) = text[from..].find(['!', '<']) {
-        let at = from + found;
-        let rest = &text[at..];
-        if let Some(rest) = rest.strip_prefix("![") {
-            images.extend(markdown_image(rest));
-        } else if let Some(rest) = rest.strip_prefix("<linear-image") {
-            images.extend(linear_image(rest));
-        }
-        from = at + 1;
-    }
-    images
-}
-
-/// What follows `![`.
-fn markdown_image(text: &str) -> Option<IssueImage> {
-    const MAX_NAME_CHARS: usize = 1_000;
-    let mut name = String::new();
-    let mut chars = text.char_indices().take(MAX_NAME_CHARS);
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '\\' => name.extend(chars.next().map(|(_, escaped)| escaped)),
-            ']' if text[at..].starts_with("](") => {
-                let target = text[at + 2..].trim_start();
-                let url = match target.strip_prefix('<') {
-                    Some(target) => target.split('>').next(),
-                    None => target.split(|c: char| c == ')' || c.is_whitespace()).next(),
-                }?;
-                return (!url.is_empty()).then(|| IssueImage { name, url: url.to_owned() });
+    let text = linear_images_as_markdown(text);
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, &text, &comrak::Options::default());
+    root.descendants()
+        .filter_map(|node| match &node.data.borrow().value {
+            NodeValue::Image(link) if !link.url.is_empty() => {
+                Some(IssueImage { name: text_of(node), url: link.url.clone() })
             }
-            c => name.push(c),
-        }
-    }
-    None
+            _ => None,
+        })
+        .collect()
 }
 
-/// What follows `<linear-image`.
-fn linear_image(text: &str) -> Option<IssueImage> {
-    let (_, json) = text.split_once('>')?;
-    let node = serde_json::Deserializer::from_str(json).into_iter::<Value>().next()?.ok()?;
-    let attribute = |name: &str| node["attrs"][name].as_str().map(str::to_owned);
-    Some(IssueImage {
-        url: attribute("src").filter(|url| !url.is_empty())?,
-        name: attribute("alt").or_else(|| attribute("title")).unwrap_or_default(),
-    })
+/// The words in a node of the document.
+fn text_of<'a>(node: &'a AstNode<'a>) -> String {
+    node.descendants()
+        .map(|part| match &part.data.borrow().value {
+            NodeValue::Text(text) => text.to_string(),
+            NodeValue::Code(code) => code.literal.clone(),
+            NodeValue::SoftBreak | NodeValue::LineBreak => " ".to_owned(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+/// Linear's connector, which Tempest reads issues with when it is connected
+/// through Claude, has a form of its own for images:
+/// `<linear-image …>{"attrs":{"src":…,"title":…}}</linear-image>`.
+fn linear_images_as_markdown(text: &str) -> String {
+    static ELEMENT: OnceLock<Regex> = OnceLock::new();
+    let element = ELEMENT.get_or_init(|| {
+        Regex::new(r"(?s)<linear-image[^>]*>(\{.*?\})</linear-image>").expect("a valid pattern")
+    });
+    // Any punctuation may be escaped, in a name and in an address.
+    let escaped = |text: &str| -> String {
+        one_line(text)
+            .chars()
+            .flat_map(|c| c.is_ascii_punctuation().then_some('\\').into_iter().chain([c]))
+            .collect()
+    };
+    element
+        .replace_all(text, |found: &regex::Captures| {
+            let node: Value = serde_json::from_str(&found[1]).unwrap_or_default();
+            let attribute = |name: &str| escaped(node["attrs"][name].as_str().unwrap_or_default());
+            format!("![{}](<{}>)", attribute("title"), attribute("src"))
+        })
+        .into_owned()
 }
 
 /// The file extension for an image agents can look at, by its first bytes.
 fn extension(data: &[u8]) -> Option<&'static str> {
-    match data {
-        [0x89, b'P', b'N', b'G', ..] => Some("png"),
-        [0xff, 0xd8, 0xff, ..] => Some("jpg"),
-        [b'G', b'I', b'F', b'8', ..] => Some("gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("webp"),
-        _ => None,
+    let webp = data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP");
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("gif")
+    } else {
+        webp.then_some("webp")
     }
 }
 
@@ -140,9 +159,38 @@ fn extension(data: &[u8]) -> Option<&'static str> {
 /// are none. They are downloaded before there is a worktree to save them in,
 /// since making one can take longer than a signed address lasts.
 #[derive(Default)]
-pub struct DownloadedImages(pub Vec<(IssueImage, Result<Vec<u8>, String>)>);
+pub struct DownloadedImages(Vec<(IssueImage, Result<Vec<u8>, String>)>);
 
 impl DownloadedImages {
+    /// Get each image, which comes with the address it is really at, with
+    /// `download`.
+    pub fn fetch(
+        images: impl IntoIterator<Item = (String, IssueImage)>,
+        mut download: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Self {
+        let started = Instant::now();
+        let mut total = 0;
+        let mut known = HashSet::new();
+        let mut downloaded = Vec::new();
+        for (address, image) in images {
+            // The same file can be named in two ways.
+            if known.contains(&address) {
+                continue;
+            }
+            let data = if downloaded.len() >= MAX_IMAGES {
+                Err(format!("only the first {MAX_IMAGES} images are downloaded"))
+            } else if total >= MAX_TOTAL_BYTES || started.elapsed() >= MAX_TIME {
+                Err("the images before it were too large or took too long".to_owned())
+            } else {
+                download(&address)
+            };
+            total += data.as_ref().map_or(0, Vec::len);
+            known.insert(address);
+            downloaded.push((image, data));
+        }
+        Self(downloaded)
+    }
+
     /// Save them in the worktree made for the issue.
     pub fn save(self, worktree: &Path) -> SavedImages {
         let mut folder: Option<Result<PathBuf, String>> = None;
@@ -156,7 +204,7 @@ impl DownloadedImages {
                     .as_ref()
                     .map_err(Clone::clone)?;
                 let path = folder.join(format!("image-{}.{extension}", index + 1));
-                fs::write(&path, &data).map_err(not_saved)?;
+                write_new(&path, &data).map_err(not_saved)?;
                 Ok((path, data.len()))
             });
             match saved {
@@ -172,21 +220,34 @@ fn not_saved(error: io::Error) -> String {
     format!("it could not be saved: {error}")
 }
 
-/// Make the folder in `worktree`, never through a link that leads out of it.
+/// Make the folder in `worktree`, for this user only: who may look at the
+/// checkout may not be allowed to see the ticket. One that is there already is
+/// the repository's own, and is left alone, as is a link that leads elsewhere.
 fn make_folder(worktree: &Path) -> io::Result<PathBuf> {
-    let mut folder = worktree.to_owned();
-    for part in FOLDER {
-        folder.push(part);
-        match fs::create_dir(&folder) {
-            Err(error)
-                if error.kind() == io::ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(&folder)?.is_dir() => {}
-            made => made?,
-        }
+    let parent = worktree.join(PARENT);
+    match fs::create_dir(&parent) {
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&parent)?.is_dir() => {}
+        made => made?,
     }
+    let folder = parent.join(FOLDER);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&folder)?;
     // Git and jj both read this one, and it covers itself.
-    fs::write(folder.join(".gitignore"), "*\n")?;
+    write_new(&folder.join(".gitignore"), b"*\n")?;
     Ok(folder)
+}
+
+/// Write a file that is not there yet, for this user only.
+fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(data)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,22 +265,20 @@ pub struct SavedImages {
 }
 
 impl SavedImages {
-    /// What to tell the user when some images did not reach the agent.
-    pub fn warning(&self, issue: &IssueDetail) -> Option<String> {
+    /// What to tell the user when some images of the issue `label` in
+    /// `tracker` did not reach the agent.
+    pub fn warning(&self, tracker: &str, label: &str) -> Option<String> {
         let (_, why) = self.missing.first()?;
         let count = match self.missing.len() {
             1 => "1 image".to_owned(),
             count => format!("{count} images"),
         };
-        Some(format!(
-            "The agent did not get {count} of {} issue {}: {why}",
-            issue.source.display_name(),
-            issue.label()
-        ))
+        let (label, why) = (one_line(label), one_line(why));
+        Some(format!("The agent did not get {count} of {tracker} issue {label}: {why}"))
     }
 
     /// The part of the agent's prompt that says where the images are, empty
-    /// when the issue shows none.
+    /// when the issue shows none. `view_hint` is how else to see the issue.
     pub(super) fn prompt_section(&self, view_hint: &str) -> String {
         let mut section = String::new();
         if !self.saved.is_empty() {
@@ -241,9 +300,11 @@ impl SavedImages {
                 "\n\nThe issue also shows images that Tempest could not get. Use {view_hint} to \
                  see them, and say so if you need one you cannot see:"
             ));
-            for (image, why) in &self.missing {
-                let why = sanitize_issue_text(why).replace('\n', " ");
-                section.push_str(&format!("\n- {}: {why}", image.label()));
+            for (image, why) in self.missing.iter().take(MAX_MISSING_SHOWN) {
+                section.push_str(&format!("\n- {}: {}", image.label(), one_line(why)));
+            }
+            if let Some(more @ 1..) = self.missing.len().checked_sub(MAX_MISSING_SHOWN) {
+                section.push_str(&format!("\n- and {more} more"));
             }
         }
         section
@@ -256,83 +317,101 @@ fn path_text(path: &Path, attach: bool) -> String {
     let path = path.to_string_lossy();
     let plain = path.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
     let at = if attach { "@" } else { "" };
-    if plain { format!("{at}{path}") } else { format!("{at}\"{path}\"") }
+    if plain {
+        return format!("{at}{path}");
+    }
+    let escaped = path.replace('"', "\\\"").replace('\n', "\\n");
+    format!("{at}\"{escaped}\"")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{IssueComment, IssueSource, issue_agent_prompt};
     use super::*;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n rest";
-
-    fn issue(body: &str, comments: &[&str]) -> IssueDetail {
-        IssueDetail {
-            source: IssueSource::Ptrack,
-            repo_slug: String::new(),
-            number: 1,
-            title: "Multi-Select".into(),
-            body: body.into(),
-            url: "https://ptrack.example/issue/PTR-1".into(),
-            state: "Todo".into(),
-            author: "Matt".into(),
-            labels: Vec::new(),
-            identifier: Some("PTR-1".into()),
-            branch_name: None,
-            comments: comments
-                .iter()
-                .map(|body| IssueComment { body: (*body).into(), ..Default::default() })
-                .collect(),
-            comments_truncated: false,
-        }
-    }
 
     fn image(name: &str, url: &str) -> IssueImage {
         IssueImage { name: name.into(), url: url.into() }
     }
 
+    fn download(images: Vec<(IssueImage, Result<Vec<u8>, String>)>) -> DownloadedImages {
+        DownloadedImages(images)
+    }
+
     #[test]
-    fn images_are_found_in_markdown_and_in_linears_own_form() {
-        let found = |text: &str| images_in(&issue(text, &[]));
+    fn images_are_found_as_markdown_shows_them() {
+        let found = |text: &str| images_in([text]);
         assert_eq!(
             found("Like this:\n\n![image.png](/images/10cd)\n"),
             [image("image.png", "/images/10cd")]
         );
         assert_eq!(
-            found(r#"[![a \] b [c] d](</images/1>)](https://x.example) ![](/images/2 "Title")!"#),
+            found(r#"[![a \] b [c] `d`](</images/1>)](https://x.example) ![](/images/2 "Title")!"#),
             [image("a ] b [c] d", "/images/1"), image("", "/images/2")]
         );
         assert_eq!(
-            found(
-                r#"See <linear-image quality="preview">{"type":"image","attrs":{"src":"https://uploads.linear.app/a/b?signature=x.y","title":"shot > 1.png","width":8}}</linear-image>."#
-            ),
-            [image("shot > 1.png", "https://uploads.linear.app/a/b?signature=x.y")]
+            found("![actual][shot] ![chart](https://x.example/chart(2).png)\n\n[shot]: /images/2"),
+            [image("actual", "/images/2"), image("chart", "https://x.example/chart(2).png")]
         );
         for none in [
             "",
             "Wow! [a link](/images/1) and <b>",
             "![no address] (/images/1)",
             "![unfinished](",
-            "![",
-            "![é\\",
-            "<linear-image",
-            "<linear-image>{\"attrs\":{}}</linear-image>",
-            "<linear-image>{\"attrs\":",
+            "Write `![example](/images/1)` or \\![example](/images/1)",
+            "```\n![example](/images/1)\n```",
         ] {
             assert_eq!(found(none), [], "{none:?}");
         }
     }
 
     #[test]
-    fn an_image_shown_twice_is_one_image_and_comments_count() {
-        let issue = issue(
-            "![a](https://uploads.linear.app/1?signature=x)",
-            &["![b](/images/2)", "![a](https://uploads.linear.app/1?signature=y)"],
-        );
+    fn images_are_found_in_the_form_linears_connector_has() {
+        let src = "https://uploads.linear.app/a_b/c?signature=x_y.z_-1";
+        let element =
+            |json: &str| format!("See\n\n<linear-image quality=\"preview\">{json}</linear-image>.");
+        let one = element(&format!(
+            r#"{{"type":"image","attrs":{{"src":"{src}","title":"a [b] > \"1\".png","width":8}}}}"#
+        ));
+        assert_eq!(images_in([one.as_str()]), [image("a [b] > \"1\".png", src)]);
+        assert_eq!(images_in([format!("`{}`", one.replace('\n', " ")).as_str()]), []);
+        for none in [element("{}"), element("{\"attrs\":"), "<linear-image>{".to_owned()] {
+            assert_eq!(images_in([none.as_str()]), [], "{none}");
+        }
+    }
+
+    #[test]
+    fn an_image_shown_twice_is_one_image() {
         assert_eq!(
-            images_in(&issue),
+            images_in([
+                "![a](https://uploads.linear.app/1?signature=x)",
+                "![b](/images/2) ![a](https://uploads.linear.app/1?signature=y)",
+            ]),
             [image("a", "https://uploads.linear.app/1?signature=x"), image("b", "/images/2")]
         );
+    }
+
+    #[test]
+    fn downloads_end_at_a_number_of_files_and_an_amount_of_data() {
+        let images = |count: usize| {
+            (0..count).map(|n| (format!("https://x.example/{n}"), image("", &format!("/{n}"))))
+        };
+        let mut asked = 0;
+        let twice = images(MAX_IMAGES).flat_map(|image| [image.clone(), image]).chain(images(30));
+        let fetched = DownloadedImages::fetch(twice, |_| {
+            asked += 1;
+            Ok(PNG.to_vec())
+        });
+        assert_eq!((asked, fetched.0.len()), (MAX_IMAGES, 30));
+        assert!(fetched.0[MAX_IMAGES].1.as_ref().unwrap_err().contains("only the first 20"));
+
+        let mut asked = 0;
+        let fetched = DownloadedImages::fetch(images(6), |_| {
+            asked += 1;
+            Ok(vec![0; MAX_TOTAL_BYTES / 5])
+        });
+        assert_eq!(asked, 5);
+        assert!(fetched.0[5].1.as_ref().unwrap_err().contains("too large"));
     }
 
     #[test]
@@ -348,52 +427,66 @@ mod tests {
             String::from_utf8(ran.stdout).unwrap()
         };
         git(&["init", "-q"]);
-        let issue = issue("![image.png](/images/10cd)", &[]);
-        assert!(!issue_agent_prompt(&issue, &SavedImages::default()).contains("Images"));
-
-        let saved = DownloadedImages(vec![
+        let saved = download(vec![
             (image("image.png", "/images/10cd"), Ok(PNG.to_vec())),
             (image("two\n`lines`", "/images/2?signature=x"), Ok(b"\xff\xd8\xff\xe0".to_vec())),
             (image("page", "/images/3"), Ok(b"<html>".to_vec())),
-            (image("", "/images/4"), Err("ptrack: HTTP 404".into())),
+            (image("", "/images/4"), Err("ptrack: HTTP 404\nsecond".into())),
+            (image("cut", "/images/5"), Ok(PNG[..4].to_vec())),
         ])
         .save(worktree.path());
         let folder = worktree.path().join(".tempest/issue-images");
         assert_eq!(fs::read(folder.join("image-1.png")).unwrap(), PNG);
-        assert!(folder.join("image-2.jpg").is_file());
         assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        #[cfg(unix)]
+        for (path, mode) in [(folder.clone(), 0o700), (folder.join("image-2.jpg"), 0o600)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+        }
 
-        let prompt = issue_agent_prompt(&issue, &saved);
+        let section = saved.prompt_section("the site");
         let at = folder.display();
         for expected in [
             format!("\n- @{at}/image-1.png (image.png, shown as /images/10cd)"),
             format!("\n- @{at}/image-2.jpg (two  lines, shown as /images/2)"),
+            "Use the site to see them".into(),
             "\n- page, shown as /images/3: it is not a PNG, JPEG, GIF or WebP image".into(),
-            "\n- image, shown as /images/4: ptrack: HTTP 404".into(),
-            "Use ptrack's tools, if you have them, or https://ptrack.example/issue/PTR-1 to see"
-                .into(),
+            "\n- image, shown as /images/4: ptrack: HTTP 404 second".into(),
+            "\n- cut, shown as /images/5: it is not a PNG".into(),
         ] {
-            assert!(prompt.contains(&expected), "{expected}\n---\n{prompt}");
+            assert!(section.contains(&expected), "{expected}\n---\n{section}");
         }
+        assert_eq!(SavedImages::default().prompt_section("the site"), "");
+        assert_eq!(SavedImages::default().warning("ptrack", "PTR-1"), None);
         assert_eq!(
-            saved.warning(&issue).as_deref(),
+            saved.warning("ptrack", "PTR-1\nmore").as_deref(),
             Some(
-                "The agent did not get 2 images of ptrack issue PTR-1: it is not a PNG, JPEG, GIF or WebP image"
+                "The agent did not get 3 images of ptrack issue PTR-1 more: it is not a PNG, JPEG, GIF or WebP image"
             )
         );
     }
 
     #[test]
+    fn a_prompt_names_a_few_of_many_missing_images() {
+        let missing = |count: usize| SavedImages {
+            missing: vec![(image("", "/images/1"), "gone".into()); count],
+            ..Default::default()
+        };
+        let lines = |count| missing(count).prompt_section("").matches("\n- ").count();
+        assert_eq!((lines(MAX_MISSING_SHOWN), lines(980)), (10, 11));
+        assert!(missing(980).prompt_section("").ends_with("\n- and 970 more"));
+    }
+
+    #[test]
     fn only_as_many_are_attached_as_every_agent_takes() {
-        let worktree = tempfile::Builder::new().prefix("with space").tempdir().unwrap();
+        let worktree = tempfile::Builder::new().prefix("with \"space").tempdir().unwrap();
         let mut large = PNG.to_vec();
         large.resize(MAX_ATTACHED_BYTES + 1, 0);
         let mut images = vec![(image("large", "/images/0"), Ok(large))];
         images.extend((1..10).map(|n| (image("", &format!("/images/{n}")), Ok(PNG.to_vec()))));
-        let saved = DownloadedImages(images).save(worktree.path());
-        assert_eq!(saved.warning(&issue("", &[])), None);
-        let section = saved.prompt_section("");
+        let section = download(images).save(worktree.path()).prompt_section("");
         assert_eq!(section.matches("\n- @\"/").count(), MAX_ATTACHED, "{section}");
+        assert_eq!(section.matches("with \\\"space").count(), 10, "{section}");
         for plain in ["image-1.png\" (large", "image-10.png\" ("] {
             let line = section.lines().find(|line| line.contains(plain)).expect(plain);
             assert!(line.starts_with("- \"/"), "{line}");
@@ -402,13 +495,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn nothing_is_saved_through_a_link_out_of_the_worktree() {
-        let (worktree, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        std::os::unix::fs::symlink(outside.path(), worktree.path().join(".tempest")).unwrap();
-        let saved = DownloadedImages(vec![(image("", "/images/1"), Ok(PNG.to_vec()))])
-            .save(worktree.path());
-        assert!(saved.saved.is_empty());
-        assert!(saved.missing[0].1.starts_with("it could not be saved"), "{saved:?}");
-        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    fn what_the_checkout_has_there_is_left_alone() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        fs::write(&target, "mine").unwrap();
+        for setup in [
+            // A link in place of either folder, or of a file in it.
+            &(|worktree: &Path| symlink(outside.path(), worktree.join(".tempest")).unwrap())
+                as &dyn Fn(&Path),
+            &|worktree| {
+                fs::create_dir(worktree.join(".tempest")).unwrap();
+                symlink(outside.path(), worktree.join(".tempest/issue-images")).unwrap();
+            },
+            &|worktree| {
+                fs::create_dir_all(worktree.join(".tempest/issue-images")).unwrap();
+                symlink(&target, worktree.join(".tempest/issue-images/image-1.png")).unwrap();
+            },
+        ] {
+            let worktree = tempfile::tempdir().unwrap();
+            setup(worktree.path());
+            let saved = download(vec![(image("", "/images/1"), Ok(PNG.to_vec()))]);
+            let saved = saved.save(worktree.path());
+            assert!(saved.saved.is_empty());
+            assert!(saved.missing[0].1.starts_with("it could not be saved"), "{saved:?}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+        }
     }
 }

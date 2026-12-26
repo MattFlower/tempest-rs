@@ -231,6 +231,16 @@ impl IssueDetail {
         issue_label(self.identifier.as_deref(), self.number)
     }
 
+    /// The images it shows: the description's, then the comments', as they are
+    /// quoted to an agent.
+    pub fn images(&self) -> Vec<images::IssueImage> {
+        let texts: Vec<String> = std::iter::once(&self.body)
+            .chain(self.comments.iter().map(|comment| &comment.body))
+            .map(|text| sanitize_issue_text(text))
+            .collect();
+        images::images_in(texts.iter().map(String::as_str))
+    }
+
     /// Directory name for a worktree made from this issue:
     /// `issue-42-fix-login-timeout` for GitHub, `tem-9-fix-login-timeout`
     /// for Linear and ptrack.
@@ -1696,6 +1706,18 @@ mod tests {
         assert!(kept.contains(r#""source":"ptrack""#), "{kept}");
         assert_eq!(serde_json::from_str::<LinkedIssue>(&kept).unwrap(), linked);
         assert_eq!(linear_detail().to_linked().workspace().as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn an_issues_images_are_those_its_quoted_texts_show() {
+        let comment = |body: &str| IssueComment { body: body.into(), ..Default::default() };
+        let issue = IssueDetail {
+            body: "![a](/images/1) \u{1b}]0;![hidden](/images/2)\u{7}".into(),
+            comments: vec![comment("![b](/images/3)"), comment("![again](/images/1)")],
+            ..linear_detail()
+        };
+        let names: Vec<_> = issue.images().into_iter().map(|image| image.name).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]

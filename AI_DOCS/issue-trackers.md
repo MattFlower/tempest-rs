@@ -76,7 +76,8 @@ place that makes a prompt from an issue does three things:
    instead, and a prepare script can take longer.
 2. `DownloadedImages::save`, into `.tempest/issue-images` in the worktree. All
    agents may read there without asking. The folder has a `.gitignore` of `*`,
-   so nothing is committed, and it goes with the worktree.
+   so nothing is committed, and it goes with the worktree. Only this user can
+   read it, and nothing already there is written over.
 3. `SavedImages` into `issue_agent_prompt` or `auto_pickup_agent_prompt`, and its
    `warning` to the user.
 
@@ -87,8 +88,9 @@ place that makes a prompt from an issue does three things:
   does not take images, attaches those to the prompt; Claude, Codex, Pi and
   Antigravity open the path. Vibe refuses a whole prompt with more than 8
   attachments or one over 7.5 MiB, so the rest are plain paths.
-- **Two forms of image** are read: Markdown, and the `<linear-image>` element
-  with JSON in it that Linear's connector returns.
+- **Two forms of image** are read: Markdown (parsed, so an example in a code
+  block is not one), and the `<linear-image>` element with JSON in it that
+  Linear's connector returns.
 - GitHub issues are not covered: they do not go through `tempest-linear`.
 
 ## Testing

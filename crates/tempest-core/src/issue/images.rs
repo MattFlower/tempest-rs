@@ -115,16 +115,22 @@ fn is_address(url: &str) -> bool {
 /// The images in one Markdown text. What a name hides is left out once it is
 /// read, since it can be spelled out there too.
 fn images_in_text(text: &str, visible: fn(&str) -> String) -> Vec<IssueImage> {
-    let text = linear_images_as_markdown(&visible(text), visible);
+    let text = visible(text);
+    let (text, mark, linear) = mark_linear_images(&text, visible);
     let arena = comrak::Arena::new();
     let root = comrak::parse_document(&arena, &text, &comrak::Options::default());
     root.descendants()
         .filter_map(|node| match &node.data.borrow().value {
-            NodeValue::Image(link) if is_address(&link.url) => {
-                Some(IssueImage { name: visible(&text_of(node)), url: link.url.clone() })
-            }
+            NodeValue::Image(link) => match link.url.strip_prefix(&mark) {
+                Some(index) => Some(linear.get(index.parse::<usize>().ok()?)?.0.clone()),
+                None => Some(IssueImage {
+                    name: visible(&unmarked(&text_of(node), &mark, &linear)),
+                    url: link.url.clone(),
+                }),
+            },
             _ => None,
         })
+        .filter(|image| is_address(&image.url))
         .collect()
 }
 
@@ -143,30 +149,55 @@ fn text_of<'a>(node: &'a AstNode<'a>) -> String {
 /// Linear's connector, which Tempest reads issues with when it is connected
 /// through Claude, has a form of its own for images:
 /// `<linear-image …>{"attrs":{"src":…,"title":…}}</linear-image>`.
-fn linear_images_as_markdown(text: &str, visible: fn(&str) -> String) -> String {
+///
+/// Each is replaced by a Markdown image, whose address is a mark that no issue
+/// can have written and its index in the list returned, of each image and the
+/// element as it was. So Markdown decides whether it is shown, and nothing in it
+/// is read as Markdown.
+fn mark_linear_images(
+    text: &str,
+    visible: fn(&str) -> String,
+) -> (String, String, Vec<(IssueImage, &str)>) {
+    let mark = format!("{}-", uuid::Uuid::new_v4().simple());
+    let mut images = Vec::new();
     let mut markdown = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(LINEAR_IMAGE) {
         markdown.push_str(&rest[..at]);
-        rest = &rest[at + LINEAR_IMAGE.len()..];
+        let element = &rest[at..];
+        rest = &element[LINEAR_IMAGE.len()..];
         match linear_image(rest, visible) {
             Some((image, after)) => {
-                markdown.push_str(&image);
+                markdown.push_str(&format!("![]({mark}{})", images.len()));
+                images.push((image, &element[..element.len() - after.len()]));
                 rest = after;
             }
             None => markdown.push_str(LINEAR_IMAGE),
         }
     }
     markdown.push_str(rest);
-    markdown
+    (markdown, mark, images)
 }
 
 const LINEAR_IMAGE: &str = "<linear-image";
 
-/// The image in what follows [`LINEAR_IMAGE`], as Markdown, and what is after it.
-/// One with no address stays an image with none: its JSON is not Markdown to be
-/// read, and without it the text on either side could become an image.
-fn linear_image(text: &str, visible: fn(&str) -> String) -> Option<(String, &str)> {
+/// A name in which an element is quoted, as it was before [`mark_linear_images`].
+fn unmarked(name: &str, mark: &str, linear: &[(IssueImage, &str)]) -> String {
+    let marked = format!("![]({mark}");
+    let mut parts = name.split(&marked);
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (index, after) = part.split_once(')').unwrap_or((part, ""));
+        let element = index.parse::<usize>().ok().and_then(|index| linear.get(index));
+        text.push_str(element.map_or("", |(_, element)| element));
+        text.push_str(after);
+    }
+    text
+}
+
+/// The image in what follows [`LINEAR_IMAGE`], and what is after it. One without
+/// an address has an empty one.
+fn linear_image(text: &str, visible: fn(&str) -> String) -> Option<(IssueImage, &str)> {
     // No further than the next element, or many broken ones would take long.
     let (attributes, json) = text.split_at(text.find(['<', '>'])?);
     let json = json.strip_prefix('>')?;
@@ -176,19 +207,12 @@ fn linear_image(text: &str, visible: fn(&str) -> String) -> Option<(String, &str
     let mut values = serde_json::Deserializer::from_str(json).into_iter::<Value>();
     let node = values.next()?.ok()?;
     let after = json[values.byte_offset()..].trim_start().strip_prefix("</linear-image>")?;
-    let attribute = |name: &str| node["attrs"][name].as_str();
-    // Any punctuation may be escaped, in a name and in an address.
-    let escaped = |text: &str| -> String {
-        let escape = |c: char| c.is_ascii_punctuation().then_some('\\');
-        text.chars().flat_map(|c| escape(c).into_iter().chain([c])).collect()
-    };
-    let name = ["alt", "title"]
+    let attribute = |name: &str| node["attrs"][name].as_str().unwrap_or_default();
+    let name = [visible(attribute("alt")), visible(attribute("title"))]
         .into_iter()
-        .filter_map(|name| Some(one_line(&visible(attribute(name)?))))
         .find(|name| !name.is_empty())
         .unwrap_or_default();
-    let url = attribute("src").filter(|url| is_address(url)).unwrap_or_default();
-    Some((format!("![{}](<{}>)", escaped(&name), escaped(url)), after))
+    Some((IssueImage { name, url: attribute("src").trim().to_owned() }, after))
 }
 
 /// The file extension for an image agents can look at, by its first bytes.
@@ -444,6 +468,19 @@ mod tests {
             let json = format!(r#"{{"attrs":{{{src}"alt":"![sample](/other)"}}}}"#);
             let text = format!("See!<linear-image>{json}</linear-image>[a link](/a) ![b](/b)");
             assert_eq!(images_in([text.as_str()]), [image("b", "/b")], "{text}");
+        }
+        let spaced_address = element(r#"{"attrs":{"src":" /a\n"}}"#);
+        assert_eq!(images_in([spaced_address.as_str()]), [image("", "/a")]);
+        let syntax = "<linear-image>{}</linear-image>";
+        let text = format!("![`{syntax}` and `{syntax}`!](/a)");
+        assert_eq!(images_in([text.as_str()]), [image(&format!("{syntax} and {syntax}!"), "/a")]);
+        // Nor does what is in one end the code it is quoted in.
+        let quoted = |alt: &str, src: &str| {
+            let json = format!(r#"{{"attrs":{{"src":"{src}","alt":"{alt}"}}}}"#);
+            format!("`<linear-image>{json}</linear-image> ![sample](/images/10cd)`")
+        };
+        for text in [quoted(r"\u0060", ""), quoted(r"\u0060", "/a"), quoted("a", r"/\u0060")] {
+            assert_eq!(images_in([text.as_str()]), [], "{text}");
         }
         let json = "{\"attrs\":{\"src\":\"/a\"}}";
         for other in [

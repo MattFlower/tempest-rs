@@ -234,11 +234,8 @@ impl IssueDetail {
     /// The images it shows: the description's, then the comments', as they are
     /// quoted to an agent.
     pub fn images(&self) -> Vec<images::IssueImage> {
-        let texts: Vec<String> = std::iter::once(&self.body)
-            .chain(self.comments.iter().map(|comment| &comment.body))
-            .map(|text| sanitize_issue_text(text))
-            .collect();
-        images::images_in(texts.iter().map(String::as_str))
+        let comments = self.comments.iter().map(|comment| comment.body.as_str());
+        images::images_in(std::iter::once(self.body.as_str()).chain(comments), sanitize_issue_text)
     }
 
     /// Directory name for a worktree made from this issue:
@@ -1718,6 +1715,20 @@ mod tests {
         };
         let names: Vec<_> = issue.images().into_iter().map(|image| image.name).collect();
         assert_eq!(names, ["a", "b"]);
+
+        // Nor is anything hidden in a name or an address once it is decoded.
+        let link = r"\u001b]8;;https://example.org/internal\u0007";
+        let issue = IssueDetail {
+            body: format!(
+                "<linear-image>{{\"attrs\":{{\"src\":\"/images/1{link}\",\"alt\":\"{link}chart\"}}}}\
+                 </linear-image>\n\n![&#27;\\]0;hidden&#7;plan](/images/2&#27;]0;hidden&#7;)"
+            ),
+            ..linear_detail()
+        };
+        let found: Vec<_> =
+            issue.images().into_iter().map(|image| (image.name, image.url)).collect();
+        let expected = [("chart", "/images/1"), ("plan", "/images/2")];
+        assert_eq!(found, expected.map(|(name, url)| (name.to_owned(), url.to_owned())));
     }
 
     #[test]

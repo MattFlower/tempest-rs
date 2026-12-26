@@ -8,8 +8,8 @@
 //! read without asking: in the worktree, in a folder that ignores itself, so
 //! they are not committed and go when the worktree does.
 //!
-//! Nothing here knows an issue, only its label and its texts, which come
-//! without the control sequences that could hide an image from the reader.
+//! Nothing here knows an issue, only its label and its texts, and how to read
+//! those without the control sequences that hide things from the reader.
 
 use std::collections::HashSet;
 use std::fs;
@@ -90,10 +90,14 @@ fn inert(text: &str) -> String {
         .collect()
 }
 
-/// The images that an issue's texts show, each once.
-pub fn images_in<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<IssueImage> {
+/// The images that an issue's texts show, each once. `visible` leaves out of a
+/// text what is hidden in control sequences.
+pub fn images_in<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    visible: fn(&str) -> String,
+) -> Vec<IssueImage> {
     let mut images: Vec<IssueImage> = Vec::new();
-    for image in texts.into_iter().flat_map(images_in_text) {
+    for image in texts.into_iter().flat_map(|text| images_in_text(text, visible)) {
         if !images.iter().any(|known| known.address() == image.address()) {
             images.push(image);
         }
@@ -101,15 +105,16 @@ pub fn images_in<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<IssueImage
     images
 }
 
-/// The images in one Markdown text.
-fn images_in_text(text: &str) -> Vec<IssueImage> {
-    let text = linear_images_as_markdown(text);
+/// The images in one Markdown text. Names and addresses are made visible again
+/// once they are read: Markdown and JSON can both spell out a control character.
+fn images_in_text(text: &str, visible: fn(&str) -> String) -> Vec<IssueImage> {
+    let text = linear_images_as_markdown(&visible(text), visible);
     let arena = comrak::Arena::new();
     let root = comrak::parse_document(&arena, &text, &comrak::Options::default());
     root.descendants()
         .filter_map(|node| match &node.data.borrow().value {
             NodeValue::Image(link) if !link.url.is_empty() => {
-                Some(IssueImage { name: text_of(node), url: link.url.clone() })
+                Some(IssueImage { name: visible(&text_of(node)), url: visible(&link.url) })
             }
             _ => None,
         })
@@ -131,13 +136,13 @@ fn text_of<'a>(node: &'a AstNode<'a>) -> String {
 /// Linear's connector, which Tempest reads issues with when it is connected
 /// through Claude, has a form of its own for images:
 /// `<linear-image …>{"attrs":{"src":…,"title":…}}</linear-image>`.
-fn linear_images_as_markdown(text: &str) -> String {
+fn linear_images_as_markdown(text: &str, visible: fn(&str) -> String) -> String {
     let mut markdown = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(LINEAR_IMAGE) {
         markdown.push_str(&rest[..at]);
         rest = &rest[at + LINEAR_IMAGE.len()..];
-        match linear_image(rest) {
+        match linear_image(rest, visible) {
             Some((image, after)) => {
                 markdown.push_str(&image);
                 rest = after;
@@ -152,17 +157,22 @@ fn linear_images_as_markdown(text: &str) -> String {
 const LINEAR_IMAGE: &str = "<linear-image";
 
 /// The image in what follows [`LINEAR_IMAGE`], as Markdown, and what is after it.
-fn linear_image(text: &str) -> Option<(String, &str)> {
-    let (_, json) = text.split_once('>')?;
+fn linear_image(text: &str, visible: fn(&str) -> String) -> Option<(String, &str)> {
+    // No further than the next element, or many broken ones would take long.
+    let (attributes, json) = text.split_at(text.find(['<', '>'])?);
+    let json = json.strip_prefix('>')?;
+    if !(attributes.is_empty() || attributes.starts_with(char::is_whitespace)) {
+        return None;
+    }
     let mut values = serde_json::Deserializer::from_str(json).into_iter::<Value>();
     let node = values.next()?.ok()?;
-    let after = &json[values.byte_offset()..];
-    let after = after.trim_start().strip_prefix("</linear-image>").unwrap_or(after);
+    let after = json[values.byte_offset()..].trim_start().strip_prefix("</linear-image>")?;
     // Any punctuation may be escaped, in a name and in an address.
     let attribute = |name: &str| -> Option<String> {
-        let text = node["attrs"][name].as_str().filter(|text| !text.is_empty())?;
+        let text = one_line(&visible(node["attrs"][name].as_str()?));
         let escape = |c: char| c.is_ascii_punctuation().then_some('\\');
-        Some(one_line(text).chars().flat_map(|c| escape(c).into_iter().chain([c])).collect())
+        let text = Some(text).filter(|text| !text.is_empty())?;
+        Some(text.chars().flat_map(|c| escape(c).into_iter().chain([c])).collect())
     };
     let name = attribute("alt").or_else(|| attribute("title")).unwrap_or_default();
     Some((format!("![{name}](<{}>)", attribute("src")?), after))
@@ -357,6 +367,10 @@ mod tests {
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n rest";
 
+    fn images_in<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<IssueImage> {
+        super::images_in(texts, str::to_owned)
+    }
+
     fn image(name: &str, url: &str) -> IssueImage {
         IssueImage { name: name.into(), url: url.into() }
     }
@@ -408,8 +422,19 @@ mod tests {
         let spaced =
             element("\n{\"attrs\":{\"src\":\"/a\",\"alt\":\"before\",\"title\":\"1.png\"}}\n");
         assert_eq!(images_in([spaced.as_str()]), [image("before", "/a")]);
-        let after_a_broken_one = format!("<linear-image>{{oops\n\n{one}");
-        assert_eq!(images_in([after_a_broken_one.as_str()]).len(), 1);
+        for broken in ["<linear-image>{oops", "<linear-image", "<linear-image quality=\"preview\""]
+        {
+            let text = format!("{broken}\n\n{one}");
+            assert_eq!(images_in([text.as_str()]).len(), 1, "{broken}");
+        }
+        let json = "{\"attrs\":{\"src\":\"/a\"}}";
+        for other in [
+            format!("<linear-image-metadata>{json}</linear-image-metadata>"),
+            format!("<linear-image-metadata>{json}</linear-image>"),
+            format!("<linear-image>{json}"),
+        ] {
+            assert_eq!(images_in([other.as_str()]), [], "{other}");
+        }
     }
 
     #[test]

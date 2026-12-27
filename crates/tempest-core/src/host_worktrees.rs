@@ -137,12 +137,14 @@ pub fn without_sign_in(url: &str) -> String {
     }
 }
 
-/// What git said, without the sign-ins of the addresses in it.
+/// What git said, without the sign-ins of the addresses in it. Where the host
+/// ends is where git takes it to.
 fn without_sign_ins(said: &str) -> String {
     let mut parts = said.split("://");
     let mut shown = parts.next().unwrap_or_default().to_owned();
     for rest in parts {
-        let end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
+        let ends = |c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace();
+        let end = rest.find(ends).unwrap_or(rest.len());
         let (authority, after) = rest.split_at(end);
         let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
         shown.extend(["://", host, after]);
@@ -260,7 +262,10 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
                 Some(0 | 1) => {}
                 Some(_) => return Err(format!("git config failed: {}", url.reason())),
             }
-            let is_text = url.is_complete_utf8();
+            if url.truncated {
+                return Err("git config said too much".to_owned());
+            }
+            let is_text = !url.stdout_lossy;
             let url = url.stdout.lines().next().map(str::to_owned);
             url.filter(|url| is_text && !url.is_empty())
         }
@@ -1547,8 +1552,8 @@ mod tests {
 
     #[test]
     fn a_folder_git_was_too_slow_about_is_not_called_a_plain_one() {
-        /// Stops the git command it is given.
-        struct Slow<'a>(&'a Scratch, &'static str);
+        /// Stops the git command it is given, or cuts off what it says.
+        struct Slow<'a>(&'a Scratch, &'static str, bool);
         impl HostRunner for Slow<'_> {
             fn run(
                 &self,
@@ -1558,7 +1563,10 @@ mod tests {
             ) -> Result<RunOutput, String> {
                 let mut out = self.0.run(argv, cwd, within)?;
                 if argv.contains(&self.1) {
-                    out = RunOutput { code: None, ..Default::default() };
+                    out = match self.2 {
+                        true => RunOutput { truncated: true, ..out },
+                        false => RunOutput { code: None, ..Default::default() },
+                    };
                 }
                 Ok(out)
             }
@@ -1567,8 +1575,9 @@ mod tests {
         let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
         ensure_clone(&runner, &remote, &repo).unwrap();
         for command in ["rev-parse", "remote", "config"] {
-            let error = probe_repo(&Slow(&runner, command), &repo).unwrap_err();
+            let error = probe_repo(&Slow(&runner, command, false), &repo).unwrap_err();
             assert_eq!(error, format!("git {command} took too long"));
+            assert!(probe_repo(&Slow(&runner, command, true), &repo).is_err(), "{command}");
         }
     }
 
@@ -1596,6 +1605,13 @@ mod tests {
         std::fs::write(&config, format!("{good}{include}")).unwrap();
         let error = probe_repo(&runner, &worktree).unwrap_err();
         assert!(error.contains("https://forge.test/team") && !error.contains("s3cret"), "{error}");
+
+        assert_eq!(
+            without_sign_ins(
+                "https://me:s3cret@a.test/x, ssh://git@b.test and http://c.test?by=d@e"
+            ),
+            "https://a.test/x, ssh://b.test and http://c.test?by=d@e"
+        );
 
         // Nor is an address that is not text taken for one that reads alike.
         let path = b"[remote \"origin\"]\n\turl = /srv/app-\xfe.git\n";

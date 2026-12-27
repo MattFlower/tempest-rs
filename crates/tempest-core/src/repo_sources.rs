@@ -152,7 +152,7 @@ impl CloneRequest {
 /// Only a place on this Mac is all name, whatever is in it.
 fn folder_name(address: &str) -> String {
     let url = address.trim().split_once("://").filter(|(scheme, _)| {
-        let on_disk = scheme.starts_with(['/', '.', '~'])
+        let on_disk = scheme.contains('/')
             || scheme.rsplit(':').next().is_some_and(|last| last.eq_ignore_ascii_case("file"));
         !on_disk
     });
@@ -721,6 +721,7 @@ mod tests {
             ("https::https://alice:hunter2@example.org/app.git?token=s3cret", "app"),
             // A path is all name, whatever is in it.
             ("./cache://repos/app#v2.git", "app#v2"),
+            ("mirrors/cache://repos/app#v2.git", "app#v2"),
             ("/src/c#", "c#"),
             ("/tmp/cache://repos/app#v2.git", "app#v2"),
             ("file:///src/app#v2.git", "app#v2"),

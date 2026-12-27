@@ -2330,11 +2330,13 @@ impl AppView {
                                         })
                                         .into_any_element()
                                 } else {
-                                    let selected =
-                                        tempest_core::issue::parse_any_issue_target(&query, || {
+                                    let named = |text: &str| {
+                                        tempest_core::issue::parse_any_issue_target(text, || {
                                             tracker.unwrap_or_default()
                                         })
-                                        .map(|r| r.label());
+                                        .map(|r| (r.source, r.label()))
+                                    };
+                                    let selected = named(&query);
                                     let mut list = div()
                                         .id("new-worktree-issue-picker")
                                         .debug_selector(|| "new-worktree-issue-picker".to_owned())
@@ -2355,9 +2357,15 @@ impl AppView {
                                             "issue-picker-row-{}",
                                             issue.identifier.clone().unwrap_or_else(|| issue.number.to_string())
                                         );
-                                        let is_selected = selected.as_deref() == Some(label.as_str());
+                                        // As the tracker has it: the label could name another.
+                                        let value = issue
+                                            .identifier
+                                            .clone()
+                                            .filter(|id| !id.is_empty())
+                                            .unwrap_or_else(|| label.clone());
+                                        let is_selected =
+                                            selected.is_some() && named(&value) == selected;
                                         let source_ref = from.source_ref.clone();
-                                        let value = label.clone();
                                         list = list.child(
                                             div()
                                                 .id(SharedString::from(row_id.clone()))
@@ -10115,6 +10123,9 @@ exit 1
             &format!("Add a new option.\n\n![shot]({}/a/b)", linear.endpoints.files),
             "matt/tem-9-new-session",
         ));
+        // Shown as TEM-9 too.
+        let twin = "TEM-\x1b[31m9";
+        linear.add_issue(tempest_linear::fake::issue_json(twin, "Another", "Not this", "matt/x"));
         linear.add_file("/files/a/b", b"\x89PNG\r\n\x1a\n");
         let store =
             tempest_linear::credentials::MemoryStore::with(tempest_linear::credentials::Saved {
@@ -10165,11 +10176,25 @@ exit 1
                 };
                 matches!(
                     &from.tracker_issues.linear,
-                    IssuePickerState::Ready(list) if list.len() == 1 && list[0].label() == "TEM-9"
+                    IssuePickerState::Ready(list)
+                        if list.len() == 2 && list.iter().all(|issue| issue.label() == "TEM-9")
                 )
             })
         });
         if cfg!(debug_assertions) {
+            let other: &'static str = format!("issue-picker-row-{twin}").leak();
+            let row = cx.debug_bounds(other).expect("the other row is drawn").center();
+            cx.simulate_click(row, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            view.read_with(cx, |app, cx| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    panic!();
+                };
+                assert_ne!(from.source_ref.read(cx).value().as_ref(), "TEM-9");
+                from.source_ref.clone()
+            })
+            .update_in(cx, |input, window, cx| input.set_value("", window, cx));
+            cx.run_until_parked();
             let row = cx
                 .debug_bounds("issue-picker-row-TEM-9")
                 .expect("Linear picker row TEM-9 is drawn")

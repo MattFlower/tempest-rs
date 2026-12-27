@@ -22,7 +22,7 @@ use tempest_core::config::Paths;
 use tempest_core::host_helpers::HostHelperPaths;
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees::{self, Cloned, HostRunner, StartHostWorktree, TakenNames};
-use tempest_core::hosts::{self, HostFolders, HostRepo, ListedHostWorktree};
+use tempest_core::hosts::{self, HostFolders, HostListing, HostRepo};
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages, unique_issue_names,
 };
@@ -143,7 +143,7 @@ struct Checkout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeptOnHost {
     pub repo: HostRepo,
-    pub listed: Vec<ListedHostWorktree>,
+    pub listed: HostListing,
 }
 
 /// What became of a worktree an earlier run made on a host.

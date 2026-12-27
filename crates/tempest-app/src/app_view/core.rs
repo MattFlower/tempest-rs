@@ -820,14 +820,7 @@ impl AppCore {
     pub(super) fn keep_on_host(&mut self, path: &str, kept: &KeptOnHost, cx: &mut Context<Self>) {
         let KeptOnHost { repo, listed } = kept;
         self.host_folders.add_repo(repo.clone());
-        let all = super::host_repos::listed_and(
-            &self.host_folders,
-            &repo.machine,
-            &repo.path,
-            listed,
-            &|_| true,
-        );
-        self.host_folders.sync_worktrees(&repo.machine, &repo.path, &all);
+        self.host_folders.add_listed(&repo.machine, &repo.path, listed);
         let (paths, path) = (self.paths.clone(), path.to_owned());
         self.save_host_folders_then(
             move || super::linear_auto::forget_started_launch(&paths, &path),

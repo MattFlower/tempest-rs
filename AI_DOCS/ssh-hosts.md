@@ -62,7 +62,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 
 | Part | Where | Does |
 | --- | --- | --- |
-| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostFolders::{add_repo, sync_worktrees, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
+| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
 | `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
 | `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
 | `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
@@ -77,6 +77,15 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
   how worktrees made or removed outside Tempest are followed. A listing
   that fails changes nothing: out of reach is not gone.
+- **A listing can be out of date when it is used.** `list_worktrees`
+  returns a `HostListing`, which says when git was asked and when it had
+  answered. `HostFolders::seen` keeps when each worktree was last in an
+  answer, and `sync_worktrees` forgets one that is not listed only if it
+  has not been seen since the listing was asked for. A path alone does not
+  tell: a worktree can be deleted and another made in its place meanwhile.
+  What is kept wrongly leaves with the next listing. Code that cannot close
+  what is open in a worktree (`keep_on_host`, Move Worktree to Host) uses
+  `add_listed`, which forgets nothing.
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because

@@ -568,14 +568,11 @@ fn is_or_are(machines: &[String]) -> String {
     }
 }
 
+/// Hosts on which one program gives one answer, and no other is run.
 #[cfg(test)]
-mod tests {
-    use super::super::test_support::{app_on_repo, git};
-    use super::*;
-    use crate::host_fs::test_support::ScratchHost;
+pub(super) fn hosts_that_say(program: &'static str, code: i32, stdout: &'static str) -> RunnerOn {
     use tempest_core::host_worktrees::RunOutput;
 
-    /// A host on which one program gives one answer.
     struct Says(&'static str, i32, &'static str);
 
     impl HostRunner for Says {
@@ -590,63 +587,12 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    fn a_windows_host_is_asked_for_the_agent_as_a_launch_would(cx: &mut gpui_kit::TestAppContext) {
-        let (scratch, view, cx) = app_on_repo(cx);
-        git(&scratch.repo, &["remote", "add", "origin", "git@example.test:team/app.git"]);
-        let Some(host) = ScratchHost::start("tw") else {
-            eprintln!("skipped: hc is not installed");
-            return;
-        };
-        let machine = host.client.machines().unwrap().remove(0);
-        let place = |program: &'static str, code: i32, said: &'static str| {
-            let hosts = view.read_with(cx, |app, cx| {
-                let core = app.core.read(cx);
-                let mut folders = HostFolders::default();
-                folders.set_takes_work("box", true);
-                let runner =
-                    move |_: &str| Box::new(Says(program, code, said)) as Box<dyn HostRunner>;
-                let identity = (machine.target.clone(), machine.id.clone());
-                TicketHosts::new(TicketHostsParts {
-                    core: Some((host.client.clone(), Box::new(runner) as RunnerOn)),
-                    manager: core.manager.clone().unwrap(),
-                    paths: core.paths.clone(),
-                    // However busy the machine that runs the tests is.
-                    config: PlacementConfig { max_load_per_core: Some(64.0), ..Default::default() },
-                    folders,
-                    repo: SourceRepo { vcs_type: VcsType::Git, ..core.repos[0].clone() },
-                    agent: AgentKind::Claude,
-                    systems: HashMap::from([("box".to_owned(), (identity, HostOs::Windows))]),
-                    own: Vec::new(),
-                })
-            });
-            hosts.place(&[HostOs::Windows]).map(|place| place.os)
-        };
-        let native = |code: i32, said: &'static str| {
-            let windows = tempest_hc::windows::WindowsMachine {
-                arch: "x86_64".into(),
-                home: "C:/Users/me".into(),
-                git_root: Some("C:/Program Files/Git".into()),
-            };
-            host.client.remember_windows("box", windows).unwrap();
-            place("powershell.exe", code, said)
-        };
-        assert_eq!(native(0, "C:\\agents\\claude.exe\n"), Ok(HostOs::Windows));
-        assert_eq!(native(3, ""), Err("Claude is not installed on box".to_owned()));
-        let why = native(4, "C:\\npm\\claude.cmd\n").unwrap_err();
-        assert!(why.contains("on box as C:\\npm\\claude.cmd,"), "{why}");
-        let why = native(1, "").unwrap_err();
-        assert!(why.contains("did not say whether Claude is installed"), "{why}");
+    Box::new(move |_| Box::new(Says(program, code, stdout)))
+}
 
-        // One with a shell of its own (Cygwin) has its agents started by it.
-        // Git's shell cannot be started on this one, so running something there
-        // finds out that it is no longer the other kind.
-        let ran = host.client.exec(Some("box"), ":", None, windows_agent::WITHIN).unwrap();
-        assert!(ran.succeeded() && host.client.known_windows("box").is_none());
-        assert_eq!(place("/bin/sh", 0, ""), Ok(HostOs::Windows));
-        let missing = place("/bin/sh", hosts::NO_HOST_AGENT, "");
-        assert_eq!(missing, Err("Claude is not installed on box".to_owned()));
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn a_link_is_forgotten_only_while_it_is_for_the_same_issue() {

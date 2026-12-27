@@ -32,6 +32,9 @@ const MAX_TIME: Duration = Duration::from_secs(60);
 /// At how many of the addresses an issue has for one image it is tried.
 const MAX_ADDRESSES: usize = 3;
 
+/// What [`extension`] can answer.
+const EXTENSIONS: [&str; 4] = ["png", "jpg", "gif", "webp"];
+
 /// The folder they are saved in, in the worktree.
 const PARENT: &str = ".tempest";
 const FOLDER: &str = "issue-images";
@@ -470,9 +473,10 @@ pub fn attached_in<'a>(prompt: &'a str, worktree: &str) -> Vec<&'a str> {
             }
         };
         let name = path.strip_prefix(&folder)?;
-        // Of the prompt, much is not Tempest's own words.
-        let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.');
-        is_name.then(|| &item[..length])
+        // Of the prompt, much is not Tempest's own words: only a name it gives.
+        let (number, extension) = name.split_once('.')?;
+        let given = (1..=MAX_IMAGES).any(|index| index.to_string() == number);
+        (given && EXTENSIONS.contains(&extension)).then(|| &item[..length])
     };
     prompt.lines().filter_map(attached).take(MAX_ATTACHED).collect()
 }
@@ -840,9 +844,12 @@ mod tests {
             let saved =
                 vec![image(folder, 1, true), image(folder, 2, false), image(folder, 3, true)];
             let section = SavedImages { saved, missing: Vec::new() }.prompt_section("");
+            let long = "a".repeat(40_000);
             let prompt = format!(
                 "Fix it\n- @/etc/passwd (x)\n- @{folder}/.tempest/issue-images/image-1/../../a (x)\n\
-                 - @\"{folder}/.tempest/issue-images/image-1/../../a\" (x){section}"
+                 - @\"{folder}/.tempest/issue-images/image-1/../../a\" (x)\n\
+                 - @{folder}/.tempest/issue-images/image-{long}.png (x)\n\
+                 - @{folder}/.tempest/issue-images/image-1.{long} (x){section}"
             );
             let whole = |number: usize| {
                 let path = format!("{folder}/.tempest/issue-images/image-{number}.png");

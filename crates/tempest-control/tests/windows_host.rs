@@ -20,7 +20,6 @@ use tempest_control::windows_agent;
 use tempest_core::config::AppConfig;
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::ImageFolder;
-use tempest_hc::windows::powershell_argv;
 use tempest_hc::{HcClient, RunParams};
 
 const WITHIN: Duration = Duration::from_secs(120);
@@ -59,16 +58,16 @@ setTimeout(() => {}, 600000);
 END
 export npm_config_prefix="$APPDATA\\npm"
 mkdir -p "$npm_config_prefix"
+rm -f "$npm_config_prefix/vibe.exe" ~/.local/bin/vibe.cmd
 npm install --silent --global "./$(npm pack --silent)"
 # Another one, written by hand.
 printf '%s\r\n' '@echo off' 'rem node "%~dp0old.js" %*' \
-  'echo Not: node "%~dp0old.js" %*' 'node "%~dp0new.js" %*' > "$npm_config_prefix/agy.cmd"
+  'echo Not: node "%~dp0old.js" %*' '@call node "%~dp0new.js" %*' > "$npm_config_prefix/agy.cmd"
 : > "$npm_config_prefix/old.js"
 : > "$npm_config_prefix/new.js"
-# One in each of three folders, of which the first does not say what it starts.
-cd ~/set-up && mkdir first later stale
-printf '%s\r\n' '@"C:\elsewhere\vibe.exe" %*' > first/vibe.cmd
-: > later/vibe.exe
+# One that does not say what it starts, and one that is on no `Path`.
+cd ~/set-up && mkdir stale
+printf '%s\r\n' '@"C:\elsewhere\vibe.exe" %*' > vibe.cmd
 : > stale/vibe.exe
 "##;
 
@@ -230,20 +229,14 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let system = r"C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0";
     let stale = format!("{home}/set-up/stale;{system}").replace('/', "\\");
     assert_eq!(look(AgentKind::Vibe, Some(&stale)), Ok(None));
-    // The first folder of the account's `Path` that has it is the one that counts.
-    let set_path = |folders: &str| {
-        let set = format!("[Environment]::SetEnvironmentVariable('Path', '{folders}', 'User')");
-        let ran = run(&powershell_argv(&set), None);
-        assert!(ran.succeeded(), "{}", String::from_utf8_lossy(&ran.stderr));
-    };
-    let folder_of = |name: &str| format!("{home}/set-up/{name}").replace('/', "\\");
-    set_path(&format!("{};{}", folder_of("first"), folder_of("later")));
+    // The first folder that has it is the one that counts, whatever is there.
+    windows.sh("cd ~ && mkdir -p .local/bin && cp set-up/vibe.cmd .local/bin", &[]);
+    windows.sh("cp ~/set-up/stale/vibe.exe \"$APPDATA/npm\"", &[]);
     let unclear = look(AgentKind::Vibe, None).unwrap_err();
-    assert!(unclear.contains(r"\first\vibe.cmd"), "{unclear}");
-    set_path(&folder_of("later"));
+    assert!(unclear.contains(r"\.local\bin\vibe.cmd"), "{unclear}");
+    windows.sh("rm ~/.local/bin/vibe.cmd", &[]);
     let later = find(AgentKind::Vibe).unwrap();
-    assert!(later.len() == 1 && later[0].ends_with(r"\later\vibe.exe"), "{later:?}");
-    set_path("");
+    assert!(later.len() == 1 && later[0].ends_with(r"\npm\vibe.exe"), "{later:?}");
     let native = find(AgentKind::Pi).unwrap();
     assert!(native.len() == 1 && native[0].ends_with(r"\stand-in\native.exe"), "{native:?}");
     let written = find(AgentKind::Antigravity).unwrap();

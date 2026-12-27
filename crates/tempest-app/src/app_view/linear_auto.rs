@@ -1422,12 +1422,14 @@ impl AppCore {
                     let mut fatal_error = None;
                     let mut cap_wait = None;
                     let mut system_wait = WaitingForSystem::default();
+                    // Pickup was switched off or paused, or the repository's
+                    // settings changed.
+                    let stopped = || {
+                        cancel_flag.load(Ordering::SeqCst) || paused_flag.load(Ordering::SeqCst)
+                    };
 
                     for candidate in candidates {
-                        if picked.len() >= slots
-                            || cancel_flag.load(Ordering::SeqCst)
-                            || paused_flag.load(Ordering::SeqCst)
-                        {
+                        if picked.len() >= slots || stopped() {
                             break;
                         }
                         let team_upper = candidate.team.key.to_ascii_uppercase();
@@ -1534,6 +1536,11 @@ impl AppCore {
                         } else {
                             None
                         };
+
+                        // Finding a host and a free slot can take a while.
+                        if stopped() {
+                            break;
+                        }
 
                         // Claim in the tracker FIRST (when enabled) using our unique
                         // instance + claim ID attachment and post-write verify so
@@ -3105,6 +3112,58 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    /// A check that has already turned to a ticket looks once more before it
+    /// claims it.
+    #[gpui_kit::test]
+    fn a_ticket_is_left_alone_when_pickup_stops_right_before_its_claim(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-1", "Task", "Fix it", "me/tem-1"));
+        connect_fake_linear(&fake, &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let (manager, claims, paused) = core.read_with(cx, |core, _| {
+            let auto = &core.linear_auto;
+            (
+                core.manager.clone().unwrap(),
+                auto.in_process_claims.clone(),
+                auto.paused_flag[IssueTracker::Linear].clone(),
+            )
+        });
+
+        // The check notes the ticket as its own, then needs the manager. Held
+        // until then, it is stopped between its first look and the claim.
+        let (held, is_held) = std::sync::mpsc::channel();
+        let stopping = std::thread::spawn(move || {
+            let manager = manager.lock();
+            held.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while claims.lock().is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let turned_to_it = !claims.lock().is_empty();
+            paused.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(manager);
+            turned_to_it
+        });
+        is_held.recv().unwrap();
+        core.update(cx, |core, cx| {
+            core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                Some(LinearRepoConfig { auto_pickup: Some(true), ..Default::default() });
+            core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+        });
+        eventually(cx, "the check is over", |cx| {
+            core.read_with(cx, |core, _| core.linear_auto.in_flight_repos.is_empty())
+        });
+        assert!(stopping.join().unwrap(), "stopped after it had turned to the ticket");
+        assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("Todo"));
+        assert_eq!(fake.attachment_claim_id("TEM-1"), None);
+        core.read_with(cx, |core, _| {
+            assert!(core.active_ticket_identifiers(&repo.id).is_empty());
+            assert!(core.linear_auto.in_process_claims.lock().is_empty());
+        });
     }
 
     /// Switched off before a restart, pickup still starts the agent of a ticket

@@ -328,7 +328,9 @@ impl AppView {
         let core = self.core.read(cx);
         let mut used: Vec<_> = core.auto_pickup_repos().map(|(_, tracker)| tracker).collect();
         if used.is_empty() {
-            used = core.repo_settings.values().filter_map(RepoSettings::chosen_tracker).collect();
+            // Settings of a repository that was removed are kept until a restart.
+            let settings = core.repos.iter().filter_map(|repo| core.repo_settings.get(&repo.path));
+            used = settings.filter_map(RepoSettings::chosen_tracker).collect();
         }
         if !used.is_empty() && !used.contains(&IssueTracker::Linear) {
             IssueTracker::Ptrack
@@ -1281,11 +1283,19 @@ mod tests {
         };
         core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(false)));
         assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Ptrack));
-        // Settings from before there was a choice are Linear's.
+        // Settings from before there was a choice are Linear's, but count only
+        // while their repository is listed.
         core.update(cx, |core, _| {
             let linear = Some(LinearRepoConfig { auto_pickup: Some(false), ..Default::default() });
             let older = RepoSettings { linear, ..Default::default() };
             core.repo_settings.insert("/older".into(), older);
+        });
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Ptrack));
+        core.update(cx, |core, _| {
+            let mut older = core.repos[0].clone();
+            older.id = "older".into();
+            older.path = "/older".into();
+            core.repos.push(older);
         });
         assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Linear));
         core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(true)));

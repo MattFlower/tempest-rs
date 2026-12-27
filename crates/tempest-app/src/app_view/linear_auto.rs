@@ -255,14 +255,22 @@ impl PendingLinearLaunch {
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
             host_remote: v["hostRemote"].as_str().map(str::to_owned),
-            unstarted: v["unstarted"].as_str().and_then(|mark| mark.parse().ok()),
+            unstarted: match v["unstarted"].as_str() {
+                Some(mark) => mark.parse().ok(),
+                // For a while the record itself said so: a mark that is not
+                // there says the same.
+                None => (v["started"] == true).then(uuid::Uuid::new_v4),
+            },
         })
     }
 
-    /// Whether its agent was started, and its worktree is left to list.
-    fn is_started(&self, paths: &Paths) -> bool {
-        let gone = |mark| matches!(unstarted_mark(paths, mark).try_exists(), Ok(false));
-        self.unstarted.as_ref().is_some_and(gone)
+    /// Whether its agent was started, and its worktree is left to list. None
+    /// when that cannot be told: it is neither started again nor forgotten.
+    fn is_started(&self, paths: &Paths) -> Option<bool> {
+        let Some(mark) = &self.unstarted else {
+            return Some(false);
+        };
+        unstarted_mark(paths, mark).try_exists().ok().map(|there| !there)
     }
 }
 
@@ -352,7 +360,7 @@ fn note_started(paths: &Paths, worktree_path: &str) {
 /// Drop the record of a launch, unless its agent has yet to be started.
 pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
     update_pending_launches(paths, |map| {
-        map.retain(|path, launch| path != worktree_path || !launch.is_started(paths));
+        map.retain(|path, launch| path != worktree_path || launch.is_started(paths) != Some(true));
     });
 }
 
@@ -859,7 +867,7 @@ impl AppCore {
             let from = paths.clone();
             let started = background.spawn(async move {
                 let launches = load_pending_launches(&from).into_values();
-                launches.filter(|launch| launch.is_started(&from)).collect::<Vec<_>>()
+                launches.filter(|launch| launch.is_started(&from) == Some(true)).collect::<Vec<_>>()
             });
             let mut unlisted = HashMap::new();
             for launch in started.await {
@@ -1070,7 +1078,7 @@ impl AppCore {
                     // agent launch never completed (`linear-pending-launches.json`).
                     let pending_for_repo: Vec<PendingLinearLaunch> = load_pending_launches(&paths)
                         .into_values()
-                        .filter(|entry| entry.repo_path == repo.path && !entry.is_started(&paths))
+                        .filter(|entry| entry.repo_path == repo.path && entry.is_started(&paths) == Some(false))
                         .collect();
                     for entry in pending_for_repo {
                         let there = is_on_host(&entry.worktree_path);
@@ -2151,37 +2159,62 @@ mod tests {
             }
             map.insert(here.into(), launch(here, None));
         });
-        let started = || -> Vec<(String, bool)> {
-            let launches = super::load_pending_launches(&paths).into_iter();
-            launches.map(|(path, launch)| (path, launch.is_started(&paths))).collect()
+        let assert_started = |expected: &[(&str, Option<bool>)]| {
+            let launches = super::load_pending_launches(&paths);
+            let started: Vec<_> = launches
+                .iter()
+                .map(|(path, launch)| (path.as_str(), launch.is_started(&paths)))
+                .collect();
+            assert_eq!(started, expected);
         };
-        assert_eq!(
-            started(),
-            [(here, false), (first, false), (second, false)].map(|(p, s)| (p.to_owned(), s))
-        );
+        let (no, yes) = (Some(false), Some(true));
+        assert_started(&[(here, no), (first, no), (second, no)]);
         assert_eq!(marks(), 2);
 
         // Not even with others on record, so that a full disk is no matter.
         let file = super::pending_launches_path(&paths);
-        let written = |file: &std::path::Path| std::fs::metadata(file).unwrap().modified().unwrap();
-        let before = (std::fs::read(&file).unwrap(), written(&file));
+        let written = || {
+            let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+            (std::fs::read(&file).unwrap(), modified)
+        };
+        let before = written();
         super::note_started(&paths, first);
-        assert_eq!((std::fs::read(&file).unwrap(), written(&file)), before);
-        assert_eq!(
-            started(),
-            [(here, false), (first, true), (second, false)].map(|(p, s)| (p.to_owned(), s))
-        );
+        assert_eq!(written(), before);
+        assert_started(&[(here, no), (first, yes), (second, no)]);
 
         // One here has nothing left to do, and goes.
         super::note_started(&paths, here);
-        assert_eq!(started(), [(first, true), (second, false)].map(|(p, s)| (p.to_owned(), s)));
+        assert_started(&[(first, yes), (second, no)]);
+
+        // While the marks cannot be read, nothing is known of either, and
+        // neither is forgotten.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            let folder = dir.path().join(super::UNSTARTED_DIR);
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        super::forget_started_launch(&paths, first);
+        assert_started(&[(first, None), (second, None)]);
+        mode(0o700);
+
         // One that was not started is not forgotten for having been listed.
         super::forget_started_launch(&paths, first);
         super::forget_started_launch(&paths, second);
-        assert_eq!(started(), [(second.to_owned(), false)]);
+        assert_started(&[(second, no)]);
         // Its mark goes with a record.
         super::update_pending_launches(&paths, |map| map.clear());
         assert_eq!((marks(), file.exists()), (0, false));
+
+        // For a while the record itself said that an agent was started.
+        for (said, is) in [(json!(true), yes), (json!(false), no)] {
+            let mut older = launch(first, None).to_json();
+            older["started"] = said;
+            std::fs::write(&file, json!({ first: older }).to_string()).unwrap();
+            assert_started(&[(first, is)]);
+        }
+        super::forget_started_launch(&paths, first);
+        assert_started(&[(first, no)]);
     }
 
     #[gpui_kit::test]
@@ -4307,7 +4340,7 @@ mod tests {
         };
         let on_record = |path: &str| {
             let launches = super::load_pending_launches(&paths);
-            launches.get(path).map(|launch| launch.is_started(&paths))
+            launches.get(path).and_then(|launch| launch.is_started(&paths))
         };
         // What the app does every few seconds. Once an agent was started,
         // pickup need not be on for its worktree to be listed.

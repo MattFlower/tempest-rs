@@ -42,7 +42,7 @@ use tempest_linear::{ClaimOutcome, Error as LinearError, TeamWithStates};
 
 use super::core::AppCore;
 use super::ticket_hosts::{
-    Found, HostTicketWorktree, KeptOnHost, NotMade, host_env, is_on_host, runs_here,
+    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, host_env, is_on_host, runs_here,
 };
 
 /// How often the loop checks whether any repository is due for a Linear poll.
@@ -218,9 +218,8 @@ struct PendingLinearLaunch {
     issue_title: String,
     agent_kind: AgentKind,
     prompt: String,
-    /// The fingerprint of the remote of the clone a worktree on a host was
-    /// made in.
-    host_remote: Option<String>,
+    /// What tells the clone a worktree on a host was made in.
+    made_from: MadeFrom,
     /// Names the file that is there until the agent of a worktree on a host
     /// was started ([`mark_unstarted`]). After that, the worktree is only left
     /// to list.
@@ -238,7 +237,8 @@ impl PendingLinearLaunch {
             "issueTitle": self.issue_title,
             "agentKind": self.agent_kind,
             "prompt": self.prompt,
-            "hostRemote": self.host_remote,
+            "hostRemote": self.made_from.remote,
+            "hostCommit": self.made_from.commit,
             "unstarted": self.unstarted.map(|mark| mark.to_string()),
         })
     }
@@ -257,7 +257,10 @@ impl PendingLinearLaunch {
             issue_title: v["issueTitle"].as_str()?.to_owned(),
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
-            host_remote: v["hostRemote"].as_str().map(str::to_owned),
+            made_from: MadeFrom {
+                remote: v["hostRemote"].as_str().map(str::to_owned),
+                commit: v["hostCommit"].as_str().map(str::to_owned),
+            },
             unstarted: match v["unstarted"].as_str() {
                 Some(mark) => mark.parse().ok(),
                 // For a while the record itself said so: a mark that is not
@@ -450,11 +453,11 @@ impl TicketWorktree {
         }
     }
 
-    /// The fingerprint of the remote of the clone it was made in, if on a host.
-    fn host_remote(&self) -> Option<String> {
+    /// What tells the clone it was made in, if on a host.
+    fn made_from(&self) -> MadeFrom {
         match self {
-            Self::Here(_) => None,
-            Self::OnHost(made) => made.made_from(),
+            Self::Here(_) => MadeFrom::default(),
+            Self::OnHost(made) => made.made_from.clone(),
         }
     }
 
@@ -926,9 +929,8 @@ impl AppCore {
                 let Ok(Some(hosts)) = hosts else {
                     continue;
                 };
-                let (path, made_from) = (launch.worktree_path.clone(), launch.host_remote.clone());
-                let found =
-                    background.spawn(async move { hosts.find(&path, made_from.as_deref()) }).await;
+                let (path, made_from) = (launch.worktree_path.clone(), launch.made_from.clone());
+                let found = background.spawn(async move { hosts.find(&path, &made_from) }).await;
                 let path = launch.worktree_path;
                 let over = this.update(cx, |this, cx| {
                     // The repository can have been removed meanwhile.
@@ -1150,8 +1152,7 @@ impl AppCore {
                         }
                         let there = is_on_host(&entry.worktree_path);
                         let (exists, on_host) = if there {
-                            let made_from = entry.host_remote.as_deref();
-                            match ticket_hosts.find(&entry.worktree_path, made_from) {
+                            match ticket_hosts.find(&entry.worktree_path, &entry.made_from) {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
                                 Ok(Found::NotOurs(why)) => {
@@ -1218,19 +1219,32 @@ impl AppCore {
                                 }
                                 Ok(false) => {}
                             }
-                            let made_from = entry.host_remote.as_deref();
-                            if let Some(why) = on_host
-                                .as_ref()
-                                .and_then(|kept| ticket_hosts.not_to_start_in(kept, made_from))
-                            {
-                                failed_issues.push((
-                                    entry.issue_label.to_ascii_uppercase(),
-                                    format!("Its agent was not started: {why}."),
-                                ));
-                                update_pending_launches(&paths, |map| {
-                                    map.remove(&entry.worktree_path);
-                                });
-                                continue;
+                            let refused = match &on_host {
+                                Some(kept) => {
+                                    ticket_hosts.not_to_start_in(&kept.repo, &entry.made_from)
+                                }
+                                None => Ok(None),
+                            };
+                            match refused {
+                                Ok(None) => {}
+                                Ok(Some(why)) => {
+                                    failed_issues.push((
+                                        entry.issue_label.to_ascii_uppercase(),
+                                        format!("Its agent was not started: {why}."),
+                                    ));
+                                    update_pending_launches(&paths, |map| {
+                                        map.remove(&entry.worktree_path);
+                                    });
+                                    continue;
+                                }
+                                Err(why) => {
+                                    has_remaining_pending = true;
+                                    failed_issues.push((
+                                        entry.issue_label.to_ascii_uppercase(),
+                                        format!("Could not resume pending agent: {why}"),
+                                    ));
+                                    continue;
+                                }
                             }
                             let client_for_cap = session_host.client().clone();
                             let paths_for_cap = paths.clone();
@@ -1810,7 +1824,7 @@ impl AppCore {
                                 issue_title: detail.title.clone(),
                                 agent_kind,
                                 prompt: prompt.clone(),
-                                host_remote: created.host_remote(),
+                                made_from: created.made_from(),
                                 unstarted: is_on_host(&worktree_path)
                                     .then(|| mark_unstarted(&paths))
                                     .flatten(),
@@ -2165,7 +2179,9 @@ mod tests {
     use crate::app_view::test_support::{
         app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
-    use crate::app_view::ticket_hosts::{HostTicketWorktree, NotMade, TicketHosts, TicketPlace};
+    use crate::app_view::ticket_hosts::{
+        HostTicketWorktree, MadeFrom, NotMade, TicketHosts, TicketPlace,
+    };
 
     fn connect_fake_linear(
         fake: &FakeLinear,
@@ -2204,6 +2220,7 @@ mod tests {
 
     #[test]
     fn a_launch_left_by_an_older_version_is_from_linear() {
+        let made_from = MadeFrom { remote: Some("a1b2".into()), commit: Some("c3d4".into()) };
         let launch = |tracker| super::PendingLinearLaunch {
             tracker,
             repo_id: "r".into(),
@@ -2213,22 +2230,19 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
-            host_remote: Some("a1b2".into()),
+            made_from: made_from.clone(),
             unstarted: Some(uuid::Uuid::from_u128(7)),
         };
         let read = |value: &serde_json::Value| {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
-            (launch.tracker, launch.host_remote, launch.unstarted)
+            (launch.tracker, launch.made_from, launch.unstarted)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
-        assert_eq!(
-            read(&kept),
-            (IssueTracker::Ptrack, Some("a1b2".to_owned()), Some(uuid::Uuid::from_u128(7)))
-        );
-        for later in ["tracker", "hostRemote", "unstarted"] {
+        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, Some(uuid::Uuid::from_u128(7))));
+        for later in ["tracker", "hostRemote", "hostCommit", "unstarted"] {
             kept.as_object_mut().unwrap().remove(later).expect(later);
         }
-        assert_eq!(read(&kept), (IssueTracker::Linear, None, None));
+        assert_eq!(read(&kept), (IssueTracker::Linear, MadeFrom::default(), None));
         // It names a file, and nothing outside its folder.
         kept["unstarted"] = json!("../../hosts.json");
         assert_eq!(read(&kept).2, None);
@@ -2247,7 +2261,7 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
-            host_remote: None,
+            made_from: Default::default(),
             unstarted: mark,
         };
         let marks = || std::fs::read_dir(dir.path().join(super::UNSTARTED_DIR)).unwrap().count();
@@ -3084,7 +3098,7 @@ mod tests {
                             issue_title: "Second repo\nticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
-                            host_remote: None,
+                            made_from: Default::default(),
                             unstarted: None,
                         },
                     );
@@ -3150,7 +3164,7 @@ mod tests {
                         issue_title: "Claimed".into(),
                         agent_kind: tempest_core::types::AgentKind::Claude,
                         prompt: "WORK_ON_TEM_1".into(),
-                        host_remote: None,
+                        made_from: Default::default(),
                         unstarted: None,
                     },
                 );
@@ -4473,7 +4487,7 @@ mod tests {
         //    the next poll, and the worktree is listed, though the remote's
         //    address has changed here since. One that is gone from the host
         //    is forgotten.
-        let made_from = again.made_from().expect("the clone's remote");
+        let made_from = again.made_from.remote.clone().expect("the clone's remote");
         assert!(!made_from.contains("team"), "it says nothing of the address: {made_from}");
         let pending = |id: &str, path: &str| {
             json!({
@@ -4748,6 +4762,9 @@ mod tests {
     fn a_waiting_agent_is_not_started_in_another_project_put_where_the_clone_was(
         cx: &mut TestAppContext,
     ) {
+        use crate::app_view::ticket_hosts::Found;
+        use tempest_core::host_worktrees::remote_fingerprint;
+
         let (scratch, view, cx) = app_on_repo(cx);
         let Some((host, home)) = linux_host("ty", &scratch, &view, cx) else {
             return;
@@ -4761,11 +4778,13 @@ mod tests {
                 })
             })
         };
-        let hosts = ticket_hosts(cx);
-        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
-        let mut made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
-            .unwrap_or_else(|why| panic!("{why}"));
-        let made_from = made.made_from().expect("the clone's remote");
+        let make = |id: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let hosts = ticket_hosts(cx);
+            let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+            make_on_linux(&hosts, place, &ticket(id, &format!("me/{id}")))
+                .unwrap_or_else(|why| panic!("{why}"))
+        };
+        let made = make("TEM-1", cx);
         // The sidebar links the clone to the repository.
         let paths = view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
@@ -4774,19 +4793,50 @@ mod tests {
                 core.paths.clone()
             })
         });
-
-        // Someone puts another project there, with a worktree at the same path.
         let clone = format!("{home}/tempest/repos/app");
         let clone = Path::new(&clone);
-        let folder = Path::new(made.path.strip_prefix("ssh://box").unwrap());
-        std::fs::remove_dir_all(clone).unwrap();
-        std::fs::remove_dir_all(folder).unwrap();
-        git(&scratch.repo, &["clone", "-q", ".", &clone.display().to_string()]);
-        git(clone, &["worktree", "add", "-q", "-b", "task", &folder.display().to_string()]);
-        let another = "git@example.test:team/another.git";
+        let folder_of = |path: &str| path.strip_prefix("ssh://box").unwrap().to_owned();
+        let of_remote =
+            |url: &str| MadeFrom { remote: Some(remote_fingerprint(url)), commit: None };
+        let set_remote = |url: Option<&str>| {
+            let _ = std::process::Command::new("git")
+                .args(["remote", "remove", "origin"])
+                .current_dir(clone)
+                .output();
+            if let Some(url) = url {
+                git(clone, &["remote", "add", "origin", url]);
+            }
+        };
+        let own = "git@example.test:team/app.git";
+        assert_eq!(made.made_from, of_remote(own));
+        // One without a remote is known by what is in it.
+        tempest_core::placement::release_worktree(&paths, &made.path);
+        set_remote(None);
+        let without = make("TEM-2", cx);
+        let known = |path: &str, made_from: &MadeFrom, cx: &mut gpui_kit::VisualTestContext| {
+            let hosts = ticket_hosts(cx);
+            match hosts.find(path, made_from).unwrap() {
+                Found::Kept(kept) => hosts.not_to_start_in(&kept.repo, made_from).unwrap(),
+                _ => panic!("the link says that it is the repository's"),
+            }
+        };
+        assert!(without.made_from.remote.is_none() && without.made_from.commit.is_some());
+        assert_eq!(known(&without.path, &without.made_from, cx), None);
+
+        // Someone puts another project there, with a worktree at the same path.
+        let folder = folder_of(&made.path);
+        for gone in [clone, Path::new(&folder), Path::new(&folder_of(&without.path))] {
+            std::fs::remove_dir_all(gone).unwrap();
+        }
+        std::fs::create_dir_all(clone).unwrap();
+        git(clone, &["init", "-q", "-b", "main"]);
+        let who = ["-c", "user.name=Tester", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "other"];
+        git(clone, &[&who[..], &commit[..]].concat());
+        git(clone, &["worktree", "add", "-q", "-b", "task", &folder]);
 
         let file = paths.root().join("linear-pending-launches.json");
-        let record = |made_from: Option<&str>, started: bool| {
+        let record = |made_from: &MadeFrom, started: bool| {
             let mark = super::mark_unstarted(&paths).unwrap();
             if started {
                 std::fs::remove_file(super::unstarted_mark(&paths, &mark)).unwrap();
@@ -4794,7 +4844,8 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": made.path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it", "hostRemote": made_from,
+                "agentKind": "claude", "prompt": "Go on with it",
+                "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "unstarted": mark.to_string(),
             });
             std::fs::write(&file, json!({ &made.path: launch }).to_string()).unwrap();
@@ -4809,52 +4860,67 @@ mod tests {
 
         // 1. The agent is not started there, whether the project has a remote
         //    or none, and the user hears why.
-        let refused = format!(
-            "TEM-1: Its agent was not started: the remote of {} on box is not what it was when \
-             its worktree was made.",
-            clone.display()
-        );
-        git(clone, &["remote", "set-url", "origin", another]);
-        for (remote, made_from) in
-            [(Some(another), Some(&*made_from)), (Some(another), None), (None, Some(&*made_from))]
-        {
-            if remote.is_none() {
-                git(clone, &["remote", "remove", "origin"]);
-            }
+        let another = "git@example.test:team/another.git";
+        let changed = "is not what it was when its worktree was made.";
+        let unknown = "has no remote it can be known by, and nothing else shows that its worktree \
+                       was made there.";
+        for (remote, made_from, why) in [
+            (Some(another), &made.made_from, changed),
+            (Some(another), &without.made_from, changed),
+            (None, &made.made_from, changed),
+            (None, &without.made_from, unknown),
+            (None, &MadeFrom::default(), unknown),
+        ] {
+            set_remote(remote);
             record(made_from, false);
             let (error, _) = poll_for_error(&view, &repo, 1, cx);
-            assert_eq!(error.as_ref(), Some(&refused), "{remote:?}, {made_from:?}");
+            let error = error.expect("it is not started");
+            assert!(
+                error.starts_with("TEM-1: Its agent was not started: ") && error.ends_with(why),
+                "{remote:?}, {made_from:?}: {error}"
+            );
             assert!(!file.exists(), "it is given up");
             assert_eq!(agents(), 0);
         }
 
-        // 2. The link goes for a clone that had that remote, or none, all
-        //    along, and for one of the repository's own.
-        let found = |hosts: &TicketHosts, made_from: Option<&str>| match hosts
-            .find(&made.path, made_from)
-            .unwrap()
-        {
-            super::Found::Kept(kept) => hosts.not_to_start_in(&kept, made_from),
-            _ => panic!("the link says that it is the repository's"),
-        };
-        let hosts = ticket_hosts(cx);
-        assert_eq!(found(&hosts, None), None);
-        git(clone, &["remote", "add", "origin", "https://example.test/Team/App"]);
-        assert_eq!(found(&hosts, Some(&made_from)), None);
-        assert_eq!(found(&hosts, None), None);
-        git(clone, &["remote", "set-url", "origin", another]);
-        assert!(found(&hosts, Some(&made_from)).is_some());
-        // As if it had been made in a clone of that one.
-        made.kept.repo.origin = Some(another.into());
-        record(made.made_from().as_deref(), false);
+        // 2. The link goes for a clone that had that remote all along, and for
+        //    one of the repository's own. Another port can be another server,
+        //    and another case another repository.
+        for (remote, made_from, starts) in [
+            (another, of_remote(another), true),
+            ("https://example.test/team/app", of_remote(another), true),
+            ("https://example.test/team/App", of_remote(another), false),
+            ("ssh://git@example.test:2222/team/app.git", of_remote(another), false),
+        ] {
+            set_remote(Some(remote));
+            assert_eq!(known(&made.path, &made_from, cx).is_none(), starts, "{remote}");
+        }
+
+        // 3. While the repository's own cannot be read here, the launch is kept.
+        set_remote(Some("https://example.test/team/app"));
+        record(&of_remote(another), false);
+        let config = scratch.repo.join(".git/config");
+        let good = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{good}[remote")).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        std::fs::write(&config, good).unwrap();
+        let error = error.expect("it is not started");
+        assert!(
+            error.starts_with("TEM-1: Could not resume pending agent: the remote of ")
+                && error.contains("bad config"),
+            "{error}"
+        );
+        assert!(file.exists());
+        assert_eq!(agents(), 0);
         poll(&view, &repo, 1, cx);
         eventually(cx, "nothing is left to start or list", |_| !file.exists());
         assert_eq!(agents(), 1);
 
-        // 3. An agent that was started is there, whatever has become of the
+        // 4. An agent that was started is there, whatever has become of the
         //    remote: its worktree is only listed.
+        set_remote(Some(another));
         for started in [false, true] {
-            record(Some(&made_from), started);
+            record(&made.made_from, started);
             if started {
                 view.update(cx, |app, cx| {
                     app.core.update(cx, |core, cx| core.list_started_launches(cx));

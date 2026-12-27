@@ -143,7 +143,7 @@ pub fn without_sign_in(url: &str) -> String {
 /// What git said, with `…` for all between the start of an address and the
 /// last `@` of its line. That can be more than a sign-in, but a password
 /// someone typed in unescaped can have anything in it, spaces too.
-fn without_sign_ins(said: &str) -> String {
+pub(crate) fn without_sign_ins(said: &str) -> String {
     let shown = |line: &str| match (line.find("://"), line.rfind('@')) {
         (Some(scheme), Some(at)) if scheme < at => {
             format!("{}://…{}", &line[..scheme], &line[at..])
@@ -782,6 +782,29 @@ pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Resul
     // A fetch that fails leaves the answer at what is there already.
     let _ = git(runner, repo, &["fetch", "--quiet", "--end-of-options", &remote], NETWORK)?;
     has(runner)
+}
+
+/// The commit a working copy on a machine has out.
+pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
+    let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
+    Ok(head.trim().to_owned())
+}
+
+/// Whether the repository at `repo` has `commit`, asking no remote for it.
+/// `Err` when git could not tell.
+pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
+    if !crate::vcs::is_commit_id(commit) {
+        return Err(format!("{commit} is not a commit"));
+    }
+    let object = format!("{commit}^{{commit}}");
+    let ask = ["rev-parse", "--quiet", "--verify", "--end-of-options", &object];
+    let out = git(runner, repo, &ask, QUICK)?;
+    match out.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        Some(_) => Err(without_sign_ins(&out.reason())),
+        None => Err("git rev-parse took too long".to_owned()),
+    }
 }
 
 /// What a new worktree on a machine may not be called, or be on.
@@ -1762,6 +1785,23 @@ mod tests {
             let said = "what git said was cut off".to_owned();
             assert_eq!(probe_repo(&Says(cut, true), "/w/task"), Err(said), "{cut}");
         }
+    }
+
+    #[test]
+    fn a_repository_is_told_from_another_by_a_commit() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let commit = head_commit(&runner, &repo).unwrap();
+        assert_eq!(has_commit(&runner, &repo, &commit), Ok(true));
+        let another = format!("{home}/another");
+        sh(&runner, &home, &format!("git init -q {another}"));
+        assert_eq!(has_commit(&runner, &another, &commit), Ok(false));
+        assert!(head_commit(&runner, &another).is_err(), "it has none yet");
+        std::fs::write(format!("{another}/.git/config"), "[remote").unwrap();
+        assert!(has_commit(&runner, &another, &commit).unwrap_err().contains("bad config"));
+        assert!(has_commit(&runner, &repo, "--all").is_err());
     }
 
     #[test]

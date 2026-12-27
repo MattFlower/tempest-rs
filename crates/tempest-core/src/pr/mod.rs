@@ -8,8 +8,9 @@ pub(crate) use review::{
     CheckState, ChecksRollup, Detail, DetailState, DiffSide, ListScope, ListedPr, LocalRepo,
     Mergeable, PendingReviewComment, ReviewEvent, ReviewerState, critique_comment_line,
     fetch_bare_detail, fetch_diff, fetch_head_oid, fetch_review_threads, gh as pr_gh,
-    invalid_comment_path, invalid_ref, is_commit_oid, parse_mergeable_fields, probe_rest_mergeable,
-    search as pr_search, submit_pinned_review, summarize_checks, viewer_login,
+    gh_error as pr_gh_error, invalid_comment_path, invalid_ref, is_commit_oid,
+    parse_mergeable_fields, probe_rest_mergeable, search as pr_search, submit_pinned_review,
+    summarize_checks, viewer_login,
 };
 pub(crate) use review_state::sanitize_part;
 pub use understanding::{AgentContext, CancellableProcessRunner};

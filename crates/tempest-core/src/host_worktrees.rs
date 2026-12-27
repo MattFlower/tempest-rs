@@ -223,6 +223,15 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
     read_repo(runner, dir).map_err(|said| without_sign_ins(&said))
 }
 
+/// Ask git about the repository whose main checkout `repo` should be. `Err`
+/// when it is not one, such as when a worktree of another checkout has taken
+/// its place.
+pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoProbe, String> {
+    probe_repo(runner, repo)?
+        .filter(|probe| probe.main == repo)
+        .ok_or_else(|| format!("{repo} is not a Git repository's main checkout"))
+}
+
 fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
     // In English, to be told apart below.
     let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute"];
@@ -1225,9 +1234,7 @@ pub fn start_worktree(
             (repo, Some(cloned))
         }
     };
-    let probe = probe_repo(runner, &repo)?
-        .filter(|probe| probe.main == repo)
-        .ok_or_else(|| format!("{repo} is not a Git repository's main checkout"))?;
+    let probe = probe_main_checkout(runner, &repo)?;
     let created = create_worktree(
         runner,
         &NewHostWorktree {

@@ -44,6 +44,14 @@ pub struct CloneRequest {
     pub colocate: bool,
 }
 
+/// A clone that was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cloned {
+    pub path: PathBuf,
+    /// As in [`CloneError`]: set when it was made on GitHub first.
+    pub created: Option<String>,
+}
+
 /// Why there is no clone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloneError {
@@ -75,7 +83,7 @@ impl CloneRequest {
     /// Clone it, made on GitHub first if it is new, and return where it is.
     /// A new one that cannot be cloned is tried again after each of `pauses`
     /// ([`NEW_REPO_PAUSES`]).
-    pub fn run(&self, tools: &Tools, pauses: &[Duration]) -> Result<PathBuf, CloneError> {
+    pub fn run(&self, tools: &Tools, pauses: &[Duration]) -> Result<Cloned, CloneError> {
         let target = clone_target(&self.path, &self.folder()?)?;
         // Before anything is made on GitHub: a place that cannot be written
         // to is found out here.
@@ -83,8 +91,11 @@ impl CloneRequest {
         let clone = |address: &str| {
             staging.clone(tools, self.vcs, &clone_address(tools, address), self.colocate, &target)
         };
-        match &self.source {
-            Source::Existing(address) => clone(address)?,
+        let created = match &self.source {
+            Source::Existing(address) => {
+                clone(address)?;
+                None
+            }
             Source::New { name, private } => {
                 let created = create_github_repo(tools, name, *private)?;
                 let mut cloned = clone(&created);
@@ -95,10 +106,13 @@ impl CloneRequest {
                     std::thread::sleep(*pause);
                     cloned = clone(&created);
                 }
-                cloned.map_err(|message| CloneError { message, created: Some(created) })?;
+                match cloned {
+                    Ok(()) => Some(created),
+                    Err(message) => return Err(CloneError { message, created: Some(created) }),
+                }
             }
-        }
-        Ok(target)
+        };
+        Ok(Cloned { path: target, created })
     }
 }
 
@@ -198,8 +212,11 @@ impl Staging {
         let env = clone_env(tools, address, inherited.as_deref());
         let env: Vec<(&str, &str)> =
             env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        // Run beside the target and not in our own folder: an address can be
+        // a path from there.
+        let beside = target.parent().unwrap_or(Path::new("/"));
         let output = tool
-            .output_with_env(&args, &self.dir, &env)
+            .output_with_env(&args, beside, &env)
             .map_err(|error| without_credentials(&error.0, address))?;
         if output.code != 0 {
             let said = if output.stderr.is_empty() { output.stdout } else { output.stderr };
@@ -504,8 +521,13 @@ mod tests {
         let (upstream, tools) = (upstream(&root), tools(&root, "exit 1"));
         let clones = root.join("clones");
         let app = clones.join("app");
-        assert_eq!(existing(&upstream, &app).run(&tools, &[]).unwrap(), app);
+        let made = existing(&upstream, &app).run(&tools, &[]).unwrap();
+        assert_eq!(made, Cloned { path: app.clone(), created: None });
         assert!(app.join(".git").is_dir());
+        // From a path said from where the clone goes.
+        let copy = clones.join("copy");
+        existing("./app", &copy).run(&tools, &[]).unwrap();
+        assert!(copy.join(".git").is_dir());
 
         let missing = clones.join("missing");
         for (address, why) in [
@@ -518,7 +540,7 @@ mod tests {
             assert_eq!(failed.created, None);
         }
         // Nothing of ours is left beside it.
-        assert_eq!(entries(&clones), ["app"]);
+        assert_eq!(entries(&clones), ["app", "copy"]);
     }
 
     #[test]
@@ -743,7 +765,8 @@ exec git clone -q -- '{upstream}' "$4""#,
         assert_eq!(failed.created.as_deref(), Some("https://git.example.com/me/new"));
         assert!(failed.message.contains("not found"), "{}", failed.message);
         std::fs::remove_file(root.join("tries")).unwrap();
-        new("me/new", &target).run(&tools, &[Duration::ZERO; 2]).unwrap();
+        let made = new("me/new", &target).run(&tools, &[Duration::ZERO; 2]).unwrap();
+        assert_eq!(made.created.as_deref(), Some("https://git.example.com/me/new"));
         assert!(target.join(".git").is_dir());
     }
 }

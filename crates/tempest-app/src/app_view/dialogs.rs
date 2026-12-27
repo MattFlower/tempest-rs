@@ -478,9 +478,9 @@ impl AppView {
                 self.submit_on_enter(&to.path, window, cx);
                 // Not submitted by the field itself: Return there may be for
                 // the repository ↑ and ↓ are at (`github_repo_key`).
-                cx.subscribe(url, |_, _, event: &InputEvent, cx| {
+                cx.subscribe(url, |this, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
-                        cx.notify();
+                        this.leave_github_repos(cx);
                     }
                 })
                 .detach();
@@ -4495,8 +4495,7 @@ impl AppView {
             Dialog::RepoSettings { .. } | Dialog::FanOut { .. } | Dialog::MoveToHost(_)
         );
         // These scroll in a window too short for them.
-        let fits =
-            is_tall || matches!(state.dialog, Dialog::Clone { .. } | Dialog::CreateRepo { .. });
+        let shrinks = matches!(state.dialog, Dialog::Clone { .. } | Dialog::CreateRepo { .. });
         let card = div()
             .track_focus(&state.focus)
             .w(match &state.dialog {
@@ -4505,7 +4504,8 @@ impl AppView {
                 Dialog::New { .. } | Dialog::Clone { .. } => px(490.),
                 _ => px(440.),
             })
-            .when(fits, |card| card.max_h_full())
+            .when(is_tall, |card| card.max_h_full())
+            .when(shrinks, |card| card.min_h_0())
             .p_4()
             .flex()
             .flex_col()
@@ -4601,8 +4601,16 @@ impl AppView {
                 .flex()
                 .items_start()
                 .justify_center()
-                .when(fits, |backdrop| backdrop.py_6())
-                .when(!fits, |backdrop| backdrop.pt(px(120.)))
+                .when(is_tall || shrinks, |backdrop| backdrop.py_6())
+                .when(!is_tall && !shrinks, |backdrop| backdrop.pt(px(120.)))
+                .when(shrinks, |backdrop| {
+                    // As far down as the others, while there is the room.
+                    backdrop
+                        .flex_col()
+                        .items_center()
+                        .justify_start()
+                        .child(div().h(px(96.)).flex_shrink(1000.))
+                })
                 .bg(gpui_kit::black().opacity(0.4))
                 .occlude()
                 .on_mouse_down(
@@ -7503,9 +7511,14 @@ impl AppView {
                         if cfg!(test) { &[] } else { &repo_sources::NEW_REPO_PAUSES };
                     let added = request.run(&tools, pauses).and_then(|clone| {
                         let mut manager = manager.lock();
-                        let repo = manager
-                            .add_repo(&clone.to_string_lossy())
-                            .map_err(|error| CloneError::from(error.0))?;
+                        let repo =
+                            manager.add_repo(&clone.path.to_string_lossy()).map_err(|error| {
+                                let place = clone.path.display();
+                                CloneError {
+                                    message: format!("The clone is in {place}. {}", error.0),
+                                    created: clone.created,
+                                }
+                            })?;
                         let worktrees = manager.worktrees(&repo.id);
                         Ok((repo, worktrees))
                     });
@@ -7582,6 +7595,15 @@ impl AppView {
                 .default_value(request.path.clone())
         });
         CloneTo { path, with_jj: request.vcs == VcsType::Jj, colocate: request.colocate }
+    }
+
+    /// Have ↑ and ↓ be at none of the repositories: another was typed or
+    /// clicked, and Return is for that one.
+    fn leave_github_repos(&mut self, cx: &mut Context<Self>) {
+        if let Some(DialogState { dialog: Dialog::Clone { repos, .. }, .. }) = &mut self.dialog {
+            repos.at = None;
+        }
+        cx.notify();
     }
 
     /// ↑ and ↓ in Clone Repository's first field go along the repositories
@@ -7704,12 +7726,13 @@ impl AppView {
                     })
                     .when(!busy, |row| {
                         row.cursor_pointer().hover(|style| style.bg(theme::surface0())).on_click(
-                            move |_, window, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 url.update(cx, |input, cx| {
                                     input.set_value(slug.clone(), window, cx);
                                     input.focus(window, cx);
                                 });
-                            },
+                                this.leave_github_repos(cx);
+                            }),
                         )
                     })
                     .child(div().flex_none().text_color(theme::blue()).child(repo.slug.clone()))
@@ -10405,6 +10428,7 @@ esac"#,
                 &root.join("git"),
                 &format!(
                     r#"if [ "$1" = clone ] && [ -e '{root}/offline' ]; then echo 'no network' >&2; exit 128; fi
+if [ "$1" = clone ] && [ -e '{root}/hollow' ]; then exec mkdir "$4"; fi
 exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{repo}.insteadOf=https://github.com/me/new.git' "$@""#,
                     root = root.display(),
                     real = real.display(),
@@ -10616,6 +10640,28 @@ exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{r
     }
 
     #[gpui_kit::test]
+    fn a_repository_that_was_created_but_not_added_is_said_to_be_there(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        // What is cloned is no repository, so it cannot be added.
+        std::fs::write(fake.root.join("hollow"), "").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "new", &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "it says what went wrong", |cx| {
+            view.read_with(cx, |app, _| app.dialog.as_ref().unwrap().error.is_some())
+        });
+        view.read_with(cx, |app, _| {
+            let state = app.dialog.as_ref().unwrap();
+            let error = state.error.clone().unwrap();
+            assert!(error.starts_with("me/new is on GitHub now"), "{error}");
+            assert!(error.contains(&format!("The clone is in {}", target.display())), "{error}");
+            assert!(matches!(state.dialog, Dialog::Clone { .. }), "it is not to be made again");
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_dialog_put_away_while_it_works_leaves_what_is_in_front_alone(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let fake = FakeGithub::install(&scratch, &view, cx);
@@ -10690,6 +10736,35 @@ exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{r
     }
 
     #[gpui_kit::test]
+    fn return_is_for_the_repository_chosen_last(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let at = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, _| match &app.dialog.as_ref().unwrap().dialog {
+                Dialog::Clone { repos, .. } => repos.at.clone(),
+                _ => panic!("another dialog"),
+            })
+        };
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        fill(&view, cx, "", &fake.root.join("clones/app"));
+        // Typed after ↓: both still match what is typed.
+        cx.simulate_keystrokes("down down");
+        assert_eq!(at(cx).as_deref(), Some("org/lib"));
+        cx.simulate_input("/");
+        assert_eq!(at(cx), None);
+        // Clicked after ↓.
+        cx.simulate_keystrokes("down down");
+        assert_eq!(at(cx).as_deref(), Some("org/lib"));
+        click(cx, "clone-github-repo-me/app");
+        assert_eq!(at(cx), None);
+        press_return(cx);
+        is_gone_to(&view, cx, &fake.root.join("clones/app"));
+    }
+
+    #[gpui_kit::test]
     fn what_is_being_cloned_cannot_be_changed(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo_in_root(cx);
         let fake = FakeGithub::install(&scratch, &view, cx);
@@ -10745,6 +10820,12 @@ exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{r
             cx.run_until_parked();
             let confirm = cx.debug_bounds("dialog-confirm").expect("the dialog is drawn");
             assert!(confirm.bottom() <= size.height, "{command}: {confirm:?}");
+            // With room to spare it is lower down, as other dialogs are.
+            cx.simulate_resize(gpui_kit::size(px(900.), px(900.)));
+            cx.run_until_parked();
+            let lower = cx.debug_bounds("dialog-confirm").unwrap();
+            assert!(lower.bottom() > confirm.bottom() + px(96.), "{command}: {lower:?}");
+            cx.simulate_resize(size);
             view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
         }
     }

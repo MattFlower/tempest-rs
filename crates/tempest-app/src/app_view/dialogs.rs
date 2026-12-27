@@ -2334,7 +2334,7 @@ impl AppView {
                                         tempest_core::issue::parse_any_issue_target(text, || {
                                             tracker.unwrap_or_default()
                                         })
-                                        .map(|r| r.label())
+                                        .map(|r| (r.source, r.label()))
                                     };
                                     let selected = named(&query);
                                     let mut list = div()

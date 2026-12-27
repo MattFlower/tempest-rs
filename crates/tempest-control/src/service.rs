@@ -871,6 +871,9 @@ pub struct Control {
     pub mcp_tools_override: Option<McpToolConfig>,
     /// Configured extra agent arguments propagated from the Mac when running on an SSH host.
     pub host_agent_args: Option<HostAgentArgs>,
+    /// Variables for the agents started on SSH hosts from this Mac, such as
+    /// where they reach this Mac's ssh-agent when it is forwarded there.
+    pub host_env: BTreeMap<String, String>,
     /// Optional binary resolver override for host launches (used in tests so
     /// host launches never invoke the real system agent CLIs).
     pub host_path_resolver: Option<PathResolver>,
@@ -909,6 +912,7 @@ impl Control {
             poll: Duration::from_millis(500),
             mcp_tools_override: None,
             host_agent_args: None,
+            host_env: BTreeMap::new(),
             host_path_resolver: None,
             manager: None,
             before_remote_send_hook: None,
@@ -1056,6 +1060,20 @@ impl Control {
                         })
                 })
             }))
+    }
+
+    /// Whether an agent still runs in a worktree on an SSH host, given as
+    /// its `ssh://` path. The host must be connected for this to say so.
+    pub fn has_live_agent_in_host_worktree(
+        &self,
+        worktree_path: &str,
+    ) -> Result<bool, ControlError> {
+        let there = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::WORKTREE.to_owned(), worktree_path.to_owned()),
+        ]);
+        let terminals = self.hc.list_all(&there).map_err(hc_error)?;
+        Ok(terminals.into_iter().filter(HcTerminal::is_live).any(|t| Agent::of(t).is_some()))
     }
 
     /// Every agent terminal, live local ones first where an id appears twice.
@@ -2854,6 +2872,7 @@ impl Control {
 
         let mut env = command.env;
         env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
+        env.extend(self.host_env.clone());
         // Only the app mints browser capabilities for host terminals.
         env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.into(), String::new());
 

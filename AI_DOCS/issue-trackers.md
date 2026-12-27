@@ -34,6 +34,45 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   on, from either tracker: after a move from one to the other it is most
   likely a copy.
 
+## Tickets for one operating system
+
+A ticket labelled `macos`, `linux` or `windows` (`HostOs`, in any case; several
+mean any of them) is only taken where that runs. This concerns automatic pickup
+only: a worktree someone asks for is made where they asked.
+
+- **What a machine runs is never configured.** This Mac knows; a host says so
+  when its helpers are probed (`HostHelpersStatus::os`, from `uname`), whether or
+  not helpers are installed. `ticket_hosts` starts from what the app has on
+  record (`core.host_helpers`) and asks a host that has none, or whose name
+  leads to another machine by now.
+- **Here if at all possible.** Tickets without such a label, and any that name
+  this Mac's system, are taken here as ever, however busy this Mac is. The rest
+  need a host that is connected, takes new worktrees (`takesWork`, the user's
+  consent to clone and work there), runs the system and is not busy
+  (`placement::place_on_host`). One where the repository cannot be
+  had is passed over for the rest of the poll and the next is tried; once making
+  the worktree has begun, no other is. A clone that
+  is another local repository's (same remote) is not used: its worktrees count
+  against that repository's limit and follow its settings.
+- **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest
+  or a later poll, the tickets after it are still taken, and
+  `RepoPickupStatus::waiting` says why in Settings. The label is checked again on
+  the claimed issue, which is given back if it changed.
+- **A worktree on a host is a ticket's like any other**: its `ssh://` path is the
+  key in `issue-links.json` and `linear-pending-launches.json`, and it counts
+  against the repository's limit (`worktrees_on_hosts`). Whether it still exists
+  is what `HostFolders` says, never `Path::exists`. Its link goes when it is
+  deleted, when its host's git no longer lists it, or with the host.
+- **It is made without the manager's lock**, since a first clone can take
+  minutes. If its agent cannot be started it is taken back, unless an agent turns
+  out to run there: the answer can be lost with the line. A launch left over from
+  an earlier run goes ahead only if the folder is still this repository's.
+- **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
+  app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
+- Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared
+  with Archive). A merged pull request does not delete it, as it does a local one
+  with that option on.
+
 ## What differs in ptrack
 
 - **The address is part of the sign-in** (`Credentials::Ptrack`), http or
@@ -97,6 +136,8 @@ place that makes a prompt from an issue does three things:
   block is not one), and the `<linear-image>` element with JSON in it that
   Linear's connector returns.
 - GitHub issues are not covered: they do not go through `tempest-linear`.
+- **On a host** the images are sent over herdr-core instead
+  (`tempest-control::host_images`), into the same folder of the worktree there.
 
 ## Testing
 

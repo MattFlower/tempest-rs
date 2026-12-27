@@ -133,6 +133,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   follows `decided`. A failed creation lets the reservation go
   (`fail_dialog` → `forget_dialog_placement`), so submitting again decides
   afresh.
+- **Tickets.** Automatic pickup makes worktrees on hosts too, for tickets
+  labelled with a system this Mac does not run (`app_view/ticket_hosts.rs`;
+  see "Tickets for one operating system" in `issue-trackers.md`). It clones
+  as the dialog does, chooses among the hosts only (`place_on_host`), and
+  its agent is started by `Control::launch` with `Control::host_env`, which
+  carries the forwarded ssh-agent's address.
 - **From the command line.** `Control::create_worktree` places plain new
   worktrees of Git repositories (`place`: auto, here, or a host's name)
   with `place_new_worktree`, which measures the hosts only when this Mac is

@@ -6878,33 +6878,12 @@ impl AppCore {
                             (repo_id, archived, manager.repo_settings(&worktree.repo_path))
                         };
                         let linked = archived.removed_issue_link.clone().or(fallback_linked_issue);
-                        // In the tracker it came from, whichever the repository
-                        // uses now.
-                        let (ticket_warning, done_ticket) = if let Some(linked) = linked
-                            && let Some(tracker) = linked.source.tracker()
-                            && let config =
-                                settings.tracker_config(tracker).cloned().unwrap_or_default()
-                            && config.should_move_to_done()
-                            && let Some(identifier) = linked.identifier.as_deref()
-                        {
-                            let target = config.effective_done_status();
-                            match trackers[tracker].client().update_issue_state_to_done(
-                                identifier,
-                                linked.workspace().as_deref(),
-                                target,
-                            ) {
-                                Ok(done) => (done.cleanup_warning, Some(linked)),
-                                Err(error) => (
-                                    Some(format!(
-                                        "Archived {}, but could not move {tracker} issue {identifier} to \"{target}\": {error}",
-                                        worktree.name
-                                    )),
-                                    None,
-                                ),
-                            }
-                        } else {
-                            (None, None)
-                        };
+                        let (ticket_warning, done_ticket) = tempest_linear::finish_issue(
+                            &trackers,
+                            &settings,
+                            linked,
+                            &worktree.name,
+                        );
                         // Re-read the worktree list after the network call so
                         // worktrees added in the meantime are never overwritten by a
                         // pre-request snapshot.

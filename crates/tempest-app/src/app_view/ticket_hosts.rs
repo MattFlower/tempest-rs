@@ -1,0 +1,493 @@
+//! The hosts automatic pickup can give a ticket to.
+//!
+//! A ticket labelled with an operating system (`macos`, `linux`,
+//! `windows`: [`HostOs`]) is only worked on where that system runs. One
+//! this Mac cannot take goes to a connected host that takes new worktrees
+//! and runs it, or is left alone, unclaimed, until there is one. What a
+//! host runs is what checking its helpers says; nobody configures it.
+//!
+//! [`TicketHosts`] is made on the main thread for one poll and used off it.
+//! Nothing here knows the app's state; `AppCore::ticket_hosts` hands over what
+//! it needs.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tempest_control::host_images::HostImageFolder;
+use tempest_control::placement::{ReservationGuard, candidate_hosts, snapshot};
+use tempest_control::service::Control;
+use tempest_core::config::Paths;
+use tempest_core::host_os::HostOs;
+use tempest_core::host_worktrees::{self, Cloned, HostRunner, StartHostWorktree, TakenNames};
+use tempest_core::hosts::{self, HostFolders, HostRepo, ListedHostWorktree};
+use tempest_core::issue::{
+    DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages, unique_issue_names,
+};
+use tempest_core::placement::{self, PlacementConfig};
+use tempest_core::types::VcsType;
+use tempest_core::worktree::{SourceRepo, WorktreeManager};
+use tempest_hc::HcClient;
+
+/// Whether a ticket that asks for `systems` can be worked on on this Mac.
+pub(super) fn runs_here(systems: &[HostOs]) -> bool {
+    systems.is_empty() || HostOs::local().is_some_and(|os| systems.contains(&os))
+}
+
+/// Whether a worktree's path is on a host.
+pub(super) fn is_on_host(worktree_path: &str) -> bool {
+    hosts::is_host_path(worktree_path)
+}
+
+/// What an agent in the worktree at `path` is given to reach this Mac's
+/// ssh-agent with, when it is on a host that agent is forwarded to: it has
+/// to push its work.
+pub(super) fn host_env(worktree_path: &str) -> BTreeMap<String, String> {
+    hosts::parse_host_path(worktree_path)
+        .map(|(machine, _)| tempest_host_fs::agent_env(machine))
+        .unwrap_or_default()
+}
+
+/// Forget on disk which issues worktrees were for, unless another worktree
+/// has since been made at the same path for another issue.
+pub(super) fn forget_links(paths: &Paths, gone: &[(String, LinkedIssue)]) {
+    let forgotten = IssueLinkStore::update_if_changed(paths, |links| {
+        let mut changed = false;
+        for (path, issue) in gone {
+            changed |= links.get(path) == Some(issue) && links.remove(path);
+        }
+        changed
+    });
+    if let Err(error) = forgotten {
+        eprintln!("tempest: could not forget issues of worktrees on hosts: {error}");
+    }
+}
+
+/// Runs programs on the machine it is given.
+pub(super) type RunnerOn = Box<dyn Fn(&str) -> Box<dyn HostRunner> + Send>;
+
+/// Which machine a name leads to: its target, and its core's own id.
+type Identity = (String, String);
+
+/// What [`TicketHosts`] is made of.
+pub(super) struct TicketHostsParts {
+    /// herdr-core, when it runs.
+    pub core: Option<(HcClient, RunnerOn)>,
+    pub manager: Arc<Mutex<WorktreeManager>>,
+    pub paths: Paths,
+    pub config: PlacementConfig,
+    pub folders: HostFolders,
+    pub repo: SourceRepo,
+    /// What each host runs, as far as it is known.
+    pub systems: HashMap<String, (Identity, HostOs)>,
+    /// The worktrees of the repository on hosts.
+    pub own: Vec<String>,
+}
+
+/// The hosts, as one repository's poll sees them.
+pub(super) struct TicketHosts {
+    core: Option<(HcClient, RunnerOn)>,
+    manager: Arc<Mutex<WorktreeManager>>,
+    paths: Paths,
+    config: PlacementConfig,
+    folders: HostFolders,
+    repo: SourceRepo,
+    systems: RefCell<HashMap<String, (Identity, HostOs)>>,
+    /// The worktrees of the repository on hosts, with those this poll made.
+    own: RefCell<Vec<String>>,
+    /// Hosts where no worktree of the repository could be made in this poll.
+    unfit: RefCell<HashSet<String>>,
+}
+
+/// A host chosen for a ticket. Its room is held until this is dropped or a
+/// worktree is made.
+pub(super) struct TicketPlace {
+    machine: String,
+    /// The machine that name led to when it was chosen.
+    identity: Identity,
+    os: HostOs,
+    reservation: ReservationGuard,
+}
+
+impl TicketPlace {
+    /// Whether it still suits a ticket that now asks for `systems`.
+    pub fn suits(&self, systems: &[HostOs]) -> bool {
+        systems.is_empty() || systems.contains(&self.os)
+    }
+}
+
+/// The repository's clone on a host.
+struct Checkout {
+    main: String,
+    /// Whether it had to be cloned; none if it was known of.
+    cloned: Option<Cloned>,
+    taken: TakenNames,
+}
+
+/// A repository on a host and its working copies there, for the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct KeptOnHost {
+    pub repo: HostRepo,
+    pub listed: Vec<ListedHostWorktree>,
+}
+
+/// A worktree made on a host for a ticket.
+pub(super) struct HostTicketWorktree {
+    /// Its `ssh://` path.
+    pub path: String,
+    pub kept: KeptOnHost,
+    client: HcClient,
+    folder: String,
+    branch: String,
+    /// What the user is told about how it was made.
+    pub notes: Vec<String>,
+}
+
+impl HostTicketWorktree {
+    pub fn save_images(
+        &self,
+        images: DownloadedImages,
+        attached_only: Option<&str>,
+    ) -> SavedImages {
+        let folder = HostImageFolder {
+            client: &self.client,
+            machine: &self.kept.repo.machine,
+            worktree: &self.folder,
+        };
+        images.save_in(&folder, attached_only)
+    }
+}
+
+impl TicketHosts {
+    pub fn new(parts: TicketHostsParts) -> TicketHosts {
+        let TicketHostsParts { core, manager, paths, config, folders, repo, systems, own } = parts;
+        TicketHosts {
+            core,
+            manager,
+            paths,
+            config,
+            folders,
+            repo,
+            systems: RefCell::new(systems),
+            own: RefCell::new(own),
+            unfit: RefCell::default(),
+        }
+    }
+
+    fn core(&self) -> Result<&(HcClient, RunnerOn), String> {
+        self.core.as_ref().ok_or_else(|| "herdr-core is not running".to_owned())
+    }
+
+    fn runner(&self, machine: &str) -> Result<Box<dyn HostRunner>, String> {
+        Ok((self.core()?.1)(machine))
+    }
+
+    /// The machine a name leads to now.
+    fn identity(&self, client: &HcClient, name: &str) -> Option<Identity> {
+        let machines = client.machines().ok()?;
+        machines.into_iter().find(|machine| machine.name == name).map(|m| (m.target, m.id))
+    }
+
+    /// The repository's worktrees on hosts, as `ssh://` paths.
+    pub fn own_worktrees(&self) -> Vec<String> {
+        self.own.borrow().clone()
+    }
+
+    /// Whether a worktree on a host is one Tempest still keeps.
+    pub fn keeps(&self, path: &str) -> bool {
+        self.folders.find(path).is_some() || self.own.borrow().iter().any(|own| own == path)
+    }
+
+    /// Whether the repository can be worked on on `machine`: it has a clone
+    /// there, or can be cloned. A clone that is already another local
+    /// repository's stays that one's: its worktrees count against that
+    /// repository's limit and follow its settings.
+    fn can_be_on(&self, machine: &str, origin: Option<&str>) -> bool {
+        match self.folders.repo_for(machine, &self.repo.path, origin) {
+            Some(clone) => clone.local_repo.as_ref().is_none_or(|local| *local == self.repo.path),
+            None => origin.is_some(),
+        }
+    }
+
+    /// What a host runs, asking it if that is not known yet of the machine
+    /// its name leads to now.
+    fn system_of(&self, client: &HcClient, name: &str) -> Option<(Identity, HostOs)> {
+        let now = self.identity(client, name)?;
+        if let Some((known, os)) = self.systems.borrow().get(name)
+            && *known == now
+        {
+            return Some((now, *os));
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        let os = tempest_host_fs::probe_host_helpers(client, name, version).ok()?.os()?;
+        self.systems.borrow_mut().insert(name.to_owned(), (now.clone(), os));
+        Some((now, os))
+    }
+
+    /// Choose a host that runs one of `systems`, and hold its room. `Err`
+    /// says why the ticket has to wait.
+    pub fn place(&self, systems: &[HostOs]) -> Result<TicketPlace, String> {
+        let names = HostOs::names(systems);
+        let (client, _) = self.core()?;
+        if self.repo.vcs_type != VcsType::Git {
+            return Err("only Git repositories can have worktrees on hosts".to_owned());
+        }
+        let origin = self.manager.lock().origin_url(&self.repo.path);
+        if origin.is_none() && self.folders.repos_linked_to(&self.repo.path).next().is_none() {
+            return Err("this repository has no remote for a host to clone it from".to_owned());
+        }
+        let fit = |machine: &str| !self.unfit.borrow().contains(machine);
+        let mut able: HashMap<String, (Identity, HostOs)> =
+            candidate_hosts(client, &self.folders, &fit)
+                .into_iter()
+                .filter_map(|machine| {
+                    let known = self.system_of(client, &machine)?;
+                    systems.contains(&known.1).then_some((machine, known))
+                })
+                .collect();
+        let right = able.len();
+        able.retain(|machine, _| self.can_be_on(machine, origin.as_deref()));
+        if able.is_empty() && right > 0 {
+            return Err(format!(
+                "the clone of this repository on a {names} host belongs to another repository in \
+                 the sidebar with the same remote"
+            ));
+        }
+        if able.is_empty() {
+            return Err(format!(
+                "no connected {names} host takes new worktrees (Settings → SSH Hosts)"
+            ));
+        }
+        let mut machines: Vec<String> = able.keys().cloned().collect();
+        machines.sort();
+        let measured = snapshot(client, &self.config, &self.folders, &machines);
+        let placed = placement::place_on_host(&self.paths, &measured)
+            .ok_or_else(|| format!("{} busy, or did not answer", is_or_are(&machines)))?;
+        let reservation = ReservationGuard::new(&self.paths, placed.reservation);
+        let machine = placed.placement.machine().unwrap_or_default().to_owned();
+        let (identity, os) = able.remove(&machine).ok_or("no host was chosen")?;
+        Ok(TicketPlace { machine, identity, os, reservation })
+    }
+
+    /// Make the worktree for a ticket that asks for `systems`, on the host
+    /// chosen for it or, where the repository cannot be had there, on another
+    /// that suits it. `Err` says why the first could not. Once making the
+    /// worktree has begun no other host is tried: it may be there, and its
+    /// prepare script have run, whatever went wrong after.
+    pub fn make(
+        &self,
+        mut place: TicketPlace,
+        systems: &[HostOs],
+        detail: &IssueDetail,
+    ) -> Result<HostTicketWorktree, String> {
+        let mut first_error = None;
+        let checkout = loop {
+            let error = match self.checkout_on(&place) {
+                Ok(checkout) => break checkout,
+                Err(error) => format!("{}: {error}", place.machine),
+            };
+            self.unfit.borrow_mut().insert(place.machine.clone());
+            let first_error = first_error.get_or_insert(error);
+            // Its room is let go first: it may be what the next one lacks.
+            drop(place);
+            place = match self.place(systems) {
+                Ok(next) => next,
+                Err(_) => return Err(std::mem::take(first_error)),
+            };
+        };
+        self.make_in(place, checkout, detail)
+    }
+
+    /// Find or make the repository's clone on the host chosen.
+    fn checkout_on(&self, place: &TicketPlace) -> Result<Checkout, String> {
+        let machine = &place.machine;
+        if self.identity(&self.core()?.0, machine).is_some_and(|now| now != place.identity) {
+            return Err("that name now leads to another machine".to_owned());
+        }
+        let runner = self.runner(machine)?;
+        let origin = self.manager.lock().origin_url(&self.repo.path);
+        let known = self.folders.repo_for(machine, &self.repo.path, origin.as_deref());
+        let (main, cloned) = match known {
+            Some(known) => (known.path.clone(), None),
+            None => {
+                let (main, cloned) = host_worktrees::ensure_checkout(&*runner, origin.as_deref())?;
+                (main, Some(cloned))
+            }
+        };
+        let taken = host_worktrees::taken_names(&*runner, &main)?;
+        Ok(Checkout { main, cloned, taken })
+    }
+
+    /// Make the worktree in a clone, and link the ticket to it.
+    fn make_in(
+        &self,
+        place: TicketPlace,
+        checkout: Checkout,
+        detail: &IssueDetail,
+    ) -> Result<HostTicketWorktree, String> {
+        let TicketPlace { machine, reservation, .. } = place;
+        let Checkout { main, cloned, taken } = checkout;
+        let (client, _) = self.core()?;
+        let runner = self.runner(&machine)?;
+        let prepare_script = self.manager.lock().repo_settings(&self.repo.path).prepare_script;
+        let lowercase = |names: Vec<String>| -> HashSet<String> {
+            names.into_iter().map(|name| name.to_ascii_lowercase()).collect()
+        };
+        let (name, branch) =
+            unique_issue_names(detail, &lowercase(taken.worktrees), &lowercase(taken.branches));
+        let started = host_worktrees::start_worktree(
+            &*runner,
+            &StartHostWorktree {
+                repo: Some(main),
+                origin: None,
+                name,
+                branch: Some(branch),
+                use_existing_branch: false,
+                prepare_script: Some(prepare_script),
+            },
+        )
+        .map_err(|error| format!("{machine}: {error}"))?;
+        let folder = started.created.path;
+        let path = hosts::host_path(&machine, &folder)
+            .ok_or_else(|| format!("{machine} made it at {folder}, which Tempest cannot use"))?;
+        reservation.attach(&path);
+        self.own.borrow_mut().push(path.clone());
+
+        let mut notes = Vec::new();
+        if cloned == Some(Cloned::New) {
+            notes.push(format!("The repository was cloned to {} on {machine}.", started.repo));
+        }
+        notes.extend(started.created.warnings);
+        notes.extend(started.prepare_error);
+        let link = detail.to_linked();
+        if let Err(error) = IssueLinkStore::update(&self.paths, |links| links.set(&path, link)) {
+            notes.push(format!("Could not remember the issue of {path}: {error}"));
+        }
+        let repo = HostRepo {
+            machine: machine.clone(),
+            name: last_part(&started.repo),
+            path: started.repo,
+            local_repo: Some(self.repo.path.clone()),
+            origin: started.origin,
+            managed: cloned == Some(Cloned::New),
+        };
+        Ok(HostTicketWorktree {
+            path,
+            kept: KeptOnHost { repo, listed: started.listed },
+            client: client.clone(),
+            folder,
+            branch: started.created.branch,
+            notes,
+        })
+    }
+
+    /// Take back a worktree whose agent could not be started. Refused when
+    /// the host cannot be asked, or an agent runs there after all: the word
+    /// that it started can be lost with the line.
+    pub fn discard(&self, made: &HostTicketWorktree, control: &Control) -> Result<(), String> {
+        if control.has_live_agent_in_host_worktree(&made.path).map_err(|error| error.message)? {
+            return Err("an agent is running there".to_owned());
+        }
+        let HostTicketWorktree { kept: KeptOnHost { repo, .. }, folder, branch, .. } = made;
+        let runner = self.runner(&repo.machine)?;
+        host_worktrees::remove_worktree(&*runner, &repo.path, folder, true, Some(branch))?;
+        placement::release_worktree(&self.paths, &made.path);
+        self.own.borrow_mut().retain(|own| *own != made.path);
+        let _ = IssueLinkStore::update_if_changed(&self.paths, |links| links.remove(&made.path));
+        Ok(())
+    }
+
+    /// Look for a worktree of the repository made on a host by an earlier run.
+    /// `Ok(None)` when it is no longer there, or another repository's is.
+    pub fn find(&self, path: &str) -> Result<Option<KeptOnHost>, String> {
+        let Some((machine, folder)) = hosts::parse_host_path(path) else {
+            return Ok(None);
+        };
+        let machines = self.core()?.0.machines().map_err(|error| error.to_string())?;
+        let Some(known) = machines.iter().find(|known| known.name == machine) else {
+            return Ok(None);
+        };
+        if !known.is_connected() {
+            return Err(format!("{machine} is out of reach"));
+        }
+        let runner = self.runner(machine)?;
+        let runner = runner.as_ref();
+        // A program cannot be started in a folder that is not there, which
+        // would read as the host not answering.
+        let look = ["/bin/sh", "-c", "[ -d \"$1\" ]", "_", folder];
+        match runner.run(&look, None, host_worktrees::QUICK)?.code {
+            Some(0) => {}
+            Some(1) => return Ok(None),
+            _ => return Err(format!("{machine} could not say whether {folder} is there")),
+        }
+        let there = host_worktrees::probe_repo(runner, folder)?;
+        let origin = self.manager.lock().origin_url(&self.repo.path);
+        let ours = |main: &str, theirs: Option<&str>| {
+            let same_remote = |theirs| {
+                origin.as_deref().is_some_and(|ours| host_worktrees::same_remote(ours, theirs))
+            };
+            match self.folders.repo_at(machine, main).and_then(|kept| kept.local_repo.as_ref()) {
+                Some(local) => *local == self.repo.path,
+                None => theirs.is_some_and(same_remote),
+            }
+        };
+        let Some(probe) = there
+            .filter(|probe| probe.toplevel == folder && ours(&probe.main, probe.origin.as_deref()))
+        else {
+            return Ok(None);
+        };
+        let listed = host_worktrees::list_worktrees(runner, &probe.main)?;
+        let repo = HostRepo {
+            machine: machine.to_owned(),
+            name: last_part(&probe.main),
+            path: probe.main,
+            local_repo: Some(self.repo.path.clone()),
+            origin: probe.origin,
+            managed: false,
+        };
+        Ok(Some(KeptOnHost { repo, listed }))
+    }
+}
+
+fn last_part(path: &str) -> String {
+    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
+}
+
+/// `box is`, or `box and vps are`.
+fn is_or_are(machines: &[String]) -> String {
+    match machines {
+        [one] => format!("{one} is"),
+        _ => format!("{} are", machines.join(" and ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_forgotten_only_while_it_is_for_the_same_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("config"));
+        let issue = |number: u64| LinkedIssue {
+            source: tempest_core::issue::IssueSource::Linear,
+            number,
+            title: "Task".into(),
+            url: format!("https://linear.app/x/issue/TEM-{number}"),
+            repo_slug: None,
+            identifier: Some(format!("TEM-{number}")),
+        };
+        IssueLinkStore::update(&paths, |links| {
+            links.set("ssh://box/gone", issue(1));
+            // Another was made where the second was.
+            links.set("ssh://box/again", issue(3));
+        })
+        .unwrap();
+        let gone = ["gone", "again"].map(|name| (format!("ssh://box/{name}"), issue(1)));
+        forget_links(&paths, &gone);
+        let left = IssueLinkStore::load(&paths);
+        assert_eq!(left.get("ssh://box/gone"), None);
+        assert_eq!(left.get("ssh://box/again"), Some(&issue(3)));
+    }
+}

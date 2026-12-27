@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::host_os::HostOs;
 use crate::process::run_with_timeout;
 use crate::update::{self, CHECKSUMS, REPOSITORY, Version, checksum_for, sha256_file};
 
@@ -82,6 +83,13 @@ impl HostTarget {
             ("macos", "aarch64") => Some(Self::DarwinAarch64),
             ("macos", "x86_64") => Some(Self::DarwinX86_64),
             _ => None,
+        }
+    }
+
+    pub fn os(self) -> HostOs {
+        match self {
+            Self::LinuxX86_64 | Self::LinuxAarch64 => HostOs::Linux,
+            Self::DarwinAarch64 | Self::DarwinX86_64 => HostOs::MacOs,
         }
     }
 
@@ -221,6 +229,14 @@ impl HostHelpersStatus {
             | Self::Missing { target, .. }
             | Self::VersionMismatch { target, .. } => Some(*target),
             Self::Unsupported { .. } => None,
+        }
+    }
+
+    /// What the host runs, whether or not there are helpers for it.
+    pub fn os(&self) -> Option<HostOs> {
+        match self {
+            Self::Unsupported { os, .. } => HostOs::from_uname(os),
+            _ => self.target().map(HostTarget::os),
         }
     }
 
@@ -1067,6 +1083,16 @@ mod tests {
             }
         );
         assert!(parse_probe_output("Linux\nx86_64\nrelative\n\n\n", "0.30.0").is_err());
+
+        // What it runs is known without helpers, and where there are none.
+        let os = |uname: &str| {
+            parse_probe_output(&format!("{uname}\n/home/me\n\n\n"), "0.30.0").unwrap().os()
+        };
+        assert_eq!(os("Linux\nx86_64"), Some(HostOs::Linux));
+        assert_eq!(os("Linux\nriscv64"), Some(HostOs::Linux));
+        assert_eq!(os("Darwin\narm64"), Some(HostOs::MacOs));
+        assert_eq!(os("MINGW64_NT-10.0\nx86_64"), Some(HostOs::Windows));
+        assert_eq!(os("FreeBSD\namd64"), None);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod cloud;
 pub mod computer;
 pub mod format;
+pub mod host_images;
 pub mod host_launch;
 pub mod inbox;
 pub mod manual;

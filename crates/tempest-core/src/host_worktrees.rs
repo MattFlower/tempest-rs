@@ -1122,6 +1122,22 @@ pub struct StartedHostWorktree {
     pub prepare_error: Option<String>,
 }
 
+/// Have a machine clone the repository at `origin` under `~/tempest/repos`,
+/// unless it has already. Returns its main checkout there.
+pub fn ensure_checkout(
+    runner: &dyn HostRunner,
+    origin: Option<&str>,
+) -> Result<(String, Cloned), String> {
+    let origin =
+        origin.ok_or("This repository has no remote for the other machine to clone from")?;
+    let name = clone_name(origin)
+        .ok_or_else(|| format!("{origin} is not an address the other machine could clone from"))?;
+    let dest = clone_dest(&home_dir(runner)?, &name);
+    let cloned = ensure_clone(runner, origin, &dest)?;
+    // As git names it, links resolved.
+    Ok((physical(runner, &dest)?, cloned))
+}
+
 /// Make a worktree on a machine, first cloning the repository there
 /// (under `~/tempest/repos`) if no checkout of it is known, then running
 /// the prepare script in it.
@@ -1132,17 +1148,8 @@ pub fn start_worktree(
     let (repo, cloned) = match &start.repo {
         Some(repo) => (repo.clone(), None),
         None => {
-            let origin = start
-                .origin
-                .as_deref()
-                .ok_or("This repository has no remote for the other machine to clone from")?;
-            let name = clone_name(origin).ok_or_else(|| {
-                format!("{origin} is not an address the other machine could clone from")
-            })?;
-            let dest = clone_dest(&home_dir(runner)?, &name);
-            let cloned = ensure_clone(runner, origin, &dest)?;
-            // As git names it, links resolved.
-            (physical(runner, &dest)?, Some(cloned))
+            let (repo, cloned) = ensure_checkout(runner, start.origin.as_deref())?;
+            (repo, Some(cloned))
         }
     };
     let probe = probe_repo(runner, &repo)?

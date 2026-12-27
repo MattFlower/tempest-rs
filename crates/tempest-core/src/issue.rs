@@ -30,7 +30,7 @@ use serde_json::Value;
 use crate::config::{IssueTracker, Paths, home_dir, to_pretty_json, write_atomic};
 use crate::pr::Tools;
 use crate::vcs::{Output, VcsError};
-pub use images::{DownloadedImages, SavedImages};
+pub use images::{DownloadedImages, ImageFolder, MAKE_FOLDER_SCRIPT, SavedImages};
 
 /// Maximum length of a generated worktree or branch name for an issue.
 const MAX_ISSUE_NAME_LEN: usize = 50;
@@ -257,6 +257,34 @@ impl IssueDetail {
             None => self.worktree_name(),
         }
     }
+}
+
+/// Pick a worktree directory name and local branch name for `detail` that do
+/// not collide with any existing worktree or retained local branch (e.g. when a
+/// ticket is reopened after an archive that kept its Git branch).
+pub fn unique_issue_names(
+    detail: &IssueDetail,
+    existing_worktree_names: &HashSet<String>,
+    existing_local_branches: &HashSet<String>,
+) -> (String, String) {
+    let base_wt = detail.worktree_name();
+    let base_branch = detail.branch_name();
+    let free = |wt: &str, branch: &str| {
+        !existing_worktree_names.contains(&wt.to_ascii_lowercase())
+            && !existing_local_branches.contains(&branch.to_ascii_lowercase())
+    };
+    if free(&base_wt, &base_branch) {
+        return (base_wt, base_branch);
+    }
+    for n in 2..1000 {
+        let wt = format!("{base_wt}-{n}");
+        let branch = format!("{base_branch}-{n}");
+        if free(&wt, &branch) {
+            return (wt, branch);
+        }
+    }
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    (format!("{base_wt}-{suffix}"), format!("{base_branch}-{suffix}"))
 }
 
 /// Whether a branch name from a tracker is one to hand to `git` and `jj`

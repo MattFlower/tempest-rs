@@ -40,7 +40,7 @@ pub use claude::{ClaudeRunner, ProcessClaudeRunner};
 pub use credentials::{Account, Auth, Connection, Credentials, MemoryStore, Saved};
 pub use http::Endpoints;
 pub use provider::{
-    LinearIssueProvider, Providers, from_paths as providers_from_paths, tracker_of,
+    LinearIssueProvider, Providers, finish_issue, from_paths as providers_from_paths, tracker_of,
 };
 pub use ptrack::{READ_PERMISSION, WRITE_PERMISSION, mcp_url};
 use tempest_core::config::IssueTracker;

@@ -24,6 +24,7 @@ pub mod find_in_files;
 pub mod formatters;
 pub mod fuzzy;
 pub mod host_helpers;
+pub mod host_os;
 pub mod host_worktrees;
 pub mod hosts;
 pub mod html_preview;

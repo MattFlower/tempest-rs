@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tempest_core::config::{IssueTracker, Paths, PerTracker, RepoSettings};
 use tempest_core::issue::{
-    IssueComment, IssueDetail, IssueProvider, IssueRef, IssueSource, IssueSummary,
+    IssueComment, IssueDetail, IssueProvider, IssueRef, IssueSource, IssueSummary, LinkedIssue,
 };
 
 use crate::api::{self, IssueQuery, LinearClient};
@@ -32,6 +32,43 @@ pub fn tracker_of(providers: &Providers, settings: &RepoSettings) -> IssueTracke
             providers.ptrack.client.auth().connection().ok().as_ref(),
         )
     })
+}
+
+/// Move the issue of a worktree that was deleted to its tracker's Done, if
+/// `settings` say so: in the tracker it came from, whichever the repository
+/// uses now. Returns what went wrong, and the issue once it was moved.
+pub fn finish_issue(
+    trackers: &Providers,
+    settings: &RepoSettings,
+    linked: Option<LinkedIssue>,
+    worktree_name: &str,
+) -> (Option<String>, Option<LinkedIssue>) {
+    let Some(linked) = linked else {
+        return (None, None);
+    };
+    let (Some(tracker), Some(identifier)) = (linked.source.tracker(), linked.identifier.as_deref())
+    else {
+        return (None, None);
+    };
+    let config = settings.tracker_config(tracker).cloned().unwrap_or_default();
+    if !config.should_move_to_done() {
+        return (None, None);
+    }
+    let target = config.effective_done_status();
+    let done = trackers[tracker].client().update_issue_state_to_done(
+        identifier,
+        linked.workspace().as_deref(),
+        target,
+    );
+    match done {
+        Ok(done) => (done.cleanup_warning, Some(linked)),
+        Err(error) => {
+            let warning = format!(
+                "Archived {worktree_name}, but could not move {tracker} issue {identifier} to \"{target}\": {error}"
+            );
+            (Some(warning), None)
+        }
+    }
 }
 
 /// The tracker of a repository that has not chosen one, by how each is

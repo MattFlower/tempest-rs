@@ -1451,7 +1451,14 @@ impl HostFolders {
             }
             !ours
         });
+        self.forget_seen();
         gone
+    }
+
+    /// Forget when worktrees that are no longer kept were seen.
+    fn forget_seen(&mut self) {
+        let kept: HashSet<String> = self.folders.iter().map(HostFolder::worktree_path).collect();
+        self.seen.retain(|path, _| kept.contains(path));
     }
 
     /// Forget the link to a repository here, when that repository is
@@ -1469,6 +1476,7 @@ impl HostFolders {
 
     pub fn remove(&mut self, worktree_path: &str) {
         self.folders.retain(|folder| folder.worktree_path() != worktree_path);
+        self.forget_seen();
     }
 
     /// Forget a machine's folders and per-host settings when the machine itself
@@ -1478,6 +1486,7 @@ impl HostFolders {
         self.folders.retain(|folder| folder.machine != machine);
         self.repos.retain(|repo| repo.machine != machine);
         self.host_settings.remove(machine);
+        self.forget_seen();
     }
 
     pub fn of<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a HostFolder> {
@@ -3480,6 +3489,16 @@ mod tests {
         let mut read: HostFolders = serde_json::from_str(&json).unwrap();
         let (gone, _) = read.sync_worktrees("box", "/r", &listing(0..1, &["/r"]));
         assert_eq!(gone, ["ssh://box/task"]);
+
+        // When a worktree was seen is forgotten with it, however it leaves.
+        assert_eq!(kept.seen.len(), 2);
+        let mut without_task = kept.clone();
+        without_task.remove("ssh://box/task");
+        assert_eq!(without_task.seen.keys().collect::<Vec<_>>(), ["ssh://box/r"]);
+        let mut without_repo = kept.clone();
+        without_repo.remove_repo("box", "/r");
+        kept.remove_machine("box");
+        assert!(without_repo.seen.is_empty() && kept.seen.is_empty());
     }
 
     #[test]

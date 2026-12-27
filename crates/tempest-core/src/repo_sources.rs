@@ -300,9 +300,10 @@ fn without_credentials(text: &str, address: &str) -> String {
     let authority = rest.split('/').next().unwrap_or_default();
     let mut text = text.to_owned();
     // Each by itself: a `#` part is not sent, so what went wrong can be told
-    // with the query and without it.
+    // with the query and without it. The `#` part goes first, since it can
+    // have the query's text in it, and never the other way round.
     let (query, fragment) = extra.split_at(extra.find('#').unwrap_or(extra.len()));
-    for part in [query, fragment] {
+    for part in [fragment, query] {
         if part.len() > 1 {
             text = text.replace(part, "");
         }
@@ -721,7 +722,15 @@ mod tests {
     #[test]
     fn a_token_is_left_out_however_much_of_the_address_is_told() {
         let place = "https://example.org/app.git";
-        for extra in ["?token=s3cret", "?token=s3cret#part", "#s3cret", "#s3cret?part", "?", "#"] {
+        for extra in [
+            "?token=s3cret",
+            "?token=s3cret#part",
+            "?view#token=s3cret?view",
+            "#s3cret",
+            "#s3cret?part",
+            "?",
+            "#",
+        ] {
             let address = format!("https://alice:hunter2@example.org/app.git{extra}");
             let query = extra.split('#').next().unwrap();
             for told in [extra, query, ""] {

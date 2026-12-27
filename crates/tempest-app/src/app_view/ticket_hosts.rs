@@ -36,6 +36,14 @@ pub(super) fn runs_here(systems: &[HostOs]) -> bool {
     systems.is_empty() || HostOs::local().is_some_and(|os| systems.contains(&os))
 }
 
+/// Whether a folder is there: 0 if so, 1 if not, and 2 when that cannot be
+/// told, as when a folder above it may not be looked into.
+const IS_THERE_SCRIPT: &str = "\
+[ -d \"$1\" ] && exit 0
+said=$(LC_ALL=C ls -d -- \"$1\" 2>&1) && exit 1
+case $said in *': No such file or directory' | *': Not a directory') exit 1 ;; esac
+exit 2";
+
 /// Whether a worktree's path is on a host.
 pub(super) fn is_on_host(worktree_path: &str) -> bool {
     hosts::is_host_path(worktree_path)
@@ -487,7 +495,7 @@ impl TicketHosts {
         let runner = runner.as_ref();
         // A program cannot be started in a folder that is not there, which
         // would read as the host not answering.
-        let look = ["/bin/sh", "-c", "[ -d \"$1\" ]", "_", folder];
+        let look = ["/bin/sh", "-c", IS_THERE_SCRIPT, "_", folder];
         match runner.run(&look, None, host_worktrees::QUICK)?.code {
             Some(0) => {}
             Some(1) => return Ok(Found::Gone),

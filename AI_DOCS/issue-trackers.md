@@ -75,6 +75,10 @@ only: a worktree someone asks for is made where they asked.
   the worktree was made (`hostRemote`, a fingerprint: an address can hold a
   token). It is kept while the host, or its git, cannot say, and
   the user is told when it is given up, unless the folder is simply gone.
+- **The record of a launch on a host outlives the launch** (`started`): it goes
+  once the worktree and its clone are in the saved `hosts.json`
+  (`AppCore::keep_on_host`). A Tempest that ended before then lists them from the
+  record, and starts no second agent.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

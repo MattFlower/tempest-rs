@@ -152,6 +152,15 @@ fn is_over_ssh(scheme: &str) -> bool {
     ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh))
 }
 
+/// The runs of 8 or more letters and digits in `text` that have both.
+fn mixed_runs(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|run| {
+        run.len() >= 8
+            && run.contains(|c: char| c.is_ascii_digit())
+            && run.contains(|c: char| c.is_ascii_alphabetic())
+    })
+}
+
 /// The parts of an address's path that look like a token: 16 characters or
 /// more, with letters and digits mixed. This is a guess, as nothing tells a
 /// token from a name. The last part is the repository's name whatever it looks
@@ -162,16 +171,7 @@ fn token_parts(url: &str) -> Vec<&str> {
     };
     let mut parts: Vec<&str> = rest.trim_end_matches('/').split('/').skip(1).collect();
     parts.pop();
-    parts.retain(|part| {
-        let decoded = percent_decode(part);
-        let mut runs = decoded.split(|c: char| !c.is_ascii_alphanumeric());
-        part.len() >= 16
-            && runs.any(|run| {
-                run.len() >= 8
-                    && run.contains(|c: char| c.is_ascii_digit())
-                    && run.contains(|c: char| c.is_ascii_alphabetic())
-            })
-    });
+    parts.retain(|part| part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some());
     parts
 }
 
@@ -182,24 +182,29 @@ pub fn may_hold_token(url: &str) -> bool {
 }
 
 /// `said` with `…` for what looks like a token in the path of `url`, whichever
-/// of its characters are written as `%XX` there. The longest is looked for
-/// first: one can be the start of another.
+/// of its characters are written as `%XX` there. Of `token=…` a server can name
+/// the value alone, so that is looked for too. The longest comes first: one can
+/// be the start of another.
 fn without_tokens_of(url: &str, said: &str) -> String {
-    let mut tokens: Vec<(&str, String)> =
-        token_parts(url).into_iter().map(|token| (token, percent_decode(token))).collect();
-    if tokens.is_empty() {
-        return said.to_owned();
-    }
-    tokens.sort_by_key(|(_, read)| std::cmp::Reverse(read.len()));
     let either_way = |c: char| {
         let plain = c.to_string();
         let escaped: String = plain.bytes().map(|byte| format!("%{byte:02x}")).collect();
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
-    let ways = tokens.iter().map(|(token, read)| {
-        format!("{}|{}", read.chars().map(either_way).collect::<String>(), regex::escape(token))
-    });
-    match Regex::new(&ways.collect::<Vec<_>>().join("|")) {
+    let way = |text: &str| (text.len(), text.chars().map(either_way).collect::<String>());
+    let mut ways = Vec::new();
+    for token in token_parts(url) {
+        let read = percent_decode(token);
+        let values = read.split('=').filter(|value| mixed_runs(value).next().is_some());
+        ways.extend(values.chain(mixed_runs(&read)).chain([read.as_str()]).map(way));
+        ways.push((read.len(), regex::escape(token)));
+    }
+    if ways.is_empty() {
+        return said.to_owned();
+    }
+    ways.sort_by_key(|(length, _)| std::cmp::Reverse(*length));
+    let ways: Vec<String> = ways.into_iter().map(|(_, way)| way).collect();
+    match Regex::new(&ways.join("|")) {
         Ok(any) => any.replace_all(said, "…").into_owned(),
         Err(_) => "…".to_owned(),
     }
@@ -639,9 +644,14 @@ pub fn clone_dest(home: &str, name: &str) -> String {
     join_remote_path(&join_remote_path(home, "tempest/repos"), name)
 }
 
-/// The directory name for a clone of `url`: the last part of its path.
+/// The directory name for a clone of `url`: the last part of its path. None for
+/// one that asks for something (`?…`), which can hold a token: it is not cloned.
 pub fn clone_name(url: &str) -> Option<String> {
     let normalized = normalize_remote_url(url)?;
+    let is_web = url.split_once("://").is_some_and(|(scheme, _)| !is_over_ssh(scheme));
+    if is_web && normalized.contains('?') {
+        return None;
+    }
     let name = normalized.rsplit('/').next()?.to_owned();
     is_valid_worktree_name(&name.replace('.', "-")).then_some(name)
 }
@@ -1943,6 +1953,21 @@ mod tests {
         // One that asks for something is never cloned, only named in an error.
         let asks = "https://forge.test/app.git?token=s3cret";
         assert_eq!(clone_name(asks), None);
+        for asks in ["token=s3cret/route", "token=s3cret&next=/app.git", "ref=refs/heads/main"] {
+            assert_eq!(clone_name(&format!("https://forge.test/team/app.git?{asks}")), None);
+        }
+        assert_eq!(clone_name("https://me:p?w@forge.test/app.git").as_deref(), Some("app"));
+        assert_eq!(clone_name("ssh://git@forge.test/what?/app.git").as_deref(), Some("app"));
+        // Of a part with a token in it, the token alone is hidden too.
+        for (part, said, shown) in [
+            ("token=a1b2c3d4e5f6a7b8", "bad token 'a1b2c3d4e5f6a7b8'", "bad token '…'"),
+            ("token%3Dabcdefgh-a1b2c3d4", "no abcdefgh-a1b2c3d4", "no …"),
+            ("glpat-a1b2c3d4e5f6a7b8", "no a1b2c3d4%65%35f6a7b8", "no …"),
+            ("token=a1b2c3d4e5f6a7b8", "no /token=a1b2c3d4e5f6a7b8/app", "no /…/app"),
+        ] {
+            let url = format!("https://forge.test/{part}/app.git");
+            assert_eq!(without_tokens_of(&url, said), shown);
+        }
         assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
         // Nothing hidden brings out what is beside it.
         for (url, shown) in [

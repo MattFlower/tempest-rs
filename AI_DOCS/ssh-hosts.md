@@ -129,7 +129,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     leads, so a host cannot clone without it. `may_hold_token` guesses from how
     the parts of the path look; then New Worktree asks before it sends the
     address, and a ticket, with nobody to ask, does not go to a host that would
-    have to clone (`TicketHosts::clone_on`).
+    have to clone (`TicketHosts::clone_on`). An address with a query is not
+    cloned at all (`clone_name`).
   - *The host's* are in its Git's settings. `hosts.json` has no address:
     `HostRepo::origin` is a `RemoteId`, a digest of the normalized one, equal
     for two addresses exactly when `same_remote` is true of them. It is saved as

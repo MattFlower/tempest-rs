@@ -370,7 +370,6 @@ mod tests {
 
     use super::*;
     use crate::app_view::dialogs::{Dialog, DialogState, NewWorktreeMode, in_another_tab};
-    use crate::app_view::linear_auto::AutoPickupOverview;
     use crate::app_view::test_support::{app_on_repo, app_on_repo_in_root, eventually};
     use crate::app_view::{SourceRepo, Worktree};
 
@@ -878,48 +877,6 @@ mod tests {
             })
         });
         assert_eq!(ptrack.issue_state("TEM-9").as_deref(), Some("In Progress"));
-    }
-
-    #[gpui_kit::test]
-    fn title_bar_shows_how_pickup_is_doing_in_all_repositories(cx: &mut TestAppContext) {
-        let (_scratch, view, cx) = app_on_repo(cx);
-        let core = view.read_with(cx, |app, _| app.core.clone());
-        let path = core.read_with(cx, |core, _| core.repos[0].path.clone());
-        let name = core.read_with(cx, |core, _| core.repos[0].name.clone());
-        let seen = |cx: &mut VisualTestContext| {
-            core.read_with(cx, |core, _| {
-                (core.auto_pickup_overview(), core.auto_pickup_settings_tracker())
-            })
-        };
-        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Linear));
-
-        // Chosen, but not on: it is still that tracker's page to look at.
-        let settings = |on: bool| RepoSettings {
-            issue_tracker: Some(IssueTracker::Ptrack),
-            ptrack: Some(LinearRepoConfig { auto_pickup: Some(on), ..Default::default() }),
-            ..Default::default()
-        };
-        core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(false)));
-        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Ptrack));
-        core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(true)));
-        assert_eq!(seen(cx), (AutoPickupOverview::On, IssueTracker::Ptrack));
-
-        core.update(cx, |core, _| {
-            core.linear_auto.status.entry(path.clone()).or_default().last_error =
-                Some("Not connected.".into());
-        });
-        let failing = AutoPickupOverview::Failing {
-            tracker: IssueTracker::Ptrack,
-            repo: name,
-            error: "Not connected.".into(),
-        };
-        assert_eq!(seen(cx), (failing, IssueTracker::Ptrack));
-
-        // An error from before a pause says nothing about now.
-        core.update(cx, |core, cx| core.set_auto_pickup_paused(IssueTracker::Ptrack, true, cx));
-        assert_eq!(seen(cx), (AutoPickupOverview::Paused, IssueTracker::Ptrack));
-        view.update(cx, |app, cx| app.set_auto_pickup_enabled(false, cx));
-        assert_eq!(seen(cx), (AutoPickupOverview::Disabled, IssueTracker::Ptrack));
     }
 
     #[gpui_kit::test]

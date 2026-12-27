@@ -162,24 +162,6 @@ pub(super) enum LinearAutoToggleState {
     Enabled { globally_paused: bool, has_error: bool },
 }
 
-/// Automatic ticket pickup in all repositories together.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum AutoPickupOverview {
-    /// Switched off for every repository.
-    Disabled,
-    /// No repository has it on.
-    Unused,
-    /// Paused in Settings for every tracker that tickets are taken from.
-    Paused,
-    /// On, but the last check of a repository failed.
-    Failing {
-        tracker: IssueTracker,
-        repo: String,
-        error: String,
-    },
-    On,
-}
-
 impl Default for LinearAutoState {
     fn default() -> Self {
         Self {
@@ -669,51 +651,11 @@ impl AppCore {
 
     /// The repositories with automatic pickup on, and the tracker each takes
     /// its tickets from.
-    fn auto_pickup_repos(&self) -> impl Iterator<Item = (&SourceRepo, IssueTracker)> {
+    pub(super) fn auto_pickup_repos(&self) -> impl Iterator<Item = (&SourceRepo, IssueTracker)> {
         self.repos.iter().filter_map(|repo| {
             let (tracker, _) = self.repo_settings.get(&repo.path)?.auto_pickup()?;
             Some((repo, tracker))
         })
-    }
-
-    /// Automatic pickup in all repositories together, for the title bar.
-    pub(super) fn auto_pickup_overview(&self) -> AutoPickupOverview {
-        if self.auto_pickup_disabled() {
-            return AutoPickupOverview::Disabled;
-        }
-        if self.auto_pickup_repos().next().is_none() {
-            return AutoPickupOverview::Unused;
-        }
-        let mut checked = self
-            .auto_pickup_repos()
-            .filter(|(_, tracker)| !self.auto_pickup_paused(*tracker))
-            .peekable();
-        if checked.peek().is_none() {
-            return AutoPickupOverview::Paused;
-        }
-        checked
-            .find_map(|(repo, tracker)| {
-                let error = self.linear_auto.status.get(&repo.path)?.last_error.clone()?;
-                Some(AutoPickupOverview::Failing { tracker, repo: repo.name.clone(), error })
-            })
-            .unwrap_or(AutoPickupOverview::On)
-    }
-
-    /// The tracker whose page in Settings has what the title bar shows: the
-    /// one that fails, or else ptrack if no repository uses Linear.
-    pub(super) fn auto_pickup_settings_tracker(&self) -> IssueTracker {
-        if let AutoPickupOverview::Failing { tracker, .. } = self.auto_pickup_overview() {
-            return tracker;
-        }
-        let mut used: Vec<_> = self.auto_pickup_repos().map(|(_, tracker)| tracker).collect();
-        if used.is_empty() {
-            used = self.repo_settings.values().filter_map(|s| s.issue_tracker).collect();
-        }
-        if !used.is_empty() && !used.contains(&IssueTracker::Linear) {
-            IssueTracker::Ptrack
-        } else {
-            IssueTracker::Linear
-        }
     }
 
     /// Sidebar toggle state for `repo_path`'s automatic ticket pickup.
@@ -903,6 +845,13 @@ impl AppCore {
         Some((tracker, config.clone()))
     }
 
+    /// Whether the agent of a ticket already claimed may be left to start in a
+    /// repository, by an earlier run or because it could not be started.
+    fn may_have_pending_launches(&self, repo_path: &str) -> bool {
+        !self.linear_auto.recovered_on_startup.contains(repo_path)
+            || self.linear_auto.has_pending_launches.contains(repo_path)
+    }
+
     /// Poll every enabled repository that is due.
     pub(super) fn poll_linear_auto(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
@@ -924,7 +873,15 @@ impl AppCore {
                 self.linear_auto.status.remove(&repo.path);
                 continue;
             };
-            if self.auto_pickup_paused(tracker) {
+            if self.linear_auto.paused[tracker] {
+                continue;
+            }
+            // Switched off, which can be since before Tempest started, only the
+            // agents of tickets claimed until then are still seen to.
+            if self.auto_pickup_disabled()
+                && (!self.may_have_pending_launches(&repo.path)
+                    || (self.live && self.host.is_none()))
+            {
                 continue;
             }
             // Leave `due_now` intact while a batch is already running so
@@ -1039,8 +996,7 @@ impl AppCore {
             status.max_concurrent = max_concurrent;
         }
 
-        let needs_pending_check = !self.linear_auto.recovered_on_startup.contains(&repo.path)
-            || self.linear_auto.has_pending_launches.contains(&repo.path);
+        let needs_pending_check = self.may_have_pending_launches(&repo.path);
 
         if let Err(err) = linear_cfg.validate() {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
@@ -1083,7 +1039,11 @@ impl AppCore {
         let reserved_by_others: usize = self.linear_auto.in_flight_slots.values().sum();
         let global_room =
             global_cap.saturating_sub(active_agents.saturating_add(reserved_by_others));
-        let repo_room = max_concurrent.saturating_sub(active_links.len());
+        let repo_room = if self.auto_pickup_disabled() {
+            0
+        } else {
+            max_concurrent.saturating_sub(active_links.len())
+        };
         let slots = repo_room.min(global_room);
         // The global limit on active agents, not this repository's own cap,
         // is what keeps pickup from starting another agent.
@@ -3135,6 +3095,61 @@ mod tests {
                 repo2.name
             ))
         );
+    }
+
+    /// Switched off before a restart, pickup still starts the agent of a ticket
+    /// that had been claimed, and takes no other.
+    #[gpui_kit::test]
+    fn a_claimed_ticket_gets_its_agent_though_pickup_was_switched_off(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-2", "Not claimed", "Leave it", "me/tem-2"));
+        connect_fake_linear(&fake, &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        core.update(cx, |core, cx| {
+            let settings = core.repo_settings.entry(repo.path.clone()).or_default();
+            settings.linear = Some(LinearRepoConfig {
+                auto_pickup: Some(true),
+                max_concurrent: Some(3),
+                ..Default::default()
+            });
+            super::update_pending_launches(&core.paths, |map| {
+                map.insert(
+                    scratch.worktree.clone(),
+                    super::PendingLinearLaunch {
+                        tracker: IssueTracker::Linear,
+                        repo_id: repo.id.clone(),
+                        repo_path: repo.path.clone(),
+                        worktree_path: scratch.worktree.clone(),
+                        issue_label: "TEM-1".into(),
+                        issue_title: "Claimed".into(),
+                        agent_kind: tempest_core::types::AgentKind::Claude,
+                        prompt: "WORK_ON_TEM_1".into(),
+                        host_remote: None,
+                        unstarted: None,
+                    },
+                );
+            });
+            core.config.auto_pickup_disabled = Some(true);
+            core.sync_auto_pickup_pauses(cx);
+            core.poll_linear_auto(cx);
+        });
+        eventually(cx, "the claimed ticket's agent is started", |cx| {
+            core.read_with(cx, |core, _| {
+                core.linear_auto.in_flight_repos.is_empty()
+                    && super::load_pending_launches(&core.paths).is_empty()
+                    && core.first_prompts.values().any(|prompt| prompt.contains("WORK_ON_TEM_1"))
+            })
+        });
+        assert_eq!(fake.issue_state("TEM-2").as_deref(), Some("Todo"));
+
+        // With nothing left over, the repository is not looked at any more.
+        core.update(cx, |core, cx| {
+            core.linear_auto.last_poll.clear();
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty());
+        });
     }
 
     #[gpui_kit::test]

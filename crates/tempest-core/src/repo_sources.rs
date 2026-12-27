@@ -102,11 +102,7 @@ impl CloneRequest {
             Source::Existing(address) if address.trim().is_empty() => {
                 Err("Give the repository's name or address".to_owned())
             }
-            // Without what follows a `?` or `#`, which can be a token.
-            Source::Existing(address) if address.contains("://") => {
-                Ok(repo_name_from_url(address.split(['?', '#']).next().unwrap_or_default()))
-            }
-            Source::Existing(address) => Ok(repo_name_from_url(address)),
+            Source::Existing(address) => Ok(folder_name(address)),
             Source::New { name, .. } => new_repo_folder(name),
         }
     }
@@ -148,6 +144,22 @@ impl CloneRequest {
 }
 
 // --- Cloning ---
+
+/// What the folder of a clone of `address` is called. A folder's name is seen
+/// and kept, so a web address gives it nothing that can be a secret: not its
+/// user and password, nor what follows a `?` or `#`.
+fn folder_name(address: &str) -> String {
+    let web = address.trim().split_once("://").filter(|(scheme, _)| {
+        ["http", "https"].iter().any(|known| scheme.eq_ignore_ascii_case(known))
+    });
+    let Some((_, rest)) = web else {
+        return repo_name_from_url(address);
+    };
+    let place = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = place.split_once('/').unwrap_or((place, ""));
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    repo_name_from_url(&format!("{host}/{path}"))
+}
 
 /// The folder a clone is to be put in, which is not there yet: what the user
 /// typed, or `~/tempest/repos/<name>` when that is nothing. A folder that is
@@ -695,10 +707,21 @@ mod tests {
 
     #[test]
     fn a_clone_that_was_not_added_is_said_to_be_there_without_a_password() {
-        let named = |address: &str| existing(address, Path::new("")).folder().unwrap();
-        assert_eq!(named("https://example.org/app.git?token=s3cret"), "app");
-        assert_eq!(named("https://example.org/app#s3cret"), "app");
-        assert_eq!(named("/src/c#"), "c#");
+        for (address, name) in [
+            ("https://example.org/app.git?token=s3cret", "app"),
+            ("https://example.org/app#s3cret", "app"),
+            ("HTTPS://alice:hunter2@example.org/me/app.git/", "app"),
+            ("https://alice:hunter2@example.org/?ref=refs/heads/main", "example.org"),
+            ("https://alice:hunter2@example.org", "example.org"),
+            // A path is all name, whatever is in it.
+            ("/src/c#", "c#"),
+            ("/tmp/cache://repos/app#v2.git", "app#v2"),
+            ("file:///src/app#v2.git", "app#v2"),
+            ("git@example.org:me/app.git", "app"),
+            ("me/app", "app"),
+        ] {
+            assert_eq!(existing(address, Path::new("")).folder().unwrap(), name, "{address}");
+        }
 
         let created = Some("https://alice:hunter2@git.example.com/me/new".to_owned());
         let made = Cloned { path: "/repos/new".into(), created: created.clone() };

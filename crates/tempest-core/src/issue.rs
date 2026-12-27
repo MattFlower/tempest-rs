@@ -261,17 +261,32 @@ impl IssueDetail {
 
 /// Pick a worktree directory name and local branch name for `detail` that do
 /// not collide with any existing worktree or retained local branch (e.g. when a
-/// ticket is reopened after an archive that kept its Git branch).
+/// ticket is reopened after an archive that kept its Git branch). The existing
+/// names are given in lowercase.
+///
+/// Git keeps a branch as a file and the part before a `/` as a folder, so it
+/// refuses `me/tem-9` beside a branch `me`, and `me` beside `me/tem-9`.
 pub fn unique_issue_names(
     detail: &IssueDetail,
     existing_worktree_names: &HashSet<String>,
     existing_local_branches: &HashSet<String>,
 ) -> (String, String) {
     let base_wt = detail.worktree_name();
-    let base_branch = detail.branch_name();
+    let mut base_branch = detail.branch_name();
+    // A number at the end does not get a name out from under another branch.
+    // The worktree's name has no `/`, so it is never under one.
+    let lower = base_branch.to_ascii_lowercase();
+    if lower.match_indices('/').any(|(at, _)| existing_local_branches.contains(&lower[..at])) {
+        base_branch.clone_from(&base_wt);
+    }
     let free = |wt: &str, branch: &str| {
+        let branch = branch.to_ascii_lowercase();
         !existing_worktree_names.contains(&wt.to_ascii_lowercase())
-            && !existing_local_branches.contains(&branch.to_ascii_lowercase())
+            && !existing_local_branches.iter().any(|existing| {
+                existing
+                    .strip_prefix(&branch)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
     };
     if free(&base_wt, &base_branch) {
         return (base_wt, base_branch);
@@ -289,16 +304,18 @@ pub fn unique_issue_names(
 
 /// Whether a branch name from a tracker is one to hand to `git` and `jj`
 /// as is: ASCII letters, digits, `.`, `_`, `-` and `/`, in segments that do not
-/// start with `.` or `-`, with no `..` and no `.lock` ending.
+/// start with `.` or `-` or end in `.lock`, with no `..`, and not `HEAD` (in
+/// any case: on a Mac's disk a branch `head` makes `HEAD` ambiguous).
 fn is_safe_branch_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
         && !name.contains("..")
-        && !name.ends_with(".lock")
         && !name.ends_with('.')
+        && !name.eq_ignore_ascii_case("HEAD")
         && name.split('/').all(|segment| {
             !segment.is_empty()
                 && !segment.starts_with(['.', '-'])
+                && !segment.ends_with(".lock")
                 && segment
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -1526,6 +1543,58 @@ mod tests {
         assert!(!long.ends_with('-'));
         assert!(crate::worktree::is_valid_worktree_name(&long));
         assert!(crate::worktree::is_valid_worktree_name(&issue_worktree_name(7, "???")));
+    }
+
+    #[test]
+    fn issue_names_keep_clear_of_worktrees_and_branches_git_would_refuse_beside() {
+        let names = |suggested: &str, worktrees: &[&str], branches: &[&str]| {
+            let detail = IssueDetail {
+                source: IssueSource::Linear,
+                repo_slug: String::new(),
+                number: 9,
+                title: "Fix it".into(),
+                body: String::new(),
+                url: String::new(),
+                state: String::new(),
+                author: String::new(),
+                labels: Vec::new(),
+                identifier: Some("TEM-9".into()),
+                branch_name: Some(suggested.into()),
+                comments: Vec::new(),
+                comments_truncated: false,
+            };
+            let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            let (worktree, branch) = unique_issue_names(&detail, &set(worktrees), &set(branches));
+            format!("{worktree} {branch}")
+        };
+        let as_suggested = "tem-9-fix-it me/tem-9";
+        assert_eq!(names("me/tem-9", &[], &[]), as_suggested);
+        // Sharing a folder, or the start of a word, is no clash.
+        assert_eq!(
+            names("me/tem-9", &["me"], &["me/tem-90", "me/tem", "m", "tem-9"]),
+            as_suggested
+        );
+
+        // Taken: the next number.
+        let second = "tem-9-fix-it-2 me/tem-9-2";
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9"]), second);
+        assert_eq!(names("Me/TEM-9", &[], &["me/tem-9"]), "tem-9-fix-it-2 Me/TEM-9-2");
+        assert_eq!(names("me/tem-9", &["tem-9-fix-it"], &[]), second);
+        // Other branches are under the name: a number gets it clear of them.
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9/old"]), second);
+        assert_eq!(
+            names("me/tem-9", &[], &["me/tem-9/old", "me/tem-9-2/a/b"]),
+            "tem-9-fix-it-3 me/tem-9-3"
+        );
+
+        // The name is under another branch, where a number would not help.
+        let own = "tem-9-fix-it tem-9-fix-it";
+        assert_eq!(names("me/tem-9", &[], &["me"]), own);
+        assert_eq!(names("Me/team/tem-9", &[], &["me/team"]), own);
+        assert_eq!(
+            names("me/tem-9", &[], &["me", "tem-9-fix-it/old"]),
+            "tem-9-fix-it-2 tem-9-fix-it-2"
+        );
     }
 
     #[test]

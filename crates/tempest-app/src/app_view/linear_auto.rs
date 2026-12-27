@@ -1434,10 +1434,9 @@ impl AppCore {
                                         .map(|wt| wt.name.to_ascii_lowercase())
                                         .collect();
                                     let existing_local_branches: HashSet<String> = mgr
-                                        .branch_options(&repo.id)
+                                        .local_branches(&repo.id)
                                         .into_iter()
-                                        .filter(|b| b.local)
-                                        .map(|b| b.name.to_ascii_lowercase())
+                                        .map(|name| name.to_ascii_lowercase())
                                         .collect();
                                     let (wt_name, branch_name) = unique_issue_names(
                                         &detail,
@@ -2023,6 +2022,61 @@ mod tests {
             let status = app.core.read(cx).linear_auto.status.get(&repo.path).cloned().unwrap();
             assert_eq!(status.waiting, None);
         });
+    }
+
+    #[gpui_kit::test]
+    fn pickup_avoids_branch_names_git_refuses_beside_the_ones_there(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-1", "Under a branch", "", "me/tem-1"));
+        fake.add_issue(issue_json("TEM-2", "Over a branch", "", "you/tem-2"));
+        fake.add_issue(issue_json("TEM-3", "Lock file", "", "topic.lock/fix"));
+        connect_fake_linear(&fake, &view, cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo.path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        // Checked out in a worktree of the same name, as Tempest makes them.
+        git(&["worktree", "add", "-q", "-b", "me", "../me"]);
+        git(&["branch", "you/tem-2/old"]);
+
+        let worktree_root = scratch.config.join("worktrees").to_string_lossy().into_owned();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                let mut manager = core.manager.as_ref().unwrap().lock();
+                let mut config = manager.config().clone();
+                config.worktree_root.clone_from(&worktree_root);
+                manager.save_config(config).unwrap();
+                drop(manager);
+                core.config.worktree_root = worktree_root;
+                let settings = core.repo_settings.entry(repo.path.clone()).or_default();
+                settings.linear = Some(LinearRepoConfig {
+                    auto_pickup: Some(true),
+                    max_concurrent: Some(3),
+                    ..Default::default()
+                });
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+        eventually(cx, "all three tickets picked up", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let status = core.linear_auto.status.get(&repo.path);
+                assert_eq!(status.and_then(|status| status.last_error.clone()), None);
+                !core.linear_auto.in_flight_repos.contains(&repo.path)
+                    && core.active_ticket_identifiers(&repo.id).len() == 3
+            })
+        });
+        let branches = git(&["branch", "--format=%(refname:short)"]);
+        for branch in ["tem-1-under-a-branch", "you/tem-2-2", "tem-3-lock-file"] {
+            assert!(branches.lines().any(|line| line == branch), "{branch} in {branches}");
+        }
     }
 
     #[gpui_kit::test]
@@ -3682,6 +3736,14 @@ mod tests {
         fake.add_issue(issue);
     }
 
+    /// A ticket as the tracker's client hands it over.
+    fn ticket(id: &str, branch: &str) -> tempest_core::issue::IssueDetail {
+        let mut issue = issue_json(id, "Task", "Fix it", branch);
+        issue["labels"] = json!({ "nodes": [], "pageInfo": { "hasNextPage": false } });
+        let issue = serde_json::from_value(issue).unwrap();
+        tempest_linear::provider::detail(Default::default(), &issue)
+    }
+
     /// Let the repository pick up tickets, and wait for a poll to end.
     fn poll(
         view: &gpui_kit::Entity<AppView>,
@@ -3868,16 +3930,14 @@ mod tests {
         });
         let why = hosts.place(&[HostOs::Windows]).err().expect("no such host");
         assert!(why.contains("no connected Windows host"), "{why}");
-        let issue = |id: &str| {
-            let issue = serde_json::from_value(issue_json(id, "Task", "Fix it", "me/task"));
-            tempest_linear::provider::detail(Default::default(), &issue.unwrap())
-        };
         let make = |id: &str| {
             let place = hosts.place(&[HostOs::Windows, HostOs::Linux]);
             let place = place.unwrap_or_else(|why| panic!("{why}"));
             assert!(place.suits(&[]) && place.suits(&[HostOs::Linux]));
             assert!(!place.suits(&[HostOs::Windows]));
-            hosts.make(place, &[HostOs::Linux], &issue(id)).unwrap_or_else(|why| panic!("{why}"))
+            hosts
+                .make(place, &[HostOs::Linux], &ticket(id, "me/task"))
+                .unwrap_or_else(|why| panic!("{why}"))
         };
         let folder_of = |path: &str| path.strip_prefix("ssh://box").unwrap().to_owned();
 
@@ -3992,22 +4052,23 @@ mod tests {
         std::fs::write(format!("{blocked}/file"), "").unwrap();
         let this_poll = hosts(cx);
         let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
-        let issue = serde_json::from_value(issue_json("TEM-1", "Task", "Fix it", "me/task"));
-        let issue = tempest_linear::provider::detail(Default::default(), &issue.unwrap());
+        let issue = ticket("TEM-1", "me/task");
         let why = this_poll.make(place, &linux, &issue).err().expect("no worktree");
         assert!(why.starts_with("box: ") && why.contains("already there"), "{why}");
         assert!(refusal(&this_poll).contains("no connected Linux host"));
         // The next poll asks again, and the room was let go.
         assert!(hosts(cx).place(&linux).is_ok());
-        //    A worktree git refuses says nothing about the host, which the
-        //    next ticket can still go to.
+        //    One that has its clone but not its worktree is not ruled out:
+        //    the next ticket can still go there.
         std::fs::remove_dir_all(&blocked).unwrap();
+        let in_the_way = format!("{home}/tempest/worktrees");
+        std::fs::write(&in_the_way, "").unwrap();
         let this_poll = hosts(cx);
         let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
-        let refused = serde_json::from_value(issue_json("TEM-2", "Task", "Fix it", "a.lock/b"));
-        let refused = tempest_linear::provider::detail(Default::default(), &refused.unwrap());
-        let why = this_poll.make(place, &linux, &refused).err().expect("no such branch");
-        assert!(why.contains("a.lock/b"), "{why}");
+        let other = ticket("TEM-2", "me/other");
+        let why = this_poll.make(place, &linux, &other).err().expect("no room for it");
+        assert!(why.starts_with("box: ") && why.contains("tempest/worktrees"), "{why}");
+        std::fs::remove_file(&in_the_way).unwrap();
         let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
         let made = this_poll.make(place, &linux, &issue).unwrap_or_else(|why| panic!("{why}"));
         let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());

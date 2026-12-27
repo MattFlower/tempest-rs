@@ -12,8 +12,8 @@ use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
 use tempest_linear::fake::{FakeLinear, comment_json, issue_json, ptrack_issue_json};
 use tempest_linear::provider::{default_tracker, tracker_of};
 use tempest_linear::{
-    Auth, ClaimOutcome, Connection, Credentials, Error, LinearClient, LinearIssueProvider,
-    StateTransition,
+    Auth, ClaimOutcome, Connection, Credentials, Error, IssueQuery, LinearClient,
+    LinearIssueProvider, StateTransition,
 };
 
 const FULL: &[&str] = &["read", "issues:create"];
@@ -312,6 +312,9 @@ fn work_begun_on_one_server_never_reaches_another() {
             assert!(issue.comments.iter().all(|comment| comment.body == from), "{issue:?}");
         }
     };
+    let list: Work = |client| {
+        let _ = client.search_issues(&IssueQuery::open_mine(), 10, None);
+    };
     let start: Work = |client| {
         let _ = client.update_issue_state_by_name("TEM-9", "In Progress");
     };
@@ -322,12 +325,19 @@ fn work_begun_on_one_server_never_reaches_another() {
         let target = Some("In Progress");
         let _ = client.claim_issue_for_worktree("TEM-9", "Todo", target, "i", "c", Duration::ZERO);
     };
-    for (name, work) in [("read", read), ("start", start), ("finish", finish), ("claim", claim)] {
+    // More labels than come with an issue, so that the rest are asked for.
+    let labels: Vec<_> =
+        (1..=60).map(|n| serde_json::json!({ "name": format!("label-{n}") })).collect();
+    for (name, work) in
+        [("read", read), ("list", list), ("start", start), ("finish", finish), ("claim", claim)]
+    {
         for switch_after in 1.. {
             let (first, second) = (FakeLinear::start_ptrack(), FakeLinear::start_ptrack());
             let sign_in = |fake: &FakeLinear, place: &str| {
                 fake.accept_ptrack_key("ptk_test", FULL);
-                fake.add_issue(ptrack_issue_json("TEM-9", &format!("On the {place}"), "", ""));
+                let mut issue = ptrack_issue_json("TEM-9", &format!("On the {place}"), "", "");
+                issue["labels"] = serde_json::json!({ "nodes": labels });
+                fake.add_issue(issue);
                 fake.add_comment("TEM-9", comment_json("c1", "Ann", place, "2026-12-01T10:00:00Z"));
                 Saved {
                     credentials: Credentials::Ptrack {

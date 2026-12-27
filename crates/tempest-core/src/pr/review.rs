@@ -490,7 +490,7 @@ pub(super) fn gh_with_input(tools: &Tools, args: &[&str], input: &[u8]) -> Resul
 }
 
 /// What gh said went wrong.
-pub(super) fn gh_error(output: &Output, fallback: &str) -> String {
+pub(crate) fn gh_error(output: &Output, fallback: &str) -> String {
     [output.stderr.trim(), output.stdout.trim()]
         .into_iter()
         .find(|text| !text.is_empty())

@@ -46,6 +46,7 @@ pub mod pr;
 pub mod pr_auto_review;
 pub mod previous_sessions;
 pub mod process;
+pub mod repo_sources;
 pub mod review_stats;
 pub mod schedule;
 pub mod scripts;

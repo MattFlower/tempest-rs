@@ -128,7 +128,22 @@ mod tests {
             comments_truncated: false,
         };
         assert_eq!(detail("me/tem-9-fix-it").branch_name(), "me/tem-9-fix-it");
-        for bad in ["", "-x", "a/../b", "a//b", "a/.b", "a b", "a.lock", "a/", "x;rm"] {
+        assert_eq!(detail("me/a.locked/head").branch_name(), "me/a.locked/head");
+        for bad in [
+            "",
+            "-x",
+            "a/../b",
+            "a//b",
+            "a/.b",
+            "a b",
+            "a.lock",
+            "topic.lock/fix",
+            "a/b.lock/c",
+            "a/",
+            "x;rm",
+            "HEAD",
+            "head",
+        ] {
             assert_eq!(detail(bad).branch_name(), "tem-9-fix-it", "{bad:?}");
         }
     }

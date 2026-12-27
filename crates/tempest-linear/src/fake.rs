@@ -72,6 +72,12 @@ struct State {
     comments_repeat_cursor: bool,
     /// Ignore `$first` on comment reads and return all comments on one final page.
     comments_ignore_limit: bool,
+    /// Make further pages of labels (`labels(...)`) fail with this error
+    /// message, once this many more have been answered.
+    labels_page_error: Option<(usize, String)>,
+    /// The `pageInfo` of every page of labels, whatever is on it; null leaves
+    /// it out.
+    labels_page_info: Option<Value>,
     /// Files by path (`/images/1`, `/files/1`), for who is signed in or has
     /// their address signed (`?signature=ok`).
     files: HashMap<String, Vec<u8>>,
@@ -250,6 +256,19 @@ impl FakeLinear {
     /// Force comment reads to ignore `$first` and return all comments in one final page.
     pub fn set_comments_ignore_limit(&self, ignore: bool) {
         self.state.lock().unwrap().comments_ignore_limit = ignore;
+    }
+
+    /// Force further pages of an issue's labels to fail with `message`, after
+    /// answering `answered` more (or clear with `None`).
+    pub fn set_labels_page_error(&self, error: Option<(usize, &str)>) {
+        self.state.lock().unwrap().labels_page_error =
+            error.map(|(answered, message)| (answered, message.to_owned()));
+    }
+
+    /// Give every page of labels this `pageInfo`, whatever is on it. Null
+    /// leaves it out.
+    pub fn set_labels_page_info(&self, page_info: Value) {
+        self.state.lock().unwrap().labels_page_info = Some(page_info);
     }
 
     /// Replace the workflow states for `team_key`.
@@ -668,7 +687,7 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
             );
         };
         state.issues[issue_idx]["state"] = new_state;
-        let updated = state.issues[issue_idx].clone();
+        let updated = with_label_page(state, &request, &state.issues[issue_idx]);
         return (200, json!({ "data": { "issueUpdate": { "success": true, "issue": updated } } }));
     }
     if query.contains("workflowStates(") {
@@ -742,6 +761,14 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
             } } }),
         );
     }
+    if query.contains("labels(")
+        && let Some((answered, error)) = &mut state.labels_page_error
+    {
+        if *answered == 0 {
+            return (200, json!({ "errors": [{ "message": error }] }));
+        }
+        *answered -= 1;
+    }
     if query.contains("issue(id") {
         let wanted = request["variables"]["id"].as_str().unwrap_or_default().to_ascii_uppercase();
         return match state.issues.iter().find(|i| {
@@ -749,7 +776,7 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
                 || i["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted))
         }) {
             Some(issue) => {
-                let mut issue = issue.clone();
+                let mut issue = with_label_page(state, &request, issue);
                 if query.contains("states(") {
                     let team_key = issue["team"]["key"].as_str().unwrap_or("TEM").to_owned();
                     let states = state
@@ -820,7 +847,7 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
             .issues
             .iter()
             .filter(|issue| matches_filter(issue, filter, viewer_name))
-            .cloned()
+            .map(|issue| with_label_page(state, &request, issue))
             .collect();
         let first = request["variables"]["first"].as_u64().unwrap_or(50) as usize;
         let start: usize =
@@ -836,6 +863,32 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
         );
     }
     (200, json!({ "errors": [{ "message": "unknown query" }] }))
+}
+
+/// `issue` with the labels `request` gets: a page of them, the first 50 unless
+/// it says otherwise, and whether there are more only if it asks.
+fn with_label_page(state: &State, request: &Value, issue: &Value) -> Value {
+    let mut issue = issue.clone();
+    let query = request["query"].as_str().unwrap_or_default();
+    let (first, after) = if query.contains("labels(") {
+        (request["variables"]["first"].as_u64(), request["variables"]["after"].as_str())
+    } else {
+        (None, None)
+    };
+    let all = issue["labels"]["nodes"].as_array().cloned().unwrap_or_default();
+    let start = after.and_then(|a| a.parse().ok()).unwrap_or(0).min(all.len());
+    let end = (start + first.unwrap_or(50) as usize).min(all.len());
+    issue["labels"] = json!({ "nodes": all[start..end] });
+    if query.contains("nodes { name } pageInfo") {
+        let more = end < all.len();
+        let page_info = state.labels_page_info.clone().unwrap_or_else(
+            || json!({ "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }),
+        );
+        if !page_info.is_null() {
+            issue["labels"]["pageInfo"] = page_info;
+        }
+    }
+    issue
 }
 
 fn matches_filter(issue: &Value, filter: &Value, viewer_name: &str) -> bool {

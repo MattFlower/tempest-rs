@@ -193,8 +193,11 @@ pub const COMMANDS: &[Command] = &[
     command("run-pane.toggle", "Toggle Run Pane", View, None, false),
     // Not in tempest2: pop-out window showing captured process console output.
     command("console-log", "Console Log", View, None, false),
-    command("add-repo", "Add Repository", Repo, None, false),
-    command("clone-repo", "Add Remote Repository", Repo, None, false),
+    // The three under "Add repository" at the foot of the sidebar.
+    command("add-repo", "Add Repository: Existing Folder…", Repo, None, false),
+    command("clone-repo", "Add Repository: Clone from GitHub or URL…", Repo, None, false),
+    // Not in tempest2.
+    command("create-repo", "Add Repository: Create on GitHub…", Repo, None, false),
     // Not in tempest2: another machine to run terminals and agents on.
     command("add-host", "Add SSH Host…", Repo, None, false),
     command("host.forward-port", "Forward Port from Host…", Worktree, None, false),

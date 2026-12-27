@@ -110,6 +110,21 @@ only: a worktree someone asks for is made where they asked.
 - Agents can use ptrack's MCP server (`<address>/mcp`) with a key the user
   gives them. Tempest never hands over its own.
 
+## Labels
+
+Both trackers give 50 of an issue's labels unless asked for more, and what is
+done with a ticket can depend on any one of them.
+
+- **Do not ask for more of them in a search.** Linear refuses a query over
+  10,000 points, and a list in an issue counts for every issue asked for: 100
+  issues with 100 labels each is over. The first page says whether there are
+  more, and `read_all_labels` asks for those by issue.
+- **Labels that cannot all be read are an error**, never a shorter list: a poll
+  fails, and a ticket being claimed is given back.
+- An issue returned by a change of status (`StateTransition`) has the first page
+  only. One from `claim_issue_for_worktree` has them all, as they are after it
+  moved.
+
 ## Images
 
 An agent cannot open an image from an issue's text: both trackers want a

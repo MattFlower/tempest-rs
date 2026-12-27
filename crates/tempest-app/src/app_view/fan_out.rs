@@ -138,6 +138,7 @@ pub(super) fn keeps_fan_out_view(command_id: &str) -> bool {
             | "pr-auto-review.toggle"
             | "add-repo"
             | "clone-repo"
+            | "create-repo"
             | "add-host"
             | "install-herdr-core"
             | "check-for-updates"

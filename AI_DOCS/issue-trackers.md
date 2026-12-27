@@ -55,7 +55,9 @@ only: a worktree someone asks for is made where they asked.
   had is passed over for the rest of the poll and the next is tried; once making
   the worktree has begun, no other is. So whatever can be known to be wrong with
   a clone, such as a remembered one that is now a worktree of another checkout,
-  is looked for before that (`TicketHosts::checkout_on`). A clone that
+  is looked for before that (`TicketHosts::checkout_on`). If the ticket gets no
+  worktree, the error has what went wrong on each host tried, not only the last:
+  the first one's is often what someone has to fix. A clone that
   is another local repository's (same remote) is not used: its worktrees count
   against that repository's limit and follow its settings.
 - **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest

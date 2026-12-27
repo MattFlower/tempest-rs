@@ -364,9 +364,10 @@ impl TicketHosts {
 
     /// Make the worktree for a ticket that asks for `systems`, on the host
     /// chosen for it or, where the repository cannot be had there, on another
-    /// that suits it. `Err` says why the first could not. Once making the
-    /// worktree has begun no other host is tried: it may be there, and its
-    /// prepare script have run, whatever went wrong after.
+    /// that suits it. [`NotMade::Failed`] says what went wrong on each host
+    /// tried, a line or more for each. Once making the worktree has begun no
+    /// other host is tried: it may be there, and its prepare script have run,
+    /// whatever went wrong after.
     ///
     /// This can take minutes, and others can make worktrees meanwhile. So
     /// `in_the_way` is asked, with the repository's worktrees here, whether
@@ -378,22 +379,28 @@ impl TicketHosts {
         detail: &IssueDetail,
         in_the_way: impl FnOnce(&[Worktree]) -> Option<W>,
     ) -> Result<HostTicketWorktree, NotMade<W>> {
-        let mut first_error = None;
+        let mut errors = Vec::new();
         let checkout = loop {
-            let error = match self.checkout_on(&place) {
+            match self.checkout_on(&place) {
                 Ok(checkout) => break checkout,
-                Err(error) => format!("{}: {error}", place.machine),
-            };
+                Err(error) => errors.push(format!("{}: {error}", place.machine)),
+            }
             self.unfit.borrow_mut().insert(place.machine.clone());
-            let first_error = first_error.get_or_insert(error);
             // Its room is let go first: it may be what the next one lacks.
             drop(place);
             place = match self.place(systems) {
                 Ok(next) => next,
-                Err(_) => return Err(std::mem::take(first_error).into()),
+                Err(_) => return Err(errors.join("\n").into()),
             };
         };
-        self.make_in(place, checkout, detail, in_the_way)
+        self.make_in(place, checkout, detail, in_the_way).map_err(|not_made| match not_made {
+            NotMade::Failed(error) => {
+                errors.push(error);
+                errors.join("\n").into()
+            }
+            // No host is to blame for this.
+            in_the_way @ NotMade::InTheWay { .. } => in_the_way,
+        })
     }
 
     /// Find or make the repository's clone on the host chosen.

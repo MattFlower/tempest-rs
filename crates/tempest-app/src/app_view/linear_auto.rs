@@ -4128,7 +4128,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_ticket_gives_way_to_a_worktree_made_while_its_host_was_at_work(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((_host, home)) = linux_host("tw", &scratch, &view, cx) else {
+        let Some((_host, home)) = linux_host("tx", &scratch, &view, cx) else {
             return;
         };
         let (fake, repo) = connect(&view, cx);
@@ -4258,6 +4258,57 @@ mod tests {
         let [path] = &linked()[..] else { panic!("one worktree") };
         assert!(path.starts_with("ssh://box"), "{path}");
         assert!(std::fs::read_to_string(&noted).unwrap().contains(path));
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_goes_to_another_host_when_a_known_clone_became_a_worktree(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tw", &scratch, &view, cx) else {
+            return;
+        };
+        let _other = host.add_machine("vps");
+        let (_fake, repo) = connect(&view, cx);
+        let hosts = |taking_work: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.config.placement.as_mut().unwrap().max_working_agents = Some(2);
+                    core.machines = host.client.machines().unwrap();
+                    core.pretend_linux("vps", &home);
+                    core.host_folders.set_takes_work(taking_work, true);
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                })
+            })
+        };
+        // Where the clone on `box` was, there is now a worktree of another
+        // checkout of the same remote.
+        let clone = format!("{home}/code/app");
+        let elsewhere = format!("{home}/code/elsewhere");
+        let remote = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        git(&scratch.repo, &["clone", "-q", &remote, &elsewhere]);
+        git(Path::new(&elsewhere), &["worktree", "add", "-q", "-b", "other", &clone]);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let known = json!({
+                    "machine": "box", "path": clone, "name": "app",
+                    "localRepo": repo.path, "origin": "git@example.test:team/app.git",
+                });
+                core.host_folders.add_repo(serde_json::from_value(known).unwrap());
+            })
+        });
+
+        // With one of the two places on `vps` held, `box` has more room and
+        // is chosen first.
+        let linux = [HostOs::Linux];
+        let _held = hosts("vps", cx).place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let hosts = hosts("box", cx);
+        let place = hosts.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        assert!(made.path.starts_with("ssh://vps/"), "{}", made.path);
+        assert_eq!(made.kept.repo.path, format!("{home}/tempest/repos/app"));
+        // `box` was tried, and is not again in this poll.
+        let why = hosts.place(&linux).err().expect("no room for another");
+        assert!(why.contains("vps is busy") && !why.contains("box"), "{why}");
     }
 
     #[gpui_kit::test]

@@ -53,7 +53,9 @@ only: a worktree someone asks for is made where they asked.
   succeed and leave a claimed ticket to nobody) and is not busy
   (`placement::place_on_host`). One where the repository cannot be
   had is passed over for the rest of the poll and the next is tried; once making
-  the worktree has begun, no other is. A clone that
+  the worktree has begun, no other is. So whatever can be known to be wrong with
+  a clone, such as a remembered one that is now a worktree of another checkout,
+  is looked for before that (`TicketHosts::checkout_on`). A clone that
   is another local repository's (same remote) is not used: its worktrees count
   against that repository's limit and follow its settings.
 - **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest

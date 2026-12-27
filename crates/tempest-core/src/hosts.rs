@@ -79,6 +79,18 @@ pub(crate) fn whole_drive(path: &str) -> String {
     if root.len() == "D:/".len() && is_drive_path(&root) { root } else { path.to_owned() }
 }
 
+/// A shell line that succeeds if there is a folder at this full path. `C:/app`
+/// is one on Windows only: elsewhere it would be looked for in the folder the
+/// line is run in.
+pub fn folder_is_there_line(path: &str) -> String {
+    let is_there = format!("test -d {}", shell_quote(path));
+    if is_drive_path(path) {
+        format!("case $(uname -s) in MINGW*|MSYS*|CYGWIN*) {is_there} ;; *) false ;; esac")
+    } else {
+        is_there
+    }
+}
+
 /// `ssh://<machine>/<absolute path there>`, with a `/` before the drive on a
 /// machine that runs Windows (`ssh://box/C:/Users/me`); none for a name or a
 /// path that would not survive the round trip.
@@ -3683,5 +3695,20 @@ mod tests {
         assert_eq!(folder_query("C:"), None);
         let names = ["Users".to_owned(), "Windows".to_owned()];
         assert_eq!(complete_folder("C:/U", &names).as_deref(), Some("C:/Users/"));
+    }
+
+    #[test]
+    fn a_drive_is_no_full_path_where_there_are_none() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("C:/a b")).unwrap();
+        let is_there = |system: &str, path: &str| {
+            let line = format!("uname() {{ echo {system}; }}; {}", folder_is_there_line(path));
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.args(["-c", &line]).current_dir(home.path()).status().unwrap().success()
+        };
+        assert!(!is_there("Linux", "C:/a b") && !is_there("Darwin", "C:/a b"));
+        assert!(is_there("MINGW64_NT-10.0-26100", "C:/a b"));
+        assert!(!is_there("MINGW64_NT-10.0-26100", "C:/other"));
+        assert!(is_there("Linux", "/") && !is_there("Linux", "/no/such"));
     }
 }

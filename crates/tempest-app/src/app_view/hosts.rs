@@ -2436,7 +2436,7 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
-                    let line = format!("test -d {}", tempest_core::agents::shell_quote(&looked));
+                    let line = hosts::folder_is_there_line(&looked);
                     host.client().exec(Some(&asked), &line, None, ASK_WITHIN)
                 })
                 .await;

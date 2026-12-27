@@ -26,6 +26,9 @@ pub const NO_GIT_FOR_WINDOWS: &str = "no_git_for_windows";
 /// `HcError::kind` when a machine runs Windows and what was asked of it is not
 /// for Windows (`HcClient::posix_only`).
 pub const NOT_ON_WINDOWS: &str = "not_on_windows";
+/// `HcError::kind` when a machine was asked what it runs, and did not get to
+/// the end of its answer.
+pub const NO_ANSWER: &str = "platform_unknown";
 
 /// Says that a machine needs it.
 pub fn needs_git(machine: &str) -> String {
@@ -72,7 +75,8 @@ pub(crate) fn parse_look(printed: &str) -> Option<WindowsMachine> {
         other => other.to_owned(),
     };
     let home = path().filter(|home| !home.is_empty())?;
-    let git_root = path().filter(|root| !root.is_empty());
+    // An empty line, if there is none; no line, and the answer is not whole.
+    let git_root = Some(path()?).filter(|root| !root.is_empty());
     Some(WindowsMachine { arch, home, git_root })
 }
 
@@ -143,6 +147,8 @@ mod tests {
         assert_eq!((without_git.arch.as_str(), without_git.git_root), ("arm64", None));
         let root = parse_look("TEMPEST_WINDOWS\nAMD64\nD:\\\n\n").unwrap();
         assert_eq!(root.home, "D:/");
+        // Cut off before it says where Git is: not the same as having none.
+        assert_eq!(parse_look("TEMPEST_WINDOWS\nAMD64\nC:\\Users\\me\n"), None);
         for other in ["", "TEMPEST_WINDOWS", "TEMPEST_WINDOWS\nAMD64\n\n\n", "AMD64\nC:\\\n"] {
             assert_eq!(parse_look(other), None, "{other:?}");
         }

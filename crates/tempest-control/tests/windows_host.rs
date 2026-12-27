@@ -20,6 +20,7 @@ use tempest_control::windows_agent;
 use tempest_core::config::AppConfig;
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::ImageFolder;
+use tempest_hc::windows::powershell_argv;
 use tempest_hc::{HcClient, RunParams};
 
 const WITHIN: Duration = Duration::from_secs(120);
@@ -60,10 +61,15 @@ export npm_config_prefix="$APPDATA\\npm"
 mkdir -p "$npm_config_prefix"
 npm install --silent --global "./$(npm pack --silent)"
 # Another one, written by hand.
-printf '%s\r\n' '@echo off' 'rem node "%~dp0old.js" %*' 'node "%~dp0new.js" %*' \
-  > "$npm_config_prefix/agy.cmd"
+printf '%s\r\n' '@echo off' 'rem node "%~dp0old.js" %*' \
+  'echo Not: node "%~dp0old.js" %*' 'node "%~dp0new.js" %*' > "$npm_config_prefix/agy.cmd"
 : > "$npm_config_prefix/old.js"
 : > "$npm_config_prefix/new.js"
+# One in each of three folders, of which the first does not say what it starts.
+cd ~/set-up && mkdir first later stale
+printf '%s\r\n' '@"C:\elsewhere\vibe.exe" %*' > first/vibe.cmd
+: > later/vibe.exe
+: > stale/vibe.exe
 "##;
 
 struct Windows {
@@ -208,14 +214,36 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     assert_eq!(bytes.trim(), "89 50 4e 47 0d 0a 1a 0a");
 
     // 4. An agent is started there, and hears all that it is asked.
-    let find = |agent: AgentKind| {
-        let argv = windows_agent::find_argv(hosts::host_agent_program(agent.as_str()).unwrap());
+    let run = |argv: &[String], path: Option<&str>| {
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let ran = runner.run(&argv, None, windows_agent::WITHIN).unwrap();
-        windows_agent::read_found(&machine, agent, ran.code, &ran.stdout)
-            .unwrap_or_else(|why| panic!("{why}: {}", ran.stderr))
+        let env = path.map(|path| ("Path".to_owned(), path.to_owned())).into_iter().collect();
+        client.exec_argv(Some(&machine), &argv, None, &env, None, windows_agent::WITHIN).unwrap()
     };
+    let look = |agent: AgentKind, path: Option<&str>| {
+        let program = hosts::host_agent_program(agent.as_str()).unwrap();
+        let ran = run(&windows_agent::find_argv(program), path);
+        windows_agent::read_found(&machine, agent, ran.code, &ran.text())
+    };
+    let find = |agent: AgentKind| look(agent, None).unwrap();
     assert_eq!(find(AgentKind::Vibe), None);
+    // Not in a folder that only herdr-core's own `Path` still has.
+    let system = r"C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0";
+    let stale = format!("{home}/set-up/stale;{system}").replace('/', "\\");
+    assert_eq!(look(AgentKind::Vibe, Some(&stale)), Ok(None));
+    // The first folder of the account's `Path` that has it is the one that counts.
+    let set_path = |folders: &str| {
+        let set = format!("[Environment]::SetEnvironmentVariable('Path', '{folders}', 'User')");
+        let ran = run(&powershell_argv(&set), None);
+        assert!(ran.succeeded(), "{}", String::from_utf8_lossy(&ran.stderr));
+    };
+    let folder_of = |name: &str| format!("{home}/set-up/{name}").replace('/', "\\");
+    set_path(&format!("{};{}", folder_of("first"), folder_of("later")));
+    let unclear = look(AgentKind::Vibe, None).unwrap_err();
+    assert!(unclear.contains(r"\first\vibe.cmd"), "{unclear}");
+    set_path(&folder_of("later"));
+    let later = find(AgentKind::Vibe).unwrap();
+    assert!(later.len() == 1 && later[0].ends_with(r"\later\vibe.exe"), "{later:?}");
+    set_path("");
     let native = find(AgentKind::Pi).unwrap();
     assert!(native.len() == 1 && native[0].ends_with(r"\stand-in\native.exe"), "{native:?}");
     let written = find(AgentKind::Antigravity).unwrap();
@@ -231,10 +259,13 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let (terminal, arguments) = windows.launch(AgentKind::Codex, folder, &long);
     assert_eq!(arguments.last().unwrap().len(), long.len());
     client.kill(&terminal).unwrap();
-    let prompt = format!("{prompt}\n{}\nThe end", "\"many\" words\n".repeat(3_000));
+    let attached = format!("@\"{}\"", image.display());
+    let words = "\"many\" words\n".repeat(3_000);
+    let prompt = format!("{prompt}\n- {attached} (image, shown as /1)\n{words}\nThe end");
     let (terminal, arguments) = windows.launch(AgentKind::Claude, folder, &prompt);
     let told = arguments.last().unwrap();
     let file = told.split(' ').find(|word| word.starts_with(".tempest/prompts/")).unwrap();
+    assert!(told.ends_with(&format!("\n- {attached}")), "{told}");
     let saved = windows.sh("cat -- \"$1/$2\"; echo .", &[folder, file]);
     assert_eq!(saved, format!("{prompt}.\n"));
     client.kill(&terminal).unwrap();

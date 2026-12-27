@@ -435,7 +435,8 @@ fn windows_command(
         return Ok(whole);
     }
     let name = uuid::Uuid::new_v4().to_string();
-    let shorter = asking(spec.prompt.map(|_| windows_agent::read_saved_prompt(&name)).as_deref())?;
+    let instead = spec.prompt.map(|all| windows_agent::read_saved_prompt(&name, all, folder));
+    let shorter = asking(instead.as_deref())?;
     let Some(prompt) = spec.prompt.filter(|_| windows_agent::fits(&shorter)) else {
         return Err(format!(
             "The arguments {} is started with are too long for Windows",

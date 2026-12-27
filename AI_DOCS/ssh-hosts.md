@@ -317,9 +317,11 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   with a line break or a `%`. `find_agent.ps1` looks on the registry's `PATH`,
   in `~\.local\bin` and in `%APPDATA%\npm`, and reads from such a file what it
   would start (`node.exe` and a script, or an `.exe`); herdr-core starts that
-  (`host_launch::windows_command`). A prompt that does not fit on a command line
-  is saved in the worktree, in a new folder under `.tempest/prompts/` that git
-  ignores, and the agent is told to read it.
+  (`host_launch::windows_command`). The first folder that has the agent counts,
+  as in a terminal: if there is no telling what its file starts, that is said. A
+  prompt that does not fit on a command line is saved in the worktree, in a new
+  folder under `.tempest/prompts/` that git ignores, and the agent is told to
+  read it. The images attached to it are attached to what the agent is told.
 - **Load**: over ssh an account that is not an administrator's may not ask WMI;
   `LOAD_SCRIPT` measures Git's `/proc/stat` over one second. That never says more
   than one busy processor for each there is, so with next to none idle it adds

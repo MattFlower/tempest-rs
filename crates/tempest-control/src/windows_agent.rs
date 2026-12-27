@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use tempest_core::issue::images::attached_in;
 use tempest_hc::windows::powershell_argv;
 
 use crate::types::AgentKind;
@@ -63,13 +64,25 @@ pub fn read_found(
     }
 }
 
-/// Whether Windows can start a program with this command line: each word is
-/// quoted, and what is special in one is escaped.
+/// Whether Windows can start a program with this command line.
 pub(crate) fn fits(words: &[String]) -> bool {
-    let length = |word: &String| {
-        word.encode_utf16().count() + word.matches(['"', '\\']).count() + "\"\" ".len()
-    };
-    words.iter().map(length).sum::<usize>() <= MAX_COMMAND_LINE
+    words.iter().map(|word| quoted_length(word)).sum::<usize>() <= MAX_COMMAND_LINE
+}
+
+/// What a word takes there with its quotes and the space after it. A `"` has a
+/// backslash put before it, and backslashes are doubled before a quote only.
+fn quoted_length(word: &str) -> usize {
+    let mut length = "\"\" ".len();
+    let mut backslashes = 0;
+    for c in word.chars() {
+        length += c.len_utf16();
+        match c {
+            '\\' => backslashes += 1,
+            '"' => length += std::mem::take(&mut backslashes) + 1,
+            _ => backslashes = 0,
+        }
+    }
+    length + backslashes
 }
 
 /// Where in its worktree a prompt is saved whose folder is called `name`.
@@ -77,13 +90,20 @@ pub(crate) fn saved_prompt_path(name: &str) -> String {
     format!(".tempest/prompts/{name}/prompt.md")
 }
 
-/// What an agent is asked instead of the prompt saved there.
-pub(crate) fn read_saved_prompt(name: &str) -> String {
-    format!(
+/// What an agent is asked instead of `prompt`, which is saved there. The images
+/// that are attached to it have to be attached to this one.
+pub(crate) fn read_saved_prompt(name: &str, prompt: &str, folder: &str) -> String {
+    let mut instead = format!(
         "What you are asked to do is in the file {} in this folder, being too long for a command \
          line on Windows. Read all of that file first, then do what it says.",
         saved_prompt_path(name)
-    )
+    );
+    let images = attached_in(prompt, folder);
+    if !images.is_empty() {
+        instead.push_str("\n\nThe images it speaks of:");
+        images.iter().for_each(|image| instead.push_str(&format!("\n- {image}")));
+    }
+    instead
 }
 
 #[cfg(test)]
@@ -98,6 +118,18 @@ mod tests {
         for double in ["\"", "\\", "😀"] {
             assert!(fits(double, 15_994) && !fits(double, 15_995), "{double}");
         }
+        // A backslash is escaped only where a quote follows it.
+        assert!(fits("C:\\a\\b ", 4_000));
+        assert!(fits("\\\"", 7_997) && !fits("\\\"", 7_998));
+    }
+
+    #[test]
+    fn a_saved_prompts_images_are_attached_to_what_is_asked_instead() {
+        let image = "@\"C:/a b/.tempest/issue-images/image-1.png\"";
+        let instead = read_saved_prompt("one", &format!("Fix it\n- {image} (shot)"), "C:/a b");
+        assert!(instead.contains(" .tempest/prompts/one/prompt.md "), "{instead}");
+        assert!(instead.ends_with(&format!("\n- {image}")), "{instead}");
+        assert!(!read_saved_prompt("one", "Fix it", "C:/a b").contains("images"));
     }
 
     #[test]

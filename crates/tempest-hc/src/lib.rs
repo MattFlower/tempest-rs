@@ -1426,10 +1426,15 @@ impl HcClient {
     /// Take a machine for one that runs Windows, as if it had said so.
     #[doc(hidden)]
     pub fn remember_windows(&self, machine: &str, found: WindowsMachine) -> Result<(), HcError> {
-        let id = self.machines()?.into_iter().find(|known| known.name == machine);
-        let id = id.map(|known| known.id).unwrap_or_default();
+        let id = self.machine_id(machine)?;
         self.inner.windows.lock().insert(machine.to_owned(), (id, found));
         Ok(())
+    }
+
+    /// The id of the core a name leads to now, empty if that is not known.
+    fn machine_id(&self, name: &str) -> Result<String, HcError> {
+        let known = self.machines()?.into_iter().find(|known| known.name == name);
+        Ok(known.map(|known| known.id).unwrap_or_default())
     }
 
     /// A machine that runs Windows, asked if that is not known; `None` for one
@@ -1441,6 +1446,7 @@ impl HcClient {
         let ask = |argv: &[&str]| {
             self.exec_given(Some(machine), argv, None, &BTreeMap::new(), None, LOOK_WITHIN)
         };
+        let id = self.machine_id(machine)?;
         // A machine that has `/bin/sh` can have PowerShell as well, and one that
         // reaches into Windows from inside it (WSL) runs Windows' own.
         let shell = ask(&["/bin/sh", "-c", ":"]);
@@ -1454,9 +1460,21 @@ impl HcClient {
         if is_not_started(&looked) {
             return Ok(None);
         }
-        let found = windows::parse_look(&String::from_utf8_lossy(&looked?.stdout));
+        let looked = looked?;
+        if self.machine_id(machine)? != id {
+            // The name was given to another machine, which has not been asked.
+            return self.windows_machine(machine);
+        }
+        // Half an answer would be one without Git.
+        if !looked.succeeded() || looked.truncated {
+            return Err(HcError::Refused {
+                kind: windows::NO_ANSWER.to_owned(),
+                message: format!("{machine} did not say what it runs"),
+            });
+        }
+        let found = windows::parse_look(&String::from_utf8_lossy(&looked.stdout));
         if let Some(found) = &found {
-            self.remember_windows(machine, found.clone())?;
+            self.inner.windows.lock().insert(machine.to_owned(), (id, found.clone()));
         }
         Ok(found)
     }

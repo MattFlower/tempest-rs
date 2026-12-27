@@ -18,11 +18,12 @@ function Say($words, $code) {
 
 # As a terminal opened now would have it, not as it was when herdr-core was
 # started; then where the agents' installers put them.
-$paths = $env:Path,
-  [Environment]::GetEnvironmentVariable('Path', 'Machine'),
-  [Environment]::GetEnvironmentVariable('Path', 'User'),
-  "$env:USERPROFILE\.local\bin",
-  "$env:APPDATA\npm"
+$paths = @(
+  [Environment]::GetEnvironmentVariable('Path', 'Machine')
+  [Environment]::GetEnvironmentVariable('Path', 'User')
+)
+if (-not ($paths -join '')) { $paths = @($env:Path) }
+$paths += "$env:USERPROFILE\.local\bin", "$env:APPDATA\npm"
 $folders = ($paths -join ';').Split(';') |
   ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\') } |
   Where-Object { $_ -and [IO.Path]::IsPathRooted($_) } |
@@ -34,29 +35,32 @@ function Find($file) {
   }
 }
 
-$unclear = $null
+# A line that starts what the file is for, and nothing that only looks like one:
+#   "%_prog%" --some-flag "%dp0%\node_modules\agent\cli.js" %*
+# What npm puts before it on that line is allowed for.
+$before = 'endlocal\s*&\s*goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*'
+$here = '%~?dp0%?\\?'
+$call = "(?i)^\s*(?:$before)?@?(?:""%_prog%""|""${here}node\.exe""|node(?:\.exe)?(?=\s))?" +
+  "(?<flags>(?:\s+-[^\s""]+)*)\s*""$here(?<target>[^""%]+)""\s+%\*"
+
 foreach ($folder in $folders) {
   if ([IO.File]::Exists("$folder\$name.exe")) { Say "$folder\$name.exe" 0 }
   $shim = "$folder\$name.cmd"
   if (-not [IO.File]::Exists($shim)) { continue }
-  if (-not $unclear) { $unclear = $shim }
   foreach ($line in [IO.File]::ReadAllLines($shim)) {
-    # What is commented out is not started.
-    if ($line -match '^\s*@?\s*(rem\b|::)') { continue }
-    # "%_prog%" --some-flag "%dp0%\node_modules\agent\cli.js" %*
-    $call = [regex]::Match($line,
-      '(?:"%_prog%"|node(?:\.exe)?"?)?(?<flags>(?:\s+-[^\s"]+)*)\s*"%~?dp0%?\\?(?<target>[^"%]+)"\s+%\*')
-    if (-not $call.Success) { continue }
-    $target = [IO.Path]::GetFullPath((Join-Path $folder $call.Groups['target'].Value))
+    $found = [regex]::Match($line, $call)
+    if (-not $found.Success) { continue }
+    $target = [IO.Path]::GetFullPath((Join-Path $folder $found.Groups['target'].Value))
     if (-not [IO.File]::Exists($target)) { continue }
     if ($target -like '*.exe') { Say $target 0 }
     if ($target -notmatch '\.[cm]?js$') { continue }
     $node = "$folder\node.exe"
     if (-not [IO.File]::Exists($node)) { $node = Find 'node.exe' }
     if (-not $node) { continue }
-    $flags = $call.Groups['flags'].Value.Split([char[]]" `t", [StringSplitOptions]::RemoveEmptyEntries)
+    $flags = $found.Groups['flags'].Value.Split([char[]]" `t", [StringSplitOptions]::RemoveEmptyEntries)
     Say (@($node) + @($flags) + @($target)) 0
   }
+  # A terminal would start this one, not what a later folder has.
+  Say $shim 4
 }
-if ($unclear) { Say $unclear 4 }
 exit 3

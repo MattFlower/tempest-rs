@@ -284,8 +284,72 @@ path form in the file tree, editor tabs, saved session state and layout
   contained delete script. AI Context is disabled (`history = None`) because
   agent transcripts are not on this machine.
 
-Host file operations require a POSIX `/bin/sh` host (Linux, macOS, WSL);
-native Windows SSH hosts are not supported yet.
+Host file operations require a POSIX `/bin/sh` host (Linux, macOS, WSL). On
+one that runs Windows itself they are refused: see the next section.
+
+## Hosts that run Windows
+
+herdr-core starts programs there directly (`machine.exec` and `run` take argv),
+so which shell ssh gives, `cmd` or PowerShell, does not matter. What is missing
+is `/bin/sh`. Git for Windows comes with one, and no worktree can be made
+without git, so that one stands in (`tempest-hc/src/windows.rs`, and
+`HcClient::exec_posix`).
+
+- **How a host is recognised**: `/bin/sh -c :` cannot be started there
+  (`spawn_failed`), *and* its `powershell.exe` runs `look_for_windows.ps1`, which
+  prints the processor, the home folder and where Git for Windows is. Not by
+  PowerShell alone: a WSL host has Windows' own. Nothing is asked of a host until
+  a script has failed to start on it, so other hosts pay nothing.
+  `HcClient::known_windows` is what was found, per machine name and connection.
+  It is dropped when `machines()` shows that the name leads to another core, or
+  its shell cannot be started, and one without Git for Windows is asked again
+  every time. A Cygwin host is Windows by its `uname` but has a `/bin/sh`, so it
+  is worked on as any POSIX host is; ask `windows_machine`, not `HostOs`, which
+  way to go.
+- **What runs instead**: `HcClient::exec_argv` (and `exec` with a machine) runs
+  `/bin/sh`, `sh`, `env` and `mkdir` by Git's `bin\sh.exe`, and `git` as Git's
+  `cmd\git.exe`. Everything else runs as given. The script and its arguments
+  travel in the variable `TEMPEST_SH`: as arguments they would be quoted for
+  Windows and read back by MSYS' rules, which lose a `'`, expand `*` and turn
+  `/c/x` into `C:/x`. Windows takes at most 32,767 characters of either, so send
+  what may be long as input. `RunParams` (terminals) is **not** translated.
+- **Paths are `C:/Users/me`**, as git prints them: `ssh://box/C:/Users/me/app`.
+  `hosts::is_full_path_there` is the check for "absolute there"; never
+  `starts_with('/')`. The shell itself would say `/c/Users/me`, which nothing
+  else there understands, so scripts get a `$HOME` and a `pwd` that say `C:/…`.
+  A repository's prepare script runs in a login shell of its own (Git Bash),
+  where `pwd` is the usual one.
+- **Helpers**: there are none; `probe_host_helpers` answers
+  `Unsupported { os: "Windows", … }`, which is also how tickets know the host.
+- **Agents** (`tempest-control/src/windows_agent.rs`): there is no login shell to
+  go through, and `cmd`, which npm's `.cmd` files need, cannot pass on a prompt
+  with a line break or a `%`. `find_agent.ps1` looks on the registry's `PATH`,
+  in `~\.local\bin` and in `%APPDATA%\npm`, and reads from such a file what it
+  would start (`node.exe` and a script, or an `.exe`); herdr-core starts that
+  (`host_launch::windows_command`). The first folder that has the agent counts,
+  as in a terminal: if there is no telling what its file starts, as when two of
+  its lines differ, that is said. A
+  prompt that does not fit on a command line is saved in the worktree, in a new
+  folder under `.tempest/prompts/` that git ignores, and the agent is told to
+  read it. The images attached to it are attached to what the agent is told.
+- **Load**: over ssh an account that is not an administrator's may not ask WMI;
+  `LOAD_SCRIPT` measures Git's `/proc/stat` over one second. That never says more
+  than one busy processor for each there is, so with next to none idle it adds
+  one: a limit above 1 for each core is not reached by load alone there.
+- **What is refused**: `HostFs`, `RemoteGit`, language servers and moving a
+  worktree there use `HcClient::posix_only`, which says so instead of running
+  them in Git's shell. (Only what would run there: `python3` and `file.read` are
+  not stopped by it.) Some of their scripts delete and overwrite, and rely on
+  links, inodes and Python as POSIX has them; none has been tried on Windows. Use
+  it for anything new that has not been, too. Scripts in the Run menu and
+  terminal editors fail to start, and ssh-agent is not forwarded.
+
+Nothing on a Mac can stand in for such a host.
+`crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real
+one; `.github/workflows/windows-host.yml` runs it, with `cmd` and with PowerShell
+as the shell of ssh, when what it covers changes. (The test runs in WSL beside
+Windows' own sshd, as an account that is not an administrator's and whose name
+has a space and an accent.) What a new script does on Windows belongs there.
 
 ## What runs there
 

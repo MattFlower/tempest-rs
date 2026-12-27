@@ -41,8 +41,8 @@ mean any of them) is only taken where that runs. This concerns automatic pickup
 only: a worktree someone asks for is made where they asked.
 
 - **What a machine runs is never configured.** This Mac knows; a host says so
-  when its helpers are probed (`HostHelpersStatus::os`, from `uname`), whether or
-  not helpers are installed. `ticket_hosts` starts from what the app has on
+  when its helpers are probed (`HostHelpersStatus::os`, from `uname`, or from
+  PowerShell where there is no `/bin/sh`), whether or not helpers are installed. `ticket_hosts` starts from what the app has on
   record (`core.host_helpers`) and asks a host that has none, or whose name
   leads to another machine by now.
 - **Here if at all possible.** Tickets without such a label, and any that name
@@ -50,7 +50,8 @@ only: a worktree someone asks for is made where they asked.
   need a host that is connected, takes new worktrees (`takesWork`, the user's
   consent to clone and work there), runs the system, has the agent where a
   launch would find it (`host_agent_probe_argv`: starting one that is missing would
-  succeed and leave a claimed ticket to nobody) and is not busy
+  succeed and leave a claimed ticket to nobody; `windows_agent::find_argv` on
+  Windows, which needs Git for Windows as well: `ssh-hosts.md`) and is not busy
   (`placement::place_on_host`). One where the repository cannot be
   had is passed over for the rest of the poll and the next is tried; once making
   the worktree has begun, no other is. So whatever can be known to be wrong with

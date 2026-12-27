@@ -262,8 +262,12 @@
     <h2>When this Mac is busy</h2>
     <p><strong>Automatic</strong> makes the worktree here unless this Mac is busy and a host has room; the dialog says which it will be, and why, before you create it. In <strong>Settings &rarr; SSH Hosts</strong>, tick <strong>Take new worktrees when this Mac is busy</strong> for each host that may be used this way (none are, until you do), and set what busy means: the load for each core, and the number of agents working.</p>
 
-    <h2>Tickets for Linux</h2>
-    <p>With automatic ticket pickup from Linear or ptrack turned on, a ticket labelled <code>linux</code>, <code>windows</code> or <code>macos</code> is only worked on where that system runs. Tempest finds out by itself what each host runs. A <code>linux</code> ticket goes to a connected Linux host that takes new worktrees (the box above), or waits in the tracker until there is one. Tickets without such a label are worked on here.</p>
+    <h2>Tickets for Linux or Windows</h2>
+    <p>With automatic ticket pickup from Linear or ptrack turned on, a ticket labelled <code>linux</code>, <code>windows</code> or <code>macos</code> is only worked on where that system runs. Tempest finds out by itself what each host runs. A <code>linux</code> ticket goes to a connected Linux host that takes new worktrees (the box above), or waits in the tracker until there is one; a <code>windows</code> ticket goes to a Windows host in the same way. Tickets without such a label are worked on here.</p>
+
+    <h2>Hosts that run Windows</h2>
+    <p>A Windows machine with OpenSSH Server works as a host, whether its ssh shell is PowerShell or <code>cmd</code>. It needs <a href="https://gitforwindows.org/">Git for Windows</a>, and the agents you want to run there. You can add folders (<code>C:\Users\me\app</code>), make worktrees, open terminals and start agents; a repository's prepare script runs in Git Bash.</p>
+    <p>Agents on Windows run without status or Tempest's own tools. Opening files, the Git view, scripts, moving a worktree there and forwarding your ssh-agent don't work on Windows hosts yet. If you connect to WSL on that machine instead, it counts as a Linux host.</p>
 
     <h2>When the connection drops</h2>
     <p>Everything you started on a host keeps running there: losing the connection, closing your laptop or quitting Tempest doesn't stop it. While a host is out of reach its tabs say so and wait, and when it's back they pick up where they were. Quitting never stops what runs on a host, whatever <strong>Keep terminals running when Tempest quits</strong> says.</p>

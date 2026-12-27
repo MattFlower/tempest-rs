@@ -1171,7 +1171,7 @@ pub struct HostFs {
 
 impl HostFs {
     pub fn new(client: HcClient, machine: impl Into<String>) -> Self {
-        Self { client: Arc::new(RwLock::new(client)), machine: machine.into() }
+        Self { client: Arc::new(RwLock::new(client.posix_only())), machine: machine.into() }
     }
 
     pub fn machine(&self) -> &str {
@@ -1180,7 +1180,7 @@ impl HostFs {
 
     /// Swap in a freshly connected client after local herdr-core restarts.
     pub fn rebind_client(&self, client: HcClient) {
-        *self.client.write() = client;
+        *self.client.write() = client.posix_only();
     }
 
     fn client(&self) -> HcClient {
@@ -3068,7 +3068,7 @@ pub struct RemoteGit {
 impl RemoteGit {
     pub fn new(client: HcClient, machine: impl Into<String>, worktree: impl Into<String>) -> Self {
         Self {
-            client: Arc::new(RwLock::new(client)),
+            client: Arc::new(RwLock::new(client.posix_only())),
             machine: machine.into(),
             worktree: worktree.into(),
             verified_root: Arc::new(Mutex::new(false)),
@@ -3129,7 +3129,7 @@ impl RemoteGit {
 
     /// Swap in a freshly connected client after local herdr-core restarts.
     pub fn rebind_client(&self, client: HcClient) {
-        *self.client.write() = client;
+        *self.client.write() = client.posix_only();
         *self.verified_root.lock() = false;
     }
 

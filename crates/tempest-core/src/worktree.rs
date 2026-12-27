@@ -25,6 +25,7 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
+use crate::host_worktrees::without_sign_ins;
 use crate::types::VcsType;
 use crate::vcs::{
     BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
@@ -588,12 +589,14 @@ pub struct WorktreeManager {
     remote_repos_cache: HashMap<String, Vec<String>>,
 }
 
-/// The address git printed as the value of a remote's `url`. None for one of
-/// several lines: its first alone would be another remote's.
+/// The address git fetches from, of those it printed as the values of a
+/// remote's `url` (`config --null --get-all`): the first, or the first after
+/// an empty one, which starts the list over. None for one of several lines: its
+/// first alone would be another remote's.
 pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
-    let mut lines = printed.lines();
-    let url = lines.next().filter(|_| lines.next().is_none())?;
-    (!url.is_empty()).then(|| url.to_owned())
+    let values: Vec<&str> = printed.split_terminator('\0').collect();
+    let url = values.rsplit(|value| value.is_empty()).next()?.first()?;
+    (!url.contains('\n')).then(|| (*url).to_owned())
 }
 
 /// Whether a worktree may be called this: one plain directory name.
@@ -1793,8 +1796,22 @@ impl WorktreeManager {
     /// The address of a Git repository's `origin` (or of its only
     /// remote), which is what another machine would clone it from.
     pub fn origin_url(&self, repo_path: &str) -> Option<String> {
+        self.read_origin_url(repo_path).ok().flatten()
+    }
+
+    /// [`Self::origin_url`], or why git could not tell.
+    pub fn read_origin_url(&self, repo_path: &str) -> Result<Option<String>, String> {
         let git = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
-        let names = git.output(&["remote"], Path::new(repo_path)).ok()?;
+        let ask = |args: &[&str]| {
+            git.output(args, Path::new(repo_path)).map_err(|error| error.to_string())
+        };
+        let failed = |args: &str, said: &str| {
+            Err(format!("git {args} failed: {}", without_sign_ins(said.trim())))
+        };
+        let names = ask(&["remote"])?;
+        if names.code != 0 {
+            return failed("remote", &names.stderr);
+        }
         let names: Vec<&str> =
             names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
         let remote = if names.contains(&"origin") {
@@ -1802,16 +1819,17 @@ impl WorktreeManager {
         } else if names.len() == 1 {
             names[0]
         } else {
-            return None;
+            return Ok(None);
         };
         // As configured, not as `insteadOf` rewrites it.
         let key = format!("remote.{remote}.url");
-        let url = git.output(&["config", "--get", &key], Path::new(repo_path)).ok()?;
-        if url.code != 0 {
-            return None;
+        let url = ask(&["config", "--null", "--get-all", &key])?;
+        // 1 is for one that is not set.
+        if !matches!(url.code, 0 | 1) {
+            return failed("config", &url.stderr);
         }
-        let url = printed_remote_url(&url.stdout)?.trim().to_owned();
-        (!url.is_empty()).then_some(url)
+        let url = printed_remote_url(&url.stdout).map(|url| url.trim().to_owned());
+        Ok(url.filter(|url| !url.is_empty()))
     }
 
     /// [`Self::origin_url`] for every Git repository, by its path.
@@ -2633,6 +2651,28 @@ mod tests {
             manager.branch_name(&created.worktree.path).as_deref(),
             Some("issue-17-fix-bookmark-order")
         );
+    }
+
+    #[test]
+    fn a_repository_is_known_by_the_address_git_fetches_from() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let repo = repo_path.display().to_string();
+        let manager = fixture.manager();
+        assert_eq!(manager.origin_url(&repo), None);
+        sh(&repo_path, "git remote add origin git@a.test:team/app.git");
+        sh(&repo_path, "git remote set-url --add origin git@b.test:mirror/app.git");
+        assert_eq!(manager.origin_url(&repo).as_deref(), Some("git@a.test:team/app.git"));
+
+        // That git could not tell is not the same as having none.
+        assert_eq!(manager.read_origin_url(&repo), Ok(manager.origin_url(&repo)));
+        let config = repo_path.join(".git/config");
+        let good = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{good}[remote")).unwrap();
+        let error = manager.read_origin_url(&repo).unwrap_err();
+        assert!(error.contains("bad config"), "{error}");
+        assert_eq!(manager.origin_url(&repo), None);
+        assert!(manager.read_origin_url("/nonexistent/app").is_err());
     }
 
     #[test]

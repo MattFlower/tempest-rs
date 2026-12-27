@@ -94,8 +94,17 @@ only: a worktree someone asks for is made where they asked.
   A launch left over from an earlier run goes ahead only if the folder is still
   this repository's (`TicketHosts::find`): in a clone of its remote as it is now
   or as it was when the worktree was made (`hostRemote`, a fingerprint: an
-  address can hold a token). It is kept while the host, or its git, cannot say,
-  and the user is told when it is given up, unless the folder is simply gone.
+  address can hold a token). Elsewhere a clone the sidebar links to the
+  repository is its clone whatever its remote is, but another project can have
+  been put at that path since, so no agent is started there without one of those
+  remotes (`not_to_start_in`). Ports and case count there (`same_endpoint`), as
+  they do not where a clone is linked (`same_remote`). A clone with no remote it
+  can be known by has to have the commit the worktree was made at
+  (`hostCommit`). All of it is asked again right before the agent is started
+  (`launch_in_host_worktree`), as preparing that takes a while. An agent that
+  already runs there is left alone, and its worktree listed. The launch is kept
+  while the host, or git there or here, cannot say, and the user is told when it
+  is given up, unless the folder is simply gone.
 - **The record of a launch on a host outlives the launch**: it goes
   once the worktree and its clone are in the saved `hosts.json`
   (`AppCore::keep_on_host`). A Tempest that ended before then lists them from the

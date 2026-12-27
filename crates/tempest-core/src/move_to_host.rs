@@ -404,6 +404,13 @@ pub fn normalize_remote_endpoint(url: &str) -> Option<String> {
     Some(format!("{host_key}/{path}"))
 }
 
+/// Whether two remotes' addresses lead to the same repository on the same
+/// server. Stricter than [`host_worktrees::same_remote`]: another port can be
+/// another server, and paths that differ in case other repositories.
+pub fn same_endpoint(a: &str, b: &str) -> bool {
+    normalize_remote_endpoint(a).is_some_and(|a| normalize_remote_endpoint(b) == Some(a))
+}
+
 fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
     if hostport.is_empty() {
         return None;
@@ -3959,6 +3966,9 @@ mod tests {
             normalize_remote_endpoint("ssh://git@git.corp:2222/team/app.git"),
             Some("git.corp:2222/team/app".to_owned())
         );
+        assert!(same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/app"));
+        assert!(!same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/App"));
+        assert!(!same_endpoint("/tmp/repo.git", "/tmp/repo.git"));
         assert_eq!(normalize_remote_endpoint("/tmp/repo.git"), None);
         assert_eq!(normalize_remote_endpoint("file:///tmp/repo.git"), None);
     }

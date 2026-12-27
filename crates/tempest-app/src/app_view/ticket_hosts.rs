@@ -29,6 +29,7 @@ use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages, one_line,
     unique_issue_names,
 };
+use tempest_core::move_to_host::same_endpoint;
 use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::{AgentKind, VcsType};
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
@@ -151,9 +152,20 @@ pub(super) struct KeptOnHost {
     pub listed: HostListing,
 }
 
+/// What tells the clone a worktree on a host was made in from another one that
+/// has been put at its path since.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MadeFrom {
+    /// The fingerprint of its remote.
+    pub remote: Option<String>,
+    /// The commit the worktree was made at, if it had no remote it could be
+    /// known by.
+    pub commit: Option<String>,
+}
+
 /// What became of a worktree an earlier run made on a host.
-pub(super) enum Found {
-    Kept(KeptOnHost),
+pub(super) enum Found<T = KeptOnHost> {
+    Kept(T),
     /// Its folder is no longer there.
     Gone,
     /// It cannot be taken for the repository's any more, and why.
@@ -168,6 +180,7 @@ pub(super) struct HostTicketWorktree {
     client: HcClient,
     folder: String,
     branch: String,
+    pub made_from: MadeFrom,
     /// What the user is told about how it was made.
     pub notes: Vec<String>,
 }
@@ -191,11 +204,6 @@ impl<W> From<String> for NotMade<W> {
 }
 
 impl HostTicketWorktree {
-    /// The fingerprint of the remote of the clone it was made in.
-    pub fn made_from(&self) -> Option<String> {
-        self.kept.repo.origin.as_deref().map(host_worktrees::remote_fingerprint)
-    }
-
     pub fn save_images(
         &self,
         images: DownloadedImages,
@@ -534,6 +542,14 @@ impl TicketHosts {
         };
         reservation.attach(&path);
         self.own.borrow_mut().push(path.clone());
+        let made_from = MadeFrom {
+            remote: started.origin.as_deref().map(host_worktrees::remote_fingerprint),
+            // Without it, no agent is started there by a later run.
+            commit: match started.origin {
+                Some(_) => None,
+                None => host_worktrees::head_commit(&*runner, &folder).ok(),
+            },
+        };
         let prepare_error = host_worktrees::prepare_worktree(&*runner, &prepare_script, &folder);
 
         let mut notes = Vec::new();
@@ -572,6 +588,7 @@ impl TicketHosts {
             client: client.clone(),
             folder,
             branch: started.created.branch,
+            made_from,
             notes,
         })
     }
@@ -593,9 +610,21 @@ impl TicketHosts {
     }
 
     /// Look for a worktree of the repository made on a host by an earlier run,
-    /// in a clone of the remote with the fingerprint `made_from`. `Err` when
-    /// the host could not say.
-    pub fn find(&self, path: &str, made_from: Option<&str>) -> Result<Found, String> {
+    /// in the clone `made_from` tells of. `Err` when that could not be told.
+    /// Before an agent is started there, ask [`Self::not_to_start_in`] too.
+    pub fn find(&self, path: &str, made_from: &MadeFrom) -> Result<Found, String> {
+        let repo = match self.find_clone(path, made_from)? {
+            Found::Kept(repo) => repo,
+            Found::Gone => return Ok(Found::Gone),
+            Found::NotOurs(why) => return Ok(Found::NotOurs(why)),
+        };
+        let runner = self.runner(&repo.machine)?;
+        let listed = host_worktrees::list_worktrees(runner.as_ref(), &repo.path)?;
+        Ok(Found::Kept(KeptOnHost { repo, listed }))
+    }
+
+    /// The clone of a worktree that [`Self::find`] looks for.
+    fn find_clone(&self, path: &str, made_from: &MadeFrom) -> Result<Found<HostRepo>, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
             return Ok(Found::NotOurs(format!("{} is not on a host", one_line(path))));
         };
@@ -618,37 +647,105 @@ impl TicketHosts {
             _ => return Err(format!("{host_name} could not say whether {folder_name} is there")),
         }
         let there = host_worktrees::probe_repo(runner, folder)
-            .map_err(|error| format!("{host_name}: {error}"))?;
-        let origin = self.manager.lock().origin_url(&self.repo.path);
-        let ours = |main: &str, theirs: Option<&str>| {
-            // The repository's address here can have changed since.
-            let same_remote = |theirs: &str| {
-                origin.as_deref().is_some_and(|ours| host_worktrees::same_remote(ours, theirs))
-                    || made_from
-                        .is_some_and(|made| host_worktrees::remote_fingerprint(theirs) == made)
-            };
-            match self.folders.repo_at(machine, main).and_then(|kept| kept.local_repo.as_ref()) {
-                Some(local) => *local == self.repo.path,
-                None => theirs.is_some_and(same_remote),
-            }
+            .map_err(|error| format!("{host_name}: {error}"))?
+            .filter(|probe| probe.toplevel == folder);
+        let linked = there.as_ref().and_then(|probe| {
+            self.folders.repo_at(machine, &probe.main).and_then(|kept| kept.local_repo.as_ref())
+        });
+        let ours = match (&there, linked) {
+            (None, _) => false,
+            (Some(_), Some(local)) => *local == self.repo.path,
+            (Some(probe), None) => match &probe.origin {
+                Some(theirs) => {
+                    self.is_known_remote(theirs, made_from, host_worktrees::same_remote)?
+                }
+                None => false,
+            },
         };
-        let Some(probe) = there
-            .filter(|probe| probe.toplevel == folder && ours(&probe.main, probe.origin.as_deref()))
-        else {
+        let Some(probe) = there.filter(|_| ours) else {
             return Ok(Found::NotOurs(format!(
                 "{folder_name} on {host_name} is no longer a worktree of this repository"
             )));
         };
-        let listed = host_worktrees::list_worktrees(runner, &probe.main)?;
-        let repo = HostRepo {
+        Ok(Found::Kept(HostRepo {
             machine: machine.to_owned(),
             name: last_part(&probe.main),
             path: probe.main,
             local_repo: Some(self.repo.path.clone()),
             origin: probe.origin,
             managed: false,
+        }))
+    }
+
+    /// Why an agent that waits is not to be started in the worktree at `path`,
+    /// going by what is there now, if so. `Err` when that could not be told.
+    pub fn not_to_start_at(
+        &self,
+        path: &str,
+        made_from: &MadeFrom,
+    ) -> Result<Option<String>, String> {
+        match self.find_clone(path, made_from)? {
+            Found::Kept(clone) => self.not_to_start_in(&clone, made_from),
+            Found::Gone => Ok(Some(format!("{} is gone", one_line(path)))),
+            Found::NotOurs(why) => Ok(Some(why)),
+        }
+    }
+
+    /// Whether a clone's remote, `theirs`, is what it was when a worktree was
+    /// made there, or is the `same` as the repository's. `Err` when the
+    /// repository's could not be read.
+    fn is_known_remote(
+        &self,
+        theirs: &str,
+        made_from: &MadeFrom,
+        same: fn(&str, &str) -> bool,
+    ) -> Result<bool, String> {
+        if made_from.remote.as_ref() == Some(&host_worktrees::remote_fingerprint(theirs)) {
+            return Ok(true);
+        }
+        // The repository's address here can have changed since.
+        let ours = self.manager.lock().read_origin_url(&self.repo.path).map_err(|error| {
+            format!("the remote of {} could not be read: {error}", one_line(&self.repo.name))
+        })?;
+        Ok(ours.is_some_and(|ours| same(&ours, theirs)))
+    }
+
+    /// Why an agent that was to work in a worktree in `clone` is not to be
+    /// started there, if so. The sidebar's link says which repository a clone
+    /// is shown under, and goes by its path: another project can have been put
+    /// there since. `Err` when that could not be told.
+    pub fn not_to_start_in(
+        &self,
+        clone: &HostRepo,
+        made_from: &MadeFrom,
+    ) -> Result<Option<String>, String> {
+        let (path, machine) = (one_line(&clone.path), one_line(&clone.machine));
+        if clone.origin.is_none() && made_from.remote.is_none() {
+            let is_the_one = match &made_from.commit {
+                Some(commit) => host_worktrees::has_commit(
+                    self.runner(&clone.machine)?.as_ref(),
+                    &clone.path,
+                    commit,
+                )
+                .map_err(|error| format!("{machine}: {error}"))?,
+                None => false,
+            };
+            return Ok((!is_the_one).then(|| {
+                format!(
+                    "{path} on {machine} has no remote it can be known by, and nothing else shows \
+                     that its worktree was made there"
+                )
+            }));
+        }
+        let is_known = match &clone.origin {
+            Some(theirs) => self.is_known_remote(theirs, made_from, same_endpoint)?,
+            None => false,
         };
-        Ok(Found::Kept(KeptOnHost { repo, listed }))
+        Ok((!is_known).then(|| {
+            format!(
+                "the remote of {path} on {machine} is not what it was when its worktree was made"
+            )
+        }))
     }
 }
 
@@ -656,9 +753,10 @@ fn last_part(path: &str) -> String {
     path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
 }
 
-/// What went wrong on each host, one after another. Further lines of an error
-/// are indented: what a program said there could pass for another host's.
-fn listed_errors(errors: &[String]) -> String {
+/// What went wrong on each host, or with each ticket, one after another.
+/// Further lines of an error are indented: what a program said there could pass
+/// for another's.
+pub(super) fn listed_errors(errors: &[String]) -> String {
     let errors: Vec<String> = errors.iter().map(|error| error.replace('\n', "\n    ")).collect();
     errors.join("\n")
 }

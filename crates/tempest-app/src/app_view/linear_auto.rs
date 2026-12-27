@@ -41,7 +41,9 @@ use tempest_core::worktree::{SourceRepo, Worktree};
 use tempest_linear::{ClaimOutcome, Error as LinearError, TeamWithStates};
 
 use super::core::AppCore;
-use super::ticket_hosts::{Found, HostTicketWorktree, KeptOnHost, host_env, is_on_host, runs_here};
+use super::ticket_hosts::{
+    Found, HostTicketWorktree, KeptOnHost, NotMade, host_env, is_on_host, runs_here,
+};
 
 /// How often the loop checks whether any repository is due for a Linear poll.
 const TICK: Duration = Duration::from_secs(5);
@@ -1410,62 +1412,74 @@ impl AppCore {
                             CapacityFull,
                             Failed(String),
                         }
+                        // To be asked with the manager's lock held.
+                        let in_the_way = |live_wts: &[Worktree]| {
+                            let live_links_now = load_live_disk_links();
+                            let own = own_paths(live_wts);
+                            if live_links_now.values().any(|own| *own == ticket) {
+                                return Some(CreateAttempt::AlreadyLinked);
+                            }
+                            if taken_ids(&live_links_now, &own).contains(&id_upper) {
+                                return Some(CreateAttempt::CopyLinked);
+                            }
+                            let repo_active_now = own
+                                .iter()
+                                .filter(|path| live_links_now.contains_key(&canon(path)))
+                                .count();
+                            (repo_active_now >= max_concurrent)
+                                .then_some(CreateAttempt::CapacityFull)
+                        };
                         let attempt = {
                             let mut mgr = manager.lock();
-                            let live_links_now = load_live_disk_links();
                             let live_wts = mgr.current_worktrees(&repo.id);
-                            let own = own_paths(&live_wts);
-                            if live_links_now.values().any(|own| *own == ticket) {
-                                CreateAttempt::AlreadyLinked
-                            } else if taken_ids(&live_links_now, &own).contains(&id_upper) {
-                                CreateAttempt::CopyLinked
+                            if let Some(attempt) = in_the_way(&live_wts) {
+                                attempt
+                            } else if place.is_some() {
+                                CreateAttempt::Clear
                             } else {
-                                let repo_active_now = own
+                                let existing_wt_names: HashSet<String> = live_wts
                                     .iter()
-                                    .filter(|path| live_links_now.contains_key(&canon(path)))
-                                    .count();
-                                if repo_active_now >= max_concurrent {
-                                    CreateAttempt::CapacityFull
-                                } else if place.is_some() {
-                                    CreateAttempt::Clear
-                                } else {
-                                    let existing_wt_names: HashSet<String> = live_wts
-                                        .iter()
-                                        .map(|wt| wt.name.to_ascii_lowercase())
-                                        .collect();
-                                    let existing_local_branches: HashSet<String> = mgr
-                                        .local_branches(&repo.id)
-                                        .into_iter()
-                                        .map(|name| name.to_ascii_lowercase())
-                                        .collect();
-                                    let (wt_name, branch_name) = unique_issue_names(
-                                        &detail,
-                                        &existing_wt_names,
-                                        &existing_local_branches,
-                                    );
-                                    match mgr.create_worktree_from_issue(
-                                        &repo.id,
-                                        Some(&wt_name),
-                                        Some(&branch_name),
-                                        &detail,
-                                    ) {
-                                        Ok(created) => CreateAttempt::Created(
-                                            TicketWorktree::Here(Box::new(created)),
-                                        ),
-                                        Err(err) => CreateAttempt::Failed(err.0),
-                                    }
+                                    .map(|wt| wt.name.to_ascii_lowercase())
+                                    .collect();
+                                let existing_local_branches: HashSet<String> = mgr
+                                    .local_branches(&repo.id)
+                                    .into_iter()
+                                    .map(|name| name.to_ascii_lowercase())
+                                    .collect();
+                                let (wt_name, branch_name) = unique_issue_names(
+                                    &detail,
+                                    &existing_wt_names,
+                                    &existing_local_branches,
+                                );
+                                match mgr.create_worktree_from_issue(
+                                    &repo.id,
+                                    Some(&wt_name),
+                                    Some(&branch_name),
+                                    &detail,
+                                ) {
+                                    Ok(created) => CreateAttempt::Created(TicketWorktree::Here(
+                                        Box::new(created),
+                                    )),
+                                    Err(err) => CreateAttempt::Failed(err.0),
                                 }
                             }
                         };
                         // On a host without the manager's lock: a clone there
                         // can take minutes, and the window needs the manager.
+                        // Nothing holds the repository's place meanwhile, so
+                        // it is looked at again once the worktree is there.
                         let attempt = match (attempt, place) {
                             (CreateAttempt::Clear, Some(place)) => {
-                                match ticket_hosts.make(place, &systems, &detail) {
+                                match ticket_hosts.make(place, &systems, &detail, in_the_way) {
                                     Ok(made) => CreateAttempt::Created(TicketWorktree::OnHost(
                                         Box::new(made),
                                     )),
-                                    Err(error) => CreateAttempt::Failed(error),
+                                    Err(NotMade::InTheWay { what, left }) => {
+                                        let left = left.map(|left| (id_upper.clone(), left));
+                                        failed_issues.extend(left);
+                                        what
+                                    }
+                                    Err(NotMade::Failed(error)) => CreateAttempt::Failed(error),
                                 }
                             }
                             (attempt, _) => attempt,
@@ -1908,6 +1922,7 @@ mod tests {
     use crate::app_view::test_support::{
         app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
+    use crate::app_view::ticket_hosts::{HostTicketWorktree, NotMade, TicketHosts, TicketPlace};
 
     fn connect_fake_linear(
         fake: &FakeLinear,
@@ -3797,6 +3812,19 @@ mod tests {
         fake.issue_state(id).unwrap()
     }
 
+    /// Make a worktree on a Linux host with nothing in its way.
+    fn make_on_linux(
+        hosts: &TicketHosts,
+        place: TicketPlace,
+        issue: &tempest_core::issue::IssueDetail,
+    ) -> Result<HostTicketWorktree, String> {
+        let nothing = |_: &[_]| None::<std::convert::Infallible>;
+        hosts.make(place, &[HostOs::Linux], issue, nothing).map_err(|error| match error {
+            NotMade::Failed(error) => error,
+            NotMade::InTheWay { what, .. } => match what {},
+        })
+    }
+
     #[gpui_kit::test]
     fn a_ticket_for_another_system_is_left_unclaimed_and_holds_nothing_up(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
@@ -3935,8 +3963,7 @@ mod tests {
             let place = place.unwrap_or_else(|why| panic!("{why}"));
             assert!(place.suits(&[]) && place.suits(&[HostOs::Linux]));
             assert!(!place.suits(&[HostOs::Windows]));
-            hosts
-                .make(place, &[HostOs::Linux], &ticket(id, "me/task"))
+            make_on_linux(&hosts, place, &ticket(id, "me/task"))
                 .unwrap_or_else(|why| panic!("{why}"))
         };
         let folder_of = |path: &str| path.strip_prefix("ssh://box").unwrap().to_owned();
@@ -4033,9 +4060,7 @@ mod tests {
         };
         let (_fake, repo) = connect(&view, cx);
         let linux = [HostOs::Linux];
-        let refusal = |hosts: &super::super::ticket_hosts::TicketHosts| {
-            hosts.place(&linux).err().expect("no host")
-        };
+        let refusal = |hosts: &TicketHosts| hosts.place(&linux).err().expect("no host");
         let hosts = |cx: &mut gpui_kit::VisualTestContext| {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
@@ -4053,7 +4078,7 @@ mod tests {
         let this_poll = hosts(cx);
         let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
         let issue = ticket("TEM-1", "me/task");
-        let why = this_poll.make(place, &linux, &issue).err().expect("no worktree");
+        let why = make_on_linux(&this_poll, place, &issue).err().expect("no worktree");
         assert!(why.starts_with("box: ") && why.contains("already there"), "{why}");
         assert!(refusal(&this_poll).contains("no connected Linux host"));
         // The next poll asks again, and the room was let go.
@@ -4066,11 +4091,11 @@ mod tests {
         let this_poll = hosts(cx);
         let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
         let other = ticket("TEM-2", "me/other");
-        let why = this_poll.make(place, &linux, &other).err().expect("no room for it");
+        let why = make_on_linux(&this_poll, place, &other).err().expect("no room for it");
         assert!(why.starts_with("box: ") && why.contains("tempest/worktrees"), "{why}");
         std::fs::remove_file(&in_the_way).unwrap();
         let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
-        let made = this_poll.make(place, &linux, &issue).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&this_poll, place, &issue).unwrap_or_else(|why| panic!("{why}"));
         let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
         tempest_core::placement::release_worktree(&paths, &made.path);
 
@@ -4098,6 +4123,141 @@ mod tests {
             app.core.update(cx, |core, _| core.machines[0].id = "another".into());
         });
         assert!(refusal(&hosts(cx)).contains("no connected Linux host"));
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_gives_way_to_a_worktree_made_while_its_host_was_at_work(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tw", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                (core.manager.clone().unwrap(), core.paths.clone())
+            })
+        });
+        let far = |name: &str| Path::new(&home).join(name);
+
+        // Git there takes its time over each checkout, in a new clone and in
+        // a new worktree, for as long as `slow` exists.
+        let (slow, waiting) = (far("slow"), far("waiting"));
+        let hook = far("template/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nn=0\nwhile [ -e '{}' ] && [ $n -lt 200 ]; do\n  touch '{}'\n  \
+             n=$((n + 1))\n  sleep 0.1\ndone\n",
+            slow.display(),
+            waiting.display()
+        );
+        std::fs::write(&hook, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&hook, mode).unwrap();
+        let mut config = std::fs::read_to_string(far(".gitconfig")).unwrap();
+        config.push_str(&format!("[init]\n\ttemplateDir = {}\n", far("template").display()));
+        std::fs::write(far(".gitconfig"), config).unwrap();
+        // Preparing a worktree there notes which tickets had theirs by then.
+        let noted = far("noted");
+        let settings = tempest_core::config::RepoSettings {
+            prepare_script: format!(
+                "case \"$(pwd)\" in '{home}'/*) cp '{}' '{}';; esac",
+                paths.issue_links_file().display(),
+                noted.display()
+            ),
+            ..Default::default()
+        };
+        manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+
+        // Someone makes a worktree from an issue while git there is at it. On
+        // a thread of its own: the test's runs the poll.
+        let by_hand = |id: &str| {
+            std::fs::write(&slow, "").unwrap();
+            let (manager, repo_id, issue) =
+                (manager.clone(), repo.id.clone(), ticket(id, &format!("by-hand/{id}")));
+            let (slow, waiting) = (slow.clone(), waiting.clone());
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while !waiting.exists() {
+                    assert!(std::time::Instant::now() < deadline, "git there never began");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let made = manager.lock().create_worktree_from_issue(&repo_id, None, None, &issue);
+                std::fs::remove_file(slow).unwrap();
+                made.unwrap().worktree
+            })
+        };
+        let clone = far("tempest/repos/app");
+        let there = |args: &[&str]| -> Vec<String> {
+            let out = std::process::Command::new("git").args(args).current_dir(&clone).output();
+            String::from_utf8(out.unwrap().stdout).unwrap().lines().map(str::to_owned).collect()
+        };
+        let nothing_is_left_there = || {
+            assert_eq!(there(&["worktree", "list"]).len(), 1, "only the clone itself");
+            assert_eq!(there(&["branch", "--list"]).len(), 1, "only the default branch");
+            assert!(!noted.exists(), "nothing was prepared");
+        };
+        let linked =
+            || -> Vec<String> { IssueLinkStore::load(&paths).all().keys().cloned().collect() };
+
+        // 1. During the clone, another ticket takes the last place.
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        let other = by_hand("TEM-2");
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        let other = other.join().unwrap();
+        assert_eq!(state(&fake, "TEM-1"), "Todo");
+        assert_eq!(fake.attachment_claim_id("TEM-1"), None);
+        assert_eq!(linked(), [other.path.as_str()]);
+        nothing_is_left_there();
+
+        // 2. While the worktree is made, the same ticket is begun by hand:
+        //    it stays claimed, for that worktree.
+        manager.lock().archive_worktree(&other.id, true).unwrap();
+        std::fs::remove_file(&waiting).unwrap();
+        let same = by_hand("TEM-1");
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        let same = same.join().unwrap();
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        assert_eq!(linked(), [same.path.as_str()]);
+        nothing_is_left_there();
+        manager.lock().archive_worktree(&same.id, true).unwrap();
+
+        // 3. A worktree or a branch that cannot be removed again is told of.
+        let hosts = view.update(cx, |app, cx| {
+            app.core
+                .update(cx, |core, _| core.ticket_hosts(&repo, manager.clone(), AgentKind::Claude))
+        });
+        let left_by = |id: &str, hold: &dyn Fn(&str)| {
+            let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+            let issue = ticket(id, &format!("me/{id}"));
+            let in_the_way = |_: &[_]| {
+                let listed = there(&["worktree", "list", "--porcelain"]);
+                let made = listed.iter().rev().find_map(|line| line.strip_prefix("worktree "));
+                hold(made.unwrap());
+                Some(made.unwrap().to_owned())
+            };
+            match hosts.make(place, &[HostOs::Linux], &issue, in_the_way) {
+                Err(NotMade::InTheWay { what, left }) => (what, left.expect("something is left")),
+                _ => panic!("it is not kept, nor given up for another reason"),
+            }
+        };
+        let (_, left) = left_by("TEM-3", &|_| {
+            std::fs::write(clone.join(".git/refs/heads/me/TEM-3.lock"), "").unwrap();
+        });
+        assert!(left.starts_with("The branch made for it on box could not be deleted: "), "{left}");
+        let (folder, left) = left_by("TEM-5", &|made| git(&clone, &["worktree", "lock", made]));
+        let expected = format!("made for it at ssh://box{folder} could not be removed: ");
+        assert!(left.contains(&expected), "{left}");
+        assert_eq!(linked(), [""; 0]);
+
+        // 4. With nothing in the way the next ticket goes there, its place
+        //    taken before its worktree is prepared.
+        add_issue(&fake, "TEM-4", "Fix it", &["linux"]);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(state(&fake, "TEM-4"), "In Progress");
+        let [path] = &linked()[..] else { panic!("one worktree") };
+        assert!(path.starts_with("ssh://box"), "{path}");
+        assert!(std::fs::read_to_string(&noted).unwrap().contains(path));
     }
 
     #[gpui_kit::test]

@@ -1163,6 +1163,16 @@ pub fn run_prepare_script(
     }))
 }
 
+/// [`run_prepare_script`] unless `script` is blank. Returns what went wrong,
+/// if only that it could not be run.
+pub fn prepare_worktree(runner: &dyn HostRunner, script: &str, worktree: &str) -> Option<String> {
+    if script.trim().is_empty() {
+        return None;
+    }
+    run_prepare_script(runner, script, worktree)
+        .unwrap_or_else(|error| Some(format!("The prepare script could not be run: {error}")))
+}
+
 /// A worktree to start on a machine, for a repository that may not be
 /// there yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1237,13 +1247,8 @@ pub fn start_worktree(
             use_existing_branch: start.use_existing_branch,
         },
     )?;
-    let prepare_error = match start.prepare_script.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(script) => match run_prepare_script(runner, script, &created.path) {
-            Ok(failed) => failed,
-            Err(error) => Some(format!("The prepare script could not be run: {error}")),
-        },
-        None => None,
-    };
+    let script = start.prepare_script.as_deref().unwrap_or_default();
+    let prepare_error = prepare_worktree(runner, script, &created.path);
     let listed = list_worktrees(runner, &repo)?;
     Ok(StartedHostWorktree { repo, origin: probe.origin, cloned, created, listed, prepare_error })
 }

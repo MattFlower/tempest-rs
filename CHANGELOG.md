@@ -13,6 +13,20 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.55.1] - 2026-12-26
+
+### Fixed
+
+- **Agents now get the images in Linear and ptrack issues.** Before, an agent started on an issue got only its text, with links to images it could not open. Tempest now downloads the images in the issue's description and comments and tells the agent where they are, for tickets picked up automatically, for **New Worktree → From Linear** and **From ptrack**, and for `tempest worktree create --from-issue` with an agent. They are saved in the worktree under `.tempest/issue-images`, which Git ignores. If an image cannot be downloaded, or is more than Mistral Vibe can be given (8 images of up to 7 MiB each), both you and the agent are told.
+
+### Changed
+
+- **Change Review runs Codex without your saved memories or session history.**
+  With memories turned on in `~/.codex/config.toml`, Codex used to search them
+  while it reviewed, so a review could depend on your earlier sessions. It no
+  longer does, and Codex's review runs are no longer saved among your Codex
+  sessions, where they could become input to later memories.
+
 ## [0.55.0] - 2026-12-26
 
 ### Added

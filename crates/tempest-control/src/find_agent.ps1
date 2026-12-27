@@ -24,8 +24,9 @@ $paths = @(
 )
 if (-not ($paths -join '')) { $paths = @($env:Path) }
 $paths += "$env:USERPROFILE\.local\bin", "$env:APPDATA\npm"
-$folders = ($paths -join ';').Split(';') |
-  ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\') } |
+# A folder with a `;` in its name is quoted there.
+$folders = $paths | ForEach-Object { [regex]::Matches("$_", '(?:[^;"]|"[^"]*"?)+') } |
+  ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Value.Replace('"', '').Trim()).TrimEnd('\') } |
   Where-Object { $_ -and [IO.Path]::IsPathRooted($_) } |
   Select-Object -Unique
 
@@ -48,18 +49,27 @@ foreach ($folder in $folders) {
   if ([IO.File]::Exists("$folder\$name.exe")) { Say "$folder\$name.exe" 0 }
   $shim = "$folder\$name.cmd"
   if (-not [IO.File]::Exists($shim)) { continue }
-  foreach ($line in [IO.File]::ReadAllLines($shim)) {
-    $found = [regex]::Match($line, $call)
-    if (-not $found.Success) { continue }
-    $target = [IO.Path]::GetFullPath((Join-Path $folder $found.Groups['target'].Value))
-    if (-not [IO.File]::Exists($target)) { continue }
-    if ($target -like '*.exe') { Say $target 0 }
-    if ($target -notmatch '\.[cm]?js$') { continue }
+  # Which of its lines is run can depend on anything, so all that pass on the
+  # arguments have to start the same.
+  $ways = @([IO.File]::ReadAllLines($shim) |
+    Where-Object { $_.Contains('%*') -and $_ -notmatch '^\s*@?\s*(::|(rem|echo)\b)' } |
+    ForEach-Object {
+      $found = [regex]::Match($_, $call)
+      if ($found.Success) { $found.Groups['flags'].Value.Trim() + "`n" + $found.Groups['target'].Value }
+      else { '' }
+    } | Select-Object -Unique)
+  if ($ways.Count -eq 1 -and $ways[0]) {
+    $flags, $target = $ways[0].Split("`n")
+    $target = [IO.Path]::GetFullPath((Join-Path $folder $target))
     $node = "$folder\node.exe"
     if (-not [IO.File]::Exists($node)) { $node = Find 'node.exe' }
-    if (-not $node) { continue }
-    $flags = $found.Groups['flags'].Value.Split([char[]]" `t", [StringSplitOptions]::RemoveEmptyEntries)
-    Say (@($node) + @($flags) + @($target)) 0
+    if ([IO.File]::Exists($target)) {
+      if ($target -like '*.exe') { Say $target 0 }
+      if ($node -and $target -match '\.[cm]?js$') {
+        $flags = $flags.Split([char[]]" `t", [StringSplitOptions]::RemoveEmptyEntries)
+        Say (@($node) + @($flags) + @($target)) 0
+      }
+    }
   }
   # A terminal would start this one, not what a later folder has.
   Say $shim 4

@@ -79,6 +79,12 @@ pub(crate) fn whole_drive(path: &str) -> String {
     if root.len() == "D:/".len() && is_drive_path(&root) { root } else { path.to_owned() }
 }
 
+/// Whether a path is one that only the shell of Git for Windows understands
+/// (`/c/Users/me`, `/tmp`). What is started in it is started by Windows.
+pub fn is_git_shell_path(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//")
+}
+
 /// A shell line that succeeds if there is a folder at this full path. `C:/app`
 /// is one on Windows only: elsewhere it would be looked for in the folder the
 /// line is run in.
@@ -3695,6 +3701,12 @@ mod tests {
         assert_eq!(folder_query("C:"), None);
         let names = ["Users".to_owned(), "Windows".to_owned()];
         assert_eq!(complete_folder("C:/U", &names).as_deref(), Some("C:/Users/"));
+    }
+
+    #[test]
+    fn the_paths_of_gits_own_shell_are_told_from_those_of_windows() {
+        assert!(["/c/Users/me", "/tmp", "/"].into_iter().all(is_git_shell_path));
+        assert!(!["C:/Users/me", "//server/share"].into_iter().any(is_git_shell_path));
     }
 
     #[test]

@@ -1012,7 +1012,11 @@ impl AppCore {
                                 host_fs::prepare_host_agent_launch_with(
                                     host.client(),
                                     &req,
-                                    &host_fs::HostAgentOptions { use_omlx, ..Default::default() },
+                                    &host_fs::HostAgentOptions {
+                                        use_omlx,
+                                        approved_target: approved_target.as_deref(),
+                                        ..Default::default()
+                                    },
                                 )
                                 .map(PrepOutcome::Launch)
                             })
@@ -2455,11 +2459,20 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let line = hosts::folder_is_there_line(&looked);
-                    host.client().exec(Some(&asked), &line, None, ASK_WITHIN)
+                    let client = host.client();
+                    let ran = client.exec(Some(&asked), &line, None, ASK_WITHIN)?;
+                    // Asked of the shell of Git for Windows, if it has no other.
+                    let usable = client.known_windows(&asked).is_none()
+                        || !hosts::is_git_shell_path(&looked);
+                    Ok::<_, tempest_hc::HcError>((ran, usable))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
-                Ok(ran) if ran.succeeded() => {
+                Ok((_, false)) => this.fail_dialog(
+                    format!("{machine} runs Windows: give the folder's path from its drive, C:/…"),
+                    cx,
+                ),
+                Ok((ran, _)) if ran.succeeded() => {
                     let added = this.core.update(cx, |core, cx| {
                         let worktree = core.host_folders.add(&machine, &path)?;
                         core.save_host_folders(cx);

@@ -409,6 +409,7 @@ fn build_host_agent_env(
 fn windows_command(
     client: &HcClient,
     machine: &str,
+    approved_target: Option<&str>,
     folder: &str,
     spec: &hosts::HostAgentSpec<'_>,
 ) -> Result<Vec<String>, String> {
@@ -422,7 +423,7 @@ fn windows_command(
             .map_err(|error| hc_error(machine, error))
     };
     let out = ask(&find.iter().map(String::as_str).collect::<Vec<_>>())?;
-    let code = out.code.filter(|_| !out.timed_out);
+    let code = out.code.filter(|_| !out.timed_out && !out.truncated);
     let program = windows_agent::read_found(machine, agent, code, &out.text())?
         .ok_or_else(|| format!("{} is not installed on {machine}", agent.default_label()))?;
     let asking = |prompt: Option<&str>| {
@@ -443,6 +444,12 @@ fn windows_command(
             agent.default_label()
         ));
     };
+    if let Some(approved) = approved_target {
+        let machines = client.machines().map_err(|error| hc_error(machine, error))?;
+        if !machines.iter().any(|now| now.name == machine && now.target == approved) {
+            return Err(format!("{machine} is another machine now, so the prompt was not sent"));
+        }
+    }
     let make = ["/bin/sh", "-c", windows_agent::MAKE_PROMPT_FOLDER_SCRIPT, "_", folder, &name];
     let made = ask(&make)?;
     if !made.succeeded() {
@@ -492,6 +499,10 @@ pub struct HostAgentOptions<'a> {
     pub effort: Option<&'a str>,
     pub plan_mode: bool,
     pub use_omlx: bool,
+    /// How the machine was reached when the agent was asked for. A prompt that
+    /// has to be saved there first is not sent to another one that has been
+    /// given its name since.
+    pub approved_target: Option<&'a str>,
 }
 
 /// [`prepare_host_agent_launch`], with a model, effort or plan mode.
@@ -929,7 +940,7 @@ pub fn prepare_host_agent_launch_with(
         omlx_args: &remote_omlx_args,
     };
     let command = if on_windows {
-        windows_command(client, req.machine, req.remote_cwd, &spec)?
+        windows_command(client, req.machine, options.approved_target, req.remote_cwd, &spec)?
     } else {
         host_agent_command(&spec)
             .ok_or_else(|| format!("Could not build host command for {}", req.kind))?

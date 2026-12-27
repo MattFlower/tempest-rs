@@ -17,6 +17,7 @@ use tempest_control::placement::host_worktrees::{self, Cloned, HostRunner, Start
 use tempest_control::placement::{HcRunner, host_load, hosts};
 use tempest_control::types::AgentKind;
 use tempest_control::windows_agent;
+use tempest_core::agents::AgentCommand;
 use tempest_core::config::AppConfig;
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::ImageFolder;
@@ -62,12 +63,13 @@ rm -f "$npm_config_prefix/vibe.exe" ~/.local/bin/vibe.cmd
 npm install --silent --global "./$(npm pack --silent)"
 # Another one, written by hand.
 printf '%s\r\n' '@echo off' 'rem node "%~dp0old.js" %*' \
-  'echo Not: node "%~dp0old.js" %*' 'node "%~dp0old.js" %* --more' '@call node "%~dp0new.js" %*' > "$npm_config_prefix/agy.cmd"
+  'echo Not: node "%~dp0old.js" %*' 'if exist "%~dp0\node.exe" (' \
+  '  "%~dp0\node.exe"  "%~dp0new.js" %*' ') else (' '  @call node "%~dp0new.js" %*' ')' \
+  > "$npm_config_prefix/agy.cmd"
 : > "$npm_config_prefix/old.js"
 : > "$npm_config_prefix/new.js"
-# One that does not say what it starts, and one that is on no `Path`.
+# One that is on no `Path`.
 cd ~/set-up && mkdir stale
-printf '%s\r\n' '@"C:\elsewhere\vibe.exe" %*' > vibe.cmd
 : > stale/vibe.exe
 "##;
 
@@ -85,9 +87,14 @@ impl Windows {
         ran.stdout
     }
 
-    /// Start an agent in a worktree as Tempest does; returns the terminal, and
-    /// what it was started with.
-    fn launch(&self, agent: AgentKind, folder: &str, prompt: &str) -> (String, Vec<String>) {
+    /// What starts an agent in a worktree, on the machine at `target`.
+    fn prepare(
+        &self,
+        agent: AgentKind,
+        folder: &str,
+        prompt: &str,
+        target: &str,
+    ) -> Result<AgentCommand, String> {
         let path = hosts::host_path(&self.machine, folder).unwrap();
         let config = AppConfig::default();
         let request = HostAgentLaunchRequest {
@@ -108,9 +115,16 @@ impl Windows {
             secrets: None,
             known_helpers: None,
         };
-        let options = HostAgentOptions::default();
-        let command =
-            prepare_host_agent_launch_with(&self.client, &request, &options).unwrap().command;
+        let options = HostAgentOptions { approved_target: Some(target), ..Default::default() };
+        Ok(prepare_host_agent_launch_with(&self.client, &request, &options)?.command)
+    }
+
+    /// Start an agent in a worktree as Tempest does; returns the terminal, and
+    /// what it was started with.
+    fn launch(&self, agent: AgentKind, folder: &str, prompt: &str) -> (String, Vec<String>) {
+        let machines = self.client.machines().unwrap();
+        let machine = machines.iter().find(|known| known.name == self.machine).unwrap();
+        let command = self.prepare(agent, folder, prompt, &machine.target).unwrap();
         assert!(command.hooks_disabled_reason.unwrap().contains("not available for Windows"));
         self.sh("rm -f -- \"$1/.said.json\"", &[folder]);
         let terminal = self
@@ -230,11 +244,25 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let stale = format!("{home}/set-up/stale;{system}").replace('/', "\\");
     assert_eq!(look(AgentKind::Vibe, Some(&stale)), Ok(None));
     // The first folder that has it is the one that counts, whatever is there.
-    windows.sh("cd ~ && mkdir -p .local/bin && cp set-up/vibe.cmd .local/bin", &[]);
     windows.sh("cp ~/set-up/stale/vibe.exe \"$APPDATA/npm\"", &[]);
-    let unclear = look(AgentKind::Vibe, None).unwrap_err();
-    assert!(unclear.contains(r"\.local\bin\vibe.cmd"), "{unclear}");
-    windows.sh("rm ~/.local/bin/vibe.cmd", &[]);
+    for lines in [
+        &[r#"@"C:\elsewhere\vibe.exe" %*"#][..],
+        &[r#"node "%~dp0a.js" %* --more"#],
+        &[
+            "if defined OLD (",
+            r#"  node "%~dp0a.js" %*"#,
+            ") else (",
+            r#"  node "%~dp0b.js" %*"#,
+            ")",
+        ],
+    ] {
+        let write = "mkdir -p ~/.local/bin && cd ~/.local/bin && : > a.js && : > b.js
+            printf '%s\\r\\n' \"$@\" > vibe.cmd";
+        windows.sh(write, lines);
+        let unclear = look(AgentKind::Vibe, None).unwrap_err();
+        assert!(unclear.contains(r"\.local\bin\vibe.cmd"), "{lines:?}: {unclear}");
+    }
+    windows.sh("cd ~/.local/bin && rm vibe.cmd a.js b.js", &[]);
     let later = find(AgentKind::Vibe).unwrap();
     assert!(later.len() == 1 && later[0].ends_with(r"\npm\vibe.exe"), "{later:?}");
     let native = find(AgentKind::Pi).unwrap();
@@ -255,6 +283,12 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let attached = format!("@\"{}\"", image.display());
     let words = "\"many\" words\n".repeat(3_000);
     let prompt = format!("{prompt}\n- {attached} (image, shown as /1)\n{words}\nThe end");
+    // Not on another machine that has its name by now.
+    let other = windows.prepare(AgentKind::Claude, folder, &prompt, "elsewhere");
+    let why = other.map(drop).unwrap_err();
+    assert!(why.contains("is another machine now"), "{why}");
+    let saved = windows.sh("[ -e \"$1/.tempest/prompts\" ] || echo none", &[folder]);
+    assert_eq!(saved.trim(), "none");
     let (terminal, arguments) = windows.launch(AgentKind::Claude, folder, &prompt);
     let told = arguments.last().unwrap();
     let file = told.split(' ').find(|word| word.starts_with(".tempest/prompts/")).unwrap();

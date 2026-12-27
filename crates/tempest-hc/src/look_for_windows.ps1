@@ -5,9 +5,10 @@ $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 $arch = $env:PROCESSOR_ARCHITEW6432
 if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
-# As Git takes it: its own settings and keys are looked for there.
+# As Git takes it: its own settings and keys are looked for there. `C:work` is no
+# full path, though it is a rooted one.
 $folder = $env:HOME
-if (-not ($folder -and [IO.Path]::IsPathRooted($folder) -and [IO.Directory]::Exists($folder))) {
+if (-not ($folder -match '^([a-z]:[\\/]|[\\/]{2})' -and [IO.Directory]::Exists($folder))) {
   $folder = $env:USERPROFILE
 }
 $roots = @()

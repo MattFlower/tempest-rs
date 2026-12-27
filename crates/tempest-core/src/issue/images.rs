@@ -478,7 +478,13 @@ pub fn attached_in<'a>(prompt: &'a str, worktree: &str) -> Vec<&'a str> {
         let given = (1..=MAX_IMAGES).any(|index| index.to_string() == number);
         (given && EXTENSIONS.contains(&extension)).then(|| &item[..length])
     };
-    prompt.lines().filter_map(attached).take(MAX_ATTACHED).collect()
+    let mut found = Vec::new();
+    for image in prompt.lines().filter_map(attached) {
+        if found.len() < MAX_ATTACHED && !found.contains(&image) {
+            found.push(image);
+        }
+    }
+    found
 }
 
 /// A path in a prompt, to be attached if `attach`. One with a space or the
@@ -856,6 +862,8 @@ mod tests {
                 path_text(Path::new(&path), true)
             };
             assert_eq!(attached_in(&prompt, folder), [whole(1), whole(3)]);
+            let often = format!("- {} (x)\n", whole(1)).repeat(MAX_ATTACHED);
+            assert_eq!(attached_in(&(often + &prompt), folder), [whole(1), whole(3)]);
             assert!(attached_in(&prompt, "/elsewhere").is_empty());
         }
     }

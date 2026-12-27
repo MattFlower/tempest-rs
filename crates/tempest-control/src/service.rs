@@ -2858,6 +2858,7 @@ impl Control {
                 effort: params.effort.as_deref(),
                 plan_mode: params.plan_mode,
                 use_omlx: false,
+                approved_target: Some(&live.target),
             },
         )
         .map_err(|error| ControlError::new(500, "host_launch_failed", error))?;

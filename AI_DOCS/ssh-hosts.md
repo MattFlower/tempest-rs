@@ -318,7 +318,8 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   in `~\.local\bin` and in `%APPDATA%\npm`, and reads from such a file what it
   would start (`node.exe` and a script, or an `.exe`); herdr-core starts that
   (`host_launch::windows_command`). The first folder that has the agent counts,
-  as in a terminal: if there is no telling what its file starts, that is said. A
+  as in a terminal: if there is no telling what its file starts, as when two of
+  its lines differ, that is said. A
   prompt that does not fit on a command line is saved in the worktree, in a new
   folder under `.tempest/prompts/` that git ignores, and the agent is told to
   read it. The images attached to it are attached to what the agent is told.

@@ -312,7 +312,8 @@ impl TicketHosts {
         let argv = windows_agent::find_argv(program);
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         let out = self.runner(machine)?.run(&argv, None, windows_agent::WITHIN)?;
-        Ok(windows_agent::read_found(machine, agent, out.code, &out.stdout)?.is_some())
+        let code = out.code.filter(|_| !out.truncated);
+        Ok(windows_agent::read_found(machine, agent, code, &out.stdout)?.is_some())
     }
 
     fn posix_has_agent(&self, machine: &str) -> Option<bool> {

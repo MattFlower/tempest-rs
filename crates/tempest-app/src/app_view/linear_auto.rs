@@ -2100,11 +2100,7 @@ impl AppCore {
                     .map(LinearRepoConfig::effective_max_concurrent)
                     .unwrap_or(LinearRepoConfig::DEFAULT_MAX_CONCURRENT);
                 // All of them: a launch that is given up is not heard of again.
-                let new_error = match &errors[..] {
-                    [] => None,
-                    [one] => Some(one.clone()),
-                    several => Some(listed_errors(several)),
-                };
+                let new_error = (!errors.is_empty()).then(|| listed_errors(&errors));
                 let status = this.linear_auto.status.entry(outcome.repo_path.clone()).or_default();
                 let error_changed = new_error.is_some() && status.last_error != new_error;
                 status.last_checked_ms = Some(now_ms());
@@ -4936,7 +4932,6 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use crate::app_view::ticket_hosts::Found;
-        use tempest_core::host_worktrees::remote_fingerprint;
 
         let (scratch, view, cx) = app_on_repo(cx);
         let Some((host, home)) = linux_host("ty", &scratch, &view, cx) else {
@@ -4969,8 +4964,6 @@ mod tests {
         let clone = format!("{home}/tempest/repos/app");
         let clone = Path::new(&clone);
         let folder_of = |path: &str| path.strip_prefix("ssh://box").unwrap().to_owned();
-        let of_remote =
-            |url: &str| MadeFrom { remote: Some(remote_fingerprint(url)), commit: None };
         let set_remote = |url: Option<&str>| {
             let _ = std::process::Command::new("git")
                 .args(["remote", "remove", "origin"])
@@ -4981,7 +4974,7 @@ mod tests {
             }
         };
         let own = "git@example.test:team/app.git";
-        assert_eq!(made.made_from, of_remote(own));
+        assert_eq!(made.made_from, MadeFrom::remote(own));
         // One without a remote is known by what is in it.
         tempest_core::placement::release_worktree(&paths, &made.path);
         set_remote(None);
@@ -5060,27 +5053,32 @@ mod tests {
         //    one of the repository's own. Another port can be another server,
         //    and another case another repository.
         for (remote, made_from, starts) in [
-            (another, of_remote(another), true),
-            ("https://example.test/team/app", of_remote(another), true),
-            ("https://example.test/team/App", of_remote(another), false),
-            ("ssh://git@example.test:2222/team/app.git", of_remote(another), false),
+            (another, MadeFrom::remote(another), true),
+            ("https://example.test/team/app", MadeFrom::remote(another), true),
+            ("https://example.test/team/App", MadeFrom::remote(another), false),
+            ("ssh://git@example.test:2222/team/app.git", MadeFrom::remote(another), false),
         ] {
             set_remote(Some(remote));
             assert_eq!(known(&made.path, &made_from, cx).is_none(), starts, "{remote}");
         }
 
         // 3. While the repository's own cannot be read here, the launch is kept.
+        //    What git says of it does not pass for a line of Tempest's.
         set_remote(Some("https://example.test/team/app"));
-        record(&of_remote(another), false);
+        record(&MadeFrom::remote(another), false);
         let config = scratch.repo.join(".git/config");
         let good = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(&config, format!("{good}[remote")).unwrap();
+        let named = scratch.repo.join(".git/bad\nPicked up TEM-9");
+        std::fs::write(&named, "[remote").unwrap();
+        let include = "[include]\n\tpath = \"bad\\nPicked up TEM-9\"\n";
+        std::fs::write(&config, format!("{good}{include}")).unwrap();
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         std::fs::write(&config, good).unwrap();
         let error = error.expect("it is not started");
         assert!(
             error.starts_with("TEM-1: Could not resume pending agent: the remote of ")
-                && error.contains("bad config"),
+                && error.contains("bad config")
+                && error.contains("\n    Picked up TEM-9"),
             "{error}"
         );
         assert!(file.exists());

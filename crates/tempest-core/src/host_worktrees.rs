@@ -18,7 +18,7 @@ use crate::hosts::{
     HostListing, ListedHostWorktree, is_drive_path, is_full_path_there, join_remote_path,
     whole_drive,
 };
-use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
+use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins};
 
 /// What a program run on a machine left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,19 +138,6 @@ pub fn without_sign_in(url: &str) -> String {
         Some(user) => format!("{scheme}://{user}@{host}{path}"),
         None => format!("{scheme}://{host}{path}"),
     }
-}
-
-/// What git said, with `…` for all between the start of an address and the
-/// last `@` of its line. That can be more than a sign-in, but a password
-/// someone typed in unescaped can have anything in it, spaces too.
-pub(crate) fn without_sign_ins(said: &str) -> String {
-    let shown = |line: &str| match (line.find("://"), line.rfind('@')) {
-        (Some(scheme), Some(at)) if scheme < at => {
-            format!("{}://…{}", &line[..scheme], &line[at..])
-        }
-        _ => line.to_owned(),
-    };
-    said.split_inclusive('\n').map(shown).collect()
 }
 
 /// Runs git without repeating what it said of a failure when that was cut
@@ -811,11 +798,11 @@ pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String>
 /// `Err` when git could not tell.
 pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
     if !crate::vcs::is_commit_id(commit) {
-        return Err(format!("{commit} is not a commit"));
+        return Ok(false);
     }
     let object = format!("{commit}^{{commit}}");
     let ask = ["rev-parse", "--quiet", "--verify", "--end-of-options", &object];
-    let out = git(runner, repo, &ask, QUICK)?;
+    let out = git(&SaidInFull(runner), repo, &ask, QUICK)?;
     match out.code {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -1843,7 +1830,22 @@ mod tests {
         assert!(head_commit(&runner, &another).is_err(), "it has none yet");
         std::fs::write(format!("{another}/.git/config"), "[remote").unwrap();
         assert!(has_commit(&runner, &another, &commit).unwrap_err().contains("bad config"));
-        assert!(has_commit(&runner, &repo, "--all").is_err());
+        assert_eq!(has_commit(&runner, &repo, "--all"), Ok(false));
+
+        /// A git that names an address in what it says of a failure.
+        struct Says(&'static str, bool);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                let (code, stderr, truncated) = (Some(128), self.0.into(), self.1);
+                Ok(RunOutput { code, stderr, truncated, ..Default::default() })
+            }
+        }
+        for (said, cut) in
+            [("https://me:s3cret@a.test/x", false), ("fatal: https://me:s3cret", true)]
+        {
+            let error = has_commit(&Says(said, cut), "/r", &commit).unwrap_err();
+            assert!(!error.contains("s3cret"), "{error}");
+        }
     }
 
     #[test]

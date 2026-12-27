@@ -5747,7 +5747,7 @@ impl AppView {
             return tag.into_any_element();
         }
         let cmd = if cfg!(target_os = "macos") { "⌘-click" } else { "Ctrl-click" };
-        let title = tempest_core::markdown::sanitize_terminal_text(&issue.title).replace('\n', " ");
+        let title = tempest_core::issue::title_line(&issue.title);
         let title = if title.is_empty() { title } else { format!(": {title}") };
         let tip = format!("{}{title} — Click to open, {cmd} for default browser", issue.label());
         let wt_path = worktree_path.to_owned();

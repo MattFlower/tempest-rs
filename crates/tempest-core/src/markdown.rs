@@ -422,9 +422,11 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                         }
                     }
                 }
-                Some('(' | ')' | '#' | '%' | '*' | '+' | '-' | '.' | '/') => {
-                    chars.next();
-                    chars.next();
+                // Character sets and the like: any number of these, then one
+                // that ends it (`ESC ( B`, `ESC $ ( D`, `ESC SP G`).
+                Some(' '..='/') => {
+                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                    chars.next_if(|c| ('0'..='~').contains(c));
                 }
                 Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
                     chars.next();

@@ -155,6 +155,24 @@ pub struct IssueSummary {
 }
 
 impl IssueSummary {
+    /// What to enter for this issue: the identifier as its tracker has it, as
+    /// the [`label`](Self::label) could name another issue, or `#42`.
+    pub fn target(&self) -> String {
+        self.identifier.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| self.label())
+    }
+
+    /// Whether `text`, entered where an identifier alone is in `bare`, is a
+    /// reference to this issue.
+    pub fn is_target(&self, text: &str, bare: IssueTracker) -> bool {
+        let parse = |text: &str| parse_any_issue_target(text, || bare);
+        let (Some(entered), Some(own)) = (parse(text), parse(&self.target())) else {
+            return false;
+        };
+        let here = |slug: &String| slug.eq_ignore_ascii_case(&self.repo_slug);
+        (entered.source, entered.label()) == (own.source, own.label())
+            && entered.repo_slug.as_ref().is_none_or(here)
+    }
+
     /// How the issue is named to people: `TEM-9` or `#42`.
     pub fn label(&self) -> String {
         issue_label(self.identifier.as_deref(), self.number)
@@ -532,15 +550,27 @@ fn sanitize_issue_text(text: &str) -> String {
     crate::markdown::sanitize_terminal_text(text)
 }
 
+/// Unicode's line breaks other than CR and LF.
+const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+
 /// A name or title as Tempest shows it: on one line, without terminal escape
 /// sequences.
 pub fn one_line(text: &str) -> String {
-    // Unicode's other line breaks. Some are control characters, which would be
-    // dropped with nothing left between the words.
-    const BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
-    // ESC E is one too. It is kept, as it also ends an escape sequence left open.
-    let text = text.replace(BREAKS, "\n").replace("\x1bE", "\n\x1bE");
+    // Some of these are control characters, which would be dropped with nothing
+    // left between the words. ESC E is a line break too. It is kept, as it also
+    // ends an escape sequence left open.
+    let text = text.replace(OTHER_BREAKS, "\n").replace("\x1bE", "\n\x1bE");
     sanitize_issue_text(&text).trim().replace('\n', " ")
+}
+
+/// What went wrong, on one line, for a notice that says other things as well.
+/// By now the text has been searched for secrets, so nothing here may make one
+/// whole that was found in parts: escape sequences stay, and what was on
+/// separate lines is not joined by a space, which a secret can have in it.
+pub fn one_line_error(error: &impl std::fmt::Display) -> String {
+    let text = error.to_string().replace(OTHER_BREAKS, "\n");
+    let lines = text.split(['\n', '\r']).map(str::trim).filter(|line| !line.is_empty());
+    lines.collect::<Vec<_>>().join(" · ")
 }
 
 /// Prefix every line with `> ` so untrusted text stays cleanly inside a
@@ -1550,11 +1580,63 @@ mod tests {
             ("Fix\x1bElogin", "Fix login"),
             ("Fix \x1b]8;;https://example.test\x1bElogin", "Fix Elogin"),
             ("\x1b[31m\n", ""),
+            ("Fix \x1b(Blogin \x1b$Bonce \x1b$(Dagain", "Fix login once again"),
+            ("Fix\x1b(\nlogin", "Fix login"),
+            ("Fix \x1b Glogin", "Fix login"),
         ] {
             assert_eq!(one_line(text), line, "{text:?}");
         }
+        for (error, line) in [
+            ("Denied", "Denied"),
+            ("Denied\r\n\n  Picked up TEM-1\n", "Denied · Picked up TEM-1"),
+            ("Denied\rfor\u{2028}now", "Denied · for · now"),
+            // Secrets are not put back together.
+            ("Denied for lin_\x1b[0mapi", "Denied for lin_\x1b[0mapi"),
+            ("Denied for correct\nhorse", "Denied for correct · horse"),
+        ] {
+            assert_eq!(one_line_error(&error), line);
+        }
         assert_eq!(issue_label(Some("TEM-9\nPicked up TEM-8"), 9), "TEM-9 Picked up TEM-8");
         assert_eq!(issue_label(Some("\n"), 9), "#9");
+    }
+
+    #[test]
+    fn a_picker_marks_only_the_issue_that_was_entered() {
+        let issue = |source, slug: &str, identifier: Option<&str>| IssueSummary {
+            source,
+            repo_slug: slug.into(),
+            number: 42,
+            title: "Follow up on acme/lib#42".into(),
+            url: String::new(),
+            author: String::new(),
+            labels: Vec::new(),
+            updated_at: String::new(),
+            identifier: identifier.map(str::to_owned),
+        };
+        let github = issue(IssueSource::Github, "acme/app", None);
+        assert_eq!(github.target(), "#42");
+        for (text, picked) in [
+            ("42", true),
+            ("#42", true),
+            ("Acme/App#42", true),
+            ("https://github.com/acme/app/issues/42", true),
+            ("acme/lib#42", false),
+            ("https://github.com/acme/lib/issues/42", false),
+            ("#4", false),
+            ("follow", false),
+            ("", false),
+        ] {
+            assert_eq!(github.is_target(text, IssueTracker::Linear), picked, "{text}");
+        }
+
+        // Only the identifier as the tracker has it says which one is meant.
+        for (identifier, picked) in
+            [("TEM-42", true), ("ptrack:TEM-42", false), ("TEM-\x1b[31m42", false)]
+        {
+            let linear = issue(IssueSource::Linear, "", Some(identifier));
+            assert_eq!(linear.target(), identifier);
+            assert_eq!(linear.is_target("tem-42", IssueTracker::Linear), picked, "{identifier:?}");
+        }
     }
 
     #[test]

@@ -96,6 +96,7 @@ fn format_missing_state(
     state_name: &str,
     available: &[String],
 ) -> String {
+    let team_key = one_line(team_key);
     let state_name = one_line(state_name);
     let available: Vec<String> = available.iter().map(|name| one_line(name)).collect();
     if available.is_empty() {
@@ -105,5 +106,24 @@ fn format_missing_state(
             "{tracker} team {team_key} has no status named \"{state_name}\". Available statuses: {}.",
             available.join(", ")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_in_an_error_are_shown_on_one_line() {
+        let missing = Error::MissingWorkflowState {
+            tracker: IssueTracker::Linear,
+            team_key: "OPS\nWest".into(),
+            state_name: "In\nProgress".into(),
+            available: vec!["To\ndo".into()],
+        };
+        assert_eq!(
+            missing.to_string(),
+            "Linear team OPS West has no status named \"In Progress\". Available statuses: To do."
+        );
     }
 }

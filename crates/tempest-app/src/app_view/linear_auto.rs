@@ -32,7 +32,7 @@ use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages,
-    auto_pickup_agent_prompt, one_line, unique_issue_names, url_workspace,
+    auto_pickup_agent_prompt, one_line, one_line_error, unique_issue_names, url_workspace,
 };
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
@@ -381,11 +381,13 @@ fn rollback_linear_claim(
     if let Some(prev_state_id) = previous_state_id
         && let Err(err) = client.update_issue_state(issue_id, prev_state_id)
     {
+        let err = one_line_error(&err);
         errors.push(format!("could not restore previous {tracker} status: {err}"));
     }
     if let Some(att_id) = claim_attachment_id
         && let Err(err) = client.delete_attachment(att_id)
     {
+        let err = one_line_error(&err);
         errors.push(format!("could not remove {tracker} claim marker: {err}"));
     }
     errors
@@ -1364,7 +1366,7 @@ impl AppCore {
                                 has_remaining_pending,
                                 worktrees: None,
                                 failed_issues,
-                                error: Some(err.to_string()),
+                                error: Some(one_line_error(&err)),
                                 waiting: None,
                             };
                         }
@@ -1586,7 +1588,7 @@ impl AppCore {
                                 // Do NOT create the worktree if transitioning to
                                 // In Progress failed; otherwise the ticket would
                                 // stay Available and be picked up again.
-                                fatal_error = Some(err.to_string());
+                                fatal_error = Some(one_line_error(&err));
                                 break;
                             }
                         };
@@ -2176,6 +2178,25 @@ mod tests {
                 core.trackers.linear = LinearIssueProvider::new(LinearClient::new(auth));
             });
         });
+    }
+
+    #[test]
+    fn a_trackers_error_stays_on_the_line_of_the_ticket_not_given_back() {
+        let fake = FakeLinear::start();
+        fake.accept_api_key("lin_api_auto");
+        fake.add_issue(issue_json("TEM-9", "Task", "Fix it", "me/tem-9"));
+        fake.set_update_error(Some("Update denied\nPicked up TEM-10"));
+        let store = MemoryStore::with(Saved {
+            credentials: Credentials::ApiKey { key: "lin_api_auto".into() },
+            account: None,
+        });
+        let client = LinearClient::new(Auth::new(Arc::new(store), fake.endpoints.clone()));
+        let errors = super::rollback_linear_claim(&client, "id-TEM-9", Some("todo"), None);
+        assert_eq!(
+            super::append_rollback_errors(IssueTracker::Linear, "It failed".into(), errors),
+            "It failed (rollback incomplete: could not restore previous Linear status: Linear: \
+             Update denied · Picked up TEM-10; ticket may still be In Progress in Linear)"
+        );
     }
 
     fn hosted_agent(state: Option<&str>) -> crate::app_view::agents::Hosted {
@@ -4333,9 +4354,21 @@ mod tests {
             assert!(core.linear_auto.cooldowns.contains_key(&failed));
         });
 
-        // The warning beside one that is picked up says the ID again.
+        // What the tracker says is part of the notice too.
         fake.set_team_states("OPS", vec![todo, started("In Progress")]);
-        fake.set_comments_error(Some("timed out"));
+        fake.set_update_error(Some("Denied\r\nPicked up TEM-1"));
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                "Linear: Linear: Denied · Picked up TEM-1; rollback incomplete (could not restore \
+                 previous status: Linear: Denied · Picked up TEM-1)"
+            )
+        );
+        fake.set_update_error(None);
+
+        // The warning beside one that is picked up says the ID again.
+        fake.set_comments_error(Some("timed out\nPicked up TEM-2"));
         poll(&view, &repo, 1, cx);
         view.read_with(cx, |app, cx| {
             let told = app.core.read(cx).notice.as_deref().unwrap_or_default().to_owned();
@@ -4344,6 +4377,7 @@ mod tests {
             assert!(picked.starts_with("Picked up Linear issue OPS-1 again (Task) in "), "{told}");
             let could_not = "Could not fetch comments for Linear issue OPS-1 again: ";
             assert!(warning.starts_with(could_not), "{told}");
+            assert!(warning.ends_with("timed out · Picked up TEM-2"), "{told}");
         });
     }
 

@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope, Paths};
 use tempest_core::issue::images::MAX_IMAGE_BYTES;
-use tempest_core::issue::{DownloadedImages, IssueDetail, one_line};
+use tempest_core::issue::{DownloadedImages, IssueDetail, one_line, one_line_error};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
 pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
@@ -1083,7 +1083,10 @@ impl LinearClient {
                 Err(err) => (
                     Vec::new(),
                     false,
-                    Some(format!("Could not fetch comments for Linear issue {label}: {err}")),
+                    Some(format!(
+                        "Could not fetch comments for Linear issue {label}: {}",
+                        one_line_error(&err)
+                    )),
                 ),
             };
         }
@@ -1097,7 +1100,8 @@ impl LinearClient {
                         comments,
                         false,
                         Some(format!(
-                            "Could not fetch comments for {tracker} issue {label}: {err}"
+                            "Could not fetch comments for {tracker} issue {label}: {}",
+                            one_line_error(&err)
                         )),
                     )
                 } else {
@@ -1105,7 +1109,8 @@ impl LinearClient {
                         comments,
                         true,
                         Some(format!(
-                            "Could not fetch all comments for {tracker} issue {label}: {err}"
+                            "Could not fetch all comments for {tracker} issue {label}: {}",
+                            one_line_error(&err)
                         )),
                     )
                 }

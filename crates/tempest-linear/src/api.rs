@@ -237,6 +237,9 @@ pub enum ClaimOutcome {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Labels {
     pub nodes: Vec<Named>,
+    /// Whether the tracker has more than these ([`LinearClient::read_all_labels`]).
+    #[serde(default, rename = "pageInfo")]
+    pub(crate) page_info: PageInfo,
 }
 
 /// An issue as lists show it.
@@ -258,6 +261,8 @@ pub struct IssueSummary {
     pub team: Team,
     pub assignee: Option<Named>,
     pub creator: Option<Named>,
+    /// All of them on an issue that was searched for, fetched or claimed; an
+    /// issue returned by a change of status has the first page.
     #[serde(default)]
     pub labels: Labels,
 }
@@ -382,10 +387,22 @@ impl IssueQuery {
 pub(crate) const MAX_ISSUE_COMMENTS: usize = 200;
 /// Comments asked for per GraphQL page.
 const COMMENTS_PAGE_SIZE: u32 = 50;
+/// Labels asked for per page after the first: the most either tracker gives.
+const LABELS_PAGE_SIZE: u32 = 250;
+/// Further pages of one issue's labels to read before giving up on it.
+const MAX_LABEL_PAGES: usize = 20;
 
+/// Labels come 50 at a time here. A search multiplies what it asks of each
+/// issue, and a larger page would put 100 issues over the 10,000 points Linear
+/// allows a query, so the rest are asked for by issue ([`ISSUE_LABELS_QUERY`]).
 const SUMMARY_FIELDS: &str = "id identifier number title url updatedAt priority \
      state { id name type } team { id key name } assignee { name } creator { name } \
-     labels { nodes { name } }";
+     labels { nodes { name } pageInfo { hasNextPage endCursor } }";
+
+const ISSUE_LABELS_QUERY: &str = "query IssueLabels($id: String!, $first: Int!, $after: String) { \
+     issue(id: $id) { \
+       labels(first: $first, after: $after) { \
+         nodes { name } pageInfo { hasNextPage endCursor } } } }";
 
 const COMMENT_FIELDS: &str = "id body quotedText createdAt resolvedAt \
      user { name } externalUser { name } botActor { name } parent { id }";
@@ -466,6 +483,16 @@ struct ViewerData {
 #[derive(Deserialize)]
 struct IssueData {
     issue: Option<Issue>,
+}
+
+#[derive(Deserialize)]
+struct IssueLabelsNode {
+    labels: Labels,
+}
+
+#[derive(Deserialize)]
+struct IssueLabelsData {
+    issue: Option<IssueLabelsNode>,
 }
 
 #[derive(Deserialize)]
@@ -574,9 +601,9 @@ struct WorkflowStatesData {
     workflow_states: Connection<WorkflowStateNode>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PageInfo {
+pub(crate) struct PageInfo {
     has_next_page: bool,
     end_cursor: Option<String>,
 }
@@ -921,6 +948,7 @@ impl LinearClient {
         };
         match fetched {
             Some(mut issue) => {
+                client.read_all_labels(&mut issue.summary)?;
                 let (comments, comments_truncated, _warning) =
                     client.load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
                 issue.comments = comments;
@@ -929,6 +957,31 @@ impl LinearClient {
             }
             None => Ok(None),
         }
+    }
+
+    /// Read the labels of `issue` that did not come with it. What may be done
+    /// with an issue can depend on any one of them, so if some cannot be read
+    /// that is an error, never a shorter list.
+    fn read_all_labels(&self, issue: &mut IssueSummary) -> Result<()> {
+        let mut pages = 0;
+        while issue.labels.page_info.has_next_page {
+            pages += 1;
+            if pages > MAX_LABEL_PAGES {
+                return Err(self
+                    .api_error(format!("Could not read all the labels of {}.", issue.identifier)));
+            }
+            let after = issue.labels.page_info.end_cursor.take();
+            let data: IssueLabelsData = self.query(
+                ISSUE_LABELS_QUERY,
+                json!({ "id": issue.id, "first": LABELS_PAGE_SIZE, "after": after }),
+            )?;
+            let Some(rest) = data.issue.map(|issue| issue.labels) else {
+                return Err(self.no_such_issue(&issue.identifier));
+            };
+            issue.labels.nodes.extend(rest.nodes);
+            issue.labels.page_info = rest.page_info;
+        }
+        Ok(())
     }
 
     /// Fetch comments for one issue by identifier or ID (up to
@@ -1111,9 +1164,10 @@ impl LinearClient {
         first: u32,
         after: Option<&str>,
     ) -> Result<Page<IssueSummary>> {
-        if let Some(mcp_server) = self.claude_mode()? {
+        let client = self.on_connected_server()?;
+        if let Some(mcp_server) = client.claude_mode()? {
             return claude::search_issues(
-                &*self.claude,
+                &*client.claude,
                 mcp_server.as_deref(),
                 query,
                 first,
@@ -1122,7 +1176,10 @@ impl LinearClient {
         }
         let variables =
             json!({ "filter": query.filter(), "first": first.clamp(1, 250), "after": after });
-        let data: IssuesData = self.query(&search_query(), variables)?;
+        let mut data: IssuesData = client.query(&search_query(), variables)?;
+        for issue in &mut data.issues.nodes {
+            client.read_all_labels(issue)?;
+        }
         let next =
             data.issues.page_info.has_next_page.then_some(()).and(data.issues.page_info.end_cursor);
         Ok(Page { nodes: data.issues.nodes, next })
@@ -1486,7 +1543,7 @@ impl LinearClient {
         verify_delay: Duration,
     ) -> Result<ClaimOutcome> {
         let client = self.on_connected_server()?;
-        let Some(found) = client.issue_with_team_states(issue_id_or_identifier)? else {
+        let Some(mut found) = client.issue_with_team_states(issue_id_or_identifier)? else {
             return Ok(ClaimOutcome::NotFound);
         };
         if !eq_ignore_case_trimmed(&found.issue.summary.state.name, expected_available_status) {
@@ -1494,6 +1551,7 @@ impl LinearClient {
                 current_state: found.issue.summary.state.name,
             });
         }
+        client.read_all_labels(&mut found.issue.summary)?;
         let Some(target_name) = target_in_progress_status else {
             let (comments, comments_truncated, comments_warning) = client
                 .load_comments_best_effort(
@@ -1521,11 +1579,19 @@ impl LinearClient {
         } else {
             let prev = (!found.issue.summary.state.id.is_empty())
                 .then(|| found.issue.summary.state.id.clone());
-            match client.update_issue_state_expecting(
-                &found.issue.summary.id,
-                &target.id,
-                Some(&target.name),
-            ) {
+            // The labels are read again with the new status: whoever claims
+            // looks at them once more, and they can have changed by now.
+            let moved = client
+                .update_issue_state_expecting(
+                    &found.issue.summary.id,
+                    &target.id,
+                    Some(&target.name),
+                )
+                .and_then(|mut updated| {
+                    client.read_all_labels(&mut updated.summary)?;
+                    Ok(updated)
+                });
+            match moved {
                 Ok(updated) => (updated, prev),
                 Err(error) => {
                     let mut rollback_notes = Vec::new();

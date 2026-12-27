@@ -712,3 +712,100 @@ fn fetches_paginated_comments_on_issue_and_claim_and_handles_comment_errors() {
     assert!(repeat_truncated);
     fake.set_comments_repeat_cursor(false);
 }
+
+#[test]
+fn labels_past_the_first_page_are_read_when_listing_fetching_and_claiming() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    // `linux` is on the third page: 50 come with the issue, then 250.
+    let mut names: Vec<String> = (1..=300).map(|n| format!("label-{n}")).collect();
+    names.push("linux".into());
+    let labels: Vec<_> = names.iter().map(|name| serde_json::json!({ "name": name })).collect();
+    let mut many = issue_json("TEM-75", "Many labels", "", "me/tem-75");
+    many["labels"] = serde_json::json!({ "nodes": labels });
+    fake.add_issue(many);
+    let mut few = issue_json("TEM-76", "One label", "", "me/tem-76");
+    few["labels"] = serde_json::json!({ "nodes": [{ "name": "Bug" }] });
+    fake.add_issue(few);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let of = |issue: &tempest_linear::api::IssueSummary| -> Vec<String> {
+        issue.labels.nodes.iter().map(|label| label.name.clone()).collect()
+    };
+    let label_reads = || fake.requests().iter().filter(|r| r.body.contains("labels(")).count();
+
+    let cfg = LinearRepoConfig { team_key: Some("TEM".into()), ..Default::default() };
+    let listed = client.find_available_issues(&cfg).unwrap();
+    assert_eq!(of(&listed[0]), names);
+    assert_eq!(of(&listed[1]), ["Bug"]);
+    assert_eq!(label_reads(), 2, "only the issue with more labels is asked about");
+    assert_eq!(of(&client.issue("TEM-75").unwrap().unwrap().summary), names);
+
+    let claim = |target: Option<&str>| {
+        client.claim_issue_for_worktree("TEM-75", "Todo", target, "mac", "c-1", Duration::ZERO)
+    };
+    let labels_of_claim = |target| match claim(target).unwrap() {
+        ClaimOutcome::Claimed { issue, .. } => of(&issue.summary),
+        other => panic!("expected Claimed, got {other:?}"),
+    };
+    assert_eq!(labels_of_claim(None), names);
+    assert_eq!(labels_of_claim(Some("In Progress")), names);
+}
+
+#[test]
+fn labels_that_cannot_all_be_read_are_an_error_and_nothing_is_claimed() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    let labels: Vec<_> =
+        (1..=60).map(|n| serde_json::json!({ "name": format!("label-{n}") })).collect();
+    let mut issue = issue_json("TEM-75", "Many labels", "", "me/tem-75");
+    issue["labels"] = serde_json::json!({ "nodes": labels });
+    fake.add_issue(issue);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let cfg = LinearRepoConfig { team_key: Some("TEM".into()), ..Default::default() };
+    let claim = || {
+        client
+            .claim_issue_for_worktree(
+                "TEM-75",
+                "Todo",
+                Some("In Progress"),
+                "mac",
+                "c-1",
+                Duration::ZERO,
+            )
+            .unwrap_err()
+            .to_string()
+    };
+
+    // "Not found" is about the page here: the issue is not taken for missing.
+    fake.set_labels_page_error(Some((0, "Label cursor not found")));
+    for error in [
+        client.find_available_issues(&cfg).unwrap_err().to_string(),
+        client.issue("TEM-75").unwrap_err().to_string(),
+        claim(),
+    ] {
+        assert!(error.contains("Label cursor not found"), "{error}");
+    }
+    assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-75"), None);
+
+    // Nor is it kept if they can be read before it is claimed but not after.
+    fake.set_labels_page_error(Some((1, "Label page timed out")));
+    let error = claim();
+    assert!(error.contains("Label page timed out"), "{error}");
+    assert!(!error.contains("rollback incomplete"), "{error}");
+    let moves = fake.requests().iter().filter(|r| r.body.contains("issueUpdate(")).count();
+    assert_eq!(moves, 2, "to In Progress and back");
+    assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+    assert_eq!(fake.attachment_claim_id("TEM-75"), None);
+    fake.set_labels_page_error(None);
+
+    // A tracker that never comes to the end of them is not asked for ever.
+    fake.set_labels_repeat_cursor(true);
+    let error = claim();
+    assert!(error.contains("all the labels of TEM-75"), "{error}");
+    assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+}

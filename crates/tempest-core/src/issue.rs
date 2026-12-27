@@ -532,6 +532,12 @@ fn sanitize_issue_text(text: &str) -> String {
     crate::markdown::sanitize_terminal_text(text)
 }
 
+/// An issue's title as Tempest shows it: on one line, without terminal escape
+/// sequences.
+pub fn title_line(title: &str) -> String {
+    sanitize_issue_text(title).trim().replace('\n', " ")
+}
+
 /// Prefix every line with `> ` so untrusted text stays cleanly inside a
 /// Markdown blockquote with no closing delimiter to escape.
 fn quote_lines(text: &str) -> String {
@@ -1521,6 +1527,19 @@ mod tests {
             Some(DetectedUrlKind::PullRequest)
         );
         assert_eq!(detect_github_url_kind("#5"), None);
+    }
+
+    #[test]
+    fn a_title_is_shown_on_one_line_without_escape_sequences() {
+        for (title, line) in [
+            ("Fix login", "Fix login"),
+            ("Fix login\nPicked up TEM-1", "Fix login Picked up TEM-1"),
+            ("Fix\r\nlogin\ragain\n", "Fix login again"),
+            ("\x1b[31mFix\x1b[0m\nlogin", "Fix login"),
+            ("\x1b[31m\n", ""),
+        ] {
+            assert_eq!(title_line(title), line, "{title:?}");
+        }
     }
 
     #[test]

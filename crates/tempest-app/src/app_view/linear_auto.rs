@@ -32,7 +32,7 @@ use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages,
-    auto_pickup_agent_prompt, unique_issue_names, url_workspace,
+    auto_pickup_agent_prompt, title_line, unique_issue_names, url_workspace,
 };
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
@@ -1925,7 +1925,10 @@ impl AppCore {
                     this.reconcile_linear_tab(rec.worktree_path, rec.tab, rec.first_prompt, cx);
                     notices.push(format!(
                         "Resumed agent for {} issue {} ({}) in {}.",
-                        rec.tracker, rec.issue_label, rec.issue_title, outcome.repo_name
+                        rec.tracker,
+                        rec.issue_label,
+                        title_line(&rec.issue_title),
+                        outcome.repo_name
                     ));
                 }
                 for item in outcome.picked {
@@ -1947,7 +1950,7 @@ impl AppCore {
                     this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
-                        item.detail.title
+                        title_line(&item.detail.title)
                     ));
                     if let Some(warn) = item.warning {
                         notices.push(warn);
@@ -2886,7 +2889,7 @@ mod tests {
     ) {
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         let fake = FakeLinear::start();
-        fake.add_issue(issue_json("OPS-7", "Second repo ticket", "desc", "me/ops-7"));
+        fake.add_issue(issue_json("OPS-7", "Second repo\nticket", "desc", "me/ops-7"));
         connect_fake_linear(&fake, &view, cx);
 
         // Add a second git repo in its own temp dir.
@@ -2975,6 +2978,15 @@ mod tests {
                 })
         });
 
+        // A line break in the title would look like another message.
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| app.core.read(cx).notice.as_deref().map(str::to_owned))
+        };
+        assert_eq!(
+            notice(cx),
+            Some(format!("Picked up Linear issue OPS-7 (Second repo ticket) in {}.", repo2.name))
+        );
+
         // F7: Simulate a crash before launch on a repo already at capacity (1/1):
         // a durable record in linear-pending-launches.json is recovered on startup.
         let ops_wt_path = view.read_with(cx, |app, cx| {
@@ -2996,7 +3008,7 @@ mod tests {
                             repo_path: repo2.path.clone(),
                             worktree_path: ops_wt_path.clone(),
                             issue_label: "OPS-7".into(),
-                            issue_title: "Second repo ticket".into(),
+                            issue_title: "Second repo\nticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
                             host_remote: None,
@@ -3027,6 +3039,13 @@ mod tests {
                     && core.first_prompts.values().any(|p| p.contains("RECOVERED_PROMPT_FOR_OPS_7"))
             })
         });
+        assert_eq!(
+            notice(cx),
+            Some(format!(
+                "Resumed agent for Linear issue OPS-7 (Second repo ticket) in {}.",
+                repo2.name
+            ))
+        );
     }
 
     #[gpui_kit::test]

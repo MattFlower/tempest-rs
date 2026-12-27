@@ -27,7 +27,8 @@ use tempest_core::config::{
 };
 use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::issue::{
-    IssueDetail, IssueLinkStore, LinkedIssue, auto_pickup_agent_prompt, url_workspace,
+    IssueDetail, IssueLinkStore, LinkedIssue, auto_pickup_agent_prompt, unique_issue_names,
+    url_workspace,
 };
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
@@ -276,34 +277,6 @@ fn update_pending_launches(
             let _ = write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes);
         }
     }
-}
-
-/// Pick a worktree directory name and local branch name for `detail` that do
-/// not collide with any existing worktree or retained local branch (e.g. when a
-/// ticket is reopened after an archive that kept its Git branch).
-fn unique_issue_names(
-    detail: &IssueDetail,
-    existing_worktree_names: &HashSet<String>,
-    existing_local_branches: &HashSet<String>,
-) -> (String, String) {
-    let base_wt = detail.worktree_name();
-    let base_branch = detail.branch_name();
-    let free = |wt: &str, branch: &str| {
-        !existing_worktree_names.contains(&wt.to_ascii_lowercase())
-            && !existing_local_branches.contains(&branch.to_ascii_lowercase())
-    };
-    if free(&base_wt, &base_branch) {
-        return (base_wt, base_branch);
-    }
-    for n in 2..1000 {
-        let wt = format!("{base_wt}-{n}");
-        let branch = format!("{base_branch}-{n}");
-        if free(&wt, &branch) {
-            return (wt, branch);
-        }
-    }
-    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    (format!("{base_wt}-{suffix}"), format!("{base_branch}-{suffix}"))
 }
 
 /// Best-effort rollback of a claim when local worktree creation or
@@ -1269,10 +1242,9 @@ impl AppCore {
                                         .map(|wt| wt.name.to_ascii_lowercase())
                                         .collect();
                                     let existing_local_branches: HashSet<String> = mgr
-                                        .branch_options(&repo.id)
+                                        .local_branches(&repo.id)
                                         .into_iter()
-                                        .filter(|b| b.local)
-                                        .map(|b| b.name.to_ascii_lowercase())
+                                        .map(|name| name.to_ascii_lowercase())
                                         .collect();
                                     let (wt_name, branch_name) = unique_issue_names(
                                         &detail,
@@ -1812,6 +1784,61 @@ mod tests {
             let status = app.core.read(cx).linear_auto.status.get(&repo.path).cloned().unwrap();
             assert_eq!(status.waiting, None);
         });
+    }
+
+    #[gpui_kit::test]
+    fn pickup_avoids_branch_names_git_refuses_beside_the_ones_there(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-1", "Under a branch", "", "me/tem-1"));
+        fake.add_issue(issue_json("TEM-2", "Over a branch", "", "you/tem-2"));
+        fake.add_issue(issue_json("TEM-3", "Lock file", "", "topic.lock/fix"));
+        connect_fake_linear(&fake, &view, cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo.path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        // Checked out in a worktree of the same name, as Tempest makes them.
+        git(&["worktree", "add", "-q", "-b", "me", "../me"]);
+        git(&["branch", "you/tem-2/old"]);
+
+        let worktree_root = scratch.config.join("worktrees").to_string_lossy().into_owned();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                let mut manager = core.manager.as_ref().unwrap().lock();
+                let mut config = manager.config().clone();
+                config.worktree_root.clone_from(&worktree_root);
+                manager.save_config(config).unwrap();
+                drop(manager);
+                core.config.worktree_root = worktree_root;
+                let settings = core.repo_settings.entry(repo.path.clone()).or_default();
+                settings.linear = Some(LinearRepoConfig {
+                    auto_pickup: Some(true),
+                    max_concurrent: Some(3),
+                    ..Default::default()
+                });
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+        eventually(cx, "all three tickets picked up", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let status = core.linear_auto.status.get(&repo.path);
+                assert_eq!(status.and_then(|status| status.last_error.clone()), None);
+                !core.linear_auto.in_flight_repos.contains(&repo.path)
+                    && core.active_ticket_identifiers(&repo.id).len() == 3
+            })
+        });
+        let branches = git(&["branch", "--format=%(refname:short)"]);
+        for branch in ["tem-1-under-a-branch", "you/tem-2-2", "tem-3-lock-file"] {
+            assert!(branches.lines().any(|line| line == branch), "{branch} in {branches}");
+        }
     }
 
     #[gpui_kit::test]

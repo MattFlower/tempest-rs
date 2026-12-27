@@ -987,6 +987,16 @@ impl VcsProvider for GitProvider {
         Ok(branches)
     }
 
+    fn local_branches(&self) -> Result<Vec<String>, VcsError> {
+        let refs =
+            self.run(&["for-each-ref", "--format=%(refname)", "refs/heads/"], &self.repo_path)?;
+        Ok(refs
+            .lines()
+            .filter_map(|reference| reference.trim().strip_prefix("refs/heads/"))
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn is_branch_pushed(&self, branch: &str) -> bool {
         let reference = format!("refs/remotes/origin/{branch}");
         self.run(&["rev-parse", "--verify", &reference], &self.repo_path).is_ok()
@@ -1257,6 +1267,21 @@ mod tests {
         );
         assert!(git.is_branch_pushed("remote-only"));
         assert!(!git.is_branch_pushed("nope"));
+    }
+
+    #[test]
+    fn local_branches_include_the_ones_checked_out_in_worktrees() {
+        let (_guard, root) = scratch();
+        let upstream = git_repo(&root, "upstream");
+        sh(&upstream, "git branch remote-only");
+        sh(&root, "git clone -q upstream clone");
+        let clone = root.join("clone");
+        sh(&clone, "git branch topic/one && git worktree add -q -b me ../me");
+        let git = GitProvider::new(&clone, tool("git"));
+        // The worktree's folder is named like its branch, so it is not offered
+        // to start from.
+        assert_eq!(git.list_branches().unwrap(), ["main", "remote-only", "topic/one"]);
+        assert_eq!(git.local_branches().unwrap(), ["main", "me", "topic/one"]);
     }
 
     #[test]

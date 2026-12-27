@@ -306,6 +306,14 @@ pub trait VcsProvider: Send + Sync {
     /// exists locally or only on a remote.
     fn list_branch_options(&self) -> Result<Vec<BranchOption>, VcsError>;
 
+    /// Every local branch (Git) or bookmark (Jujutsu): the names a new one
+    /// cannot take. Unlike [`Self::list_branch_options`], this never leaves out
+    /// one that is checked out.
+    fn local_branches(&self) -> Result<Vec<String>, VcsError> {
+        let options = self.list_branch_options()?;
+        Ok(options.into_iter().filter(|option| option.local).map(|option| option.name).collect())
+    }
+
     /// Whether `branch` exists on the remote, so a link to it would resolve.
     fn is_branch_pushed(&self, branch: &str) -> bool;
 }

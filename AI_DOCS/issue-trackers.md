@@ -35,11 +35,12 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   switch in the title bar and in Settings is for both trackers and is kept
   (`autoPickupDisabled` in `config.json`). Pause in Settings is for one tracker
   and ends with the app. `sync_auto_pickup_pauses` runs whenever either changes:
-  it tells the polls under way, which look before they turn to a ticket and
-  again right before they claim it, and checks at once what may be picked up
-  again. A ticket already claimed still gets its worktree and agent, with the
-  switch off also after a restart (`may_have_pending_launches`), and agents at
-  work are left to it.
+  it tells the polls under way, which look before they turn to a ticket, again
+  right before they claim it, and last in the claim itself, between looking the
+  ticket up and the first change to it (`ClaimOutcome::Stopped`). It also checks
+  at once what may be picked up again. A ticket already claimed still gets its
+  worktree and agent, with the switch off also after a restart
+  (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working
   on, from either tracker: after a move from one to the other it is most
   likely a copy.

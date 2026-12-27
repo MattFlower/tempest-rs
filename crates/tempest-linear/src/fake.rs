@@ -81,6 +81,8 @@ struct State {
     /// Files by path (`/images/1`, `/files/1`), for who is signed in or has
     /// their address signed (`?signature=ok`).
     files: HashMap<String, Vec<u8>>,
+    /// What to do before the next request whose body has this text is answered.
+    before_answer: Option<(String, Box<dyn FnOnce() + Send>)>,
     requests: Vec<Recorded>,
 }
 
@@ -202,6 +204,13 @@ impl FakeLinear {
             }
         });
         Self { endpoints: Endpoints::at(&format!("http://127.0.0.1:{port}")), state, stop, port }
+    }
+
+    /// Run `action` once, before the next request whose body has `text` is
+    /// answered: for something that happens while a client waits. It must not
+    /// call this fake.
+    pub fn before_answering(&self, text: &str, action: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().before_answer = Some((text.to_owned(), Box::new(action)));
     }
 
     /// Answer `issue` and list it in searches.
@@ -483,6 +492,10 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
         authorization: authorization.clone(),
         body: body.clone(),
     });
+    if let Some((_, action)) = state.before_answer.take_if(|(text, _)| body.contains(text.as_str()))
+    {
+        action();
+    }
     let (file, query) = path.split_once('?').unwrap_or((&path, ""));
     if file.starts_with("/images/") || file.starts_with("/files/") {
         let allowed = query == "signature=ok" || is_authorized(&state, authorization.as_deref());

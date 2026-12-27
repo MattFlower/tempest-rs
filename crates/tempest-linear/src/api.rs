@@ -232,6 +232,9 @@ pub enum ClaimOutcome {
     ClaimedByAnother { winner_instance: Option<String> },
     /// The issue no longer exists or is no longer visible.
     NotFound,
+    /// The caller no longer wanted it by the time it had been looked up.
+    /// Nothing was changed.
+    Stopped,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -1552,6 +1555,32 @@ impl LinearClient {
         claim_id: &str,
         verify_delay: Duration,
     ) -> Result<ClaimOutcome> {
+        self.claim_issue_for_worktree_unless(
+            issue_id_or_identifier,
+            expected_available_status,
+            target_in_progress_status,
+            instance_id,
+            claim_id,
+            verify_delay,
+            || false,
+        )
+    }
+
+    /// [`claim_issue_for_worktree`](Self::claim_issue_for_worktree), given up
+    /// with [`ClaimOutcome::Stopped`] if `stopped` says so once the issue has
+    /// been looked up. It is asked right before the first change to the issue,
+    /// or, when claiming changes nothing, right before the issue is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_issue_for_worktree_unless(
+        &self,
+        issue_id_or_identifier: &str,
+        expected_available_status: &str,
+        target_in_progress_status: Option<&str>,
+        instance_id: &str,
+        claim_id: &str,
+        verify_delay: Duration,
+        stopped: impl Fn() -> bool,
+    ) -> Result<ClaimOutcome> {
         let client = self.on_connected_server()?;
         let Some(mut found) = client.issue_with_team_states(issue_id_or_identifier)? else {
             return Ok(ClaimOutcome::NotFound);
@@ -1568,6 +1597,9 @@ impl LinearClient {
                     &found.issue.summary.id,
                     &found.issue.summary.identifier,
                 );
+            if stopped() {
+                return Ok(ClaimOutcome::Stopped);
+            }
             let mut issue = found.issue;
             issue.comments = comments;
             issue.comments_truncated = comments_truncated;
@@ -1579,6 +1611,9 @@ impl LinearClient {
             });
         };
         let target = client.resolve_team_state(&found.team, target_name)?;
+        if stopped() {
+            return Ok(ClaimOutcome::Stopped);
+        }
         let attachment_id =
             client.upsert_claim_attachment(&found.issue.summary.id, instance_id, claim_id)?;
 

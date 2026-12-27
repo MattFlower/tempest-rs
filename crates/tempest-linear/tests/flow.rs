@@ -803,9 +803,19 @@ fn labels_that_cannot_all_be_read_are_an_error_and_nothing_is_claimed() {
     assert_eq!(fake.attachment_claim_id("TEM-75"), None);
     fake.set_labels_page_error(None);
 
-    // A tracker that never comes to the end of them is not asked for ever.
-    fake.set_labels_repeat_cursor(true);
-    let error = claim();
-    assert!(error.contains("all the labels of TEM-75"), "{error}");
-    assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+    // A tracker that does not say whether or where there are more, or never
+    // comes to the end of them, is not taken to have given them all.
+    let more = |cursor| serde_json::json!({ "hasNextPage": true, "endCursor": cursor });
+    for (page_info, why) in [
+        (serde_json::Value::Null, "missing field `pageInfo`"),
+        (more(None), "all the labels of TEM-75"),
+        (more(Some("50")), "all the labels of TEM-75"),
+    ] {
+        fake.set_labels_page_info(page_info);
+        for error in [client.find_available_issues(&cfg).unwrap_err().to_string(), claim()] {
+            assert!(error.contains(why), "{error}");
+        }
+        assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
+        assert_eq!(fake.attachment_claim_id("TEM-75"), None);
+    }
 }

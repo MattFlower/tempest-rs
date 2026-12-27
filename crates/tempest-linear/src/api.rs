@@ -238,7 +238,8 @@ pub enum ClaimOutcome {
 pub struct Labels {
     pub nodes: Vec<Named>,
     /// Whether the tracker has more than these ([`LinearClient::read_all_labels`]).
-    #[serde(default, rename = "pageInfo")]
+    /// Not optional in an answer: without it, these could be taken for all.
+    #[serde(rename = "pageInfo")]
     pub(crate) page_info: PageInfo,
 }
 
@@ -963,14 +964,22 @@ impl LinearClient {
     /// with an issue can depend on any one of them, so if some cannot be read
     /// that is an error, never a shorter list.
     fn read_all_labels(&self, issue: &mut IssueSummary) -> Result<()> {
-        let mut pages = 0;
+        let mut cursors = HashSet::new();
         while issue.labels.page_info.has_next_page {
-            pages += 1;
-            if pages > MAX_LABEL_PAGES {
-                return Err(self
-                    .api_error(format!("Could not read all the labels of {}.", issue.identifier)));
-            }
-            let after = issue.labels.page_info.end_cursor.take();
+            // Without a new cursor this would read the same labels again.
+            let after = match issue.labels.page_info.end_cursor.take() {
+                Some(cursor)
+                    if cursors.len() < MAX_LABEL_PAGES && cursors.insert(cursor.clone()) =>
+                {
+                    cursor
+                }
+                _ => {
+                    return Err(self.api_error(format!(
+                        "Could not read all the labels of {}.",
+                        issue.identifier
+                    )));
+                }
+            };
             let data: IssueLabelsData = self.query(
                 ISSUE_LABELS_QUERY,
                 json!({ "id": issue.id, "first": LABELS_PAGE_SIZE, "after": after }),

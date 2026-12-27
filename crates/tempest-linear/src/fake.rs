@@ -75,8 +75,9 @@ struct State {
     /// Make further pages of labels (`labels(...)`) fail with this error
     /// message, once this many more have been answered.
     labels_page_error: Option<(usize, String)>,
-    /// Say there are more labels after every page, always at the same cursor.
-    labels_repeat_cursor: bool,
+    /// The `pageInfo` of every page of labels, whatever is on it; null leaves
+    /// it out.
+    labels_page_info: Option<Value>,
     /// Files by path (`/images/1`, `/files/1`), for who is signed in or has
     /// their address signed (`?signature=ok`).
     files: HashMap<String, Vec<u8>>,
@@ -264,9 +265,10 @@ impl FakeLinear {
             error.map(|(answered, message)| (answered, message.to_owned()));
     }
 
-    /// Say there are more labels after every page, always at the same cursor.
-    pub fn set_labels_repeat_cursor(&self, repeat: bool) {
-        self.state.lock().unwrap().labels_repeat_cursor = repeat;
+    /// Give every page of labels this `pageInfo`, whatever is on it. Null
+    /// leaves it out.
+    pub fn set_labels_page_info(&self, page_info: Value) {
+        self.state.lock().unwrap().labels_page_info = Some(page_info);
     }
 
     /// Replace the workflow states for `team_key`.
@@ -879,11 +881,12 @@ fn with_label_page(state: &State, request: &Value, issue: &Value) -> Value {
     issue["labels"] = json!({ "nodes": all[start..end] });
     if query.contains("nodes { name } pageInfo") {
         let more = end < all.len();
-        issue["labels"]["pageInfo"] = if state.labels_repeat_cursor {
-            json!({ "hasNextPage": true, "endCursor": "0" })
-        } else {
-            json!({ "hasNextPage": more, "endCursor": more.then(|| end.to_string()) })
-        };
+        let page_info = state.labels_page_info.clone().unwrap_or_else(
+            || json!({ "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }),
+        );
+        if !page_info.is_null() {
+            issue["labels"]["pageInfo"] = page_info;
+        }
     }
     issue
 }

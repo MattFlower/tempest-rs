@@ -32,7 +32,7 @@ use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages,
-    auto_pickup_agent_prompt, title_line, unique_issue_names, url_workspace,
+    auto_pickup_agent_prompt, one_line, unique_issue_names, url_workspace,
 };
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
@@ -947,7 +947,7 @@ impl AppCore {
                     };
                     // Said once, however often it is tried.
                     if this.linear_auto.unlisted.get(&path) != Some(&why) {
-                        let label = &launch.issue_label;
+                        let label = one_line(&launch.issue_label);
                         this.show_notice(
                             format!("Could not list the worktree of {label}: {why}."),
                             cx,
@@ -1009,7 +1009,10 @@ impl AppCore {
             status.last_checked_ms = Some(now_ms());
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             if changed {
-                self.show_notice(format!("{tracker} auto-pickup for {}: {err}", repo.name), cx);
+                self.show_notice(
+                    format!("{tracker} auto-pickup for {}: {err}", one_line(&repo.name)),
+                    cx,
+                );
             }
             cx.notify();
             return;
@@ -1721,7 +1724,8 @@ impl AppCore {
                                         append_rollback_errors(
                                             tracker,
                                             format!(
-                                                "This repository began work on another {id_upper} before worktree creation"
+                                                "This repository began work on another {} before worktree creation",
+                                                one_line(&id_upper)
                                             ),
                                             rb_errs,
                                         ),
@@ -1787,7 +1791,8 @@ impl AppCore {
                                 repo_id: repo.id.clone(),
                                 repo_path: repo.path.clone(),
                                 worktree_path: worktree_path.clone(),
-                                issue_label: detail.label(),
+                                // As the tracker has it: failures are kept by it.
+                                issue_label: issue.summary.identifier.clone(),
                                 issue_title: detail.title.clone(),
                                 agent_kind,
                                 prompt: prompt.clone(),
@@ -1968,6 +1973,7 @@ impl AppCore {
                 let mut notices = Vec::new();
                 let mut last_picked = None;
                 let tracker = outcome.tracker;
+                let repo_name = one_line(&outcome.repo_name);
                 for (path, kept) in outcome.started_on_hosts {
                     this.keep_on_host(&path, &kept, cx);
                 }
@@ -1977,11 +1983,10 @@ impl AppCore {
                     }
                     this.reconcile_linear_tab(rec.worktree_path, rec.tab, rec.first_prompt, cx);
                     notices.push(format!(
-                        "Resumed agent for {} issue {} ({}) in {}.",
+                        "Resumed agent for {} issue {} ({}) in {repo_name}.",
                         rec.tracker,
-                        rec.issue_label,
-                        title_line(&rec.issue_title),
-                        outcome.repo_name
+                        one_line(&rec.issue_label),
+                        one_line(&rec.issue_title)
                     ));
                 }
                 for item in outcome.picked {
@@ -1994,16 +1999,16 @@ impl AppCore {
                             .lock()
                             .insert(Ticket::new(tracker, id, &item.detail.url));
                     }
-                    let mut whereabouts = outcome.repo_name.clone();
+                    let mut whereabouts = repo_name.clone();
                     if let Some(kept) = &item.on_host {
                         this.keep_on_host(&item.worktree_path, kept, cx);
-                        whereabouts.push_str(&format!(" on {}", kept.repo.machine));
+                        whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
                     this.issue_links.insert(item.worktree_path.clone(), item.detail.to_linked());
                     this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
-                        title_line(&item.detail.title)
+                        one_line(&item.detail.title)
                     ));
                     if let Some(warn) = item.warning {
                         notices.push(warn);
@@ -2014,7 +2019,7 @@ impl AppCore {
                 let now = Instant::now();
                 let mut first_failure = None;
                 for (id, err) in outcome.failed_issues {
-                    first_failure.get_or_insert_with(|| format!("{id}: {err}"));
+                    first_failure.get_or_insert_with(|| format!("{}: {err}", one_line(&id)));
                     this.linear_auto
                         .cooldowns
                         .insert((outcome.repo_path.clone(), id), (now, err));
@@ -2043,7 +2048,7 @@ impl AppCore {
                     this.show_notice(notices.join("\n"), cx);
                 } else if error_changed && let Some(err) = new_error {
                     this.show_notice(
-                        format!("{tracker} auto-pickup for {}: {err}", outcome.repo_name),
+                        format!("{tracker} auto-pickup for {repo_name}: {err}"),
                         cx,
                     );
                 }
@@ -2960,13 +2965,15 @@ mod tests {
         let (repo1, repo2) = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 let repo1 = core.repos[0].clone();
-                let repo2 = core
+                let mut repo2 = core
                     .manager
                     .as_ref()
                     .unwrap()
                     .lock()
                     .add_repo(&repo2_dir.to_string_lossy())
                     .unwrap();
+                // A line break in a name would look like another message.
+                repo2.name = "Second\nrepo".into();
                 core.repos.push(repo2.clone());
                 core.worktrees.insert(
                     repo2.id.clone(),
@@ -3031,13 +3038,12 @@ mod tests {
                 })
         });
 
-        // A line break in the title would look like another message.
         let notice = |cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |app, cx| app.core.read(cx).notice.as_deref().map(str::to_owned))
         };
         assert_eq!(
             notice(cx),
-            Some(format!("Picked up Linear issue OPS-7 (Second repo ticket) in {}.", repo2.name))
+            Some("Picked up Linear issue OPS-7 (Second repo ticket) in Second repo.".to_owned())
         );
 
         // F7: Simulate a crash before launch on a repo already at capacity (1/1):
@@ -3060,7 +3066,7 @@ mod tests {
                             repo_id: repo2.id.clone(),
                             repo_path: repo2.path.clone(),
                             worktree_path: ops_wt_path.clone(),
-                            issue_label: "OPS-7".into(),
+                            issue_label: "OPS-7\nagain".into(),
                             issue_title: "Second repo\nticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
@@ -3094,10 +3100,10 @@ mod tests {
         });
         assert_eq!(
             notice(cx),
-            Some(format!(
-                "Resumed agent for Linear issue OPS-7 (Second repo ticket) in {}.",
-                repo2.name
-            ))
+            Some(
+                "Resumed agent for Linear issue OPS-7 again (Second repo ticket) in Second repo."
+                    .to_owned()
+            )
         );
     }
 
@@ -4245,6 +4251,44 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn names_from_a_tracker_are_shown_on_one_line_and_kept_as_they_are(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        add_issue(&fake, "OPS-1\nagain", "Fix it", &[]);
+        let todo = json!({ "id": "todo", "name": "Todo", "type": "unstarted", "position": 0.0 });
+        let started =
+            |name| json!({ "id": "on", "name": name, "type": "started", "position": 1.0 });
+        fake.set_team_states("OPS", vec![todo.clone(), started("In\nReview")]);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("the team has no In Progress status");
+        assert_eq!(
+            error,
+            "OPS-1 AGAIN: Linear team OPS has no status named \"In Progress\". Available statuses: \
+             Todo, In Review."
+        );
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let told = format!("Linear auto-pickup for {}: {error}", repo.name);
+            assert_eq!(core.notice.as_deref(), Some(told.as_str()));
+            let failed = (repo.path.clone(), "OPS-1\nAGAIN".to_owned());
+            assert!(core.linear_auto.cooldowns.contains_key(&failed));
+        });
+
+        // The warning beside one that is picked up says the ID again.
+        fake.set_team_states("OPS", vec![todo, started("In Progress")]);
+        fake.set_comments_error(Some("timed out"));
+        poll(&view, &repo, 1, cx);
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default().to_owned();
+            let lines: Vec<&str> = told.lines().collect();
+            let [picked, warning] = lines[..] else { panic!("{told}") };
+            assert!(picked.starts_with("Picked up Linear issue OPS-1 again (Task) in "), "{told}");
+            let could_not = "Could not fetch comments for Linear issue OPS-1 again: ";
+            assert!(warning.starts_with(could_not), "{told}");
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_ticket_for_another_system_is_left_unclaimed_and_holds_nothing_up(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let (fake, repo) = connect(&view, cx);
@@ -4428,7 +4472,7 @@ mod tests {
         let gone = format!("{}-gone", again.path);
         // Another project is where a third was, from another service of the
         // same server.
-        let other = format!("{}-other", again.path);
+        let other = format!("{}-other\nplace", again.path);
         let other_folder = folder_of(&other);
         std::fs::create_dir_all(&other_folder).unwrap();
         git(Path::new(&other_folder), &["init", "-q"]);
@@ -4444,8 +4488,9 @@ mod tests {
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         // The user hears of the one that is given up.
         let told = format!(
-            "TEM-3: Its agent was not started: {other_folder} on box is no longer a worktree of \
-             this repository."
+            "TEM-3: Its agent was not started: {} on box is no longer a worktree of this \
+             repository.",
+            other_folder.replace('\n', " ")
         );
         assert_eq!(error, Some(told));
         eventually(cx, "nothing is left to start or list", |_| !file.exists());
@@ -4470,7 +4515,12 @@ mod tests {
                 && error.contains("bad config"),
             "{error}"
         );
-        assert!(std::fs::read_to_string(&file).unwrap().contains(&other));
+        let is_kept = |path: &str| {
+            let left: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            left.get(path).is_some()
+        };
+        assert!(is_kept(&other));
         //    So is one in a folder that may not be looked into, or that
         //    links into one.
         use std::os::unix::fs::PermissionsExt;
@@ -4488,7 +4538,7 @@ mod tests {
             mode(0o700);
             let error = error.expect("it is not started");
             assert!(error.contains("box could not say whether"), "{within}: {error}");
-            assert!(std::fs::read_to_string(&file).unwrap().contains(&within));
+            assert!(is_kept(&within));
         }
 
         // 4. Tempest ended after the agent was started and before its

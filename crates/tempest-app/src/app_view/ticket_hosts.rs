@@ -26,7 +26,8 @@ use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees::{self, Cloned, HostRunner, StartHostWorktree, TakenNames};
 use tempest_core::hosts::{self, HostFolders, HostListing, HostRepo};
 use tempest_core::issue::{
-    DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages, unique_issue_names,
+    DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages, one_line,
+    unique_issue_names,
 };
 use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::{AgentKind, VcsType};
@@ -536,24 +537,26 @@ impl TicketHosts {
         let prepare_error = host_worktrees::prepare_worktree(&*runner, &prepare_script, &folder);
 
         let mut notes = Vec::new();
+        let (host_name, shown_path) = (one_line(&machine), one_line(&path));
         // The script can have taken a while, or changed the branch.
         let listed = match host_worktrees::list_worktrees(&*runner, &started.repo) {
             Ok(listed) => listed,
             Err(error) => {
                 notes.push(format!(
-                    "The branch shown for {path} may be out of date, as {machine} could not list \
-                     its worktrees: {error}"
+                    "The branch shown for {shown_path} may be out of date, as {host_name} could \
+                     not list its worktrees: {error}"
                 ));
                 started.listed
             }
         };
         if cloned == Some(Cloned::New) {
-            notes.push(format!("The repository was cloned to {} on {machine}.", started.repo));
+            let clone = one_line(&started.repo);
+            notes.push(format!("The repository was cloned to {clone} on {host_name}."));
         }
         notes.extend(started.created.warnings);
         notes.extend(prepare_error);
         if let Err(error) = linked {
-            notes.push(format!("Could not remember the issue of {path}: {error}"));
+            notes.push(format!("Could not remember the issue of {shown_path}: {error}"));
         }
         let repo = HostRepo {
             machine: machine.clone(),
@@ -594,14 +597,15 @@ impl TicketHosts {
     /// the host could not say.
     pub fn find(&self, path: &str, made_from: Option<&str>) -> Result<Found, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
-            return Ok(Found::NotOurs(format!("{path} is not on a host")));
+            return Ok(Found::NotOurs(format!("{} is not on a host", one_line(path))));
         };
+        let (host_name, folder_name) = (one_line(machine), one_line(folder));
         let machines = self.core()?.0.machines().map_err(|error| error.to_string())?;
         let Some(known) = machines.iter().find(|known| known.name == machine) else {
-            return Ok(Found::NotOurs(format!("there is no SSH host called {machine} any more")));
+            return Ok(Found::NotOurs(format!("there is no SSH host called {host_name} any more")));
         };
         if !known.is_connected() {
-            return Err(format!("{machine} is out of reach"));
+            return Err(format!("{host_name} is out of reach"));
         }
         let runner = self.runner(machine)?;
         let runner = runner.as_ref();
@@ -611,10 +615,10 @@ impl TicketHosts {
         match runner.run(&look, None, host_worktrees::QUICK)?.code {
             Some(0) => {}
             Some(1) => return Ok(Found::Gone),
-            _ => return Err(format!("{machine} could not say whether {folder} is there")),
+            _ => return Err(format!("{host_name} could not say whether {folder_name} is there")),
         }
         let there = host_worktrees::probe_repo(runner, folder)
-            .map_err(|error| format!("{machine}: {error}"))?;
+            .map_err(|error| format!("{host_name}: {error}"))?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
         let ours = |main: &str, theirs: Option<&str>| {
             // The repository's address here can have changed since.
@@ -632,7 +636,7 @@ impl TicketHosts {
             .filter(|probe| probe.toplevel == folder && ours(&probe.main, probe.origin.as_deref()))
         else {
             return Ok(Found::NotOurs(format!(
-                "{folder} on {machine} is no longer a worktree of this repository"
+                "{folder_name} on {host_name} is no longer a worktree of this repository"
             )));
         };
         let listed = host_worktrees::list_worktrees(runner, &probe.main)?;

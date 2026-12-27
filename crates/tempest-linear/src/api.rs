@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope, Paths};
 use tempest_core::issue::images::MAX_IMAGE_BYTES;
-use tempest_core::issue::{DownloadedImages, IssueDetail};
+use tempest_core::issue::{DownloadedImages, IssueDetail, one_line};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
 pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
@@ -801,7 +801,7 @@ impl LinearClient {
     }
 
     fn no_such_issue(&self, id: &str) -> Error {
-        self.api_error(format!("No {} issue {id} found.", self.tracker()))
+        self.api_error(format!("No {} issue {} found.", self.tracker(), one_line(id)))
     }
 
     /// Returns `Ok(Some(mcp_server))` when connected through Claude Code,
@@ -976,7 +976,7 @@ impl LinearClient {
                 _ => {
                     return Err(self.api_error(format!(
                         "Could not read all the labels of {}.",
-                        issue.identifier
+                        one_line(&issue.identifier)
                     )));
                 }
             };
@@ -1076,13 +1076,14 @@ impl LinearClient {
         issue_id: &str,
         identifier: &str,
     ) -> (Vec<Comment>, bool, Option<String>) {
+        let label = one_line(identifier);
         if let Ok(Some(mcp_server)) = self.claude_mode() {
             return match claude::issue_comments(&*self.claude, mcp_server.as_deref(), identifier) {
                 Ok((comments, truncated)) => (comments, truncated, None),
                 Err(err) => (
                     Vec::new(),
                     false,
-                    Some(format!("Could not fetch comments for Linear issue {identifier}: {err}")),
+                    Some(format!("Could not fetch comments for Linear issue {label}: {err}")),
                 ),
             };
         }
@@ -1096,7 +1097,7 @@ impl LinearClient {
                         comments,
                         false,
                         Some(format!(
-                            "Could not fetch comments for {tracker} issue {identifier}: {err}"
+                            "Could not fetch comments for {tracker} issue {label}: {err}"
                         )),
                     )
                 } else {
@@ -1104,7 +1105,7 @@ impl LinearClient {
                         comments,
                         true,
                         Some(format!(
-                            "Could not fetch all comments for {tracker} issue {identifier}: {err}"
+                            "Could not fetch all comments for {tracker} issue {label}: {err}"
                         )),
                     )
                 }

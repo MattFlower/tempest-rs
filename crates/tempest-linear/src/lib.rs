@@ -44,6 +44,7 @@ pub use provider::{
 };
 pub use ptrack::{READ_PERMISSION, WRITE_PERMISSION, mcp_url};
 use tempest_core::config::IssueTracker;
+use tempest_core::issue::one_line;
 
 /// What can go wrong talking to Linear or ptrack.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -95,6 +96,8 @@ fn format_missing_state(
     state_name: &str,
     available: &[String],
 ) -> String {
+    let state_name = one_line(state_name);
+    let available: Vec<String> = available.iter().map(|name| one_line(name)).collect();
     if available.is_empty() {
         format!("{tracker} team {team_key} has no status named \"{state_name}\".")
     } else {

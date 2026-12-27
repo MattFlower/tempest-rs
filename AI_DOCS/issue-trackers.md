@@ -30,6 +30,15 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   `choose_tracker` also turns the other's off, so switching back starts
   nothing by itself. A repository with `linear` settings and no `issueTracker`
   is on Linear, and nothing is written until something is chosen.
+- **Pickup can be stopped for all repositories** in two ways, which
+  `AppCore::auto_pickup_paused` combines; ask that, not either of them. The
+  switch in the title bar and in Settings is for both trackers and is kept
+  (`autoPickupDisabled` in `config.json`). Pause in Settings is for one tracker
+  and ends with the app. `sync_auto_pickup_pauses` runs whenever either changes:
+  it tells the polls under way, which look before they turn to the next ticket,
+  and checks at once what may be picked up again. A ticket already claimed still
+  gets its worktree and agent, with the switch off also after a restart
+  (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working
   on, from either tracker: after a move from one to the other it is most
   likely a copy.

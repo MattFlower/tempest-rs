@@ -39,6 +39,7 @@ pub(super) fn keeps_change_reviews(command_id: &str) -> bool {
             | "console-log"
             | "notifications.toggle-silence"
             | "pr-auto-review.toggle"
+            | "ticket-pickup.toggle"
             | "add-repo"
             | "clone-repo"
             | "create-repo"

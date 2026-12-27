@@ -777,6 +777,108 @@ mod tests {
 
     /// The agent can open what the ticket shows, whichever tracker it is from,
     /// and the user hears of what it cannot.
+    /// Switched off, neither tracker's tickets are taken, not even by a check
+    /// that has begun. Switched on again, they are at once, except from a
+    /// tracker that is paused by itself.
+    #[gpui_kit::test]
+    fn pickup_switched_off_globally_takes_nothing_from_either_tracker(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let (linear, ptrack, repo) = connect_both(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let config_file = scratch.config.join("config.json");
+        let on_disk = || {
+            let text = std::fs::read_to_string(&config_file).unwrap_or_default();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default()
+        };
+        let toggle = |cx: &mut VisualTestContext| {
+            view.update_in(cx, |app, window, cx| {
+                app.run_command("ticket-pickup.toggle", window, cx)
+            });
+        };
+        let pick_up_from = |tracker, cx: &mut VisualTestContext| {
+            core.update(cx, |core, _| {
+                let mut settings =
+                    RepoSettings { issue_tracker: Some(tracker), ..Default::default() };
+                *settings.tracker_config_mut(tracker) =
+                    Some(LinearRepoConfig { auto_pickup: Some(true), ..Default::default() });
+                core.repo_settings.insert(repo.path.clone(), settings);
+            });
+        };
+        let settled = |cx: &mut VisualTestContext| {
+            eventually(cx, "the check is over", |cx| {
+                core.read_with(cx, |core, _| core.linear_auto.in_flight_repos.is_empty())
+            });
+        };
+
+        pick_up_from(IssueTracker::Ptrack, cx);
+        core.update(cx, |core, cx| {
+            core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+            assert!(core.linear_auto.in_flight_repos.contains(&repo.path));
+        });
+        toggle(cx);
+        settled(cx);
+        for (tracker, server) in [(IssueTracker::Linear, &linear), (IssueTracker::Ptrack, &ptrack)]
+        {
+            pick_up_from(tracker, cx);
+            core.update(cx, |core, cx| {
+                assert!(core.auto_pickup_paused(tracker));
+                core.linear_auto.last_poll.clear();
+                core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+                core.poll_linear_auto(cx);
+                assert!(core.linear_auto.in_flight_repos.is_empty(), "{tracker} is not asked");
+                // Nor does taking back a pause of its own change that.
+                core.set_auto_pickup_paused(tracker, true, cx);
+                core.set_auto_pickup_paused(tracker, false, cx);
+                assert!(core.linear_auto.in_flight_repos.is_empty(), "{tracker} is not asked");
+            });
+            assert_eq!(server.issue_state("TEM-9").as_deref(), Some("Todo"));
+        }
+        eventually(cx, "the switch is kept", |_| on_disk()["autoPickupDisabled"] == true);
+
+        // Linear stays paused by itself; the repository takes from ptrack.
+        core.update(cx, |core, cx| core.set_auto_pickup_paused(IssueTracker::Linear, true, cx));
+        toggle(cx);
+        core.read_with(cx, |core, _| {
+            assert!(core.auto_pickup_paused(IssueTracker::Linear));
+            assert!(!core.auto_pickup_paused(IssueTracker::Ptrack));
+        });
+        eventually(cx, "TEM-9 picked up from ptrack", |cx| {
+            view.read_with(cx, |app, cx| {
+                worktree_of(app, &repo, IssueTracker::Ptrack, "TEM-9", cx).is_some()
+            })
+        });
+        assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("Todo"));
+        eventually(cx, "the switch is kept", |_| on_disk().get("autoPickupDisabled").is_none());
+    }
+
+    /// Off when Tempest starts, pickup is checked at once when it is switched
+    /// on, not at the next round.
+    #[gpui_kit::test]
+    fn pickup_kept_off_from_an_earlier_run_starts_when_switched_on(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (_linear, ptrack, repo) = connect_both(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        core.update(cx, |core, cx| {
+            // As it is after the settings were read.
+            core.config.auto_pickup_disabled = Some(true);
+            core.sync_auto_pickup_pauses(cx);
+            let settings = RepoSettings {
+                issue_tracker: Some(IssueTracker::Ptrack),
+                ptrack: Some(LinearRepoConfig { auto_pickup: Some(true), ..Default::default() }),
+                ..Default::default()
+            };
+            core.repo_settings.insert(repo.path.clone(), settings);
+            core.linear_auto.last_poll.insert(repo.path.clone(), std::time::Instant::now());
+        });
+        view.update(cx, |app, cx| app.set_auto_pickup_enabled(true, cx));
+        eventually(cx, "TEM-9 picked up", |cx| {
+            view.read_with(cx, |app, cx| {
+                worktree_of(app, &repo, IssueTracker::Ptrack, "TEM-9", cx).is_some()
+            })
+        });
+        assert_eq!(ptrack.issue_state("TEM-9").as_deref(), Some("In Progress"));
+    }
+
     #[gpui_kit::test]
     fn a_ticket_picked_up_brings_its_images(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo_in_root(cx);

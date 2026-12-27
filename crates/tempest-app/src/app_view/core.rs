@@ -3156,6 +3156,7 @@ impl AppCore {
         }
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
+        self.sync_auto_pickup_pauses(cx);
         self.sync_perf_trace(cx);
         let light = self.config.theme == Some(tempest_core::config::Theme::Light);
         if light != theme::is_light() {

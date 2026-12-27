@@ -431,6 +431,7 @@ mod tests {
                 "---",
                 "Toggle Silence All Notifications",
                 "Toggle PR Auto-Review Globally",
+                "Toggle Automatic Ticket Pickup Globally",
                 "Install herdr-core…",
                 "Settings…",
                 "---",

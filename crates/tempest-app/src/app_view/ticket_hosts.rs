@@ -376,7 +376,11 @@ impl TicketHosts {
         let origin = self.manager.lock().origin_url(&self.repo.path);
         let known = self.folders.repo_for(machine, &self.repo.path, origin.as_deref());
         let (main, cloned) = match known {
-            Some(known) => (known.path.clone(), None),
+            Some(known) => {
+                // `start_worktree` asks too, but by then no other host is tried.
+                host_worktrees::probe_main_checkout(&*runner, &known.path)?;
+                (known.path.clone(), None)
+            }
             None => {
                 let (main, cloned) = host_worktrees::ensure_checkout(&*runner, origin.as_deref())?;
                 (main, Some(cloned))

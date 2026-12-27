@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope};
@@ -751,6 +752,59 @@ fn labels_past_the_first_page_are_read_when_listing_fetching_and_claiming() {
     };
     assert_eq!(labels_of_claim(None), names);
     assert_eq!(labels_of_claim(Some("In Progress")), names);
+}
+
+#[test]
+fn a_claim_stopped_while_the_issue_is_looked_up_changes_nothing() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    // More labels than come with an issue, so that there is a second lookup.
+    let labels: Vec<_> =
+        (1..=60).map(|n| serde_json::json!({ "name": format!("label-{n}") })).collect();
+    let mut issue = issue_json("TEM-76", "Many labels", "", "me/tem-76");
+    issue["labels"] = serde_json::json!({ "nodes": labels });
+    fake.add_issue(issue);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let claim = |target: Option<&str>, stopped: &AtomicBool| {
+        client
+            .claim_issue_for_worktree_unless(
+                "TEM-76",
+                "Todo",
+                target,
+                "mac",
+                "c-1",
+                Duration::ZERO,
+                || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap()
+    };
+
+    // Whichever lookup it happens in, also when claiming changes no status.
+    for (target, lookup) in [
+        (Some("In Progress"), "query IssueWithStates("),
+        (Some("In Progress"), "query IssueLabels("),
+        (None, "query IssueLabels("),
+        (None, "query IssueComments("),
+    ] {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        fake.before_answering(lookup, move || stop.store(true, Ordering::SeqCst));
+        assert_eq!(claim(target, &stopped), ClaimOutcome::Stopped, "{target:?}, {lookup}");
+        assert!(stopped.load(Ordering::SeqCst), "{lookup} was asked");
+    }
+    let changes = || fake.requests().iter().filter(|r| r.body.contains("mutation")).count();
+    assert_eq!(changes(), 0);
+    assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("Todo"));
+
+    // Stopped after the first change, the claim is carried through.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = stopped.clone();
+    fake.before_answering("attachmentCreate(", move || stop.store(true, Ordering::SeqCst));
+    assert!(matches!(claim(Some("In Progress"), &stopped), ClaimOutcome::Claimed { .. }));
+    assert!(stopped.load(Ordering::SeqCst));
+    assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("In Progress"));
 }
 
 #[test]

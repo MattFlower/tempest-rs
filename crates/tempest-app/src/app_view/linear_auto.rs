@@ -1549,13 +1549,14 @@ impl AppCore {
                             move_to_in_progress.then_some(in_progress_status.as_str());
                         let claim_id = uuid::Uuid::new_v4().to_string();
                         let (issue, previous_state_id, claim_attachment_id, comments_warning) =
-                            match client.claim_issue_for_worktree(
+                            match client.claim_issue_for_worktree_unless(
                                 &candidate.identifier,
                                 &available_status,
                                 target_status,
                                 &instance_id,
                                 &claim_id,
                                 claim_verify_delay,
+                                stopped,
                             ) {
                                 Ok(ClaimOutcome::Claimed {
                                     issue,
@@ -1575,6 +1576,7 @@ impl AppCore {
                             ) => {
                                 continue;
                             }
+                            Ok(ClaimOutcome::Stopped) => break,
                             Err(err @ LinearError::MissingWorkflowState { .. }) => {
                                 // Only this team lacks the configured status; record
                                 // it and continue checking tickets from other teams.
@@ -3160,6 +3162,40 @@ mod tests {
         assert!(stopping.join().unwrap(), "stopped after it had turned to the ticket");
         assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("Todo"));
         assert_eq!(fake.attachment_claim_id("TEM-1"), None);
+        core.read_with(cx, |core, _| {
+            assert!(core.active_ticket_identifiers(&repo.id).is_empty());
+            assert!(core.linear_auto.in_process_claims.lock().is_empty());
+        });
+    }
+
+    /// Claiming begins with looking the ticket up, and pickup can stop then too.
+    #[gpui_kit::test]
+    fn a_ticket_is_left_alone_when_pickup_stops_while_it_is_looked_up(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-1", "First", "Fix it", "me/tem-1"));
+        fake.add_issue(issue_json("TEM-2", "Second", "Fix it", "me/tem-2"));
+        connect_fake_linear(&fake, &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let repo = core.read_with(cx, |core, _| core.repos[0].clone());
+        let paused = core
+            .read_with(cx, |core, _| core.linear_auto.paused_flag[IssueTracker::Linear].clone());
+        fake.before_answering("query IssueWithStates(", move || {
+            paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        core.update(cx, |core, cx| {
+            core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                Some(LinearRepoConfig { auto_pickup: Some(true), ..Default::default() });
+            core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+        });
+        eventually(cx, "the check is over", |cx| {
+            core.read_with(cx, |core, _| core.linear_auto.in_flight_repos.is_empty())
+        });
+
+        let asked = |text: &str| fake.requests().iter().filter(|r| r.body.contains(text)).count();
+        assert_eq!(asked("query IssueWithStates("), 1, "no other ticket is looked up");
+        assert_eq!(asked("mutation"), 0, "nothing is changed in the tracker");
+        assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("Todo"));
         core.read_with(cx, |core, _| {
             assert!(core.active_ticket_identifiers(&repo.id).is_empty());
             assert!(core.linear_auto.in_process_claims.lock().is_empty());

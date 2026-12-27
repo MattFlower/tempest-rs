@@ -137,6 +137,19 @@ pub fn without_sign_in(url: &str) -> String {
     }
 }
 
+/// What git said, without the sign-ins of the addresses in it.
+fn without_sign_ins(said: &str) -> String {
+    let mut parts = said.split("://");
+    let mut shown = parts.next().unwrap_or_default().to_owned();
+    for rest in parts {
+        let end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
+        let (authority, after) = rest.split_at(end);
+        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        shown.extend(["://", host, after]);
+    }
+    shown
+}
+
 /// Tells a remote's exact address from any other, port and all, without
 /// saying what it is: a token can be anywhere in one.
 pub fn remote_fingerprint(url: &str) -> String {
@@ -194,7 +207,8 @@ pub struct RepoProbe {
     /// The top of the working copy the folder is in: `main`, or one of
     /// its worktrees.
     pub toplevel: String,
-    /// The address of `origin`, or of the only remote.
+    /// The address of `origin`, or of the only remote. None as well for one
+    /// that is not text: it could not be told from others.
     pub origin: Option<String>,
 }
 
@@ -206,6 +220,10 @@ const PHYSICAL_SCRIPT: &str = "cd -- \"$1\" && pwd -P";
 /// when it is not one (or is bare, or a submodule's): a plain folder. `Err`
 /// when git could not tell: it was too slow, or cannot read the repository.
 pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
+    read_repo(runner, dir).map_err(|said| without_sign_ins(&said))
+}
+
+fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
     // In English, to be told apart below.
     let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute"];
     let ask = [&ask[..], &["--show-toplevel", "--git-common-dir"]].concat();
@@ -242,7 +260,9 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
                 Some(0 | 1) => {}
                 Some(_) => return Err(format!("git config failed: {}", url.reason())),
             }
-            url.stdout.lines().next().map(str::to_owned).filter(|url| !url.is_empty())
+            let is_text = url.is_complete_utf8();
+            let url = url.stdout.lines().next().map(str::to_owned);
+            url.filter(|url| is_text && !url.is_empty())
         }
         None => None,
     };
@@ -1567,6 +1587,21 @@ mod tests {
         std::fs::write(&config, format!("{good}[remote")).unwrap();
         let error = probe_repo(&runner, &worktree).unwrap_err();
         assert!(error.contains("bad config"), "{error}");
+
+        // What git says can name an address, whose sign-in is not repeated.
+        let named = format!("{home}/https:/build:s3cret@forge.test");
+        std::fs::create_dir_all(&named).unwrap();
+        std::fs::write(format!("{named}/team"), "[remote").unwrap();
+        let include = format!("[include]\n\tpath = {home}/https://build:s3cret@forge.test/team\n");
+        std::fs::write(&config, format!("{good}{include}")).unwrap();
+        let error = probe_repo(&runner, &worktree).unwrap_err();
+        assert!(error.contains("https://forge.test/team") && !error.contains("s3cret"), "{error}");
+
+        // Nor is an address that is not text taken for one that reads alike.
+        let path = b"[remote \"origin\"]\n\turl = /srv/app-\xfe.git\n";
+        let core = "[core]\n\trepositoryformatversion = 0\n";
+        std::fs::write(&config, [core.as_bytes(), path].concat()).unwrap();
+        assert_eq!(probe_repo(&runner, &worktree).unwrap().unwrap().origin, None);
         std::fs::write(&config, good).unwrap();
 
         // A bare one has no working copy, and a worktree without its

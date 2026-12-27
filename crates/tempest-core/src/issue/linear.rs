@@ -139,6 +139,8 @@ mod tests {
             "a.lock",
             "topic.lock/fix",
             "a/b.lock/c",
+            "a.LOCK",
+            "topic.Lock/fix",
             "a/",
             "x;rm",
             "HEAD",

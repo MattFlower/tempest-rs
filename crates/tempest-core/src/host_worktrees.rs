@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::hosts::{ListedHostWorktree, join_remote_path};
+use crate::hosts::{
+    ListedHostWorktree, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
+};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -249,7 +251,8 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
         return Ok(None);
     };
     // The main checkout holds the repository's `.git` directory.
-    let Some(main) = common.strip_suffix("/.git").filter(|main| main.starts_with('/')) else {
+    let main = common.strip_suffix("/.git").map(whole_drive);
+    let Some(main) = main.filter(|main| is_full_path_there(main)) else {
         return Ok(None);
     };
     let remote = tracked_remote(runner, dir)?;
@@ -307,7 +310,7 @@ pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
                 usable = false;
             }
         }
-        if let Some(path) = path.filter(|path| usable && path.starts_with('/')) {
+        if let Some(path) = path.filter(|path| usable && is_full_path_there(path)) {
             found.push(ListedHostWorktree { path, branch });
         }
     }
@@ -506,8 +509,8 @@ pub fn home_dir(runner: &dyn HostRunner) -> Result<String, String> {
     if out.succeeded() {
         out.require_complete_utf8("home_dir")?;
     }
-    let home = out.stdout.trim_end_matches('/').to_owned();
-    if out.succeeded() && home.starts_with('/') {
+    let home = whole_drive(out.stdout.trim_end_matches('/'));
+    if out.succeeded() && is_full_path_there(&home) {
         Ok(home)
     } else {
         Err("The machine did not say where its home directory is".to_owned())
@@ -517,10 +520,11 @@ pub fn home_dir(runner: &dyn HostRunner) -> Result<String, String> {
 /// Where a worktree called `name` goes on a machine: beside the others of
 /// its repository under `~/tempest/worktrees`, as on this Mac.
 pub fn worktree_dest(home: &str, repo_path: &str, name: &str) -> String {
-    join_remote_path(
-        &join_remote_path(&join_remote_path(home, "tempest/worktrees"), &repo_slug(repo_path)),
-        name,
-    )
+    // A repository at the top of a drive (`C:/app`) has the drive in its slug,
+    // and no folder can be called that there.
+    let slug = repo_slug(repo_path);
+    let slug = if is_drive_path(repo_path) { slug.replace(':', "") } else { slug };
+    join_remote_path(&join_remote_path(&join_remote_path(home, "tempest/worktrees"), &slug), name)
 }
 
 /// Where Tempest clones a repository it was not shown a checkout of.
@@ -556,7 +560,7 @@ exit 1";
 /// there is used only if it is the main checkout of a clone of the same
 /// remote; anything else is left alone and reported.
 pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cloned, String> {
-    if url.starts_with('-') || !dest.starts_with('/') {
+    if url.starts_with('-') || !is_full_path_there(dest) {
         return Err("That is not a remote's address".to_owned());
     }
     let given = url;
@@ -1644,6 +1648,39 @@ mod tests {
         assert_eq!(probe_repo(&runner, &remote), Ok(None));
         std::fs::remove_dir_all(&repo).unwrap();
         assert_eq!(probe_repo(&runner, &worktree), Ok(None));
+    }
+
+    #[test]
+    fn a_repository_at_the_top_of_a_windows_drive_is_one() {
+        /// What git and the shell say where `D:/` is a checkout, and the home.
+        struct AtRoot;
+        impl HostRunner for AtRoot {
+            fn run(
+                &self,
+                argv: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, String> {
+                let (code, stdout) = match argv {
+                    [.., "--git-common-dir"] => (0, "D:/\nD:/.git\n"),
+                    ["/bin/sh", ..] => (0, "D:/"),
+                    [.., "remote"] => (0, ""),
+                    _ => (1, ""),
+                };
+                Ok(RunOutput { code: Some(code), stdout: stdout.into(), ..Default::default() })
+            }
+        }
+        let probe = probe_repo(&AtRoot, "D:/").unwrap().expect("a repository");
+        assert_eq!((probe.toplevel.as_str(), probe.main.as_str()), ("D:/", "D:/"));
+        assert_eq!(home_dir(&AtRoot).unwrap(), "D:/");
+        assert_eq!(worktree_dest("D:/", "D:/", "fix"), "D:/tempest/worktrees/D/fix");
+        let home = "C:/Users/me";
+        assert_eq!(
+            worktree_dest(home, "C:/app", "fix"),
+            format!("{home}/tempest/worktrees/C-app/fix")
+        );
+        // Elsewhere a colon is part of a name like any other.
+        assert_eq!(worktree_dest("/h", "/srv/a:b", "fix"), "/h/tempest/worktrees/srv-a:b/fix");
     }
 
     #[test]

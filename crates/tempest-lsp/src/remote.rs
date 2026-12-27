@@ -706,7 +706,7 @@ pub struct HcRemoteHost {
 impl HcRemoteHost {
     pub fn new(client: HcClient) -> Self {
         Self {
-            client: RwLock::new(client),
+            client: RwLock::new(client.posix_only()),
             login_paths: parking_lot::Mutex::new(HashMap::new()),
             extra_path: None,
         }
@@ -722,7 +722,7 @@ impl HcRemoteHost {
 
     /// Replace the `HcClient` after a local `herdr-core` reconnect.
     pub fn rebind_client(&self, client: HcClient) {
-        *self.client.write() = client;
+        *self.client.write() = client.posix_only();
         self.login_paths.lock().clear();
     }
 

@@ -8,6 +8,7 @@
 //! thread; writing to an attached terminal does not wait for anything.
 
 pub mod labels;
+pub mod windows;
 mod wire;
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,6 +25,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use windows::WindowsMachine;
 use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
 /// How long a call waits for its reply.
@@ -303,6 +305,9 @@ struct Inner {
     events_channel: AtomicU64,
     next_id: AtomicU64,
     closed: AtomicBool,
+    /// The machines found to run Windows, by name, each with its core's id: a
+    /// name can be given to another machine.
+    windows: Mutex<HashMap<String, (String, WindowsMachine)>>,
 }
 
 impl Inner {
@@ -803,10 +808,21 @@ fn sessions_in(shared: Option<&Path>, state_base: &Path) -> Vec<(String, PathBuf
     found
 }
 
+/// How long finding out what a machine runs may take: PowerShell can take
+/// seconds to start on a busy one.
+const LOOK_WITHIN: Duration = Duration::from_secs(30);
+
+/// Whether a program is not there. Also said of a working directory that is not.
+fn is_not_started<T>(result: &Result<T, HcError>) -> bool {
+    matches!(result, Err(error) if error.kind() == Some("spawn_failed"))
+}
+
 /// A connection to a core. Cheap to clone.
 #[derive(Clone)]
 pub struct HcClient {
     inner: Arc<Inner>,
+    /// See [`HcClient::posix_only`].
+    posix_only: bool,
     /// Closes the connection when the last copy of the client goes. (The
     /// reader thread keeps `inner`, and would otherwise hold the socket
     /// open until the core closed its end.)
@@ -884,13 +900,14 @@ impl HcClient {
             events_channel: AtomicU64::new(u64::MAX),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+            windows: Mutex::default(),
         });
         let for_reader = inner.clone();
         std::thread::Builder::new()
             .name("hc-reader".into())
             .spawn(move || for_reader.read_loop(reader))
             .map_err(unavailable)?;
-        Ok(HcClient { inner, _hangup: hangup })
+        Ok(HcClient { inner, posix_only: false, _hangup: hangup })
     }
 
     /// Whether the connection is still up.
@@ -1261,7 +1278,12 @@ impl HcClient {
         let result = self.call("machine.list", json!({}))?;
         let machines =
             result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(machines.into_iter().filter_map(|machine| Self::machine(machine).ok()).collect())
+        let machines: Vec<Machine> =
+            machines.into_iter().filter_map(|machine| Self::machine(machine).ok()).collect();
+        self.inner.windows.lock().retain(|name, (id, _)| {
+            machines.iter().any(|now| now.name == *name && (now.id == *id || now.id.is_empty()))
+        });
+        Ok(machines)
     }
 
     /// Add a machine reached with ssh (`vps`, `me@10.0.0.7:2222`, a Host
@@ -1312,10 +1334,11 @@ impl HcClient {
 
     /// Forget a machine. Its terminals keep running there.
     pub fn remove_machine(&self, name: &str) -> Result<(), HcError> {
+        self.inner.windows.lock().remove(name);
         self.call("machine.rm", json!({ "machine": name })).map(drop)
     }
 
-    /// Run a shell line without a terminal, here or on a machine, and
+    /// Run a POSIX shell line without a terminal, here or on a machine, and
     /// return what it wrote. A failing program is a result, not an error.
     pub fn exec(
         &self,
@@ -1324,10 +1347,12 @@ impl HcClient {
         cwd: Option<&str>,
         timeout: Duration,
     ) -> Result<ExecOutput, HcError> {
-        let mut request = json!({ "line": line, "timeout": timeout.as_secs_f64() });
-        if let Some(machine) = on {
-            request["on"] = Value::from(machine);
+        if on.is_some() {
+            // Given a line, herdr-core would have Windows' `cmd` read it.
+            let argv = ["/bin/sh", "-c", line];
+            return self.exec_argv(on, &argv, cwd, &BTreeMap::new(), None, timeout);
         }
+        let mut request = json!({ "line": line, "timeout": timeout.as_secs_f64() });
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
         }
@@ -1337,7 +1362,28 @@ impl HcClient {
     /// Run a program and its arguments directly (no shell), here or on a
     /// machine, with optional environment overrides and stdin bytes (up to
     /// 8 MB raw). A failing program is a result, not an error.
+    ///
+    /// On a machine that runs Windows, `/bin/sh` and `git` are those of Git for
+    /// Windows; without it they are refused as [`windows::NO_GIT_FOR_WINDOWS`].
     pub fn exec_argv(
+        &self,
+        on: Option<&str>,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, HcError> {
+        match on {
+            Some(machine) if windows::needs_git_for_windows(argv) => {
+                self.exec_posix(machine, argv, cwd, env, input, timeout)
+            }
+            _ => self.exec_given(on, argv, cwd, env, input, timeout),
+        }
+    }
+
+    /// [`Self::exec_argv`], with exactly the program given.
+    fn exec_given(
         &self,
         on: Option<&str>,
         argv: &[&str],
@@ -1361,6 +1407,103 @@ impl HcClient {
             request["input"] = Value::from(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
         self.finish_exec(request, timeout)
+    }
+
+    /// This connection for what has only been written for POSIX systems (much
+    /// of it changes files, and relies on how they are named there): on a
+    /// machine that runs Windows it is refused, and not run by the shell of Git
+    /// for Windows.
+    pub fn posix_only(&self) -> HcClient {
+        HcClient { posix_only: true, ..self.clone() }
+    }
+
+    /// What the last look at a machine found, if it runs Windows. Asks
+    /// nothing: known once a script has been run there on this connection.
+    pub fn known_windows(&self, machine: &str) -> Option<WindowsMachine> {
+        self.inner.windows.lock().get(machine).map(|(_, known)| known.clone())
+    }
+
+    /// Take a machine for one that runs Windows, as if it had said so.
+    #[doc(hidden)]
+    pub fn remember_windows(&self, machine: &str, found: WindowsMachine) -> Result<(), HcError> {
+        let id = self.machines()?.into_iter().find(|known| known.name == machine);
+        let id = id.map(|known| known.id).unwrap_or_default();
+        self.inner.windows.lock().insert(machine.to_owned(), (id, found));
+        Ok(())
+    }
+
+    /// A machine that runs Windows, asked if that is not known; `None` for one
+    /// that has a POSIX shell of its own.
+    pub fn windows_machine(&self, machine: &str) -> Result<Option<WindowsMachine>, HcError> {
+        if let Some(known) = self.known_windows(machine).filter(|known| known.git_root.is_some()) {
+            return Ok(Some(known));
+        }
+        let ask = |argv: &[&str]| {
+            self.exec_given(Some(machine), argv, None, &BTreeMap::new(), None, LOOK_WITHIN)
+        };
+        // A machine that has `/bin/sh` can have PowerShell as well, and one that
+        // reaches into Windows from inside it (WSL) runs Windows' own.
+        let shell = ask(&["/bin/sh", "-c", ":"]);
+        if !is_not_started(&shell) {
+            shell?;
+            self.inner.windows.lock().remove(machine);
+            return Ok(None);
+        }
+        let look = windows::powershell_argv(windows::LOOK_SCRIPT);
+        let looked = ask(&look.iter().map(String::as_str).collect::<Vec<_>>());
+        if is_not_started(&looked) {
+            return Ok(None);
+        }
+        let found = windows::parse_look(&String::from_utf8_lossy(&looked?.stdout));
+        if let Some(found) = &found {
+            self.remember_windows(machine, found.clone())?;
+        }
+        Ok(found)
+    }
+
+    /// Run what [`windows::needs_git_for_windows`] on a machine that may be one.
+    fn exec_posix(
+        &self,
+        machine: &str,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, HcError> {
+        let on_windows = |windows: &WindowsMachine| {
+            if self.posix_only {
+                return Err(HcError::Refused {
+                    kind: windows::NOT_ON_WINDOWS.to_owned(),
+                    message: format!("{machine} runs Windows, where Tempest cannot do this yet"),
+                });
+            }
+            let (argv, env) = windows.instead_of(argv, env).ok_or_else(|| HcError::Refused {
+                kind: windows::NO_GIT_FOR_WINDOWS.to_owned(),
+                message: windows::needs_git(machine),
+            })?;
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            self.exec_given(Some(machine), &argv, cwd, &env, input, timeout)
+        };
+        if let Some(known) = self.known_windows(machine).filter(|known| known.git_root.is_some()) {
+            let ran = on_windows(&known);
+            if !is_not_started(&ran) {
+                return ran;
+            }
+            // Git may have been moved, or the name lead to another machine by now.
+            self.inner.windows.lock().remove(machine);
+        }
+        let ran = self.exec_given(Some(machine), argv, cwd, env, input, timeout);
+        if !is_not_started(&ran) {
+            if ran.is_ok() {
+                self.inner.windows.lock().remove(machine);
+            }
+            return ran;
+        }
+        match self.windows_machine(machine) {
+            Ok(Some(windows)) => on_windows(&windows),
+            _ => ran,
+        }
     }
 
     fn finish_exec(&self, request: Value, timeout: Duration) -> Result<ExecOutput, HcError> {

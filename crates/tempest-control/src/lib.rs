@@ -25,3 +25,4 @@ pub mod service;
 pub mod text;
 pub mod time;
 pub mod types;
+pub mod windows_agent;

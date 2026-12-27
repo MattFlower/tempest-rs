@@ -2394,7 +2394,7 @@ impl AppView {
                 .await;
             let Ok(home) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
             let (true, home) = home else { return };
-            if !home.starts_with('/') || !home.ends_with('/') {
+            if !hosts::is_full_path_there(&home) || !home.ends_with('/') {
                 return;
             }
             let _ = path.update_in(cx, |path, window, cx| {
@@ -2416,8 +2416,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let path = hosts::typed_path_there(&path);
         if hosts::host_path(&machine, &path).is_none() {
-            return self.fail_dialog("Give the folder's full path on that machine, from /", cx);
+            return self.fail_dialog(
+                "Give the folder's full path on that machine, from / (or C:/ on Windows)",
+                cx,
+            );
         }
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);

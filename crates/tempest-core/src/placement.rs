@@ -196,10 +196,28 @@ pub fn local_load() -> Option<MachineLoad> {
 }
 
 /// Prints a machine's `uptime` line and, on a line of its own, how many
-/// cores it has. POSIX `sh`; works on Linux and macOS.
-pub const LOAD_SCRIPT: &str = "\
+/// cores it has. POSIX `sh`; works on Linux, macOS and in Git for Windows.
+///
+/// Windows has no load average: how many of its processors were kept busy over
+/// one second stands in for it. What waits for one is not counted there, so
+/// when next to none is idle, one more than there are is said: a machine with
+/// nothing to spare is over the usual limit of one for each.
+pub const LOAD_SCRIPT: &str = r#"case $(uname -s) in
+MINGW*|MSYS*|CYGWIN*)
+  { head -n 1 /proc/stat; sleep 1; head -n 1 /proc/stat; } |
+    awk -v cores="$NUMBER_OF_PROCESSORS" '
+      { was_busy = busy; was = all; busy = $2 + $3 + $4; all = busy + $5 }
+      END {
+        if (NR < 2 || all <= was) exit 1
+        share = (busy - was_busy) / (all - was)
+        load = share * cores
+        if (share > 0.95) load = cores + 1
+        printf "load average: %.2f\n%d\n", load, cores
+      }'
+  exit ;;
+esac
 LC_ALL=C uptime
-getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || echo 1";
+getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || echo 1"#;
 
 /// Read what [`LOAD_SCRIPT`] printed. Agents are not counted.
 pub fn parse_load(text: &str) -> Option<MachineLoad> {
@@ -777,5 +795,27 @@ mod tests {
         let counted = counted(&paths, &snapshot);
         assert_eq!(counted.hosts[1].load.unwrap().starting, 1);
         assert_eq!(counted.local.unwrap().starting, 1);
+    }
+
+    #[test]
+    fn a_windows_host_with_nothing_to_spare_is_busy() {
+        // What Git for Windows' own tools say, a second apart: user, nice,
+        // system and idle time.
+        let load = |first: &str, second: &str| {
+            let script = format!(
+                "uname() {{ echo MINGW64_NT-10.0-26100; }}; sleep() {{ :; }}
+                head() {{ if [ -z \"$asked\" ]; then asked=1; echo '{first}'; else echo '{second}'; fi; }}
+                NUMBER_OF_PROCESSORS=4\n{LOAD_SCRIPT}"
+            );
+            let ran = std::process::Command::new("/bin/sh").arg("-c").arg(script).output().unwrap();
+            parse_load(&String::from_utf8(ran.stdout).unwrap())
+        };
+        let limits = PlacementConfig::default().limits();
+        let half = load("cpu  100 0 50 1000", "cpu  250 0 100 1200").unwrap();
+        assert_eq!((half.load, half.cores), (2.0, 4));
+        assert_eq!(half.busy_reason(&limits), None);
+        let full = load("cpu  100 0 50 1000", "cpu  450 0 100 1001").unwrap();
+        assert_eq!(full.busy_reason(&limits).as_deref(), Some("load 5.0 on 4 cores"));
+        assert_eq!(load("cpu  1 0 1 1", "cpu  1 0 1 1"), None, "nothing was measured");
     }
 }

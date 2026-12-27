@@ -10,7 +10,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use tempest_core::hosts;
+use tempest_core::issue::ImageFolder as _;
+use tempest_hc::windows::NO_GIT_FOR_WINDOWS;
 use tempest_hc::{HcClient, HcError};
+
+use crate::host_images::HostImageFolder;
+use crate::types::AgentKind;
+use crate::windows_agent;
 
 /// Timeout for quick filesystem steps on the host.
 const FS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -24,16 +30,28 @@ pub fn probe_host_helpers(
     machine: &str,
     expected_version: &str,
 ) -> Result<tempest_core::host_helpers::HostHelpersStatus, String> {
-    let out = client
-        .exec_argv(
-            Some(machine),
-            &["/bin/sh", "-c", tempest_core::host_helpers::PROBE_HOST_HELPERS_SCRIPT],
-            None,
-            &BTreeMap::new(),
-            None,
-            FS_TIMEOUT,
-        )
-        .map_err(|error| hc_error(machine, error))?;
+    let out = match client.exec_argv(
+        Some(machine),
+        &["/bin/sh", "-c", tempest_core::host_helpers::PROBE_HOST_HELPERS_SCRIPT],
+        None,
+        &BTreeMap::new(),
+        None,
+        FS_TIMEOUT,
+    ) {
+        Err(error) if error.kind() != Some(NO_GIT_FOR_WINDOWS) => {
+            return Err(hc_error(machine, error));
+        }
+        out => out,
+    };
+    if let Some(windows) = client.known_windows(machine) {
+        // There are no helpers for it, whatever the script made of it.
+        return Ok(tempest_core::host_helpers::HostHelpersStatus::Unsupported {
+            os: "Windows".to_owned(),
+            arch: windows.arch,
+            home: windows.home,
+        });
+    }
+    let out = out.map_err(|error| hc_error(machine, error))?;
     if out.timed_out {
         return Err(format!("Checking Tempest helpers on {machine} timed out."));
     }
@@ -385,6 +403,58 @@ fn build_host_agent_env(
     (env, vibe_mcp_env)
 }
 
+/// What starts an agent in `folder` on `machine`, which runs Windows. A prompt
+/// that does not fit on the command line is saved there, and the agent told
+/// where.
+fn windows_command(
+    client: &HcClient,
+    machine: &str,
+    folder: &str,
+    spec: &hosts::HostAgentSpec<'_>,
+) -> Result<Vec<String>, String> {
+    let unsupported = || format!("Unsupported host agent kind: {}", spec.kind);
+    let agent = AgentKind::parse(spec.kind).ok_or_else(unsupported)?;
+    let find = hosts::host_agent_program(spec.kind).map(windows_agent::find_argv);
+    let find = find.ok_or_else(unsupported)?;
+    let ask = |argv: &[&str]| {
+        client
+            .exec_argv(Some(machine), argv, None, &BTreeMap::new(), None, windows_agent::WITHIN)
+            .map_err(|error| hc_error(machine, error))
+    };
+    let out = ask(&find.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let code = out.code.filter(|_| !out.timed_out);
+    let program = windows_agent::read_found(machine, agent, code, &out.text())?
+        .ok_or_else(|| format!("{} is not installed on {machine}", agent.default_label()))?;
+    let asking = |prompt: Option<&str>| {
+        let spec = hosts::HostAgentSpec { prompt, ..spec.clone() };
+        let arguments = hosts::host_agent_arguments(&spec).ok_or_else(unsupported)?;
+        Ok::<_, String>([program.clone(), arguments].concat())
+    };
+    let whole = asking(spec.prompt)?;
+    if windows_agent::fits(&whole) {
+        return Ok(whole);
+    }
+    let name = uuid::Uuid::new_v4().to_string();
+    let shorter = asking(spec.prompt.map(|_| windows_agent::read_saved_prompt(&name)).as_deref())?;
+    let Some(prompt) = spec.prompt.filter(|_| windows_agent::fits(&shorter)) else {
+        return Err(format!(
+            "The arguments {} is started with are too long for Windows",
+            agent.default_label()
+        ));
+    };
+    let make = ["/bin/sh", "-c", windows_agent::MAKE_PROMPT_FOLDER_SCRIPT, "_", folder, &name];
+    let made = ask(&make)?;
+    if !made.succeeded() {
+        let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
+        return Err(format!("The prompt could not be saved on {machine}: {said}"));
+    }
+    let path = format!("{folder}/{}", windows_agent::saved_prompt_path(&name));
+    HostImageFolder { client, machine, worktree: folder }
+        .write(std::path::Path::new(&path), prompt.as_bytes())
+        .map_err(|error| format!("The prompt could not be saved: {error}"))?;
+    Ok(shorter)
+}
+
 /// Prepare a coding agent launch on an SSH host: probe helpers if needed,
 /// inject hooks and MCP config when matching helpers are installed, check
 /// remote session existence for resume, and attach Keychain env vars *only*
@@ -477,6 +547,15 @@ pub fn prepare_host_agent_launch_with(
             Err(_) => None,
         },
     };
+    // There are no helpers for Windows, so a host that may have them is not asked.
+    let on_windows = helpers_status.as_ref().is_none_or(|status| status.target().is_none())
+        && client
+            .windows_machine(req.machine)
+            .map_err(|error| hc_error(req.machine, error))?
+            .is_some();
+    if on_windows && options.use_omlx {
+        return Err(format!("oMLX does not run on Windows, which is what {} runs.", req.machine));
+    }
 
     let (mut env, vibe_mcp_env) = build_host_agent_env(req);
 
@@ -833,7 +912,7 @@ pub fn prepare_host_agent_launch_with(
     } else {
         Vec::new()
     };
-    let command = host_agent_command(&HostAgentSpec {
+    let spec = HostAgentSpec {
         kind: req.kind,
         resume: effective_resume,
         session_id: valid_session.as_deref(),
@@ -847,8 +926,13 @@ pub fn prepare_host_agent_launch_with(
         omlx_binary: remote_omlx.as_deref(),
         omlx_config: options.use_omlx.then_some(req.config.omlx.as_ref()).flatten(),
         omlx_args: &remote_omlx_args,
-    })
-    .ok_or_else(|| format!("Could not build host command for {}", req.kind))?;
+    };
+    let command = if on_windows {
+        windows_command(client, req.machine, req.remote_cwd, &spec)?
+    } else {
+        host_agent_command(&spec)
+            .ok_or_else(|| format!("Could not build host command for {}", req.kind))?
+    };
 
     Ok(PreparedHostAgent {
         command: AgentCommand { command, env, hooks_active, hooks_disabled_reason, mcp_active },

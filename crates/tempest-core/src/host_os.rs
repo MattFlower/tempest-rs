@@ -28,7 +28,7 @@ impl HostOs {
         match name.trim() {
             "Darwin" => Some(Self::MacOs),
             "Linux" => Some(Self::Linux),
-            "Windows_NT" => Some(Self::Windows),
+            "Windows" | "Windows_NT" => Some(Self::Windows),
             other => ["MINGW", "MSYS", "CYGWIN"]
                 .iter()
                 .any(|shell| other.starts_with(shell))
@@ -101,7 +101,9 @@ mod tests {
     fn a_machine_is_known_by_its_uname() {
         assert_eq!(HostOs::from_uname("Darwin\n"), Some(HostOs::MacOs));
         assert_eq!(HostOs::from_uname("Linux"), Some(HostOs::Linux));
-        for windows in ["MINGW64_NT-10.0-22631", "MSYS_NT-10.0", "CYGWIN_NT-10.0", "Windows_NT"] {
+        for windows in
+            ["Windows", "MINGW64_NT-10.0-22631", "MSYS_NT-10.0", "CYGWIN_NT-10.0", "Windows_NT"]
+        {
             assert_eq!(HostOs::from_uname(windows), Some(HostOs::Windows), "{windows}");
         }
         for other in ["", "FreeBSD", "linux-gnu"] {

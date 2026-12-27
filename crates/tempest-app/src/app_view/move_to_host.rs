@@ -158,6 +158,7 @@ impl BoundHcRunner {
         let out = self
             .host
             .client()
+            .posix_only()
             .exec_argv(
                 Some(&self.binding.machine),
                 argv,

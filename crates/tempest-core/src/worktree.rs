@@ -802,6 +802,14 @@ impl WorktreeManager {
             .unwrap_or_default()
     }
 
+    /// Every local branch or bookmark, checked out or not: the names a new one
+    /// cannot take. Empty if they cannot be listed.
+    pub fn local_branches(&self, repo_id: &str) -> Vec<String> {
+        self.entry(repo_id)
+            .and_then(|entry| entry.provider.local_branches().ok())
+            .unwrap_or_default()
+    }
+
     /// Resolve a base specification for `repo_id` to an exact immutable commit.
     pub fn resolve_base(
         &self,

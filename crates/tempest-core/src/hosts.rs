@@ -41,11 +41,74 @@ pub fn is_host_path(path: &str) -> bool {
     path.starts_with(PREFIX)
 }
 
-/// `ssh://<machine>/<absolute path there>`; none for a name or a path
-/// that would not survive the round trip.
+/// Whether a path is `C:/…`, as git and herdr-core write those of a machine
+/// that runs Windows.
+pub(crate) fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Whether a path is a full one on another machine: from `/`, or from `C:/`
+/// where that runs Windows.
+pub fn is_full_path_there(path: &str) -> bool {
+    path.starts_with('/') || is_drive_path(path)
+}
+
+/// A folder's full path there as someone typed it: `c:\Users\me` is
+/// `C:/Users/me`, as git would say it.
+pub fn typed_path_there(typed: &str) -> String {
+    let mut forward = typed.replace('\\', "/");
+    if !is_drive_path(&forward) {
+        return typed.to_owned();
+    }
+    forward[..1].make_ascii_uppercase();
+    forward
+}
+
+/// A folder's full path without a `/` at its end, but for a root's (`/`,
+/// `C:/`).
+fn without_last_slash(folder: &str) -> &str {
+    let root = if is_drive_path(folder) { "C:/".len() } else { 1 };
+    let trimmed = folder.trim_end_matches('/').len();
+    &folder[..trimmed.max(root).min(folder.len())]
+}
+
+/// A path whose last `/` was taken off. The root of a drive gets it back: `D:`
+/// alone is not a full path.
+pub(crate) fn whole_drive(path: &str) -> String {
+    let root = format!("{path}/");
+    if root.len() == "D:/".len() && is_drive_path(&root) { root } else { path.to_owned() }
+}
+
+/// Whether a path is one that only the shell of Git for Windows understands
+/// (`/c/Users/me`, `/tmp`). What is started in it is started by Windows.
+pub fn is_git_shell_path(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//")
+}
+
+/// A shell line that succeeds if there is a folder at this full path. `C:/app`
+/// is one on Windows only: elsewhere it would be looked for in the folder the
+/// line is run in.
+pub fn folder_is_there_line(path: &str) -> String {
+    let is_there = format!("test -d {}", shell_quote(path));
+    if is_drive_path(path) {
+        format!("case $(uname -s) in MINGW*|MSYS*|CYGWIN*) {is_there} ;; *) false ;; esac")
+    } else {
+        is_there
+    }
+}
+
+/// `ssh://<machine>/<absolute path there>`, with a `/` before the drive on a
+/// machine that runs Windows (`ssh://box/C:/Users/me`); none for a name or a
+/// path that would not survive the round trip.
 pub fn host_path(machine: &str, absolute: &str) -> Option<String> {
-    (is_machine_name(machine) && absolute.starts_with('/'))
-        .then(|| format!("{PREFIX}{machine}{absolute}"))
+    if !is_machine_name(machine) {
+        return None;
+    }
+    if is_drive_path(absolute) {
+        return Some(format!("{PREFIX}{machine}/{absolute}"));
+    }
+    let from_root = absolute.strip_prefix('/')?;
+    (!is_drive_path(from_root)).then(|| format!("{PREFIX}{machine}{absolute}"))
 }
 
 /// The machine and the path there; none for a local or malformed path.
@@ -53,6 +116,8 @@ pub fn parse_host_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix(PREFIX)?;
     let slash = rest.find('/')?;
     let (machine, absolute) = rest.split_at(slash);
+    let absolute =
+        absolute.strip_prefix('/').filter(|path| is_drive_path(path)).unwrap_or(absolute);
     is_machine_name(machine).then_some((machine, absolute))
 }
 
@@ -101,17 +166,12 @@ pub fn host_relative_path<'a>(root: &str, full: &'a str) -> Option<&'a str> {
 }
 
 /// The parent directory of a host path (`ssh://box/a/b` -> `ssh://box/a`,
-/// `ssh://box/a` -> `ssh://box/`). `None` for the root `ssh://box/` or a
-/// local path.
+/// `ssh://box/a` -> `ssh://box/`). `None` for the root `ssh://box/`, a drive's
+/// (`ssh://box/C:/`), or a local path.
 pub fn host_parent_dir(path: &str) -> Option<String> {
     let (machine, remote) = parse_host_path(path)?;
-    let trimmed = remote.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let slash = trimmed.rfind('/')?;
-    let parent = if slash == 0 { "/" } else { &trimmed[..slash] };
-    host_path(machine, parent)
+    let slash = remote.trim_end_matches('/').rfind('/')?;
+    host_path(machine, without_last_slash(&remote[..=slash]))
 }
 
 /// The command that opens a file in a terminal editor on another machine
@@ -664,17 +724,15 @@ pub fn parse_folder_names(raw: &[u8]) -> (Vec<String>, bool) {
     (names, more)
 }
 
-/// What is typed in a folder field, split into the folder to list (`/` for
-/// the root, never ending in `/` otherwise) and the start of a name in it.
+/// What is typed in a folder field, split into the folder to list (never
+/// ending in `/` unless it is a root) and the start of a name in it.
 /// `None` for anything that is not an absolute path.
 pub fn folder_query(typed: &str) -> Option<(String, &str)> {
-    if !typed.starts_with('/') {
+    if !is_full_path_there(typed) {
         return None;
     }
     let slash = typed.rfind('/')?;
-    let dir = typed[..slash].trim_end_matches('/');
-    let dir = if dir.is_empty() { "/".to_owned() } else { dir.to_owned() };
-    Some((dir, &typed[slash + 1..]))
+    Some((without_last_slash(&typed[..=slash]).to_owned(), &typed[slash + 1..]))
 }
 
 /// The folders of `names` that begin with `fragment`, case aside, with
@@ -1176,7 +1234,7 @@ impl HostFolders {
     /// path; none if the machine's name or the path cannot be used. One
     /// already there is not added twice.
     pub fn add(&mut self, machine: &str, path: &str) -> Option<String> {
-        let trimmed = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+        let trimmed = without_last_slash(path);
         let worktree = host_path(machine, trimmed)?;
         if !self.folders.iter().any(|folder| folder.worktree_path() == worktree) {
             let name = trimmed.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned();
@@ -1599,7 +1657,7 @@ pub fn parse_remote_omlx_probe_output(stdout: &str) -> Option<String> {
 }
 
 /// The program that is the agent of a kind on an SSH host.
-fn host_agent_program(kind: &str) -> Option<&'static str> {
+pub fn host_agent_program(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "claude" => "claude",
         "codex" => "codex",
@@ -1625,14 +1683,10 @@ pub fn host_agent_probe_argv(kind: &str, bin_dir: Option<&str>) -> Option<Vec<St
     Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), line])
 }
 
-/// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host,
-/// with optional hook/MCP injection, session resume, and options.
-pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
+/// What an agent running on an SSH host is started with, after its own name:
+/// optional hook/MCP injection, session resume, and options.
+pub fn host_agent_arguments(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
     let use_omlx = spec.omlx_binary.is_some();
-    if use_omlx && !matches!(spec.kind, "claude" | "codex" | "pi" | "vibe") {
-        return None;
-    }
-    let program = host_agent_program(spec.kind)?;
     let valid_session = spec.session_id.and_then(|id| validate_remote_session_id(spec.kind, id));
     let mut arguments: Vec<String> = Vec::new();
 
@@ -1790,7 +1844,16 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
         }
         _ => return None,
     }
+    Some(arguments)
+}
 
+/// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host.
+pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
+    if spec.omlx_binary.is_some() && !matches!(spec.kind, "claude" | "codex" | "pi" | "vibe") {
+        return None;
+    }
+    let program = host_agent_program(spec.kind)?;
+    let arguments = host_agent_arguments(spec)?;
     let prepend = spec.injection.and_then(|inj| inj.bin_dir.as_deref());
     let (launch_program, launch_args) = if let Some(omlx_bin) = spec.omlx_binary {
         let omlx_args = crate::agents::build_omlx_launch_args(
@@ -3606,5 +3669,58 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_path_on_a_windows_host_keeps_its_drive() {
+        let path = host_path("box", "C:/Users/me").unwrap();
+        assert_eq!(path, "ssh://box/C:/Users/me");
+        assert_eq!(parse_host_path(&path), Some(("box", "C:/Users/me")));
+        assert_eq!(join_host_path(&path, "a.txt"), "ssh://box/C:/Users/me/a.txt");
+        assert_eq!(host_relative_path(&path, "ssh://box/C:/Users/me/a/b"), Some("a/b"));
+        assert_eq!(host_relative_path("ssh://box/C:/", &path), Some("Users/me"));
+        assert_eq!(host_parent_dir(&path).as_deref(), Some("ssh://box/C:/Users"));
+        assert_eq!(host_parent_dir("ssh://box/C:/Users").as_deref(), Some("ssh://box/C:/"));
+        assert_eq!(host_parent_dir("ssh://box/C:/"), None);
+        // One that would be read as another, or is relative to a drive.
+        for other in ["/C:/Users", "C:", "C:Users", "C:\\Users", "relative"] {
+            assert_eq!(host_path("box", other), None, "{other}");
+        }
+        assert_eq!(host_path("box", "/c/Users").as_deref(), Some("ssh://box/c/Users"));
+
+        assert_eq!(typed_path_there("c:\\Users\\me\\"), "C:/Users/me/");
+        assert_eq!(typed_path_there("/srv/a\\b"), "/srv/a\\b");
+
+        let mut folders = HostFolders::default();
+        assert_eq!(folders.add("box", "C:/src/app/").as_deref(), Some("ssh://box/C:/src/app"));
+        assert_eq!(folders.add("box", "D:/").as_deref(), Some("ssh://box/D:/"));
+        assert_eq!(folders.find("ssh://box/C:/src/app").unwrap().name, "app");
+
+        assert_eq!(folder_query("C:/Us"), Some(("C:/".to_owned(), "Us")));
+        assert_eq!(folder_query("C:/Users/"), Some(("C:/Users".to_owned(), "")));
+        assert_eq!(folder_query("C:"), None);
+        let names = ["Users".to_owned(), "Windows".to_owned()];
+        assert_eq!(complete_folder("C:/U", &names).as_deref(), Some("C:/Users/"));
+    }
+
+    #[test]
+    fn the_paths_of_gits_own_shell_are_told_from_those_of_windows() {
+        assert!(["/c/Users/me", "/tmp", "/"].into_iter().all(is_git_shell_path));
+        assert!(!["C:/Users/me", "//server/share"].into_iter().any(is_git_shell_path));
+    }
+
+    #[test]
+    fn a_drive_is_no_full_path_where_there_are_none() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("C:/a b")).unwrap();
+        let is_there = |system: &str, path: &str| {
+            let line = format!("uname() {{ echo {system}; }}; {}", folder_is_there_line(path));
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.args(["-c", &line]).current_dir(home.path()).status().unwrap().success()
+        };
+        assert!(!is_there("Linux", "C:/a b") && !is_there("Darwin", "C:/a b"));
+        assert!(is_there("MINGW64_NT-10.0-26100", "C:/a b"));
+        assert!(!is_there("MINGW64_NT-10.0-26100", "C:/other"));
+        assert!(is_there("Linux", "/") && !is_there("Linux", "/no/such"));
     }
 }

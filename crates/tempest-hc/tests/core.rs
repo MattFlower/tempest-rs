@@ -520,6 +520,36 @@ fn exec_argv_and_file_read_write_work_on_another_machine() {
 }
 
 #[test]
+fn a_machine_with_a_shell_of_its_own_is_not_taken_for_a_windows_one() {
+    let Some(scratch) = Scratch::start("posix") else { return };
+    let far = Far::new("posix", &scratch);
+    let client = &scratch.client;
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client.machines().unwrap().iter().any(|machine| machine.is_connected())
+    });
+
+    // What cannot be started is what is said, not that Windows lacks it.
+    for client in [client.clone(), client.posix_only()] {
+        let none = BTreeMap::new();
+        let within = Duration::from_secs(10);
+        let argv = ["/bin/sh", "-c", ":"];
+        let nowhere = client
+            .exec_argv(Some("box"), &argv, Some("/no/such/folder"), &none, None, within)
+            .unwrap_err();
+        assert_eq!(nowhere.kind(), Some("spawn_failed"), "{nowhere}");
+        assert!(nowhere.to_string().contains("/no/such/folder"), "{nowhere}");
+        assert!(
+            client.exec_argv(Some("box"), &argv, None, &none, None, within).unwrap().succeeded()
+        );
+    }
+    assert_eq!(client.windows_machine("box").unwrap(), None);
+    assert_eq!(client.known_windows("box"), None);
+    let unknown = client.windows_machine("nobody").unwrap_err();
+    assert_eq!(unknown.kind(), Some("machine_unknown"), "{unknown}");
+}
+
+#[test]
 fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
     let Some(scratch) = Scratch::start("doc-remote") else {
         return;

@@ -1012,7 +1012,11 @@ impl AppCore {
                                 host_fs::prepare_host_agent_launch_with(
                                     host.client(),
                                     &req,
-                                    &host_fs::HostAgentOptions { use_omlx, ..Default::default() },
+                                    &host_fs::HostAgentOptions {
+                                        use_omlx,
+                                        approved_target: approved_target.as_deref(),
+                                        ..Default::default()
+                                    },
                                 )
                                 .map(PrepOutcome::Launch)
                             })
@@ -2412,7 +2416,7 @@ impl AppView {
                 .await;
             let Ok(home) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
             let (true, home) = home else { return };
-            if !home.starts_with('/') || !home.ends_with('/') {
+            if !hosts::is_full_path_there(&home) || !home.ends_with('/') {
                 return;
             }
             let _ = path.update_in(cx, |path, window, cx| {
@@ -2434,8 +2438,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let path = hosts::typed_path_there(&path);
         if hosts::host_path(&machine, &path).is_none() {
-            return self.fail_dialog("Give the folder's full path on that machine, from /", cx);
+            return self.fail_dialog(
+                "Give the folder's full path on that machine, from / (or C:/ on Windows)",
+                cx,
+            );
         }
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);
@@ -2450,12 +2458,21 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
-                    let line = format!("test -d {}", tempest_core::agents::shell_quote(&looked));
-                    host.client().exec(Some(&asked), &line, None, ASK_WITHIN)
+                    let line = hosts::folder_is_there_line(&looked);
+                    let client = host.client();
+                    let ran = client.exec(Some(&asked), &line, None, ASK_WITHIN)?;
+                    // Asked of the shell of Git for Windows, if it has no other.
+                    let usable = client.known_windows(&asked).is_none()
+                        || !hosts::is_git_shell_path(&looked);
+                    Ok::<_, tempest_hc::HcError>((ran, usable))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
-                Ok(ran) if ran.succeeded() => {
+                Ok((_, false)) => this.fail_dialog(
+                    format!("{machine} runs Windows: give the folder's path from its drive, C:/…"),
+                    cx,
+                ),
+                Ok((ran, _)) if ran.succeeded() => {
                     let added = this.core.update(cx, |core, cx| {
                         let worktree = core.host_folders.add(&machine, &path)?;
                         core.save_host_folders(cx);

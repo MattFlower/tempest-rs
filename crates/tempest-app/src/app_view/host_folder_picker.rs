@@ -67,11 +67,9 @@ impl HostFolderList {
 
 /// The parent of a folder the list shows, `None` at the root.
 fn parent_of(dir: &str) -> Option<String> {
-    if dir == "/" {
-        return None;
-    }
-    let (parent, _) = dir.trim_end_matches('/').rsplit_once('/')?;
-    Some(if parent.is_empty() { "/".to_owned() } else { format!("{parent}/") })
+    // A root (`/`, `C:/`) has no `/` but the one it ends in.
+    let slash = dir.trim_end_matches('/').rfind('/')?;
+    Some(dir[..=slash].to_owned())
 }
 
 impl AppView {
@@ -85,7 +83,7 @@ impl AppView {
             return;
         };
         // Spaces at the end may be part of a name; at the start they are not.
-        let typed = path.read(cx).value().trim_start().to_owned();
+        let typed = hosts::typed_path_there(path.read(cx).value().trim_start());
         let Some((dir, fragment)) = hosts::folder_query(&typed) else {
             return cx.notify();
         };
@@ -212,7 +210,7 @@ impl AppView {
         if *busy || !caret.is_empty() || caret.end != value.len() {
             return true;
         }
-        let typed = value.trim_start().to_owned();
+        let typed = hosts::typed_path_there(value.trim_start());
         let Some((dir, fragment)) = hosts::folder_query(&typed) else {
             return true;
         };
@@ -239,7 +237,7 @@ impl AppView {
         let note = |text: String| {
             div().px_2().py_1().text_size(px(11.)).text_color(theme::overlay()).child(text)
         };
-        let typed = path.read(cx).value().trim_start().to_owned();
+        let typed = hosts::typed_path_there(path.read(cx).value().trim_start());
         let (Some(dir), Some((_, fragment))) =
             (folders.dir.as_deref(), hosts::folder_query(&typed))
         else {
@@ -347,6 +345,8 @@ mod tests {
         assert_eq!(parent_of("/home/me").as_deref(), Some("/home/"));
         assert_eq!(parent_of("/home").as_deref(), Some("/"));
         assert_eq!(parent_of("/"), None);
+        assert_eq!(parent_of("C:/Users").as_deref(), Some("C:/"));
+        assert_eq!(parent_of("C:/"), None);
     }
 
     #[test]

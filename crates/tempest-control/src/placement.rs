@@ -12,11 +12,14 @@ use std::time::Duration;
 use crate::types::AgentKind;
 use tempest_core::config::Paths;
 use tempest_core::host_worktrees::{HostRunner, QUICK, RunOutput};
-use tempest_core::hosts::{self, HostFolders};
+use tempest_core::hosts::HostFolders;
 use tempest_core::placement::{
     self, Candidate, MachineLoad, Placed, Placement, PlacementConfig, Snapshot, Want,
 };
 use tempest_hc::{HcClient, HcTerminal, labels};
+
+/// What an [`HcRunner`] is given to.
+pub use tempest_core::{host_worktrees, hosts};
 
 /// Runs programs on a machine through herdr-core.
 pub struct HcRunner {

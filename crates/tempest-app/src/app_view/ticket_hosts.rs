@@ -4,7 +4,8 @@
 //! `windows`: [`HostOs`]) is only worked on where that system runs. One
 //! this Mac cannot take goes to a connected host that takes new worktrees
 //! and runs it, or is left alone, unclaimed, until there is one. What a
-//! host runs is what checking its helpers says; nobody configures it.
+//! host runs is what checking its helpers says; nobody configures it. One that
+//! runs Windows needs Git for Windows as well ([`tempest_hc::windows`]).
 //!
 //! [`TicketHosts`] is made on the main thread for one poll and used off it.
 //! Nothing here knows the app's state; `AppCore::ticket_hosts` hands over what
@@ -18,6 +19,7 @@ use parking_lot::Mutex;
 use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::{ReservationGuard, candidate_hosts, snapshot};
 use tempest_control::service::Control;
+use tempest_control::windows_agent;
 use tempest_core::config::Paths;
 use tempest_core::host_helpers::HostHelperPaths;
 use tempest_core::host_os::HostOs;
@@ -30,6 +32,7 @@ use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::{AgentKind, VcsType};
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::HcClient;
+use tempest_hc::windows::needs_git;
 
 /// Whether a ticket that asks for `systems` can be worked on on this Mac.
 pub(super) fn runs_here(systems: &[HostOs]) -> bool {
@@ -106,8 +109,8 @@ pub(super) struct TicketHosts {
     folders: HostFolders,
     repo: SourceRepo,
     agent: AgentKind,
-    /// Whether each host asked so far has that agent; none if it did not say.
-    has_agent: RefCell<HashMap<String, Option<bool>>>,
+    /// Whether each host asked so far has that agent, or why that is not known.
+    has_agent: RefCell<HashMap<String, Result<bool, String>>>,
     systems: RefCell<HashMap<String, (Identity, HostOs)>>,
     /// The worktrees of the repository on hosts, with those this poll made.
     own: RefCell<Vec<String>>,
@@ -274,12 +277,47 @@ impl TicketHosts {
         Some((now, os))
     }
 
-    /// Whether a host has the agent the tickets are given to; none if it does
-    /// not say. Asked once a poll: it may be installed before the next one.
-    fn has_agent(&self, machine: &str) -> Option<bool> {
+    /// Whether a host has the agent the tickets are given to; `Err` if it does
+    /// not say, or could not be worked on for another reason. Asked once a
+    /// poll: it may be installed before the next one.
+    fn has_agent(&self, machine: &str) -> Result<bool, String> {
         if let Some(known) = self.has_agent.borrow().get(machine) {
-            return *known;
+            return known.clone();
         }
+        let answer = self.look_for_agent(machine);
+        self.has_agent.borrow_mut().insert(machine.to_owned(), answer.clone());
+        answer
+    }
+
+    /// Looks where a launch would (`prepare_host_agent_launch_with`).
+    fn look_for_agent(&self, machine: &str) -> Result<bool, String> {
+        let (client, _) = self.core()?;
+        let on_windows =
+            self.systems.borrow().get(machine).is_some_and(|(_, os)| *os == HostOs::Windows);
+        // Cygwin is Windows too, and has a shell of its own.
+        let windows = match on_windows {
+            true => client.windows_machine(machine).map_err(|error| error.to_string())?,
+            false => None,
+        };
+        let agent = self.agent;
+        let Some(windows) = windows else {
+            return self.posix_has_agent(machine).ok_or_else(|| {
+                let agent = agent.default_label();
+                format!("{machine} did not say whether {agent} is installed there")
+            });
+        };
+        if windows.git_root.is_none() {
+            return Err(needs_git(machine));
+        }
+        let program = hosts::host_agent_program(agent.as_str()).unwrap_or(agent.as_str());
+        let argv = windows_agent::find_argv(program);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let out = self.runner(machine)?.run(&argv, None, windows_agent::WITHIN)?;
+        let code = out.code.filter(|_| !out.truncated);
+        Ok(windows_agent::read_found(machine, agent, code, &out.stdout)?.is_some())
+    }
+
+    fn posix_has_agent(&self, machine: &str) -> Option<bool> {
         let look = |bin_dir: Option<&str>| {
             let argv = hosts::host_agent_probe_argv(self.agent.as_str(), bin_dir)?;
             let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -290,22 +328,17 @@ impl TicketHosts {
                 _ => None,
             }
         };
-        let ask = || {
-            if look(None)? {
-                return Some(true);
-            }
-            // With its helpers ready, a launch looks where they are too.
-            let (client, _) = self.core().ok()?;
-            let version = env!("CARGO_PKG_VERSION");
-            let helpers = tempest_host_fs::probe_host_helpers(client, machine, version).ok()?;
-            if !helpers.is_ready() {
-                return Some(false);
-            }
-            look(Some(&HostHelperPaths::from_home(helpers.home())?.bin_dir()))
-        };
-        let answer = ask();
-        self.has_agent.borrow_mut().insert(machine.to_owned(), answer);
-        answer
+        if look(None)? {
+            return Some(true);
+        }
+        // With its helpers ready, a launch looks where they are too.
+        let (client, _) = self.core().ok()?;
+        let version = env!("CARGO_PKG_VERSION");
+        let helpers = tempest_host_fs::probe_host_helpers(client, machine, version).ok()?;
+        if !helpers.is_ready() {
+            return Some(false);
+        }
+        look(Some(&HostHelperPaths::from_home(helpers.home())?.bin_dir()))
     }
 
     /// Choose a host that runs one of `systems`, and hold its room. `Err`
@@ -346,13 +379,13 @@ impl TicketHosts {
         machines.sort();
         // An agent that is not there would leave a claimed ticket to nobody.
         let suited = machines.clone();
-        machines.retain(|machine| self.has_agent(machine) == Some(true));
+        machines.retain(|machine| self.has_agent(machine) == Ok(true));
         if machines.is_empty() {
             let agent = self.agent.default_label();
-            return Err(match suited.iter().find(|machine| self.has_agent(machine).is_none()) {
-                Some(silent) => format!("{silent} did not say whether {agent} is installed there"),
-                None => format!("{agent} is not installed on {}", suited.join(" or ")),
-            });
+            let unsure = suited.iter().find_map(|machine| self.has_agent(machine).err());
+            return Err(unsure.unwrap_or_else(|| {
+                format!("{agent} is not installed on {}", suited.join(" or "))
+            }));
         }
         let measured = snapshot(client, &self.config, &self.folders, &machines);
         let placed = placement::place_on_host(&self.paths, &measured)
@@ -620,6 +653,28 @@ fn is_or_are(machines: &[String]) -> String {
         [one] => format!("{one} is"),
         _ => format!("{} are", machines.join(" and ")),
     }
+}
+
+/// Hosts on which one program gives one answer, and no other is run.
+#[cfg(test)]
+pub(super) fn hosts_that_say(program: &'static str, code: i32, stdout: &'static str) -> RunnerOn {
+    use tempest_core::host_worktrees::RunOutput;
+
+    struct Says(&'static str, i32, &'static str);
+
+    impl HostRunner for Says {
+        fn run(
+            &self,
+            argv: &[&str],
+            _cwd: Option<&str>,
+            _within: std::time::Duration,
+        ) -> Result<RunOutput, String> {
+            assert_eq!(argv[0], self.0);
+            Ok(RunOutput { code: Some(self.1), stdout: self.2.to_owned(), ..Default::default() })
+        }
+    }
+
+    Box::new(move |_| Box::new(Says(program, code, stdout)))
 }
 
 #[cfg(test)]

@@ -85,6 +85,9 @@ pub(super) fn resolve_agent_socket(
     if !out.succeeded() {
         return Err(format!("Could not ask {machine} for its home folder"));
     }
+    if host.client().known_windows(machine).is_some() {
+        return Err(format!("{machine} runs Windows, where ssh-agent cannot be forwarded to"));
+    }
     agent::socket_path(&String::from_utf8_lossy(&out.stdout), &name)
 }
 

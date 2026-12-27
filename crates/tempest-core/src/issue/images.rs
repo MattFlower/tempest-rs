@@ -32,6 +32,9 @@ const MAX_TIME: Duration = Duration::from_secs(60);
 /// At how many of the addresses an issue has for one image it is tried.
 const MAX_ADDRESSES: usize = 3;
 
+/// What [`extension`] can answer.
+const EXTENSIONS: [&str; 4] = ["png", "jpg", "gif", "webp"];
+
 /// The folder they are saved in, in the worktree.
 const PARENT: &str = ".tempest";
 const FOLDER: &str = "issue-images";
@@ -456,6 +459,34 @@ impl SavedImages {
     }
 }
 
+/// The images in `worktree` that a prompt attaches, as it has them (`@path`). A
+/// prompt that only leads to that one has to attach them itself: an agent does
+/// not attach what it reads in a file.
+pub fn attached_in<'a>(prompt: &'a str, worktree: &str) -> Vec<&'a str> {
+    let folder = format!("{worktree}/{PARENT}/{FOLDER}/image-");
+    let attached = |line: &'a str| {
+        let item = line.strip_prefix("- ")?;
+        let (path, length) = match item.strip_prefix("@\"") {
+            Some(quoted) => quoted.split_once('"').map(|(path, _)| (path, path.len() + 3))?,
+            None => {
+                item.strip_prefix('@')?.split_once(' ').map(|(path, _)| (path, path.len() + 1))?
+            }
+        };
+        let name = path.strip_prefix(&folder)?;
+        // Of the prompt, much is not Tempest's own words: only a name it gives.
+        let (number, extension) = name.split_once('.')?;
+        let given = (1..=MAX_IMAGES).any(|index| index.to_string() == number);
+        (given && EXTENSIONS.contains(&extension)).then(|| &item[..length])
+    };
+    let mut found = Vec::new();
+    for image in prompt.lines().filter_map(attached) {
+        if found.len() < MAX_ATTACHED && !found.contains(&image) {
+            found.push(image);
+        }
+    }
+    found
+}
+
 /// A path in a prompt, to be attached if `attach`. One with a space or the
 /// like is quoted, which agents that attach files need to see where it ends.
 fn path_text(path: &Path, attach: bool) -> String {
@@ -805,6 +836,35 @@ mod tests {
             assert!(saved.missing[0].1.starts_with("it could not be saved"), "{saved:?}");
             assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_images_a_prompt_attaches_are_found_in_it() {
+        let image = |folder: &str, number: usize, attach: bool| SavedImage {
+            image: IssueImage { name: "shot.png".into(), url: "/images/1".into() },
+            path: format!("{folder}/.tempest/issue-images/image-{number}.png").into(),
+            attach,
+        };
+        for folder in ["C:/Users/a b/app", "/home/me/app"] {
+            let saved =
+                vec![image(folder, 1, true), image(folder, 2, false), image(folder, 3, true)];
+            let section = SavedImages { saved, missing: Vec::new() }.prompt_section("");
+            let long = "a".repeat(40_000);
+            let prompt = format!(
+                "Fix it\n- @/etc/passwd (x)\n- @{folder}/.tempest/issue-images/image-1/../../a (x)\n\
+                 - @\"{folder}/.tempest/issue-images/image-1/../../a\" (x)\n\
+                 - @{folder}/.tempest/issue-images/image-{long}.png (x)\n\
+                 - @{folder}/.tempest/issue-images/image-1.{long} (x){section}"
+            );
+            let whole = |number: usize| {
+                let path = format!("{folder}/.tempest/issue-images/image-{number}.png");
+                path_text(Path::new(&path), true)
+            };
+            assert_eq!(attached_in(&prompt, folder), [whole(1), whole(3)]);
+            let often = format!("- {} (x)\n", whole(1)).repeat(MAX_ATTACHED);
+            assert_eq!(attached_in(&(often + &prompt), folder), [whole(1), whole(3)]);
+            assert!(attached_in(&prompt, "/elsewhere").is_empty());
         }
     }
 }

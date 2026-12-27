@@ -6,7 +6,8 @@
     button did before.
   - **Clone from GitHub or URL…** lists your repositories on GitHub (yours,
     your organizations' and those you collaborate on, the last 100 pushed to)
-    to pick from. You can also type any `owner/repository` or Git address. A
+    to pick from, with a click or with ↑, ↓ and Return. You can also type any
+    `owner/repository` or Git address. A
     private repository is cloned with your GitHub CLI sign-in if Git has none
     of its own.
   - **Create on GitHub…** makes a new repository, private or public, under your

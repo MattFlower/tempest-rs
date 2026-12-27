@@ -7,15 +7,15 @@
 //! not be held for as long as a clone can take: add the clone to it after.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::agents::shell_quote;
 use crate::config::home_dir;
 use crate::pr::{Tools, parse_github_remote, pr_gh as gh, pr_gh_error as gh_error};
 use crate::types::VcsType;
-use crate::url_utils::repo_name_from_url;
+use crate::url_utils::{host_of, repo_name_from_url};
 
 /// How many repositories GitHub is asked for: the most one request returns.
 pub const GITHUB_REPO_LIMIT: usize = 100;
@@ -24,13 +24,91 @@ pub const GITHUB_REPO_LIMIT: usize = 100;
 /// made a moment ago: GitHub can answer that it is not there yet.
 pub const NEW_REPO_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 
+/// What to clone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// An address, or `owner/repo` on GitHub.
+    Existing(String),
+    /// One to make on GitHub first: `name` or `organization/name`.
+    New { name: String, private: bool },
+}
+
+/// A repository to put on this Mac, as the user asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloneRequest {
+    pub source: Source,
+    /// Where to, as typed: see [`clone_target`].
+    pub path: String,
+    pub vcs: VcsType,
+    /// With jj: keep a `.git` beside `.jj`, for tools that want one.
+    pub colocate: bool,
+}
+
+/// Why there is no clone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloneError {
+    pub message: String,
+    /// The repository that was made on GitHub before it went wrong, as
+    /// [`Source::Existing`] takes it. It is not to be made again.
+    pub created: Option<String>,
+}
+
+impl From<String> for CloneError {
+    fn from(message: String) -> Self {
+        CloneError { message, created: None }
+    }
+}
+
+impl CloneRequest {
+    /// What the clone's folder is called. An error if what was typed names
+    /// no repository, or none that can be made.
+    pub fn folder(&self) -> Result<String, String> {
+        match &self.source {
+            Source::Existing(address) if address.trim().is_empty() => {
+                Err("Give the repository's name or address".to_owned())
+            }
+            Source::Existing(address) => Ok(repo_name_from_url(address)),
+            Source::New { name, .. } => new_repo_folder(name),
+        }
+    }
+
+    /// Clone it, made on GitHub first if it is new, and return where it is.
+    /// A new one that cannot be cloned is tried again after each of `pauses`
+    /// ([`NEW_REPO_PAUSES`]).
+    pub fn run(&self, tools: &Tools, pauses: &[Duration]) -> Result<PathBuf, CloneError> {
+        let target = clone_target(&self.path, &self.folder()?)?;
+        // Before anything is made on GitHub: a place that cannot be written
+        // to is found out here.
+        let staging = Staging::beside(&target)?;
+        let clone = |address: &str| {
+            staging.clone(tools, self.vcs, &clone_address(tools, address), self.colocate, &target)
+        };
+        match &self.source {
+            Source::Existing(address) => clone(address)?,
+            Source::New { name, private } => {
+                let created = create_github_repo(tools, name, *private)?;
+                let mut cloned = clone(&created);
+                for pause in pauses {
+                    if cloned.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(*pause);
+                    cloned = clone(&created);
+                }
+                cloned.map_err(|message| CloneError { message, created: Some(created) })?;
+            }
+        }
+        Ok(target)
+    }
+}
+
 // --- Cloning ---
 
 /// The folder a clone is to be put in, which is not there yet: what the user
 /// typed, or `~/tempest/repos/<name>` when that is nothing. A folder that is
 /// there already (one chosen with Browse, say) is where the clone goes
 /// *into*, under the repository's own name.
-pub fn clone_target(typed: &str, name: &str) -> Result<PathBuf, String> {
+fn clone_target(typed: &str, name: &str) -> Result<PathBuf, String> {
     let typed = typed.trim();
     let target = if typed.is_empty() {
         home_dir().join("tempest/repos").join(name)
@@ -56,124 +134,179 @@ pub fn clone_target(typed: &str, name: &str) -> Result<PathBuf, String> {
             target.display()
         ));
     }
-    if target.exists() {
-        return Err(already_there(&target));
-    }
+    not_there(&target)?;
     Ok(target)
 }
 
-fn already_there(target: &Path) -> String {
-    format!("Path already exists: {}", target.display())
+fn not_there(target: &Path) -> Result<(), String> {
+    if target.exists() {
+        return Err(format!("Path already exists: {}", target.display()));
+    }
+    Ok(())
+}
+
+/// A folder of our own beside where a clone is to go, removed when dropped.
+/// The clone is made in it and moved to its place when it is whole, so that
+/// one that fails leaves nothing of ours behind, and nothing that was there
+/// is ever removed.
+struct Staging {
+    dir: PathBuf,
+}
+
+impl Staging {
+    fn beside(target: &Path) -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = target.parent().unwrap_or(Path::new("/"));
+        let name = format!(
+            ".tempest-clone-{}-{}-{}",
+            std::process::id(),
+            crate::time::now_ms(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = parent.join(name);
+        // Made here and not found here, so it is no other clone's.
+        std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::create_dir(&dir))
+            .map_err(|error| format!("Cannot put a clone in {}: {error}", parent.display()))?;
+        Ok(Staging { dir })
+    }
+
+    /// Clone `address`, as [`clone_address`] gave it, and move it to `target`.
+    fn clone(
+        &self,
+        tools: &Tools,
+        vcs: VcsType,
+        address: &str,
+        colocate: bool,
+        target: &Path,
+    ) -> Result<(), String> {
+        if address.is_empty() || address.starts_with('-') {
+            return Err("That is not a repository's address".to_owned());
+        }
+        let clone = self.dir.join("clone");
+        // What an earlier try left.
+        let _ = std::fs::remove_dir_all(&clone);
+        let place = clone.to_string_lossy();
+        let (tool, args): (_, Vec<&str>) = match vcs {
+            VcsType::Jj => {
+                let flag = if colocate { "--colocate" } else { "--no-colocate" };
+                (&tools.jj, vec!["git", "clone", flag, "--", address, &place])
+            }
+            VcsType::Git => (&tools.git, vec!["clone", "--", address, &place]),
+        };
+        let inherited = std::env::var("GIT_CONFIG_COUNT").ok();
+        let env = clone_env(tools, address, inherited.as_deref());
+        let env: Vec<(&str, &str)> =
+            env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        let output = tool
+            .output_with_env(&args, &self.dir, &env)
+            .map_err(|error| without_credentials(&error.0, address))?;
+        if output.code != 0 {
+            let said = if output.stderr.is_empty() { output.stdout } else { output.stderr };
+            return Err(format!(
+                "Clone failed (exit {}):\n{}",
+                output.code,
+                without_credentials(said.trim(), address)
+            ));
+        }
+        // Not over anything that has appeared there meanwhile.
+        not_there(target)?;
+        std::fs::rename(&clone, target)
+            .map_err(|error| format!("Could not put the clone in place: {error}"))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `text`, which may quote `address`, without the password or token that an
+/// address can carry: it is shown to the user, and stays on screen.
+fn without_credentials(text: &str, address: &str) -> String {
+    let Some((_, rest)) = address.split_once("://") else {
+        return text.to_owned();
+    };
+    let (rest, query) = match rest.find(['?', '#']) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let mut text = text.to_owned();
+    if !query.is_empty() {
+        text = text.replace(query, "");
+    }
+    if let Some((user, _)) = authority.rsplit_once('@') {
+        text = text.replace(&format!("{user}@"), "");
+    }
+    text
 }
 
 /// The address to clone for what was typed: `owner/repo` is a repository on
-/// GitHub, reached the way the user told `gh` to (SSH or HTTPS). Anything
-/// else is an address already.
-pub fn clone_address(tools: &Tools, typed: &str) -> String {
+/// github.com, reached the way the user told `gh` to (SSH or HTTPS). Anything
+/// else is an address already; one on github.com is spelled as git and `gh`
+/// know that server.
+fn clone_address(tools: &Tools, typed: &str) -> String {
     let typed = typed.trim();
-    if !is_github_slug(typed) {
-        return typed.to_owned();
+    if is_github_slug(typed) {
+        let args = ["config", "get", "git_protocol", "--host", "github.com"];
+        let ssh =
+            gh(tools, &args).is_ok_and(|output| output.code == 0 && output.stdout.trim() == "ssh");
+        return if ssh {
+            format!("git@github.com:{typed}.git")
+        } else {
+            format!("https://github.com/{typed}.git")
+        };
     }
-    let ssh = gh(tools, &["config", "get", "git_protocol", "--host", "github.com"])
-        .is_ok_and(|output| output.code == 0 && output.stdout.trim() == "ssh");
-    if ssh {
-        format!("git@github.com:{typed}.git")
-    } else {
-        format!("https://github.com/{typed}.git")
+    if on_github_over_https(typed)
+        && let Some((_, rest)) = typed.split_once("://")
+    {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let user = authority.rsplit_once('@').map_or(String::new(), |(user, _)| format!("{user}@"));
+        return format!("https://{user}github.com/{path}");
     }
+    typed.to_owned()
 }
 
-/// Clone `address` to `target`, as [`clone_target`] gave it. With jj,
-/// `colocate` keeps a `.git` beside `.jj`.
-pub fn clone_repository(
-    tools: &Tools,
-    vcs: VcsType,
-    address: &str,
-    target: &Path,
-    colocate: bool,
-) -> Result<(), String> {
-    if address.trim().is_empty() || address.starts_with('-') {
-        return Err("That is not a repository's address".to_owned());
-    }
-    if target.exists() {
-        return Err(already_there(target));
-    }
-    let parent = target.parent().unwrap_or(Path::new("/"));
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-
-    // Cloned beside where it is to go, under a name of our own, and moved
-    // there when it is whole. A clone that fails leaves nothing of ours
-    // behind, and nothing that was there is ever removed.
-    let staging =
-        parent.join(format!(".tempest-clone-{}-{}", std::process::id(), crate::time::now_ms()));
-    let staging_str = staging.to_string_lossy().into_owned();
-    let (tool, args): (_, Vec<&str>) = match vcs {
-        VcsType::Jj => {
-            let flag = if colocate { "--colocate" } else { "--no-colocate" };
-            (&tools.jj, vec!["git", "clone", flag, "--", address, &staging_str])
-        }
-        VcsType::Git => (&tools.git, vec!["clone", "--", address, &staging_str]),
+/// Whether an address is on github.com over HTTPS, on its usual port.
+fn on_github_over_https(address: &str) -> bool {
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return false;
     };
-    let env = clone_env(tools, address);
-    let env: Vec<(&str, &str)> = env.iter().map(|(key, value)| (*key, value.as_str())).collect();
-    let output = tool.output_with_env(&args, parent, &env).map_err(|error| error.0)?;
-    if output.code != 0 {
-        let _ = std::fs::remove_dir_all(&staging);
-        let detail = if output.stderr.is_empty() { output.stdout } else { output.stderr };
-        return Err(format!("Clone failed (exit {}):\n{}", output.code, detail.trim()));
-    }
-    // Not over anything that has appeared there meanwhile.
-    if target.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(already_there(target));
-    }
-    if let Err(error) = std::fs::rename(&staging, target) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("Could not put the clone in place: {error}"));
-    }
-    Ok(())
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let port = authority.rsplit('@').next().and_then(|host| host.split_once(':'));
+    scheme.eq_ignore_ascii_case("https")
+        && host_of(address).is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
+        && port.is_none_or(|(_, port)| port == "443")
 }
 
 /// What a clone runs with. There is no terminal to ask for a password in, so
 /// git is told not to try. For GitHub over HTTPS it may ask `gh` for the
 /// user's sign-in, after any helper of the user's own: a private repository
 /// `gh` can list can then be cloned too. jj runs git, so this reaches both.
-fn clone_env(tools: &Tools, address: &str) -> Vec<(&'static str, String)> {
-    let mut env = vec![("GIT_TERMINAL_PROMPT", "0".to_owned())];
-    if address.to_ascii_lowercase().starts_with("https://github.com/")
+///
+/// `inherited` is how many settings Tempest's own environment has for git
+/// (`GIT_CONFIG_COUNT`): ours comes after them.
+fn clone_env(tools: &Tools, address: &str, inherited: Option<&str>) -> Vec<(String, String)> {
+    let mut env = vec![("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())];
+    if on_github_over_https(address)
         && let Some(gh) = tools.gh.resolved_path()
     {
+        let count: usize = inherited.and_then(|count| count.trim().parse().ok()).unwrap_or(0);
         env.extend([
-            ("GIT_CONFIG_COUNT", "1".to_owned()),
-            ("GIT_CONFIG_KEY_0", "credential.https://github.com.helper".to_owned()),
+            ("GIT_CONFIG_COUNT".to_owned(), (count + 1).to_string()),
+            (format!("GIT_CONFIG_KEY_{count}"), "credential.https://github.com.helper".to_owned()),
+            // Git gives this to a shell, which finds gh's path in the
+            // environment: a path in the command would need quoting.
             (
-                "GIT_CONFIG_VALUE_0",
-                format!("!{} auth git-credential", shell_quote(&gh.to_string_lossy())),
+                format!("GIT_CONFIG_VALUE_{count}"),
+                "!\"$TEMPEST_CLONE_GH\" auth git-credential".to_owned(),
             ),
+            ("TEMPEST_CLONE_GH".to_owned(), gh.to_string_lossy().into_owned()),
         ]);
     }
     env
-}
-
-/// Clone a repository [`create_github_repo`] has just made, trying again
-/// after each of `pauses` ([`NEW_REPO_PAUSES`]) while it cannot be cloned.
-pub fn clone_new_repository(
-    tools: &Tools,
-    vcs: VcsType,
-    address: &str,
-    target: &Path,
-    colocate: bool,
-    pauses: &[Duration],
-) -> Result<(), String> {
-    let mut cloned = clone_repository(tools, vcs, address, target, colocate);
-    for pause in pauses {
-        if cloned.is_ok() || target.exists() {
-            break;
-        }
-        std::thread::sleep(*pause);
-        cloned = clone_repository(tools, vcs, address, target, colocate);
-    }
-    cloned
 }
 
 // --- GitHub ---
@@ -206,11 +339,13 @@ fn is_repo_name(text: &str) -> bool {
         && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
-/// The user's repositories on GitHub, and those of others and of
+/// The user's repositories on github.com, and those of others and of
 /// organizations they work on: the last [`GITHUB_REPO_LIMIT`] pushed to.
+/// Not on whichever server `gh` would ask by itself (`GH_HOST`), since
+/// `owner/repo` is cloned from github.com.
 pub fn list_github_repos(tools: &Tools) -> Result<Vec<GithubRepo>, String> {
     let path = format!("user/repos?sort=pushed&per_page={GITHUB_REPO_LIMIT}");
-    let output = gh(tools, &["api", &path])?;
+    let output = gh(tools, &["api", "--hostname", "github.com", &path])?;
     if output.code != 0 {
         return Err(gh_error(&output, "Could not list your GitHub repositories."));
     }
@@ -246,7 +381,7 @@ pub fn filter_github_repos<'a>(repos: &'a [GithubRepo], query: &str) -> Vec<&'a 
 
 /// The folder name for a repository to be made on GitHub as `name`, or
 /// `organization/name`; an error if it cannot be called that.
-pub fn new_repo_folder(name: &str) -> Result<String, String> {
+fn new_repo_folder(name: &str) -> Result<String, String> {
     let repo = match name.split_once('/') {
         Some((owner, repo)) if is_owner_name(owner) => repo,
         Some(_) => return Err("That is not the name of a GitHub organization or user".to_owned()),
@@ -261,10 +396,10 @@ pub fn new_repo_folder(name: &str) -> Result<String, String> {
     Ok(repo_name_from_url(repo))
 }
 
-/// Make a repository on GitHub and return what [`clone_address`] takes for
-/// it. `name` is one [`new_repo_folder`] accepts. It begins with a README, so
+/// Make a repository on GitHub and return what [`Source::Existing`] takes
+/// for it. `name` is one [`new_repo_folder`] accepts. It begins with a README, so
 /// that there is a commit for worktrees to start from.
-pub fn create_github_repo(tools: &Tools, name: &str, private: bool) -> Result<String, String> {
+fn create_github_repo(tools: &Tools, name: &str, private: bool) -> Result<String, String> {
     let visibility = if private { "--private" } else { "--public" };
     let output = gh(tools, &["repo", "create", name, visibility, "--add-readme"])?;
     if output.code != 0 {
@@ -284,17 +419,61 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::config::AppConfig;
-    use crate::vcs::test_support::{git_repo, has, resolver, scratch};
+    use crate::config::{AppConfig, PathResolver};
 
-    /// The tools, with `script` standing in for `gh`: nothing here may
-    /// reach the developer's own GitHub account.
-    fn tools(root: &Path, script: &str) -> Tools {
-        let gh = root.join("fake gh");
-        std::fs::write(&gh, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let gh_path = Some(gh.to_string_lossy().into_owned());
-        Tools::new(&AppConfig { gh_path, ..Default::default() }, &resolver())
+    /// A folder of a test's own, by its real path.
+    fn scratch() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    fn script(path: &Path, body: &str) -> Option<String> {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    /// The tools, with `body` standing in for `gh`: nothing here may reach
+    /// the developer's own GitHub account.
+    fn tools(root: &Path, body: &str) -> Tools {
+        let gh_path = script(&root.join("fake gh"), body);
+        let resolver = PathResolver::with_search_path(std::env::var("PATH").unwrap_or_default());
+        Tools::new(&AppConfig { gh_path, ..Default::default() }, &resolver)
+    }
+
+    /// A git repository with one commit.
+    fn upstream(root: &Path) -> String {
+        let made = std::process::Command::new("/bin/sh")
+            .args(["-c", "git init -q -b main upstream && cd upstream && git -c user.name=T -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m first"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        root.join("upstream").to_string_lossy().into_owned()
+    }
+
+    fn existing(address: &str, path: &Path) -> CloneRequest {
+        CloneRequest {
+            source: Source::Existing(address.to_owned()),
+            path: path.to_string_lossy().into_owned(),
+            vcs: VcsType::Git,
+            colocate: false,
+        }
+    }
+
+    fn new(name: &str, path: &Path) -> CloneRequest {
+        let source = Source::New { name: name.to_owned(), private: true };
+        CloneRequest { source, ..existing("", path) }
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -315,54 +494,62 @@ mod tests {
         // A place said in part, or by way of `..`.
         for place in ["relative/copy".to_owned(), format!("{}/x/..", root.display())] {
             let refused = clone_target(&place, "app").unwrap_err();
-            assert!(refused.starts_with("Give the whole path"), "{place}: {}", refused);
+            assert!(refused.starts_with("Give the whole path"), "{place}: {refused}");
         }
     }
 
     #[test]
     fn a_clone_is_whole_or_not_there() {
         let (_dir, root) = scratch();
-        let upstream = git_repo(&root, "upstream");
-        let upstream = upstream.to_str().unwrap();
-        let tools = tools(&root, "exit 1");
+        let (upstream, tools) = (upstream(&root), tools(&root, "exit 1"));
         let clones = root.join("clones");
-
         let app = clones.join("app");
-        clone_repository(&tools, VcsType::Git, upstream, &app, false).unwrap();
+        assert_eq!(existing(&upstream, &app).run(&tools, &[]).unwrap(), app);
         assert!(app.join(".git").is_dir());
-        let again = clone_repository(&tools, VcsType::Git, upstream, &app, false).unwrap_err();
-        assert!(again.starts_with("Path already exists"), "{}", again);
 
         let missing = clones.join("missing");
-        let failed =
-            clone_repository(&tools, VcsType::Git, "/no/such/repo", &missing, false).unwrap_err();
-        assert!(failed.starts_with("Clone failed (exit "), "{}", failed);
-        for address in ["", "--upload-pack=x"] {
-            let refused =
-                clone_repository(&tools, VcsType::Git, address, &missing, false).unwrap_err();
-            assert_eq!(refused, "That is not a repository's address");
+        for (address, why) in [
+            ("/no/such/repo", "Clone failed (exit "),
+            ("--upload-pack=x", "That is not a repository's address"),
+            (" ", "Give the repository's name or address"),
+        ] {
+            let failed = existing(address, &missing).run(&tools, &[]).unwrap_err();
+            assert!(failed.message.starts_with(why), "{address}: {}", failed.message);
+            assert_eq!(failed.created, None);
         }
         // Nothing of ours is left beside it.
-        let there: Vec<_> =
-            std::fs::read_dir(&clones).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-        assert_eq!(there, ["app"]);
+        assert_eq!(entries(&clones), ["app"]);
     }
 
     #[test]
     fn a_clone_with_jj_keeps_a_git_directory_when_asked() {
-        if !has("jj") {
+        let (_dir, root) = scratch();
+        let (upstream, tools) = (upstream(&root), tools(&root, "exit 1"));
+        if tools.jj.resolved_path().is_none() {
             return;
         }
-        let (_dir, root) = scratch();
-        let upstream = git_repo(&root, "upstream");
-        let tools = tools(&root, "exit 1");
         for colocate in [false, true] {
             let target = root.join(format!("colocate-{colocate}"));
-            let address = upstream.to_str().unwrap();
-            clone_repository(&tools, VcsType::Jj, address, &target, colocate).unwrap();
+            let request =
+                CloneRequest { vcs: VcsType::Jj, colocate, ..existing(&upstream, &target) };
+            request.run(&tools, &[]).unwrap();
             assert!(target.join(".jj").is_dir());
             assert_eq!(target.join(".git").exists(), colocate);
         }
+    }
+
+    #[test]
+    fn clones_at_once_beside_each_other_keep_apart() {
+        let (_dir, root) = scratch();
+        let (one, two) = (root.join("one"), root.join("two"));
+        let first = Staging::beside(&one).unwrap();
+        std::fs::write(first.dir.join("file"), "mine").unwrap();
+        for _ in 0..50 {
+            drop(Staging::beside(&two).unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(first.dir.join("file")).unwrap(), "mine");
+        drop(first);
+        assert_eq!(entries(&root), [""; 0]);
     }
 
     #[test]
@@ -372,9 +559,21 @@ mod tests {
             tools(&root, r#"[ "$*" = "config get git_protocol --host github.com" ] && echo ssh"#);
         assert_eq!(clone_address(&ssh, " me/app "), "git@github.com:me/app.git");
         assert_eq!(clone_address(&ssh, "me/.github"), "git@github.com:me/.github.git");
-        for address in ["https://github.com/me/app", "git@host:me/app.git", "/src/app", "a/b/c"] {
+        for address in [
+            "https://github.com/me/app",
+            "https://github.com:8443/me/app",
+            "https://me@example.com:443/me/app",
+            "http://github.com:443/me/app",
+            "git@host:me/app.git",
+            "/src/app",
+            "a/b/c",
+        ] {
             assert_eq!(clone_address(&ssh, address), address);
         }
+        assert_eq!(
+            clone_address(&ssh, "HTTPS://me@GitHub.com:443/me/app.git"),
+            "https://me@github.com/me/app.git"
+        );
         let https = tools(&root, "echo https");
         assert_eq!(clone_address(&https, "me/app"), "https://github.com/me/app.git");
         let without_gh = tools(&root, "exit 1");
@@ -389,18 +588,55 @@ mod tests {
             &root,
             r#"[ "$*" = "auth git-credential get" ] && echo username=me && echo password=secret"#,
         );
-        let env = clone_env(&tools, "https://github.com/me/app.git");
-        let mut env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        // Without the developer's own helpers, which would be asked first.
-        env.extend([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]);
+        // One setting is there already, and stays.
+        let env = clone_env(&tools, "https://github.com/me/app.git", Some("1"));
+        let mut env: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        env.extend([
+            ("GIT_CONFIG_KEY_0", "http.proxy"),
+            ("GIT_CONFIG_VALUE_0", "http://proxy.example"),
+            // Without the developer's own helpers, which would be asked first.
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
         let input = b"protocol=https\nhost=github.com\n\n";
         let filled =
             tools.git.output_with_env_and_stdin(&["credential", "fill"], &root, &env, input);
         let filled = filled.unwrap();
         assert!(filled.stdout.contains("password=secret"), "{}{}", filled.stdout, filled.stderr);
+        let proxy = tools.git.output_with_env(&["config", "http.proxy"], &root, &env).unwrap();
+        assert_eq!(proxy.stdout.trim(), "http://proxy.example");
 
         for address in ["https://example.com/me/app.git", "git@github.com:me/app.git", "/src/app"] {
-            assert_eq!(clone_env(&tools, address), [("GIT_TERMINAL_PROMPT", "0".to_owned())]);
+            assert_eq!(
+                clone_env(&tools, address, None),
+                [("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())]
+            );
+        }
+    }
+
+    #[test]
+    fn what_went_wrong_does_not_repeat_a_password() {
+        let (_dir, root) = scratch();
+        let address = "https://alice:hunter2@git.example.com/app.git?token=s3cret";
+        for git in ["echo \"cannot read $3\" >&2; exit 1", "exec-nothing"] {
+            let mut tools = tools(&root, "exit 1");
+            let git_path = root.join("git");
+            script(&git_path, git);
+            if git == "exec-nothing" {
+                // It cannot even be started, which quotes how it was run.
+                std::fs::write(&git_path, "#!/no/such/interpreter\n").unwrap();
+            }
+            let config = AppConfig {
+                git_path: Some(git_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            tools.git = Tools::new(&config, &PathResolver::with_search_path(String::new())).git;
+            let failed = existing(address, &root.join("app")).run(&tools, &[]).unwrap_err();
+            assert!(failed.message.contains("https://git.example.com/app.git"), "{failed:?}");
+            for secret in ["alice", "hunter2", "s3cret"] {
+                assert!(!failed.message.contains(secret), "{failed:?}");
+            }
         }
     }
 
@@ -409,7 +645,7 @@ mod tests {
         let (_dir, root) = scratch();
         let listing = tools(
             &root,
-            r#"[ "$1 $2" = "api user/repos?sort=pushed&per_page=100" ] || exit 1
+            r#"[ "$*" = "api --hostname github.com user/repos?sort=pushed&per_page=100" ] || exit 1
 cat <<'JSON'
 [{"full_name":"me/app","description":"The Thing","private":true},
  {"full_name":"org/lib","description":null,"private":false},
@@ -470,24 +706,44 @@ JSON"#,
     }
 
     #[test]
+    fn nothing_is_created_for_a_place_that_cannot_hold_it() {
+        let (_dir, root) = scratch();
+        let log = root.join("log");
+        let tools = tools(&root, &format!("echo \"$*\" >> '{}'", log.display()));
+        std::fs::write(root.join("file"), "").unwrap();
+        let sealed = root.join("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        for place in [root.join("file/new"), sealed.join("new"), root.join("file")] {
+            let failed = new("new", &place).run(&tools, &[]).unwrap_err();
+            assert_eq!(failed.created, None);
+            assert!(!log.exists(), "{}: {}", place.display(), failed.message);
+        }
+    }
+
+    #[test]
     fn a_new_repository_is_tried_again_until_it_can_be_cloned() {
         let (_dir, root) = scratch();
-        let upstream = git_repo(&root, "upstream");
-        let tools = tools(&root, "exit 1");
-        let (late, target) = (root.join("late"), root.join("clone"));
-        let clone = |pauses: &[Duration]| {
-            let address = late.to_str().unwrap();
-            clone_new_repository(&tools, VcsType::Git, address, &target, false, pauses)
-        };
-        let failed = clone(&[Duration::ZERO]).unwrap_err();
-        assert!(failed.starts_with("Clone failed"), "{}", failed);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(50));
-                std::fs::rename(&upstream, &late).unwrap();
-            });
-            clone(&[Duration::from_millis(100); 100]).unwrap();
-        });
+        let upstream = upstream(&root);
+        // Created at an address that has nothing until the third try.
+        let tools = tools(&root, "echo https://git.example.com/me/new");
+        let git = script(
+            &root.join("git"),
+            &format!(
+                r#"echo try >> '{root}/tries'
+[ "$(wc -l < '{root}/tries')" -ge 3 ] || {{ echo 'not found' >&2; exit 128; }}
+exec git clone -q -- '{upstream}' "$4""#,
+                root = root.display()
+            ),
+        );
+        let config = AppConfig { git_path: git, ..Default::default() };
+        let tools = Tools { git: Tools::new(&config, &PathResolver::default()).git, ..tools };
+        let target = root.join("clone");
+        let failed = new("me/new", &target).run(&tools, &[Duration::ZERO]).unwrap_err();
+        assert_eq!(failed.created.as_deref(), Some("https://git.example.com/me/new"));
+        assert!(failed.message.contains("not found"), "{}", failed.message);
+        std::fs::remove_file(root.join("tries")).unwrap();
+        new("me/new", &target).run(&tools, &[Duration::ZERO; 2]).unwrap();
         assert!(target.join(".git").is_dir());
     }
 }

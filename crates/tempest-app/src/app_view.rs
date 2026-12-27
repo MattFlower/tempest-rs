@@ -8,7 +8,6 @@
 //! worktrees never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
-mod add_repo;
 mod agent_forwards;
 mod agents;
 mod architecture;
@@ -4761,7 +4760,8 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 // A folder that is not a repository is ignored, as in tempest2.
                 if let Ok((repo, worktrees)) = added {
-                    this.show_added_repo(repo, worktrees, cx);
+                    this.core.update(cx, |core, cx| core.show_added_repo(repo, worktrees, cx));
+                    cx.notify();
                 }
             });
         })

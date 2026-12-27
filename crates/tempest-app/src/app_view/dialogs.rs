@@ -9,7 +9,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable as _, IntoElement, KeyBinding,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable as _, IntoElement, KeyBinding,
     MouseButton, Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img,
     prelude::*, px,
 };
@@ -20,6 +20,7 @@ use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
 };
 use tempest_core::issue::LinkedIssue;
+use tempest_core::repo_sources::{self, CloneError, CloneRequest, GithubRepo};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
@@ -29,7 +30,6 @@ use tempest_core::worktree::{SourceRepo, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
-use super::add_repo::{CloneTo, GithubRepoList};
 use super::core::AppCore;
 use super::fan_out::{KeepContext, KeepDeleteCandidate};
 use crate::palette::ScriptChoice;
@@ -221,6 +221,40 @@ impl LinearRepoInputs {
     }
 }
 
+/// Where a clone is put, and with which tool.
+pub(super) struct CloneTo {
+    /// Empty means `~/tempest/repos/<its name>`.
+    pub path: Entity<InputState>,
+    pub with_jj: bool,
+    /// With jj: keep a `.git` beside `.jj`, for tools that want one.
+    pub colocate: bool,
+}
+
+/// The user's repositories on GitHub, to pick from in Clone Repository.
+#[derive(Default)]
+pub(super) struct GithubRepoPicker {
+    /// `None` while GitHub is asked, `Err` with the reason when it could not be.
+    listed: Option<Result<Vec<GithubRepo>, String>>,
+    /// The one ↑ and ↓ are at, by its `owner/repo`.
+    at: Option<String>,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+impl GithubRepoPicker {
+    /// The most shown at once; typing narrows them.
+    const SHOWN: usize = 50;
+
+    /// Those that match what is typed, as shown.
+    fn shown(&self, typed: &str) -> Vec<&GithubRepo> {
+        let Some(Ok(repos)) = &self.listed else {
+            return Vec::new();
+        };
+        let mut shown = repo_sources::filter_github_repos(repos, typed);
+        shown.truncate(Self::SHOWN);
+        shown
+    }
+}
+
 pub(super) enum Dialog {
     New {
         repo: SourceRepo,
@@ -290,7 +324,7 @@ pub(super) enum Dialog {
     Clone {
         /// `owner/repo` on GitHub, or an address.
         url: Entity<InputState>,
-        repos: GithubRepoList,
+        repos: GithubRepoPicker,
         to: CloneTo,
     },
     /// A repository to make on GitHub, and clone.
@@ -440,9 +474,23 @@ impl AppView {
             }
             Dialog::MoveToHost(_) | Dialog::ConfirmContinueWithoutOmlx(_) => None,
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
-            Dialog::Clone { url: first, to, .. } | Dialog::CreateRepo { name: first, to, .. } => {
+            Dialog::Clone { url, to, .. } => {
                 self.submit_on_enter(&to.path, window, cx);
-                Some(first.clone())
+                // Not submitted by the field itself: Return there may be for
+                // the repository ↑ and ↓ are at (`github_repo_key`).
+                cx.subscribe(url, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                url.update(cx, |input, cx| input.focus(window, cx));
+                focused_child = true;
+                None
+            }
+            Dialog::CreateRepo { name, to, .. } => {
+                self.submit_on_enter(&to.path, window, cx);
+                Some(name.clone())
             }
             Dialog::RepoSettings { .. } => None,
             Dialog::LinearAutoNotConfigured { .. } => None,
@@ -527,6 +575,9 @@ impl AppView {
     ) -> bool {
         let modifiers = event.keystroke.modifiers;
         let plain = !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
+        if plain && self.github_repo_key(event.keystroke.key.as_str(), window, cx) {
+            return true;
+        }
         match event.keystroke.key.as_str() {
             "tab" if !modifiers.platform && !modifiers.control && !modifiers.alt => {
                 // In Add a Folder's path field, Tab completes a folder's name.
@@ -637,11 +688,21 @@ impl AppView {
                     }
                     return false;
                 }
-                if let Some(DialogState { dialog: Dialog::CreateRepo { name, to, .. }, .. }) =
-                    &self.dialog
-                    && !self.return_creates_repo(name, to, window, cx)
+                if let Some(DialogState {
+                    focus,
+                    dialog:
+                        Dialog::Clone { url: first, to, .. }
+                        | Dialog::CreateRepo { name: first, to, .. },
+                    ..
+                }) = &self.dialog
                 {
-                    return false;
+                    // Return on Browse…, Public or a checkbox is for that.
+                    let typing = [first, &to.path]
+                        .iter()
+                        .any(|input| input.read(cx).focus_handle(cx).is_focused(window));
+                    if !typing && !focus.is_focused(window) {
+                        return false;
+                    }
                 }
                 self.submit_dialog(window, cx);
                 true
@@ -4433,6 +4494,9 @@ impl AppView {
             state.dialog,
             Dialog::RepoSettings { .. } | Dialog::FanOut { .. } | Dialog::MoveToHost(_)
         );
+        // These scroll in a window too short for them.
+        let fits =
+            is_tall || matches!(state.dialog, Dialog::Clone { .. } | Dialog::CreateRepo { .. });
         let card = div()
             .track_focus(&state.focus)
             .w(match &state.dialog {
@@ -4441,7 +4505,7 @@ impl AppView {
                 Dialog::New { .. } | Dialog::Clone { .. } => px(490.),
                 _ => px(440.),
             })
-            .when(is_tall, |card| card.max_h_full())
+            .when(fits, |card| card.max_h_full())
             .p_4()
             .flex()
             .flex_col()
@@ -4537,8 +4601,8 @@ impl AppView {
                 .flex()
                 .items_start()
                 .justify_center()
-                .when(is_tall, |backdrop| backdrop.py_6())
-                .when(!is_tall, |backdrop| backdrop.pt(px(120.)))
+                .when(fits, |backdrop| backdrop.py_6())
+                .when(!fits, |backdrop| backdrop.pt(px(120.)))
                 .bg(gpui_kit::black().opacity(0.4))
                 .occlude()
                 .on_mouse_down(
@@ -5582,7 +5646,7 @@ impl AppView {
 
     /// Let the user pick a folder in the system's own panel, and put its
     /// path in an input.
-    pub(super) fn browse_for_folder(
+    fn browse_for_folder(
         &mut self,
         input: Entity<InputState>,
         window: &mut Window,
@@ -6226,6 +6290,21 @@ fn matching_branches<'a>(branches: impl IntoIterator<Item = &'a str>, typed: &st
 }
 
 impl AppCore {
+    /// List a repository that was added, in every window.
+    pub(super) fn show_added_repo(
+        &mut self,
+        repo: SourceRepo,
+        worktrees: Vec<Worktree>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.repos.iter().any(|existing| existing.id == repo.id) {
+            self.repos.push(repo.clone());
+        }
+        self.worktrees.insert(repo.id, worktrees);
+        self.refresh_sidebar_info(cx);
+        cx.notify();
+    }
+
     /// Where the issues for From Issue (GitHub) or a tracker come from;
     /// `None` for the other modes.
     pub(super) fn issue_provider(
@@ -7310,11 +7389,478 @@ impl AppView {
     }
 }
 
+// --- Clone Repository and New GitHub Repository ---
+
+fn clone_label(text: &'static str) -> Div {
+    div().text_size(px(11.)).text_color(theme::subtext()).child(text)
+}
+
+fn clone_note(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(11.)).text_color(theme::overlay()).child(text.into())
+}
+
+fn clone_field(input: &Entity<InputState>, disabled: bool) -> Div {
+    div()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::surface1())
+        .child(Input::new(input).appearance(false).disabled(disabled))
+}
+
+impl AppView {
+    /// Ask for a repository to clone.
+    pub(super) fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("~/tempest/repos/…"));
+        let to = CloneTo { path, with_jj: false, colocate: false };
+        self.open_clone_dialog(String::new(), to, window, cx);
+    }
+
+    fn open_clone_dialog(
+        &mut self,
+        address: String,
+        to: CloneTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("owner/repository, or any Git address")
+                .default_value(address)
+        });
+        let repos = GithubRepoPicker::default();
+        self.open_dialog(Dialog::Clone { url, repos, to }, window, cx);
+        let Some(dialog_id) = self.dialog.as_ref().map(|state| state.id) else {
+            return;
+        };
+        let tools = self.core.read(cx).pr_tools();
+        cx.spawn(async move |this, cx| {
+            let listed = cx
+                .background_executor()
+                .spawn(async move { repo_sources::list_github_repos(&tools) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState { id, dialog: Dialog::Clone { repos, .. }, .. }) =
+                    &mut this.dialog
+                    && *id == dialog_id
+                {
+                    repos.listed = Some(listed);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask for a repository to make on GitHub.
+    pub(super) fn open_create_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("my-project, or organization/my-project")
+        });
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("~/tempest/repos/…"));
+        let to = CloneTo { path, with_jj: false, colocate: false };
+        // Private until the user says otherwise: that can be undone.
+        self.open_dialog(Dialog::CreateRepo { name, private: true, to }, window, cx);
+    }
+
+    /// Clone what the open dialog asks for, made on GitHub first if it is
+    /// new, and go to it.
+    fn submit_clone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.read(cx);
+        let (Some(manager), tools) = (core.manager.clone(), core.pr_tools()) else {
+            return;
+        };
+        let Some(state) = self.dialog.as_mut().filter(|state| !state.busy) else {
+            return;
+        };
+        let typed = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let (source, to) = match &state.dialog {
+            Dialog::Clone { url, to, .. } => (repo_sources::Source::Existing(typed(url)), to),
+            Dialog::CreateRepo { name, private, to } => {
+                (repo_sources::Source::New { name: typed(name), private: *private }, to)
+            }
+            _ => return,
+        };
+        let request = CloneRequest {
+            source,
+            path: typed(&to.path),
+            vcs: if to.with_jj { VcsType::Jj } else { VcsType::Git },
+            colocate: to.colocate,
+        };
+        if let Err(error) = request.folder() {
+            return self.fail_dialog(error, cx);
+        }
+        let dialog_id = state.id;
+        state.busy = true;
+        state.error = None;
+        cx.notify();
+        let core = self.core.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let (request, added) = cx
+                .background_executor()
+                .spawn(async move {
+                    // The app's tests do not wait for GitHub to catch up.
+                    let pauses: &[_] =
+                        if cfg!(test) { &[] } else { &repo_sources::NEW_REPO_PAUSES };
+                    let added = request.run(&tools, pauses).and_then(|clone| {
+                        let mut manager = manager.lock();
+                        let repo = manager
+                            .add_repo(&clone.to_string_lossy())
+                            .map_err(|error| CloneError::from(error.0))?;
+                        let worktrees = manager.worktrees(&repo.id);
+                        Ok((repo, worktrees))
+                    });
+                    (request, added)
+                })
+                .await;
+            // Listed first, and in every window: the one that asked may have
+            // been closed.
+            let added = added.map(|(repo, worktrees)| {
+                let first = worktrees.first().map(|worktree| worktree.path.clone());
+                let name = repo.name.clone();
+                let _ = core.update(cx, |core, cx| core.show_added_repo(repo, worktrees, cx));
+                (name, first)
+            });
+            let added = added.map_err(|error| {
+                let message = match &error.created {
+                    Some(created) => {
+                        format!("{created} is on GitHub now, but was not added. {}", error.message)
+                    }
+                    None => error.message,
+                };
+                (message, error.created)
+            });
+            let in_front = this
+                .update_in(cx, |this, window, cx| {
+                    // Put away meanwhile, the dialog no longer says how it
+                    // went, and what is in front is left there.
+                    if this.dialog.as_ref().is_none_or(|state| state.id != dialog_id) {
+                        return false;
+                    }
+                    match &added {
+                        Ok((_, first)) => {
+                            this.close_dialog(window, cx);
+                            if let Some(path) = first {
+                                this.select_worktree(path, window, cx);
+                            }
+                        }
+                        Err((message, created)) => {
+                            // It must not be made twice: what is left to do
+                            // is to clone it.
+                            if let Some(created) = created {
+                                let to = this.clone_to(&request, window, cx);
+                                this.open_clone_dialog(created.clone(), to, window, cx);
+                            }
+                            this.fail_dialog(message.clone(), cx);
+                        }
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !in_front {
+                let _ = core.update(cx, |core, cx| {
+                    core.notice.set(match added {
+                        Ok((name, _)) => format!("Added {name}"),
+                        Err((message, _)) => message,
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The fields for where a clone goes, as `request` has them.
+    fn clone_to(
+        &self,
+        request: &CloneRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CloneTo {
+        let path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("~/tempest/repos/…")
+                .default_value(request.path.clone())
+        });
+        CloneTo { path, with_jj: request.vcs == VcsType::Jj, colocate: request.colocate }
+    }
+
+    /// ↑ and ↓ in Clone Repository's first field go along the repositories
+    /// under it, and Return there takes the one they are at. `false` when the
+    /// key is not for them.
+    fn github_repo_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(DialogState { busy: false, dialog: Dialog::Clone { url, repos, .. }, .. }) =
+            &mut self.dialog
+        else {
+            return false;
+        };
+        if !url.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let typed = url.read(cx).value().trim().to_owned();
+        let shown: Vec<String> =
+            repos.shown(&typed).into_iter().map(|repo| repo.slug.clone()).collect();
+        let at = shown.iter().position(|slug| Some(slug) == repos.at.as_ref());
+        let next = match (key, at) {
+            ("down", None) => Some(0),
+            ("down", Some(at)) => Some((at + 1).min(shown.len() - 1)),
+            ("up", at) => at.and_then(|at| at.checked_sub(1)),
+            // Taken already, Return clones it.
+            ("enter", Some(at)) if shown[at] != typed => {
+                let slug = shown[at].clone();
+                url.update(cx, |input, cx| input.set_value(slug, window, cx));
+                repos.at = None;
+                cx.notify();
+                return true;
+            }
+            _ => return false,
+        };
+        repos.at = next.and_then(|at| shown.get(at).cloned());
+        if let Some(at) = next {
+            repos.scroll.scroll_to_item(at);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The body of Clone Repository.
+    fn render_clone_repo(
+        &self,
+        url: &Entity<InputState>,
+        repos: &GithubRepoPicker,
+        to: &CloneTo,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("clone-repo-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(clone_label("Repository"))
+            .child(clone_field(url, busy))
+            .child(clone_label("Yours on GitHub"))
+            .child(self.render_github_repos(url, repos, busy, cx))
+            .child(self.render_clone_to(to, busy, cx))
+            .into_any_element()
+    }
+
+    fn render_github_repos(
+        &self,
+        url: &Entity<InputState>,
+        repos: &GithubRepoPicker,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let listed = match &repos.listed {
+            None => return clone_note("Loading…").into_any_element(),
+            Some(Err(error)) => return clone_note(error.clone()).into_any_element(),
+            Some(Ok(listed)) => listed,
+        };
+        let typed = url.read(cx).value().trim().to_owned();
+        let shown = repos.shown(&typed);
+        if shown.is_empty() {
+            return clone_note(if listed.is_empty() {
+                "You have none there yet."
+            } else {
+                "None of those pushed to lately match. Any other can still be cloned by its name or address."
+            })
+            .into_any_element();
+        }
+        let mut list = div()
+            .id("clone-github-repos")
+            .debug_selector(|| "clone-github-repos".to_owned())
+            .max_h(px(180.))
+            .flex_none()
+            .overflow_y_scroll()
+            .track_scroll(&repos.scroll)
+            .rounded_md()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::mantle())
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+        for repo in shown {
+            let id = format!("clone-github-repo-{}", repo.slug);
+            let (url, slug) = (url.clone(), repo.slug.clone());
+            list = list.child(
+                div()
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id.clone())
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .when(repo.slug == typed || repos.at.as_ref() == Some(&repo.slug), |row| {
+                        row.bg(theme::surface1())
+                    })
+                    .when(!busy, |row| {
+                        row.cursor_pointer().hover(|style| style.bg(theme::surface0())).on_click(
+                            move |_, window, cx| {
+                                url.update(cx, |input, cx| {
+                                    input.set_value(slug.clone(), window, cx);
+                                    input.focus(window, cx);
+                                });
+                            },
+                        )
+                    })
+                    .child(div().flex_none().text_color(theme::blue()).child(repo.slug.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::subtext())
+                            .child(repo.description.clone()),
+                    )
+                    .when(repo.private, |row| row.child(clone_note("Private").flex_none())),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// The body of New GitHub Repository.
+    fn render_create_repo(
+        &self,
+        name: &Entity<InputState>,
+        private: bool,
+        to: &CloneTo,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let choice = |id: &'static str, text: &'static str, is: bool, cx: &mut Context<Self>| {
+            let button = Button::new(id)
+                .debug_selector(move || id.to_owned())
+                .xsmall()
+                .disabled(busy)
+                .label(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::CreateRepo { private, .. },
+                        ..
+                    }) = &mut this.dialog
+                    {
+                        *private = is;
+                        cx.notify();
+                    }
+                }));
+            if private == is { button.primary() } else { button.outline() }
+        };
+        div()
+            .id("create-repo-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(clone_label("Name"))
+            .child(clone_field(name, busy))
+            .child(clone_label("Who can see it"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(choice("create-repo-private", "Private", true, cx))
+                    .child(choice("create-repo-public", "Public", false, cx))
+                    .child(clone_note(if private {
+                        "Only you, and those given access on GitHub"
+                    } else {
+                        "Anyone on the internet"
+                    })),
+            )
+            .child(self.render_clone_to(to, busy, cx))
+            .child(clone_note(
+                "It starts with a README, so that worktrees have a commit to start from.",
+            ))
+            .into_any_element()
+    }
+
+    /// Where the clone goes and with which tool, in both dialogs.
+    fn render_clone_to(&self, to: &CloneTo, busy: bool, cx: &mut Context<Self>) -> Div {
+        let toggle = |id: &'static str,
+                      text: &'static str,
+                      on: bool,
+                      cx: &mut Context<Self>,
+                      set: fn(&mut CloneTo, bool)| {
+            Checkbox::new(id)
+                .debug_selector(move || id.to_owned())
+                .small()
+                .checked(on)
+                .disabled(busy)
+                .label(text)
+                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                    if let Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Clone { to, .. } | Dialog::CreateRepo { to, .. },
+                        ..
+                    }) = &mut this.dialog
+                    {
+                        set(to, *checked);
+                        cx.notify();
+                    }
+                }))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(clone_label("Where to put it (empty: ~/tempest/repos/<its name>)"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(clone_field(&to.path, busy)))
+                    .child(
+                        Button::new("clone-browse")
+                            .outline()
+                            .small()
+                            .disabled(busy)
+                            .label("Browse…")
+                            .on_click(cx.listener({
+                                let path = to.path.clone();
+                                move |this, _, window, cx| {
+                                    this.browse_for_folder(path.clone(), window, cx)
+                                }
+                            })),
+                    ),
+            )
+            .child(toggle("clone-with-jj", "Clone with Jujutsu", to.with_jj, cx, |to, on| {
+                to.with_jj = on
+            }))
+            .when(to.with_jj, |body| {
+                body.child(toggle(
+                    "clone-colocate",
+                    "Keep a .git beside it (colocate)",
+                    to.colocate,
+                    cx,
+                    |to, on| to.colocate = on,
+                ))
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{app_on_repo, app_on_repo_in_root, eventually, git};
+    use super::super::test_support::{Scratch, app_on_repo, app_on_repo_in_root, eventually, git};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
     use super::*;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{
+        KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+    };
     use tempest_core::types::PaneTabKind;
 
     #[test]
@@ -9829,5 +10375,377 @@ exit 1
                 "dismissed dialog must not steal selection when background creation finishes"
             );
         });
+    }
+
+    /// Stand-ins for `gh`, which writes down what it is asked and creates
+    /// `me/new`, and for `git`, which clones `me/app` and `me/new` from the
+    /// scratch repository while there is no file `offline`. No test here may
+    /// reach GitHub.
+    struct FakeGithub {
+        root: PathBuf,
+    }
+
+    impl FakeGithub {
+        fn install(scratch: &Scratch, view: &Entity<AppView>, cx: &mut VisualTestContext) -> Self {
+            let root = scratch.repo.parent().unwrap().to_owned();
+            let real = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+            let gh = script(
+                &root.join("gh"),
+                &format!(
+                    r#"echo "$*" >> '{root}/gh.log'
+case "$1 $2" in
+"api --hostname"*) echo '[{{"full_name":"me/app","description":"An app","private":true}},{{"full_name":"org/lib","description":null,"private":false}}]' ;;
+"repo create") echo https://github.com/me/new ;;
+*) exit 1 ;;
+esac"#,
+                    root = root.display()
+                ),
+            );
+            let git = script(
+                &root.join("git"),
+                &format!(
+                    r#"if [ "$1" = clone ] && [ -e '{root}/offline' ]; then echo 'no network' >&2; exit 128; fi
+exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{repo}.insteadOf=https://github.com/me/new.git' "$@""#,
+                    root = root.display(),
+                    real = real.display(),
+                    repo = scratch.repo.display(),
+                ),
+            );
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.config.gh_path = Some(gh);
+                    core.config.git_path = Some(git);
+                });
+            });
+            FakeGithub { root }
+        }
+
+        /// The repositories `gh` was asked to create, as it was asked.
+        fn created(&self) -> Vec<String> {
+            let log = std::fs::read_to_string(self.root.join("gh.log")).unwrap_or_default();
+            log.lines().filter(|line| line.starts_with("repo create")).map(str::to_owned).collect()
+        }
+    }
+
+    fn script(path: &Path, body: &str) -> String {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// Return, let go too: that is when a button is pressed.
+    fn press_return(cx: &mut VisualTestContext) {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    /// The first field of the open dialog, and where the clone goes.
+    fn fields(app: &AppView) -> (Entity<InputState>, Entity<InputState>) {
+        match app.dialog.as_ref().map(|state| &state.dialog) {
+            Some(
+                Dialog::Clone { url: first, to, .. } | Dialog::CreateRepo { name: first, to, .. },
+            ) => (first.clone(), to.path.clone()),
+            _ => panic!("the dialog is not open"),
+        }
+    }
+
+    fn fill(view: &Entity<AppView>, cx: &mut VisualTestContext, first: &str, path: &Path) {
+        let (first, path) = (first.to_owned(), path.to_string_lossy().into_owned());
+        view.update_in(cx, |app, window, cx| {
+            let (input, to) = fields(app);
+            input.update(cx, |input, cx| input.set_value(first, window, cx));
+            to.update(cx, |input, cx| input.set_value(path, window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    /// Wait until the clone at `target` is listed, and in front.
+    fn is_gone_to(view: &Entity<AppView>, cx: &mut VisualTestContext, target: &Path) {
+        eventually(cx, "the clone is among the repositories", |cx| {
+            view.read_with(cx, |app, cx| app.dialog.is_none() && app.core.read(cx).repos.len() == 2)
+        });
+        assert!(target.join(".git").exists());
+        let selected = view.read_with(cx, |app, _| PathBuf::from(app.selected.clone().unwrap()));
+        assert_eq!(selected.canonicalize().unwrap(), target.canonicalize().unwrap());
+    }
+
+    #[gpui_kit::test]
+    fn add_repository_offers_to_clone_or_create_one(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let _fake = FakeGithub::install(&scratch, &view, cx);
+        // The first is the folder picker, which is the system's own.
+        for (downs, title) in [(2, "clone"), (3, "create")] {
+            click(cx, "sidebar-add-repo");
+            for _ in 0..downs {
+                cx.simulate_keystrokes("down");
+            }
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            view.update_in(cx, |app, window, cx| {
+                let opened = match app.dialog.as_ref().map(|state| &state.dialog) {
+                    Some(Dialog::Clone { .. }) => "clone",
+                    Some(Dialog::CreateRepo { .. }) => "create",
+                    _ => "neither",
+                };
+                assert_eq!(opened, title);
+                app.close_dialog(window, cx);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_is_cloned_by_its_address_and_gone_to(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/copy");
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        // Without an address nothing is tried.
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        view.read_with(cx, |app, _| assert!(app.dialog.as_ref().unwrap().error.is_some()));
+        fill(&view, cx, &scratch.repo.to_string_lossy(), &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &target);
+    }
+
+    #[gpui_kit::test]
+    fn one_of_the_users_repositories_on_github_is_picked_and_cloned(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let clones = fake.root.join("clones");
+        std::fs::create_dir(&clones).unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        click(cx, "clone-github-repo-me/app");
+        assert!(cx.debug_bounds("clone-github-repo-org/lib").is_none(), "the list is narrowed");
+        let picked = view.read_with(cx, |app, cx| fields(app).0.read(cx).value().to_string());
+        assert_eq!(picked, "me/app");
+        // Into a folder that is there, under its own name.
+        fill(&view, cx, &picked, &clones);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &clones.join("app"));
+        assert!(fake.created().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_is_created_on_github_and_cloned(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        let is_private = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, _| match app.dialog.as_ref().map(|state| &state.dialog) {
+                Some(Dialog::CreateRepo { private, .. }) => *private,
+                _ => panic!("the dialog is not open"),
+            })
+        };
+        assert!(is_private(cx), "private until the user says otherwise");
+
+        // Neither a name GitHub would change nor a place that is taken gets
+        // as far as GitHub.
+        for (name, path) in [("my app", &target), ("new", &scratch.repo.join("notes.txt"))] {
+            fill(&view, cx, name, path);
+            view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+            eventually(cx, "it is refused", |cx| {
+                view.read_with(cx, |app, _| {
+                    app.dialog.as_ref().is_some_and(|state| !state.busy && state.error.is_some())
+                })
+            });
+        }
+        assert!(fake.created().is_empty());
+
+        // Return on a button is the button's.
+        fill(&view, cx, "new", &target);
+        view.update_in(cx, |app, window, cx| {
+            fields(app).0.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.simulate_keystrokes("tab tab");
+        press_return(cx);
+        cx.run_until_parked();
+        assert!(fake.created().is_empty());
+        assert!(!is_private(cx), "Return on Public chooses it");
+
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &target);
+        assert_eq!(fake.created(), ["repo create new --public --add-readme"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_that_was_created_but_not_cloned_is_not_created_again(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        std::fs::write(fake.root.join("offline"), "").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "new", &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "it asks to clone it instead", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState { dialog: Dialog::Clone { .. }, error: Some(_), .. })
+                )
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            let error = app.dialog.as_ref().unwrap().error.clone().unwrap();
+            assert!(error.starts_with("me/new is on GitHub now"), "{error}");
+            assert!(error.contains("no network"), "{error}");
+            let (address, path) = fields(app);
+            assert_eq!(address.read(cx).value(), "me/new");
+            assert_eq!(path.read(cx).value(), target.to_string_lossy().as_ref());
+        });
+        std::fs::remove_file(fake.root.join("offline")).unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        is_gone_to(&view, cx, &target);
+        assert_eq!(fake.created(), ["repo create new --private --add-readme"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_dialog_put_away_while_it_works_leaves_what_is_in_front_alone(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let start = |cx: &mut VisualTestContext, folder: &str| {
+            view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+            fill(&view, cx, "new", &fake.root.join(folder));
+            view.update_in(cx, |app, window, cx| {
+                app.submit_dialog(window, cx);
+                app.close_dialog(window, cx);
+                app.run_command("create-repo", window, cx);
+            });
+        };
+        let said = |cx: &mut VisualTestContext, text: &str| {
+            eventually(cx, text, |cx| {
+                view.read_with(cx, |app, cx| {
+                    app.core.read(cx).notice.clone_text().is_some_and(|said| said.contains(text))
+                })
+            });
+            view.read_with(cx, |app, _| {
+                let state = app.dialog.as_ref().expect("the other dialog is still open");
+                assert!(state.error.is_none());
+                assert_eq!(app.selected.as_deref(), Some(scratch.worktree.as_str()));
+            });
+        };
+        start(cx, "first");
+        said(cx, "Added first");
+        std::fs::write(fake.root.join("offline"), "").unwrap();
+        start(cx, "second");
+        said(cx, "me/new is on GitHub now, but was not added.");
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_on_github_is_picked_with_the_keyboard(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/app");
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        let typed = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| fields(app).0.read(cx).value().to_string())
+        };
+        // Found by its description, which is no address.
+        cx.simulate_input("an app");
+        cx.simulate_keystrokes("down down up down");
+        press_return(cx);
+        assert_eq!(typed(cx), "me/app");
+        view.read_with(cx, |app, _| {
+            let state = app.dialog.as_ref().unwrap();
+            assert!(!state.busy && state.error.is_none(), "Return only picked it");
+        });
+
+        // Return on what Tab goes to is for that, and clones nothing.
+        fill(&view, cx, "me/app", &target);
+        cx.simulate_keystrokes("tab tab tab");
+        press_return(cx);
+        view.read_with(cx, |app, _| {
+            let state = app.dialog.as_ref().expect("the dialog is still open");
+            assert!(!state.busy && !target.exists());
+            let Dialog::Clone { to, .. } = &state.dialog else { panic!("another dialog") };
+            assert!(to.with_jj, "Return ticked the checkbox");
+        });
+        // Off again: the stand-in is for git.
+        press_return(cx);
+
+        view.update_in(cx, |app, window, cx| {
+            fields(app).0.update(cx, |input, cx| input.focus(window, cx));
+        });
+        press_return(cx);
+        is_gone_to(&view, cx, &target);
+    }
+
+    #[gpui_kit::test]
+    fn what_is_being_cloned_cannot_be_changed(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        eventually(cx, "the repositories are listed", |cx| {
+            cx.debug_bounds("clone-github-repo-org/lib").is_some()
+        });
+        fill(&view, cx, "", &fake.root.join("clones/app"));
+        view.update(cx, |app, cx| {
+            app.dialog.as_mut().unwrap().busy = true;
+            cx.notify();
+        });
+        click(cx, "clone-github-repo-org/lib");
+        cx.simulate_input("other");
+        cx.simulate_keystrokes("down");
+        press_return(cx);
+        view.read_with(cx, |app, cx| assert_eq!(fields(app).0.read(cx).value(), ""));
+    }
+
+    #[gpui_kit::test]
+    fn a_clone_is_listed_when_the_window_that_asked_is_gone(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "new", &fake.root.join("clones/new"));
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            window.remove_window();
+        });
+        drop(view);
+        eventually(cx, "the clone is among the repositories", |cx| {
+            core.read_with(cx, |core, _| core.repos.len() == 2)
+        });
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.notice.clone_text().as_deref(), Some("Added new"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_repository_dialogs_fit_a_short_window(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let _fake = FakeGithub::install(&scratch, &view, cx);
+        let size = gpui_kit::size(px(900.), px(280.));
+        cx.simulate_resize(size);
+        for command in ["clone-repo", "create-repo"] {
+            view.update_in(cx, |app, window, cx| app.run_command(command, window, cx));
+            if command == "clone-repo" {
+                eventually(cx, "the repositories are listed", |cx| {
+                    cx.debug_bounds("clone-github-repo-org/lib").is_some()
+                });
+            }
+            cx.run_until_parked();
+            let confirm = cx.debug_bounds("dialog-confirm").expect("the dialog is drawn");
+            assert!(confirm.bottom() <= size.height, "{command}: {confirm:?}");
+            view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        }
     }
 }

@@ -289,7 +289,7 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
         // repository is known by, which another machine's will match.
         Some(remote) => {
             let key = format!("remote.{remote}.url");
-            let url = git(runner, dir, &["config", "--get", &key], QUICK)?;
+            let url = git(runner, dir, &["config", "--null", "--get-all", &key], QUICK)?;
             match url.code {
                 None => return Err("git config took too long".to_owned()),
                 // 1 is for one that is not set.
@@ -1660,6 +1660,19 @@ mod tests {
         std::fs::write(&config, spaced).unwrap();
         let origin = probe_repo(&runner, &worktree).unwrap().unwrap().origin;
         assert_eq!(origin.as_deref(), Some("/srv/a "));
+
+        // Of several, it is the one git fetches from: the first, or the first
+        // after an empty one.
+        let several = |urls: &[&str]| {
+            let urls: String = urls.iter().map(|url| format!("\turl = {url}\n")).collect();
+            let text =
+                format!("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n{urls}");
+            std::fs::write(&config, text).unwrap();
+            probe_repo(&runner, &worktree).unwrap().unwrap().origin
+        };
+        assert_eq!(several(&["/srv/a", "/srv/b"]).as_deref(), Some("/srv/a"));
+        assert_eq!(several(&["/srv/a", "\"\"", "/srv/b", "/srv/c"]).as_deref(), Some("/srv/b"));
+        assert_eq!(several(&["/srv/a", "\"\""]), None);
 
         // Nor is an address that is not a line of text taken for one that
         // reads alike.

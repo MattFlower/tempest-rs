@@ -588,12 +588,14 @@ pub struct WorktreeManager {
     remote_repos_cache: HashMap<String, Vec<String>>,
 }
 
-/// The address git printed as the value of a remote's `url`. None for one of
-/// several lines: its first alone would be another remote's.
+/// The address git fetches from, of those it printed as the values of a
+/// remote's `url` (`config --null --get-all`): the first, or the first after
+/// an empty one, which starts the list over. None for one of several lines: its
+/// first alone would be another remote's.
 pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
-    let mut lines = printed.lines();
-    let url = lines.next().filter(|_| lines.next().is_none())?;
-    (!url.is_empty()).then(|| url.to_owned())
+    let values: Vec<&str> = printed.split_terminator('\0').collect();
+    let url = values.rsplit(|value| value.is_empty()).next()?.first()?;
+    (!url.contains('\n')).then(|| (*url).to_owned())
 }
 
 /// Whether a worktree may be called this: one plain directory name.
@@ -1806,7 +1808,8 @@ impl WorktreeManager {
         };
         // As configured, not as `insteadOf` rewrites it.
         let key = format!("remote.{remote}.url");
-        let url = git.output(&["config", "--get", &key], Path::new(repo_path)).ok()?;
+        let ask = ["config", "--null", "--get-all", &key];
+        let url = git.output(&ask, Path::new(repo_path)).ok()?;
         if url.code != 0 {
             return None;
         }
@@ -2633,6 +2636,18 @@ mod tests {
             manager.branch_name(&created.worktree.path).as_deref(),
             Some("issue-17-fix-bookmark-order")
         );
+    }
+
+    #[test]
+    fn a_repository_is_known_by_the_address_git_fetches_from() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let repo = repo_path.display().to_string();
+        let manager = fixture.manager();
+        assert_eq!(manager.origin_url(&repo), None);
+        sh(&repo_path, "git remote add origin git@a.test:team/app.git");
+        sh(&repo_path, "git remote set-url --add origin git@b.test:mirror/app.git");
+        assert_eq!(manager.origin_url(&repo).as_deref(), Some("git@a.test:team/app.git"));
     }
 
     #[test]

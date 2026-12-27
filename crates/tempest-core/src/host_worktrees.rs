@@ -137,17 +137,32 @@ pub fn without_sign_in(url: &str) -> String {
     }
 }
 
-/// What git said, with `…` for all that comes before the last `@` of an
-/// address in it. That can be more than a sign-in, but a password someone
-/// typed in unescaped can have anything in it.
+/// What git said, with `…` for all between the start of an address and the
+/// last `@` of its line. That can be more than a sign-in, but a password
+/// someone typed in unescaped can have anything in it, spaces too.
 fn without_sign_ins(said: &str) -> String {
-    let shown = |word: &str| match (word.find("://"), word.rfind('@')) {
+    let shown = |line: &str| match (line.find("://"), line.rfind('@')) {
         (Some(scheme), Some(at)) if scheme < at => {
-            format!("{}://…{}", &word[..scheme], &word[at..])
+            format!("{}://…{}", &line[..scheme], &line[at..])
         }
-        _ => word.to_owned(),
+        _ => line.to_owned(),
     };
-    said.split_inclusive(char::is_whitespace).map(shown).collect()
+    said.split_inclusive('\n').map(shown).collect()
+}
+
+/// Runs git without repeating what it said of a failure when that was cut
+/// off: half an address does not show where its sign-in is.
+struct SaidInFull<'a>(&'a dyn HostRunner);
+
+impl HostRunner for SaidInFull<'_> {
+    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
+        let mut out = self.0.run(argv, cwd, within)?;
+        if out.truncated && !out.succeeded() {
+            out.stdout.clear();
+            out.stderr = "what git said was cut off".to_owned();
+        }
+        Ok(out)
+    }
 }
 
 /// Tells a remote's exact address from any other, port and all, without
@@ -220,7 +235,7 @@ const PHYSICAL_SCRIPT: &str = "cd -- \"$1\" && pwd -P";
 /// when it is not one (or is bare, or a submodule's): a plain folder. `Err`
 /// when git could not tell: it was too slow, or cannot read the repository.
 pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
-    read_repo(runner, dir).map_err(|said| without_sign_ins(&said))
+    read_repo(&SaidInFull(runner), dir).map_err(|said| without_sign_ins(&said))
 }
 
 /// Ask git about the repository whose main checkout `repo` should be. `Err`
@@ -243,11 +258,14 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
             "not a git repository",
             // A worktree whose repository is gone, as git 2.56 puts it.
             "gitfile does not point to a valid repository",
-            "must be run in a work tree",
+            "this operation must be run in a work tree",
         ];
+        // How it starts: a folder it goes on to name can be called anything.
+        let fatal = reason.lines().find_map(|line| line.strip_prefix("fatal: "));
+        let is_plain = fatal.is_some_and(|said| is_plain.iter().any(|way| said.starts_with(way)));
         return match out.code {
             None => Err("git rev-parse took too long".to_owned()),
-            Some(_) if is_plain.iter().any(|said| reason.contains(said)) => Ok(None),
+            Some(_) if is_plain => Ok(None),
             Some(_) if reason.is_empty() => Err("git rev-parse failed".to_owned()),
             Some(_) => Err(reason),
         };
@@ -1627,6 +1645,7 @@ mod tests {
             ),
             ("https://me:s3?cr#et@a.test/x", "https://…@a.test/x"),
             ("https://me:s3/cr://et@a.test/x", "https://…@a.test/x"),
+            ("in file /h/https://me:s3 cr\tet@a.test/x", "in file /h/https://…@a.test/x"),
             ("me@here: https://a.test/x", "me@here: https://a.test/x"),
         ] {
             assert_eq!(without_sign_ins(said), shown);
@@ -1660,11 +1679,12 @@ mod tests {
 
     #[test]
     fn a_plain_folder_is_told_from_a_failure_whatever_git_calls_it() {
-        /// A git that fails with these words.
-        struct Says(&'static str);
+        /// A git that fails with these words, cut off or not.
+        struct Says(&'static str, bool);
         impl HostRunner for Says {
             fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
-                Ok(RunOutput { code: Some(128), stderr: self.0.into(), ..Default::default() })
+                let (code, stderr, truncated) = (Some(128), self.0.into(), self.1);
+                Ok(RunOutput { code, stderr, truncated, ..Default::default() })
             }
         }
         for plain in [
@@ -1674,13 +1694,24 @@ mod tests {
             "fatal: gitfile does not point to a valid repository: /w/task/.git",
             "fatal: this operation must be run in a work tree",
         ] {
-            assert_eq!(probe_repo(&Says(plain), "/w/task"), Ok(None), "{plain}");
+            assert_eq!(probe_repo(&Says(plain, false), "/w/task"), Ok(None), "{plain}");
         }
         for failure in [
             "fatal: bad config line 1 in file /r/.git/config",
             "fatal: detected dubious ownership in repository at '/r'",
+            "fatal: bad config line 1 in file /srv/not a git repository/app/.git/config",
+            "fatal: bad config line 1 in file /fatal: not a git repository/.git/config",
         ] {
-            assert_eq!(probe_repo(&Says(failure), "/w/task"), Err(failure.to_owned()));
+            assert_eq!(probe_repo(&Says(failure, false), "/w/task"), Err(failure.to_owned()));
+        }
+        // Cut off, it can have lost the `@` that tells where a sign-in ends.
+        for cut in [
+            "fatal: bad config line 1 in file /h/https://build:s3cret",
+            "s3cret@forge.test/team",
+            "fatal: not a git repository",
+        ] {
+            let said = "what git said was cut off".to_owned();
+            assert_eq!(probe_repo(&Says(cut, true), "/w/task"), Err(said), "{cut}");
         }
     }
 

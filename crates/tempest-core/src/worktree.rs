@@ -668,7 +668,12 @@ impl WorktreeManager {
             return Ok(entry.repo.clone());
         }
         let repo = self.add_repo_internal(normalized, true)?;
-        self.persist_repo_list()?;
+        if let Err(error) = self.persist_repo_list() {
+            // Not kept when it could not be saved: adding it again would
+            // find it here and save nothing.
+            self.repos.pop();
+            return Err(error);
+        }
         Ok(repo)
     }
 
@@ -1991,6 +1996,24 @@ mod tests {
 
         manager.remove_repo(&repo.id).unwrap();
         assert!(fixture.manager().repos().is_empty());
+    }
+
+    #[test]
+    fn a_repository_that_could_not_be_saved_is_saved_when_added_again() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let repo_path = repo_path.to_str().unwrap();
+        let mut manager = fixture.manager();
+        // A folder where the list goes: it cannot be written.
+        let list = fixture.paths.repos_file();
+        std::fs::create_dir_all(list.join("in the way")).unwrap();
+        assert!(manager.add_repo(repo_path).is_err());
+        assert!(manager.repos().is_empty());
+
+        std::fs::remove_dir_all(&list).unwrap();
+        let repo = manager.add_repo(repo_path).unwrap();
+        assert_eq!(manager.repos().len(), 1);
+        assert_eq!(fixture.manager().repos()[0].id, repo.id, "it is there at the next launch");
     }
 
     #[test]

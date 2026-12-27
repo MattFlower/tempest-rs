@@ -74,7 +74,8 @@ impl Cloned {
 pub struct CloneError {
     pub message: String,
     /// The repository that was made on GitHub before it went wrong, as
-    /// [`Source::Existing`] takes it. It is not to be made again.
+    /// [`Source::Existing`] takes it, or by its name alone when `gh` did not
+    /// say where it is. It is not to be made again.
     pub created: Option<String>,
 }
 
@@ -292,14 +293,19 @@ fn without_credentials(text: &str, address: &str) -> String {
     let Some((_, rest)) = address.split_once("://") else {
         return text.to_owned();
     };
-    let (rest, query) = match rest.find(['?', '#']) {
+    let (rest, extra) = match rest.find(['?', '#']) {
         Some(at) => rest.split_at(at),
         None => (rest, ""),
     };
     let authority = rest.split('/').next().unwrap_or_default();
     let mut text = text.to_owned();
-    if !query.is_empty() {
-        text = text.replace(query, "");
+    // Each by itself: a `#` part is not sent, so what went wrong can be told
+    // with the query and without it.
+    let (query, fragment) = extra.split_at(extra.find('#').unwrap_or(extra.len()));
+    for part in [query, fragment] {
+        if part.len() > 1 {
+            text = text.replace(part, "");
+        }
     }
     if let Some((user, _)) = authority.rsplit_once('@') {
         text = text.replace(&format!("{user}@"), "");
@@ -463,18 +469,21 @@ fn new_repo_folder(name: &str) -> Result<String, String> {
 /// Make a repository on GitHub and return what [`Source::Existing`] takes
 /// for it. `name` is one [`new_repo_folder`] accepts. It begins with a README, so
 /// that there is a commit for worktrees to start from.
-fn create_github_repo(tools: &Tools, name: &str, private: bool) -> Result<String, String> {
+fn create_github_repo(tools: &Tools, name: &str, private: bool) -> Result<String, CloneError> {
     let visibility = if private { "--private" } else { "--public" };
     let output = gh(tools, &["repo", "create", name, visibility, "--add-readme"])?;
     if output.code != 0 {
-        return Err(gh_error(&output, "Could not create the repository on GitHub."));
+        return Err(gh_error(&output, "Could not create the repository on GitHub.").into());
     }
     // gh prints the new repository's page.
     let page = output.stdout.lines().map(str::trim).rfind(|line| line.starts_with("https://"));
     page.map(|page| parse_github_remote(page).unwrap_or_else(|| page.to_owned()))
         .or_else(|| name.contains('/').then(|| name.to_owned()))
-        .ok_or_else(|| {
-            format!("{name} was created on GitHub, but gh did not say where. Clone it from there.")
+        .ok_or_else(|| CloneError {
+            message: "gh did not say where it is: choose it from your repositories, or give its \
+                      address."
+                .to_owned(),
+            created: Some(name.to_owned()),
         })
 }
 
@@ -710,6 +719,25 @@ mod tests {
     }
 
     #[test]
+    fn a_token_is_left_out_however_much_of_the_address_is_told() {
+        let place = "https://example.org/app.git";
+        for extra in ["?token=s3cret", "?token=s3cret#part", "#s3cret", "#s3cret?part", "?", "#"] {
+            let address = format!("https://alice:hunter2@example.org/app.git{extra}");
+            let query = extra.split('#').next().unwrap();
+            for told in [extra, query, ""] {
+                let text = format!("fatal: '{place}{told}' not found, issue #1?");
+                let shown = without_credentials(&text, &address);
+                let kept = if told.len() > 1 { "" } else { told };
+                assert_eq!(
+                    shown,
+                    format!("fatal: '{place}{kept}' not found, issue #1?"),
+                    "{extra}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_clone_that_was_not_added_is_said_to_be_there_without_a_password() {
         for (address, name) in [
             ("https://example.org/app.git?token=s3cret", "app"),
@@ -803,11 +831,14 @@ JSON"#,
         );
         let quiet = tools(&root, "exit 0");
         assert_eq!(create_github_repo(&quiet, "me/app", true).unwrap(), "me/app");
-        assert!(create_github_repo(&quiet, "app", true).unwrap_err().contains("was created"));
+        // Made, but there is no telling where: it is not to be made again.
+        let made = create_github_repo(&quiet, "app", true).unwrap_err();
+        assert_eq!(made.created.as_deref(), Some("app"));
+        assert!(made.to_string().starts_with("app is on GitHub now, but was not added. gh did"));
         let taken = tools(&root, "echo 'Name already exists on this account' >&2; exit 1");
         assert_eq!(
             create_github_repo(&taken, "app", true).unwrap_err(),
-            "Name already exists on this account"
+            CloneError::from("Name already exists on this account".to_owned())
         );
     }
 

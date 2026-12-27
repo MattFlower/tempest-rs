@@ -27,5 +27,8 @@
 
 - Cloning a repository a second time with "Where to put it" left empty says that
   the folder is already there, rather than putting the clone inside it.
+- A repository that Tempest could not save to its list (a full disk, say) is
+  saved when you add it again. Before, it looked added and was gone at the next
+  start.
 - Closing the dialog while a repository is being cloned no longer closes
   whatever dialog you opened next, and a clone that then fails says so.

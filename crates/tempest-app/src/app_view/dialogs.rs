@@ -7552,7 +7552,11 @@ impl AppView {
                             // is to clone it.
                             if let Some(created) = &error.created {
                                 let to = this.clone_to(&request, window, cx);
-                                this.open_clone_dialog(created.clone(), to, window, cx);
+                                // A name alone is no address: git would look
+                                // for a folder called that on this Mac.
+                                let address =
+                                    if created.contains('/') { created.as_str() } else { "" };
+                                this.open_clone_dialog(address.to_owned(), to, window, cx);
                             }
                             this.fail_dialog(error.to_string(), cx);
                             true
@@ -10410,7 +10414,7 @@ exit 1
                     r#"echo "$*" >> '{root}/gh.log'
 case "$1 $2" in
 "api --hostname"*) echo '[{{"full_name":"me/app","description":"An app","private":true}},{{"full_name":"org/lib","description":null,"private":false}}]' ;;
-"repo create") echo https://github.com/me/new ;;
+"repo create") [ -e '{root}/quiet' ] || echo https://github.com/me/new ;;
 *) exit 1 ;;
 esac"#,
                     root = root.display()
@@ -10421,7 +10425,7 @@ esac"#,
                 &format!(
                     r#"if [ "$1" = clone ] && [ -e '{root}/offline' ]; then echo 'no network' >&2; exit 128; fi
 if [ "$1" = clone ] && [ -e '{root}/hollow' ]; then exec mkdir "$4"; fi
-exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{repo}.insteadOf=https://github.com/me/new.git' "$@""#,
+exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{repo}.insteadOf=https://github.com/me/app.git?token=s3cret' -c 'url.{repo}.insteadOf=https://github.com/me/new.git' "$@""#,
                     root = root.display(),
                     real = real.display(),
                     repo = scratch.repo.display(),
@@ -10629,6 +10633,52 @@ exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{r
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         is_gone_to(&view, cx, &target);
         assert_eq!(fake.created(), ["repo create new --private --add-readme"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_created_no_one_says_where_is_not_created_again(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let target = fake.root.join("clones/new");
+        std::fs::write(fake.root.join("quiet"), "").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
+        fill(&view, cx, "app", &target);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "it asks to choose it instead", |cx| {
+            cx.debug_bounds("clone-github-repo-me/app").is_some()
+        });
+        view.read_with(cx, |app, cx| {
+            let error = app.dialog.as_ref().unwrap().error.clone().unwrap();
+            assert!(error.starts_with("app is on GitHub now"), "{error}");
+            let (address, path) = fields(app);
+            assert_eq!(address.read(cx).value(), "");
+            assert_eq!(path.read(cx).value(), target.to_string_lossy().as_ref());
+        });
+        click(cx, "clone-github-repo-me/app");
+        press_return(cx);
+        is_gone_to(&view, cx, &target);
+        assert_eq!(fake.created(), ["repo create app --private --add-readme"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_token_in_an_address_is_not_in_what_is_said_of_its_clone(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let fake = FakeGithub::install(&scratch, &view, cx);
+        let clones = fake.root.join("clones");
+        std::fs::create_dir(&clones).unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        fill(&view, cx, "https://github.com/me/app.git?token=s3cret", &clones);
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            app.close_dialog(window, cx);
+        });
+        eventually(cx, "a notice says how it went", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).notice.is_some())
+        });
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).notice.clone_text().as_deref(), Some("Added app"));
+        });
+        assert!(clones.join("app/.git").exists());
     }
 
     #[gpui_kit::test]

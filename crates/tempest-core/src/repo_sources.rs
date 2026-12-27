@@ -52,6 +52,23 @@ pub struct Cloned {
     pub created: Option<String>,
 }
 
+impl Cloned {
+    /// What to say when it could not be added to Tempest: that it is there.
+    pub fn not_added(&self, error: &str) -> String {
+        let place = self.path.display();
+        let made = match &self.created {
+            Some(created) => {
+                format!("{} is on GitHub now, and cloned", without_credentials(created, created))
+            }
+            None => "The repository was cloned".to_owned(),
+        };
+        format!(
+            "{made} to {place}, but could not be added: {error}\n\
+             Add repository → Existing Folder… adds it from there."
+        )
+    }
+}
+
 /// Why there is no clone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloneError {
@@ -59,6 +76,16 @@ pub struct CloneError {
     /// The repository that was made on GitHub before it went wrong, as
     /// [`Source::Existing`] takes it. It is not to be made again.
     pub created: Option<String>,
+}
+
+impl std::fmt::Display for CloneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(created) = &self.created {
+            let created = without_credentials(created, created);
+            write!(f, "{created} is on GitHub now, but was not added. ")?;
+        }
+        f.write_str(&self.message)
+    }
 }
 
 impl From<String> for CloneError {
@@ -74,6 +101,10 @@ impl CloneRequest {
         match &self.source {
             Source::Existing(address) if address.trim().is_empty() => {
                 Err("Give the repository's name or address".to_owned())
+            }
+            // Without what follows a `?` or `#`, which can be a token.
+            Source::Existing(address) if address.contains("://") => {
+                Ok(repo_name_from_url(address.split(['?', '#']).next().unwrap_or_default()))
             }
             Source::Existing(address) => Ok(repo_name_from_url(address)),
             Source::New { name, .. } => new_repo_folder(name),
@@ -660,6 +691,28 @@ mod tests {
                 assert!(!failed.message.contains(secret), "{failed:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_clone_that_was_not_added_is_said_to_be_there_without_a_password() {
+        let named = |address: &str| existing(address, Path::new("")).folder().unwrap();
+        assert_eq!(named("https://example.org/app.git?token=s3cret"), "app");
+        assert_eq!(named("https://example.org/app#s3cret"), "app");
+        assert_eq!(named("/src/c#"), "c#");
+
+        let created = Some("https://alice:hunter2@git.example.com/me/new".to_owned());
+        let made = Cloned { path: "/repos/new".into(), created: created.clone() };
+        let said = made.not_added("disk full");
+        let start = "https://git.example.com/me/new is on GitHub now, and cloned to /repos/new, \
+                     but could not be added: disk full";
+        assert!(said.starts_with(start), "{said}");
+        let said = Cloned { created: None, ..made }.not_added("disk full");
+        assert!(said.starts_with("The repository was cloned to /repos/new, but"), "{said}");
+        let said = CloneError { message: "no network".to_owned(), created }.to_string();
+        assert_eq!(
+            said,
+            "https://git.example.com/me/new is on GitHub now, but was not added. no network"
+        );
     }
 
     #[test]

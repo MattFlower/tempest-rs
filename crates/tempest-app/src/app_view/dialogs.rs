@@ -20,7 +20,7 @@ use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
 };
 use tempest_core::issue::LinkedIssue;
-use tempest_core::repo_sources::{self, CloneError, CloneRequest, GithubRepo};
+use tempest_core::repo_sources::{self, CloneRequest, GithubRepo};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
@@ -7509,40 +7509,28 @@ impl AppView {
                     // The app's tests do not wait for GitHub to catch up.
                     let pauses: &[_] =
                         if cfg!(test) { &[] } else { &repo_sources::NEW_REPO_PAUSES };
-                    let added = request.run(&tools, pauses).and_then(|clone| {
+                    let added = request.run(&tools, pauses).map(|clone| {
                         let mut manager = manager.lock();
-                        let repo =
-                            manager.add_repo(&clone.path.to_string_lossy()).map_err(|error| {
-                                let place = clone.path.display();
-                                CloneError {
-                                    message: format!("The clone is in {place}. {}", error.0),
-                                    created: clone.created,
-                                }
-                            })?;
+                        let repo = manager
+                            .add_repo(&clone.path.to_string_lossy())
+                            .map_err(|error| clone.not_added(&error.0))?;
                         let worktrees = manager.worktrees(&repo.id);
-                        Ok((repo, worktrees))
+                        Ok::<_, String>((repo, worktrees))
                     });
                     (request, added)
                 })
                 .await;
             // Listed first, and in every window: the one that asked may have
             // been closed.
-            let added = added.map(|(repo, worktrees)| {
-                let first = worktrees.first().map(|worktree| worktree.path.clone());
-                let name = repo.name.clone();
-                let _ = core.update(cx, |core, cx| core.show_added_repo(repo, worktrees, cx));
-                (name, first)
+            let added = added.map(|added| {
+                added.map(|(repo, worktrees)| {
+                    let first = worktrees.first().map(|worktree| worktree.path.clone());
+                    let name = repo.name.clone();
+                    let _ = core.update(cx, |core, cx| core.show_added_repo(repo, worktrees, cx));
+                    (name, first)
+                })
             });
-            let added = added.map_err(|error| {
-                let message = match &error.created {
-                    Some(created) => {
-                        format!("{created} is on GitHub now, but was not added. {}", error.message)
-                    }
-                    None => error.message,
-                };
-                (message, error.created)
-            });
-            let in_front = this
+            let told = this
                 .update_in(cx, |this, window, cx| {
                     // Put away meanwhile, the dialog no longer says how it
                     // went, and what is in front is left there.
@@ -7550,30 +7538,34 @@ impl AppView {
                         return false;
                     }
                     match &added {
-                        Ok((_, first)) => {
+                        Ok(added) => {
                             this.close_dialog(window, cx);
-                            if let Some(path) = first {
+                            if let Ok((_, Some(path))) = added {
                                 this.select_worktree(path, window, cx);
                             }
+                            // A clone that is there but not listed is told of
+                            // in a notice: trying again would make another.
+                            added.is_ok()
                         }
-                        Err((message, created)) => {
+                        Err(error) => {
                             // It must not be made twice: what is left to do
                             // is to clone it.
-                            if let Some(created) = created {
+                            if let Some(created) = &error.created {
                                 let to = this.clone_to(&request, window, cx);
                                 this.open_clone_dialog(created.clone(), to, window, cx);
                             }
-                            this.fail_dialog(message.clone(), cx);
+                            this.fail_dialog(error.to_string(), cx);
+                            true
                         }
                     }
-                    true
                 })
                 .unwrap_or(false);
-            if !in_front {
+            if !told {
                 let _ = core.update(cx, |core, cx| {
                     core.notice.set(match added {
-                        Ok((name, _)) => format!("Added {name}"),
-                        Err((message, _)) => message,
+                        Ok(Ok((name, _))) => format!("Added {name}"),
+                        Ok(Err(message)) => message,
+                        Err(error) => error.to_string(),
                     });
                     cx.notify();
                 });
@@ -10649,15 +10641,15 @@ exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{r
         view.update_in(cx, |app, window, cx| app.run_command("create-repo", window, cx));
         fill(&view, cx, "new", &target);
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
-        eventually(cx, "it says what went wrong", |cx| {
-            view.read_with(cx, |app, _| app.dialog.as_ref().unwrap().error.is_some())
+        // Nothing is left to press: that would make another.
+        eventually(cx, "the dialog is put away", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
         });
-        view.read_with(cx, |app, _| {
-            let state = app.dialog.as_ref().unwrap();
-            let error = state.error.clone().unwrap();
-            assert!(error.starts_with("me/new is on GitHub now"), "{error}");
-            assert!(error.contains(&format!("The clone is in {}", target.display())), "{error}");
-            assert!(matches!(state.dialog, Dialog::Clone { .. }), "it is not to be made again");
+        view.read_with(cx, |app, cx| {
+            let said = app.core.read(cx).notice.clone_text().unwrap();
+            assert!(said.starts_with("me/new is on GitHub now"), "{said}");
+            assert!(said.contains(&format!("cloned to {}", target.display())), "{said}");
+            assert_eq!(app.core.read(cx).repos.len(), 1);
         });
     }
 

@@ -218,8 +218,9 @@ pub struct RepoProbe {
 }
 
 /// The directory's own name for itself, links resolved, as git reports
-/// paths.
-const PHYSICAL_SCRIPT: &str = "cd -- \"$1\" && pwd -P";
+/// paths. `cd` alone would take `link/..` for the folder `link` is in, not the
+/// one above where it leads.
+const PHYSICAL_SCRIPT: &str = "cd -P -- \"$1\" && pwd -P";
 
 /// Ask whether a folder is in a git repository, and which. `Ok(None)`
 /// when it is not one (or is bare, or a submodule's): a plain folder. `Err`
@@ -637,8 +638,13 @@ fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
     match out.code {
         Some(0) => {}
+        // Half an address does not show where its sign-in is.
+        Some(_) if out.truncated => return Err("What went wrong was cut off".to_owned()),
         Some(_) => return Err(without_sign_ins(&out.reason())),
-        None => return Err(format!("Finding out where {dir} leads took too long")),
+        None => {
+            let dir = without_sign_ins(dir);
+            return Err(format!("Finding out where {dir} leads took too long"));
+        }
     }
     out.require_complete_utf8("pwd -P")?;
     // Only the end of the line: a folder's name can end in a space.
@@ -2202,11 +2208,12 @@ mod tests {
             &runner,
             &home,
             &format!(
-                "mkdir data/app/sub && ln -s {} task && ln -s data/app/sub sub",
+                "mkdir -p data/app/sub/deeper && ln -s {} task && ln -s data/app/sub sub \
+                 && ln -s sub/deeper data/app/link",
                 started.created.path
             ),
         );
-        for other in ["task", "sub"] {
+        for other in ["task", "sub", "data/app/link/.."] {
             let other = format!("{home}/{other}");
             let refused = format!("{other} is not a Git repository's main checkout");
             assert_eq!(probe_main_checkout(&runner, &other), Err(refused));
@@ -2217,7 +2224,7 @@ mod tests {
             probe_main_checkout(&Slow(&runner, PHYSICAL_SCRIPT, false), &saved).unwrap_err();
         assert!(error.contains("too long"), "{error}");
         // What is said instead shows no sign-in, as with what git says.
-        struct Refuses<'a>(&'a Scratch);
+        struct Refuses<'a>(&'a Scratch, RunOutput);
         impl HostRunner for Refuses<'_> {
             fn run(
                 &self,
@@ -2228,12 +2235,22 @@ mod tests {
                 if !argv.contains(&PHYSICAL_SCRIPT) {
                     return self.0.run(argv, cwd, within);
                 }
-                let stderr = "no mount: https://me:s3cret@example.test/team/app".to_owned();
-                Ok(RunOutput { code: Some(1), stderr, ..Default::default() })
+                Ok(self.1.clone())
             }
         }
-        let error = probe_main_checkout(&Refuses(&runner), &saved).unwrap_err();
+        let said = |code, stderr: &str, truncated| {
+            let out = RunOutput { code, stderr: stderr.into(), truncated, ..Default::default() };
+            Refuses(&runner, out)
+        };
+        let whole = said(Some(1), "no mount: https://me:s3cret@example.test/team/app", false);
+        let error = probe_main_checkout(&whole, &saved).unwrap_err();
         assert!(error.starts_with("no mount: ") && !error.contains("s3cret"), "{error}");
+        let cut = said(Some(1), "no mount: https://me:s3cret", true);
+        let error = probe_main_checkout(&cut, &saved).unwrap_err();
+        assert!(error.contains("cut off") && !error.contains("s3cret"), "{error}");
+        let error = physical(&said(None, "", false), "/mnt/https://me:s3cret@example.test/app");
+        let error = error.unwrap_err();
+        assert!(error.contains("too long") && !error.contains("s3cret"), "{error}");
     }
 
     #[test]

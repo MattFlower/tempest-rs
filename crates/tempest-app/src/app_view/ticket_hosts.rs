@@ -645,30 +645,39 @@ impl TicketHosts {
         }
         let runner = self.runner(machine)?;
         let runner = runner.as_ref();
+        let is_there = |folder: &str| {
+            let look = ["/bin/sh", "-c", IS_THERE_SCRIPT, "_", folder];
+            match runner.run(&look, None, host_worktrees::QUICK)?.code {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => {
+                    let folder = one_line(folder);
+                    Err(format!("{host_name} could not say whether {folder} is there"))
+                }
+            }
+        };
         // A program cannot be started in a folder that is not there, which
         // would read as the host not answering.
-        let look = ["/bin/sh", "-c", IS_THERE_SCRIPT, "_", folder];
-        match runner.run(&look, None, host_worktrees::QUICK)?.code {
-            Some(0) => {}
-            Some(1) => return Ok(Found::Gone),
-            _ => return Err(format!("{host_name} could not say whether {folder_name} is there")),
+        if !is_there(folder)? {
+            return Ok(Found::Gone);
         }
-        let there = host_worktrees::probe_repo(runner, folder)
+        let mut there = host_worktrees::probe_repo(runner, folder)
             .map_err(|error| format!("{host_name}: {error}"))?
             .filter(|probe| probe.toplevel == folder);
         // The clone it was made in can be kept by a path that goes through a
         // link. It stays the one repository, not a second by git's path.
-        let there = there.map(|mut probe| {
+        if let Some(probe) = &mut there
+            && self.folders.repo_at(machine, &probe.main).is_none()
+        {
             let origin = self.manager.lock().origin_url(&self.repo.path);
-            if self.folders.repo_at(machine, &probe.main).is_none()
-                && let Some(known) =
-                    self.folders.repo_for(machine, &self.repo.path, origin.as_deref())
-                && host_worktrees::leads_to(runner, &known.path, &probe.main) == Ok(true)
+            if let Some(known) = self.folders.repo_for(machine, &self.repo.path, origin.as_deref())
+                && is_there(&known.path)?
+                && host_worktrees::leads_to(runner, &known.path, &probe.main)
+                    .map_err(|error| format!("{host_name}: {error}"))?
             {
                 probe.main.clone_from(&known.path);
             }
-            probe
-        });
+        }
         let linked = there.as_ref().and_then(|probe| {
             self.folders.repo_at(machine, &probe.main).and_then(|kept| kept.local_repo.as_ref())
         });

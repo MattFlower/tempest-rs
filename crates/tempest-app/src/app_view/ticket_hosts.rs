@@ -28,7 +28,7 @@ use tempest_core::issue::{
 };
 use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::{AgentKind, VcsType};
-use tempest_core::worktree::{SourceRepo, WorktreeManager};
+use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::HcClient;
 
 /// Whether a ticket that asks for `systems` can be worked on on this Mac.
@@ -165,6 +165,23 @@ pub(super) struct HostTicketWorktree {
     branch: String,
     /// What the user is told about how it was made.
     pub notes: Vec<String>,
+}
+
+/// Why a ticket got no worktree on a host.
+pub(super) enum NotMade<W> {
+    /// `what` came in its way while the host was at work. The worktree and
+    /// its branch are gone again, unless `left` says what could not be.
+    InTheWay {
+        what: W,
+        left: Option<String>,
+    },
+    Failed(String),
+}
+
+impl<W> From<String> for NotMade<W> {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
 }
 
 impl HostTicketWorktree {
@@ -350,12 +367,17 @@ impl TicketHosts {
     /// that suits it. `Err` says why the first could not. Once making the
     /// worktree has begun no other host is tried: it may be there, and its
     /// prepare script have run, whatever went wrong after.
-    pub fn make(
+    ///
+    /// This can take minutes, and others can make worktrees meanwhile. So
+    /// `in_the_way` is asked, with the repository's worktrees here, whether
+    /// the ticket may still have this one before it is linked to it.
+    pub fn make<W>(
         &self,
         mut place: TicketPlace,
         systems: &[HostOs],
         detail: &IssueDetail,
-    ) -> Result<HostTicketWorktree, String> {
+        in_the_way: impl FnOnce(&[Worktree]) -> Option<W>,
+    ) -> Result<HostTicketWorktree, NotMade<W>> {
         let mut first_error = None;
         let checkout = loop {
             let error = match self.checkout_on(&place) {
@@ -368,10 +390,10 @@ impl TicketHosts {
             drop(place);
             place = match self.place(systems) {
                 Ok(next) => next,
-                Err(_) => return Err(std::mem::take(first_error)),
+                Err(_) => return Err(std::mem::take(first_error).into()),
             };
         };
-        self.make_in(place, checkout, detail)
+        self.make_in(place, checkout, detail, in_the_way)
     }
 
     /// Find or make the repository's clone on the host chosen.
@@ -398,13 +420,15 @@ impl TicketHosts {
         Ok(Checkout { main, cloned, taken })
     }
 
-    /// Make the worktree in a clone, and link the ticket to it.
-    fn make_in(
+    /// Make the worktree in a clone, link the ticket to it unless something
+    /// is in the way by then, and prepare it.
+    fn make_in<W>(
         &self,
         place: TicketPlace,
         checkout: Checkout,
         detail: &IssueDetail,
-    ) -> Result<HostTicketWorktree, String> {
+        in_the_way: impl FnOnce(&[Worktree]) -> Option<W>,
+    ) -> Result<HostTicketWorktree, NotMade<W>> {
         let TicketPlace { machine, reservation, .. } = place;
         let Checkout { main, cloned, taken } = checkout;
         let (client, _) = self.core()?;
@@ -423,24 +447,66 @@ impl TicketHosts {
                 name,
                 branch: Some(branch),
                 use_existing_branch: false,
-                prepare_script: Some(prepare_script),
+                // Run below, once the ticket has its place.
+                prepare_script: None,
             },
         )
         .map_err(|error| format!("{machine}: {error}"))?;
         let folder = started.created.path;
         let path = hosts::host_path(&machine, &folder)
             .ok_or_else(|| format!("{machine} made it at {folder}, which Tempest cannot use"))?;
+        // The ticket counts against the repository's limit once it is linked.
+        // Whoever makes a worktree from an issue here holds the manager's
+        // lock until theirs is, so none can come between the two.
+        let linked = {
+            let manager = self.manager.lock();
+            match in_the_way(&manager.current_worktrees(&self.repo.id)) {
+                Some(what) => Err(what),
+                None => Ok(IssueLinkStore::update(&self.paths, |links| {
+                    links.set(&path, detail.to_linked());
+                })),
+            }
+        };
+        let linked = match linked {
+            Ok(linked) => linked,
+            Err(what) => {
+                let branch = Some(started.created.branch.as_str());
+                let removed =
+                    host_worktrees::remove_worktree(&*runner, &started.repo, &folder, true, branch);
+                let left = match removed {
+                    Ok(None) => None,
+                    Ok(Some(error)) => Some(format!(
+                        "The branch made for it on {machine} could not be deleted: {error}"
+                    )),
+                    Err(error) => Some(format!(
+                        "The worktree made for it at {path} could not be removed: {error}"
+                    )),
+                };
+                return Err(NotMade::InTheWay { what, left });
+            }
+        };
         reservation.attach(&path);
         self.own.borrow_mut().push(path.clone());
+        let prepare_error = host_worktrees::prepare_worktree(&*runner, &prepare_script, &folder);
 
         let mut notes = Vec::new();
+        // The script can have taken a while, or changed the branch.
+        let listed = match host_worktrees::list_worktrees(&*runner, &started.repo) {
+            Ok(listed) => listed,
+            Err(error) => {
+                notes.push(format!(
+                    "The branch shown for {path} may be out of date, as {machine} could not list \
+                     its worktrees: {error}"
+                ));
+                started.listed
+            }
+        };
         if cloned == Some(Cloned::New) {
             notes.push(format!("The repository was cloned to {} on {machine}.", started.repo));
         }
         notes.extend(started.created.warnings);
-        notes.extend(started.prepare_error);
-        let link = detail.to_linked();
-        if let Err(error) = IssueLinkStore::update(&self.paths, |links| links.set(&path, link)) {
+        notes.extend(prepare_error);
+        if let Err(error) = linked {
             notes.push(format!("Could not remember the issue of {path}: {error}"));
         }
         let repo = HostRepo {
@@ -453,7 +519,7 @@ impl TicketHosts {
         };
         Ok(HostTicketWorktree {
             path,
-            kept: KeptOnHost { repo, listed: started.listed },
+            kept: KeptOnHost { repo, listed },
             client: client.clone(),
             folder,
             branch: started.created.branch,

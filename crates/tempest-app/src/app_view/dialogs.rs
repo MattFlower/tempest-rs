@@ -2330,13 +2330,6 @@ impl AppView {
                                         })
                                         .into_any_element()
                                 } else {
-                                    let named = |text: &str| {
-                                        tempest_core::issue::parse_any_issue_target(text, || {
-                                            tracker.unwrap_or_default()
-                                        })
-                                        .map(|r| (r.source, r.label()))
-                                    };
-                                    let selected = named(&query);
                                     let mut list = div()
                                         .id("new-worktree-issue-picker")
                                         .debug_selector(|| "new-worktree-issue-picker".to_owned())
@@ -2357,14 +2350,9 @@ impl AppView {
                                             "issue-picker-row-{}",
                                             issue.identifier.clone().unwrap_or_else(|| issue.number.to_string())
                                         );
-                                        // As the tracker has it: the label could name another.
-                                        let value = issue
-                                            .identifier
-                                            .clone()
-                                            .filter(|id| !id.is_empty())
-                                            .unwrap_or_else(|| label.clone());
+                                        let value = issue.target();
                                         let is_selected =
-                                            selected.is_some() && named(&value) == selected;
+                                            issue.is_target(&query, tracker.unwrap_or_default());
                                         let source_ref = from.source_ref.clone();
                                         list = list.child(
                                             div()

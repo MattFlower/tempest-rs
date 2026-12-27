@@ -1,6 +1,7 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
+use tempest_core::issue::one_line;
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
 
 use crate::schedule::{
@@ -103,7 +104,8 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         lines.push(format!("  note: {placement}"));
     }
     if let Some(issue) = &result.issue {
-        lines.push(format!("  issue: {} {} ({})", issue.label(), issue.title, issue.url));
+        let (title, url) = (one_line(&issue.title), one_line(&issue.url));
+        lines.push(format!("  issue: {} {title} ({url})", issue.label()));
     }
     if let Some(url) = &result.pr_url {
         lines.push(format!("  pr:   {url}"));
@@ -837,6 +839,21 @@ mod tests {
         assert_eq!(
             created_worktree(&result),
             "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  warning: prepare failed"
+        );
+        let issue = tempest_core::issue::LinkedIssue {
+            source: tempest_core::issue::IssueSource::Linear,
+            number: 7,
+            title: "Fix \x1b[31mlogin\n  host: staging".into(),
+            url: "https://example.test/OPS-7\n".into(),
+            repo_slug: None,
+            identifier: Some("OPS-7".into()),
+        };
+        let linked =
+            CreateWorktreeResult { issue: Some(issue), prepare_script_error: None, ..result };
+        assert_eq!(
+            created_worktree(&linked),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  issue: OPS-7 Fix login   \
+             host: staging (https://example.test/OPS-7)"
         );
         let quiet = LaunchAgentResult { notify_on_complete: false, ..launched() };
         assert!(launched_agent(&quiet).contains("  notify:    off (turn completion suppressed)"));

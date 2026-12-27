@@ -241,13 +241,22 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
     read_repo(&SaidInFull(runner), dir).map_err(|said| without_sign_ins(&said))
 }
 
-/// Ask git about the repository whose main checkout `repo` should be. `Err`
-/// when it is not one, such as when a worktree of another checkout has taken
-/// its place.
+/// Ask git about the repository whose main checkout `repo` should be, itself
+/// or through a link. `Err` when it is not one, such as when a worktree of
+/// another checkout has taken its place.
 pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoProbe, String> {
-    probe_repo(runner, repo)?
-        .filter(|probe| probe.main == repo)
-        .ok_or_else(|| format!("{repo} is not a Git repository's main checkout"))
+    if let Some(probe) = probe_repo(runner, repo)?
+        && leads_to(runner, repo, &probe.main)?
+    {
+        return Ok(probe);
+    }
+    Err(format!("{repo} is not a Git repository's main checkout"))
+}
+
+/// Whether `path` is the directory git calls `real`: git resolves the links
+/// in what it reports, and a path that was kept can go through one.
+pub fn leads_to(runner: &dyn HostRunner, path: &str, real: &str) -> Result<bool, String> {
+    Ok(path == real || physical(runner, path)? == real)
 }
 
 fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
@@ -597,7 +606,7 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
         Some(0) => {
             let same = probe_repo(runner, dest)?.is_some_and(|probe| {
                 probe.origin.as_deref().is_some_and(|origin| same_remote(origin, url))
-                    && physical(runner, dest).is_ok_and(|real| real == probe.main)
+                    && leads_to(runner, dest, &probe.main) == Ok(true)
             });
             if same {
                 Ok(Cloned::Found)
@@ -639,8 +648,10 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
 
 fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
-    if !out.succeeded() {
-        return Err(out.reason());
+    match out.code {
+        Some(0) => {}
+        Some(_) => return Err(without_sign_ins(&out.reason())),
+        None => return Err(format!("Finding out where {dir} leads took too long")),
     }
     out.require_complete_utf8("pwd -P")?;
     // Only the end of the line: a folder's name can end in a space.
@@ -1637,27 +1648,28 @@ mod tests {
         assert!(!error.contains("s3cret"), "{error}");
     }
 
+    /// Stops the commands with the argument it is given, or cuts off what it says.
+    struct Slow<'a>(&'a Scratch, &'static str, bool);
+    impl HostRunner for Slow<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let mut out = self.0.run(argv, cwd, within)?;
+            if argv.contains(&self.1) {
+                out = match self.2 {
+                    true => RunOutput { truncated: true, ..out },
+                    false => RunOutput { code: None, ..Default::default() },
+                };
+            }
+            Ok(out)
+        }
+    }
+
     #[test]
     fn a_folder_git_was_too_slow_about_is_not_called_a_plain_one() {
-        /// Stops the git command it is given, or cuts off what it says.
-        struct Slow<'a>(&'a Scratch, &'static str, bool);
-        impl HostRunner for Slow<'_> {
-            fn run(
-                &self,
-                argv: &[&str],
-                cwd: Option<&str>,
-                within: Duration,
-            ) -> Result<RunOutput, String> {
-                let mut out = self.0.run(argv, cwd, within)?;
-                if argv.contains(&self.1) {
-                    out = match self.2 {
-                        true => RunOutput { truncated: true, ..out },
-                        false => RunOutput { code: None, ..Default::default() },
-                    };
-                }
-                Ok(out)
-            }
-        }
         let (_dir, runner, remote) = fixture();
         let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
         ensure_clone(&runner, &remote, &repo).unwrap();
@@ -2157,6 +2169,69 @@ mod tests {
         let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
         assert_eq!(listed.len(), 2);
         assert!(listed.contains(&new), "git calls it the same: {listed:?}");
+    }
+
+    #[test]
+    fn a_clone_whose_path_goes_through_a_link_is_a_main_checkout() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        sh(&runner, &home, "mkdir srv data");
+        let (saved, moved) = (format!("{home}/srv/app"), format!("{home}/data/app"));
+        ensure_clone(&runner, &remote, &saved).unwrap();
+        // It is moved after it was saved, and a link is left in its place.
+        sh(&runner, &home, "mv srv/app data/app && ln -s ../data/app srv/app");
+        assert_eq!(probe_main_checkout(&runner, &saved).map(|probe| probe.main), Ok(moved.clone()));
+        assert!(probe_main_checkout(&runner, &moved).is_ok());
+        let started = start_worktree(
+            &runner,
+            &StartHostWorktree {
+                repo: Some(saved.clone()),
+                name: "one".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // It is still known by the path it was saved under.
+        assert_eq!(started.repo, saved);
+        assert_eq!(started.listed.worktrees[0].path, moved);
+
+        // A link to a worktree, or into the checkout, is not one to it.
+        sh(
+            &runner,
+            &home,
+            &format!(
+                "mkdir data/app/sub && ln -s {} task && ln -s data/app/sub sub",
+                started.created.path
+            ),
+        );
+        for other in ["task", "sub"] {
+            let other = format!("{home}/{other}");
+            let refused = format!("{other} is not a Git repository's main checkout");
+            assert_eq!(probe_main_checkout(&runner, &other), Err(refused));
+        }
+
+        // Not being told where it leads is not the same as it being another.
+        let error =
+            probe_main_checkout(&Slow(&runner, PHYSICAL_SCRIPT, false), &saved).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
+        // What is said instead shows no sign-in, as with what git says.
+        struct Refuses<'a>(&'a Scratch);
+        impl HostRunner for Refuses<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if !argv.contains(&PHYSICAL_SCRIPT) {
+                    return self.0.run(argv, cwd, within);
+                }
+                let stderr = "no mount: https://me:s3cret@example.test/team/app".to_owned();
+                Ok(RunOutput { code: Some(1), stderr, ..Default::default() })
+            }
+        }
+        let error = probe_main_checkout(&Refuses(&runner), &saved).unwrap_err();
+        assert!(error.starts_with("no mount: ") && !error.contains("s3cret"), "{error}");
     }
 
     #[test]

@@ -92,6 +92,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `start_worktree` return paths with links resolved (`pwd -P`), because
   `git worktree list` does: a home behind a link would otherwise give one
   folder two names. Bare repositories and submodules are plain folders.
+  A path kept in `hosts.json` can come to go through a link later (the clone
+  was moved, and a link left in its place), so do not compare it with git's
+  as text: `probe_main_checkout` and `leads_to` resolve it first. Such a
+  repository stays known by the path it was kept under.
 - **Linking to a repository here.** A host repository whose remote is a
   local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
   of the scp, `ssh://` and `https://` forms each side has, read from

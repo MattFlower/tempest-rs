@@ -1157,10 +1157,7 @@ pub fn inspect_host(
     local_worktree_name: &str,
     local: &LocalMoveInspect,
 ) -> Result<HostMoveInspect, String> {
-    let probe =
-        host_worktrees::probe_repo(runner, host_repo)?.filter(|p| p.main == host_repo).ok_or_else(
-            || format!("{host_repo} is not a Git repository's main checkout on the host"),
-        )?;
+    let probe = host_worktrees::probe_main_checkout(runner, host_repo)?;
     let h_remotes = host_remotes(runner, host_repo)?;
     let mut shared_remote =
         find_shared_remote(&local.remotes, local.branch_remote.as_deref(), &h_remotes);
@@ -3926,6 +3923,28 @@ mod tests {
             host_repo,
             runner,
         }
+    }
+
+    #[test]
+    fn a_worktree_moves_to_a_clone_whose_path_goes_through_a_link() {
+        let mut fx = make_fixture("feat-linked");
+        // The clone was moved after it was saved, and a link left in its place.
+        let moved = fx.host_home.join("moved");
+        fs::rename(&fx.host_repo, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &fx.host_repo).unwrap();
+        let (local, host, _) = inspect_shared(&fx, "feat-linked");
+        assert_eq!(host.existing_worktree, None);
+        assert!(host.dest_path.ends_with("/repos-app/feat-linked"), "{}", host.dest_path);
+
+        // A link to one of its worktrees is not a clone to move to.
+        let task = fx.host_home.join("task");
+        run_sh(&moved, &format!("git worktree add -q -b task {}", task.display()), None);
+        fx.host_repo = fx.host_home.join("link");
+        std::os::unix::fs::symlink(&task, &fx.host_repo).unwrap();
+        let linked = fx.host_repo.to_str().unwrap();
+        let error =
+            inspect_host(&fx.runner, linked, &fx.local_wt, "feat-linked", &local).unwrap_err();
+        assert!(error.contains("not a Git repository's main checkout"), "{error}");
     }
 
     fn inspect_shared(

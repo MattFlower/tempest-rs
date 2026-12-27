@@ -5572,6 +5572,47 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_ticket_uses_a_known_clone_whose_path_goes_through_a_link(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tx", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        // The clone was moved after Tempest came to know it, and a link left
+        // in its place.
+        let (saved, moved) = (format!("{home}/srv/app"), format!("{home}/data/app"));
+        let remote = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        git(&scratch.repo, &["clone", "-q", &remote, &moved]);
+        git(Path::new(&moved), &["remote", "set-url", "origin", "git@example.test:team/app.git"]);
+        std::fs::create_dir_all(format!("{home}/srv")).unwrap();
+        std::os::unix::fs::symlink(&moved, &saved).unwrap();
+        let hosts = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let known = json!({
+                    "machine": "box", "path": saved, "name": "app",
+                    "localRepo": repo.path, "origin": "git@example.test:team/app.git",
+                });
+                core.host_folders.add_repo(serde_json::from_value(known).unwrap());
+                core.host_folders.set_takes_work("box", true);
+                core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+            })
+        });
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(made.kept.repo.path, saved);
+        assert!(!Path::new(&home).join("tempest/repos").exists(), "nothing is cloned for it");
+
+        // Found again after a restart, it is still of the repository known by
+        // the saved path, not of a second one by the path git reports.
+        match hosts.find(&made.path, &made.made_from) {
+            Ok(super::Found::Kept(kept)) => assert_eq!(kept.repo.path, saved),
+            Ok(super::Found::Gone) => panic!("it is there"),
+            Ok(super::Found::NotOurs(why)) | Err(why) => panic!("{why}"),
+        }
+    }
+
+    #[gpui_kit::test]
     fn a_ticket_waits_for_a_host_that_has_its_agent(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let Some((_host, home)) = linux_host("tv", &scratch, &view, cx) else {

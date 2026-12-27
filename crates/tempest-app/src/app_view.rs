@@ -8,6 +8,7 @@
 //! worktrees never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
+mod add_repo;
 mod agent_forwards;
 mod agents;
 mod architecture;
@@ -247,6 +248,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "toggle-sidebar",
     "add-repo",
     "clone-repo",
+    "create-repo",
     "add-host",
     "host.forward-port",
     "worktree.move-to-host",
@@ -2412,6 +2414,7 @@ impl AppView {
             }
             "add-repo" => self.add_repo(cx),
             "clone-repo" => self.open_clone_repo(window, cx),
+            "create-repo" => self.open_create_repo(window, cx),
             "add-host" => self.open_add_host(window, cx),
             "host.forward-port" => self.open_forward_host_port_dialog(window, cx),
             "worktree.move-to-host" => self.open_move_selected_worktree_to_host(window, cx),
@@ -4758,15 +4761,7 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 // A folder that is not a repository is ignored, as in tempest2.
                 if let Ok((repo, worktrees)) = added {
-                    this.core.update(cx, |core, cx| {
-                        if !core.repos.iter().any(|existing| existing.id == repo.id) {
-                            core.repos.push(repo.clone());
-                        }
-                        core.worktrees.insert(repo.id, worktrees);
-                        core.refresh_sidebar_info(cx);
-                        cx.notify();
-                    });
-                    cx.notify();
+                    this.show_added_repo(repo, worktrees, cx);
                 }
             });
         })

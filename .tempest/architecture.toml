@@ -29,6 +29,7 @@ remediation = "Keep spikes as throwaway examples that consume public app/editor 
 name = "app-view"
 paths = [
     "crates/tempest-app/src/app_view.rs",
+    "crates/tempest-app/src/app_view/add_repo.rs",
     "crates/tempest-app/src/app_view/agent_forwards.rs",
     "crates/tempest-app/src/app_view/agents.rs",
     "crates/tempest-app/src/app_view/architecture.rs",
@@ -93,6 +94,7 @@ paths = [
     "crates/tempest-core/src/perf_trace.rs",
     "crates/tempest-core/src/port_forward/**",
     "crates/tempest-core/src/previous_sessions.rs",
+    "crates/tempest-core/src/repo_sources.rs",
     "crates/tempest-core/src/scripts.rs",
     "crates/tempest-core/src/scrollback_store.rs",
     "crates/tempest-core/src/session_state.rs",

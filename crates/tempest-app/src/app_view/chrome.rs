@@ -7,7 +7,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, TitleBar};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Hsla, MouseButton, SharedString, Window, div, px};
+use gpui_kit::{Anchor, AnyElement, Context, Hsla, MouseButton, SharedString, Window, div, px};
 use tempest_core::attention::Activity;
 use tempest_core::config::ResolvedNotificationsConfig;
 use tempest_core::pane::{default_omlx_tab, default_worktree_tab};
@@ -791,7 +791,23 @@ impl AppView {
 
     /// The foot of the worktree list: adding a repository.
     pub(super) fn render_sidebar_foot(&self, cx: &mut Context<Self>) -> AnyElement {
-        let view = cx.entity().downgrade();
+        // A menu whose items each run a command.
+        let menu_of = |items: &'static [(&'static str, &'static str)]| {
+            let view = cx.entity().downgrade();
+            move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                for (label, command) in items {
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(*label).on_click(move |_, window, cx| {
+                        let view = view.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ =
+                                view.update(cx, |this, cx| this.run_command(command, window, cx));
+                        });
+                    }));
+                }
+                menu
+            }
+        };
         div()
             .flex_none()
             .px_2()
@@ -803,12 +819,19 @@ impl AppView {
             .border_color(theme::surface0())
             .child(
                 Button::new("sidebar-add-repo")
+                    .debug_selector(|| "sidebar-add-repo".to_owned())
                     .ghost()
                     .xsmall()
                     .icon(IconName::Plus)
                     .label("Add repository")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.run_command("add-repo", window, cx)),
+                    // Upwards, or it would cover the button.
+                    .dropdown_menu_with_anchor(
+                        Anchor::BottomLeft,
+                        menu_of(&[
+                            ("Existing Folder…", "add-repo"),
+                            ("Clone from GitHub or URL…", "clone-repo"),
+                            ("Create on GitHub…", "create-repo"),
+                        ]),
                     ),
             )
             .child(div().flex_1())
@@ -818,27 +841,10 @@ impl AppView {
                     .small()
                     .icon(IconName::Ellipsis)
                     .tooltip("More")
-                    .dropdown_menu(move |menu, _, _| {
-                        let view = view.clone();
-                        let mut menu = menu;
-                        for (label, command) in [
-                            ("Add Remote Repository…", "clone-repo"),
-                            ("Add SSH Host…", "add-host"),
-                        ] {
-                            let view = view.clone();
-                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                move |_, window, cx| {
-                                    let view = view.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = view.update(cx, |this, cx| {
-                                            this.run_command(command, window, cx)
-                                        });
-                                    });
-                                },
-                            ));
-                        }
-                        menu
-                    }),
+                    .dropdown_menu_with_anchor(
+                        Anchor::BottomRight,
+                        menu_of(&[("Add SSH Host…", "add-host")]),
+                    ),
             )
             .into_any_element()
     }

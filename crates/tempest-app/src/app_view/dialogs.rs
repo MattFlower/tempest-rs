@@ -29,6 +29,7 @@ use tempest_core::worktree::{SourceRepo, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
+use super::add_repo::{CloneTo, GithubRepoList};
 use super::core::AppCore;
 use super::fan_out::{KeepContext, KeepDeleteCandidate};
 use crate::palette::ScriptChoice;
@@ -285,14 +286,19 @@ pub(super) enum Dialog {
         /// they are from: found once the dialog is open.
         declared: Vec<(&'static str, String)>,
     },
-    /// A repository to clone: where from, where to, and with which tool.
+    /// A repository to clone: where from, and where to.
     Clone {
+        /// `owner/repo` on GitHub, or an address.
         url: Entity<InputState>,
-        /// Empty means `~/tempest/repos/<its name>`.
-        path: Entity<InputState>,
-        with_jj: bool,
-        /// With jj: keep a `.git` beside `.jj`, for tools that want one.
-        colocate: bool,
+        repos: GithubRepoList,
+        to: CloneTo,
+    },
+    /// A repository to make on GitHub, and clone.
+    CreateRepo {
+        /// `name`, or `organization/name`.
+        name: Entity<InputState>,
+        private: bool,
+        to: CloneTo,
     },
     /// Another machine to add: how ssh reaches it.
     AddHost {
@@ -434,9 +440,9 @@ impl AppView {
             }
             Dialog::MoveToHost(_) | Dialog::ConfirmContinueWithoutOmlx(_) => None,
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
-            Dialog::Clone { url, path, .. } => {
-                self.submit_on_enter(path, window, cx);
-                Some(url.clone())
+            Dialog::Clone { url: first, to, .. } | Dialog::CreateRepo { name: first, to, .. } => {
+                self.submit_on_enter(&to.path, window, cx);
+                Some(first.clone())
             }
             Dialog::RepoSettings { .. } => None,
             Dialog::LinearAutoNotConfigured { .. } => None,
@@ -629,6 +635,12 @@ impl AppView {
                         self.submit_dialog(window, cx);
                         return true;
                     }
+                    return false;
+                }
+                if let Some(DialogState { dialog: Dialog::CreateRepo { name, to, .. }, .. }) =
+                    &self.dialog
+                    && !self.return_creates_repo(name, to, window, cx)
+                {
                     return false;
                 }
                 self.submit_dialog(window, cx);
@@ -1588,66 +1600,7 @@ impl AppView {
                 })
                 .detach();
             }
-            Dialog::Clone { url, path, with_jj, colocate } => {
-                let url = url.read(cx).value().trim().to_owned();
-                if url.is_empty() {
-                    return self.fail_dialog("Give the repository's address", cx);
-                }
-                let typed = path.read(cx).value().trim().to_owned();
-                let local = if typed.is_empty() {
-                    format!("~/tempest/repos/{}", tempest_core::url_utils::repo_name_from_url(&url))
-                } else {
-                    typed
-                };
-                let vcs = if *with_jj { VcsType::Jj } else { VcsType::Git };
-                let colocate = *colocate;
-                state.busy = true;
-                state.error = None;
-                cx.spawn_in(window, async move |this, cx| {
-                    let cloned = cx
-                        .background_executor()
-                        .spawn(async move {
-                            // A folder that is already there (one chosen with
-                            // Browse, say) is where the clone goes into,
-                            // under the repository's own name.
-                            let name = tempest_core::url_utils::repo_name_from_url(&url);
-                            let expanded = match local.strip_prefix("~/") {
-                                Some(rest) => tempest_core::config::home_dir().join(rest),
-                                None => std::path::PathBuf::from(&local),
-                            };
-                            let local = if expanded.is_dir() {
-                                format!("{}/{name}", local.trim_end_matches('/'))
-                            } else {
-                                local
-                            };
-                            let mut manager = manager.lock();
-                            let repo = manager.clone_repo(vcs, &url, &local, colocate)?;
-                            let worktrees = manager.worktrees(&repo.id);
-                            Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees))
-                        })
-                        .await;
-                    let _ = this.update_in(cx, |this, window, cx| match cloned {
-                        Ok((repo, worktrees)) => {
-                            let first = worktrees.first().map(|worktree| worktree.path.clone());
-                            this.core.update(cx, |core, cx| {
-                                if !core.repos.iter().any(|existing| existing.id == repo.id) {
-                                    core.repos.push(repo.clone());
-                                }
-                                core.worktrees.insert(repo.id, worktrees);
-                                core.refresh_sidebar_info(cx);
-                                cx.notify();
-                            });
-                            this.close_dialog(window, cx);
-                            if let Some(path) = first {
-                                this.select_worktree(&path, window, cx);
-                            }
-                            cx.notify();
-                        }
-                        Err(error) => this.fail_dialog(error.0, cx),
-                    });
-                })
-                .detach();
-            }
+            Dialog::Clone { .. } | Dialog::CreateRepo { .. } => self.submit_clone(window, cx),
             Dialog::AddHost { target, install, .. } => {
                 let (target, install) = (target.read(cx).value().trim().to_owned(), *install);
                 self.submit_add_host(target, install, window, cx);
@@ -3924,70 +3877,13 @@ impl AppView {
                 };
                 (title.into(), scrollable, "Save")
             }
-            Dialog::Clone { url, path, with_jj, colocate } => {
-                let toggle = |id: &'static str,
-                              text: &'static str,
-                              on: bool,
-                              cx: &mut Context<Self>,
-                              flip: fn(&mut Dialog)| {
-                    div()
-                        .id(id)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(state) = &mut this.dialog {
-                                flip(&mut state.dialog);
-                                cx.notify();
-                            }
-                        }))
-                        .child(crate::vcs_view::check_box(on))
-                        .child(text)
-                };
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label("Address"))
-                    .child(field(url))
-                    .child(label("Where to put it (empty: ~/tempest/repos/<its name>)"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child(field(path)))
-                            .child(crate::vcs_view::button("clone-browse", "Browse…").on_click(
-                                cx.listener({
-                                    let path = path.clone();
-                                    move |this, _, window, cx| {
-                                        this.browse_for_folder(path.clone(), window, cx)
-                                    }
-                                }),
-                            )),
-                    )
-                    .child(toggle("clone-with-jj", "Clone with Jujutsu", *with_jj, cx, |dialog| {
-                        if let Dialog::Clone { with_jj, .. } = dialog {
-                            *with_jj = !*with_jj;
-                        }
-                    }))
-                    .when(*with_jj, |body| {
-                        body.child(toggle(
-                            "clone-colocate",
-                            "Keep a .git beside it (colocate)",
-                            *colocate,
-                            cx,
-                            |dialog| {
-                                if let Dialog::Clone { colocate, .. } = dialog {
-                                    *colocate = !*colocate;
-                                }
-                            },
-                        ))
-                    })
-                    .into_any_element();
-                ("Add Remote Repository".into(), body, "Clone")
+            Dialog::Clone { url, repos, to } => {
+                let body = self.render_clone_repo(url, repos, to, state.busy, cx);
+                ("Clone Repository".into(), body, "Clone")
+            }
+            Dialog::CreateRepo { name, private, to } => {
+                let body = self.render_create_repo(name, *private, to, state.busy, cx);
+                ("New GitHub Repository".into(), body, "Create and Clone")
             }
             Dialog::AddHost { target, aliases, install } => {
                 let mut chips = div().flex().flex_wrap().gap_1();
@@ -4541,8 +4437,8 @@ impl AppView {
             .track_focus(&state.focus)
             .w(match &state.dialog {
                 _ if is_tall => px(580.),
-                // Room for its row of tabs.
-                Dialog::New { .. } => px(490.),
+                // Room for its row of tabs, or for a repository's description.
+                Dialog::New { .. } | Dialog::Clone { .. } => px(490.),
                 _ => px(440.),
             })
             .when(is_tall, |card| card.max_h_full())
@@ -5686,7 +5582,7 @@ impl AppView {
 
     /// Let the user pick a folder in the system's own panel, and put its
     /// path in an input.
-    fn browse_for_folder(
+    pub(super) fn browse_for_folder(
         &mut self,
         input: Entity<InputState>,
         window: &mut Window,
@@ -5814,15 +5710,6 @@ impl AppView {
             });
         })
         .detach();
-    }
-
-    /// Ask for a repository to clone.
-    pub(super) fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://github.com/owner/repository.git")
-        });
-        let path = cx.new(|cx| InputState::new(window, cx).placeholder("~/tempest/repos/…"));
-        self.open_dialog(Dialog::Clone { url, path, with_jj: false, colocate: false }, window, cx);
     }
 
     /// Ask version control again which worktrees a repository has.
@@ -7584,36 +7471,6 @@ mod tests {
             assert!(app.palette.is_none());
             let tab = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
             assert_eq!(tab.kind, PaneTabKind::KeymapHelp);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn a_repository_is_cloned_and_gone_to(cx: &mut TestAppContext) {
-        let (scratch, view, cx) = app_on_repo(cx);
-        let target = scratch.repo.parent().unwrap().join("clones/copy");
-        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
-        // Without an address nothing is tried.
-        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
-        view.read_with(cx, |app, _| assert!(app.dialog.as_ref().unwrap().error.is_some()));
-        view.update_in(cx, |app, window, cx| {
-            let Some(DialogState { dialog: Dialog::Clone { url, path, .. }, .. }) = &app.dialog
-            else {
-                panic!("the dialog is not open");
-            };
-            let (from, to) = (scratch.repo.to_string_lossy(), target.to_string_lossy());
-            url.clone().update(cx, |input, cx| input.set_value(from.into_owned(), window, cx));
-            path.clone().update(cx, |input, cx| input.set_value(to.into_owned(), window, cx));
-            app.submit_dialog(window, cx);
-        });
-        eventually(cx, "the clone is among the repositories", |cx| {
-            view.read_with(cx, |app, cx| app.dialog.is_none() && app.core.read(cx).repos.len() == 2)
-        });
-        assert!(target.join(".git").exists());
-        // Its own worktree is the one in front.
-        let real = target.canonicalize().unwrap();
-        view.read_with(cx, |app, _| {
-            let selected = std::path::PathBuf::from(app.selected.clone().unwrap());
-            assert_eq!(selected.canonicalize().unwrap(), real);
         });
     }
 

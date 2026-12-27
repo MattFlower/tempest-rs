@@ -165,6 +165,15 @@ done with a ticket can depend on any one of them.
   only. One from `claim_issue_for_worktree` has them all, as they are after it
   moved.
 
+## The key in answers
+
+A server can repeat the key it was asked with, in an error or in an issue.
+`LinearClient::ask` takes it out of the whole answer, data included
+(`Answer::without_secret`), before anything reads it, so a message may quote any
+field of an issue. Send a new kind of request through `ask` (or `query`) and
+that holds for it too. What Claude's connector returns is cleaned the same way
+in `call_claude`.
+
 ## Images
 
 An agent cannot open an image from an issue's text: both trackers want a

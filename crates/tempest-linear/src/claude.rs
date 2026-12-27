@@ -470,26 +470,18 @@ pub(crate) fn redact_secrets(
     redact_bearer_tokens(&out)
 }
 
-fn redact_json_strings(
-    value: &mut Value,
-    env: &BTreeMap<String, String>,
-    extra_secrets: &[String],
-) {
+/// Put every string in `value`, however deep, through `redact`.
+pub(crate) fn redact_json_strings(value: &mut Value, redact: &dyn Fn(&str) -> String) {
     match value {
-        Value::String(s) => {
-            let redacted = redact_secrets(s, env, extra_secrets);
-            if redacted != *s {
-                *s = redacted;
-            }
-        }
+        Value::String(s) => *s = redact(s),
         Value::Array(items) => {
             for item in items {
-                redact_json_strings(item, env, extra_secrets);
+                redact_json_strings(item, redact);
             }
         }
         Value::Object(map) => {
             for v in map.values_mut() {
-                redact_json_strings(v, env, extra_secrets);
+                redact_json_strings(v, redact);
             }
         }
         _ => {}
@@ -863,7 +855,7 @@ fn call_claude<T: DeserializeOwned>(
     // Redact any echoed secret values from payload strings before validation or
     // deserialization so neither returned account fields nor post-parse error
     // diagnostics can leak credentials.
-    redact_json_strings(&mut payload, &env, &extra_secrets);
+    redact_json_strings(&mut payload, &redact);
     check_payload_ok(&payload, &denied).map_err(|err| match err {
         Error::Api(Linear, msg) => Error::Api(Linear, redact(&msg)),
         other => other,

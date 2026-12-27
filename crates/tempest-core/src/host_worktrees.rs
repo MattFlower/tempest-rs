@@ -643,7 +643,8 @@ fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
         return Err(out.reason());
     }
     out.require_complete_utf8("pwd -P")?;
-    Ok(out.stdout.trim_end().to_owned())
+    // Only the end of the line: a folder's name can end in a space.
+    Ok(out.stdout.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn ref_exists(runner: &dyn HostRunner, repo: &str, name: &str) -> Result<bool, String> {
@@ -1887,6 +1888,22 @@ mod tests {
         // Never the main checkout, and never a folder that is not a worktree.
         assert!(remove_worktree(&runner, &repo, &repo, true, None).is_err());
         assert!(remove_worktree(&runner, &repo, &home, true, None).is_err());
+    }
+
+    #[test]
+    fn a_worktree_goes_where_it_was_looked_for_whatever_the_repository_is_called() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app ");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        // Another repository's, called the same but for the space.
+        let others = worktree_dest(&home, &clone_dest(&home, "app"), "task");
+        sh(&runner, &home, &format!("mkdir -p {}", others.trim_end_matches("/task")));
+        let new =
+            NewHostWorktree { repo: &repo, name: "task", branch: None, use_existing_branch: false };
+        let made = create_worktree(&runner, &new).unwrap();
+        assert_eq!(made.path, worktree_dest(&home, &repo, "task"));
+        assert!(Path::new(&made.path).join("a.txt").exists() && !Path::new(&others).exists());
     }
 
     #[test]

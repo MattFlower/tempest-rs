@@ -1295,7 +1295,7 @@ impl WireIssueSummary {
             team: Team { id: self.team.id, key: team_key, name: self.team.name },
             assignee: opt_named(self.assignee_name),
             creator: opt_named(self.creator_name),
-            labels: Labels { nodes: labels },
+            labels: Labels { nodes: labels, ..Labels::default() },
         }
     }
 }

@@ -828,7 +828,9 @@ impl AppCore {
             &|_| true,
         );
         self.host_folders.sync_worktrees(&repo.machine, &repo.path, &all);
-        let listed = self.host_folders.find(path).is_some();
+        // The same path can still be listed as another repository's.
+        let found = self.host_folders.find(path);
+        let listed = found.is_some_and(|folder| folder.repo.as_deref() == Some(&repo.path));
         let (paths, path) = (self.paths.clone(), path.to_owned());
         self.save_host_folders_then(
             move || {

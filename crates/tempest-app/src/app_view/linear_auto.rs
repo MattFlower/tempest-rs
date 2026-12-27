@@ -4846,7 +4846,20 @@ mod tests {
         let issue = ticket("TEM-1", "me/task");
         let no_clone = format!("box: {clone} is not a Git repository's main checkout");
 
-        // 1. Where neither can provide the repository, or `vps` can and then
+        // 1. What git says on further lines cannot be taken for another
+        //    host's error.
+        let away = format!("{remote}-away");
+        std::fs::rename(&remote, &away).unwrap();
+        let this_poll = hosts("box", cx);
+        let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let why = make_on_linux(&this_poll, place, &issue).err().expect("no worktree");
+        let lines: Vec<&str> = why.lines().collect();
+        assert_eq!(lines[0], no_clone);
+        assert!(lines[1].starts_with("vps: Cloning "), "{why}");
+        assert!(lines.len() > 2 && lines[2..].iter().all(|line| line.starts_with("    ")), "{why}");
+        std::fs::rename(&away, &remote).unwrap();
+
+        // 2. Where neither can provide the repository, or `vps` can and then
         //    cannot make the worktree, what is wrong with each is said.
         for blocked in ["tempest/repos/app", "tempest/worktrees"] {
             let file = Path::new(&home).join(blocked);
@@ -4861,7 +4874,25 @@ mod tests {
             std::fs::remove_file(&file).unwrap();
         }
 
-        // 2. With nothing in the way there, it is made on `vps`.
+        // 3. What is wrong with `box` is said as well when something else
+        //    takes the ticket's place while `vps` is at work, and what was
+        //    made there cannot all be removed again.
+        let this_poll = hosts("box", cx);
+        let place = this_poll.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let in_the_way = |_: &[_]| {
+            let lock = format!("{home}/tempest/repos/app/.git/refs/heads/me/other.lock");
+            std::fs::write(lock, "").unwrap();
+            Some(())
+        };
+        let left = match this_poll.make(place, &linux, &ticket("TEM-2", "me/other"), in_the_way) {
+            Err(NotMade::InTheWay { left, .. }) => left.expect("the branch is left"),
+            _ => panic!("it is not kept, nor given up for another reason"),
+        };
+        let (first, second) = left.split_once('\n').unwrap_or_else(|| panic!("{left}"));
+        assert_eq!(first, no_clone);
+        assert!(second.starts_with("The branch made for it on vps could not be deleted"), "{left}");
+
+        // 4. With nothing in the way there, it is made on `vps`.
         let hosts = hosts("box", cx);
         let place = hosts.place(&linux).unwrap_or_else(|why| panic!("{why}"));
         let made = make_on_linux(&hosts, place, &issue).unwrap_or_else(|why| panic!("{why}"));

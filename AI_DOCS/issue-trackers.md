@@ -58,7 +58,9 @@ only: a worktree someone asks for is made where they asked.
   a clone, such as a remembered one that is now a worktree of another checkout,
   is looked for before that (`TicketHosts::checkout_on`). If the ticket gets no
   worktree, the error has what went wrong on each host tried, not only the last:
-  the first one's is often what someone has to fix. A clone that
+  the first one's is often what someone has to fix. Further lines of an error are
+  indented (`listed_errors`), as what a program said there could pass for another
+  host's. A clone that
   is another local repository's (same remote) is not used: its worktrees count
   against that repository's limit and follow its settings.
 - **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest

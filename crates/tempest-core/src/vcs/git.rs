@@ -992,7 +992,7 @@ impl VcsProvider for GitProvider {
             self.run(&["for-each-ref", "--format=%(refname)", "refs/heads/"], &self.repo_path)?;
         Ok(refs
             .lines()
-            .filter_map(|reference| reference.trim().strip_prefix("refs/heads/"))
+            .filter_map(|reference| reference.strip_prefix("refs/heads/"))
             .map(str::to_owned)
             .collect())
     }
@@ -1282,6 +1282,10 @@ mod tests {
         // to start from.
         assert_eq!(git.list_branches().unwrap(), ["main", "remote-only", "topic/one"]);
         assert_eq!(git.local_branches().unwrap(), ["main", "me", "topic/one"]);
+
+        // Git takes a no-break space at the end of a name, which makes it another name.
+        sh(&clone, "git branch 'zed\u{a0}'");
+        assert_eq!(git.local_branches().unwrap(), ["main", "me", "topic/one", "zed\u{a0}"]);
     }
 
     #[test]

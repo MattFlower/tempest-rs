@@ -1855,7 +1855,7 @@ impl Control {
             &runner,
             &tempest_core::host_worktrees::StartHostWorktree {
                 repo: Some(host_repo.path.clone()),
-                origin: host_repo.origin.clone(),
+                origin: None,
                 name: name.to_owned(),
                 branch: params.branch.clone().filter(|branch| !branch.trim().is_empty()),
                 use_existing_branch: params.use_existing_branch,

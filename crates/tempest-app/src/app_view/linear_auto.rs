@@ -1233,9 +1233,8 @@ impl AppCore {
                                 Ok(false) => {}
                             }
                             let refused = match &on_host {
-                                Some(kept) => {
-                                    ticket_hosts.not_to_start_in(&kept.repo, &entry.made_from)
-                                }
+                                Some(KeptOnHost { repo, remote, .. }) => ticket_hosts
+                                    .not_to_start_in(repo, remote.as_deref(), &entry.made_from),
                                 None => Ok(None),
                             };
                             match refused {
@@ -4982,7 +4981,9 @@ mod tests {
         let known = |path: &str, made_from: &MadeFrom, cx: &mut gpui_kit::VisualTestContext| {
             let hosts = ticket_hosts(cx);
             match hosts.find(path, made_from).unwrap() {
-                Found::Kept(kept) => hosts.not_to_start_in(&kept.repo, made_from).unwrap(),
+                Found::Kept(kept) => {
+                    hosts.not_to_start_in(&kept.repo, kept.remote.as_deref(), made_from).unwrap()
+                }
                 _ => panic!("the link says that it is the repository's"),
             }
         };
@@ -5229,13 +5230,12 @@ mod tests {
         tempest_core::placement::release_worktree(&paths, &made.path);
 
         // 2. The clone there is another local repository's.
+        let mut clone = made.kept.repo.clone();
+        assert_eq!(clone.path, blocked);
+        clone.local_repo = Some("/elsewhere/app".into());
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                let clone = json!({
-                    "machine": "box", "path": blocked, "name": "app",
-                    "localRepo": "/elsewhere/app", "origin": "git@example.test:team/app.git",
-                });
-                core.host_folders.add_repo(serde_json::from_value(clone).unwrap());
+                core.host_folders.add_repo(clone);
             })
         });
         assert!(refusal(&hosts(cx)).contains("belongs to another repository"));
@@ -5246,7 +5246,23 @@ mod tests {
         });
         assert!(hosts(cx).place(&linux).is_ok());
 
-        // 3. The name leads to another machine than the one that was asked
+        // 3. It would have to be sent what may be a token to clone the
+        //    repository, and nobody is there to ask. With a clone it is not.
+        let token = "a1b2c3d4e5f6a7b8c9d0";
+        let address = format!("https://example.test/{token}/team/app.git");
+        git(&scratch.repo, &["remote", "set-url", "origin", &address]);
+        let why = refusal(&hosts(cx));
+        assert!(why.contains("https://example.test/…/team/app.git, looks like"), "{why}");
+        assert!(!why.contains(token), "{why}");
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.repos[0].local_repo = Some(repo.path.clone());
+            });
+        });
+        assert!(hosts(cx).place(&linux).is_ok());
+        git(&scratch.repo, &["remote", "set-url", "origin", "git@example.test:team/app.git"]);
+
+        // 4. The name leads to another machine than the one that was asked
         //    what it runs: that one is asked, and runs what this Mac does.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.machines[0].id = "another".into());

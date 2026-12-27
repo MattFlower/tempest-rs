@@ -414,7 +414,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         let _ = host.purge_finished(&|id| referenced.contains(id));
     }
     let layout = layout::Layout::load(&load_paths);
-    let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let host_folders = tempest_core::hosts::HostFolders::load_to_keep(&load_paths);
     let cloud_worktrees = tempest_core::cloud_worktrees::CloudWorktrees::load(&load_paths);
     let moved_worktrees = tempest_core::move_to_host::MovedWorktreesStore::load(&load_paths);
     let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;

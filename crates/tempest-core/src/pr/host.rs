@@ -15,7 +15,7 @@
 use std::path::Path;
 
 use super::{Defaults, NewPr, Tools, parse_github_remote};
-use crate::host_worktrees::{HostRunner, NETWORK, QUICK, SLOW};
+use crate::host_worktrees::{HostRunner, NETWORK, QUICK, SLOW, shown_address};
 
 /// Run git in `folder` on the host and return what it printed, less
 /// the one newline git ends a record with. A failure carries what git
@@ -57,7 +57,7 @@ pub fn origin_slug(runner: &dyn HostRunner, folder: &str) -> Result<String, Stri
     }
     let remote = out.stdout.trim();
     parse_github_remote(remote)
-        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))
+        .ok_or_else(|| format!("Could not parse GitHub remote from '{}'", shown_address(remote)))
 }
 
 /// Refuse when `origin` pushes to another GitHub repository than the one

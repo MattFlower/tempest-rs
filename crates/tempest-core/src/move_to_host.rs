@@ -36,7 +36,7 @@ use crate::agents::claude_project_dir_name;
 use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
 use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW};
-use crate::hosts::{self, ListedHostWorktree};
+use crate::hosts::{self, HostListing, ListedHostWorktree};
 use crate::worktree::is_valid_worktree_name;
 use crate::worktree_include::WORKTREE_INCLUDE_FILE;
 
@@ -1200,7 +1200,7 @@ pub fn inspect_host(
     let home = canonical_host_home(runner)?;
     let listed = host_worktrees::list_worktrees(runner, host_repo)?;
     let existing_worktree = if let Some(branch) = local.branch.as_deref() {
-        if let Some(found) = listed.iter().find(|w| w.branch.as_deref() == Some(branch)) {
+        if let Some(found) = listed.worktrees.iter().find(|w| w.branch.as_deref() == Some(branch)) {
             let head_commit = host_rev_parse_commit(runner, &found.path, "HEAD^{commit}")?;
             let uncommitted_count = host_worktrees::uncommitted_count(runner, &found.path)?;
             Some(ExistingHostWorktree {
@@ -1225,7 +1225,7 @@ pub fn inspect_host(
             .to_owned();
         (name, existing.path.clone())
     } else {
-        pick_host_worktree_name(&home, host_repo, local_worktree_name, &listed)
+        pick_host_worktree_name(&home, host_repo, local_worktree_name, &listed.worktrees)
     };
 
     let python3_unavailable_reason = probe_host_python3(runner);
@@ -1857,7 +1857,7 @@ pub struct HostWorktreeSetup {
     /// path, branch, and commit SHA.
     pub host_common_dir_id: Option<String>,
     pub warnings: Vec<String>,
-    pub listed: Vec<ListedHostWorktree>,
+    pub listed: HostListing,
 }
 
 fn host_rev_parse_commit(
@@ -1998,7 +1998,7 @@ pub fn setup_host_worktree(
         .map_err(|e| make_err(format!("Could not list worktrees on host: {e}"), None, false))?;
 
     let (host_worktree_path, created_new, warnings) = if let Some(existing) =
-        listed_before.iter().find(|w| w.branch.as_deref() == Some(&push.branch))
+        listed_before.worktrees.iter().find(|w| w.branch.as_deref() == Some(&push.branch))
     {
         let dirty = host_worktrees::uncommitted_count(runner, &existing.path).map_err(|e| {
             make_err(format!("Could not check existing host worktree: {e}"), None, false)
@@ -2290,7 +2290,7 @@ pub fn verify_host_worktree_for_fallback(
     let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
         format!("Could not verify host worktrees for {host_repo} before hand-off fallback: {e}")
     })?;
-    if !listed.iter().any(|w| w.path == host_worktree_path) {
+    if !listed.worktrees.iter().any(|w| w.path == host_worktree_path) {
         return Err(format!(
             "Host worktree {host_worktree_path} is no longer a registered checkout of {host_repo}; refusing to start hand-off fallback."
         ));
@@ -2364,7 +2364,7 @@ pub fn abandon_host_worktree(
     created: &CreatedHostWorktree,
 ) -> Result<(), String> {
     let listed = host_worktrees::list_worktrees(runner, &created.host_repo)?;
-    let Some(entry) = listed.iter().find(|w| w.path == created.path) else {
+    let Some(entry) = listed.worktrees.iter().find(|w| w.path == created.path) else {
         return Err(format!(
             "{} is no longer a registered worktree of {}; refusing to delete it.",
             created.path, created.host_repo

@@ -209,7 +209,7 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let failed = start("tem-2", "echo no such luck; exit 5").prepare_error.unwrap();
     assert!(failed.contains("exit 5") && failed.contains("no such luck"), "{failed}");
     let listed = host_worktrees::list_worktrees(runner, &main).unwrap();
-    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert_eq!(listed.worktrees.len(), 3, "{listed:?}");
     let taken = host_worktrees::taken_names(runner, &main).unwrap();
     assert!(taken.branches.contains(&"me/tem-1".to_owned()), "{:?}", taken.branches);
     assert!(taken.worktrees.contains(&"tem-2".to_owned()), "{:?}", taken.worktrees);

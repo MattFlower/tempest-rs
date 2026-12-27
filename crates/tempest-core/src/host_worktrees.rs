@@ -10,12 +10,13 @@
 //! machine. The app's runner speaks to herdr-core; the tests' runs the
 //! program on this machine, against real repositories in a scratch home.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    ListedHostWorktree, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
+    HostListing, ListedHostWorktree, is_drive_path, is_full_path_there, join_remote_path,
+    whole_drive,
 };
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
@@ -345,12 +346,10 @@ pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
 }
 
 /// The working copies of the repository whose main checkout is `repo`.
-pub fn list_worktrees(
-    runner: &dyn HostRunner,
-    repo: &str,
-) -> Result<Vec<ListedHostWorktree>, String> {
-    git_ok(runner, repo, &["worktree", "list", "--porcelain"], QUICK)
-        .map(|text| parse_worktree_list(&text))
+pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing, String> {
+    let asked = Instant::now();
+    let text = git_ok(runner, repo, &["worktree", "list", "--porcelain"], QUICK)?;
+    Ok(HostListing { asked, answered: Instant::now(), worktrees: parse_worktree_list(&text) })
 }
 
 /// Batched script that prints `<index>\t<created_ms>\t<last_modified_ms>` for
@@ -1159,7 +1158,7 @@ pub fn remove_worktree(
         return Err("The repository's main checkout is not removed".to_owned());
     }
     let listed = list_worktrees(runner, repo)?;
-    if !listed.iter().any(|listed| listed.path == worktree) {
+    if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
     let mut args = vec!["worktree", "remove"];
@@ -1229,7 +1228,7 @@ pub struct StartedHostWorktree {
     pub cloned: Option<Cloned>,
     pub created: CreatedHostWorktree,
     /// The repository's working copies, the new one among them.
-    pub listed: Vec<ListedHostWorktree>,
+    pub listed: HostListing,
     /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
 }
@@ -1828,7 +1827,7 @@ mod tests {
 
         let listed = list_worktrees(&runner, &repo).unwrap();
         let names: Vec<(&str, Option<&str>)> =
-            listed.iter().map(|w| (w.path.as_str(), w.branch.as_deref())).collect();
+            listed.worktrees.iter().map(|w| (w.path.as_str(), w.branch.as_deref())).collect();
         assert_eq!(
             names,
             vec![
@@ -1931,7 +1930,7 @@ mod tests {
         assert_eq!(started.repo, repo);
         assert_eq!(started.prepare_error, None);
         assert!(Path::new(&started.created.path).join("ready.txt").exists());
-        assert_eq!(started.listed.len(), 2);
+        assert_eq!(started.listed.worktrees.len(), 2);
 
         // A failing script leaves the worktree and says what happened.
         let failed = start_worktree(
@@ -1987,7 +1986,7 @@ mod tests {
         assert_eq!(started.repo, format!("{real}/tempest/repos/app"));
         assert_eq!(started.created.path, format!("{real}/tempest/worktrees/repos-app/one"));
         assert_eq!(started.origin.as_deref(), Some("https://example.com/team/app.git"));
-        assert!(started.listed.iter().any(|listed| listed.path == started.created.path));
+        assert!(started.listed.worktrees.iter().any(|listed| listed.path == started.created.path));
         // Asked again, the clone is found rather than made.
         let again = start_worktree(
             &runner,

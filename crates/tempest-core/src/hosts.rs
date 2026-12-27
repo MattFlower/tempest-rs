@@ -7,8 +7,9 @@
 //! aliases of `~/.ssh/config` to offer, and the line that starts an agent
 //! there.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -991,6 +992,17 @@ pub struct ListedHostWorktree {
     pub branch: Option<String>,
 }
 
+/// A machine's git's answer to which working copies a repository has. It
+/// is used some time after it was given, when others may have been made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostListing {
+    /// Just before git was asked.
+    pub asked: Instant,
+    /// Once it had answered.
+    pub answered: Instant,
+    pub worktrees: Vec<ListedHostWorktree>,
+}
+
 /// Per-host preferences stored in `hosts.json` (never secrets or passwords).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -1054,6 +1066,10 @@ pub struct HostFolders {
     /// Per-machine choices, keyed by herdr-core's machine name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_settings: BTreeMap<String, HostSettings>,
+    /// When a machine's git last answered with each worktree, by worktree
+    /// path. Not saved: any answer is newer than what was read from disk.
+    #[serde(skip)]
+    pub seen: HashMap<String, Instant>,
 }
 
 fn file(paths: &Paths) -> PathBuf {
@@ -1400,30 +1416,52 @@ impl HostFolders {
     /// lists: new ones are added, ones no longer there are forgotten, and
     /// branches are brought up to date. Returns the worktree paths that
     /// were forgotten, and whether anything changed.
+    ///
+    /// One that git has answered with since this listing was asked for is
+    /// not forgotten: it may have been made meanwhile, also where another
+    /// was before. If it is gone after all, the next listing says so.
     pub fn sync_worktrees(
         &mut self,
         machine: &str,
         repo_path: &str,
-        listed: &[ListedHostWorktree],
+        listing: &HostListing,
     ) -> (Vec<String>, bool) {
         if self.repo_at(machine, repo_path).is_none() {
             return (Vec::new(), false);
         }
-        let mut changed = false;
         let mut gone = Vec::new();
+        let seen = &mut self.seen;
         self.folders.retain(|folder| {
             let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
-            let kept = !ours || listed.iter().any(|worktree| worktree.path == folder.path);
-            if !kept {
-                gone.push(folder.worktree_path());
-                changed = true;
+            if !ours || listing.worktrees.iter().any(|worktree| worktree.path == folder.path) {
+                return true;
             }
-            kept
+            let path = folder.worktree_path();
+            if seen.get(&path).is_some_and(|seen| *seen >= listing.asked) {
+                return true;
+            }
+            seen.remove(&path);
+            gone.push(path);
+            false
         });
-        for worktree in listed {
-            if host_path(machine, &worktree.path).is_none() {
+        let changed = self.add_listed(machine, repo_path, listing) || !gone.is_empty();
+        (gone, changed)
+    }
+
+    /// The half of [`Self::sync_worktrees`] that forgets nothing, for where
+    /// what is open in a worktree that is gone cannot be closed. Returns
+    /// whether anything changed.
+    pub fn add_listed(&mut self, machine: &str, repo_path: &str, listing: &HostListing) -> bool {
+        if self.repo_at(machine, repo_path).is_none() {
+            return false;
+        }
+        let mut changed = false;
+        for worktree in &listing.worktrees {
+            let Some(path) = host_path(machine, &worktree.path) else {
                 continue;
-            }
+            };
+            let seen = self.seen.entry(path).or_insert(listing.answered);
+            *seen = listing.answered.max(*seen);
             let at = self
                 .folders
                 .iter()
@@ -1456,7 +1494,7 @@ impl HostFolders {
                 }
             }
         }
-        (gone, changed)
+        changed
     }
 
     /// Stop keeping a repository; its working copies leave with it.
@@ -1471,7 +1509,14 @@ impl HostFolders {
             }
             !ours
         });
+        self.forget_seen();
         gone
+    }
+
+    /// Forget when worktrees that are no longer kept were seen.
+    fn forget_seen(&mut self) {
+        let kept: HashSet<String> = self.folders.iter().map(HostFolder::worktree_path).collect();
+        self.seen.retain(|path, _| kept.contains(path));
     }
 
     /// Forget the link to a repository here, when that repository is
@@ -1489,6 +1534,7 @@ impl HostFolders {
 
     pub fn remove(&mut self, worktree_path: &str) {
         self.folders.retain(|folder| folder.worktree_path() != worktree_path);
+        self.forget_seen();
     }
 
     /// Forget a machine's folders and per-host settings when the machine itself
@@ -1498,6 +1544,7 @@ impl HostFolders {
         self.folders.retain(|folder| folder.machine != machine);
         self.repos.retain(|repo| repo.machine != machine);
         self.host_settings.remove(machine);
+        self.forget_seen();
     }
 
     pub fn of<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a HostFolder> {
@@ -3451,6 +3498,72 @@ mod tests {
         }
     }
 
+    /// A listing asked for and answered at these seconds after `start`.
+    fn listing(
+        start: Instant,
+        seconds: std::ops::Range<u64>,
+        paths: &[(&str, Option<&str>)],
+    ) -> HostListing {
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let worktrees = paths.iter().map(|(path, branch)| ListedHostWorktree {
+            path: (*path).to_owned(),
+            branch: branch.map(str::to_owned),
+        });
+        HostListing {
+            asked: at(seconds.start),
+            answered: at(seconds.end),
+            worktrees: worktrees.collect(),
+        }
+    }
+
+    #[test]
+    fn a_listing_forgets_only_what_was_not_seen_since_it_was_asked_for() {
+        let start = Instant::now();
+        let listing = |seconds, paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(|path| (*path, None)).collect();
+            super::tests::listing(start, seconds, &paths)
+        };
+        let mut kept = HostFolders::default();
+        let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
+        kept.add_repo(serde_json::from_value(repo).unwrap());
+        kept.sync_worktrees("box", "/r", &listing(0..1, &["/r", "/old", "/task"]));
+
+        // Asked for before `/new` was made, and before `/task` was made again
+        // where the one that is known was; used after both.
+        let stale = listing(2..3, &["/r"]);
+        assert!(kept.add_listed("box", "/r", &listing(4..5, &["/r", "/task", "/new"])));
+        let (gone, changed) = kept.sync_worktrees("box", "/r", &stale);
+        assert_eq!((gone, changed), (vec!["ssh://box/old".to_owned()], true));
+        assert!(kept.find("ssh://box/task").is_some() && kept.find("ssh://box/new").is_some());
+
+        // Two were asked for at once: which git answered first is not known.
+        kept.sync_worktrees("box", "/r", &listing(6..9, &["/r", "/task", "/new"]));
+        let (gone, _) = kept.sync_worktrees("box", "/r", &listing(7..8, &["/r", "/new"]));
+        assert!(gone.is_empty());
+        // The next one settles it. An older answer used late does not put
+        // off when a worktree was last seen.
+        kept.add_listed("box", "/r", &listing(4..5, &["/r", "/task", "/new"]));
+        let (gone, _) = kept.sync_worktrees("box", "/r", &listing(10..11, &["/r"]));
+        assert_eq!(gone, ["ssh://box/task", "ssh://box/new"]);
+
+        // What was read from disk was there before anything was asked.
+        kept.sync_worktrees("box", "/r", &listing(12..13, &["/r", "/task"]));
+        let json = serde_json::to_string(&kept).unwrap();
+        let mut read: HostFolders = serde_json::from_str(&json).unwrap();
+        let (gone, _) = read.sync_worktrees("box", "/r", &listing(0..1, &["/r"]));
+        assert_eq!(gone, ["ssh://box/task"]);
+
+        // When a worktree was seen is forgotten with it, however it leaves.
+        assert_eq!(kept.seen.len(), 2);
+        let mut without_task = kept.clone();
+        without_task.remove("ssh://box/task");
+        assert_eq!(without_task.seen.keys().collect::<Vec<_>>(), ["ssh://box/r"]);
+        let mut without_repo = kept.clone();
+        without_repo.remove_repo("box", "/r");
+        kept.remove_machine("box");
+        assert!(without_repo.seen.is_empty() && kept.seen.is_empty());
+    }
+
     #[test]
     fn a_repository_on_a_host_keeps_its_worktrees_as_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -3468,14 +3581,12 @@ mod tests {
             managed: false,
         };
         assert!(kept.add_repo(repo.clone()).is_some());
-        let listed = |paths: &[(&str, Option<&str>)]| -> Vec<ListedHostWorktree> {
-            paths
-                .iter()
-                .map(|(path, branch)| ListedHostWorktree {
-                    path: (*path).to_owned(),
-                    branch: branch.map(str::to_owned),
-                })
-                .collect()
+        // Each listing is asked for after the one before was answered.
+        let start = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let listed = |paths: &[(&str, Option<&str>)]| {
+            asked.set(asked.get() + 2);
+            listing(start, asked.get()..asked.get() + 1, paths)
         };
         let (gone, changed) = kept.sync_worktrees(
             "box",
@@ -3510,7 +3621,7 @@ mod tests {
 
         // Read back as written; adding the same repository again keeps its link.
         kept.save(&paths).unwrap();
-        assert_eq!(HostFolders::load(&paths), kept);
+        assert_eq!(HostFolders::load(&paths), HostFolders { seen: HashMap::new(), ..kept.clone() });
         kept.add_repo(HostRepo { local_repo: None, origin: None, managed: true, ..repo.clone() });
         let again = kept.repo_at("box", "/srv/app").unwrap();
         assert_eq!(again.local_repo.as_deref(), Some("/Users/me/code/app"));

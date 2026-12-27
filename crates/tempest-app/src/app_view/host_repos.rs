@@ -11,7 +11,6 @@
 //! by choice, or because this Mac is busy (`tempest_core::placement`) and
 //! a host that takes work has room.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -23,7 +22,7 @@ use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_core::host_worktrees::{
     self, Cloned, HostRunner, RunOutput, StartHostWorktree, StartedHostWorktree,
 };
-use tempest_core::hosts::{self, HostFolders, HostRepo, ListedHostWorktree};
+use tempest_core::hosts::{self, HostListing, HostRepo};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
 use tempest_core::worktree::SourceRepo;
@@ -64,26 +63,6 @@ impl HostRunner for HcRunner {
             stdout_lossy,
         })
     }
-}
-
-/// The working copies a host's git listed, with those of the repository
-/// `keep` accepts that are not among them.
-pub(super) fn listed_and(
-    folders: &HostFolders,
-    machine: &str,
-    repo: &str,
-    listed: &[ListedHostWorktree],
-    keep: &dyn Fn(&str) -> bool,
-) -> Vec<ListedHostWorktree> {
-    let missing = folders
-        .of(machine)
-        .filter(|folder| folder.repo.as_deref() == Some(repo) && keep(&folder.path))
-        .filter(|folder| !listed.iter().any(|worktree| worktree.path == folder.path))
-        .map(|folder| ListedHostWorktree {
-            path: folder.path.clone(),
-            branch: folder.branch.clone(),
-        });
-    listed.iter().cloned().chain(missing).collect()
 }
 
 /// Where the New Worktree dialog is to make the worktree.
@@ -686,7 +665,7 @@ impl AppView {
         &mut self,
         machine: &str,
         repo: &str,
-        listed: &[ListedHostWorktree],
+        listed: &HostListing,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -735,9 +714,6 @@ impl AppView {
         if repos.is_empty() && plain.is_empty() {
             return;
         }
-        // What is made while the host is asked may not be in its answer.
-        let before: HashSet<String> =
-            core.host_folders.of(machine).map(|folder| folder.path.clone()).collect();
         let manager = core.manager.clone();
         let machine = machine.to_owned();
         cx.spawn_in(window, async move |this, cx| {
@@ -746,7 +722,7 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let runner = HcRunner { host, machine: asked };
-                    let listed: Vec<(String, Vec<ListedHostWorktree>)> = repos
+                    let listed: Vec<(String, HostListing)> = repos
                         .into_iter()
                         .filter_map(|repo| {
                             let listed = host_worktrees::list_worktrees(&runner, &repo).ok()?;
@@ -799,9 +775,6 @@ impl AppView {
                     changed = true;
                 }
                 for (repo, listed) in listed {
-                    let folders = &this.core.read(cx).host_folders;
-                    let made_since = |path: &str| !before.contains(path);
-                    let listed = listed_and(folders, &machine, &repo, &listed, &made_since);
                     changed |= this.apply_listed_worktrees(&machine, &repo, &listed, window, cx);
                 }
                 if changed {
@@ -1181,21 +1154,6 @@ mod tests {
     use tempest_core::placement::{Candidate, PlacementConfig};
 
     #[test]
-    fn what_is_made_while_a_host_is_asked_is_not_taken_for_gone() {
-        let worktree = |path: &str| ListedHostWorktree { path: path.into(), branch: None };
-        let mut folders = HostFolders::default();
-        let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
-        folders.add_repo(serde_json::from_value(repo).unwrap());
-        folders.sync_worktrees("box", "/r", &["/r", "/old", "/new"].map(worktree));
-        // The host answered before `/new` was made, and `/old` is gone.
-        let made_since = |path: &str| path == "/new";
-        let listed = listed_and(&folders, "box", "/r", &[worktree("/r")], &made_since);
-        let (gone, _) = folders.sync_worktrees("box", "/r", &listed);
-        assert_eq!(gone, ["ssh://box/old"]);
-        assert!(folders.find("ssh://box/new").is_some());
-    }
-
-    #[test]
     fn a_refused_key_points_at_forwarding_the_agent() {
         let refused = "Cloning git@github.com:me/app.git failed:\ngit@github.com: Permission denied (publickey).";
         assert_eq!(agent_hint("Cloning x failed:\nnot found", "box", false, false, None), None);
@@ -1257,6 +1215,75 @@ mod tests {
         assert_eq!(place_hint(&state, &there, true), "It is made on this Mac.");
         state.place = Place::Host("box".into());
         assert!(place_hint(&state, &here, true).starts_with("It is made on box"));
+    }
+
+    /// A worktree is deleted on its host and made again at the same path,
+    /// while an answer from between the two is still to be used.
+    #[gpui_kit::test]
+    fn a_worktree_made_again_outlives_an_answer_without_it(cx: &mut gpui_kit::TestAppContext) {
+        use tempest_core::host_worktrees::CreatedHostWorktree;
+        use tempest_core::hosts::ListedHostWorktree;
+
+        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let start = std::time::Instant::now();
+        let listing = |second: u64, paths: &[&str]| HostListing {
+            asked: start + Duration::from_secs(second),
+            answered: start + Duration::from_secs(second + 1),
+            worktrees: paths
+                .iter()
+                .map(|path| ListedHostWorktree { path: (*path).to_owned(), branch: None })
+                .collect(),
+        };
+        let task = "ssh://box/w/task";
+        let is_open = |app: &AppView, cx: &App| {
+            let core = app.core.read(cx);
+            core.host_folders.find(task).is_some() && core.trees.contains_key(task)
+        };
+        view.update_in(cx, |app, window, cx| {
+            let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
+            app.core.update(cx, |core, _| {
+                core.host_folders.add_repo(serde_json::from_value(repo).unwrap());
+            });
+            app.apply_listed_worktrees("box", "/r", &listing(0, &["/r", "/w/task"]), window, cx);
+
+            let without_it = listing(2, &["/r"]);
+            let request = HostWorktreeRequest {
+                machine: "box".into(),
+                repo: Some("/r".into()),
+                local_repo: None,
+                name: "task".into(),
+                branch: None,
+                use_existing_branch: false,
+                because: None,
+                reservation: None,
+            };
+            let made_again = StartedHostWorktree {
+                repo: "/r".into(),
+                origin: None,
+                cloned: None,
+                created: CreatedHostWorktree {
+                    path: "/w/task".into(),
+                    branch: "task".into(),
+                    base: None,
+                    warnings: Vec::new(),
+                },
+                listed: listing(4, &["/r", "/w/task"]),
+                prepare_error: None,
+            };
+            app.host_worktree_started(&request, made_again, window, cx);
+            assert_eq!(app.selected.as_deref(), Some(task));
+            assert!(is_open(app, cx));
+
+            app.apply_listed_worktrees("box", "/r", &without_it, window, cx);
+            assert_eq!(app.selected.as_deref(), Some(task));
+            assert!(is_open(app, cx), "it is still in the sidebar, with its panes");
+
+            // Once it is gone, the next answer closes it.
+            app.apply_listed_worktrees("box", "/r", &listing(6, &["/r"]), window, cx);
+            assert_ne!(app.selected.as_deref(), Some(task));
+            let core = app.core.read(cx);
+            assert!(core.host_folders.find(task).is_none() && !core.trees.contains_key(task));
+        });
     }
 
     /// A new worktree of a local repository is made on a host: by choice

@@ -820,14 +820,7 @@ impl AppCore {
     pub(super) fn keep_on_host(&mut self, path: &str, kept: &KeptOnHost, cx: &mut Context<Self>) {
         let KeptOnHost { repo, listed } = kept;
         self.host_folders.add_repo(repo.clone());
-        let all = super::host_repos::listed_and(
-            &self.host_folders,
-            &repo.machine,
-            &repo.path,
-            listed,
-            &|_| true,
-        );
-        self.host_folders.sync_worktrees(&repo.machine, &repo.path, &all);
+        self.host_folders.add_listed(&repo.machine, &repo.path, listed);
         // The same path can still be listed as another repository's.
         let found = self.host_folders.find(path);
         let listed = found.is_some_and(|folder| folder.repo.as_deref() == Some(&repo.path));

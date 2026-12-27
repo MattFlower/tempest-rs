@@ -4502,7 +4502,7 @@ mod tests {
         //    path still is as another repository's.
         for anothers in [false, true] {
             let mut kept = again.kept.clone();
-            kept.listed.retain(|listed| !again.path.ends_with(&listed.path));
+            kept.listed.worktrees.retain(|listed| !again.path.ends_with(&listed.path));
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
                     let mut folder = core.host_folders.find(&again.path).unwrap().clone();

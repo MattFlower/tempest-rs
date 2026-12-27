@@ -830,9 +830,10 @@ impl AppCore {
             agent_carry: agent_carry_tag,
         };
 
-        // Reconcile listed worktrees against the EXISTING linked host repo without re-adding
-        // a removed link, and persist both `host_folders` and `moved_worktrees`.
-        let (_gone, changed) = self.host_folders.sync_worktrees(
+        // Add the listed worktrees to the EXISTING linked host repo without re-adding a removed
+        // link, and persist both `host_folders` and `moved_worktrees`. Ones that are gone are
+        // left to `sync_host_repos`, which also closes what is open in them.
+        let changed = self.host_folders.add_listed(
             &outcome.binding.machine,
             &outcome.binding.host_repo,
             &outcome.setup.listed,

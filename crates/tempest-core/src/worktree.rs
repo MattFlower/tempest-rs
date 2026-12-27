@@ -588,6 +588,14 @@ pub struct WorktreeManager {
     remote_repos_cache: HashMap<String, Vec<String>>,
 }
 
+/// The address git printed as the value of a remote's `url`. None for one of
+/// several lines: its first alone would be another remote's.
+pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
+    let mut lines = printed.lines();
+    let url = lines.next().filter(|_| lines.next().is_none())?.trim();
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
 /// Whether a worktree may be called this: one plain directory name.
 /// The same rule as tempest2's dialog.
 pub fn is_valid_worktree_name(name: &str) -> bool {
@@ -1863,9 +1871,10 @@ impl WorktreeManager {
         // As configured, not as `insteadOf` rewrites it.
         let key = format!("remote.{remote}.url");
         let url = git.output(&["config", "--get", &key], Path::new(repo_path)).ok()?;
-        (url.code == 0)
-            .then(|| url.stdout.lines().next().unwrap_or_default().trim().to_owned())
-            .filter(|url| !url.is_empty())
+        if url.code != 0 {
+            return None;
+        }
+        printed_remote_url(&url.stdout)
     }
 
     /// [`Self::origin_url`] for every Git repository, by its path.

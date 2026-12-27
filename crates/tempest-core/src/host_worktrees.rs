@@ -15,7 +15,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{ListedHostWorktree, join_remote_path};
-use crate::worktree::{is_valid_worktree_name, repo_slug};
+use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -137,19 +137,17 @@ pub fn without_sign_in(url: &str) -> String {
     }
 }
 
-/// What git said, without the sign-ins of the addresses in it. Where the host
-/// ends is where git takes it to.
+/// What git said, with `…` for all that comes before the last `@` of an
+/// address in it. That can be more than a sign-in, but a password someone
+/// typed in unescaped can have anything in it.
 fn without_sign_ins(said: &str) -> String {
-    let mut parts = said.split("://");
-    let mut shown = parts.next().unwrap_or_default().to_owned();
-    for rest in parts {
-        let ends = |c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace();
-        let end = rest.find(ends).unwrap_or(rest.len());
-        let (authority, after) = rest.split_at(end);
-        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-        shown.extend(["://", host, after]);
-    }
-    shown
+    let shown = |word: &str| match (word.find("://"), word.rfind('@')) {
+        (Some(scheme), Some(at)) if scheme < at => {
+            format!("{}://…{}", &word[..scheme], &word[at..])
+        }
+        _ => word.to_owned(),
+    };
+    said.split_inclusive(char::is_whitespace).map(shown).collect()
 }
 
 /// Tells a remote's exact address from any other, port and all, without
@@ -210,7 +208,7 @@ pub struct RepoProbe {
     /// its worktrees.
     pub toplevel: String,
     /// The address of `origin`, or of the only remote. None as well for one
-    /// that is not text: it could not be told from others.
+    /// that is not a line of text: it could not be told from others.
     pub origin: Option<String>,
 }
 
@@ -265,9 +263,7 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
             if url.truncated {
                 return Err("git config said too much".to_owned());
             }
-            let is_text = !url.stdout_lossy;
-            let url = url.stdout.lines().next().map(str::to_owned);
-            url.filter(|url| is_text && !url.is_empty())
+            printed_remote_url(&url.stdout).filter(|_| !url.stdout_lossy)
         }
         None => None,
     };
@@ -1604,16 +1600,27 @@ mod tests {
         let include = format!("[include]\n\tpath = {home}/https://build:s3cret@forge.test/team\n");
         std::fs::write(&config, format!("{good}{include}")).unwrap();
         let error = probe_repo(&runner, &worktree).unwrap_err();
-        assert!(error.contains("https://forge.test/team") && !error.contains("s3cret"), "{error}");
+        assert!(error.contains("https://…@forge.test/team"), "{error}");
+        assert!(!error.contains("s3cret") && !error.contains("build"), "{error}");
 
-        assert_eq!(
-            without_sign_ins(
-                "https://me:s3cret@a.test/x, ssh://git@b.test and http://c.test?by=d@e"
+        for (said, shown) in [
+            (
+                "'https://me:s3cret@a.test/x':\n no, git@b.test",
+                "'https://…@a.test/x':\n no, git@b.test",
             ),
-            "https://a.test/x, ssh://b.test and http://c.test?by=d@e"
-        );
+            ("https://me:s3?cr#et@a.test/x", "https://…@a.test/x"),
+            ("https://me:s3/cr://et@a.test/x", "https://…@a.test/x"),
+            ("me@here: https://a.test/x", "me@here: https://a.test/x"),
+        ] {
+            assert_eq!(without_sign_ins(said), shown);
+        }
 
-        // Nor is an address that is not text taken for one that reads alike.
+        // Nor is an address that is not a line of text taken for one that
+        // reads alike.
+        let lines = "[remote \"origin\"]\n\turl = \"https://forge.test/app.git\\narchive\"\n";
+        std::fs::write(&config, format!("[core]\n\trepositoryformatversion = 0\n{lines}")).unwrap();
+        assert_eq!(probe_repo(&runner, &worktree).unwrap().unwrap().origin, None);
+        assert!(ensure_clone(&runner, "https://forge.test/app.git", &repo).is_err());
         let path = b"[remote \"origin\"]\n\turl = /srv/app-\xfe.git\n";
         let core = "[core]\n\trepositoryformatversion = 0\n";
         std::fs::write(&config, [core.as_bytes(), path].concat()).unwrap();

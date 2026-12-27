@@ -146,13 +146,17 @@ impl CloneRequest {
 // --- Cloning ---
 
 /// What the folder of a clone of `address` is called. A folder's name is seen
-/// and kept, so a web address gives it nothing that can be a secret: not its
-/// user and password, nor what follows a `?` or `#`.
+/// and kept, so a URL gives it nothing that can be a secret: not its user and
+/// password, nor what follows a `?` or `#`. That goes for any scheme, since
+/// git can be told of new ones (`insteadOf`) and takes `https::https://…`.
+/// Only a place on this Mac is all name, whatever is in it.
 fn folder_name(address: &str) -> String {
-    let web = address.trim().split_once("://").filter(|(scheme, _)| {
-        ["http", "https"].iter().any(|known| scheme.eq_ignore_ascii_case(known))
+    let url = address.trim().split_once("://").filter(|(scheme, _)| {
+        let on_disk = scheme.starts_with(['/', '.', '~'])
+            || scheme.rsplit(':').next().is_some_and(|last| last.eq_ignore_ascii_case("file"));
+        !on_disk
     });
-    let Some((_, rest)) = web else {
+    let Some((_, rest)) = url else {
         return repo_name_from_url(address);
     };
     let place = rest.split(['?', '#']).next().unwrap_or_default();
@@ -713,7 +717,10 @@ mod tests {
             ("HTTPS://alice:hunter2@example.org/me/app.git/", "app"),
             ("https://alice:hunter2@example.org/?ref=refs/heads/main", "example.org"),
             ("https://alice:hunter2@example.org", "example.org"),
+            ("work://team/app.git?token=s3cret", "app"),
+            ("https::https://alice:hunter2@example.org/app.git?token=s3cret", "app"),
             // A path is all name, whatever is in it.
+            ("./cache://repos/app#v2.git", "app#v2"),
             ("/src/c#", "c#"),
             ("/tmp/cache://repos/app#v2.git", "app#v2"),
             ("file:///src/app#v2.git", "app#v2"),

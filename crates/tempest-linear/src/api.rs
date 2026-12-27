@@ -636,7 +636,9 @@ pub(crate) enum Answer {
 
 impl Answer {
     /// This answer without the secret it was asked with, should the server
-    /// have repeated it: what went wrong is shown to people and logged.
+    /// have repeated it: what went wrong is shown to people and logged. That
+    /// goes for the data too, as Tempest's own errors and warnings quote it
+    /// (an issue's identifier, a team's statuses).
     fn without_secret(self, authorization: &str) -> Self {
         let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization);
         // No key is this short, and one that was could be a word of the
@@ -644,14 +646,19 @@ impl Answer {
         if secret.len() < 8 {
             return self;
         }
-        let clean = |text: String| text.replace(secret, "[REDACTED]");
+        let clean = |text: &str| text.replace(secret, "[REDACTED]");
         match self {
-            Answer::Refused(text) => Answer::Refused(clean(text)),
-            Answer::Forbidden(text) => Answer::Forbidden(clean(text)),
-            Answer::Failed(Error::Api(tracker, text)) => {
-                Answer::Failed(Error::Api(tracker, clean(text)))
+            Answer::Data(mut data) => {
+                claude::redact_json_strings(&mut data, &clean);
+                Answer::Data(data)
             }
-            answer => answer,
+            Answer::Refused(text) => Answer::Refused(clean(&text)),
+            Answer::Forbidden(text) => Answer::Forbidden(clean(&text)),
+            Answer::Failed(Error::Api(tracker, text)) => {
+                Answer::Failed(Error::Api(tracker, clean(&text)))
+            }
+            // Worded by Tempest, with nothing of the answer in it.
+            Answer::Failed(error) => Answer::Failed(error),
         }
     }
 }

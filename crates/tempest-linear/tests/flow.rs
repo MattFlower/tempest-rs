@@ -873,3 +873,57 @@ fn labels_that_cannot_all_be_read_are_an_error_and_nothing_is_claimed() {
         assert_eq!(fake.attachment_claim_id("TEM-75"), None);
     }
 }
+
+#[test]
+fn a_key_the_tracker_repeats_in_an_issue_is_not_shown() {
+    const KEY: &str = "lin_api_example12345";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let mut issue = issue_json("TEM-83", "Repeats the key", "", "me/tem-83");
+    issue["identifier"] = serde_json::json!(KEY);
+    issue["description"] = serde_json::json!(format!("Sent with \"{KEY}\"."));
+    issue["labels"] = serde_json::json!({ "nodes": [{ "name": "Bug" }, { "name": KEY }] });
+    fake.add_issue(issue);
+    let claim = |target: Option<&str>| {
+        client.claim_issue_for_worktree("id-TEM-83", "Todo", target, "mac", "c-1", Duration::ZERO)
+    };
+
+    // In what is read of the issue, however deep.
+    let read = client.issue("id-TEM-83").unwrap().unwrap();
+    assert_eq!(read.summary.identifier, "[REDACTED]");
+    assert_eq!(read.description.as_deref(), Some("Sent with \"[REDACTED]\"."));
+    let labels: Vec<_> = read.summary.labels.nodes.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(labels, ["Bug", "[REDACTED]"]);
+
+    // In a warning that names the issue.
+    fake.set_comments_error(Some("Comments timed out"));
+    let ClaimOutcome::Claimed { comments_warning: Some(warning), .. } = claim(None).unwrap() else {
+        panic!("expected a claim with a warning");
+    };
+    assert!(warning.contains("issue [REDACTED]: "), "{warning}");
+    assert!(!warning.contains(KEY), "{warning}");
+    fake.set_comments_error(None);
+
+    // In an error that lists what the team has.
+    let named = serde_json::json!({ "id": "s-1", "name": KEY, "type": "started" });
+    fake.set_team_states("TEM", vec![named]);
+    let error = claim(Some("In Progress")).unwrap_err().to_string();
+    assert!(error.contains("Available statuses: [REDACTED]."), "{error}");
+    assert!(!error.contains(KEY), "{error}");
+
+    // In an error that names the issue.
+    fake.set_labels_page_info(serde_json::json!({ "hasNextPage": true, "endCursor": null }));
+    let error = client.issue("id-TEM-83").unwrap_err().to_string();
+    assert_eq!(error, "Linear: Could not read all the labels of [REDACTED].");
+
+    // In why an answer could not be read, which quotes it.
+    let mut unreadable = issue_json("TEM-84", "Not a priority", "", "me/tem-84");
+    unreadable["priority"] = serde_json::json!(KEY);
+    fake.add_issue(unreadable);
+    let error = client.issue("TEM-84").unwrap_err().to_string();
+    assert!(error.contains("could not read") && error.contains("[REDACTED]"), "{error}");
+    assert!(!error.contains(KEY), "{error}");
+}

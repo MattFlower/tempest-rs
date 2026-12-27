@@ -998,7 +998,11 @@ impl AppCore {
 
         let needs_pending_check = self.may_have_pending_launches(&repo.path);
 
-        if let Err(err) = linear_cfg.validate() {
+        // Switched off, no ticket is moved, and what is only left to start does
+        // not go by these settings.
+        if !self.auto_pickup_disabled()
+            && let Err(err) = linear_cfg.validate()
+        {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             let changed = status.last_error.as_deref() != Some(err.as_str());
             status.last_error = Some(err.clone());
@@ -3143,6 +3147,27 @@ mod tests {
             })
         });
         assert_eq!(fake.issue_state("TEM-2").as_deref(), Some("Todo"));
+
+        // Settings no ticket could be picked up with are not complained about.
+        core.update(cx, |core, cx| {
+            let settings = core.repo_settings.get_mut(&repo.path).unwrap();
+            settings.linear.as_mut().unwrap().in_progress_status = Some("todo".into());
+            assert!(settings.linear.as_ref().unwrap().validate().is_err());
+            core.notice.clear();
+            core.linear_auto.recovered_on_startup.clear();
+            core.linear_auto.last_poll.clear();
+            core.poll_linear_auto(cx);
+        });
+        eventually(cx, "the repository was looked at", |cx| {
+            core.read_with(cx, |core, _| {
+                core.linear_auto.in_flight_repos.is_empty()
+                    && core.linear_auto.recovered_on_startup.contains(&repo.path)
+            })
+        });
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.notice.clone_text(), None);
+            assert_eq!(core.linear_auto.status[&repo.path].last_error, None);
+        });
 
         // With nothing left over, the repository is not looked at any more.
         core.update(cx, |core, cx| {

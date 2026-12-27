@@ -1,7 +1,8 @@
 ### Fixed
 
-- **A line break in a repository's name or a ticket's ID no longer splits a
-  pickup notice.** It is shown as a space in "Picked up …", "Resumed agent for …"
-  and the notice that a pickup failed, and in the sidebar. So are the less common
-  line breaks that text pasted from a web page or a document can bring into a
-  ticket's title: some of them ran two words together.
+- **A line break in a name no longer splits a pickup notice.** One in a ticket's
+  ID, or in the name of a repository, an SSH host, a folder there or a status, is
+  shown as a space in the notices about automatic pickup, and one in an ID in the
+  sidebar too. So are the less common line breaks that text pasted from a web page
+  or a document can bring into a ticket's title: some of them ran two words
+  together.

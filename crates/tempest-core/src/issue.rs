@@ -538,7 +538,9 @@ pub fn one_line(text: &str) -> String {
     // Unicode's other line breaks. Some are control characters, which would be
     // dropped with nothing left between the words.
     const BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
-    sanitize_issue_text(&text.replace(BREAKS, "\n")).trim().replace('\n', " ")
+    // ESC E is one too. It is kept, as it also ends an escape sequence left open.
+    let text = text.replace(BREAKS, "\n").replace("\x1bE", "\n\x1bE");
+    sanitize_issue_text(&text).trim().replace('\n', " ")
 }
 
 /// Prefix every line with `> ` so untrusted text stays cleanly inside a
@@ -1545,6 +1547,8 @@ mod tests {
             ("\x1b[31mFix\x1b[0m\nlogin", "Fix login"),
             ("Fix\u{2028}login\u{2029}again", "Fix login again"),
             ("Fix\u{85}login\u{b}once\u{c}again", "Fix login once again"),
+            ("Fix\x1bElogin", "Fix login"),
+            ("Fix \x1b]8;;https://example.test\x1bElogin", "Fix Elogin"),
             ("\x1b[31m\n", ""),
         ] {
             assert_eq!(one_line(text), line, "{text:?}");

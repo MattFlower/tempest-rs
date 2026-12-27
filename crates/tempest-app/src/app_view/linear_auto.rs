@@ -1671,7 +1671,8 @@ impl AppCore {
                                         append_rollback_errors(
                                             tracker,
                                             format!(
-                                                "This repository began work on another {id_upper} before worktree creation"
+                                                "This repository began work on another {} before worktree creation",
+                                                one_line(&id_upper)
                                             ),
                                             rb_errs,
                                         ),
@@ -1948,7 +1949,7 @@ impl AppCore {
                     let mut whereabouts = repo_name.clone();
                     if let Some(kept) = &item.on_host {
                         this.keep_on_host(&item.worktree_path, kept, cx);
-                        whereabouts.push_str(&format!(" on {}", kept.repo.machine));
+                        whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
                     this.issue_links.insert(item.worktree_path.clone(), item.detail.to_linked());
                     this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
@@ -4121,21 +4122,40 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_failed_tickets_id_is_shown_on_one_line_and_kept_as_it_is(cx: &mut TestAppContext) {
+    fn names_from_a_tracker_are_shown_on_one_line_and_kept_as_they_are(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let (fake, repo) = connect(&view, cx);
         add_issue(&fake, "OPS-1\nagain", "Fix it", &[]);
         let todo = json!({ "id": "todo", "name": "Todo", "type": "unstarted", "position": 0.0 });
-        fake.set_team_states("OPS", vec![todo]);
+        let started =
+            |name| json!({ "id": "on", "name": name, "type": "started", "position": 1.0 });
+        fake.set_team_states("OPS", vec![todo.clone(), started("In\nReview")]);
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         let error = error.expect("the team has no In Progress status");
-        assert!(error.starts_with("OPS-1 AGAIN: "), "{error}");
+        assert_eq!(
+            error,
+            "OPS-1 AGAIN: Linear team OPS has no status named \"In Progress\". Available statuses: \
+             Todo, In Review."
+        );
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
             let told = format!("Linear auto-pickup for {}: {error}", repo.name);
             assert_eq!(core.notice.as_deref(), Some(told.as_str()));
             let failed = (repo.path.clone(), "OPS-1\nAGAIN".to_owned());
             assert!(core.linear_auto.cooldowns.contains_key(&failed));
+        });
+
+        // The warning beside one that is picked up says the ID again.
+        fake.set_team_states("OPS", vec![todo, started("In Progress")]);
+        fake.set_comments_error(Some("timed out"));
+        poll(&view, &repo, 1, cx);
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default().to_owned();
+            let lines: Vec<&str> = told.lines().collect();
+            let [picked, warning] = lines[..] else { panic!("{told}") };
+            assert!(picked.starts_with("Picked up Linear issue OPS-1 again (Task) in "), "{told}");
+            let could_not = "Could not fetch comments for Linear issue OPS-1 again: ";
+            assert!(warning.starts_with(could_not), "{told}");
         });
     }
 
@@ -4323,7 +4343,7 @@ mod tests {
         let gone = format!("{}-gone", again.path);
         // Another project is where a third was, from another service of the
         // same server.
-        let other = format!("{}-other", again.path);
+        let other = format!("{}-other\nplace", again.path);
         let other_folder = folder_of(&other);
         std::fs::create_dir_all(&other_folder).unwrap();
         git(Path::new(&other_folder), &["init", "-q"]);
@@ -4339,8 +4359,9 @@ mod tests {
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         // The user hears of the one that is given up.
         let told = format!(
-            "TEM-3: Its agent was not started: {other_folder} on box is no longer a worktree of \
-             this repository."
+            "TEM-3: Its agent was not started: {} on box is no longer a worktree of this \
+             repository.",
+            other_folder.replace('\n', " ")
         );
         assert_eq!(error, Some(told));
         eventually(cx, "nothing is left to start or list", |_| !file.exists());
@@ -4365,7 +4386,12 @@ mod tests {
                 && error.contains("bad config"),
             "{error}"
         );
-        assert!(std::fs::read_to_string(&file).unwrap().contains(&other));
+        let is_kept = |path: &str| {
+            let left: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            left.get(path).is_some()
+        };
+        assert!(is_kept(&other));
         //    So is one in a folder that may not be looked into, or that
         //    links into one.
         use std::os::unix::fs::PermissionsExt;
@@ -4383,7 +4409,7 @@ mod tests {
             mode(0o700);
             let error = error.expect("it is not started");
             assert!(error.contains("box could not say whether"), "{within}: {error}");
-            assert!(std::fs::read_to_string(&file).unwrap().contains(&within));
+            assert!(is_kept(&within));
         }
 
         // 4. Tempest ended after the agent was started and before its

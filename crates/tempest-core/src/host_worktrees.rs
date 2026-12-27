@@ -1898,12 +1898,14 @@ mod tests {
         ensure_clone(&runner, &remote, &repo).unwrap();
         // Another repository's, called the same but for the space.
         let others = worktree_dest(&home, &clone_dest(&home, "app"), "task");
-        sh(&runner, &home, &format!("mkdir -p {}", others.trim_end_matches("/task")));
+        let beside = Path::new(&others).parent().unwrap();
+        std::fs::create_dir_all(beside).unwrap();
         let new =
             NewHostWorktree { repo: &repo, name: "task", branch: None, use_existing_branch: false };
         let made = create_worktree(&runner, &new).unwrap();
         assert_eq!(made.path, worktree_dest(&home, &repo, "task"));
         assert!(Path::new(&made.path).join("a.txt").exists() && !Path::new(&others).exists());
+        assert!(beside.is_dir());
     }
 
     #[test]
@@ -2095,7 +2097,7 @@ mod tests {
             path: started.created.path.clone(),
             branch: Some("me/one".to_owned()),
         };
-        assert_eq!(started.listed.worktrees, [new.clone()]);
+        assert_eq!(started.listed.worktrees, std::slice::from_ref(&new));
         // An answer from before it was made does not count against it.
         assert!(started.listed.answered > before);
 

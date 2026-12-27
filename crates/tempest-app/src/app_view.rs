@@ -214,6 +214,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "attention.next",
     "notifications.toggle-silence",
     "pr-auto-review.toggle",
+    "ticket-pickup.toggle",
     "new-claude",
     "new-claude-omlx",
     "new-pi",
@@ -2309,6 +2310,10 @@ impl AppView {
             }
             "pr-auto-review.toggle" => {
                 self.toggle_pr_auto_review_global(window, cx);
+            }
+            "ticket-pickup.toggle" => {
+                let enable = self.core.read(cx).auto_pickup_disabled();
+                self.set_auto_pickup_enabled(enable, cx);
             }
             "new-shell" => {
                 if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
@@ -5252,7 +5257,7 @@ impl AppView {
                                 .get(&repo.path)
                                 .and_then(|s| s.last_error.as_ref())
                                 .is_some();
-                            let paused = core.linear_auto.paused[tracker];
+                            let paused = core.auto_pickup_paused(tracker);
                             (active, max, has_err, paused)
                         },
                     );

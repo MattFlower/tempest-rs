@@ -946,6 +946,11 @@ pub struct AppConfig {
     /// goes to an SSH host that takes work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<crate::placement::PlacementConfig>,
+    /// Whether automatic ticket pickup is switched off for every repository,
+    /// from Linear and ptrack alike, whatever their own settings say. On
+    /// unless `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_pickup_disabled: Option<bool>,
     /// Additional custom instructions appended to the initial agent prompt for
     /// automatically picked-up Linear tickets across all repositories.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1013,6 +1018,7 @@ impl Default for AppConfig {
             change_review: None,
             change_review_second_opinion: None,
             placement: None,
+            auto_pickup_disabled: None,
             linear_auto_pickup_instructions: None,
             ptrack_auto_pickup_instructions: None,
             unknown: Map::new(),
@@ -1085,6 +1091,7 @@ const KNOWN_KEYS: &[&str] = &[
     "changeReview",
     "changeReviewSecondOpinion",
     "placement",
+    "autoPickupDisabled",
     "linearAutoPickupInstructions",
     "ptrackAutoPickupInstructions",
 ];
@@ -1399,6 +1406,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.change_review_second_opinion = boolean(raw, "changeReviewSecondOpinion");
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
+    config.auto_pickup_disabled = boolean(raw, "autoPickupDisabled");
     config.linear_auto_pickup_instructions = string(raw, "linearAutoPickupInstructions")
         .as_deref()
         .and_then(crate::issue::sanitize_instructions);
@@ -2016,6 +2024,19 @@ mod tests {
         let on_disk = read_json(&paths.config_file()).unwrap();
         assert_eq!(on_disk["worktreeOrder"], "lastModified");
         assert_eq!(AppConfig::load(&paths).worktree_order, Some(WorktreeOrder::LastModified));
+    }
+
+    #[test]
+    fn auto_pickup_is_on_until_switched_off_and_that_is_kept() {
+        assert_eq!(AppConfig::default().auto_pickup_disabled, None);
+        assert_eq!(
+            normalize_config(&json!({ "autoPickupDisabled": "yes" })).auto_pickup_disabled,
+            None
+        );
+        let off = normalize_config(&json!({ "autoPickupDisabled": true }));
+        assert_eq!(off.auto_pickup_disabled, Some(true));
+        assert_eq!(off.on_disk()["autoPickupDisabled"], json!(true));
+        assert!(AppConfig::default().on_disk().get("autoPickupDisabled").is_none());
     }
 
     #[test]

@@ -124,7 +124,8 @@ pub(super) struct LinearAutoState {
     pub locally_claimed: Arc<parking_lot::Mutex<HashSet<Ticket>>>,
     /// Temporarily pause automatic pickup from a tracker, across all repositories.
     pub paused: PerTracker<bool>,
-    /// Shared pause signal read by in-flight workers before each ticket claim.
+    /// Shared pause signal read by in-flight workers before each ticket claim:
+    /// [`AppCore::auto_pickup_paused`] as it was last told to them.
     pub paused_flag: PerTracker<Arc<AtomicBool>>,
     /// Cached teams and their workflow states for Repository Settings.
     pub teams: PerTracker<Option<Result<Vec<TeamWithStates>, String>>>,
@@ -159,6 +160,24 @@ pub(super) enum LinearAutoToggleState {
     Disabled,
     /// Configured and turned on for this repository.
     Enabled { globally_paused: bool, has_error: bool },
+}
+
+/// Automatic ticket pickup in all repositories together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AutoPickupOverview {
+    /// Switched off for every repository.
+    Disabled,
+    /// No repository has it on.
+    Unused,
+    /// Paused in Settings for every tracker that tickets are taken from.
+    Paused,
+    /// On, but the last check of a repository failed.
+    Failing {
+        tracker: IssueTracker,
+        repo: String,
+        error: String,
+    },
+    On,
 }
 
 impl Default for LinearAutoState {
@@ -602,6 +621,18 @@ impl AppCore {
         self.repo_settings.get(repo_path).map(RepoSettings::tracker).unwrap_or_default()
     }
 
+    /// Whether automatic pickup is switched off for every repository, from the
+    /// title bar or Settings.
+    pub(super) fn auto_pickup_disabled(&self) -> bool {
+        self.config.auto_pickup_disabled == Some(true)
+    }
+
+    /// Whether no repository picks up tickets from `tracker` for now, whatever
+    /// its own settings say.
+    pub(super) fn auto_pickup_paused(&self, tracker: IssueTracker) -> bool {
+        self.auto_pickup_disabled() || self.linear_auto.paused[tracker]
+    }
+
     /// Pause or resume automatic pickup from `tracker` across all repositories.
     pub(super) fn set_auto_pickup_paused(
         &mut self,
@@ -610,21 +641,79 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.linear_auto.paused[tracker] = paused;
-        self.linear_auto.paused_flag[tracker].store(paused, Ordering::SeqCst);
-        if !paused {
-            for repo in self.repos.clone() {
-                if self
-                    .repo_settings
-                    .get(&repo.path)
-                    .and_then(RepoSettings::auto_pickup)
-                    .is_some_and(|(chosen, _)| chosen == tracker)
-                {
-                    self.linear_auto.due_now.insert(repo.path);
-                }
+        self.sync_auto_pickup_pauses(cx);
+    }
+
+    /// Tell the polls under way which trackers are paused by now, and check
+    /// the repositories of those that no longer are at once.
+    pub(super) fn sync_auto_pickup_pauses(&mut self, cx: &mut Context<Self>) {
+        let mut resumed = Vec::new();
+        for tracker in IssueTracker::ALL {
+            let paused = self.auto_pickup_paused(tracker);
+            let was = self.linear_auto.paused_flag[tracker].swap(paused, Ordering::SeqCst);
+            if was && !paused {
+                resumed.push(tracker);
             }
+        }
+        if !resumed.is_empty() {
+            let due: Vec<String> = self
+                .auto_pickup_repos()
+                .filter(|(_, tracker)| resumed.contains(tracker))
+                .map(|(repo, _)| repo.path.clone())
+                .collect();
+            self.linear_auto.due_now.extend(due);
             self.poll_linear_auto(cx);
         }
         cx.notify();
+    }
+
+    /// The repositories with automatic pickup on, and the tracker each takes
+    /// its tickets from.
+    fn auto_pickup_repos(&self) -> impl Iterator<Item = (&SourceRepo, IssueTracker)> {
+        self.repos.iter().filter_map(|repo| {
+            let (tracker, _) = self.repo_settings.get(&repo.path)?.auto_pickup()?;
+            Some((repo, tracker))
+        })
+    }
+
+    /// Automatic pickup in all repositories together, for the title bar.
+    pub(super) fn auto_pickup_overview(&self) -> AutoPickupOverview {
+        if self.auto_pickup_disabled() {
+            return AutoPickupOverview::Disabled;
+        }
+        if self.auto_pickup_repos().next().is_none() {
+            return AutoPickupOverview::Unused;
+        }
+        let mut checked = self
+            .auto_pickup_repos()
+            .filter(|(_, tracker)| !self.auto_pickup_paused(*tracker))
+            .peekable();
+        if checked.peek().is_none() {
+            return AutoPickupOverview::Paused;
+        }
+        checked
+            .find_map(|(repo, tracker)| {
+                let error = self.linear_auto.status.get(&repo.path)?.last_error.clone()?;
+                Some(AutoPickupOverview::Failing { tracker, repo: repo.name.clone(), error })
+            })
+            .unwrap_or(AutoPickupOverview::On)
+    }
+
+    /// The tracker whose page in Settings has what the title bar shows: the
+    /// one that fails, or else ptrack if no repository uses Linear.
+    pub(super) fn auto_pickup_settings_tracker(&self) -> IssueTracker {
+        if let AutoPickupOverview::Failing { tracker, .. } = self.auto_pickup_overview() {
+            return tracker;
+        }
+        let mut used: Vec<_> = self.auto_pickup_repos().map(|(_, tracker)| tracker).collect();
+        if used.is_empty() {
+            used = self.repo_settings.values().filter_map(|s| s.issue_tracker).collect();
+        }
+        if !used.is_empty() && !used.contains(&IssueTracker::Linear) {
+            IssueTracker::Ptrack
+        } else {
+            IssueTracker::Linear
+        }
     }
 
     /// Sidebar toggle state for `repo_path`'s automatic ticket pickup.
@@ -642,7 +731,7 @@ impl AppCore {
                 .and_then(|s| s.last_error.as_ref())
                 .is_some();
             LinearAutoToggleState::Enabled {
-                globally_paused: self.linear_auto.paused[tracker],
+                globally_paused: self.auto_pickup_paused(tracker),
                 has_error,
             }
         } else if cfg.is_auto_pickup_configured() {
@@ -791,7 +880,7 @@ impl AppCore {
             self.linear_auto.status.remove(repo_path);
             return;
         };
-        if self.linear_auto.paused[tracker] {
+        if self.auto_pickup_paused(tracker) {
             return;
         }
         if clear_cooldowns {
@@ -835,7 +924,7 @@ impl AppCore {
                 self.linear_auto.status.remove(&repo.path);
                 continue;
             };
-            if self.linear_auto.paused[tracker] {
+            if self.auto_pickup_paused(tracker) {
                 continue;
             }
             // Leave `due_now` intact while a batch is already running so

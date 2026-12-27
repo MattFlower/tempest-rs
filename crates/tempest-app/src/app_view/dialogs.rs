@@ -4644,7 +4644,7 @@ impl AppView {
             core.repo_settings
                 .get(&repo.path)
                 .and_then(RepoSettings::auto_pickup)
-                .map(|(tracker, _)| (tracker, core.linear_auto.paused[tracker]))
+                .map(|(tracker, _)| (tracker, core.auto_pickup_paused(tracker)))
         };
         let list = div()
             .min_w(px(180.))

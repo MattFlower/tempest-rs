@@ -2,7 +2,7 @@
 
 - **What Linear or ptrack says went wrong no longer splits a pickup notice.** An
   error of several lines is shown as one, with a `·` between them, so none of it
-  looks like a message of its own. A line break in a team's key is shown as a space.
+  looks like a message of its own. So is a team's key with a line break in it.
 - `tempest worktree create --from-issue` prints the issue's title on one line,
   without terminal escape sequences. A line break in it could look like another of
   the worktree's details.

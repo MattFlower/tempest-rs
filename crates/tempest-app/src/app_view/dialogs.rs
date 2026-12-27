@@ -1300,10 +1300,17 @@ impl AppView {
                                         }
                                     }
                                     let worktrees = manager.lock().worktrees(&repo_id);
-                                    let images = images
-                                        .save(std::path::Path::new(&created.worktree.path));
+                                    let images = images.save(
+                                        std::path::Path::new(&created.worktree.path),
+                                        AgentKind::ALL
+                                            .into_iter()
+                                            .find(|kind| kind.to_pane_tab_kind() == agent_kind)
+                                            .and_then(AgentKind::sees_attached_images_only),
+                                    );
                                     created.warnings.extend(images.warning(
- detail.source.display_name(), &detail.label()));
+                                        detail.source.display_name(),
+                                        &detail.label(),
+                                    ));
                                     let initial_prompt = start_agent.then(|| {
                                         tempest_core::issue::issue_agent_prompt(&detail, &images)
                                     });

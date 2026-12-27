@@ -1783,6 +1783,24 @@ fn an_agent_started_on_an_issue_gets_its_images() {
         .unwrap();
     assert!(!Path::new(&alone.worktree.path).join(".tempest").exists());
     assert_eq!(asked(&ptrack), 1);
+
+    // Vibe looks only at what is attached, which is not all of these.
+    scratch.use_agent("vibe", "#!/bin/sh\nexec sleep 60\n");
+    let body: String = (1..10).map(|n| format!("![{n}](/images/2{n})\n")).collect();
+    ptrack.add_issue(tempest_linear::fake::ptrack_issue_json("PTR-3", "Many", &body, ""));
+    for n in 1..10 {
+        ptrack.add_file(&format!("/images/2{n}"), b"\x89PNG\r\n\x1a\n");
+    }
+    let vibe = control
+        .create_worktree(CreateWorktreeParams {
+            from_issue: Some("ptrack:PTR-3".into()),
+            agent: Some(AgentKind::Vibe),
+            ..Default::default()
+        })
+        .unwrap();
+    let told = vibe.warnings.join("\n");
+    assert!(told.contains("The agent did not get 1 image of ptrack issue PTR-3"), "{told}");
+    assert!(told.contains("Mistral Vibe is given at most 8 images"), "{told}");
 }
 
 #[test]

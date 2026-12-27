@@ -384,7 +384,7 @@ fn prompt_with_images(client: &LinearClient, id: &str) -> (tempfile::TempDir, St
     let issue = client.issue(id).unwrap().unwrap();
     let detail = tempest_linear::provider::detail(client.tracker(), &issue);
     let worktree = tempfile::tempdir().unwrap();
-    let images = client.download_images(&detail).save(worktree.path());
+    let images = client.download_images(&detail).save(worktree.path(), None);
     let prompt = tempest_core::issue::issue_agent_prompt(&detail, &images);
     (worktree, prompt)
 }
@@ -430,7 +430,7 @@ fn images_in_a_ptrack_issue_are_downloaded_from_its_server_only() {
     other.accept_ptrack_key("ptk_other", FULL);
     client.connect_ptrack(&other.address(), "ptk_other").unwrap();
     let before = (fake.requests().len(), other.requests().len());
-    let images = client.download_images(&detail).save(worktree.path());
+    let images = client.download_images(&detail).save(worktree.path(), None);
     assert!(
         images
             .warning(client.tracker().name(), "PTR-1")
@@ -446,12 +446,13 @@ fn images_in_a_linear_issue_are_downloaded_with_each_kind_of_sign_in() {
     let fake = FakeLinear::start();
     let files = fake.endpoints.files.clone();
     fake.add_file("/files/a/b", PNG);
+    fake.add_file("/files/a/d", PNG);
     let body = format!("![shot]({files}/a/b) ![evil]({files}.example/a/b)");
     fake.add_issue(issue_json("TEM-9", "New session", &body, ""));
 
     let (worktree, prompt) = prompt_with_images(&linear_with_key(&fake), "TEM-9");
     assert_eq!(saved(&worktree, "image-1.png").as_deref(), Some(PNG), "{prompt}");
-    assert!(!prompt.contains("could not get"), "{prompt}");
+    assert!(!prompt.contains("could not give you"), "{prompt}");
 
     // An access token that ran out since the issue was read is refreshed.
     let store = |credentials| Arc::new(MemoryStore::with(Saved { credentials, account: None }));
@@ -467,7 +468,7 @@ fn images_in_a_linear_issue_are_downloaded_with_each_kind_of_sign_in() {
     let issue = oauth.issue("TEM-9").unwrap().unwrap();
     let detail = tempest_linear::provider::detail(IssueTracker::Linear, &issue);
     fake.expire_access_token();
-    let images = oauth.download_images(&detail).save(tempfile::tempdir().unwrap().path());
+    let images = oauth.download_images(&detail).save(tempfile::tempdir().unwrap().path(), None);
     assert_eq!(images.warning("Linear", "TEM-9"), None);
     assert_eq!(fake.refreshes(), 1);
 
@@ -479,13 +480,15 @@ fn images_in_a_linear_issue_are_downloaded_with_each_kind_of_sign_in() {
     let signed = tempest_core::issue::IssueDetail {
         body: format!(
             r#"<linear-image quality="preview">{{"attrs":{{"src":"{files}/a/b?signature=ok"}}}}</linear-image>
-            ![late]({files}/a/c?signature=old)"#
+            ![late]({files}/a/c?signature=old) ![copy]({files}/a/d?signature=old)
+            ![copy]({files}/a/d?signature=ok)"#
         ),
         ..detail
     };
     let worktree = tempfile::tempdir().unwrap();
-    let images = claude.download_images(&signed).save(worktree.path());
+    let images = claude.download_images(&signed).save(worktree.path(), None);
     assert_eq!(saved(&worktree, "image-1.png").as_deref(), Some(PNG));
+    assert_eq!(saved(&worktree, "image-3.png").as_deref(), Some(PNG));
     assert_eq!(
         images.warning("Linear", "TEM-9").as_deref(),
         Some("The agent did not get 1 image of Linear issue TEM-9: Linear: HTTP 401")

@@ -1355,7 +1355,10 @@ impl AppCore {
                             }
                         };
 
-                        let images = images.save(Path::new(&created.worktree.path));
+                        let images = images.save(
+                            Path::new(&created.worktree.path),
+                            agent_kind.sees_attached_images_only(),
+                        );
                         let images_warning = images.warning(tracker.name(), &detail.label());
                         let prompt = auto_pickup_agent_prompt(
                             &detail,

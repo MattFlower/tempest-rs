@@ -87,7 +87,12 @@ place that makes a prompt from an issue does three things:
 - **Images are given as `@path`.** Mistral Vibe, whose tool for reading files
   does not take images, attaches those to the prompt; Claude, Codex, Pi and
   Antigravity open the path. Vibe refuses a whole prompt with more than 8
-  attachments or one over 7.5 MiB, so the rest are plain paths.
+  attachments or one over 7.5 MiB, so the rest (Tempest stops at 7 MiB) are
+  plain paths. Vibe cannot look at those, so for it
+  (`AgentKind::sees_attached_images_only`) they are saved but count as images
+  the agent did not get, and both it and the user are told.
+- **One image can have several addresses**, which differ in their query: a
+  signature that expired, say. Up to three are tried until one works.
 - **Two forms of image** are read: Markdown (parsed, so an example in a code
   block is not one), and the `<linear-image>` element with JSON in it that
   Linear's connector returns.

@@ -1683,7 +1683,10 @@ impl Control {
                     ));
                 }
             }
-            let images = images.save(Path::new(&created.worktree.path));
+            let images = images.save(
+                Path::new(&created.worktree.path),
+                params.agent.and_then(AgentKind::sees_attached_images_only),
+            );
             created.warnings.extend(images.warning(detail.source.display_name(), &detail.label()));
             default_issue_prompt = Some(tempest_core::issue::issue_agent_prompt(&detail, &images));
             linked_issue = Some(detail.to_linked());

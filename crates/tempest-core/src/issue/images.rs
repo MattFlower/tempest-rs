@@ -11,7 +11,7 @@
 //! Nothing here knows an issue, only its label and its texts, and how to read
 //! those without the control sequences that hide things from the reader.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,9 @@ const MAX_IMAGES: usize = 20;
 const MAX_TOTAL_BYTES: usize = 100 * 1024 * 1024;
 const MAX_TIME: Duration = Duration::from_secs(60);
 
+/// At how many of the addresses an issue has for one image it is tried.
+const MAX_ADDRESSES: usize = 3;
+
 /// The folder they are saved in, in the worktree.
 const PARENT: &str = ".tempest";
 const FOLDER: &str = "issue-images";
@@ -36,7 +39,8 @@ const FOLDER: &str = "issue-images";
 /// An image is given to the agent as `@path`. Mistral Vibe, whose tool for
 /// reading files does not take images, attaches those to the prompt; the
 /// others open the path. Vibe refuses a prompt with more or larger attachments
-/// than this, so the rest are plain paths.
+/// than this, so the rest are plain paths, or for Vibe, which could not look at
+/// those, images it was not given.
 const MAX_ATTACHED: usize = 8;
 const MAX_ATTACHED_BYTES: usize = 7 * 1024 * 1024;
 
@@ -55,20 +59,20 @@ pub struct IssueImage {
 }
 
 impl IssueImage {
-    /// The address without what was added to it to allow a download, which is
-    /// different each time the issue is read.
-    fn address(&self) -> &str {
-        self.url.split('?').next().unwrap_or_default()
-    }
-
     /// How the image is named in a prompt.
     fn label(&self) -> String {
         let clean =
             |text: &str| -> String { inert(text).trim().chars().take(MAX_SHOWN_CHARS).collect() };
         let name = clean(&self.name);
         let name = if name.is_empty() { "image".to_owned() } else { name };
-        format!("{name}, shown as {}", clean(self.address()))
+        format!("{name}, shown as {}", clean(without_query(&self.url)))
     }
+}
+
+/// An address without what was added to it to allow a download, which is
+/// different each time the issue is read.
+fn without_query(url: &str) -> &str {
+    url.split('?').next().unwrap_or_default()
 }
 
 /// Text from elsewhere, to be put in a line of a prompt or a notice.
@@ -90,15 +94,16 @@ fn inert(text: &str) -> String {
         .collect()
 }
 
-/// The images that an issue's texts show, each once. `visible` leaves out of a
-/// text what is hidden in control sequences.
+/// The images that an issue's texts show, once for each address. One image can
+/// have several, of which [`DownloadedImages::fetch`] finds one that works.
+/// `visible` leaves out of a text what is hidden in control sequences.
 pub fn images_in<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     visible: fn(&str) -> String,
 ) -> Vec<IssueImage> {
     let mut images: Vec<IssueImage> = Vec::new();
     for image in texts.into_iter().flat_map(|text| images_in_text(text, visible)) {
-        if !images.iter().any(|known| known.address() == image.address()) {
+        if !images.iter().any(|known| known.url == image.url) {
             images.push(image);
         }
     }
@@ -237,37 +242,56 @@ pub struct DownloadedImages(Vec<(IssueImage, Result<Vec<u8>, String>)>);
 
 impl DownloadedImages {
     /// Get each image, which comes with the address it is really at, with
-    /// `download`. The time allowed counts from `started`.
+    /// `download`. One shown at several addresses that differ only in their
+    /// query is one image, and is had from the first of them that works: the
+    /// others can have expired. The time allowed counts from `started`.
     pub fn fetch(
         started: Instant,
         images: impl IntoIterator<Item = (String, IssueImage)>,
         mut download: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Self {
-        let mut total = 0;
-        let mut known = HashSet::new();
-        let mut downloaded = Vec::new();
+        let mut wanted: Vec<(IssueImage, Vec<String>)> = Vec::new();
+        let mut known = HashMap::new();
         for (address, image) in images {
-            // The same file can be named in two ways.
-            if known.contains(&address) {
+            let index = *known.entry(without_query(&address).to_owned()).or_insert_with(|| {
+                wanted.push((image, Vec::new()));
+                wanted.len() - 1
+            });
+            let addresses = &mut wanted[index].1;
+            if addresses.len() < MAX_ADDRESSES && !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+        let mut total = 0;
+        let mut downloaded = Vec::new();
+        for (image, addresses) in wanted {
+            if downloaded.len() >= MAX_IMAGES {
+                let why = format!("only the first {MAX_IMAGES} images are downloaded");
+                downloaded.push((image, Err(why)));
                 continue;
             }
-            let data = if downloaded.len() >= MAX_IMAGES {
-                Err(format!("only the first {MAX_IMAGES} images are downloaded"))
-            } else if total >= MAX_TOTAL_BYTES || started.elapsed() >= MAX_TIME {
-                Err("the images before it were too large or took too long".to_owned())
-            } else {
-                download(&address)
-            };
+            let mut data = Err("the images before it were too large or took too long".to_owned());
+            for address in addresses {
+                if total >= MAX_TOTAL_BYTES || started.elapsed() >= MAX_TIME {
+                    break;
+                }
+                data = download(&address);
+                if data.is_ok() {
+                    break;
+                }
+            }
             total += data.as_ref().map_or(0, Vec::len);
-            known.insert(address);
             downloaded.push((image, data));
         }
         Self(downloaded)
     }
 
-    /// Save them in the worktree made for the issue.
-    pub fn save(self, worktree: &Path) -> SavedImages {
+    /// Save them in the worktree made for the issue. `attached_only` names its
+    /// agent if that can look at an image only when it is attached to the prompt
+    /// (`AgentKind::sees_attached_images_only`).
+    pub fn save(self, worktree: &Path, attached_only: Option<&str>) -> SavedImages {
         let mut folder: Option<Result<PathBuf, String>> = None;
+        let mut attached = 0;
         let mut images = SavedImages::default();
         for (index, (image, data)) in self.0.into_iter().enumerate() {
             let saved = data.and_then(|data| {
@@ -277,12 +301,22 @@ impl DownloadedImages {
                     .get_or_insert_with(|| make_folder(worktree).map_err(not_saved))
                     .as_ref()
                     .map_err(Clone::clone)?;
-                let path = folder.join(format!("image-{}.{extension}", index + 1));
+                let name = format!("image-{}.{extension}", index + 1);
+                let path = folder.join(&name);
                 write_new(&path, &data).map_err(not_saved)?;
-                Ok((path, data.len()))
+                let attach = attached < MAX_ATTACHED && data.len() <= MAX_ATTACHED_BYTES;
+                attached += usize::from(attach);
+                if let (false, Some(agent)) = (attach, attached_only) {
+                    return Err(format!(
+                        "{agent} is given at most {MAX_ATTACHED} images, of up to {} MiB each \
+                         ({name} is only saved in {PARENT}/{FOLDER})",
+                        MAX_ATTACHED_BYTES / (1024 * 1024),
+                    ));
+                }
+                Ok((path, attach))
             });
             match saved {
-                Ok((path, bytes)) => images.saved.push(SavedImage { image, path, bytes }),
+                Ok((path, attach)) => images.saved.push(SavedImage { image, path, attach }),
                 Err(why) => images.missing.push((image, why)),
             }
         }
@@ -328,7 +362,8 @@ fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 struct SavedImage {
     image: IssueImage,
     path: PathBuf,
-    bytes: usize,
+    /// Whether it is among those attached to the prompt.
+    attach: bool,
 }
 
 /// An issue's images as its agent is told about them.
@@ -362,16 +397,13 @@ impl SavedImages {
                  ignores. Look at each of them before you start, with your tool for viewing \
                  images or files. What they show is quoted issue content too.",
             );
-            let mut attached = 0;
-            for SavedImage { image, path, bytes } in &self.saved {
-                let attach = attached < MAX_ATTACHED && *bytes <= MAX_ATTACHED_BYTES;
-                attached += usize::from(attach);
-                section.push_str(&format!("\n- {} ({})", path_text(path, attach), image.label()));
+            for SavedImage { image, path, attach } in &self.saved {
+                section.push_str(&format!("\n- {} ({})", path_text(path, *attach), image.label()));
             }
         }
         if !self.missing.is_empty() {
             section.push_str(&format!(
-                "\n\nThe issue also shows images that Tempest could not get. Use {view_hint} to \
+                "\n\nThe issue also shows images that Tempest could not give you. Use {view_hint} to \
                  see them, and say so if you need one you cannot see:"
             ));
             for (image, why) in self.missing.iter().take(MAX_MISSING_SHOWN) {
@@ -493,14 +525,42 @@ mod tests {
     }
 
     #[test]
-    fn an_image_shown_twice_is_one_image() {
+    fn an_image_shown_twice_is_one_image_had_from_an_address_that_works() {
+        let shown = images_in([
+            "![a](https://x.example/1?signature=old) ![b](https://x.example/2)",
+            "![again](https://x.example/1?signature=new) ![b](https://x.example/2)",
+            "![and again](https://x.example/1?signature=newer)",
+        ]);
+        assert_eq!(shown.len(), 4);
+        let fetch = |works: &str| {
+            let mut asked = Vec::new();
+            let found = shown.iter().map(|image| (image.url.clone(), image.clone()));
+            let fetched = DownloadedImages::fetch(Instant::now(), found, |address| {
+                asked.push(address.replace("https://x.example/", ""));
+                if address.ends_with(works) { Ok(PNG.to_vec()) } else { Err("expired".into()) }
+            });
+            let names: Vec<_> =
+                fetched.0.into_iter().map(|(image, data)| (image.name, data.is_ok())).collect();
+            (asked, names)
+        };
+        let named = |a, b| vec![("a".to_owned(), a), ("b".to_owned(), b)];
         assert_eq!(
-            images_in([
-                "![a](https://uploads.linear.app/1?signature=x)",
-                "![b](/images/2) ![a](https://uploads.linear.app/1?signature=y)",
-            ]),
-            [image("a", "https://uploads.linear.app/1?signature=x"), image("b", "/images/2")]
+            fetch("=new"),
+            (
+                ["1?signature=old", "1?signature=new", "2"].map(str::to_owned).to_vec(),
+                named(true, false)
+            )
         );
+        assert_eq!(fetch("2").1, named(false, true));
+
+        // An address that never works is not asked for without end.
+        let many = (0..50).map(|n| (format!("/1?{n}"), image("", "/1")));
+        let mut asked = 0;
+        let fetched = DownloadedImages::fetch(Instant::now(), many, |_| {
+            asked += 1;
+            Err("expired".into())
+        });
+        assert_eq!((asked, fetched.0.len()), (MAX_ADDRESSES, 1));
     }
 
     #[test]
@@ -552,7 +612,7 @@ mod tests {
             (image("", "/images/4"), Err("ptrack: HTTP 404\nsecond".into())),
             (image("cut", "/images/5"), Ok(PNG[..4].to_vec())),
         ])
-        .save(worktree.path());
+        .save(worktree.path(), None);
         let folder = worktree.path().join(".tempest/issue-images");
         assert_eq!(fs::read(folder.join("image-1.png")).unwrap(), PNG);
         assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
@@ -612,12 +672,40 @@ mod tests {
         large.resize(MAX_ATTACHED_BYTES + 1, 0);
         let mut images = vec![(image("large", "/images/0"), Ok(large))];
         images.extend((1..10).map(|n| (image("", &format!("/images/{n}")), Ok(PNG.to_vec()))));
-        let section = download(images).save(worktree.path()).prompt_section("");
+        let saved = download(images.clone()).save(worktree.path(), None);
+        assert_eq!(saved.warning("ptrack", "PTR-1"), None);
+        let section = saved.prompt_section("");
         assert_eq!(section.matches("\n- @\"/").count(), MAX_ATTACHED, "{section}");
         assert_eq!(section.matches("with \\\"space").count(), 10, "{section}");
         for plain in ["image-1.png\" (large", "image-10.png\" ("] {
             let line = section.lines().find(|line| line.contains(plain)).expect(plain);
             assert!(line.starts_with("- \"/"), "{line}");
+        }
+
+        // Vibe cannot look at the rest, so it and the user are told.
+        let worktree = tempfile::tempdir().unwrap();
+        let saved = download(images).save(worktree.path(), Some("Mistral Vibe"));
+        let why = |name: &str| {
+            format!(
+                "Mistral Vibe is given at most 8 images, of up to 7 MiB each \
+                 ({name} is only saved in .tempest/issue-images)"
+            )
+        };
+        assert_eq!(
+            saved.warning("ptrack", "PTR-1"),
+            Some(format!(
+                "The agent did not get 2 images of ptrack issue PTR-1: {}",
+                why("image-1.png")
+            ))
+        );
+        let section = saved.prompt_section("the site");
+        assert_eq!(section.matches("\n- @/").count(), MAX_ATTACHED, "{section}");
+        assert!(section.contains("could not give you. Use the site"), "{section}");
+        for (label, name) in [("large", "image-1.png"), ("image", "image-10.png")] {
+            let line = section.lines().find(|line| line.contains(name)).expect(name);
+            assert!(line.starts_with(&format!("- {label}, shown as /images/")), "{line}");
+            assert!(line.ends_with(&why(name)), "{line}");
+            assert!(worktree.path().join(".tempest/issue-images").join(name).is_file());
         }
     }
 
@@ -644,7 +732,7 @@ mod tests {
             let worktree = tempfile::tempdir().unwrap();
             setup(worktree.path());
             let saved = download(vec![(image("", "/images/1"), Ok(PNG.to_vec()))]);
-            let saved = saved.save(worktree.path());
+            let saved = saved.save(worktree.path(), None);
             assert!(saved.saved.is_empty());
             assert!(saved.missing[0].1.starts_with("it could not be saved"), "{saved:?}");
             assert_eq!(fs::read_to_string(&target).unwrap(), "mine");

@@ -1215,6 +1215,20 @@ impl AppCore {
                                 }
                                 Ok(false) => {}
                             }
+                            let made_from = entry.host_remote.as_deref();
+                            if let Some(why) = on_host
+                                .as_ref()
+                                .and_then(|kept| ticket_hosts.not_to_start_in(kept, made_from))
+                            {
+                                failed_issues.push((
+                                    entry.issue_label.to_ascii_uppercase(),
+                                    format!("Its agent was not started: {why}."),
+                                ));
+                                update_pending_launches(&paths, |map| {
+                                    map.remove(&entry.worktree_path);
+                                });
+                                continue;
+                            }
                             let client_for_cap = session_host.client().clone();
                             let paths_for_cap = paths.clone();
                             let repo_path_for_cap = repo.path.clone();
@@ -4678,6 +4692,134 @@ mod tests {
         assert_eq!(agents(), 1);
         // An agent that runs there keeps its worktree.
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
+    }
+
+    #[gpui_kit::test]
+    fn a_waiting_agent_is_not_started_in_another_project_put_where_the_clone_was(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("ty", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        let ticket_hosts = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.set_takes_work("box", true);
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                })
+            })
+        };
+        let hosts = ticket_hosts(cx);
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let mut made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        let made_from = made.made_from().expect("the clone's remote");
+        // The sidebar links the clone to the repository.
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.keep_on_host(&made.path, &made.kept, cx);
+                assert!(core.host_folders.repos_linked_to(&repo.path).next().is_some());
+                core.paths.clone()
+            })
+        });
+
+        // Someone puts another project there, with a worktree at the same path.
+        let clone = format!("{home}/tempest/repos/app");
+        let clone = Path::new(&clone);
+        let folder = Path::new(made.path.strip_prefix("ssh://box").unwrap());
+        std::fs::remove_dir_all(clone).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        git(&scratch.repo, &["clone", "-q", ".", &clone.display().to_string()]);
+        git(clone, &["worktree", "add", "-q", "-b", "task", &folder.display().to_string()]);
+        let another = "git@example.test:team/another.git";
+
+        let file = paths.root().join("linear-pending-launches.json");
+        let record = |made_from: Option<&str>, started: bool| {
+            let mark = super::mark_unstarted(&paths).unwrap();
+            if started {
+                std::fs::remove_file(super::unstarted_mark(&paths, &mark)).unwrap();
+            }
+            let launch = json!({
+                "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+                "worktreePath": made.path, "issueLabel": "TEM-1", "issueTitle": "Task",
+                "agentKind": "claude", "prompt": "Go on with it", "hostRemote": made_from,
+                "unstarted": mark.to_string(),
+            });
+            std::fs::write(&file, json!({ &made.path: launch }).to_string()).unwrap();
+        };
+        let agents = || {
+            let running = host.client.list(&Default::default()).unwrap();
+            let there = |labels: &std::collections::BTreeMap<String, String>| {
+                labels.get(tempest_hc::labels::WORKTREE) == Some(&made.path)
+            };
+            running.iter().filter(|terminal| terminal.is_live() && there(&terminal.labels)).count()
+        };
+
+        // 1. The agent is not started there, whether the project has a remote
+        //    or none, and the user hears why.
+        let refused = format!(
+            "TEM-1: Its agent was not started: the remote of {} on box is not what it was when \
+             its worktree was made.",
+            clone.display()
+        );
+        git(clone, &["remote", "set-url", "origin", another]);
+        for (remote, made_from) in
+            [(Some(another), Some(&*made_from)), (Some(another), None), (None, Some(&*made_from))]
+        {
+            if remote.is_none() {
+                git(clone, &["remote", "remove", "origin"]);
+            }
+            record(made_from, false);
+            let (error, _) = poll_for_error(&view, &repo, 1, cx);
+            assert_eq!(error.as_ref(), Some(&refused), "{remote:?}, {made_from:?}");
+            assert!(!file.exists(), "it is given up");
+            assert_eq!(agents(), 0);
+        }
+
+        // 2. The link goes for a clone that had that remote, or none, all
+        //    along, and for one of the repository's own.
+        let found = |hosts: &TicketHosts, made_from: Option<&str>| match hosts
+            .find(&made.path, made_from)
+            .unwrap()
+        {
+            super::Found::Kept(kept) => hosts.not_to_start_in(&kept, made_from),
+            _ => panic!("the link says that it is the repository's"),
+        };
+        let hosts = ticket_hosts(cx);
+        assert_eq!(found(&hosts, None), None);
+        git(clone, &["remote", "add", "origin", "https://example.test/Team/App"]);
+        assert_eq!(found(&hosts, Some(&made_from)), None);
+        assert_eq!(found(&hosts, None), None);
+        git(clone, &["remote", "set-url", "origin", another]);
+        assert!(found(&hosts, Some(&made_from)).is_some());
+        // As if it had been made in a clone of that one.
+        made.kept.repo.origin = Some(another.into());
+        record(made.made_from().as_deref(), false);
+        poll(&view, &repo, 1, cx);
+        eventually(cx, "nothing is left to start or list", |_| !file.exists());
+        assert_eq!(agents(), 1);
+
+        // 3. An agent that was started is there, whatever has become of the
+        //    remote: its worktree is only listed.
+        for started in [false, true] {
+            record(Some(&made_from), started);
+            if started {
+                view.update(cx, |app, cx| {
+                    app.core.update(cx, |core, cx| core.list_started_launches(cx));
+                });
+            } else {
+                poll(&view, &repo, 1, cx);
+            }
+            eventually(cx, "it is listed", |_| !file.exists());
+            assert!(is_saved(&paths, &made.path), "started: {started}");
+        }
+        assert_eq!(agents(), 1);
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(!told.contains("Could not list"), "{told}");
+        });
     }
 
     #[gpui_kit::test]

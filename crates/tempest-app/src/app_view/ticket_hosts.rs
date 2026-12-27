@@ -591,7 +591,8 @@ impl TicketHosts {
 
     /// Look for a worktree of the repository made on a host by an earlier run,
     /// in a clone of the remote with the fingerprint `made_from`. `Err` when
-    /// the host could not say.
+    /// the host could not say. Before an agent is started there, ask
+    /// [`Self::not_to_start_in`] too.
     pub fn find(&self, path: &str, made_from: Option<&str>) -> Result<Found, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
             return Ok(Found::NotOurs(format!("{path} is not on a host")));
@@ -615,18 +616,13 @@ impl TicketHosts {
         }
         let there = host_worktrees::probe_repo(runner, folder)
             .map_err(|error| format!("{machine}: {error}"))?;
-        let origin = self.manager.lock().origin_url(&self.repo.path);
-        let ours = |main: &str, theirs: Option<&str>| {
-            // The repository's address here can have changed since.
-            let same_remote = |theirs: &str| {
-                origin.as_deref().is_some_and(|ours| host_worktrees::same_remote(ours, theirs))
-                    || made_from
-                        .is_some_and(|made| host_worktrees::remote_fingerprint(theirs) == made)
-            };
-            match self.folders.repo_at(machine, main).and_then(|kept| kept.local_repo.as_ref()) {
-                Some(local) => *local == self.repo.path,
-                None => theirs.is_some_and(same_remote),
-            }
+        let ours = |main: &str, theirs: Option<&str>| match self
+            .folders
+            .repo_at(machine, main)
+            .and_then(|kept| kept.local_repo.as_ref())
+        {
+            Some(local) => *local == self.repo.path,
+            None => theirs.is_some() && self.is_its_remote(theirs, made_from),
         };
         let Some(probe) = there
             .filter(|probe| probe.toplevel == folder && ours(&probe.main, probe.origin.as_deref()))
@@ -645,6 +641,31 @@ impl TicketHosts {
             managed: false,
         };
         Ok(Found::Kept(KeptOnHost { repo, listed }))
+    }
+
+    /// Whether a clone's remote, `theirs`, is the repository's as it is now, or
+    /// is what it was when a worktree was made there (`made_from`). A clone can
+    /// have had none then.
+    fn is_its_remote(&self, theirs: Option<&str>, made_from: Option<&str>) -> bool {
+        theirs.map(host_worktrees::remote_fingerprint).as_deref() == made_from
+            || theirs.is_some_and(|theirs| {
+                // The repository's address here can have changed since.
+                let ours = self.manager.lock().origin_url(&self.repo.path);
+                ours.is_some_and(|ours| host_worktrees::same_remote(&ours, theirs))
+            })
+    }
+
+    /// Why an agent that was to work in a worktree [`Self::find`] found is not
+    /// to be started there, if so. The sidebar's link says which repository a
+    /// clone is shown under, and goes by its path: another project can have
+    /// been put there since.
+    pub fn not_to_start_in(&self, found: &KeptOnHost, made_from: Option<&str>) -> Option<String> {
+        let HostRepo { machine, path, origin, .. } = &found.repo;
+        (!self.is_its_remote(origin.as_deref(), made_from)).then(|| {
+            format!(
+                "the remote of {path} on {machine} is not what it was when its worktree was made"
+            )
+        })
     }
 }
 

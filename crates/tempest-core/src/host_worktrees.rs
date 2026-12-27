@@ -153,7 +153,7 @@ fn without_sign_ins(said: &str) -> String {
 /// Tells a remote's exact address from any other, port and all, without
 /// saying what it is: a token can be anywhere in one.
 pub fn remote_fingerprint(url: &str) -> String {
-    let address = without_sign_in(url.trim());
+    let address = without_sign_in(url);
     Sha256::digest(address.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -1615,6 +1615,13 @@ mod tests {
             assert_eq!(without_sign_ins(said), shown);
         }
 
+        // An address is read to its last space.
+        let spaced =
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = \"/srv/a \"\n";
+        std::fs::write(&config, spaced).unwrap();
+        let origin = probe_repo(&runner, &worktree).unwrap().unwrap().origin;
+        assert_eq!(origin.as_deref(), Some("/srv/a "));
+
         // Nor is an address that is not a line of text taken for one that
         // reads alike.
         let lines = "[remote \"origin\"]\n\turl = \"https://forge.test/app.git\\narchive\"\n";
@@ -1642,7 +1649,8 @@ mod tests {
             of("ssh://git@forge.test:2223/app.git")
         );
         assert_ne!(of("https://forge.test/s3cret/app"), of("https://forge.test/other/app"));
-        assert_eq!(of("https://me:s3cret@forge.test/app"), of("https://forge.test/app\n"));
+        assert_eq!(of("https://me:s3cret@forge.test/app"), of("https://forge.test/app"));
+        assert_ne!(of("/srv/app.git "), of("/srv/app.git"));
         assert!(!of("https://forge.test/s3cret/app?token=s3cret").contains("s3cret"));
     }
 

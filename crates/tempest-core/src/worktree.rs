@@ -592,7 +592,7 @@ pub struct WorktreeManager {
 /// several lines: its first alone would be another remote's.
 pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
     let mut lines = printed.lines();
-    let url = lines.next().filter(|_| lines.next().is_none())?.trim();
+    let url = lines.next().filter(|_| lines.next().is_none())?;
     (!url.is_empty()).then(|| url.to_owned())
 }
 
@@ -1874,7 +1874,8 @@ impl WorktreeManager {
         if url.code != 0 {
             return None;
         }
-        printed_remote_url(&url.stdout)
+        let url = printed_remote_url(&url.stdout)?.trim().to_owned();
+        (!url.is_empty()).then_some(url)
     }
 
     /// [`Self::origin_url`] for every Git repository, by its path.

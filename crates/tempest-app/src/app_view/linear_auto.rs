@@ -5605,11 +5605,27 @@ mod tests {
 
         // Found again after a restart, it is still of the repository known by
         // the saved path, not of a second one by the path git reports.
-        match hosts.find(&made.path, &made.made_from) {
-            Ok(super::Found::Kept(kept)) => assert_eq!(kept.repo.path, saved),
+        let find = || match hosts.find(&made.path, &made.made_from) {
+            Ok(super::Found::Kept(kept)) => Ok(kept.repo.path),
             Ok(super::Found::Gone) => panic!("it is there"),
-            Ok(super::Found::NotOurs(why)) | Err(why) => panic!("{why}"),
-        }
+            Ok(super::Found::NotOurs(why)) => panic!("{why}"),
+            Err(why) => Err(why),
+        };
+        assert_eq!(find(), Ok(saved.clone()));
+        // While the host cannot say where the saved path leads, that is not
+        // taken for its leading elsewhere. With the link gone, it is.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            let above = Path::new(&saved).parent().unwrap();
+            std::fs::set_permissions(above, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        let unsure = find();
+        mode(0o700);
+        let expected = format!("box could not say whether {saved} is there");
+        assert_eq!(unsure, Err(expected));
+        std::fs::remove_file(&saved).unwrap();
+        assert_eq!(find(), Ok(moved));
     }
 
     #[gpui_kit::test]

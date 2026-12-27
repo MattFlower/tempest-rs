@@ -1273,7 +1273,7 @@ impl AppCore {
                                 has_remaining_pending = true;
                                 continue;
                             };
-                            match control.launch(LaunchAgentParams {
+                            let params = LaunchAgentParams {
                                 agent: Some(entry.agent_kind),
                                 prompt: Some(entry.prompt.clone()),
                                 worktree: Some(entry.worktree_path.clone()),
@@ -1286,7 +1286,13 @@ impl AppCore {
                                 from_agent_id: None,
                                 no_header: true,
                                 ..Default::default()
-                            }) {
+                            };
+                            let launched = if there {
+                                control.launch_in_host_worktree(&entry.worktree_path, params)
+                            } else {
+                                control.launch(params)
+                            };
+                            match launched {
                                 Ok(launched) => {
                                     res.consume_one();
                                     note_started(&paths, &entry.worktree_path);
@@ -4953,6 +4959,56 @@ mod tests {
             let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
             assert!(!told.contains("Could not list"), "{told}");
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_waiting_agent_is_started_in_the_very_folder_that_was_looked_at(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tz", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        let hosts = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+            })
+        });
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.keep_on_host(&made.path, &made.kept, cx);
+                core.paths.clone()
+            })
+        });
+        let clone = format!("{home}/tempest/repos/app");
+        let folder = made.path.strip_prefix("ssh://box").unwrap();
+        // A folder's name can end in a space.
+        let spaced = format!("{folder} ");
+        git(Path::new(&clone), &["worktree", "add", "-q", "-b", "spaced", &spaced]);
+        let spaced_path = format!("{} ", made.path);
+        let file = paths.root().join("linear-pending-launches.json");
+        let record = || {
+            let launch = json!({
+                "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+                "worktreePath": spaced_path, "issueLabel": "TEM-1", "issueTitle": "Task",
+                "agentKind": "claude", "prompt": "Go on with it",
+                "hostRemote": made.made_from.remote,
+            });
+            std::fs::write(&file, json!({ &spaced_path: launch }).to_string()).unwrap();
+        };
+        let args = |folder: &str| Path::new(folder).join(".args");
+        eventually(cx, "the worktree is listed", |_| is_saved(&paths, &made.path));
+
+        // It is started in that folder, not in the one without the space.
+        record();
+        poll(&view, &repo, 1, cx);
+        eventually(cx, "the agent starts", |_| args(&spaced).exists());
+        assert!(!args(folder).exists());
+        eventually(cx, "it is listed for good", |_| !file.exists());
+        assert!(is_saved(&paths, &spaced_path));
     }
 
     #[gpui_kit::test]

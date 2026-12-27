@@ -2787,6 +2787,13 @@ impl Control {
         agent: AgentKind,
         params: LaunchAgentParams,
     ) -> Result<LaunchAgentResult, ControlError> {
+        if params.omlx {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "oMLX local models are only available on this Mac, not on SSH hosts",
+            ));
+        }
         let folder = if folder.len() > 1 { folder.trim_end_matches('/') } else { folder };
         let worktree_path = hosts::host_path(machine, folder)
             .ok_or_else(|| ControlError::bad_request(format!("Invalid host path: {folder}")))?;
@@ -2933,9 +2940,24 @@ impl Control {
         })
     }
 
-    /// Start an agent in a new terminal. The app, if it is open, gives the
-    /// terminal a tab when it hears of it.
-    pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
+    /// [`Self::launch`] from this Mac in the folder at `worktree_path` on an SSH
+    /// host. That path is taken as it is, where `launch` leaves out the spaces
+    /// around the one it is given: a folder's name can end in one, and without
+    /// it be another's. `params.worktree` is not looked at.
+    pub fn launch_in_host_worktree(
+        &mut self,
+        worktree_path: &str,
+        params: LaunchAgentParams,
+    ) -> Result<LaunchAgentResult, ControlError> {
+        let agent = Self::agent_to_launch(&params)?;
+        let (machine, folder) = hosts::parse_host_path(worktree_path).ok_or_else(|| {
+            ControlError::bad_request(format!("{worktree_path} is not on an SSH host"))
+        })?;
+        self.launch_on_machine(machine, folder, agent, params)
+    }
+
+    /// The agent `params` ask for, unless it cannot do what they ask of it.
+    fn agent_to_launch(params: &LaunchAgentParams) -> Result<AgentKind, ControlError> {
         let Some(agent) = params.agent else {
             return Err(ControlError::new(
                 400,
@@ -2957,6 +2979,13 @@ impl Control {
                 format!("--omlx is not supported for {agent} (supported: claude, codex, pi, vibe)"),
             ));
         }
+        Ok(agent)
+    }
+
+    /// Start an agent in a new terminal. The app, if it is open, gives the
+    /// terminal a tab when it hears of it.
+    pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
+        let agent = Self::agent_to_launch(&params)?;
         if let Some(host) = self.caller.host.clone() {
             if params.omlx {
                 return Err(ControlError::new(
@@ -2974,13 +3003,6 @@ impl Control {
             .and_then(hosts::parse_host_path)
             .map(|(machine, folder)| (machine.to_owned(), folder.to_owned()))
         {
-            if params.omlx {
-                return Err(ControlError::new(
-                    400,
-                    "unsupported_option",
-                    "oMLX local models are only available on this Mac, not on SSH hosts",
-                ));
-            }
             return self.launch_on_machine(&machine, &folder, agent, params);
         }
         let (repos, worktrees) = self.repos_and_worktrees();

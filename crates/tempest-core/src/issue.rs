@@ -265,7 +265,9 @@ impl IssueDetail {
 /// names are given in lowercase.
 ///
 /// Git keeps a branch as a file and the part before a `/` as a folder, so it
-/// refuses `me/tem-9` beside a branch `me`, and `me` beside `me/tem-9`.
+/// refuses `me/tem-9` beside a branch `me`, and `me` beside `me/tem-9`. To
+/// change `me` it first makes the file `me.lock`, which a branch or folder
+/// `me.LOCK` is in the way of on a disk that ignores case, as a Mac's does.
 pub fn unique_issue_names(
     detail: &IssueDetail,
     existing_worktree_names: &HashSet<String>,
@@ -283,9 +285,10 @@ pub fn unique_issue_names(
         let branch = branch.to_ascii_lowercase();
         !existing_worktree_names.contains(&wt.to_ascii_lowercase())
             && !existing_local_branches.iter().any(|existing| {
-                existing
-                    .strip_prefix(&branch)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                existing.strip_prefix(&branch).is_some_and(|rest| {
+                    let rest = rest.strip_prefix(".lock").unwrap_or(rest);
+                    rest.is_empty() || rest.starts_with('/')
+                })
             })
     };
     if free(&base_wt, &base_branch) {
@@ -304,8 +307,10 @@ pub fn unique_issue_names(
 
 /// Whether a branch name from a tracker is one to hand to `git` and `jj`
 /// as is: ASCII letters, digits, `.`, `_`, `-` and `/`, in segments that do not
-/// start with `.` or `-` or end in `.lock`, with no `..`, and not `HEAD` (in
-/// any case: on a Mac's disk a branch `head` makes `HEAD` ambiguous).
+/// start with `.` or `-` or end in `.lock`, with no `..`, and not `HEAD`. Both
+/// of those in any case: on a Mac's disk a branch `head` makes `HEAD`
+/// ambiguous, and `topic.LOCK` is where Git locks `topic`, which could then no
+/// longer be changed.
 fn is_safe_branch_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
@@ -315,7 +320,7 @@ fn is_safe_branch_name(name: &str) -> bool {
         && name.split('/').all(|segment| {
             !segment.is_empty()
                 && !segment.starts_with(['.', '-'])
-                && !segment.ends_with(".lock")
+                && !segment.to_ascii_lowercase().ends_with(".lock")
                 && segment
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -1605,6 +1610,18 @@ mod tests {
             names("me/tem-9", &[], &["me/tem-9/old", "me/tem-9-2/a/b"]),
             "tem-9-fix-it-3 me/tem-9-3"
         );
+        // Or where Git makes the name's lock file, on a disk that ignores case.
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9.lock/old"]), second);
+        assert_eq!(names("me/tem-9", &[], &["me/tem-9.lock"]), second);
+        assert_eq!(
+            names("me/tem-9", &[], &["me/tem-9", "me/tem-9-2.lock/a"]),
+            "tem-9-fix-it-3 me/tem-9-3"
+        );
+        // Git locks the name alone, not the folders it is in.
+        assert_eq!(
+            names("me/tem-9", &[], &["me.lock/old", "me/tem-9.locked", "me/tem-9.lock-2/a"]),
+            as_suggested
+        );
 
         // The name is under another branch, where a number would not help.
         let own = "tem-9-fix-it tem-9-fix-it";
@@ -1614,6 +1631,9 @@ mod tests {
             names("me/tem-9", &[], &["me", "tem-9-fix-it/old"]),
             "tem-9-fix-it-2 tem-9-fix-it-2"
         );
+
+        // The name would be in the way of another branch's lock file.
+        assert_eq!(names("topic.LOCK/fix", &[], &["topic"]), own);
     }
 
     #[test]

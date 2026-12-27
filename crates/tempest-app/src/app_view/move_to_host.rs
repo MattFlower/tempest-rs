@@ -3784,7 +3784,7 @@ mod tests {
                     path: host_repo_str.clone(),
                     name: "app".to_owned(),
                     local_repo: Some(repo.path.clone()),
-                    origin: Some(shared_url.clone()),
+                    origin: tempest_core::host_worktrees::RemoteId::of(&shared_url),
                     managed: true,
                 });
                 repo

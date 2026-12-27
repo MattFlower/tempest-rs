@@ -73,7 +73,9 @@ only: a worktree someone asks for is made where they asked.
   indented (`listed_errors`), as what a program said there could pass for another
   host's. A clone that
   is another local repository's (same remote) is not used: its worktrees count
-  against that repository's limit and follow its settings.
+  against that repository's limit and follow its settings. Nor is a host that
+  would have to clone from an address that looks like it has a token in it
+  (`TicketHosts::clone_on`; "Tokens in a remote's address" in `ssh-hosts.md`).
 - **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest
   or a later poll, the tickets after it are still taken, and
   `RepoPickupStatus::waiting` says why in Settings. The label is checked again on

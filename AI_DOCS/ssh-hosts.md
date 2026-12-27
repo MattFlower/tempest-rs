@@ -108,9 +108,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   local repository's remote to `~/tempest/repos/<name>` with the host's
   own git and access (or this Mac's keys, when the ssh-agent is forwarded
   there: see "SSH agent" below) (a directory already there is used only if it is a
-  main checkout of the same remote). A sign-in in the remote's address (a token
-  in an `https://` one) is this Mac's: the host is given the address without it,
-  and no message shows it (`without_sign_in`); fetch `origin` (a failure is a
+  main checkout of the same remote; what its address may hold is under
+  "Tokens in a remote's address" below); fetch `origin` (a failure is a
   warning); `git worktree add` under `~/tempest/worktrees/<repo
   slug>/<name>`, a new branch from the remote's default branch, or an
   existing branch by name; then the linked local repository's prepare
@@ -123,6 +122,26 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   that could not be run is a `prepare_error`. A listing that failed is a
   `list_error`, and `listed` then has only the new worktree. Its path is
   resolved before it is made for the same reason.
+- **Tokens in a remote's address.** They can be this Mac's or the host's, and
+  neither is written down here or shown.
+  - *This Mac's sign-in* (`https://token@…`) is not given to a host
+    (`without_sign_in`). A token in the path is part of where the address
+    leads, so a host cannot clone without it. `may_hold_token` guesses from how
+    the parts of the path look; then New Worktree asks before it sends the
+    address, and a ticket, with nobody to ask, does not go to a host that would
+    have to clone (`TicketHosts::clone_on`).
+  - *The host's* are in its Git's settings. `hosts.json` has no address:
+    `HostRepo::origin` is a `RemoteId`, a digest of the normalized one, equal
+    for two addresses exactly when `same_remote` is true of them. It is saved as
+    `remoteId`. Up to 0.55 the address was, as `origin`; one that is read is
+    turned into an id, and `HostFolders::load_to_keep` takes it out of the file
+    when the app starts.
+    `probe_repo` returns the address without its sign-in, to be compared and
+    then dropped.
+  - *What a host's Git says of a failure* can name an address from its
+    settings. Show it with `RunOutput::reason()`, which leaves out sign-ins and
+    drops text that was cut off, never from `stderr` directly. An address
+    itself is shown with `shown_address`.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.

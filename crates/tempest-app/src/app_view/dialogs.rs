@@ -1104,9 +1104,16 @@ impl AppView {
     }
 
     pub(super) fn fail_dialog(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
-        self.forget_dialog_placement(cx);
         if let Some(state) = &mut self.dialog {
             state.error = Some(error.into());
+        }
+        self.stop_dialog_work(cx);
+    }
+
+    /// Give the open dialog back to the user, to be submitted again.
+    pub(super) fn stop_dialog_work(&mut self, cx: &mut Context<Self>) {
+        self.forget_dialog_placement(cx);
+        if let Some(state) = &mut self.dialog {
             state.busy = false;
         }
         cx.notify();

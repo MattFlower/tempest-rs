@@ -20,7 +20,7 @@ use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_core::host_worktrees::{
-    self, Cloned, HostRunner, RunOutput, StartHostWorktree, StartedHostWorktree,
+    self, Cloned, HostRunner, RemoteId, RunOutput, StartHostWorktree, StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostListing, HostRepo};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
@@ -544,7 +544,7 @@ impl AppView {
                 .map(|repo| repo.path.clone())
         });
         // Failing that, one kept there whose remote is this one's.
-        let others: Vec<(String, String)> = core
+        let others: Vec<(String, RemoteId)> = core
             .host_folders
             .repos
             .iter()
@@ -555,10 +555,11 @@ impl AppView {
         let paths = core.paths.clone();
         let asked = request.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let started = cx
+            let local_repo = asked.local_repo.clone();
+            let (repo, origin, prepare) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (origin, prepare) = match (&asked.local_repo, &manager) {
+                    let (origin, prepare) = match (&local_repo, &manager) {
                         (Some(local), Some(manager)) => {
                             let manager = manager.lock();
                             (manager.origin_url(local), manager.repo_settings(local).prepare_script)
@@ -566,12 +567,41 @@ impl AppView {
                         _ => (None, String::new()),
                     };
                     let repo = known.or_else(|| {
-                        let origin = origin.as_deref()?;
+                        let origin = RemoteId::of(origin.as_deref()?)?;
                         others
-                            .iter()
-                            .find(|(_, theirs)| host_worktrees::same_remote(theirs, origin))
-                            .map(|(path, _)| path.clone())
+                            .into_iter()
+                            .find(|(_, theirs)| *theirs == origin)
+                            .map(|(path, _)| path)
                     });
+                    (repo, origin, prepare)
+                })
+                .await;
+            // To clone it, the host is given the address, with a token in its path.
+            let to_clone = origin.as_deref().filter(|_| repo.is_none());
+            if let Some(address) = to_clone.filter(|url| host_worktrees::may_hold_token(url)) {
+                let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                    window.prompt(
+                        gpui_kit::PromptLevel::Warning,
+                        &format!("Send this repository's address to {}?", asked.machine),
+                        Some(&format!(
+                            "The address of its remote, {}, looks like it has a token in its path. {} needs that token to clone the repository, and keeps it in the clone, where others who can read that folder can see it.",
+                            host_worktrees::shown_address(address),
+                            asked.machine
+                        )),
+                        &["Send and Clone", "Cancel"],
+                        cx,
+                    )
+                }) else {
+                    return;
+                };
+                if answer.await != Ok(0) {
+                    let _ = this.update(cx, |this, cx| this.stop_dialog_work(cx));
+                    return;
+                }
+            }
+            let started = cx
+                .background_executor()
+                .spawn(async move {
                     let runner = HcRunner { host, machine: asked.machine.clone() };
                     let started = host_worktrees::start_worktree(
                         &runner,
@@ -631,7 +661,7 @@ impl AppView {
             path: started.repo.clone(),
             name: last_part(&started.repo),
             local_repo: request.local_repo.clone(),
-            origin: started.origin.clone(),
+            origin: started.origin.as_deref().map(RemoteId::of_clone),
             managed: started.cloned == Some(Cloned::New),
         };
         // Those that are gone are left to `sync_host_repos`: not all may be
@@ -773,7 +803,7 @@ impl AppView {
                         name: last_part(&main),
                         path: main.clone(),
                         local_repo,
-                        origin,
+                        origin: origin.as_deref().map(RemoteId::of_clone),
                         managed: false,
                     };
                     this.core.update(cx, |core, _| {
@@ -1433,7 +1463,7 @@ mod tests {
             let there = kept.repo_at("box", &clone).expect("the clone is kept");
             assert!(there.managed);
             assert_eq!(there.local_repo.as_deref(), Some(repo.path.as_str()));
-            assert_eq!(there.origin.as_deref(), Some("git@example.test:team/app.git"));
+            assert_eq!(there.origin, RemoteId::of("git@example.test:team/app.git"));
             assert!(app.is_linked_host_repo(there, cx));
             let names: Vec<(String, Option<String>)> = kept
                 .worktrees_of(there)
@@ -1556,5 +1586,78 @@ mod tests {
                 })
             })
         });
+    }
+
+    /// A host that has to clone a repository whose address looks like it has a
+    /// token in it is given the address only once the user agrees, and
+    /// `hosts.json` has nothing of it.
+    #[gpui_kit::test]
+    fn a_host_is_sent_what_may_be_a_token_only_once_the_user_agrees(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("tk") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let (scratch, view, cx) = app_on_repo(cx);
+        let bare = scratch.repo.parent().unwrap().join("remote.git");
+        git(&scratch.repo, &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+        let token = "a1b2c3d4e5f6a7b8c9d0";
+        let address = format!("https://forge.test/{token}/team/app.git");
+        git(&scratch.repo, &["remote", "add", "origin", &address]);
+        let config = format!("[url \"{}\"]\n\tinsteadOf = {address}\n", bare.display());
+        std::fs::write(far_home.join(".gitconfig"), config).unwrap();
+
+        let machines = host.client.machines().unwrap();
+        view.update_in(cx, |app, window, cx| {
+            let repo = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.repos[0].clone()
+            });
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_place(Place::Host("box".into()), cx);
+        });
+        cx.simulate_input("far");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert_eq!(title, "Send this repository's address to box?");
+        assert!(detail.contains("https://forge.test/…/team/app.git, looks like"), "{detail}");
+        assert!(!detail.contains(token), "{detail}");
+        cx.simulate_prompt_answer("Cancel");
+        eventually(cx, "the dialog can be used again", |cx| {
+            view.read_with(cx, |app, _| {
+                let state = app.dialog.as_ref().expect("the dialog is still open");
+                !state.busy && state.error.is_none()
+            })
+        });
+        let clone = far_home.join("tempest/repos/app");
+        assert!(!clone.exists());
+
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the question is asked again", |cx| cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Send and Clone");
+        eventually(cx, "the worktree is made on the host", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                    panic!("the dialog failed: {error}");
+                }
+                app.dialog.is_none()
+            })
+        });
+        assert!(clone.join("notes.txt").exists());
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let file = paths.root().join("hosts.json");
+        eventually(cx, "the clone is saved", |_| {
+            std::fs::read_to_string(&file).is_ok_and(|saved| saved.contains("tempest/repos/app"))
+        });
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("remoteId") && !saved.contains(token), "{saved}");
     }
 }

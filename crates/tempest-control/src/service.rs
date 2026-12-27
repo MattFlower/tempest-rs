@@ -2786,6 +2786,7 @@ impl Control {
         folder: &str,
         agent: AgentKind,
         params: LaunchAgentParams,
+        may_start: &dyn Fn(&str) -> Result<(), ControlError>,
     ) -> Result<LaunchAgentResult, ControlError> {
         if params.omlx {
             return Err(ControlError::new(
@@ -2907,6 +2908,7 @@ impl Control {
                 terminal_labels.insert(name.to_owned(), value);
             }
         }
+        may_start(&worktree_path)?;
         let terminal = self
             .hc
             .run(RunParams {
@@ -2944,16 +2946,21 @@ impl Control {
     /// host. That path is taken as it is, where `launch` leaves out the spaces
     /// around the one it is given: a folder's name can end in one, and without
     /// it be another's. `params.worktree` is not looked at.
+    ///
+    /// Preparing a launch takes a while, in which something else can be put
+    /// there. So `may_start` is asked about that path once all else is done, and
+    /// its error keeps the agent from being started.
     pub fn launch_in_host_worktree(
         &mut self,
         worktree_path: &str,
         params: LaunchAgentParams,
+        may_start: &dyn Fn(&str) -> Result<(), ControlError>,
     ) -> Result<LaunchAgentResult, ControlError> {
         let agent = Self::agent_to_launch(&params)?;
         let (machine, folder) = hosts::parse_host_path(worktree_path).ok_or_else(|| {
             ControlError::bad_request(format!("{worktree_path} is not on an SSH host"))
         })?;
-        self.launch_on_machine(machine, folder, agent, params)
+        self.launch_on_machine(machine, folder, agent, params, may_start)
     }
 
     /// The agent `params` ask for, unless it cannot do what they ask of it.
@@ -3003,7 +3010,7 @@ impl Control {
             .and_then(hosts::parse_host_path)
             .map(|(machine, folder)| (machine.to_owned(), folder.to_owned()))
         {
-            return self.launch_on_machine(&machine, &folder, agent, params);
+            return self.launch_on_machine(&machine, &folder, agent, params, &|_| Ok(()));
         }
         let (repos, worktrees) = self.repos_and_worktrees();
         let context =

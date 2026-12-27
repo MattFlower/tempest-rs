@@ -164,8 +164,8 @@ pub(super) struct MadeFrom {
 }
 
 /// What became of a worktree an earlier run made on a host.
-pub(super) enum Found {
-    Kept(KeptOnHost),
+pub(super) enum Found<T = KeptOnHost> {
+    Kept(T),
     /// Its folder is no longer there.
     Gone,
     /// It cannot be taken for the repository's any more, and why.
@@ -613,6 +613,18 @@ impl TicketHosts {
     /// in the clone `made_from` tells of. `Err` when that could not be told.
     /// Before an agent is started there, ask [`Self::not_to_start_in`] too.
     pub fn find(&self, path: &str, made_from: &MadeFrom) -> Result<Found, String> {
+        let repo = match self.find_clone(path, made_from)? {
+            Found::Kept(repo) => repo,
+            Found::Gone => return Ok(Found::Gone),
+            Found::NotOurs(why) => return Ok(Found::NotOurs(why)),
+        };
+        let runner = self.runner(&repo.machine)?;
+        let listed = host_worktrees::list_worktrees(runner.as_ref(), &repo.path)?;
+        Ok(Found::Kept(KeptOnHost { repo, listed }))
+    }
+
+    /// The clone of a worktree that [`Self::find`] looks for.
+    fn find_clone(&self, path: &str, made_from: &MadeFrom) -> Result<Found<HostRepo>, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
             return Ok(Found::NotOurs(format!("{} is not on a host", one_line(path))));
         };
@@ -655,16 +667,28 @@ impl TicketHosts {
                 "{folder_name} on {host_name} is no longer a worktree of this repository"
             )));
         };
-        let listed = host_worktrees::list_worktrees(runner, &probe.main)?;
-        let repo = HostRepo {
+        Ok(Found::Kept(HostRepo {
             machine: machine.to_owned(),
             name: last_part(&probe.main),
             path: probe.main,
             local_repo: Some(self.repo.path.clone()),
             origin: probe.origin,
             managed: false,
-        };
-        Ok(Found::Kept(KeptOnHost { repo, listed }))
+        }))
+    }
+
+    /// Why an agent that waits is not to be started in the worktree at `path`,
+    /// going by what is there now, if so. `Err` when that could not be told.
+    pub fn not_to_start_at(
+        &self,
+        path: &str,
+        made_from: &MadeFrom,
+    ) -> Result<Option<String>, String> {
+        match self.find_clone(path, made_from)? {
+            Found::Kept(clone) => self.not_to_start_in(&clone, made_from),
+            Found::Gone => Ok(Some(format!("{} is gone", one_line(path)))),
+            Found::NotOurs(why) => Ok(Some(why)),
+        }
     }
 
     /// Whether a clone's remote, `theirs`, is what it was when a worktree was

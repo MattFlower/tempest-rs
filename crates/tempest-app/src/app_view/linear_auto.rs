@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::Context;
 use tempest_control::service::{Caller, Control};
-use tempest_control::types::LaunchAgentParams;
+use tempest_control::types::{ControlError, LaunchAgentParams};
 use tempest_core::config::{
     IssueTracker, LinearRepoConfig, Paths, PerTracker, RepoSettings, write_atomic_private_under,
 };
@@ -369,6 +369,19 @@ pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
     update_pending_launches(paths, |map| {
         map.retain(|path, launch| path != worktree_path || launch.is_started(paths) != Some(true));
     });
+}
+
+/// What [`Control::launch_in_host_worktree`] fails with when the worktree is not
+/// what it was made as any more.
+const NOT_THE_WORKTREE: &str = "not_the_worktree";
+
+/// Drop a launch that is not to be carried out any more. Returns what the user
+/// is told.
+fn give_up(paths: &Paths, launch: &PendingLinearLaunch, why: &str) -> (String, String) {
+    update_pending_launches(paths, |map| {
+        map.remove(&launch.worktree_path);
+    });
+    (launch.issue_label.to_ascii_uppercase(), format!("Its agent was not started: {why}."))
 }
 
 /// Best-effort rollback of a claim when local worktree creation or
@@ -1157,11 +1170,8 @@ impl AppCore {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
                                 Ok(Found::NotOurs(why)) => {
-                                    failed_issues.push((
-                                        entry.issue_label.to_ascii_uppercase(),
-                                        format!("Its agent was not started: {why}."),
-                                    ));
-                                    (false, None)
+                                    failed_issues.push(give_up(&paths, &entry, &why));
+                                    continue;
                                 }
                                 Err(why) => {
                                     has_remaining_pending = true;
@@ -1229,13 +1239,7 @@ impl AppCore {
                             match refused {
                                 Ok(None) => {}
                                 Ok(Some(why)) => {
-                                    failed_issues.push((
-                                        entry.issue_label.to_ascii_uppercase(),
-                                        format!("Its agent was not started: {why}."),
-                                    ));
-                                    update_pending_launches(&paths, |map| {
-                                        map.remove(&entry.worktree_path);
-                                    });
+                                    failed_issues.push(give_up(&paths, &entry, &why));
                                     continue;
                                 }
                                 Err(why) => {
@@ -1288,7 +1292,21 @@ impl AppCore {
                                 ..Default::default()
                             };
                             let launched = if there {
-                                control.launch_in_host_worktree(&entry.worktree_path, params)
+                                // Waiting for a slot and preparing the launch
+                                // took a while.
+                                let may_start = |path: &str| match ticket_hosts
+                                    .not_to_start_at(path, &entry.made_from)
+                                {
+                                    Ok(None) => Ok(()),
+                                    Ok(Some(why)) => {
+                                        Err(ControlError::new(409, NOT_THE_WORKTREE, why))
+                                    }
+                                    Err(why) => {
+                                        Err(ControlError::new(503, "host_unreachable", why))
+                                    }
+                                };
+                                let path = &entry.worktree_path;
+                                control.launch_in_host_worktree(path, params, &may_start)
                             } else {
                                 control.launch(params)
                             };
@@ -1310,6 +1328,9 @@ impl AppCore {
                                         tab,
                                         first_prompt: None,
                                     });
+                                }
+                                Err(err) if err.code == NOT_THE_WORKTREE => {
+                                    failed_issues.push(give_up(&paths, &entry, &err.message));
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
@@ -5002,7 +5023,29 @@ mod tests {
         let args = |folder: &str| Path::new(folder).join(".args");
         eventually(cx, "the worktree is listed", |_| is_saved(&paths, &made.path));
 
-        // It is started in that folder, not in the one without the space.
+        // 1. Another project is put there while the launch is prepared, which
+        //    asks the host for Tempest's helpers.
+        let helper = Path::new(&home).join(".local/share/tempest/bin/tempest");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        let another = "git@example.test:team/another.git";
+        let script = format!("#!/bin/sh\ngit -C '{clone}' remote set-url origin {another}\n");
+        std::fs::write(&helper, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&helper, mode).unwrap();
+        record();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("it is not started");
+        assert!(
+            error.starts_with("TEM-1: Its agent was not started: the remote of ")
+                && error.ends_with(" is not what it was when its worktree was made."),
+            "{error}"
+        );
+        assert!(!file.exists(), "it is given up");
+        std::fs::remove_file(&helper).unwrap();
+        let own = "git@example.test:team/app.git";
+        git(Path::new(&clone), &["remote", "set-url", "origin", own]);
+
+        // 2. It is started in that folder, not in the one without the space.
         record();
         poll(&view, &repo, 1, cx);
         eventually(cx, "the agent starts", |_| args(&spaced).exists());

@@ -4255,11 +4255,28 @@ mod tests {
         // is chosen first.
         let linux = [HostOs::Linux];
         let _held = hosts("vps", cx).place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let issue = ticket("TEM-1", "me/task");
+        let no_clone = format!("box: {clone} is not a Git repository's main checkout");
+
+        // 1. Where neither can provide the repository, or `vps` can and then
+        //    cannot make the worktree, what is wrong with each is said.
+        for blocked in ["tempest/repos/app", "tempest/worktrees"] {
+            let file = Path::new(&home).join(blocked);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            let hosts = hosts("box", cx);
+            let place = hosts.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+            let why = hosts.make(place, &linux, &issue).err().expect("no worktree");
+            let (first, second) = why.split_once('\n').unwrap_or_else(|| panic!("{why}"));
+            assert_eq!(first, no_clone);
+            assert!(second.starts_with("vps: ") && second.contains(blocked), "{why}");
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        // 2. With nothing in the way there, it is made on `vps`.
         let hosts = hosts("box", cx);
         let place = hosts.place(&linux).unwrap_or_else(|why| panic!("{why}"));
-        let made = hosts
-            .make(place, &linux, &ticket("TEM-1", "me/task"))
-            .unwrap_or_else(|why| panic!("{why}"));
+        let made = hosts.make(place, &linux, &issue).unwrap_or_else(|why| panic!("{why}"));
         assert!(made.path.starts_with("ssh://vps/"), "{}", made.path);
         assert_eq!(made.kept.repo.path, format!("{home}/tempest/repos/app"));
         // `box` was tried, and is not again in this poll.

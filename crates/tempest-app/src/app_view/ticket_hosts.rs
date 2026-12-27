@@ -347,31 +347,34 @@ impl TicketHosts {
 
     /// Make the worktree for a ticket that asks for `systems`, on the host
     /// chosen for it or, where the repository cannot be had there, on another
-    /// that suits it. `Err` says why the first could not. Once making the
-    /// worktree has begun no other host is tried: it may be there, and its
-    /// prepare script have run, whatever went wrong after.
+    /// that suits it. `Err` says what went wrong on each host tried, a line or
+    /// more for each. Once making the worktree has begun no other host is
+    /// tried: it may be there, and its prepare script have run, whatever went
+    /// wrong after.
     pub fn make(
         &self,
         mut place: TicketPlace,
         systems: &[HostOs],
         detail: &IssueDetail,
     ) -> Result<HostTicketWorktree, String> {
-        let mut first_error = None;
+        let mut errors = Vec::new();
         let checkout = loop {
-            let error = match self.checkout_on(&place) {
+            match self.checkout_on(&place) {
                 Ok(checkout) => break checkout,
-                Err(error) => format!("{}: {error}", place.machine),
-            };
+                Err(error) => errors.push(format!("{}: {error}", place.machine)),
+            }
             self.unfit.borrow_mut().insert(place.machine.clone());
-            let first_error = first_error.get_or_insert(error);
             // Its room is let go first: it may be what the next one lacks.
             drop(place);
             place = match self.place(systems) {
                 Ok(next) => next,
-                Err(_) => return Err(std::mem::take(first_error)),
+                Err(_) => return Err(errors.join("\n")),
             };
         };
-        self.make_in(place, checkout, detail)
+        self.make_in(place, checkout, detail).map_err(|error| {
+            errors.push(error);
+            errors.join("\n")
+        })
     }
 
     /// Find or make the repository's clone on the host chosen.

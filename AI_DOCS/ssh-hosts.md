@@ -94,7 +94,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   local repository's remote to `~/tempest/repos/<name>` with the host's
   own git and access (or this Mac's keys, when the ssh-agent is forwarded
   there: see "SSH agent" below) (a directory already there is used only if it is a
-  main checkout of the same remote); fetch `origin` (a failure is a
+  main checkout of the same remote). A sign-in in the remote's address (a token
+  in an `https://` one) is this Mac's: the host is given the address without it,
+  and no message shows it (`without_sign_in`); fetch `origin` (a failure is a
   warning); `git worktree add` under `~/tempest/worktrees/<repo
   slug>/<name>`, a new branch from the remote's default branch, or an
   existing branch by name; then the linked local repository's prepare

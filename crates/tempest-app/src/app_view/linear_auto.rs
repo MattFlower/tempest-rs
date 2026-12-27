@@ -41,7 +41,7 @@ use tempest_core::worktree::{SourceRepo, Worktree};
 use tempest_linear::{ClaimOutcome, Error as LinearError, TeamWithStates};
 
 use super::core::AppCore;
-use super::ticket_hosts::{HostTicketWorktree, KeptOnHost, host_env, is_on_host, runs_here};
+use super::ticket_hosts::{Found, HostTicketWorktree, KeptOnHost, host_env, is_on_host, runs_here};
 
 /// How often the loop checks whether any repository is due for a Linear poll.
 const TICK: Duration = Duration::from_secs(5);
@@ -204,6 +204,8 @@ struct PendingLinearLaunch {
     issue_title: String,
     agent_kind: AgentKind,
     prompt: String,
+    /// The remote of the clone a worktree on a host was made in.
+    host_origin: Option<String>,
 }
 
 impl PendingLinearLaunch {
@@ -217,6 +219,7 @@ impl PendingLinearLaunch {
             "issueTitle": self.issue_title,
             "agentKind": self.agent_kind,
             "prompt": self.prompt,
+            "hostOrigin": self.host_origin,
         })
     }
 
@@ -234,6 +237,7 @@ impl PendingLinearLaunch {
             issue_title: v["issueTitle"].as_str()?.to_owned(),
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
+            host_origin: v["hostOrigin"].as_str().map(str::to_owned),
         })
     }
 }
@@ -364,6 +368,14 @@ impl TicketWorktree {
         match self {
             Self::Here(created) => created.notice(),
             Self::OnHost(made) => (!made.notes.is_empty()).then(|| made.notes.join("\n")),
+        }
+    }
+
+    /// The remote of the clone it was made in, if on a host.
+    fn host_origin(&self) -> Option<String> {
+        match self {
+            Self::Here(_) => None,
+            Self::OnHost(made) => made.made_from(),
         }
     }
 
@@ -888,7 +900,7 @@ impl AppCore {
         let host = self.host.clone();
         let paths = self.paths.clone();
         let hook_binary = self.hook_binary.clone();
-        let ticket_hosts = self.ticket_hosts(&repo, manager.clone());
+        let ticket_hosts = self.ticket_hosts(&repo, manager.clone(), agent_kind);
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -917,8 +929,17 @@ impl AppCore {
                     for entry in pending_for_repo {
                         let there = is_on_host(&entry.worktree_path);
                         let (exists, on_host) = if there {
-                            match ticket_hosts.find(&entry.worktree_path) {
-                                Ok(found) => (found.is_some(), found),
+                            let made_from = entry.host_origin.as_deref();
+                            match ticket_hosts.find(&entry.worktree_path, made_from) {
+                                Ok(Found::Kept(kept)) => (true, Some(kept)),
+                                Ok(Found::Gone) => (false, None),
+                                Ok(Found::NotOurs(why)) => {
+                                    failed_issues.push((
+                                        entry.issue_label.to_ascii_uppercase(),
+                                        format!("Its agent was not started: {why}."),
+                                    ));
+                                    (false, None)
+                                }
                                 Err(why) => {
                                     has_remaining_pending = true;
                                     failed_issues.push((
@@ -1540,6 +1561,7 @@ impl AppCore {
                                 issue_title: detail.title.clone(),
                                 agent_kind,
                                 prompt: prompt.clone(),
+                                host_origin: created.host_origin(),
                             };
                             update_pending_launches(&paths, |map| {
                                 map.insert(worktree_path.clone(), pending_record);
@@ -1874,6 +1896,7 @@ mod tests {
     use tempest_core::host_os::HostOs;
     use tempest_core::issue::IssueLinkStore;
     use tempest_core::placement::PlacementConfig;
+    use tempest_core::types::AgentKind;
     use tempest_core::worktree::SourceRepo;
     use tempest_linear::credentials::{MemoryStore, Saved};
     use tempest_linear::fake::{FakeLinear, comment_json, issue_json};
@@ -1932,14 +1955,18 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
+            host_origin: Some("git@example.test:team/app.git".into()),
         };
         let read = |value: &serde_json::Value| {
-            super::PendingLinearLaunch::from_json(value).map(|launch| launch.tracker)
+            let launch = super::PendingLinearLaunch::from_json(value).unwrap();
+            (launch.tracker, launch.host_origin)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
-        assert_eq!(read(&kept), Some(IssueTracker::Ptrack));
+        let origin = Some("git@example.test:team/app.git".to_owned());
+        assert_eq!(read(&kept), (IssueTracker::Ptrack, origin));
         kept.as_object_mut().unwrap().remove("tracker");
-        assert_eq!(read(&kept), Some(IssueTracker::Linear));
+        kept.as_object_mut().unwrap().remove("hostOrigin");
+        assert_eq!(read(&kept), (IssueTracker::Linear, None));
     }
 
     #[gpui_kit::test]
@@ -2645,6 +2672,7 @@ mod tests {
                             issue_title: "Second repo ticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
+                            host_origin: None,
                         },
                     );
                 });
@@ -3661,6 +3689,18 @@ mod tests {
         max: usize,
         cx: &mut gpui_kit::VisualTestContext,
     ) -> Option<String> {
+        let (error, waiting) = poll_for_error(view, repo, max, cx);
+        assert_eq!(error, None);
+        waiting
+    }
+
+    /// [`poll`], returning what went wrong and what tickets wait for.
+    fn poll_for_error(
+        view: &gpui_kit::Entity<AppView>,
+        repo: &SourceRepo,
+        max: usize,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> (Option<String>, Option<String>) {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
                 let config = LinearRepoConfig {
@@ -3675,8 +3715,7 @@ mod tests {
         wait_for_poll(view, repo, cx);
         view.read_with(cx, |app, cx| {
             let status = app.core.read(cx).linear_auto.status[&repo.path].clone();
-            assert_eq!(status.last_error, None);
-            status.waiting
+            (status.last_error, status.waiting)
         })
     }
 
@@ -3823,7 +3862,8 @@ mod tests {
         let (hosts, paths) = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.set_takes_work("box", true);
-                (core.ticket_hosts(&repo, core.manager.clone().unwrap()), core.paths.clone())
+                let manager = core.manager.clone().unwrap();
+                (core.ticket_hosts(&repo, manager, AgentKind::Claude), core.paths.clone())
             })
         });
         let why = hosts.place(&[HostOs::Windows]).err().expect("no such host");
@@ -3863,15 +3903,19 @@ mod tests {
         assert!(why.contains("box is busy"), "{why}");
 
         // 2. Tempest ended before the agent was started: it is started by
-        //    the next poll, and the worktree is listed. One that is gone
-        //    from the host is forgotten.
-        let pending = |path: &str| {
+        //    the next poll, and the worktree is listed, though the remote's
+        //    address has changed here since. One that is gone from the host
+        //    is forgotten.
+        let made_from = again.made_from().expect("the clone's remote");
+        assert_eq!(made_from, "git@example.test:team/app.git");
+        let pending = |id: &str, path: &str| {
             json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
-                "worktreePath": path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
+                "agentKind": "claude", "prompt": "Go on with it", "hostOrigin": made_from,
             })
         };
+        git(&scratch.repo, &["remote", "set-url", "origin", "git@example.test:new/name.git"]);
         let gone = format!("{}-gone", again.path);
         // Another project is where a third was.
         let other = format!("{}-other", again.path);
@@ -3881,11 +3925,19 @@ mod tests {
         let origin = "git@example.test:team/other.git";
         git(Path::new(&other_folder), &["remote", "add", "origin", origin]);
         let left = json!({
-            &again.path: pending(&again.path), &gone: pending(&gone), &other: pending(&other),
+            &again.path: pending("TEM-1", &again.path),
+            &gone: pending("TEM-2", &gone),
+            &other: pending("TEM-3", &other),
         });
         let file = paths.root().join("linear-pending-launches.json");
         std::fs::write(&file, left.to_string()).unwrap();
-        poll(&view, &repo, 1, cx);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        // The user hears of the one that is given up.
+        let told = format!(
+            "TEM-3: Its agent was not started: {other_folder} on box is no longer a worktree of \
+             this repository."
+        );
+        assert_eq!(error, Some(told));
         assert!(!file.exists(), "nothing is left to start");
         let args = Path::new(&folder_of(&again.path)).join(".args");
         eventually(cx, "the agent starts", |_| args.exists());
@@ -3914,7 +3966,7 @@ mod tests {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
                     core.host_folders.set_takes_work("box", true);
-                    core.ticket_hosts(&repo, core.manager.clone().unwrap())
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
                 })
             })
         };
@@ -3971,5 +4023,39 @@ mod tests {
             app.core.update(cx, |core, _| core.machines[0].id = "another".into());
         });
         assert!(refusal(&hosts(cx)).contains("no connected Linux host"));
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_waits_for_a_host_that_has_its_agent(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tv", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
+        });
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        // Only what the system comes with, whatever the machine that runs
+        // the tests has.
+        let profiles = [".profile", ".zprofile", ".bash_profile"].map(|name| {
+            let file = Path::new(&home).join(name);
+            let with_agent = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, "PATH=/usr/bin:/bin; export PATH\n").unwrap();
+            (file, with_agent)
+        });
+        assert_eq!(
+            poll(&view, &repo, 1, cx).as_deref(),
+            Some("TEM-1 is only for Linux: Claude is not installed on box.")
+        );
+        assert_eq!(state(&fake, "TEM-1"), "Todo");
+        assert!(!Path::new(&home).join("tempest/repos").exists(), "nothing is cloned for it");
+
+        // Once it is installed, the next poll finds it.
+        for (file, with_agent) in profiles {
+            std::fs::write(file, with_agent).unwrap();
+        }
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
     }
 }

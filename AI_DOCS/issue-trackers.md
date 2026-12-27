@@ -48,7 +48,9 @@ only: a worktree someone asks for is made where they asked.
 - **Here if at all possible.** Tickets without such a label, and any that name
   this Mac's system, are taken here as ever, however busy this Mac is. The rest
   need a host that is connected, takes new worktrees (`takesWork`, the user's
-  consent to clone and work there), runs the system and is not busy
+  consent to clone and work there), runs the system, has the agent on its login
+  shell's `PATH` (`host_agent_probe_argv`: starting one that is missing would
+  succeed and leave a claimed ticket to nobody) and is not busy
   (`placement::place_on_host`). One where the repository cannot be
   had is passed over for the rest of the poll and the next is tried; once making
   the worktree has begun, no other is. A clone that
@@ -66,7 +68,10 @@ only: a worktree someone asks for is made where they asked.
 - **It is made without the manager's lock**, since a first clone can take
   minutes. If its agent cannot be started it is taken back, unless an agent turns
   out to run there: the answer can be lost with the line. A launch left over from
-  an earlier run goes ahead only if the folder is still this repository's.
+  an earlier run goes ahead only if the folder is still this repository's
+  (`TicketHosts::find`): in a clone of its remote as it is now or as it was when
+  the worktree was made (`hostOrigin`). It is kept while the host cannot say, and
+  the user is told when it is given up, unless the folder is simply gone.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

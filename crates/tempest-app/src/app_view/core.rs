@@ -25,7 +25,7 @@ use tempest_core::config::{
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
-use tempest_core::types::PaneTabKind;
+use tempest_core::types::{AgentKind, PaneTabKind};
 use tempest_core::worktree::{SidebarInfo, SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{HcNotice, HcTerminal};
 use tempest_term::hosted::SessionHost;
@@ -768,6 +768,7 @@ impl AppCore {
         &self,
         repo: &SourceRepo,
         manager: Arc<Mutex<WorktreeManager>>,
+        agent: AgentKind,
     ) -> TicketHosts {
         let systems = self.machines.iter().filter_map(|machine| {
             let os = self.host_helpers.get(&machine.name)?.os()?;
@@ -790,6 +791,7 @@ impl AppCore {
             config: self.config.placement.clone().unwrap_or_default(),
             folders: self.host_folders.clone(),
             repo: repo.clone(),
+            agent,
             systems: systems.collect(),
             own: self.worktrees_on_hosts(&repo.path),
         })

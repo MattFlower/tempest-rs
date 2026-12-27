@@ -26,7 +26,7 @@ use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages, unique_issue_names,
 };
 use tempest_core::placement::{self, PlacementConfig};
-use tempest_core::types::VcsType;
+use tempest_core::types::{AgentKind, VcsType};
 use tempest_core::worktree::{SourceRepo, WorktreeManager};
 use tempest_hc::HcClient;
 
@@ -79,6 +79,8 @@ pub(super) struct TicketHostsParts {
     pub config: PlacementConfig,
     pub folders: HostFolders,
     pub repo: SourceRepo,
+    /// The agent the tickets are given to.
+    pub agent: AgentKind,
     /// What each host runs, as far as it is known.
     pub systems: HashMap<String, (Identity, HostOs)>,
     /// The worktrees of the repository on hosts.
@@ -93,6 +95,9 @@ pub(super) struct TicketHosts {
     config: PlacementConfig,
     folders: HostFolders,
     repo: SourceRepo,
+    agent: AgentKind,
+    /// Whether each host asked so far has that agent; none if it did not say.
+    has_agent: RefCell<HashMap<String, Option<bool>>>,
     systems: RefCell<HashMap<String, (Identity, HostOs)>>,
     /// The worktrees of the repository on hosts, with those this poll made.
     own: RefCell<Vec<String>>,
@@ -132,6 +137,15 @@ pub(super) struct KeptOnHost {
     pub listed: Vec<ListedHostWorktree>,
 }
 
+/// What became of a worktree an earlier run made on a host.
+pub(super) enum Found {
+    Kept(KeptOnHost),
+    /// Its folder is no longer there.
+    Gone,
+    /// It cannot be taken for the repository's any more, and why.
+    NotOurs(String),
+}
+
 /// A worktree made on a host for a ticket.
 pub(super) struct HostTicketWorktree {
     /// Its `ssh://` path.
@@ -145,6 +159,11 @@ pub(super) struct HostTicketWorktree {
 }
 
 impl HostTicketWorktree {
+    /// The remote of the clone it was made in.
+    pub fn made_from(&self) -> Option<String> {
+        self.kept.repo.origin.as_deref().map(host_worktrees::without_sign_in)
+    }
+
     pub fn save_images(
         &self,
         images: DownloadedImages,
@@ -161,7 +180,8 @@ impl HostTicketWorktree {
 
 impl TicketHosts {
     pub fn new(parts: TicketHostsParts) -> TicketHosts {
-        let TicketHostsParts { core, manager, paths, config, folders, repo, systems, own } = parts;
+        let TicketHostsParts { core, manager, paths, config, folders, repo, agent, systems, own } =
+            parts;
         TicketHosts {
             core,
             manager,
@@ -169,6 +189,8 @@ impl TicketHosts {
             config,
             folders,
             repo,
+            agent,
+            has_agent: RefCell::default(),
             systems: RefCell::new(systems),
             own: RefCell::new(own),
             unfit: RefCell::default(),
@@ -225,6 +247,27 @@ impl TicketHosts {
         Some((now, os))
     }
 
+    /// Whether a host has the agent the tickets are given to; none if it does
+    /// not say. Asked once a poll: it may be installed before the next one.
+    fn has_agent(&self, machine: &str) -> Option<bool> {
+        if let Some(known) = self.has_agent.borrow().get(machine) {
+            return *known;
+        }
+        let ask = || {
+            let argv = hosts::host_agent_probe_argv(self.agent.as_str())?;
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let runner = self.runner(machine).ok()?;
+            match runner.run(&argv, None, host_worktrees::QUICK).ok()?.code {
+                Some(0) => Some(true),
+                Some(hosts::NO_HOST_AGENT) => Some(false),
+                _ => None,
+            }
+        };
+        let answer = ask();
+        self.has_agent.borrow_mut().insert(machine.to_owned(), answer);
+        answer
+    }
+
     /// Choose a host that runs one of `systems`, and hold its room. `Err`
     /// says why the ticket has to wait.
     pub fn place(&self, systems: &[HostOs]) -> Result<TicketPlace, String> {
@@ -261,6 +304,16 @@ impl TicketHosts {
         }
         let mut machines: Vec<String> = able.keys().cloned().collect();
         machines.sort();
+        // An agent that is not there would leave a claimed ticket to nobody.
+        let suited = machines.clone();
+        machines.retain(|machine| self.has_agent(machine) == Some(true));
+        if machines.is_empty() {
+            let agent = self.agent.default_label();
+            return Err(match suited.iter().find(|machine| self.has_agent(machine).is_none()) {
+                Some(silent) => format!("{silent} did not say whether {agent} is installed there"),
+                None => format!("{agent} is not installed on {}", suited.join(" or ")),
+            });
+        }
         let measured = snapshot(client, &self.config, &self.folders, &machines);
         let placed = placement::place_on_host(&self.paths, &measured)
             .ok_or_else(|| format!("{} busy, or did not answer", is_or_are(&machines)))?;
@@ -398,15 +451,15 @@ impl TicketHosts {
         Ok(())
     }
 
-    /// Look for a worktree of the repository made on a host by an earlier run.
-    /// `Ok(None)` when it is no longer there, or another repository's is.
-    pub fn find(&self, path: &str) -> Result<Option<KeptOnHost>, String> {
+    /// Look for a worktree of the repository made on a host by an earlier run,
+    /// in a clone of `made_from`. `Err` when the host could not say.
+    pub fn find(&self, path: &str, made_from: Option<&str>) -> Result<Found, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
-            return Ok(None);
+            return Ok(Found::NotOurs(format!("{path} is not on a host")));
         };
         let machines = self.core()?.0.machines().map_err(|error| error.to_string())?;
         let Some(known) = machines.iter().find(|known| known.name == machine) else {
-            return Ok(None);
+            return Ok(Found::NotOurs(format!("there is no SSH host called {machine} any more")));
         };
         if !known.is_connected() {
             return Err(format!("{machine} is out of reach"));
@@ -418,14 +471,16 @@ impl TicketHosts {
         let look = ["/bin/sh", "-c", "[ -d \"$1\" ]", "_", folder];
         match runner.run(&look, None, host_worktrees::QUICK)?.code {
             Some(0) => {}
-            Some(1) => return Ok(None),
+            Some(1) => return Ok(Found::Gone),
             _ => return Err(format!("{machine} could not say whether {folder} is there")),
         }
         let there = host_worktrees::probe_repo(runner, folder)?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
         let ours = |main: &str, theirs: Option<&str>| {
+            // The repository's address here can have changed since.
             let same_remote = |theirs| {
-                origin.as_deref().is_some_and(|ours| host_worktrees::same_remote(ours, theirs))
+                let mut known = [origin.as_deref(), made_from].into_iter().flatten();
+                known.any(|ours| host_worktrees::same_remote(ours, theirs))
             };
             match self.folders.repo_at(machine, main).and_then(|kept| kept.local_repo.as_ref()) {
                 Some(local) => *local == self.repo.path,
@@ -435,7 +490,9 @@ impl TicketHosts {
         let Some(probe) = there
             .filter(|probe| probe.toplevel == folder && ours(&probe.main, probe.origin.as_deref()))
         else {
-            return Ok(None);
+            return Ok(Found::NotOurs(format!(
+                "{folder} on {machine} is no longer a worktree of this repository"
+            )));
         };
         let listed = host_worktrees::list_worktrees(runner, &probe.main)?;
         let repo = HostRepo {
@@ -446,7 +503,7 @@ impl TicketHosts {
             origin: probe.origin,
             managed: false,
         };
-        Ok(Some(KeptOnHost { repo, listed }))
+        Ok(Found::Kept(KeptOnHost { repo, listed }))
     }
 }
 

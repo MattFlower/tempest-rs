@@ -650,7 +650,7 @@ fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
     match out.code {
         Some(0) => {}
-        Some(_) => return Err(out.reason()),
+        Some(_) => return Err(without_sign_ins(&out.reason())),
         None => return Err(format!("Finding out where {dir} leads took too long")),
     }
     out.require_complete_utf8("pwd -P")?;
@@ -2161,6 +2161,24 @@ mod tests {
         let error =
             probe_main_checkout(&Slow(&runner, PHYSICAL_SCRIPT, false), &saved).unwrap_err();
         assert!(error.contains("too long"), "{error}");
+        // What is said instead shows no sign-in, as with what git says.
+        struct Refuses<'a>(&'a Scratch);
+        impl HostRunner for Refuses<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if !argv.contains(&PHYSICAL_SCRIPT) {
+                    return self.0.run(argv, cwd, within);
+                }
+                let stderr = "no mount: https://me:s3cret@example.test/team/app".to_owned();
+                Ok(RunOutput { code: Some(1), stderr, ..Default::default() })
+            }
+        }
+        let error = probe_main_checkout(&Refuses(&runner), &saved).unwrap_err();
+        assert!(error.starts_with("no mount: ") && !error.contains("s3cret"), "{error}");
     }
 
     #[test]

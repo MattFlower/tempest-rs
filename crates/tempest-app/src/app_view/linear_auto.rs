@@ -134,6 +134,10 @@ pub(super) struct LinearAutoState {
     /// Repositories known to still have unlaunched worktrees in
     /// `linear-pending-launches.json` waiting for a retry or agent slot.
     pub has_pending_launches: HashSet<String>,
+    /// Whether [`AppCore::list_started_launches`] is at work, and when it last
+    /// was.
+    pub listing_started: bool,
+    pub listed_started: Option<Instant>,
     /// Repositories with a background `repo-settings.json` save in flight from
     /// the sidebar auto-pickup toggle.
     pub saving_auto_pickup: HashSet<String>,
@@ -176,6 +180,8 @@ impl Default for LinearAutoState {
             teams_loading: PerTracker::default(),
             recovered_on_startup: HashSet::new(),
             has_pending_launches: HashSet::new(),
+            listing_started: false,
+            listed_started: None,
             saving_auto_pickup: HashSet::new(),
             pending_auto_pickup_save: HashMap::new(),
         }
@@ -280,30 +286,47 @@ fn update_pending_launches(
     paths: &Paths,
     f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
 ) {
+    let _ = try_update_pending_launches(paths, f);
+}
+
+fn try_update_pending_launches(
+    paths: &Paths,
+    f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
+) -> std::io::Result<()> {
     let _guard = PENDING_LAUNCH_LOCK.lock();
     let mut map = load_pending_launches_unlocked(paths);
     f(&mut map);
     let path = pending_launches_path(paths);
     if map.is_empty() {
-        let _ = std::fs::remove_file(&path);
-    } else {
-        let obj: serde_json::Map<String, serde_json::Value> =
-            map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
-        if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(obj)) {
-            let _ = write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes);
-        }
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
     }
+    let obj: serde_json::Map<String, serde_json::Value> =
+        map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?;
+    write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes).map(drop)
 }
 
 /// Take note that the agent in a worktree was started.
 fn note_started(paths: &Paths, worktree_path: &str) {
-    update_pending_launches(paths, |map| {
-        if !is_on_host(worktree_path) {
-            map.remove(worktree_path);
-        } else if let Some(launch) = map.get_mut(worktree_path) {
+    let forget = |map: &mut BTreeMap<String, PendingLinearLaunch>| {
+        map.remove(worktree_path);
+    };
+    if !is_on_host(worktree_path) {
+        return update_pending_launches(paths, forget);
+    }
+    let noted = try_update_pending_launches(paths, |map| {
+        if let Some(launch) = map.get_mut(worktree_path) {
             launch.started = true;
         }
     });
+    // Left as it was, it would have the agent started again. Without it, the
+    // worktree can only go unlisted. Removing it can work on a full disk.
+    if noted.is_err() {
+        update_pending_launches(paths, forget);
+    }
 }
 
 /// Drop the record of a launch, unless its agent has yet to be started.
@@ -477,8 +500,8 @@ struct PollOutcome {
     move_to_in_progress: bool,
     picked: Vec<PickedUpTicket>,
     recovered: Vec<RecoveredLaunch>,
-    /// Worktrees on hosts, by path, whose agents an earlier run had started
-    /// before they were listed.
+    /// Worktrees on hosts, by path, whose agents turned out to be running
+    /// though no run had got to noting that.
     started_on_hosts: Vec<(String, KeptOnHost)>,
     has_remaining_pending: bool,
     worktrees: Option<Vec<Worktree>>,
@@ -772,6 +795,11 @@ impl AppCore {
         let active_paths: HashSet<String> = repos.iter().map(|r| r.path.clone()).collect();
         self.linear_auto.status.retain(|path, _| active_paths.contains(path));
 
+        let listed = self.linear_auto.listed_started;
+        if listed.is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL) {
+            self.list_started_launches(cx);
+        }
+
         for repo in repos {
             let Some((tracker, cfg)) = self.auto_pickup_config(&repo.path) else {
                 self.linear_auto.status.remove(&repo.path);
@@ -795,6 +823,59 @@ impl AppCore {
                 self.poll_linear_repo(repo, tracker, cfg, cx);
             }
         }
+    }
+
+    /// List the worktrees on hosts whose agents an earlier run started without
+    /// getting to this. It is not left to a poll of the repository, whose
+    /// pickup can be off or paused by now.
+    fn list_started_launches(&mut self, cx: &mut Context<Self>) {
+        if self.host.is_none() || self.linear_auto.listing_started {
+            return;
+        }
+        self.linear_auto.listing_started = true;
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let from = paths.clone();
+            let launches = background.spawn(async move { load_pending_launches(&from) }).await;
+            for launch in launches.into_values().filter(|launch| launch.started) {
+                let hosts = this.update(cx, |this, _| {
+                    // A poll under way lists what it starts when it ends.
+                    let polled = this.linear_auto.in_flight_repos.contains(&launch.repo_path);
+                    let repo = this.repos.iter().find(|repo| repo.path == launch.repo_path)?;
+                    let manager = this.manager.clone().filter(|_| !polled)?;
+                    Some(this.ticket_hosts(repo, manager, launch.agent_kind))
+                });
+                let Ok(Some(hosts)) = hosts else {
+                    continue;
+                };
+                let paths = paths.clone();
+                let (launch, found) = background
+                    .spawn(async move {
+                        let found =
+                            hosts.find(&launch.worktree_path, launch.host_remote.as_deref());
+                        if matches!(found, Ok(Found::Gone | Found::NotOurs(_))) {
+                            forget_started_launch(&paths, &launch.worktree_path);
+                        }
+                        (launch, found)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match found {
+                    Ok(Found::Kept(kept)) => this.keep_on_host(&launch.worktree_path, &kept, cx),
+                    Ok(Found::NotOurs(why)) => this.show_notice(
+                        format!("{}: its worktree is not listed: {why}.", launch.issue_label),
+                        cx,
+                    ),
+                    // Gone, or to be asked about again.
+                    Ok(Found::Gone) | Err(_) => {}
+                });
+            }
+            let _ = this.update(cx, |this, _| {
+                this.linear_auto.listing_started = false;
+                this.linear_auto.listed_started = Some(Instant::now());
+            });
+        })
+        .detach();
     }
 
     /// Poll its tracker for one repository and pick up available tickets up to its
@@ -953,15 +1034,10 @@ impl AppCore {
                     // agent launch never completed (`linear-pending-launches.json`).
                     let pending_for_repo: Vec<PendingLinearLaunch> = load_pending_launches(&paths)
                         .into_values()
-                        .filter(|entry| entry.repo_path == repo.path)
+                        .filter(|entry| entry.repo_path == repo.path && !entry.started)
                         .collect();
                     for entry in pending_for_repo {
                         let there = is_on_host(&entry.worktree_path);
-                        let (given_up, not_yet) = if entry.started {
-                            ("Its worktree is not listed", "Could not list its worktree")
-                        } else {
-                            ("Its agent was not started", "Could not resume pending agent")
-                        };
                         let (exists, on_host) = if there {
                             let made_from = entry.host_remote.as_deref();
                             match ticket_hosts.find(&entry.worktree_path, made_from) {
@@ -970,7 +1046,7 @@ impl AppCore {
                                 Ok(Found::NotOurs(why)) => {
                                     failed_issues.push((
                                         entry.issue_label.to_ascii_uppercase(),
-                                        format!("{given_up}: {why}."),
+                                        format!("Its agent was not started: {why}."),
                                     ));
                                     (false, None)
                                 }
@@ -978,7 +1054,7 @@ impl AppCore {
                                     has_remaining_pending = true;
                                     failed_issues.push((
                                         entry.issue_label.to_ascii_uppercase(),
-                                        format!("{not_yet}: {why}"),
+                                        format!("Could not resume pending agent: {why}"),
                                     ));
                                     continue;
                                 }
@@ -990,10 +1066,6 @@ impl AppCore {
                             update_pending_launches(&paths, |map| {
                                 map.remove(&entry.worktree_path);
                             });
-                            continue;
-                        }
-                        if entry.started {
-                            started_on_hosts.extend(on_host.map(|kept| (entry.worktree_path, kept)));
                             continue;
                         }
                         if let Some(session_host) = &host {
@@ -3788,6 +3860,18 @@ mod tests {
         tempest_linear::provider::detail(Default::default(), &issue)
     }
 
+    /// Whether a worktree on a host is in the saved `hosts.json`.
+    fn is_saved(paths: &super::Paths, path: &str) -> bool {
+        let text = std::fs::read(paths.root().join("hosts.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        let of = |folder: &serde_json::Value, key: &str| folder[key].as_str().unwrap().to_owned();
+        saved["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| format!("ssh://{}{}", of(folder, "machine"), of(folder, "path")) == path)
+    }
+
     /// Let the repository pick up tickets, and wait for a poll to end.
     fn poll(
         view: &gpui_kit::Entity<AppView>,
@@ -3933,7 +4017,7 @@ mod tests {
         assert!(IssueLinkStore::load(&paths).get(&path).is_some());
         let launches = super::pending_launches_path(&paths);
         eventually(cx, "its launch is over", |_| !launches.exists());
-        assert!(tempest_core::hosts::HostFolders::load(&paths).find(&path).is_some());
+        assert!(is_saved(&paths, &path));
 
         // 3. Deleting the worktree moves the ticket to Done, and its place
         //    goes to the next one.
@@ -4047,8 +4131,7 @@ mod tests {
         );
         assert_eq!(error, Some(told));
         eventually(cx, "nothing is left to start or list", |_| !file.exists());
-        let saved = || tempest_core::hosts::HostFolders::load(&paths);
-        assert!(saved().find(&again.path).is_some());
+        assert!(is_saved(&paths, &again.path));
         let args = Path::new(&folder_of(&again.path)).join(".args");
         eventually(cx, "the agent starts", |_| args.exists());
         assert!(std::fs::read_to_string(args).unwrap().contains("Go on with it"));
@@ -4070,21 +4153,25 @@ mod tests {
             "{error}"
         );
         assert!(std::fs::read_to_string(&file).unwrap().contains(&other));
-        //    So is one in a folder that may not be looked into.
+        //    So is one in a folder that may not be looked into, or that
+        //    links into one.
         use std::os::unix::fs::PermissionsExt;
         let shut = format!("{other_folder}/shut");
         std::fs::create_dir_all(format!("{shut}/task")).unwrap();
         let mode = |mode| {
             std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
         };
-        let within = format!("{other}/shut/task");
-        std::fs::write(&file, json!({ &within: pending("TEM-3", &within) }).to_string()).unwrap();
-        mode(0o000);
-        let (error, _) = poll_for_error(&view, &repo, 2, cx);
-        mode(0o700);
-        let error = error.expect("it is not started");
-        assert!(error.contains("box could not say whether"), "{error}");
-        assert!(std::fs::read_to_string(&file).unwrap().contains(&within));
+        std::os::unix::fs::symlink(format!("{shut}/task"), format!("{other_folder}/link")).unwrap();
+        for within in ["shut/task", "link"].map(|name| format!("{other}/{name}")) {
+            let left = json!({ &within: pending("TEM-3", &within) });
+            std::fs::write(&file, left.to_string()).unwrap();
+            mode(0o000);
+            let (error, _) = poll_for_error(&view, &repo, 2, cx);
+            mode(0o700);
+            let error = error.expect("it is not started");
+            assert!(error.contains("box could not say whether"), "{within}: {error}");
+            assert!(std::fs::read_to_string(&file).unwrap().contains(&within));
+        }
 
         // 4. Tempest ended after the agent was started and before its
         //    worktree was listed: it is listed now, without another agent.
@@ -4105,18 +4192,47 @@ mod tests {
                     core.host_folders.save(&core.paths).unwrap();
                 });
             });
-            assert!(saved().find(&again.path).is_none());
+            assert!(!is_saved(&paths, &again.path));
+        };
+        // Once that it was started is on record, pickup need not be on.
+        let tick_with_pickup_off = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.repo_settings.entry(repo.path.clone()).or_default().linear = None;
+                    core.linear_auto.listed_started = None;
+                    core.poll_linear_auto(cx);
+                    assert!(core.linear_auto.in_flight_repos.is_empty());
+                });
+            });
         };
         for started in [false, true] {
             forget(cx);
             let mut launch = pending("TEM-1", &again.path);
             launch["started"] = json!(started);
             std::fs::write(&file, json!({ &again.path: launch }).to_string()).unwrap();
-            poll(&view, &repo, 2, cx);
+            if started {
+                tick_with_pickup_off(cx);
+            } else {
+                poll(&view, &repo, 2, cx);
+            }
             eventually(cx, "it is listed for good", |_| !file.exists());
-            assert!(saved().find(&again.path).is_some(), "started: {started}");
+            assert!(is_saved(&paths, &again.path), "started: {started}");
             assert_eq!(agents(), 1, "started: {started}");
         }
+        //    One that has moved since is not among those listed.
+        forget(cx);
+        let mut launch = pending("TEM-1", &again.path);
+        launch["started"] = json!(true);
+        std::fs::write(&file, json!({ &again.path: launch }).to_string()).unwrap();
+        let mut kept = again.kept.clone();
+        kept.listed.retain(|listed| !again.path.ends_with(&listed.path));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.keep_on_host(&again.path, &kept, cx));
+        });
+        let repos = || std::fs::read_to_string(&listing).unwrap().contains("\"repos\"");
+        eventually(cx, "its repository is saved", |_| repos());
+        cx.run_until_parked();
+        assert!(file.exists() && !is_saved(&paths, &again.path));
         //    While that cannot be saved, it stays on record.
         forget(cx);
         std::fs::write(&file, json!({ &again.path: pending("TEM-1", &again.path) }).to_string())
@@ -4133,9 +4249,9 @@ mod tests {
         let left = std::fs::read_to_string(&file).unwrap();
         assert!(left.contains(&again.path) && left.contains("\"started\": true"), "{left}");
         std::fs::remove_dir_all(&listing).unwrap();
-        poll(&view, &repo, 2, cx);
+        tick_with_pickup_off(cx);
         eventually(cx, "it is saved after all", |_| !file.exists());
-        assert!(saved().find(&again.path).is_some());
+        assert!(is_saved(&paths, &again.path));
         // An agent that runs there keeps its worktree.
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
     }

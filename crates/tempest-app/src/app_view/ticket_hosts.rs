@@ -37,10 +37,11 @@ pub(super) fn runs_here(systems: &[HostOs]) -> bool {
 }
 
 /// Whether a folder is there: 0 if so, 1 if not, and 2 when that cannot be
-/// told, as when a folder above it may not be looked into.
+/// told, as when a folder above it, or above what it links to, may not be
+/// looked into. The `/.` has `ls` follow a link.
 const IS_THERE_SCRIPT: &str = "\
 [ -d \"$1\" ] && exit 0
-said=$(LC_ALL=C ls -d -- \"$1\" 2>&1) && exit 1
+said=$(LC_ALL=C ls -d -- \"$1/.\" 2>&1) && exit 0
 case $said in *': No such file or directory' | *': Not a directory') exit 1 ;; esac
 exit 2";
 

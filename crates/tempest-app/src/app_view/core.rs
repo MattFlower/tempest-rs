@@ -815,7 +815,7 @@ impl AppCore {
 
     /// List the worktree at `path`, made on a host, in the sidebar. The record
     /// of its launch goes once that is saved, so that quitting before then
-    /// does not lose it. Working copies the host no longer has are left to
+    /// does not lose it, and stays if it is not among those listed. Working copies the host no longer has are left to
     /// `sync_host_repos`, which also closes what is open in them.
     pub(super) fn keep_on_host(&mut self, path: &str, kept: &KeptOnHost, cx: &mut Context<Self>) {
         let KeptOnHost { repo, listed } = kept;
@@ -828,9 +828,14 @@ impl AppCore {
             &|_| true,
         );
         self.host_folders.sync_worktrees(&repo.machine, &repo.path, &all);
+        let listed = self.host_folders.find(path).is_some();
         let (paths, path) = (self.paths.clone(), path.to_owned());
         self.save_host_folders_then(
-            move || super::linear_auto::forget_started_launch(&paths, &path),
+            move || {
+                if listed {
+                    super::linear_auto::forget_started_launch(&paths, &path);
+                }
+            },
             cx,
         );
     }

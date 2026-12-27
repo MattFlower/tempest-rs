@@ -620,6 +620,18 @@ impl TicketHosts {
         let there = host_worktrees::probe_repo(runner, folder)
             .map_err(|error| format!("{host_name}: {error}"))?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
+        // The clone it was made in can be kept by a path that goes through a
+        // link. It stays the one repository, not a second by git's path.
+        let there = there.map(|mut probe| {
+            if self.folders.repo_at(machine, &probe.main).is_none()
+                && let Some(known) =
+                    self.folders.repo_for(machine, &self.repo.path, origin.as_deref())
+                && host_worktrees::leads_to(runner, &known.path, &probe.main) == Ok(true)
+            {
+                probe.main.clone_from(&known.path);
+            }
+            probe
+        });
         let ours = |main: &str, theirs: Option<&str>| {
             // The repository's address here can have changed since.
             let same_remote = |theirs: &str| {

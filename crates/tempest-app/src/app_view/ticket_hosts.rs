@@ -729,9 +729,10 @@ fn last_part(path: &str) -> String {
     path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
 }
 
-/// What went wrong on each host, one after another. Further lines of an error
-/// are indented: what a program said there could pass for another host's.
-fn listed_errors(errors: &[String]) -> String {
+/// What went wrong on each host, or with each ticket, one after another.
+/// Further lines of an error are indented: what a program said there could pass
+/// for another's.
+pub(super) fn listed_errors(errors: &[String]) -> String {
     let errors: Vec<String> = errors.iter().map(|error| error.replace('\n', "\n    ")).collect();
     errors.join("\n")
 }

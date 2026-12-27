@@ -42,7 +42,8 @@ use tempest_linear::{ClaimOutcome, Error as LinearError, TeamWithStates};
 
 use super::core::AppCore;
 use super::ticket_hosts::{
-    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, host_env, is_on_host, runs_here,
+    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, host_env, is_on_host, listed_errors,
+    runs_here,
 };
 
 /// How often the loop checks whether any repository is due for a Linear poll.
@@ -2045,9 +2046,9 @@ impl AppCore {
                 }
 
                 let now = Instant::now();
-                let mut first_failure = None;
+                let mut errors: Vec<String> = outcome.error.into_iter().collect();
                 for (id, err) in outcome.failed_issues {
-                    first_failure.get_or_insert_with(|| format!("{}: {err}", one_line(&id)));
+                    errors.push(format!("{}: {err}", one_line(&id)));
                     this.linear_auto
                         .cooldowns
                         .insert((outcome.repo_path.clone(), id), (now, err));
@@ -2060,7 +2061,12 @@ impl AppCore {
                     .and_then(|s| s.tracker_config(s.tracker()))
                     .map(LinearRepoConfig::effective_max_concurrent)
                     .unwrap_or(LinearRepoConfig::DEFAULT_MAX_CONCURRENT);
-                let new_error = outcome.error.or(first_failure);
+                // All of them: a launch that is given up is not heard of again.
+                let new_error = match &errors[..] {
+                    [] => None,
+                    [one] => Some(one.clone()),
+                    several => Some(listed_errors(several)),
+                };
                 let status = this.linear_auto.status.entry(outcome.repo_path.clone()).or_default();
                 let error_changed = new_error.is_some() && status.last_error != new_error;
                 status.last_checked_ms = Some(now_ms());
@@ -2072,13 +2078,11 @@ impl AppCore {
                     status.last_picked_up = Some(label);
                 }
 
+                if error_changed && let Some(err) = new_error {
+                    notices.push(format!("{tracker} auto-pickup for {repo_name}: {err}"));
+                }
                 if !notices.is_empty() {
                     this.show_notice(notices.join("\n"), cx);
-                } else if error_changed && let Some(err) = new_error {
-                    this.show_notice(
-                        format!("{tracker} auto-pickup for {repo_name}: {err}"),
-                        cx,
-                    );
                 }
 
                 if this.linear_auto.due_now.remove(&outcome.repo_path) {
@@ -4506,21 +4510,34 @@ mod tests {
         git(Path::new(&other_folder), &["init", "-q"]);
         let origin = "ssh://git@example.test:2223/team/app.git";
         git(Path::new(&other_folder), &["remote", "add", "origin", origin]);
+        // A fourth is only a folder now.
+        let plain = format!("{}-plain", again.path);
+        std::fs::create_dir_all(folder_of(&plain)).unwrap();
         let left = json!({
             &again.path: pending("TEM-1", &again.path),
             &gone: pending("TEM-2", &gone),
             &other: pending("TEM-3", &other),
+            &plain: pending("TEM-4", &plain),
         });
         let file = paths.root().join("linear-pending-launches.json");
         std::fs::write(&file, left.to_string()).unwrap();
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
-        // The user hears of the one that is given up.
-        let told = format!(
-            "TEM-3: Its agent was not started: {} on box is no longer a worktree of this \
-             repository.",
-            other_folder.replace('\n', " ")
-        );
-        assert_eq!(error, Some(told));
+        // The user hears of each one that is given up.
+        let not_ours = |id: &str, folder: &str| {
+            format!(
+                "{id}: Its agent was not started: {} on box is no longer a worktree of this \
+                 repository.",
+                folder.replace('\n', " ")
+            )
+        };
+        let given_up =
+            [not_ours("TEM-3", &other_folder), not_ours("TEM-4", &folder_of(&plain))].join("\n");
+        assert_eq!(error.as_ref(), Some(&given_up));
+        view.read_with(cx, |app, cx| {
+            let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
+            assert!(told.starts_with("Resumed agent for Linear issue TEM-1 "), "{told}");
+            assert!(told.ends_with(&given_up), "{told}");
+        });
         eventually(cx, "nothing is left to start or list", |_| !file.exists());
         assert!(is_saved(&paths, &again.path));
         let args = Path::new(&folder_of(&again.path)).join(".args");

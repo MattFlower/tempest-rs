@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
 use tempest_core::config::{Paths, save_repo_paths};
+use tempest_term::hosted::SessionHost;
 
 use super::AppView;
+use crate::host_fs::test_support::ScratchHost;
 
 pub(super) fn git(dir: &Path, args: &[&str]) {
     let done = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
@@ -228,4 +230,47 @@ pub(super) fn add_second_worktree(
         })
     });
     wt_path
+}
+
+/// A host that says it runs Linux, with a stand-in `claude` that writes
+/// down what it was started with, and the repository's remote.
+pub(super) fn linux_host(
+    name: &str,
+    scratch: &Scratch,
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+) -> Option<(ScratchHost, String)> {
+    let Some(host) = ScratchHost::start_with_isolated_home(name) else {
+        eprintln!("skipped: hc is not installed");
+        return None;
+    };
+    let home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > .args.tmp && mv .args.tmp .args\nsleep 60\n";
+    std::fs::write(&claude, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&claude, mode).unwrap();
+    for profile in [".profile", ".zprofile", ".bash_profile"] {
+        let line = format!("PATH={}:$PATH; export PATH\n", bin.display());
+        std::fs::write(home.join(profile), line).unwrap();
+    }
+    let bare = scratch.repo.parent().unwrap().join("remote.git");
+    git(&scratch.repo, &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+    git(&scratch.repo, &["remote", "add", "origin", "git@example.test:team/app.git"]);
+    let rewrite =
+        format!("[url \"{}\"]\n\tinsteadOf = git@example.test:team/app.git\n", bare.display());
+    std::fs::write(home.join(".gitconfig"), rewrite).unwrap();
+
+    let home = home.display().to_string();
+    let machines = host.client.machines().unwrap();
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, _| {
+            core.host = Some(SessionHost::from_client(host.client.clone()));
+            core.machines = machines;
+            core.pretend_linux("box", &home);
+        })
+    });
+    Some((host, home))
 }

@@ -395,7 +395,7 @@ pub(super) fn auto_pickup_group(view: &WeakEntity<AppView>, tracker: IssueTracke
     SettingGroup::new()
         .title("Automatic ticket pickup")
         .description(
-            "Choose a repository's tracker, and configure status names, concurrency limits, per-repository instructions, and automatic pickup in Repository Settings (right-click a repository in the sidebar).",
+            "Choose a repository's tracker, and configure status names, concurrency limits, per-repository instructions, and automatic pickup in Repository Settings (right-click a repository in the sidebar). A ticket labelled macos, linux or windows is only taken where that system runs: on this Mac, or on a connected host that takes new worktrees (Settings → SSH Hosts).",
         )
         .item(
             SettingItem::render(move |_, _, cx| auto_pickup_field(&auto_view, tracker, cx))

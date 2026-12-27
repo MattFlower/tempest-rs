@@ -257,7 +257,15 @@ pub fn choose(
     let Some(because) = local.and_then(|load| load.busy_reason(local_limits)) else {
         return Placement::Here { busy: None };
     };
-    let free = candidates
+    match roomiest(candidates) {
+        Some(machine) => Placement::Host { machine: machine.to_owned(), because: Some(because) },
+        None => Placement::Here { busy: Some(because) },
+    }
+}
+
+/// The host with the most room, of those that are not busy.
+fn roomiest(candidates: &[Candidate]) -> Option<&str> {
+    candidates
         .iter()
         .filter_map(|candidate| Some((candidate, candidate.load?)))
         .filter(|(candidate, load)| load.busy_reason(&candidate.limits).is_none())
@@ -266,13 +274,8 @@ pub fn choose(
                 .total_cmp(&b.utilization(&b_host.limits))
                 .then(a.committed_live().cmp(&b.committed_live()))
                 .then(a_host.machine.cmp(&b_host.machine))
-        });
-    match free {
-        Some((candidate, _)) => {
-            Placement::Host { machine: candidate.machine.clone(), because: Some(because) }
-        }
-        None => Placement::Here { busy: Some(because) },
-    }
+        })
+        .map(|(candidate, _)| candidate.machine.as_str())
 }
 
 // --- Reservations ---
@@ -411,13 +414,35 @@ pub struct Placed {
 /// processes have made, and write this one down before anyone else
 /// chooses. Blocks briefly on a lock: keep it off the main thread.
 pub fn place(paths: &Paths, snapshot: &Snapshot, want: &Want) -> Placed {
+    let decided = reserve(paths, snapshot, |counted| Some(decide(counted, want)));
+    decided.expect("a placement is always decided on")
+}
+
+/// Choose a host for work that this Mac cannot do, however busy this Mac
+/// is, and write it down as [`place`] does. None when every host in the
+/// snapshot is busy or could not be measured.
+pub fn place_on_host(paths: &Paths, snapshot: &Snapshot) -> Option<Placed> {
+    reserve(paths, snapshot, |counted| {
+        let machine = roomiest(&counted.hosts)?.to_owned();
+        Some(Placement::Host { machine, because: None })
+    })
+}
+
+/// Decide on `snapshot` with the reservations on file counted, and write
+/// down what was decided, if anything was.
+fn reserve(
+    paths: &Paths,
+    snapshot: &Snapshot,
+    decide: impl FnOnce(&Snapshot) -> Option<Placement>,
+) -> Option<Placed> {
     let Ok(_lock) = crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) else {
-        return Placed { placement: decide(&counted(paths, snapshot), want), reservation: None };
+        let placement = decide(&counted(paths, snapshot))?;
+        return Some(Placed { placement, reservation: None });
     };
     let now = crate::time::now_ms();
     let mut ledger = load_ledger(paths);
     prune(&mut ledger, &snapshot.occupied, now);
-    let placement = decide(&with_reservations(snapshot, &ledger), want);
+    let placement = decide(&with_reservations(snapshot, &ledger))?;
     let id = uuid::Uuid::new_v4().to_string();
     ledger.entries.push(Reservation {
         id: id.clone(),
@@ -426,7 +451,7 @@ pub fn place(paths: &Paths, snapshot: &Snapshot, want: &Want) -> Placed {
         at_ms: now,
     });
     let reservation = save_ledger(paths, &ledger).ok().map(|()| id);
-    Placed { placement, reservation }
+    Some(Placed { placement, reservation })
 }
 
 /// Name the worktree made for a reservation, so that it is let go once an
@@ -444,12 +469,22 @@ pub fn attach(paths: &Paths, reservation: &str, worktree: &str) {
 
 /// Let a reservation go: its worktree was not made after all.
 pub fn release(paths: &Paths, reservation: &str) {
+    release_those(paths, &|entry| entry.id == reservation);
+}
+
+/// Let go what a worktree that was deleted still held, as one no agent was
+/// seen in does.
+pub fn release_worktree(paths: &Paths, worktree: &str) {
+    release_those(paths, &|entry| entry.worktree.as_deref() == Some(worktree));
+}
+
+fn release_those(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
     let Ok(_lock) = crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) else {
         return;
     };
     let mut ledger = load_ledger(paths);
     let before = ledger.entries.len();
-    ledger.entries.retain(|entry| entry.id != reservation);
+    ledger.entries.retain(|entry| !let_go(entry));
     if ledger.entries.len() != before {
         let _ = save_ledger(paths, &ledger);
     }
@@ -676,6 +711,21 @@ mod tests {
     }
 
     #[test]
+    fn work_only_a_host_can_do_waits_for_room_there_however_free_this_mac_is() {
+        let (_dir, paths) = scratch_paths();
+        let mut snapshot = busy_here_two_hosts();
+        snapshot.local = Some(load(0.0, 8, 0));
+        snapshot.hosts[0].load = None;
+        let picks: Vec<Option<String>> = (0..3)
+            .map(|_| place_on_host(&paths, &snapshot))
+            .map(|placed| Some(placed?.placement.machine()?.to_owned()))
+            .collect();
+        // "a" did not answer; "b" has room for two.
+        assert_eq!(picks, vec![Some("b".to_owned()), Some("b".to_owned()), None]);
+        assert_eq!(load_ledger(&paths).entries.len(), 2, "a refusal reserves nothing");
+    }
+
+    #[test]
     fn a_reservation_ends_when_an_agent_opens_in_its_worktree_or_it_is_let_go() {
         let (_dir, paths) = scratch_paths();
         let mut snapshot = busy_here_two_hosts();
@@ -685,6 +735,10 @@ mod tests {
         let second = place(&paths, &snapshot, &Want::Auto);
         assert_eq!(second.placement.machine(), Some("b"));
         release(&paths, second.reservation.as_deref().unwrap());
+        let third = place(&paths, &snapshot, &Want::Auto);
+        attach(&paths, third.reservation.as_deref().unwrap(), "ssh://b/home/me/wt");
+        release_worktree(&paths, "ssh://b/home/me/wt");
+        assert_eq!(load_ledger(&paths).entries.len(), 1, "the first is still held");
 
         // An agent opened on "a": it is counted as one, and the reservation
         // no longer is as well.

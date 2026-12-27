@@ -54,6 +54,7 @@ mod settings;
 mod status;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod ticket_hosts;
 mod updates;
 mod vcs;
 mod worktree_manager;
@@ -5725,11 +5726,12 @@ impl AppView {
     /// sidebar. It opens the issue, unless its address is not a web address.
     fn render_sidebar_issue_tag(
         &self,
-        worktree: &Worktree,
+        worktree_id: &str,
+        worktree_path: &str,
         issue: &tempest_core::issue::LinkedIssue,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tag_id = format!("worktree-issue-{}", worktree.id);
+        let tag_id = format!("worktree-issue-{worktree_id}");
         let sel_id = tag_id.clone();
         let tag = div()
             .id(SharedString::from(tag_id))
@@ -5748,7 +5750,7 @@ impl AppView {
         let title = tempest_core::markdown::sanitize_terminal_text(&issue.title).replace('\n', " ");
         let title = if title.is_empty() { title } else { format!(": {title}") };
         let tip = format!("{}{title} — Click to open, {cmd} for default browser", issue.label());
-        let wt_path = worktree.path.clone();
+        let wt_path = worktree_path.to_owned();
         let url = issue.url.clone();
         tag.cursor_pointer()
             .hover(|style| style.bg(theme::surface1()))
@@ -6143,7 +6145,8 @@ impl AppView {
                                         .child(div().truncate().child(branch))
                                 }))
                                 .children(linked_issue.map(|issue| {
-                                    self.render_sidebar_issue_tag(worktree, &issue, cx)
+                                    let (id, path) = (&worktree.id, &worktree.path);
+                                    self.render_sidebar_issue_tag(id, path, &issue, cx)
                                 })),
                         )
                     })

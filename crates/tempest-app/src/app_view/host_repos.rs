@@ -11,6 +11,7 @@
 //! by choice, or because this Mac is busy (`tempest_core::placement`) and
 //! a host that takes work has room.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -22,7 +23,7 @@ use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_core::host_worktrees::{
     self, Cloned, HostRunner, RunOutput, StartHostWorktree, StartedHostWorktree,
 };
-use tempest_core::hosts::{self, HostRepo, ListedHostWorktree};
+use tempest_core::hosts::{self, HostFolders, HostRepo, ListedHostWorktree};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
 use tempest_core::worktree::SourceRepo;
@@ -31,6 +32,7 @@ use tempest_term::hosted::SessionHost;
 use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
+use super::ticket_hosts::forget_links;
 use crate::{host_fs, theme};
 
 /// Runs a program on a machine through herdr-core.
@@ -62,6 +64,26 @@ impl HostRunner for HcRunner {
             stdout_lossy,
         })
     }
+}
+
+/// The working copies a host's git listed, with those of the repository
+/// `keep` accepts that are not among them.
+pub(super) fn listed_and(
+    folders: &HostFolders,
+    machine: &str,
+    repo: &str,
+    listed: &[ListedHostWorktree],
+    keep: &dyn Fn(&str) -> bool,
+) -> Vec<ListedHostWorktree> {
+    let missing = folders
+        .of(machine)
+        .filter(|folder| folder.repo.as_deref() == Some(repo) && keep(&folder.path))
+        .filter(|folder| !listed.iter().any(|worktree| worktree.path == folder.path))
+        .map(|folder| ListedHostWorktree {
+            path: folder.path.clone(),
+            branch: folder.branch.clone(),
+        });
+    listed.iter().cloned().chain(missing).collect()
 }
 
 /// Where the New Worktree dialog is to make the worktree.
@@ -670,6 +692,7 @@ impl AppView {
     ) -> bool {
         let (gone, changed) =
             self.core.update(cx, |core, _| core.host_folders.sync_worktrees(machine, repo, listed));
+        self.core.update(cx, |core, cx| core.forget_host_issues(&gone, cx));
         for path in gone {
             self.forget_host_folder(&path, window, cx);
         }
@@ -712,6 +735,9 @@ impl AppView {
         if repos.is_empty() && plain.is_empty() {
             return;
         }
+        // What is made while the host is asked may not be in its answer.
+        let before: HashSet<String> =
+            core.host_folders.of(machine).map(|folder| folder.path.clone()).collect();
         let manager = core.manager.clone();
         let machine = machine.to_owned();
         cx.spawn_in(window, async move |this, cx| {
@@ -773,6 +799,9 @@ impl AppView {
                     changed = true;
                 }
                 for (repo, listed) in listed {
+                    let folders = &this.core.read(cx).host_folders;
+                    let made_since = |path: &str| !before.contains(path);
+                    let listed = listed_and(folders, &machine, &repo, &listed, &made_since);
                     changed |= this.apply_listed_worktrees(&machine, &repo, &listed, window, cx);
                 }
                 if changed {
@@ -906,10 +935,30 @@ impl AppView {
             // Its tabs first, which ends what runs in them.
             let _ =
                 this.update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
+            // The issue it was for, and the repository here whose it was.
+            let Ok((linked, local_repo, settings, trackers, paths)) =
+                this.update_in(cx, |this, _, cx| {
+                    let core = this.core.read(cx);
+                    let local_repo = core
+                        .host_folders
+                        .repo_at(&machine, &repo)
+                        .and_then(|repo| repo.local_repo.clone());
+                    let settings = local_repo
+                        .as_ref()
+                        .and_then(|local| core.repo_settings.get(local))
+                        .cloned()
+                        .unwrap_or_default();
+                    let linked = core.issue_links.get(&path).cloned();
+                    (linked, local_repo, settings, core.trackers.clone(), core.paths.clone())
+                })
+            else {
+                return;
+            };
             let (runner, main, there) =
                 (HcRunner { host, machine: machine.clone() }, repo.clone(), folder.path.clone());
             let force = !matches!(dirty, Ok(0));
-            let (removed, listed) = cx
+            let (gone, name) = (path.clone(), folder.name.clone());
+            let (removed, listed, (ticket_warning, done_ticket)) = cx
                 .background_executor()
                 .spawn(async move {
                     let removed = host_worktrees::remove_worktree(
@@ -919,22 +968,42 @@ impl AppView {
                         force,
                         delete_branch.as_deref(),
                     );
-                    (removed, host_worktrees::list_worktrees(&runner, &main))
+                    let finished = if removed.is_ok() {
+                        placement::release_worktree(&paths, &gone);
+                        if let Some(linked) = &linked {
+                            forget_links(&paths, &[(gone, linked.clone())]);
+                        }
+                        tempest_linear::finish_issue(&trackers, &settings, linked, &name)
+                    } else {
+                        (None, None)
+                    };
+                    (removed, host_worktrees::list_worktrees(&runner, &main), finished)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let mut said = Vec::new();
                 match removed {
-                    Ok(None) => {}
-                    Ok(Some(branch_error)) => {
-                        this.notice.set(format!(
-                            "The worktree was deleted, but its branch was not:\n{branch_error}"
-                        ));
+                    Ok(branch_error) => {
+                        said.extend(branch_error.map(|error| {
+                            format!("The worktree was deleted, but its branch was not:\n{error}")
+                        }));
+                        said.extend(ticket_warning);
+                        this.core.update(cx, |core, cx| {
+                            core.issue_links.remove(&path);
+                            if let Some(ticket) = &done_ticket {
+                                core.clear_local_claim(ticket);
+                            }
+                            // Its place may go to the next ticket right away.
+                            if let Some(local) = &local_repo {
+                                core.trigger_linear_pickup_for_repo(local, false, cx);
+                            }
+                        });
                     }
-                    Err(error) => {
-                        this.notice.set(format!(
-                            "The worktree could not be deleted on {machine}:\n{error}"
-                        ));
-                    }
+                    Err(error) => said
+                        .push(format!("The worktree could not be deleted on {machine}:\n{error}")),
+                }
+                if !said.is_empty() {
+                    this.notice.set(said.join("\n"));
                 }
                 // Whatever is still there is shown again.
                 if let Ok(listed) = listed {
@@ -1110,6 +1179,22 @@ mod tests {
     use super::*;
 
     use tempest_core::placement::{Candidate, PlacementConfig};
+
+    #[test]
+    fn what_is_made_while_a_host_is_asked_is_not_taken_for_gone() {
+        let worktree = |path: &str| ListedHostWorktree { path: path.into(), branch: None };
+        let mut folders = HostFolders::default();
+        let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
+        folders.add_repo(serde_json::from_value(repo).unwrap());
+        folders.sync_worktrees("box", "/r", &["/r", "/old", "/new"].map(worktree));
+        // The host answered before `/new` was made, and `/old` is gone.
+        let made_since = |path: &str| path == "/new";
+        let listed = listed_and(&folders, "box", "/r", &[worktree("/r")], &made_since);
+        let (gone, _) = folders.sync_worktrees("box", "/r", &listed);
+        assert_eq!(gone, ["ssh://box/old"]);
+        assert!(folders.find("ssh://box/new").is_some());
+    }
+
     #[test]
     fn a_refused_key_points_at_forwarding_the_agent() {
         let refused = "Cloning git@github.com:me/app.git failed:\ngit@github.com: Permission denied (publickey).";

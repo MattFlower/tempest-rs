@@ -28,6 +28,7 @@ use tempest_core::config::{McpToolConfig, PathResolver};
 use tempest_core::host_helpers::{
     HostHelpersStatus, describe_install_source, helpers_cache_dir, resolve_helper_binaries,
 };
+use tempest_core::host_os::HostOs;
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
 use tempest_core::placement::{
@@ -61,6 +62,11 @@ impl HostHelperUiState {
             Self::Status(status) => Some(status),
             _ => None,
         }
+    }
+
+    /// What the host runs, as its helpers' check found.
+    pub(super) fn os(&self) -> Option<HostOs> {
+        self.status().and_then(HostHelpersStatus::os)
     }
 
     pub(super) fn remote_home(&self) -> Option<&str> {
@@ -193,6 +199,14 @@ fn add_failure(error: &tempest_hc::HcError, target: &str) -> (String, bool) {
 }
 
 impl AppCore {
+    /// Take a host for one that said it runs Linux, whatever it does run.
+    #[cfg(test)]
+    pub(super) fn pretend_linux(&mut self, machine: &str, home: &str) {
+        let target = tempest_core::host_helpers::HostTarget::LinuxX86_64;
+        let status = HostHelpersStatus::Missing { target, home: home.to_owned() };
+        self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
+    }
+
     /// The paths of the folders on hosts, as worktrees.
     pub(super) fn host_worktree_paths(&self) -> Vec<String> {
         self.host_folders.folders.iter().map(HostFolder::worktree_path).collect()
@@ -1770,12 +1784,13 @@ impl AppView {
         };
         let machine_tag = tagged.then(|| folder.machine.clone());
         let selected = self.selected.as_deref() == Some(path.as_str());
-        let (activity, open_prs) = {
+        let (activity, open_prs, linked_issue) = {
             let core = self.core.read(cx);
             (
                 core.worktree_activity(&path)
                     .filter(|activity| *activity != tempest_core::attention::Activity::Idle),
                 core.sidebar_open_prs(&path),
+                core.issue_links.get(&path).cloned(),
             )
         };
         let group = SharedString::from(format!("host-folder-{path}"));
@@ -1889,7 +1904,10 @@ impl AppView {
                             .text_size(px(11.))
                             .text_color(theme::overlay())
                             .child(Icon::new(under.0).with_size(px(10.)))
-                            .child(div().truncate().child(under.1)),
+                            .child(div().flex_1().min_w_0().truncate().child(under.1))
+                            .children(linked_issue.map(|issue| {
+                                self.render_sidebar_issue_tag(&path, &path, &issue, cx)
+                            })),
                     )
                     .children(self.render_sidebar_expanded_prs(&path, &path, &open_prs, cx)),
             )
@@ -2868,6 +2886,7 @@ impl AppView {
                             });
                         }
                     }
+                    core.forget_host_issues(&all_paths, cx);
                     core.host_folders.remove_machine(&machine);
                     if let Some(lsp) = core.lsp.clone() {
                         let stop_machine = machine.clone();
@@ -3395,6 +3414,12 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .child(agent_hint),
             );
         let takes_work = core.host_folders.takes_work(&name);
+        let work_label = match core.ticket_label_of(&name) {
+            Some(label) => {
+                format!("Take new worktrees when this Mac is busy, and tickets labelled {label}")
+            }
+            None => "Take new worktrees when this Mac is busy".to_owned(),
+        };
         let (work_view, work_machine) = (view.clone(), name.clone());
         let work_row = div()
             .pl(px(15.))
@@ -3405,7 +3430,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                 Checkbox::new(SharedString::from(format!("host-takes-work-{name}")))
                     .small()
                     .checked(takes_work)
-                    .label("Take new worktrees when this Mac is busy")
+                    .label(work_label)
                     .on_click(move |_, _, cx| {
                         let _ = work_view.update(cx, |this, cx| {
                             this.core.update(cx, |core, cx| {

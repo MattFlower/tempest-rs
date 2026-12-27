@@ -25,7 +25,7 @@ use tempest_core::config::{
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
-use tempest_core::types::PaneTabKind;
+use tempest_core::types::{AgentKind, PaneTabKind};
 use tempest_core::worktree::{SidebarInfo, SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{HcNotice, HcTerminal};
 use tempest_term::hosted::SessionHost;
@@ -33,6 +33,7 @@ use tempest_term::osc::ProgressState;
 
 #[cfg(test)]
 use super::load;
+use super::ticket_hosts::{KeptOnHost, TicketHosts, TicketHostsParts, forget_links, runs_here};
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
@@ -758,6 +759,90 @@ pub(crate) struct AppCore {
     #[cfg(test)]
     pub(super) background_loops_started: u32,
     pub(super) _tasks: Vec<Task<()>>,
+}
+
+/// Tickets worked on on hosts ([`super::ticket_hosts`]).
+impl AppCore {
+    /// The hosts as a poll of `repo` is to see them.
+    pub(super) fn ticket_hosts(
+        &self,
+        repo: &SourceRepo,
+        manager: Arc<Mutex<WorktreeManager>>,
+        agent: AgentKind,
+    ) -> TicketHosts {
+        let systems = self.machines.iter().filter_map(|machine| {
+            let os = self.host_helpers.get(&machine.name)?.os()?;
+            Some((machine.name.clone(), ((machine.target.clone(), machine.id.clone()), os)))
+        });
+        TicketHosts::new(TicketHostsParts {
+            core: self.host.clone().map(|host| {
+                let client = host.client().clone();
+                let runner_on =
+                    move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
+                        Box::new(super::host_repos::HcRunner {
+                            host: host.clone(),
+                            machine: machine.to_owned(),
+                        })
+                    };
+                (client, Box::new(runner_on) as _)
+            }),
+            manager,
+            paths: self.paths.clone(),
+            config: self.config.placement.clone().unwrap_or_default(),
+            folders: self.host_folders.clone(),
+            repo: repo.clone(),
+            agent,
+            systems: systems.collect(),
+            own: self.worktrees_on_hosts(&repo.path),
+        })
+    }
+
+    /// The worktrees on hosts of the repository at `repo_path` here.
+    pub(super) fn worktrees_on_hosts(&self, repo_path: &str) -> Vec<String> {
+        self.host_folders
+            .repos_linked_to(repo_path)
+            .flat_map(|repo| self.host_folders.worktrees_of(repo))
+            .map(|folder| folder.worktree_path())
+            .collect()
+    }
+
+    /// The label that sends tickets to `machine`, once it is known what it
+    /// runs; none when that is what this Mac runs, which takes them itself.
+    pub(super) fn ticket_label_of(&self, machine: &str) -> Option<&'static str> {
+        let os = self.host_helpers.get(machine).and_then(hosts::HostHelperUiState::os)?;
+        (!runs_here(&[os])).then(|| os.label())
+    }
+
+    /// List a worktree made on a host in the sidebar. Working copies the
+    /// host no longer has are left to `sync_host_repos`, which also closes
+    /// what is open in them.
+    pub(super) fn keep_on_host(&mut self, kept: &KeptOnHost, cx: &mut Context<Self>) {
+        let KeptOnHost { repo, listed } = kept;
+        self.host_folders.add_repo(repo.clone());
+        let all = super::host_repos::listed_and(
+            &self.host_folders,
+            &repo.machine,
+            &repo.path,
+            listed,
+            &|_| true,
+        );
+        self.host_folders.sync_worktrees(&repo.machine, &repo.path, &all);
+        self.save_host_folders(cx);
+    }
+
+    /// Forget the issues of worktrees that are gone from their hosts, so
+    /// that others made at the same paths do not take them on.
+    pub(super) fn forget_host_issues(&mut self, gone: &[String], cx: &mut Context<Self>) {
+        let linked: Vec<_> = gone
+            .iter()
+            .filter_map(|path| Some((path.clone(), self.issue_links.remove(path)?)))
+            .collect();
+        if linked.is_empty() {
+            return;
+        }
+        let paths = self.paths.clone();
+        cx.background_executor().spawn(async move { forget_links(&paths, &linked) }).detach();
+    }
 }
 
 impl AppCore {

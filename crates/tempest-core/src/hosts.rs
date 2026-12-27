@@ -1598,6 +1598,33 @@ pub fn parse_remote_omlx_probe_output(stdout: &str) -> Option<String> {
     }
 }
 
+/// The program that is the agent of a kind on an SSH host.
+fn host_agent_program(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "claude" => "claude",
+        "codex" => "codex",
+        "pi" => "pi",
+        "antigravity" => "agy",
+        "vibe" => "vibe",
+        _ => return None,
+    })
+}
+
+/// What [`host_agent_probe_argv`] ends with when the agent is not there.
+pub const NO_HOST_AGENT: i32 = 3;
+
+/// Argv that asks an SSH host whether it has the agent of a kind, where
+/// [`host_agent_command`] would find it: on its login shell's `PATH`, and in
+/// `bin_dir` if a launch is given that one ([`HostAgentInjection::bin_dir`]).
+/// Ends with 0 if so and with [`NO_HOST_AGENT`] if not; anything else is no
+/// answer.
+pub fn host_agent_probe_argv(kind: &str, bin_dir: Option<&str>) -> Option<Vec<String>> {
+    let look = format!("command -v \"$1\" >/dev/null 2>&1 || exit {NO_HOST_AGENT}");
+    let arguments = ["-c".to_owned(), look, "_".to_owned(), host_agent_program(kind)?.to_owned()];
+    let line = login_line_with_path("/bin/sh", &arguments, bin_dir);
+    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), line])
+}
+
 /// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host,
 /// with optional hook/MCP injection, session resume, and options.
 pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
@@ -1605,14 +1632,7 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
     if use_omlx && !matches!(spec.kind, "claude" | "codex" | "pi" | "vibe") {
         return None;
     }
-    let program = match spec.kind {
-        "claude" => "claude",
-        "codex" => "codex",
-        "pi" => "pi",
-        "antigravity" => "agy",
-        "vibe" => "vibe",
-        _ => return None,
-    };
+    let program = host_agent_program(spec.kind)?;
     let valid_session = spec.session_id.and_then(|id| validate_remote_session_id(spec.kind, id));
     let mut arguments: Vec<String> = Vec::new();
 
@@ -2506,6 +2526,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(HostFolders::load(&paths).folders.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_is_looked_for_where_it_would_be_started() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let profile = format!("PATH={}:/usr/bin:/bin; export PATH\n", bin.display());
+        std::fs::write(home.path().join(".profile"), profile).unwrap();
+        let agent = bin.join("agy");
+        std::fs::write(&agent, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = home.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::copy(&agent, tools.join("codex")).unwrap();
+        let ask_in = |kind: &str, bin_dir: Option<&str>| {
+            let argv = host_agent_probe_argv(kind, bin_dir).unwrap();
+            std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("SHELL", "/bin/sh")
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .status()
+                .unwrap()
+                .code()
+        };
+        let ask = |kind: &str| ask_in(kind, None);
+        assert_eq!(ask("antigravity"), Some(0));
+        assert_eq!(ask("claude"), Some(NO_HOST_AGENT));
+        // Where Tempest's own tools are, a launch finds it only if told to look.
+        assert_eq!(ask("codex"), Some(NO_HOST_AGENT));
+        assert_eq!(ask_in("codex", tools.to_str()), Some(0));
+        assert_eq!(ask_in("antigravity", tools.to_str()), Some(0));
+        assert_eq!(host_agent_probe_argv("terminal", None), None);
     }
 
     #[test]

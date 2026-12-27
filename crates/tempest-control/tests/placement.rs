@@ -7,9 +7,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use tempest_control::host_images::HostImageFolder;
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, CreateWorktreeParams};
 use tempest_core::config::Paths;
+use tempest_core::issue::ImageFolder;
 use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
 
 struct Scratch {
@@ -250,6 +252,40 @@ fn a_busy_mac_sends_new_worktrees_to_a_host_until_it_too_is_full() {
     let here_anyway =
         scratch.control().create_worktree(worktree("six", Some("here"), None)).unwrap();
     assert_eq!(here_anyway.machine, None);
+}
+
+#[test]
+fn an_image_larger_than_one_message_is_saved_whole_on_a_host() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let worktree = scratch.far_home.join("a worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let place = HostImageFolder {
+        client: &scratch.client,
+        machine: "box",
+        worktree: worktree.to_str().unwrap(),
+    };
+    let folder = place.make().unwrap();
+    assert_eq!(folder, worktree.join(".tempest/issue-images"));
+    let image: Vec<u8> = (0..9_000_000u32).map(|n| (n % 251) as u8).collect();
+    place.write(&folder.join("image-1.png"), &image).unwrap();
+    assert!(std::fs::read(folder.join("image-1.png")).unwrap() == image);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&folder.join("image-1.png")), 0o600);
+
+    // One that cannot be finished leaves nothing under its name or another.
+    std::fs::create_dir(folder.join("image-2.png")).unwrap();
+    std::fs::set_permissions(folder.join("image-2.png"), PermissionsExt::from_mode(0o500)).unwrap();
+    place.write(&folder.join("image-2.png"), &image[..8]).unwrap_err();
+    let mut left: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, [".gitignore", "image-1.png", "image-2.png"]);
+    assert_eq!(std::fs::read_dir(folder.join("image-2.png")).unwrap().count(), 0);
 }
 
 #[test]

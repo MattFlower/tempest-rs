@@ -30,7 +30,7 @@ use serde_json::Value;
 use crate::config::{IssueTracker, Paths, home_dir, to_pretty_json, write_atomic};
 use crate::pr::Tools;
 use crate::vcs::{Output, VcsError};
-pub use images::{DownloadedImages, SavedImages};
+pub use images::{DownloadedImages, ImageFolder, MAKE_FOLDER_SCRIPT, SavedImages};
 
 /// Maximum length of a generated worktree or branch name for an issue.
 const MAX_ISSUE_NAME_LEN: usize = 50;

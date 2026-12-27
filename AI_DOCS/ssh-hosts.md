@@ -94,7 +94,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   local repository's remote to `~/tempest/repos/<name>` with the host's
   own git and access (or this Mac's keys, when the ssh-agent is forwarded
   there: see "SSH agent" below) (a directory already there is used only if it is a
-  main checkout of the same remote); fetch `origin` (a failure is a
+  main checkout of the same remote). A sign-in in the remote's address (a token
+  in an `https://` one) is this Mac's: the host is given the address without it,
+  and no message shows it (`without_sign_in`); fetch `origin` (a failure is a
   warning); `git worktree add` under `~/tempest/worktrees/<repo
   slug>/<name>`, a new branch from the remote's default branch, or an
   existing branch by name; then the linked local repository's prepare
@@ -133,6 +135,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   follows `decided`. A failed creation lets the reservation go
   (`fail_dialog` → `forget_dialog_placement`), so submitting again decides
   afresh.
+- **Tickets.** Automatic pickup makes worktrees on hosts too, for tickets
+  labelled with a system this Mac does not run (`app_view/ticket_hosts.rs`;
+  see "Tickets for one operating system" in `issue-trackers.md`). It clones
+  as the dialog does, chooses among the hosts only (`place_on_host`), and
+  its agent is started by `Control::launch` with `Control::host_env`, which
+  carries the forwarded ssh-agent's address.
 - **From the command line.** `Control::create_worktree` places plain new
   worktrees of Git repositories (`place`: auto, here, or a host's name)
   with `place_new_worktree`, which measures the hosts only when this Mac is

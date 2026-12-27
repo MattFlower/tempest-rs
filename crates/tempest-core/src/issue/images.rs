@@ -290,6 +290,12 @@ impl DownloadedImages {
     /// agent if that can look at an image only when it is attached to the prompt
     /// (`AgentKind::sees_attached_images_only`).
     pub fn save(self, worktree: &Path, attached_only: Option<&str>) -> SavedImages {
+        self.save_in(&FolderHere(worktree), attached_only)
+    }
+
+    /// Save them as [`Self::save`] does, in a worktree that may be on another
+    /// machine.
+    pub fn save_in(self, place: &dyn ImageFolder, attached_only: Option<&str>) -> SavedImages {
         let mut folder: Option<Result<PathBuf, String>> = None;
         let mut attached = 0;
         let mut images = SavedImages::default();
@@ -298,12 +304,12 @@ impl DownloadedImages {
                 let extension =
                     extension(&data).ok_or("it is not a PNG, JPEG, GIF or WebP image")?;
                 let folder = folder
-                    .get_or_insert_with(|| make_folder(worktree).map_err(not_saved))
+                    .get_or_insert_with(|| place.make().map_err(not_saved))
                     .as_ref()
                     .map_err(Clone::clone)?;
                 let name = format!("image-{}.{extension}", index + 1);
                 let path = folder.join(&name);
-                write_new(&path, &data).map_err(not_saved)?;
+                place.write(&path, &data).map_err(not_saved)?;
                 let attach = attached < MAX_ATTACHED && data.len() <= MAX_ATTACHED_BYTES;
                 attached += usize::from(attach);
                 if let (false, Some(agent)) = (attach, attached_only) {
@@ -324,9 +330,42 @@ impl DownloadedImages {
     }
 }
 
-fn not_saved(error: io::Error) -> String {
+fn not_saved(error: String) -> String {
     format!("it could not be saved: {error}")
 }
+
+/// The folder in an issue's worktree that its images are saved in.
+pub trait ImageFolder {
+    /// Make it, for this user only and ignored by Git, and say where it is.
+    /// One that is there already is not Tempest's to use.
+    fn make(&self) -> Result<PathBuf, String>;
+    /// Write a file in it that is not there yet.
+    fn write(&self, path: &Path, data: &[u8]) -> Result<(), String>;
+}
+
+/// The folder in a worktree on this machine.
+struct FolderHere<'a>(&'a Path);
+
+impl ImageFolder for FolderHere<'_> {
+    fn make(&self) -> Result<PathBuf, String> {
+        make_folder(self.0).map_err(|error| error.to_string())
+    }
+
+    fn write(&self, path: &Path, data: &[u8]) -> Result<(), String> {
+        write_new(path, data).map_err(|error| error.to_string())
+    }
+}
+
+/// What makes the folder on another machine, as [`ImageFolder::make`] says:
+/// POSIX `sh`, with the worktree as `$1`. It prints the folder's path.
+pub const MAKE_FOLDER_SCRIPT: &str = "\
+set -eu
+parent=$1/.tempest
+if [ -L \"$parent\" ] || [ ! -d \"$parent\" ]; then mkdir -- \"$parent\"; fi
+umask 077
+mkdir -- \"$parent/issue-images\"
+printf '*\\n' > \"$parent/issue-images/.gitignore\"
+printf '%s\\n' \"$parent/issue-images\"";
 
 /// Make the folder in `worktree`, for this user only: who may look at the
 /// checkout may not be allowed to see the ticket. One that is there already is
@@ -590,6 +629,35 @@ mod tests {
         let late = now.checked_sub(MAX_TIME).unwrap();
         let fetched = DownloadedImages::fetch(late, images(1), |_| panic!("not to be begun"));
         assert!(fetched.0[0].1.as_ref().unwrap_err().contains("too long"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_made_on_another_machine_is_like_the_one_made_here() {
+        use std::os::unix::fs::PermissionsExt;
+        let make = |worktree: &Path| {
+            let ran = std::process::Command::new("/bin/sh")
+                .args(["-c", MAKE_FOLDER_SCRIPT, "_"])
+                .arg(worktree)
+                .output()
+                .unwrap();
+            let printed = String::from_utf8(ran.stdout).unwrap();
+            ran.status.success().then_some(printed)
+        };
+        let files = |folder: &Path| {
+            let mode = fs::metadata(folder).unwrap().permissions().mode() & 0o777;
+            (mode, fs::read_to_string(folder.join(".gitignore")).unwrap())
+        };
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = make_folder(here.path()).unwrap();
+        let far = there.path().join(".tempest/issue-images");
+        assert_eq!(make(there.path()).unwrap(), format!("{}\n", far.display()));
+        assert_eq!(files(&far), files(&folder));
+        // One that is there already is left alone, as is a link.
+        assert_eq!(make(there.path()), None);
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(there.path(), linked.path().join(".tempest")).unwrap();
+        assert_eq!(make(linked.path()), None);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::{ReservationGuard, candidate_hosts, snapshot};
 use tempest_control::service::Control;
 use tempest_core::config::Paths;
+use tempest_core::host_helpers::HostHelperPaths;
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees::{self, Cloned, HostRunner, StartHostWorktree, TakenNames};
 use tempest_core::hosts::{self, HostFolders, HostRepo, ListedHostWorktree};
@@ -159,9 +160,9 @@ pub(super) struct HostTicketWorktree {
 }
 
 impl HostTicketWorktree {
-    /// The remote of the clone it was made in.
+    /// The fingerprint of the remote of the clone it was made in.
     pub fn made_from(&self) -> Option<String> {
-        self.kept.repo.origin.as_deref().map(host_worktrees::without_sign_in)
+        self.kept.repo.origin.as_deref().map(host_worktrees::remote_fingerprint)
     }
 
     pub fn save_images(
@@ -253,8 +254,8 @@ impl TicketHosts {
         if let Some(known) = self.has_agent.borrow().get(machine) {
             return *known;
         }
-        let ask = || {
-            let argv = hosts::host_agent_probe_argv(self.agent.as_str())?;
+        let look = |bin_dir: Option<&str>| {
+            let argv = hosts::host_agent_probe_argv(self.agent.as_str(), bin_dir)?;
             let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
             let runner = self.runner(machine).ok()?;
             match runner.run(&argv, None, host_worktrees::QUICK).ok()?.code {
@@ -262,6 +263,19 @@ impl TicketHosts {
                 Some(hosts::NO_HOST_AGENT) => Some(false),
                 _ => None,
             }
+        };
+        let ask = || {
+            if look(None)? {
+                return Some(true);
+            }
+            // With its helpers ready, a launch looks where they are too.
+            let (client, _) = self.core().ok()?;
+            let version = env!("CARGO_PKG_VERSION");
+            let helpers = tempest_host_fs::probe_host_helpers(client, machine, version).ok()?;
+            if !helpers.is_ready() {
+                return Some(false);
+            }
+            look(Some(&HostHelperPaths::from_home(helpers.home())?.bin_dir()))
         };
         let answer = ask();
         self.has_agent.borrow_mut().insert(machine.to_owned(), answer);
@@ -452,7 +466,8 @@ impl TicketHosts {
     }
 
     /// Look for a worktree of the repository made on a host by an earlier run,
-    /// in a clone of `made_from`. `Err` when the host could not say.
+    /// in a clone of the remote with the fingerprint `made_from`. `Err` when
+    /// the host could not say.
     pub fn find(&self, path: &str, made_from: Option<&str>) -> Result<Found, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
             return Ok(Found::NotOurs(format!("{path} is not on a host")));
@@ -474,13 +489,15 @@ impl TicketHosts {
             Some(1) => return Ok(Found::Gone),
             _ => return Err(format!("{machine} could not say whether {folder} is there")),
         }
-        let there = host_worktrees::probe_repo(runner, folder)?;
+        let there = host_worktrees::probe_repo(runner, folder)
+            .map_err(|error| format!("{machine}: {error}"))?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
         let ours = |main: &str, theirs: Option<&str>| {
             // The repository's address here can have changed since.
-            let same_remote = |theirs| {
-                let mut known = [origin.as_deref(), made_from].into_iter().flatten();
-                known.any(|ours| host_worktrees::same_remote(ours, theirs))
+            let same_remote = |theirs: &str| {
+                origin.as_deref().is_some_and(|ours| host_worktrees::same_remote(ours, theirs))
+                    || made_from
+                        .is_some_and(|made| host_worktrees::remote_fingerprint(theirs) == made)
             };
             match self.folders.repo_at(machine, main).and_then(|kept| kept.local_repo.as_ref()) {
                 Some(local) => *local == self.repo.path,

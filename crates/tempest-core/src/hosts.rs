@@ -1614,12 +1614,15 @@ fn host_agent_program(kind: &str) -> Option<&'static str> {
 pub const NO_HOST_AGENT: i32 = 3;
 
 /// Argv that asks an SSH host whether it has the agent of a kind, where
-/// [`host_agent_command`] would find it: on its login shell's `PATH`. Ends
-/// with 0 if so and with [`NO_HOST_AGENT`] if not; anything else is no answer.
-pub fn host_agent_probe_argv(kind: &str) -> Option<Vec<String>> {
+/// [`host_agent_command`] would find it: on its login shell's `PATH`, and in
+/// `bin_dir` if a launch is given that one ([`HostAgentInjection::bin_dir`]).
+/// Ends with 0 if so and with [`NO_HOST_AGENT`] if not; anything else is no
+/// answer.
+pub fn host_agent_probe_argv(kind: &str, bin_dir: Option<&str>) -> Option<Vec<String>> {
     let look = format!("command -v \"$1\" >/dev/null 2>&1 || exit {NO_HOST_AGENT}");
     let arguments = ["-c".to_owned(), look, "_".to_owned(), host_agent_program(kind)?.to_owned()];
-    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), login_line("/bin/sh", &arguments)])
+    let line = login_line_with_path("/bin/sh", &arguments, bin_dir);
+    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), line])
 }
 
 /// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host,
@@ -2537,8 +2540,11 @@ mod tests {
         let agent = bin.join("agy");
         std::fs::write(&agent, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let ask = |kind: &str| {
-            let argv = host_agent_probe_argv(kind).unwrap();
+        let tools = home.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::copy(&agent, tools.join("codex")).unwrap();
+        let ask_in = |kind: &str, bin_dir: Option<&str>| {
+            let argv = host_agent_probe_argv(kind, bin_dir).unwrap();
             std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .env("SHELL", "/bin/sh")
@@ -2548,9 +2554,14 @@ mod tests {
                 .unwrap()
                 .code()
         };
+        let ask = |kind: &str| ask_in(kind, None);
         assert_eq!(ask("antigravity"), Some(0));
         assert_eq!(ask("claude"), Some(NO_HOST_AGENT));
-        assert_eq!(host_agent_probe_argv("terminal"), None);
+        // Where Tempest's own tools are, a launch finds it only if told to look.
+        assert_eq!(ask("codex"), Some(NO_HOST_AGENT));
+        assert_eq!(ask_in("codex", tools.to_str()), Some(0));
+        assert_eq!(ask_in("antigravity", tools.to_str()), Some(0));
+        assert_eq!(host_agent_probe_argv("terminal", None), None);
     }
 
     #[test]

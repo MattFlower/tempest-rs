@@ -12,6 +12,8 @@
 
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use crate::hosts::{ListedHostWorktree, join_remote_path};
 use crate::worktree::{is_valid_worktree_name, repo_slug};
 
@@ -116,16 +118,6 @@ fn git_ok(
     })
 }
 
-/// Ask git what it may well say no to. `Err` when it did not get to answer,
-/// which is not a no.
-fn ask_git(runner: &dyn HostRunner, cwd: &str, args: &[&str]) -> Result<RunOutput, String> {
-    let out = git(runner, cwd, args, QUICK)?;
-    match out.code {
-        Some(_) => Ok(out),
-        None => Err(format!("git {} took too long", args.first().copied().unwrap_or_default())),
-    }
-}
-
 /// A remote's address without the sign-in it may carry, which is this
 /// machine's: another one clones with its own access. The user name of an
 /// `ssh://` address stays, being part of where it leads; over https a token
@@ -143,6 +135,13 @@ pub fn without_sign_in(url: &str) -> String {
         Some(user) => format!("{scheme}://{user}@{host}{path}"),
         None => format!("{scheme}://{host}{path}"),
     }
+}
+
+/// Tells a remote's exact address from any other, port and all, without
+/// saying what it is: a token can be anywhere in one.
+pub fn remote_fingerprint(url: &str) -> String {
+    let address = without_sign_in(url.trim());
+    Sha256::digest(address.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A remote's address in a form two machines agree on: `host/owner/repo`,
@@ -205,15 +204,21 @@ const PHYSICAL_SCRIPT: &str = "cd -- \"$1\" && pwd -P";
 
 /// Ask whether a folder is in a git repository, and which. `Ok(None)`
 /// when it is not one (or is bare, or a submodule's): a plain folder. `Err`
-/// when git did not answer in time, which says nothing about the folder.
+/// when git could not tell: it was too slow, or cannot read the repository.
 pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
-    let out = ask_git(
-        runner,
-        dir,
-        &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
-    )?;
+    // In English, to be told apart below.
+    let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute"];
+    let ask = [&ask[..], &["--show-toplevel", "--git-common-dir"]].concat();
+    let out = runner.run(&ask, Some(dir), QUICK)?;
     if !out.succeeded() {
-        return Ok(None);
+        let reason = out.reason();
+        let is_plain = ["not a git repository", "must be run in a work tree"];
+        return match out.code {
+            None => Err("git rev-parse took too long".to_owned()),
+            Some(_) if is_plain.iter().any(|said| reason.contains(said)) => Ok(None),
+            Some(_) if reason.is_empty() => Err("git rev-parse failed".to_owned()),
+            Some(_) => Err(reason),
+        };
     }
     out.require_complete_utf8("git rev-parse")?;
     let mut lines = out.stdout.lines();
@@ -229,12 +234,15 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
         // As configured, not as `insteadOf` rewrites it: the address the
         // repository is known by, which another machine's will match.
         Some(remote) => {
-            ask_git(runner, dir, &["config", "--get", &format!("remote.{remote}.url")])?
-                .stdout
-                .lines()
-                .next()
-                .map(str::to_owned)
-                .filter(|url| !url.is_empty())
+            let key = format!("remote.{remote}.url");
+            let url = git(runner, dir, &["config", "--get", &key], QUICK)?;
+            match url.code {
+                None => return Err("git config took too long".to_owned()),
+                // 1 is for one that is not set.
+                Some(0 | 1) => {}
+                Some(_) => return Err(format!("git config failed: {}", url.reason())),
+            }
+            url.stdout.lines().next().map(str::to_owned).filter(|url| !url.is_empty())
         }
         None => None,
     };
@@ -244,9 +252,8 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
 /// The remote a repository on a machine is known by: `origin`, or the
 /// only remote it has. None when it has none, or several and no `origin`.
 fn tracked_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, String> {
-    let remotes = ask_git(runner, dir, &["remote"])?;
-    let names: Vec<&str> =
-        remotes.stdout.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
+    let remotes = git_ok(runner, dir, &["remote"], QUICK)?;
+    let names: Vec<&str> = remotes.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
     Ok(if names.contains(&"origin") {
         Some("origin".to_owned())
     } else if let [only] = names.as_slice() {
@@ -1530,7 +1537,7 @@ mod tests {
                 within: Duration,
             ) -> Result<RunOutput, String> {
                 let mut out = self.0.run(argv, cwd, within)?;
-                if argv.get(1) == Some(&self.1) {
+                if argv.contains(&self.1) {
                     out = RunOutput { code: None, ..Default::default() };
                 }
                 Ok(out)
@@ -1543,6 +1550,42 @@ mod tests {
             let error = probe_repo(&Slow(&runner, command), &repo).unwrap_err();
             assert_eq!(error, format!("git {command} took too long"));
         }
+    }
+
+    #[test]
+    fn a_repository_git_cannot_read_is_not_called_a_plain_folder() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let worktree = format!("{home}/task");
+        sh(&runner, &repo, &format!("git worktree add -q {worktree}"));
+        assert!(probe_repo(&runner, &worktree).unwrap().is_some());
+
+        let config = format!("{repo}/.git/config");
+        let good = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{good}[remote")).unwrap();
+        let error = probe_repo(&runner, &worktree).unwrap_err();
+        assert!(error.contains("bad config"), "{error}");
+        std::fs::write(&config, good).unwrap();
+
+        // A bare one has no working copy, and a worktree without its
+        // repository is only a folder.
+        assert_eq!(probe_repo(&runner, &remote), Ok(None));
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(probe_repo(&runner, &worktree), Ok(None));
+    }
+
+    #[test]
+    fn a_fingerprint_is_of_the_exact_address_and_gives_none_of_it_away() {
+        let of = remote_fingerprint;
+        assert_ne!(
+            of("ssh://git@forge.test:2222/app.git"),
+            of("ssh://git@forge.test:2223/app.git")
+        );
+        assert_ne!(of("https://forge.test/s3cret/app"), of("https://forge.test/other/app"));
+        assert_eq!(of("https://me:s3cret@forge.test/app"), of("https://forge.test/app\n"));
+        assert!(!of("https://forge.test/s3cret/app?token=s3cret").contains("s3cret"));
     }
 
     #[test]

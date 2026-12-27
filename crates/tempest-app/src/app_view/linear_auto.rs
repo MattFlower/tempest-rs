@@ -204,8 +204,9 @@ struct PendingLinearLaunch {
     issue_title: String,
     agent_kind: AgentKind,
     prompt: String,
-    /// The remote of the clone a worktree on a host was made in.
-    host_origin: Option<String>,
+    /// The fingerprint of the remote of the clone a worktree on a host was
+    /// made in.
+    host_remote: Option<String>,
 }
 
 impl PendingLinearLaunch {
@@ -219,7 +220,7 @@ impl PendingLinearLaunch {
             "issueTitle": self.issue_title,
             "agentKind": self.agent_kind,
             "prompt": self.prompt,
-            "hostOrigin": self.host_origin,
+            "hostRemote": self.host_remote,
         })
     }
 
@@ -237,7 +238,7 @@ impl PendingLinearLaunch {
             issue_title: v["issueTitle"].as_str()?.to_owned(),
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
-            host_origin: v["hostOrigin"].as_str().map(str::to_owned),
+            host_remote: v["hostRemote"].as_str().map(str::to_owned),
         })
     }
 }
@@ -371,8 +372,8 @@ impl TicketWorktree {
         }
     }
 
-    /// The remote of the clone it was made in, if on a host.
-    fn host_origin(&self) -> Option<String> {
+    /// The fingerprint of the remote of the clone it was made in, if on a host.
+    fn host_remote(&self) -> Option<String> {
         match self {
             Self::Here(_) => None,
             Self::OnHost(made) => made.made_from(),
@@ -929,7 +930,7 @@ impl AppCore {
                     for entry in pending_for_repo {
                         let there = is_on_host(&entry.worktree_path);
                         let (exists, on_host) = if there {
-                            let made_from = entry.host_origin.as_deref();
+                            let made_from = entry.host_remote.as_deref();
                             match ticket_hosts.find(&entry.worktree_path, made_from) {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
@@ -1561,7 +1562,7 @@ impl AppCore {
                                 issue_title: detail.title.clone(),
                                 agent_kind,
                                 prompt: prompt.clone(),
-                                host_origin: created.host_origin(),
+                                host_remote: created.host_remote(),
                             };
                             update_pending_launches(&paths, |map| {
                                 map.insert(worktree_path.clone(), pending_record);
@@ -1955,17 +1956,16 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
-            host_origin: Some("git@example.test:team/app.git".into()),
+            host_remote: Some("a1b2".into()),
         };
         let read = |value: &serde_json::Value| {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
-            (launch.tracker, launch.host_origin)
+            (launch.tracker, launch.host_remote)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
-        let origin = Some("git@example.test:team/app.git".to_owned());
-        assert_eq!(read(&kept), (IssueTracker::Ptrack, origin));
+        assert_eq!(read(&kept), (IssueTracker::Ptrack, Some("a1b2".to_owned())));
         kept.as_object_mut().unwrap().remove("tracker");
-        kept.as_object_mut().unwrap().remove("hostOrigin");
+        kept.as_object_mut().unwrap().remove("hostRemote");
         assert_eq!(read(&kept), (IssueTracker::Linear, None));
     }
 
@@ -2672,7 +2672,7 @@ mod tests {
                             issue_title: "Second repo ticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
-                            host_origin: None,
+                            host_remote: None,
                         },
                     );
                 });
@@ -3907,22 +3907,23 @@ mod tests {
         //    address has changed here since. One that is gone from the host
         //    is forgotten.
         let made_from = again.made_from().expect("the clone's remote");
-        assert_eq!(made_from, "git@example.test:team/app.git");
+        assert!(!made_from.contains("team"), "it says nothing of the address: {made_from}");
         let pending = |id: &str, path: &str| {
             json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it", "hostOrigin": made_from,
+                "agentKind": "claude", "prompt": "Go on with it", "hostRemote": made_from,
             })
         };
         git(&scratch.repo, &["remote", "set-url", "origin", "git@example.test:new/name.git"]);
         let gone = format!("{}-gone", again.path);
-        // Another project is where a third was.
+        // Another project is where a third was, from another service of the
+        // same server.
         let other = format!("{}-other", again.path);
         let other_folder = folder_of(&other);
         std::fs::create_dir_all(&other_folder).unwrap();
         git(Path::new(&other_folder), &["init", "-q"]);
-        let origin = "git@example.test:team/other.git";
+        let origin = "ssh://git@example.test:2223/team/app.git";
         git(Path::new(&other_folder), &["remote", "add", "origin", origin]);
         let left = json!({
             &again.path: pending("TEM-1", &again.path),
@@ -3947,6 +3948,19 @@ mod tests {
             assert!(own.contains(&again.path) && !own.contains(&other), "{own:?}");
         });
         assert!(!Path::new(&other_folder).join(".args").exists());
+
+        // 3. One git cannot read is kept until it can.
+        std::fs::write(format!("{other_folder}/.git/config"), "[remote").unwrap();
+        let left = json!({ &other: pending("TEM-3", &other) });
+        std::fs::write(&file, left.to_string()).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 2, cx);
+        let error = error.expect("it is not started");
+        assert!(
+            error.starts_with("TEM-3: Could not resume pending agent: box: ")
+                && error.contains("bad config"),
+            "{error}"
+        );
+        assert!(std::fs::read_to_string(&file).unwrap().contains(&other));
         // An agent that runs there keeps its worktree.
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
     }

@@ -3723,6 +3723,22 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
         assert!(parse_guide_json(&raw).is_ok());
     }
 
+    /// Change Review adds its own options for Codex to what this returns;
+    /// PR understanding runs it as it is.
+    #[test]
+    fn the_shared_codex_command_has_none_of_change_reviews_options() {
+        let bin = Bin::new();
+        bin.script("codex", "", 0);
+        let codex =
+            agent_invocation(ReviewAgentKind::Codex, &bin.config, &bin.resolver, None, "prompt")
+                .unwrap();
+        assert_eq!(
+            &codex.command[1..],
+            &["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"]
+        );
+        assert_eq!(codex.stdin.as_deref(), Some("prompt"));
+    }
+
     #[test]
     fn antigravity_takes_its_prompt_as_an_argument() {
         let bin = Bin::new();

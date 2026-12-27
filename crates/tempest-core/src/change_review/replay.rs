@@ -18,7 +18,7 @@ use super::{
     ReviewReport, Severity, Standing, Tier, WithheldAs, parse_checks, parse_harms, parse_readings,
     prompt,
 };
-use crate::pr::understanding::{AgentContext, ReviewAgentKind, agent_invocation};
+use crate::pr::understanding::{AgentContext, ReviewAgentKind};
 
 /// Maximum findings a single review can send to the harm stage: everything
 /// checked from Fix plus everything checked as a candidate follow-up.
@@ -301,17 +301,10 @@ fn batches_mapped(
                 let finding_ids = if finding_ids == asked { Vec::new() } else { finding_ids };
                 threads.spawn(move || {
                     let started = Instant::now();
-                    let printed = agent_invocation(
-                        agent,
-                        context.config,
-                        context.resolver,
-                        context.secrets,
-                        &prompt,
-                    )
-                    .map(|invocation| settings::apply(invocation, settings))
-                    .and_then(|invocation| {
-                        context.runner.run(&invocation, worktree, CHECK_TIMEOUT)
-                    });
+                    let printed = settings::invocation_with(context, agent, settings, &prompt)
+                        .and_then(|invocation| {
+                            context.runner.run(&invocation, worktree, CHECK_TIMEOUT)
+                        });
                     let ms = started.elapsed().as_millis() as u64;
                     match printed {
                         Ok(printed) => BatchRun {

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::scope::tests::repository;
 use super::*;
 use crate::config::{AppConfig, PathResolver};
-use crate::pr::understanding::ProcessRunner;
+use crate::pr::understanding::{AgentInvocation, CommandRunner, ProcessRunner};
 
 struct Agents {
     dir: tempfile::TempDir,
@@ -1860,7 +1860,7 @@ mod second_opinion_tests {
         assert_eq!(so_calls.len(), 1);
         let so_inv = &so_calls[0];
         assert!(so_inv.command.windows(2).any(|w| w == ["--sandbox", "read-only"]));
-        assert!(so_inv.command.iter().any(|arg| arg == "--ephemeral"));
+        assert_impersonal(so_inv);
         assert!(so_inv.command.windows(2).any(|w| w == ["-m", SECOND_OPINION_MODEL]));
         assert!(
             so_inv.command.windows(2).any(
@@ -2957,6 +2957,104 @@ mod second_opinion_tests {
         assert_eq!(summary_carry.candidates[0].review_id, "cr-orig");
         assert_eq!(summary_carry.candidates[0].owner_action, Some(OwnerAction::Ticket));
     }
+}
+
+/// Runs what it is given, and keeps it.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Vec<AgentInvocation>>);
+
+impl CommandRunner for Kept {
+    fn run(
+        &self,
+        invocation: &AgentInvocation,
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        self.0.lock().unwrap().push(invocation.clone());
+        ProcessRunner.run(invocation, cwd, timeout)
+    }
+}
+
+impl Kept {
+    fn take(&self) -> Vec<AgentInvocation> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+/// Codex is told once each to leave the user's memories and its session
+/// history alone, and still reads its prompt from standard input.
+fn assert_impersonal(invocation: &AgentInvocation) {
+    let command = &invocation.command;
+    assert_eq!(invocation.agent, ReviewAgentKind::Codex);
+    assert_eq!(command.iter().filter(|arg| *arg == "--ephemeral").count(), 1, "{command:?}");
+    let off = command.windows(2).filter(|two| *two == ["-c", "features.memories=false"]);
+    assert_eq!(off.count(), 1, "{command:?}");
+    assert_eq!(command.iter().filter(|arg| *arg == "-").count(), 1, "{command:?}");
+    assert_eq!(command.last().map(String::as_str), Some("-"), "{command:?}");
+}
+
+#[test]
+fn codex_uses_neither_memories_nor_session_history_in_a_review_or_a_replay() {
+    let agents = Agents::new();
+    let found = review(json!([
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+        finding("Asked for", 20, "wrong_result", "normal_use"),
+    ]));
+    // Alone, Codex does every stage.
+    agents.install("codex", &found, &NO_PAIRS(), 0);
+    agents.checks(
+        "codex",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "It holds." },
+            { "key": "F2", "holds": "yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request", "why": "It was asked for." },
+        ] }),
+    );
+    let kept = Kept::default();
+    let context = AgentContext {
+        config: &agents.config,
+        resolver: &agents.resolver,
+        secrets: None,
+        runner: &kept,
+    };
+    let repo = repository();
+    let request =
+        ReviewRequest { request: Some("Spell out the numbers."), full: true, ..Default::default() };
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let report = run_review(&context, &paths, repo.path(), &request).unwrap();
+
+    let ran = kept.take();
+    for (stage, prompt) in [
+        ("focused pass", "You are doing one focused pass"),
+        ("pairing", "Two reviewers reviewed"),
+        ("check", "You are deciding which review findings"),
+        ("reading question", "You are helping decide which review findings"),
+        ("harm question", "You are helping order"),
+    ] {
+        assert!(
+            ran.iter().any(|run| run.stdin.as_deref().unwrap().starts_with(prompt)),
+            "no {stage}"
+        );
+    }
+    // Those five, and the two reviewers.
+    assert!(ran.len() >= 7, "{}", ran.len());
+    ran.iter().for_each(assert_impersonal);
+
+    let scope = ChangeScope::collect(repo.path(), Path::new("git"), None).unwrap();
+    let findings: Vec<&Finding> = report.findings.iter().filter(|f| f.check.is_some()).collect();
+    let settings = settings::for_agent(ReviewAgentKind::Codex, settings::Stage::Check);
+    replay::check(&context, &scope, None, &findings, ReviewAgentKind::Codex, &settings);
+    let replayed = kept.take();
+    assert_eq!(replayed.len(), 1);
+    assert_impersonal(&replayed[0]);
+    // A replay runs what the review ran.
+    let checked = ran
+        .iter()
+        .find(|run| run.stdin.as_deref().unwrap().starts_with("You are deciding which"))
+        .unwrap();
+    assert_eq!(replayed[0].command, checked.command);
+
+    assert_impersonal(&settings::second_opinion_invocation(&context, "PROMPT").unwrap());
 }
 
 #[test]

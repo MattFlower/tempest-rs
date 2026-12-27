@@ -5,6 +5,7 @@
 //! (scripts, pull requests, Find in Files, the Session panel) are refused there.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -607,6 +608,16 @@ impl AppCore {
         self.save_host_folders_with_feedback(None, cx);
     }
 
+    /// Save `host_folders` off the main thread, and do `then` there once they
+    /// are on disk. It is not done if they could not be saved.
+    pub(super) fn save_host_folders_then(
+        &mut self,
+        then: impl FnOnce() + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.write_host_folders(None, then, cx);
+    }
+
     /// Save `host_folders` off the main thread. When `forward_keys_change` is
     /// `Some((machine, enabled))` and saving fails, surfaces a visible notice
     /// (and rolls back an attempted enable; a failed disable stays off in
@@ -616,11 +627,20 @@ impl AppCore {
         forward_keys_change: Option<(String, bool)>,
         cx: &mut Context<Self>,
     ) {
+        self.write_host_folders(forward_keys_change, || {}, cx);
+    }
+
+    fn write_host_folders(
+        &mut self,
+        forward_keys_change: Option<(String, bool)>,
+        then: impl FnOnce() + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         // Each save writes the whole file, on another thread. They are
         // numbered so that an earlier one, arriving late, does not put
-        // back what a later one took out.
+        // back what a later one took out. Tests have several such files.
         static ASKED: AtomicU64 = AtomicU64::new(0);
-        static WRITTEN: Mutex<u64> = Mutex::new(0);
+        static WRITTEN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
         let number = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
         let (folders, paths) = (self.host_folders.clone(), self.paths.clone());
         cx.spawn(async move |this, cx| {
@@ -628,16 +648,14 @@ impl AppCore {
                 .background_executor()
                 .spawn(async move {
                     let mut written = WRITTEN.lock();
-                    if *written > number {
-                        return Ok(());
+                    let written_here = written.entry(paths.root().to_owned()).or_default();
+                    if *written_here <= number {
+                        folders.save(&paths).map_err(|error| error.to_string())?;
+                        *written_here = number;
                     }
-                    match folders.save(&paths) {
-                        Ok(()) => {
-                            *written = number;
-                            Ok(())
-                        }
-                        Err(error) => Err(error.to_string()),
-                    }
+                    drop(written);
+                    then();
+                    Ok::<_, String>(())
                 })
                 .await;
             if let Err(error) = saved {

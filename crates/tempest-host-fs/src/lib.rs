@@ -4574,7 +4574,7 @@ pub use tempest_control::host_launch::{
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use tempest_hc::{HcClient, ScratchCore, find_hc};
@@ -4586,14 +4586,61 @@ pub mod test_support {
         pub machine: String,
         // Both cores are stopped when this is dropped, before their
         // directories go: the far one's guard stops the local one first.
-        _far_core: ScratchCore,
+        far: FarCore,
         pub local_core: ScratchCore,
         /// Optional isolated `$HOME` on the far core (used when tests install
         /// host helpers or write remote runtime files).
         pub far_home: Option<tempfile::TempDir>,
         _local_state: tempfile::TempDir,
-        far_state: tempfile::TempDir,
-        far_session: String,
+    }
+
+    /// A far core, stopped when this is dropped, as is the local one that
+    /// reaches it.
+    pub struct FarCore {
+        _core: ScratchCore,
+        state: tempfile::TempDir,
+        session: String,
+    }
+
+    impl FarCore {
+        /// Have `local_core` reach a new far core as `machine`, with `home`
+        /// for its `HOME` if given.
+        fn start(
+            session: String,
+            machine: &str,
+            home: Option<&Path>,
+            local_core: &ScratchCore,
+        ) -> Option<Self> {
+            let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+            let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
+            let core = ScratchCore::watch_far(&hc, &session, state.path(), local_core);
+            let script = state.path().join("link.sh");
+            let noted = state.path().join("link.pid");
+            let home_env = home.map(|dir| format!("HOME={} ", dir.display())).unwrap_or_default();
+            std::fs::write(
+                &script,
+                format!(
+                    "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n{2}XDG_STATE_HOME={1} HC_SOCKET={3} exec sh -c \"$1\"\n",
+                    noted.display(),
+                    state.path().display(),
+                    home_env,
+                    tempest_hc::scratch_socket(state.path(), &session).display(),
+                ),
+            )
+            .unwrap();
+            let via = format!("sh {}", script.display());
+            let client = local_core.connect().unwrap();
+            client.add_machine_via(&via, machine, Some(&session)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut wait = Duration::from_millis(5);
+            while !client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
+            {
+                assert!(Instant::now() < deadline, "machine never connected");
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(25));
+            }
+            Some(Self { _core: core, state, session })
+        }
     }
 
     impl ScratchHost {
@@ -4614,53 +4661,25 @@ pub mod test_support {
             let local_core = ScratchCore::start(&hc, &local_session, local_state.path()).unwrap();
             let client = local_core.connect().unwrap();
 
-            let far_state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
             let far_home = isolate_home
                 .then(|| tempfile::Builder::new().prefix("hh").tempdir_in("/tmp").unwrap());
-            let far_session = format!("t3-far-{name}-{}", std::process::id());
-            let far_core = ScratchCore::watch_far(&hc, &far_session, far_state.path(), &local_core);
-            let script = far_state.path().join("link.sh");
-            let noted = far_state.path().join("link.pid");
-            let home_env = match &far_home {
-                Some(dir) => format!("HOME={} ", dir.path().display()),
-                None => String::new(),
-            };
-            std::fs::write(
-                &script,
-                format!(
-                    "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n{2}XDG_STATE_HOME={1} HC_SOCKET={3} exec sh -c \"$1\"\n",
-                    noted.display(),
-                    far_state.path().display(),
-                    home_env,
-                    tempest_hc::scratch_socket(far_state.path(), &far_session).display(),
-                ),
-            )
-            .unwrap();
-            let via = format!("sh {}", script.display());
             let machine = "box".to_owned();
-            client.add_machine_via(&via, &machine, Some(&far_session)).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut wait = Duration::from_millis(5);
-            while !client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
-            {
-                assert!(Instant::now() < deadline, "machine never connected");
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(25));
-            }
-            Some(Self {
-                client,
-                machine,
-                _far_core: far_core,
-                local_core,
-                far_home,
-                _local_state: local_state,
-                far_state,
-                far_session,
-            })
+            let far_session = format!("t3-far-{name}-{}", std::process::id());
+            let home = far_home.as_ref().map(tempfile::TempDir::path);
+            let far = FarCore::start(far_session, &machine, home, &local_core)?;
+            Some(Self { client, machine, far, local_core, far_home, _local_state: local_state })
+        }
+
+        /// Add a second machine, with the same home as the first. Drop it
+        /// before this: with it goes the local core.
+        pub fn add_machine(&self, machine: &str) -> FarCore {
+            let session = format!("{}-{machine}", self.far.session);
+            let home = self.far_home.as_ref().map(tempfile::TempDir::path);
+            FarCore::start(session, machine, home, &self.local_core).expect("hc is installed")
         }
 
         pub fn reachable(&self, reachable: bool) {
-            let flag = self.far_state.path().join("link.pid.down");
+            let flag = self.far.state.path().join("link.pid.down");
             if reachable {
                 let _ = std::fs::remove_file(flag);
             } else {
@@ -4669,27 +4688,28 @@ pub mod test_support {
         }
 
         pub fn cut(&self) {
-            if let Ok(noted) = std::fs::read_to_string(self.far_state.path().join("link.pid")) {
+            if let Ok(noted) = std::fs::read_to_string(self.far.state.path().join("link.pid")) {
                 let pid = noted.trim();
                 let _ = std::process::Command::new("pkill").args(["-P", pid]).status();
                 let _ = std::process::Command::new("kill").arg(pid).status();
             }
         }
 
-        pub fn far_state_dir(&self) -> &std::path::Path {
-            self.far_state.path()
+        pub fn far_state_dir(&self) -> &Path {
+            self.far.state.path()
         }
 
         pub fn far_session_name(&self) -> &str {
-            &self.far_session
+            &self.far.session
         }
 
         pub fn far_socket(&self) -> PathBuf {
-            self.far_state
+            self.far
+                .state
                 .path()
                 .join("herdr-core")
-                .join(&self.far_session)
-                .join(format!("{}.sock", self.far_session))
+                .join(&self.far.session)
+                .join(format!("{}.sock", self.far.session))
         }
     }
 }

@@ -54,7 +54,9 @@ only: a worktree someone asks for is made where they asked.
   Windows, which needs Git for Windows as well: `ssh-hosts.md`) and is not busy
   (`placement::place_on_host`). One where the repository cannot be
   had is passed over for the rest of the poll and the next is tried; once making
-  the worktree has begun, no other is. A clone that
+  the worktree has begun, no other is. So whatever can be known to be wrong with
+  a clone, such as a remembered one that is now a worktree of another checkout,
+  is looked for before that (`TicketHosts::checkout_on`). A clone that
   is another local repository's (same remote) is not used: its worktrees count
   against that repository's limit and follow its settings.
 - **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest
@@ -67,13 +69,23 @@ only: a worktree someone asks for is made where they asked.
   is what `HostFolders` says, never `Path::exists`. Its link goes when it is
   deleted, when its host's git no longer lists it, or with the host.
 - **It is made without the manager's lock**, since a first clone can take
-  minutes. If its agent cannot be started it is taken back, unless an agent turns
-  out to run there: the answer can be lost with the line. A launch left over from
-  an earlier run goes ahead only if the folder is still this repository's
-  (`TicketHosts::find`): in a clone of its remote as it is now or as it was when
-  the worktree was made (`hostRemote`, a fingerprint: an address can hold a
-  token). It is kept while the host, or its git, cannot say, and
-  the user is told when it is given up, unless the folder is simply gone.
+  minutes. Nothing holds the repository's place meanwhile, and a worktree made
+  by hand does not ask about the limit. So once the worktree is there, and
+  before its prepare script runs, `TicketHosts::make` asks again whether
+  anything is in the way (the limit, or work on the same ticket) and links the
+  ticket, both under one hold of the lock. If something is, the worktree is
+  removed and the ticket treated as if it had been found before; the clone
+  stays for the next one. If its agent cannot be started it is taken back,
+  unless an agent turns out to run there: the answer can be lost with the line.
+  A launch left over from an earlier run goes ahead only if the folder is still
+  this repository's (`TicketHosts::find`): in a clone of its remote as it is now
+  or as it was when the worktree was made (`hostRemote`, a fingerprint: an
+  address can hold a token). It is kept while the host, or its git, cannot say,
+  and the user is told when it is given up, unless the folder is simply gone.
+- **The record of a launch on a host outlives the launch** (`started`): it goes
+  once the worktree and its clone are in the saved `hosts.json`
+  (`AppCore::keep_on_host`). A Tempest that ended before then lists them from the
+  record, and starts no second agent.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

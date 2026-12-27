@@ -99,8 +99,8 @@ impl From<IssueTracker> for IssueSource {
 /// How an issue is named to people: its tracker identifier (`TEM-9`) when it
 /// has one, otherwise `#42`.
 fn issue_label(identifier: Option<&str>, number: u64) -> String {
-    match identifier.filter(|id| !id.is_empty()) {
-        Some(id) => id.to_owned(),
+    match identifier.map(one_line).filter(|id| !id.is_empty()) {
+        Some(id) => id,
         None => format!("#{number}"),
     }
 }
@@ -532,10 +532,13 @@ fn sanitize_issue_text(text: &str) -> String {
     crate::markdown::sanitize_terminal_text(text)
 }
 
-/// An issue's title as Tempest shows it: on one line, without terminal escape
+/// A name or title as Tempest shows it: on one line, without terminal escape
 /// sequences.
-pub fn title_line(title: &str) -> String {
-    sanitize_issue_text(title).trim().replace('\n', " ")
+pub fn one_line(text: &str) -> String {
+    // Unicode's other line breaks. Some are control characters, which would be
+    // dropped with nothing left between the words.
+    const BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+    sanitize_issue_text(&text.replace(BREAKS, "\n")).trim().replace('\n', " ")
 }
 
 /// Prefix every line with `> ` so untrusted text stays cleanly inside a
@@ -991,15 +994,19 @@ pub fn prefill_pr_body(
     repo_origin_slug: Option<&str>,
 ) -> String {
     let closing = match issue.source {
+        // Only an identifier goes in, whatever the kept link says.
         IssueSource::Linear => {
-            let label = issue.label();
-            if body_already_closes_needle(existing_body, &label.to_ascii_lowercase()) {
+            let Some((identifier, _)) =
+                issue.identifier.as_deref().and_then(linear::parse_identifier)
+            else {
+                return existing_body.to_owned();
+            };
+            if body_already_closes_needle(existing_body, &identifier.to_ascii_lowercase()) {
                 return existing_body.to_owned();
             }
-            format!("Closes {label}")
+            format!("Closes {identifier}")
         }
         IssueSource::Ptrack => {
-            // Only an identifier goes in, whatever the kept link says.
             let Some((identifier, _)) =
                 issue.identifier.as_deref().and_then(linear::parse_identifier)
             else {
@@ -1530,16 +1537,20 @@ mod tests {
     }
 
     #[test]
-    fn a_title_is_shown_on_one_line_without_escape_sequences() {
-        for (title, line) in [
+    fn names_and_titles_are_shown_on_one_line_without_escape_sequences() {
+        for (text, line) in [
             ("Fix login", "Fix login"),
             ("Fix login\nPicked up TEM-1", "Fix login Picked up TEM-1"),
             ("Fix\r\nlogin\ragain\n", "Fix login again"),
             ("\x1b[31mFix\x1b[0m\nlogin", "Fix login"),
+            ("Fix\u{2028}login\u{2029}again", "Fix login again"),
+            ("Fix\u{85}login\u{b}once\u{c}again", "Fix login once again"),
             ("\x1b[31m\n", ""),
         ] {
-            assert_eq!(title_line(title), line, "{title:?}");
+            assert_eq!(one_line(text), line, "{text:?}");
         }
+        assert_eq!(issue_label(Some("TEM-9\nPicked up TEM-8"), 9), "TEM-9 Picked up TEM-8");
+        assert_eq!(issue_label(Some("\n"), 9), "#9");
     }
 
     #[test]
@@ -1736,6 +1747,10 @@ mod tests {
         assert_eq!(prefill_pr_body("Summary", &linked, None), "Summary\n\nCloses TEM-9");
         assert_eq!(prefill_pr_body("Fixes tem-9", &linked, None), "Fixes tem-9");
         assert_eq!(prefill_pr_body("Fixes TEM-90", &linked, None), "Fixes TEM-90\n\nCloses TEM-9");
+        // "Closes #9" would close an issue on GitHub.
+        let unnamed = LinkedIssue { identifier: Some("\n".into()), ..linked };
+        assert_eq!(unnamed.label(), "#9");
+        assert_eq!(prefill_pr_body("Summary", &unnamed, None), "Summary");
 
         // Links written before Linear support read back as GitHub issues.
         let old: LinkedIssue = serde_json::from_str(

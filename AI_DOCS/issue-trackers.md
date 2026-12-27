@@ -65,11 +65,45 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
 - Agents can use ptrack's MCP server (`<address>/mcp`) with a key the user
   gives them. Tempest never hands over its own.
 
+## Images
+
+An agent cannot open an image from an issue's text: both trackers want a
+sign-in, and ptrack's addresses (`/images/ID`) do not name the server. So every
+place that makes a prompt from an issue does three things:
+
+1. `LinearClient::download_images`, **before** the worktree is made. Connected
+   through Claude, Linear's connector signs each address for five minutes
+   instead, and a prepare script can take longer.
+2. `DownloadedImages::save`, into `.tempest/issue-images` in the worktree. All
+   agents may read there without asking. The folder has a `.gitignore` of `*`,
+   so nothing is committed, and it goes with the worktree. Only this user can
+   read it, and nothing already there is written over.
+3. `SavedImages` into `issue_agent_prompt` or `auto_pickup_agent_prompt`, and its
+   `warning` to the user.
+
+- **Only the tracker's own files are fetched** (`file_address`): the sign-in goes
+  along, and Tempest does not ask for whatever address an issue names. Images
+  elsewhere on the web stay links in the text.
+- **Images are given as `@path`.** Mistral Vibe, whose tool for reading files
+  does not take images, attaches those to the prompt; Claude, Codex, Pi and
+  Antigravity open the path. Vibe refuses a whole prompt with more than 8
+  attachments or one over 7.5 MiB, so the rest (Tempest stops at 7 MiB) are
+  plain paths. Vibe cannot look at those, so for it
+  (`AgentKind::sees_attached_images_only`) they are saved but count as images
+  the agent did not get, and both it and the user are told.
+- **One image can have several addresses**, which differ in their query: a
+  signature that expired, say. Up to three are tried until one works.
+- **Two forms of image** are read: Markdown (parsed, so an example in a code
+  block is not one), and the `<linear-image>` element with JSON in it that
+  Linear's connector returns.
+- GitHub issues are not covered: they do not go through `tempest-linear`.
+
 ## Testing
 
 `FakeLinear::start()` and `FakeLinear::start_ptrack()` are in-process servers
 that share issues, claims and statuses; the second checks permissions and
-serves ptrack's addresses. `app_view/ptrack.rs` has both connected with the
-same `TEM-9` in each. App tests never touch the Keychain: give
-`core.trackers` a client over a `MemoryStore`. In a smoke run set
-`TEMPEST_KEYCHAIN_SERVICE` (ptrack's item is that name with `-ptrack`).
+serves ptrack's addresses. `add_file` gives either an image to serve.
+`app_view/ptrack.rs` has both connected with the same `TEM-9` in each. App tests
+never touch the Keychain: give `core.trackers` a client over a `MemoryStore`. In
+a smoke run set `TEMPEST_KEYCHAIN_SERVICE` (ptrack's item is that name with
+`-ptrack`).

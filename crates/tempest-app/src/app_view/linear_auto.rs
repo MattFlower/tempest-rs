@@ -1235,6 +1235,7 @@ impl AppCore {
                         };
 
                         let detail = tempest_linear::provider::detail(tracker, &issue);
+                        let images = client.download_images(&detail);
                         // Re-check repository capacity under the manager lock right
                         // before creation (in case a manual/CLI/MCP worktree was
                         // created during the claim & verify delay), and pick
@@ -1354,8 +1355,14 @@ impl AppCore {
                             }
                         };
 
+                        let images = images.save(
+                            Path::new(&created.worktree.path),
+                            agent_kind.sees_attached_images_only(),
+                        );
+                        let images_warning = images.warning(tracker.name(), &detail.label());
                         let prompt = auto_pickup_agent_prompt(
                             &detail,
+                            &images,
                             request_pr,
                             global_extra_prompt.as_deref(),
                             extra_prompt.as_deref(),
@@ -1478,7 +1485,7 @@ impl AppCore {
                         }
 
                         let warnings: Vec<String> =
-                            [comments_warning, created.notice(), launch_warning]
+                            [comments_warning, images_warning, created.notice(), launch_warning]
                                 .into_iter()
                                 .flatten()
                                 .collect();

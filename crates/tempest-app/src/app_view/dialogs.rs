@@ -1266,6 +1266,11 @@ impl AppView {
                                         std::path::Path::new(&repo_path),
                                         &issue_ref,
                                     )?;
+                                    let images = ticket_client
+                                        .as_ref()
+                                        .filter(|_| start_agent)
+                                        .map(|client| client.download_images(&detail))
+                                        .unwrap_or_default();
                                     let (mut created, settings) = {
                                         let mut manager = manager.lock();
                                         let created = manager
@@ -1295,8 +1300,20 @@ impl AppView {
                                         }
                                     }
                                     let worktrees = manager.lock().worktrees(&repo_id);
-                                    let initial_prompt = start_agent
-                                        .then(|| tempest_core::issue::issue_agent_prompt(&detail));
+                                    let images = images.save(
+                                        std::path::Path::new(&created.worktree.path),
+                                        AgentKind::ALL
+                                            .into_iter()
+                                            .find(|kind| kind.to_pane_tab_kind() == agent_kind)
+                                            .and_then(AgentKind::sees_attached_images_only),
+                                    );
+                                    created.warnings.extend(images.warning(
+                                        detail.source.display_name(),
+                                        &detail.label(),
+                                    ));
+                                    let initial_prompt = start_agent.then(|| {
+                                        tempest_core::issue::issue_agent_prompt(&detail, &images)
+                                    });
                                     Ok::<_, String>((created, worktrees, detail, initial_prompt))
                                 })
                                 .await
@@ -9694,9 +9711,10 @@ exit 1
         linear.add_issue(tempest_linear::fake::issue_json(
             "TEM-9",
             "New session from Linear Ticket",
-            "Add a new option.",
+            &format!("Add a new option.\n\n![shot]({}/a/b)", linear.endpoints.files),
             "matt/tem-9-new-session",
         ));
+        linear.add_file("/files/a/b", b"\x89PNG\r\n\x1a\n");
         let store =
             tempest_linear::credentials::MemoryStore::with(tempest_linear::credentials::Saved {
                 credentials: tempest_linear::Credentials::ApiKey { key: "lin_api_test".into() },
@@ -9811,6 +9829,12 @@ exit 1
         let args_text = std::fs::read_to_string(&captured).unwrap();
         assert!(args_text.contains("Linear issue TEM-9"), "{args_text}");
         assert!(args_text.contains("> Add a new option."), "{args_text}");
+        assert!(
+            args_text.contains(
+                "tem-9-new-session-from-linear-ticket/.tempest/issue-images/image-1.png (shot, "
+            ),
+            "{args_text}"
+        );
         assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("In Progress"));
     }
 

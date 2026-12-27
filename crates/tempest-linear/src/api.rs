@@ -9,12 +9,14 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope, Paths};
+use tempest_core::issue::images::MAX_IMAGE_BYTES;
+use tempest_core::issue::{DownloadedImages, IssueDetail};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
 pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
@@ -831,8 +833,9 @@ impl LinearClient {
         Ok(answer)
     }
 
-    /// Run a query and read its `data` into `T`.
-    pub fn query<T: DeserializeOwned>(&self, query: &str, variables: Value) -> Result<T> {
+    /// The sign-in to ask with now, which for ptrack is only one for the
+    /// server this client is for.
+    fn credentials(&self) -> Result<Credentials> {
         let credentials = self.auth.current()?;
         if let Some(server) = &self.server
             && credentials.server_address() != Some(server)
@@ -842,7 +845,12 @@ impl LinearClient {
                 credentials.server_address().unwrap_or("another tracker")
             )));
         }
-        self.query_as(credentials, query, variables)
+        Ok(credentials)
+    }
+
+    /// Run a query and read its `data` into `T`.
+    pub fn query<T: DeserializeOwned>(&self, query: &str, variables: Value) -> Result<T> {
+        self.query_as(self.credentials()?, query, variables)
     }
 
     fn query_as<T: DeserializeOwned>(
@@ -1040,6 +1048,59 @@ impl LinearClient {
                 }
             }
         }
+    }
+
+    /// The images in an issue's description and comments that the tracker
+    /// keeps, or why one could not be had. Images elsewhere on the web are left
+    /// out: their addresses are in the text and need no sign-in, and Tempest
+    /// does not fetch whatever address an issue names.
+    pub fn download_images(&self, issue: &IssueDetail) -> DownloadedImages {
+        let client = self.on_server_of(&issue.url);
+        let images: Vec<_> = issue
+            .images()
+            .into_iter()
+            .filter_map(|image| Some((client.file_address(&image.url)?, image)))
+            .collect();
+        if images.is_empty() {
+            return DownloadedImages::default();
+        }
+        let started = Instant::now();
+        let mut credentials = client.credentials();
+        DownloadedImages::fetch(started, images, |address| {
+            let credentials = credentials.as_mut().map_err(|error| error.to_string())?;
+            client.download(credentials, address).map_err(|error| error.to_string())
+        })
+    }
+
+    /// Where to download a file the tracker keeps, from its address in an
+    /// issue. `None` for any other address: the sign-in goes along.
+    fn file_address(&self, url: &str) -> Option<String> {
+        match self.tracker() {
+            IssueTracker::Linear => {
+                let path = url.strip_prefix(self.auth.endpoints().files.as_str())?;
+                path.starts_with('/').then(|| url.to_owned())
+            }
+            IssueTracker::Ptrack => ptrack::image_url(self.server.as_deref()?, url),
+        }
+    }
+
+    /// One file, refreshing the sign-in once if it is refused. Connected
+    /// through Claude there is none to send, and Linear's connector signs the
+    /// address instead, for a few minutes.
+    fn download(&self, credentials: &mut Credentials, address: &str) -> Result<Vec<u8>> {
+        for attempt in 0..2 {
+            let authorization = Some(credentials.authorization()).filter(|text| !text.is_empty());
+            let (status, data) =
+                http::get_file(self.tracker(), address, authorization.as_deref(), MAX_IMAGE_BYTES)?;
+            match status {
+                200 => return Ok(data),
+                401 if attempt == 0 && authorization.is_some() => {
+                    *credentials = self.auth.after_refusal(credentials, "HTTP 401")?;
+                }
+                status => return Err(self.api_error(format!("HTTP {status}"))),
+            }
+        }
+        unreachable!("the loop returns on its second pass")
     }
 
     /// One page (`first` at most 250) of the issues `query` finds, after

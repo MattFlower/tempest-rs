@@ -1586,6 +1586,7 @@ impl Control {
         let mut linked_issue = None;
         let mut pr_url = None;
         let mut default_issue_prompt = None;
+        let prompt = params.prompt.filter(|p| !p.trim().is_empty());
 
         let mut created = if let Some(pr_spec) = from_pr {
             if !name.is_empty() && !tempest_core::worktree::is_valid_worktree_name(&name) {
@@ -1651,6 +1652,13 @@ impl Control {
                 ),
             }
             .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
+            // Only for an agent that is given the issue to work on.
+            let images = detail
+                .source
+                .tracker()
+                .filter(|_| params.agent.is_some() && prompt.is_none())
+                .map(|tracker| trackers[tracker].client().download_images(&detail))
+                .unwrap_or_default();
             let mut created = manager
                 .create_worktree_from_issue(
                     &repo.id,
@@ -1675,7 +1683,12 @@ impl Control {
                     ));
                 }
             }
-            default_issue_prompt = Some(tempest_core::issue::issue_agent_prompt(&detail));
+            let images = images.save(
+                Path::new(&created.worktree.path),
+                params.agent.and_then(AgentKind::sees_attached_images_only),
+            );
+            created.warnings.extend(images.warning(detail.source.display_name(), &detail.label()));
+            default_issue_prompt = Some(tempest_core::issue::issue_agent_prompt(&detail, &images));
             linked_issue = Some(detail.to_linked());
             created
         } else {
@@ -1706,7 +1719,7 @@ impl Control {
             }
         }
 
-        let prompt = params.prompt.filter(|p| !p.trim().is_empty()).or(default_issue_prompt);
+        let prompt = prompt.or(default_issue_prompt);
         let agent = match params.agent {
             Some(agent) => Some(self.launch(LaunchAgentParams {
                 agent: Some(agent),

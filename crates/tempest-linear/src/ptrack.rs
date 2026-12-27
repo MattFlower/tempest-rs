@@ -30,6 +30,15 @@ pub fn mcp_url(address: &str) -> String {
     format!("{address}/mcp")
 }
 
+/// Where to download an image from the server at `address`, given how an issue
+/// there names it: `/images/ID`, or the same with the address before it.
+/// `None` for anything else.
+pub(crate) fn image_url(address: &str, url: &str) -> Option<String> {
+    let id = url.strip_prefix(address).unwrap_or(url).strip_prefix("/images/")?;
+    let is_id = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric());
+    is_id.then(|| format!("{address}/images/{id}"))
+}
+
 /// The credentials in the environment's `PTRACK_API_KEY` and `PTRACK_URL`.
 pub(crate) fn from_variables(
     key: Option<String>,

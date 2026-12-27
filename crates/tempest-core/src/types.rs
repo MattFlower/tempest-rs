@@ -95,6 +95,12 @@ impl AgentKind {
         }
     }
 
+    /// Its name, if it can look at an image only when that is attached to the
+    /// prompt: Mistral Vibe's tool for reading files does not take images.
+    pub fn sees_attached_images_only(self) -> Option<&'static str> {
+        (self == AgentKind::Vibe).then_some(self.default_label())
+    }
+
     pub fn to_pane_tab_kind(self) -> PaneTabKind {
         match self {
             AgentKind::Claude => PaneTabKind::Claude,

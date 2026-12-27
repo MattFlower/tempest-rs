@@ -15,7 +15,7 @@
 //!   under a lock the app and the `tempest` command line share, since Linear
 //!   rotates refresh tokens on every refresh.
 //! - [`api`]: a typed client over Linear's GraphQL API: the signed-in person,
-//!   one issue, and issue search by criteria.
+//!   one issue and the images it shows, and issue search by criteria.
 //! - [`provider`]: the [`tempest_core::issue::IssueProvider`] for either, and
 //!   which of the two a repository uses.
 //!

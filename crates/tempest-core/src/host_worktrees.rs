@@ -230,7 +230,12 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
     let out = runner.run(&ask, Some(dir), QUICK)?;
     if !out.succeeded() {
         let reason = out.reason();
-        let is_plain = ["not a git repository", "must be run in a work tree"];
+        let is_plain = [
+            "not a git repository",
+            // A worktree whose repository is gone, as git 2.56 puts it.
+            "gitfile does not point to a valid repository",
+            "must be run in a work tree",
+        ];
         return match out.code {
             None => Err("git rev-parse took too long".to_owned()),
             Some(_) if is_plain.iter().any(|said| reason.contains(said)) => Ok(None),
@@ -1639,6 +1644,32 @@ mod tests {
         assert_eq!(probe_repo(&runner, &remote), Ok(None));
         std::fs::remove_dir_all(&repo).unwrap();
         assert_eq!(probe_repo(&runner, &worktree), Ok(None));
+    }
+
+    #[test]
+    fn a_plain_folder_is_told_from_a_failure_whatever_git_calls_it() {
+        /// A git that fails with these words.
+        struct Says(&'static str);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Ok(RunOutput { code: Some(128), stderr: self.0.into(), ..Default::default() })
+            }
+        }
+        for plain in [
+            "fatal: not a git repository (or any of the parent directories): .git",
+            // A worktree whose repository is gone, in git 2.54 and in 2.56.
+            "fatal: not a git repository: (null)",
+            "fatal: gitfile does not point to a valid repository: /w/task/.git",
+            "fatal: this operation must be run in a work tree",
+        ] {
+            assert_eq!(probe_repo(&Says(plain), "/w/task"), Ok(None), "{plain}");
+        }
+        for failure in [
+            "fatal: bad config line 1 in file /r/.git/config",
+            "fatal: detected dubious ownership in repository at '/r'",
+        ] {
+            assert_eq!(probe_repo(&Says(failure), "/w/task"), Err(failure.to_owned()));
+        }
     }
 
     #[test]

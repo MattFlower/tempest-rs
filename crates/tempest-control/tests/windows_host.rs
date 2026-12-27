@@ -62,7 +62,7 @@ rm -f "$npm_config_prefix/vibe.exe" ~/.local/bin/vibe.cmd
 npm install --silent --global "./$(npm pack --silent)"
 # Another one, written by hand.
 printf '%s\r\n' '@echo off' 'rem node "%~dp0old.js" %*' \
-  'echo Not: node "%~dp0old.js" %*' '@call node "%~dp0new.js" %*' > "$npm_config_prefix/agy.cmd"
+  'echo Not: node "%~dp0old.js" %*' 'node "%~dp0old.js" %* --more' '@call node "%~dp0new.js" %*' > "$npm_config_prefix/agy.cmd"
 : > "$npm_config_prefix/old.js"
 : > "$npm_config_prefix/new.js"
 # One that does not say what it starts, and one that is on no `Path`.

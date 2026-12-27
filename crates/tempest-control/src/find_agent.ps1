@@ -37,11 +37,12 @@ function Find($file) {
 
 # A line that starts what the file is for, and nothing that only looks like one:
 #   "%_prog%" --some-flag "%dp0%\node_modules\agent\cli.js" %*
-# What npm puts before it on that line is allowed for.
+# What npm puts before it on that line is allowed for. Arguments after `%*` are
+# not: they would have to come after those the agent is given.
 $before = 'endlocal\s*&\s*goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*'
 $here = '%~?dp0%?\\?'
 $call = "(?i)^\s*(?:$before)?@?(?:call\s+)?(?:""%_prog%""|""${here}node\.exe""|node(?:\.exe)?(?=\s))?" +
-  "(?<flags>(?:\s+-[^\s""]+)*)\s*""$here(?<target>[^""%]+)""\s+%\*"
+  "(?<flags>(?:\s+-[^\s""]+)*)\s*""$here(?<target>[^""%]+)""\s+%\*\s*$"
 
 foreach ($folder in $folders) {
   if ([IO.File]::Exists("$folder\$name.exe")) { Say "$folder\$name.exe" 0 }

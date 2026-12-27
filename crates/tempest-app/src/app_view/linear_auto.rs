@@ -1078,9 +1078,18 @@ impl AppCore {
                     // agent launch never completed (`linear-pending-launches.json`).
                     let pending_for_repo: Vec<PendingLinearLaunch> = load_pending_launches(&paths)
                         .into_values()
-                        .filter(|entry| entry.repo_path == repo.path && entry.is_started(&paths) == Some(false))
+                        .filter(|entry| entry.repo_path == repo.path)
                         .collect();
                     for entry in pending_for_repo {
+                        match entry.is_started(&paths) {
+                            Some(false) => {}
+                            // Left to `list_started_launches`.
+                            Some(true) => continue,
+                            None => {
+                                has_remaining_pending = true;
+                                continue;
+                            }
+                        }
                         let there = is_on_host(&entry.worktree_path);
                         let (exists, on_host) = if there {
                             let made_from = entry.host_remote.as_deref();
@@ -4406,6 +4415,25 @@ mod tests {
         polling(true, cx);
         eventually(cx, "it is listed for good", |_| !file.exists());
         polling(false, cx);
+        assert_eq!(agents(), 1);
+        //    While it cannot be told whether it was started, it is kept to
+        //    be looked at again, even by a repository at its limit.
+        forget(cx);
+        record(&again.path, false);
+        let marks = paths.root().join(super::UNSTARTED_DIR);
+        let marks_mode = |mode| {
+            std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        marks_mode(0o000);
+        poll(&view, &repo, 2, cx);
+        view.read_with(cx, |app, cx| {
+            let auto = &app.core.read(cx).linear_auto;
+            assert!(auto.has_pending_launches.contains(&repo.path));
+        });
+        assert!(file.exists() && !is_saved(&paths, &again.path));
+        marks_mode(0o700);
+        poll(&view, &repo, 2, cx);
+        eventually(cx, "it is listed for good", |_| !file.exists());
         assert_eq!(agents(), 1);
         //    The user hears why one cannot be listed, once.
         let within = format!("{other}/shut/task");

@@ -25,7 +25,6 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::host_worktrees::without_sign_ins;
 use crate::types::VcsType;
 use crate::vcs::{
     BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
@@ -597,6 +596,19 @@ pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
     let values: Vec<&str> = printed.split_terminator('\0').collect();
     let url = values.rsplit(|value| value.is_empty()).next()?.first()?;
     (!url.contains('\n')).then(|| (*url).to_owned())
+}
+
+/// What git said, with `…` for all between the start of an address and the
+/// last `@` of its line. That can be more than a sign-in, but a password
+/// someone typed in unescaped can have anything in it, spaces too.
+pub(crate) fn without_sign_ins(said: &str) -> String {
+    let shown = |line: &str| match (line.find("://"), line.rfind('@')) {
+        (Some(scheme), Some(at)) if scheme < at => {
+            format!("{}://…{}", &line[..scheme], &line[at..])
+        }
+        _ => line.to_owned(),
+    };
+    said.split_inclusive('\n').map(shown).collect()
 }
 
 /// Whether a worktree may be called this: one plain directory name.

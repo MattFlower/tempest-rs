@@ -163,6 +163,13 @@ pub(super) struct MadeFrom {
     pub commit: Option<String>,
 }
 
+impl MadeFrom {
+    /// A clone of the remote at `url`.
+    pub fn remote(url: &str) -> MadeFrom {
+        MadeFrom { remote: Some(host_worktrees::remote_fingerprint(url)), commit: None }
+    }
+}
+
 /// What became of a worktree an earlier run made on a host.
 pub(super) enum Found<T = KeptOnHost> {
     Kept(T),
@@ -542,12 +549,12 @@ impl TicketHosts {
         };
         reservation.attach(&path);
         self.own.borrow_mut().push(path.clone());
-        let made_from = MadeFrom {
-            remote: started.origin.as_deref().map(host_worktrees::remote_fingerprint),
-            // Without it, no agent is started there by a later run.
-            commit: match started.origin {
-                Some(_) => None,
-                None => host_worktrees::head_commit(&*runner, &folder).ok(),
+        let made_from = match &started.origin {
+            Some(origin) => MadeFrom::remote(origin),
+            // Without its commit, no agent is started there by a later run.
+            None => MadeFrom {
+                remote: None,
+                commit: host_worktrees::head_commit(&*runner, &folder).ok(),
             },
         };
         let prepare_error = host_worktrees::prepare_worktree(&*runner, &prepare_script, &folder);

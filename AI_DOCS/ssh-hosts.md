@@ -85,7 +85,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   tell: a worktree can be deleted and another made in its place meanwhile.
   What is kept wrongly leaves with the next listing. Code that cannot close
   what is open in a worktree (`keep_on_host`, Move Worktree to Host) uses
-  `add_listed`, which forgets nothing.
+  `add_listed`, which forgets nothing. So does the New Worktree dialog, as
+  what `start_worktree` lists can be the new worktree alone (see "Making one").
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because
@@ -112,6 +113,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   script through the login shell. Nothing of a repository is sent from
   this Mac, so unpushed commits are not there. herdr-core stops a program
   without a terminal after 600 s (`NETWORK`), which bounds a clone.
+  Once `git worktree add` has answered, `start_worktree` does not fail, even
+  if the machine is lost: a caller told of a failure would leave the worktree
+  behind, and automatic pickup would make another beside it. A prepare script
+  that could not be run is a `prepare_error`. A listing that failed is a
+  `list_error`, and `listed` then has only the new worktree. Its path is
+  resolved before it is made for the same reason.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.

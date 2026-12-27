@@ -634,10 +634,12 @@ impl AppView {
             origin: started.origin.clone(),
             managed: started.cloned == Some(Cloned::New),
         };
+        // Those that are gone are left to `sync_host_repos`: not all may be
+        // listed here.
         self.core.update(cx, |core, _| {
             core.host_folders.add_repo(kept);
+            core.host_folders.add_listed(machine, &started.repo, &started.listed);
         });
-        self.apply_listed_worktrees(machine, &started.repo, &started.listed, window, cx);
         self.host_folders_changed(cx);
         self.close_dialog(window, cx);
         if let Some(path) = hosts::host_path(machine, &started.created.path) {
@@ -655,6 +657,12 @@ impl AppView {
         }
         said.extend(started.created.warnings.iter().cloned());
         said.extend(started.prepare_error.clone());
+        if let Some(error) = &started.list_error {
+            said.push(format!(
+                "The worktrees shown for {machine} may be out of date, as it could not list \
+                 them: {error}"
+            ));
+        }
         self.notice.set_opt((!said.is_empty()).then(|| said.join("\n")));
         cx.notify();
     }
@@ -1217,60 +1225,107 @@ mod tests {
         assert!(place_hint(&state, &here, true).starts_with("It is made on box"));
     }
 
-    /// A worktree is deleted on its host and made again at the same path,
-    /// while an answer from between the two is still to be used.
-    #[gpui_kit::test]
-    fn a_worktree_made_again_outlives_an_answer_without_it(cx: &mut gpui_kit::TestAppContext) {
-        use tempest_core::host_worktrees::CreatedHostWorktree;
-        use tempest_core::hosts::ListedHostWorktree;
-
-        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
-        let start = std::time::Instant::now();
-        let listing = |second: u64, paths: &[&str]| HostListing {
+    /// What `box` said its git lists, `second` seconds after `start`.
+    fn listing(start: std::time::Instant, second: u64, paths: &[&str]) -> HostListing {
+        HostListing {
             asked: start + Duration::from_secs(second),
             answered: start + Duration::from_secs(second + 1),
             worktrees: paths
                 .iter()
-                .map(|path| ListedHostWorktree { path: (*path).to_owned(), branch: None })
+                .map(|path| hosts::ListedHostWorktree { path: (*path).to_owned(), branch: None })
                 .collect(),
+        }
+    }
+
+    /// The repository `/r` on `box` is kept, with these worktrees.
+    fn keep_repo(
+        app: &mut AppView,
+        listed: &HostListing,
+        window: &mut Window,
+        cx: &mut Context<AppView>,
+    ) {
+        let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
+        app.core.update(cx, |core, _| {
+            core.host_folders.add_repo(serde_json::from_value(repo).unwrap());
+        });
+        app.apply_listed_worktrees("box", "/r", listed, window, cx);
+    }
+
+    /// `/w/task` was asked for in the New Worktree dialog, and made.
+    fn task_is_made(
+        app: &mut AppView,
+        listed: HostListing,
+        list_error: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<AppView>,
+    ) {
+        let request = HostWorktreeRequest {
+            machine: "box".into(),
+            repo: Some("/r".into()),
+            local_repo: None,
+            name: "task".into(),
+            branch: None,
+            use_existing_branch: false,
+            because: None,
+            reservation: None,
         };
+        let started = StartedHostWorktree {
+            repo: "/r".into(),
+            origin: None,
+            cloned: None,
+            created: host_worktrees::CreatedHostWorktree {
+                path: "/w/task".into(),
+                branch: "task".into(),
+                base: None,
+                warnings: Vec::new(),
+            },
+            listed,
+            list_error: list_error.map(str::to_owned),
+            prepare_error: None,
+        };
+        app.host_worktree_started(&request, started, window, cx);
+    }
+
+    /// The host is lost once a worktree is made there: only that one is known
+    /// to be there, and the others are not taken for gone.
+    #[gpui_kit::test]
+    fn a_worktree_made_as_its_host_is_lost_is_opened_beside_the_others(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let start = std::time::Instant::now();
+        let (task, other) = ("ssh://box/w/task", "ssh://box/w/other");
+        view.update_in(cx, |app, window, cx| {
+            keep_repo(app, &listing(start, 0, &["/r", "/w/other"]), window, cx);
+            app.select_worktree(other, window, cx);
+            let only_it = listing(start, 2, &["/w/task"]);
+            task_is_made(app, only_it, Some("connection lost"), window, cx);
+            assert_eq!(app.selected.as_deref(), Some(task));
+            let core = app.core.read(cx);
+            for path in [task, other] {
+                assert!(core.host_folders.find(path).is_some(), "{path} is in the sidebar");
+                assert!(core.trees.contains_key(path), "{path} has its panes");
+            }
+            let said = app.notice.as_deref().unwrap_or_default();
+            assert!(said.contains("could not list them: connection lost"), "{said}");
+        });
+    }
+
+    /// A worktree is deleted on its host and made again at the same path,
+    /// while an answer from between the two is still to be used.
+    #[gpui_kit::test]
+    fn a_worktree_made_again_outlives_an_answer_without_it(cx: &mut gpui_kit::TestAppContext) {
+        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let start = std::time::Instant::now();
         let task = "ssh://box/w/task";
         let is_open = |app: &AppView, cx: &App| {
             let core = app.core.read(cx);
             core.host_folders.find(task).is_some() && core.trees.contains_key(task)
         };
         view.update_in(cx, |app, window, cx| {
-            let repo = serde_json::json!({ "machine": "box", "path": "/r", "name": "r" });
-            app.core.update(cx, |core, _| {
-                core.host_folders.add_repo(serde_json::from_value(repo).unwrap());
-            });
-            app.apply_listed_worktrees("box", "/r", &listing(0, &["/r", "/w/task"]), window, cx);
-
-            let without_it = listing(2, &["/r"]);
-            let request = HostWorktreeRequest {
-                machine: "box".into(),
-                repo: Some("/r".into()),
-                local_repo: None,
-                name: "task".into(),
-                branch: None,
-                use_existing_branch: false,
-                because: None,
-                reservation: None,
-            };
-            let made_again = StartedHostWorktree {
-                repo: "/r".into(),
-                origin: None,
-                cloned: None,
-                created: CreatedHostWorktree {
-                    path: "/w/task".into(),
-                    branch: "task".into(),
-                    base: None,
-                    warnings: Vec::new(),
-                },
-                listed: listing(4, &["/r", "/w/task"]),
-                prepare_error: None,
-            };
-            app.host_worktree_started(&request, made_again, window, cx);
+            keep_repo(app, &listing(start, 0, &["/r", "/w/task"]), window, cx);
+            let without_it = listing(start, 2, &["/r"]);
+            task_is_made(app, listing(start, 4, &["/r", "/w/task"]), None, window, cx);
             assert_eq!(app.selected.as_deref(), Some(task));
             assert!(is_open(app, cx));
 
@@ -1279,7 +1334,7 @@ mod tests {
             assert!(is_open(app, cx), "it is still in the sidebar, with its panes");
 
             // Once it is gone, the next answer closes it.
-            app.apply_listed_worktrees("box", "/r", &listing(6, &["/r"]), window, cx);
+            app.apply_listed_worktrees("box", "/r", &listing(start, 6, &["/r"]), window, cx);
             assert_ne!(app.selected.as_deref(), Some(task));
             let core = app.core.read(cx);
             assert!(core.host_folders.find(task).is_none() && !core.trees.contains_key(task));

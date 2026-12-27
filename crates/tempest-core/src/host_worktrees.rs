@@ -639,7 +639,11 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
 
 fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
-    if out.succeeded() { Ok(out.stdout.trim_end().to_owned()) } else { Err(out.reason()) }
+    if !out.succeeded() {
+        return Err(out.reason());
+    }
+    out.require_complete_utf8("pwd -P")?;
+    Ok(out.stdout.trim_end().to_owned())
 }
 
 fn ref_exists(runner: &dyn HostRunner, repo: &str, name: &str) -> Result<bool, String> {
@@ -727,6 +731,9 @@ pub fn create_worktree(
     if !made.succeeded() {
         return Err(made.reason());
     }
+    // As git names it from now on, links resolved (a home behind a link).
+    // Asked first: once the worktree is there, the machine may be lost.
+    let dest = join_remote_path(&physical(runner, parent)?, new.name);
 
     let mut warnings = Vec::new();
     let has_remote = !git(runner, new.repo, &["remote"], QUICK)?.stdout.trim().is_empty();
@@ -755,9 +762,7 @@ pub fn create_worktree(
         )?;
         Some(base)
     };
-    // As git names it from now on, links resolved (a home behind a link).
-    let path = physical(runner, &dest).unwrap_or(dest);
-    Ok(CreatedHostWorktree { path, branch: branch.to_owned(), base, warnings })
+    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
 }
 
 /// Whether the clone at `repo` has `commit`, fetching from its remote
@@ -1227,8 +1232,12 @@ pub struct StartedHostWorktree {
     /// How the repository came to be there, when it was not known.
     pub cloned: Option<Cloned>,
     pub created: CreatedHostWorktree,
-    /// The repository's working copies, the new one among them.
+    /// The repository's working copies, the new one among them. Only the
+    /// new one if there is a `list_error`, so nothing is to be taken for gone
+    /// because it is not here ([`crate::hosts::HostFolders::add_listed`]).
     pub listed: HostListing,
+    /// The machine could not list them. The worktree exists all the same.
+    pub list_error: Option<String>,
     /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
 }
@@ -1253,7 +1262,9 @@ pub fn ensure_checkout(
 
 /// Make a worktree on a machine, first cloning the repository there
 /// (under `~/tempest/repos`) if no checkout of it is known, then running
-/// the prepare script in it.
+/// the prepare script in it. Once the worktree is there this does not fail,
+/// even if the machine is lost: whoever asked would leave it behind, and
+/// might make another.
 pub fn start_worktree(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
@@ -1275,10 +1286,28 @@ pub fn start_worktree(
             use_existing_branch: start.use_existing_branch,
         },
     )?;
+    let made = Instant::now();
     let script = start.prepare_script.as_deref().unwrap_or_default();
     let prepare_error = prepare_worktree(runner, script, &created.path);
-    let listed = list_worktrees(runner, &repo)?;
-    Ok(StartedHostWorktree { repo, origin: probe.origin, cloned, created, listed, prepare_error })
+    let (listed, list_error) = match list_worktrees(runner, &repo) {
+        Ok(listed) => (listed, None),
+        Err(error) => {
+            let new = ListedHostWorktree {
+                path: created.path.clone(),
+                branch: Some(created.branch.clone()),
+            };
+            (HostListing { asked: made, answered: made, worktrees: vec![new] }, Some(error))
+        }
+    };
+    Ok(StartedHostWorktree {
+        repo,
+        origin: probe.origin,
+        cloned,
+        created,
+        listed,
+        list_error,
+        prepare_error,
+    })
 }
 
 #[cfg(test)]
@@ -1931,6 +1960,7 @@ mod tests {
         assert_eq!(started.prepare_error, None);
         assert!(Path::new(&started.created.path).join("ready.txt").exists());
         assert_eq!(started.listed.worktrees.len(), 2);
+        assert_eq!(started.list_error, None);
 
         // A failing script leaves the worktree and says what happened.
         let failed = start_worktree(
@@ -1999,6 +2029,62 @@ mod tests {
         .unwrap();
         assert_eq!(again.cloned, Some(Cloned::Found));
         drop(dir);
+    }
+
+    /// The line to the machine is lost as soon as a worktree is made there.
+    struct LostOnceMade(Scratch, std::cell::Cell<bool>);
+
+    impl HostRunner for LostOnceMade {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            if self.1.get() {
+                return Err("connection lost".to_owned());
+            }
+            let out = self.0.run(argv, cwd, within);
+            self.1.set(argv.windows(2).any(|two| two == ["worktree", "add"]));
+            out
+        }
+    }
+
+    #[test]
+    fn a_worktree_is_kept_though_the_machine_is_lost_once_it_is_made() {
+        let (_dir, runner, remote) = fixture();
+        let real = home_dir(&runner).unwrap();
+        let repo = clone_dest(&real, "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        // It cannot be asked any more what git calls a folder behind a link.
+        sh(&runner, &real, "ln -s . linked");
+        let lost = LostOnceMade(Scratch { home: format!("{real}/linked") }, false.into());
+        let before = Instant::now();
+        let started = start_worktree(
+            &lost,
+            &StartHostWorktree {
+                repo: Some(repo.clone()),
+                name: "one".into(),
+                branch: Some("me/one".into()),
+                prepare_script: Some("true".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(started.list_error.as_deref(), Some("connection lost"));
+        let unprepared = started.prepare_error.unwrap();
+        assert!(unprepared.contains("could not be run: connection lost"), "{unprepared}");
+        let new = ListedHostWorktree {
+            path: started.created.path.clone(),
+            branch: Some("me/one".to_owned()),
+        };
+        assert_eq!(started.listed.worktrees, [new.clone()]);
+        // An answer from before it was made does not count against it.
+        assert!(started.listed.answered > before);
+
+        let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains(&new), "git calls it the same: {listed:?}");
     }
 
     #[test]

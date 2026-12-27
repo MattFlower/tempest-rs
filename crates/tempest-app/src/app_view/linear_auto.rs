@@ -4822,6 +4822,57 @@ mod tests {
         assert!(std::fs::read_to_string(&noted).unwrap().contains(path));
     }
 
+    /// The host stops answering for its repository just as a ticket's worktree
+    /// is there: the ticket keeps that one, and gets no second.
+    #[gpui_kit::test]
+    fn a_ticket_keeps_its_worktree_when_the_host_cannot_list_it(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tl", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
+        });
+        // The last thing git does for a new worktree there is to run this,
+        // after which it can no longer read the clone's settings.
+        let far = |name: &str| Path::new(&home).join(name);
+        let hook = far("template/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = "#!/bin/sh\ncase \"$(pwd)\" in\n*/tempest/worktrees/*) \
+                      echo '[broken' >> \"$(git rev-parse --git-common-dir)/config\";;\nesac\n";
+        std::fs::write(&hook, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&hook, mode).unwrap();
+        let mut config = std::fs::read_to_string(far(".gitconfig")).unwrap();
+        config.push_str(&format!("[init]\n\ttemplateDir = {}\n", far("template").display()));
+        std::fs::write(far(".gitconfig"), config).unwrap();
+
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        let made = || -> Vec<String> {
+            let folder = std::fs::read_dir(far("tempest/worktrees/repos-app")).unwrap();
+            folder.map(|entry| entry.unwrap().path().display().to_string()).collect()
+        };
+        let [folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
+        let path = format!("ssh://box{folder}");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.host_folders.find(&path).is_some(), "it is in the sidebar");
+            assert!(core.issue_links.contains_key(&path), "it is the ticket's");
+            let told = core.notice.as_deref().unwrap_or_default();
+            assert_eq!(told.matches("could not list its worktrees").count(), 1, "{told}");
+        });
+
+        // Once git there can read them again, the next poll makes no other.
+        let config = far("tempest/repos/app/.git/config");
+        let broken = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, broken.replace("[broken\n", "")).unwrap();
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(made(), [folder.as_str()]);
+    }
+
     #[gpui_kit::test]
     fn a_ticket_goes_to_another_host_when_a_known_clone_became_a_worktree(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);

@@ -170,7 +170,8 @@ pub(super) struct HostTicketWorktree {
 /// Why a ticket got no worktree on a host.
 pub(super) enum NotMade<W> {
     /// `what` came in its way while the host was at work. The worktree and
-    /// its branch are gone again, unless `left` says what could not be.
+    /// its branch are gone again, unless `left` says what could not be, after
+    /// what went wrong on the hosts tried before.
     InTheWay {
         what: W,
         left: Option<String>,
@@ -390,16 +391,20 @@ impl TicketHosts {
             drop(place);
             place = match self.place(systems) {
                 Ok(next) => next,
-                Err(_) => return Err(errors.join("\n").into()),
+                Err(_) => return Err(listed_errors(&errors).into()),
             };
         };
-        self.make_in(place, checkout, detail, in_the_way).map_err(|not_made| match not_made {
-            NotMade::Failed(error) => {
+        self.make_in(place, checkout, detail, in_the_way).map_err(|not_made| {
+            let mut with_earlier = |error| {
                 errors.push(error);
-                errors.join("\n").into()
+                listed_errors(&errors)
+            };
+            match not_made {
+                NotMade::Failed(error) => NotMade::Failed(with_earlier(error)),
+                NotMade::InTheWay { what, left } => {
+                    NotMade::InTheWay { what, left: left.map(with_earlier) }
+                }
             }
-            // No host is to blame for this.
-            in_the_way @ NotMade::InTheWay { .. } => in_the_way,
         })
     }
 
@@ -611,6 +616,13 @@ impl TicketHosts {
 
 fn last_part(path: &str) -> String {
     path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
+}
+
+/// What went wrong on each host, one after another. Further lines of an error
+/// are indented: what a program said there could pass for another host's.
+fn listed_errors(errors: &[String]) -> String {
+    let errors: Vec<String> = errors.iter().map(|error| error.replace('\n', "\n    ")).collect();
+    errors.join("\n")
 }
 
 /// `box is`, or `box and vps are`.

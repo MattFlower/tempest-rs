@@ -219,7 +219,11 @@ fn git_ok(
     within: Duration,
 ) -> Result<String, String> {
     let out = git(runner, cwd, args, within)?;
-    let sub = args.first().copied().unwrap_or_default();
+    printed_by(args.first().copied().unwrap_or_default(), out)
+}
+
+/// What `git <sub>` printed, held to having succeeded.
+fn printed_by(sub: &str, out: RunOutput) -> Result<String, String> {
     if out.succeeded() {
         out.require_complete_utf8(&format!("git {sub}"))?;
         return Ok(out.stdout);
@@ -572,10 +576,11 @@ pub struct RepoProbe {
     pub origin: Option<String>,
 }
 
-/// The lines git printed, which end in `\n` alone, on Windows too. `str::lines`
-/// would also take a `\r` that a folder's name ends in.
-fn printed_lines(printed: &str) -> impl Iterator<Item = &str> {
-    printed.split_terminator('\n')
+/// The path that is all a program printed, without the end of its line: `\n`
+/// alone, on Windows too. A folder's name can have a line break in it, and end
+/// in one, in a `\r` or in a space.
+fn printed_path(printed: &str) -> &str {
+    printed.strip_suffix('\n').unwrap_or(printed)
 }
 
 /// The directory's own name for itself, links resolved, as git reports
@@ -592,31 +597,12 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
 }
 
 fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
-    // In English, to be told apart below.
-    let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute"];
-    let ask = [&ask[..], &["--show-toplevel", "--git-common-dir"]].concat();
-    let out = runner.run(&ask, Some(dir), QUICK)?;
-    if !out.succeeded() {
-        let reason = out.reason();
-        let is_plain = [
-            "not a git repository",
-            // A worktree whose repository is gone, as git 2.56 puts it.
-            "gitfile does not point to a valid repository",
-            "this operation must be run in a work tree",
-        ];
-        // How it starts: a folder it goes on to name can be called anything.
-        let fatal = reason.lines().find_map(|line| line.strip_prefix("fatal: "));
-        let is_plain = fatal.is_some_and(|said| is_plain.iter().any(|way| said.starts_with(way)));
-        return match out.code {
-            None => Err("git rev-parse took too long".to_owned()),
-            Some(_) if is_plain => Ok(None),
-            Some(_) if reason.is_empty() => Err("git rev-parse failed".to_owned()),
-            Some(_) => Err(reason),
-        };
-    }
-    out.require_complete_utf8("git rev-parse")?;
-    let mut lines = printed_lines(&out.stdout);
-    let (Some(toplevel), Some(common)) = (lines.next(), lines.next()) else {
+    // One at a time: where one path ends and the next begins cannot be told
+    // when a name has a line break in it.
+    let Some(toplevel) = ask_for_path(runner, dir, "--show-toplevel")? else {
+        return Ok(None);
+    };
+    let Some(common) = ask_for_path(runner, dir, "--git-common-dir")? else {
         return Ok(None);
     };
     // The main checkout holds the repository's `.git` directory.
@@ -645,7 +631,35 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
         }
         None => None,
     };
-    Ok(Some(RepoProbe { main: main.to_owned(), toplevel: toplevel.to_owned(), origin }))
+    Ok(Some(RepoProbe { main: main.to_owned(), toplevel, origin }))
+}
+
+/// Ask `git rev-parse` for one path. `Ok(None)` when `dir` is not in a working
+/// copy, `Err` when git could not tell.
+fn ask_for_path(runner: &dyn HostRunner, dir: &str, which: &str) -> Result<Option<String>, String> {
+    // In English, to be told apart below.
+    let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute", which];
+    let out = runner.run(&ask, Some(dir), QUICK)?;
+    if !out.succeeded() {
+        let reason = out.reason();
+        let is_plain = [
+            "not a git repository",
+            // A worktree whose repository is gone, as git 2.56 puts it.
+            "gitfile does not point to a valid repository",
+            "this operation must be run in a work tree",
+        ];
+        // How it starts: a folder it goes on to name can be called anything.
+        let fatal = reason.lines().find_map(|line| line.strip_prefix("fatal: "));
+        let is_plain = fatal.is_some_and(|said| is_plain.iter().any(|way| said.starts_with(way)));
+        return match out.code {
+            None => Err("git rev-parse took too long".to_owned()),
+            Some(_) if is_plain => Ok(None),
+            Some(_) if reason.is_empty() => Err("git rev-parse failed".to_owned()),
+            Some(_) => Err(reason),
+        };
+    }
+    out.require_complete_utf8("git rev-parse")?;
+    Ok(Some(printed_path(&out.stdout).to_owned()))
 }
 
 /// Ask git about the repository whose main checkout `repo` should be, itself
@@ -692,7 +706,7 @@ pub fn kept_main(runner: &dyn HostRunner, kept: &[String], main: &str) -> Result
     match out.code {
         Some(0) => {
             out.require_complete_utf8("pwd -P")?;
-            let found = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+            let found = printed_path(&out.stdout);
             let found = kept.iter().find(|kept| *kept == found);
             found.cloned().ok_or_else(|| "The host named another folder".to_owned())
         }
@@ -716,16 +730,29 @@ fn tracked_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, 
     })
 }
 
-/// Read `git worktree list --porcelain`: each working copy and the branch
-/// it has out. Bare entries and ones git calls prunable (their directory
-/// is gone) are left out.
-pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
+/// What `git worktree list --porcelain` prints about `repo`, and what its lines
+/// end in: NUL, or from a git before 2.36, which has no `-z`, a line break. A
+/// path that has a line break in it is not told from other lines then.
+fn printed_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<(String, char), String> {
+    let list = ["worktree", "list", "--porcelain", "-z"];
+    let out = git(runner, repo, &list, QUICK)?;
+    // An option it does not know. What it says of that is in its own language.
+    if out.code == Some(129) {
+        return Ok((git_ok(runner, repo, &list[..3], QUICK)?, '\n'));
+    }
+    Ok((printed_by("worktree", out)?, '\0'))
+}
+
+/// Read `git worktree list --porcelain`, whose lines end in `end`: each working
+/// copy and the branch it has out. Bare entries and ones git calls prunable
+/// (their directory is gone) are left out.
+fn parse_worktree_list(text: &str, end: char) -> Vec<ListedHostWorktree> {
     let mut found = Vec::new();
-    for block in text.split("\n\n") {
+    for block in text.split(&format!("{end}{end}")) {
         let mut path = None;
         let mut branch = None;
         let mut usable = true;
-        for line in printed_lines(block) {
+        for line in block.split_terminator(end) {
             if let Some(rest) = line.strip_prefix("worktree ") {
                 path = Some(rest.to_owned());
             } else if let Some(rest) = line.strip_prefix("branch ") {
@@ -748,23 +775,22 @@ pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
 /// in its place), and the listing says which of them is the main checkout.
 pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing, String> {
     let asked = Instant::now();
-    let text = git_ok(runner, repo, &["worktree", "list", "--porcelain"], QUICK)?;
+    let (text, end) = printed_worktrees(runner, repo)?;
     let answered = Instant::now();
-    let worktrees = parse_worktree_list(&text);
+    let worktrees = parse_worktree_list(&text, end);
     let is_listed = |path: &str| worktrees.iter().any(|worktree| worktree.path == path);
     // Not one that is left out: a bare repository has no main checkout.
-    let main = printed_lines(&text).next().and_then(|line| line.strip_prefix("worktree "));
+    let main = text.split(end).next().and_then(|line| line.strip_prefix("worktree "));
     let moved = match main.filter(|main| is_listed(main) && !is_listed(repo)) {
         Some(main) => {
             // Git has answered: not knowing where it leads takes nothing from
             // that. It is then taken for the main checkout, as it was kept.
-            // Git's list has a path only up to a line break in it.
+            // An older git's list has a path only up to a line break in it.
             let leads_to = physical(runner, repo).ok();
             Some(MovedMain {
                 kept: repo.to_owned(),
                 path: main.to_owned(),
-                leads_elsewhere: leads_to
-                    .is_some_and(|real| printed_lines(&real).next() != Some(main)),
+                leads_elsewhere: leads_to.is_some_and(|real| real.split(end).next() != Some(main)),
             })
         }
         None => None,
@@ -1080,8 +1106,7 @@ fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
         }
     }
     out.require_complete_utf8("pwd -P")?;
-    // Only the end of the line: a folder's name can end in a space, or a `\r`.
-    Ok(out.stdout.strip_suffix('\n').unwrap_or(&out.stdout).to_owned())
+    Ok(printed_path(&out.stdout).to_owned())
 }
 
 fn ref_exists(runner: &dyn HostRunner, repo: &str, name: &str) -> Result<bool, String> {
@@ -1997,14 +2022,19 @@ mod tests {
                     worktree /srv/wt/loose\nHEAD 123\ndetached\n\n\
                     worktree /srv/wt/gone\nHEAD 456\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n\n\
                     worktree /srv/bare.git\nbare\n";
-        assert_eq!(
-            parse_worktree_list(text),
-            vec![
-                ListedHostWorktree { path: "/srv/app".into(), branch: Some("main".into()) },
-                ListedHostWorktree { path: "/srv/wt/fix".into(), branch: Some("fix/login".into()) },
-                ListedHostWorktree { path: "/srv/wt/loose".into(), branch: None },
-            ]
-        );
+        for end in ['\n', '\0'] {
+            assert_eq!(
+                parse_worktree_list(&text.replace('\n', &end.to_string()), end),
+                vec![
+                    ListedHostWorktree { path: "/srv/app".into(), branch: Some("main".into()) },
+                    ListedHostWorktree {
+                        path: "/srv/wt/fix".into(),
+                        branch: Some("fix/login".into())
+                    },
+                    ListedHostWorktree { path: "/srv/wt/loose".into(), branch: None },
+                ]
+            );
+        }
     }
 
     #[test]
@@ -2222,7 +2252,8 @@ mod tests {
                 _: Duration,
             ) -> Result<RunOutput, String> {
                 let (code, stdout) = match argv {
-                    [.., "--git-common-dir"] => (0, "D:/\nD:/.git\n"),
+                    [.., "--show-toplevel"] => (0, "D:/\n"),
+                    [.., "--git-common-dir"] => (0, "D:/.git\n"),
                     ["/bin/sh", ..] => (0, "D:/"),
                     [.., "remote"] => (0, ""),
                     _ => (1, ""),
@@ -3227,12 +3258,14 @@ mod tests {
         let refused = remove_worktree(&runner, &task, &moved, false, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
         assert_eq!(remove_worktree(&runner, &task, &started.created.path, false, None), Ok(None));
-        // One whose name goes on in another line is told by its first.
+        // Also one whose name goes on in another line.
         let broken = format!("{moved}\nblue");
         std::fs::rename(&moved, &broken).unwrap();
         std::fs::remove_file(&saved).unwrap();
         std::os::unix::fs::symlink(&broken, &saved).unwrap();
-        assert_eq!(list_worktrees(&runner, &saved).unwrap().moved, main(&saved, false));
+        let listed = list_worktrees(&runner, &saved).unwrap();
+        assert_eq!(listed.moved_main(&saved), Some(broken.as_str()));
+        assert_eq!(listed.kept_path(&saved, &broken), saved);
         std::fs::rename(&broken, &moved).unwrap();
         std::fs::remove_file(&saved).unwrap();
         std::os::unix::fs::symlink(&moved, &saved).unwrap();
@@ -3272,35 +3305,112 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_is_recognised_though_its_folders_name_ends_in_a_carriage_return() {
+    fn a_clone_is_recognised_whatever_its_folder_is_called() {
         let (_dir, runner, remote) = fixture();
         let home = home_dir(&runner).unwrap();
         let origin = "https://example.test/team/app.git";
         let config = format!("{home}/gitconfig");
         std::fs::write(&config, format!("[url \"{remote}\"]\n\tinsteadOf = {origin}\n")).unwrap();
         let runner = WithConfig(runner, config);
-        // Where Tempest clones to is a link to it.
-        let clone = format!("{home}/data/app\r");
-        ensure_clone(&runner, origin, &clone).unwrap();
         std::fs::create_dir_all(format!("{home}/tempest/repos")).unwrap();
-        std::os::unix::fs::symlink(&clone, clone_dest(&home, "app")).unwrap();
+        let link = clone_dest(&home, "app");
+        for name in ["app\r", "app\nold", "app\n", "app\n\nworktree "] {
+            // Where Tempest clones to is a link to it.
+            let clone = format!("{home}/data/{name}");
+            ensure_clone(&runner, origin, &clone).unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&clone, &link).unwrap();
 
-        let start = StartHostWorktree {
-            origin: Some(origin.into()),
-            name: "one".into(),
-            ..Default::default()
-        };
-        let started = start_worktree(&runner, &start).unwrap();
-        assert_eq!((&started.repo, started.cloned), (&clone, Some(Cloned::Found)));
-        let made = started.created.path;
-        assert_eq!(made, format!("{home}/tempest/worktrees/data-app\r/one"));
-        // Git's answers name the same folders.
-        let listed: Vec<_> = started.listed.worktrees.iter().map(|listed| &listed.path).collect();
-        assert_eq!(listed, [&clone, &made]);
-        for folder in [&clone, &made] {
-            let probe = probe_repo(&runner, folder).unwrap().unwrap();
-            assert_eq!((&probe.main, &probe.toplevel), (&clone, folder));
+            let start = StartHostWorktree {
+                origin: Some(origin.into()),
+                name: "one".into(),
+                ..Default::default()
+            };
+            let started = start_worktree(&runner, &start).unwrap();
+            assert_eq!((&started.repo, started.cloned), (&clone, Some(Cloned::Found)));
+            let made = started.created.path;
+            assert_eq!(made, format!("{home}/tempest/worktrees/data-{name}/one"));
+            // Git's answers name the same folders.
+            let listed: Vec<_> = started.listed.worktrees.iter().map(|one| &one.path).collect();
+            assert_eq!(listed, [&clone, &made]);
+            assert_eq!(started.listed.moved, None);
+            for folder in [&clone, &made] {
+                let probe = probe_repo(&runner, folder).unwrap().unwrap();
+                assert_eq!((&probe.main, &probe.toplevel), (&clone, folder));
+            }
         }
+    }
+
+    #[test]
+    fn a_worktree_is_listed_whatever_its_folder_is_called() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let mut made = vec![(repo.clone(), Some("main".to_owned()))];
+        // Git says `bare` and `prunable` itself, of one that is not listed.
+        for name in ["wt\nbare", "wt\nprunable x", "wt\nold", "wt\n", "wt\n\nworktree ", "wt\r"] {
+            let (path, branch) = (format!("{home}/{name}"), format!("b{}", made.len()));
+            let add = ["git", "worktree", "add", "-q", "-b", &branch, "--", &path];
+            assert!(runner.run(&add, Some(&repo), QUICK).unwrap().succeeded(), "{name:?}");
+            made.push((path, Some(branch)));
+        }
+        let listed = || {
+            let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
+            let mut listed: Vec<_> = listed.into_iter().map(|w| (w.path, w.branch)).collect();
+            listed.sort();
+            listed
+        };
+        made.sort();
+        assert_eq!(listed(), made);
+        // By that path it is removed, and the others stay.
+        let gone = format!("{home}/wt\nbare");
+        assert_eq!(remove_worktree(&runner, &repo, &gone, false, None), Ok(None));
+        made.retain(|(path, _)| *path != gone);
+        assert_eq!(listed(), made);
+    }
+
+    #[test]
+    fn worktrees_are_listed_by_a_git_that_cannot_end_lines_in_nul() {
+        /// A git before 2.36: `worktree list` has no `-z`.
+        struct OldGit<'a>(&'a Scratch);
+        impl HostRunner for OldGit<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if argv.starts_with(&["git", "worktree", "list"]) && argv.contains(&"-z") {
+                    let stderr = "Fehler: Unbekannter Schalter `z'\nVerwendung: git …".into();
+                    return Ok(RunOutput { code: Some(129), stderr, ..Default::default() });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        sh(&runner, &repo, "git worktree add -q -b fix ../fix && git worktree add -q -d ../loose");
+        let listed = list_worktrees(&OldGit(&runner), &repo).unwrap();
+        assert_eq!(listed.worktrees.len(), 3, "{listed:?}");
+        assert_eq!(listed.worktrees, list_worktrees(&runner, &repo).unwrap().worktrees);
+        assert_eq!(listed.moved, None);
+
+        // What went wrong is said as by any other.
+        let error = list_worktrees(&OldGit(&runner), &home).unwrap_err();
+        assert!(error.contains("not a git repository"), "{error}");
+
+        // It names a folder only up to a line break, which is still known for
+        // where a link leads.
+        sh(&runner, &home, "mv app 'moved\nto' && ln -s 'moved\nto' app");
+        let main = |path: &str| {
+            let path = format!("{home}/{path}");
+            Some(MovedMain { kept: repo.clone(), path, leads_elsewhere: false })
+        };
+        assert_eq!(list_worktrees(&OldGit(&runner), &repo).unwrap().moved, main("moved"));
+        assert_eq!(list_worktrees(&runner, &repo).unwrap().moved, main("moved\nto"));
     }
 
     #[test]

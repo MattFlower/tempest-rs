@@ -638,15 +638,10 @@ pub enum NotArchived {
     Failed(VcsError),
 }
 
-/// What an error says, among other things, that is [`NotArchived::HoldsOthers`].
-const HOLDS_OTHERS_ERROR: &str = "it holds other worktrees";
-
 impl NotArchived {
     pub fn new(error: VcsError, script_ran: bool) -> NotArchived {
         if error.0 == crate::vcs::DIRTY_WORKTREE_ERROR {
             NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran }
-        } else if error.0.contains(HOLDS_OTHERS_ERROR) {
-            NotArchived::HoldsOthers(error.0)
         } else {
             NotArchived::Failed(error)
         }
@@ -670,6 +665,16 @@ impl NotArchived {
 impl From<VcsError> for NotArchived {
     fn from(error: VcsError) -> NotArchived {
         NotArchived::Failed(error)
+    }
+}
+
+impl From<NotArchived> for VcsError {
+    fn from(kept: NotArchived) -> VcsError {
+        match kept {
+            NotArchived::WouldLoseWork { .. } => VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR),
+            NotArchived::HoldsOthers(why) => VcsError::new(why),
+            NotArchived::Failed(error) => error,
+        }
     }
 }
 
@@ -1766,8 +1771,7 @@ impl WorktreeManager {
         let script_ran = self.run_archive_script(worktree, script)?;
         // Before changes are looked for: where Git does not ignore the folder
         // it is in, a worktree counts as one, and could be agreed to be lost.
-        self.refuse_if_it_holds_others(worktree)
-            .map_err(|error| NotArchived::new(error, script_ran))?;
+        self.refuse_if_it_holds_others(worktree)?;
         let removal = match work {
             UnsavedWork::Discard => Removal::Forced,
             UnsavedWork::Keep => Removal::Clean,
@@ -1791,8 +1795,7 @@ impl WorktreeManager {
             }
         };
         let policy = expected_branch.map_or(ArchiveBranch::Keep, ArchiveBranch::Expected);
-        self.commit_archive_worktree_with_policy(worktree_id, policy, removal, None)
-            .map_err(|error| NotArchived::new(error, script_ran))
+        self.commit_archive_worktree_with_policy(worktree_id, policy, removal, None, script_ran)
     }
 
     /// Run the repository's archive script in a worktree of it, if it has
@@ -1819,7 +1822,7 @@ impl WorktreeManager {
     /// Refuse to remove a worktree that others are in the folder of: they would
     /// go with it, and their uncommitted work. Goes by what Git and Jujutsu list
     /// now, as the archive script or a command still running can have made one.
-    fn refuse_if_it_holds_others(&self, worktree: &Worktree) -> Result<(), VcsError> {
+    fn refuse_if_it_holds_others(&self, worktree: &Worktree) -> Result<(), NotArchived> {
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let folder = real(Path::new(&worktree.path));
         let mut inside = std::collections::BTreeSet::new();
@@ -1827,7 +1830,7 @@ impl WorktreeManager {
             let listed = entry.provider.all_worktree_paths(&self.worktree_root(&entry.repo.path));
             let paths = match listed {
                 Ok(paths) => paths,
-                Err(error) if entry.repo.path == worktree.repo_path => return Err(error),
+                Err(error) if entry.repo.path == worktree.repo_path => return Err(error.into()),
                 // Another repository that cannot be read does not keep this
                 // one's worktrees from being archived. What it had still counts.
                 Err(_) => entry.worktrees.iter().map(|it| PathBuf::from(&it.path)).collect(),
@@ -1843,11 +1846,16 @@ impl WorktreeManager {
         if inside.is_empty() {
             return Ok(());
         }
-        let name = |path: &PathBuf| crate::issue::one_line(&path.display().to_string());
-        let inside: Vec<String> = inside.iter().map(name).collect();
-        Err(VcsError::new(format!(
-            "Kept {}: {HOLDS_OTHERS_ERROR} ({}).",
-            worktree.name,
+        // In quotes and escaped, so that any name can be told, also one of spaces
+        // or with a line break.
+        let inside: Vec<String> = inside.iter().map(|path| format!("{path:?}")).collect();
+        // The outer one's name only where it would not be shown as it is.
+        let name = match &worktree.name {
+            name if crate::issue::one_line(name) == *name => name.clone(),
+            name => format!("{name:?}"),
+        };
+        Err(NotArchived::HoldsOthers(format!(
+            "Kept {name}: it holds other worktrees ({}).",
             inside.join(", ")
         )))
     }
@@ -1872,7 +1880,7 @@ impl WorktreeManager {
         worktree_id: &str,
         expected_identity: &crate::fan_out::WorktreeIdentity,
         script: ArchiveScript,
-    ) -> Result<bool, VcsError> {
+    ) -> Result<bool, NotArchived> {
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let worktree = &self.repos[repo_index].worktrees[index];
@@ -1881,7 +1889,8 @@ impl WorktreeManager {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: a different directory now exists at that path.",
                 worktree.name
-            )));
+            ))
+            .into());
         }
         let script_ran = self.run_archive_script(worktree, script)?;
         self.refuse_if_it_holds_others(worktree)?;
@@ -1889,7 +1898,8 @@ impl WorktreeManager {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
                 worktree.name
-            )));
+            ))
+            .into());
         }
         Ok(script_ran)
     }
@@ -1897,14 +1907,15 @@ impl WorktreeManager {
     /// Phase 2 of checked Keep deletion: re-verifies `expected_identity`, checks
     /// clean status when `allow_dirty` is `false`, removes the worktree via
     /// `provider.archive_worktree_checked`, and deletes `expected_branch` if
-    /// still exclusively checked out.
+    /// still exclusively checked out. `script_ran` is what Phase 1 returned.
     pub fn commit_archive_worktree_checked(
         &mut self,
         worktree_id: &str,
         expected_branch: Option<&BranchAt>,
         allow_dirty: bool,
         expected_identity: &crate::fan_out::WorktreeIdentity,
-    ) -> Result<ArchivedWorktree, VcsError> {
+        script_ran: bool,
+    ) -> Result<ArchivedWorktree, NotArchived> {
         let policy = match expected_branch {
             Some(branch) => ArchiveBranch::Expected(branch.clone()),
             None => ArchiveBranch::Keep,
@@ -1914,6 +1925,7 @@ impl WorktreeManager {
             policy,
             Removal::checked(allow_dirty),
             Some(expected_identity),
+            script_ran,
         )
     }
 
@@ -1957,13 +1969,15 @@ impl WorktreeManager {
             )));
         }
 
-        self.run_archive_script(&worktree, ArchiveScript::Run)?;
+        let script_ran = self.run_archive_script(&worktree, ArchiveScript::Run)?;
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
             Removal::checked(allow_dirty),
             expected_identity,
+            script_ran,
         )
+        .map_err(VcsError::from)
     }
 
     fn commit_archive_worktree_with_policy(
@@ -1972,7 +1986,9 @@ impl WorktreeManager {
         policy: ArchiveBranch,
         removal: Removal,
         expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
-    ) -> Result<ArchivedWorktree, VcsError> {
+        script_ran: bool,
+    ) -> Result<ArchivedWorktree, NotArchived> {
+        let kept = |error| NotArchived::new(error, script_ran);
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let entry = &self.repos[repo_index];
@@ -1989,13 +2005,14 @@ impl WorktreeManager {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
                 worktree.name
-            )));
+            ))
+            .into());
         }
         // Nothing is left to lose of a directory that is gone, and nothing
         // can be asked about it.
         let removal = if is_gone(path) { Removal::Forced } else { removal };
         if removal != Removal::Forced && provider.has_uncommitted_changes(path)? {
-            return Err(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR));
+            return Err(kept(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
         }
         // Re-check the branch right before removing the worktree, since its
         // directory will no longer exist afterwards and the archive script or
@@ -2021,13 +2038,14 @@ impl WorktreeManager {
         };
         // The last check, as one can be made at any time until the removal.
         self.refuse_if_it_holds_others(&worktree)?;
-        match removal {
-            Removal::Clean => provider.archive_clean_worktree(&worktree.name, path)?,
+        let removed = match removal {
+            Removal::Clean => provider.archive_clean_worktree(&worktree.name, path),
             Removal::Forced | Removal::Unforced => {
                 let forced = removal == Removal::Forced;
-                provider.archive_worktree_checked(&worktree.name, path, forced)?;
+                provider.archive_worktree_checked(&worktree.name, path, forced)
             }
-        }
+        };
+        removed.map_err(kept)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
         let mut removed_issue_link = None;
         let issue_link_error =
@@ -2694,7 +2712,8 @@ mod tests {
         let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
         assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
         let refused = manager
-            .commit_archive_worktree_checked(&worktree.id, None, false, &identity)
+            .commit_archive_worktree_checked(&worktree.id, None, false, &identity, false)
+            .map_err(VcsError::from)
             .unwrap_err();
         assert!(refused.0.contains("submodules"), "{refused:?}");
         sh(&path.join("lib"), "git rev-parse -q --verify refs/stash");
@@ -2780,7 +2799,7 @@ mod tests {
     /// Why a worktree is kept that holds the one at `inner`.
     fn holds_another(worktree: &Worktree, inner: &str) -> NotArchived {
         NotArchived::HoldsOthers(format!(
-            "Kept {}: it holds other worktrees ({inner}).",
+            "Kept {}: it holds other worktrees ({inner:?}).",
             worktree.name
         ))
     }
@@ -2816,9 +2835,10 @@ mod tests {
         assert_eq!(archive(&nothing_lost, skip), Err(kept.clone()));
         let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
         let checked = manager.prepare_archive_worktree_checked(&worktree.id, &identity, skip);
-        assert_eq!(checked.map_err(|error| NotArchived::new(error, true)), Err(kept.clone()));
-        let checked = manager.commit_archive_worktree_checked(&worktree.id, None, true, &identity);
-        assert_eq!(checked.map_err(|error| NotArchived::new(error, true)), Err(kept));
+        assert_eq!(checked, Err(kept.clone()));
+        let checked =
+            manager.commit_archive_worktree_checked(&worktree.id, None, true, &identity, true);
+        assert_eq!(checked, Err(kept));
         assert!(work.exists());
         assert_eq!(manager.deletable_branch(&worktree.path), Some(done));
 
@@ -2850,13 +2870,32 @@ mod tests {
             &UnsavedWork::Keep,
             ArchiveScript::Run,
         );
-        assert_eq!(kept, Err(holds_another(&worktree, "deps/library 2")));
+        let NotArchived::HoldsOthers(why) = kept.unwrap_err() else {
+            panic!("it is not taken for changes");
+        };
+        assert_eq!(why, r#"Kept done: it holds other worktrees ("deps/library\n2")."#);
         assert!(Path::new(&worktree.path).join("deps/library\n2").exists());
-        // The script fails the second time, as the folder is there.
+        // One that fails, as this one does now that the folder is there, is not
+        // taken for one that ran, whatever it says.
+        let says = "echo Kept done: it holds other worktrees; exit 1";
+        let settings = RepoSettings { archive_script: says.into(), ..Default::default() };
+        manager.save_repo_settings(&worktree.repo_path, &settings).unwrap();
+        let identity =
+            crate::fan_out::WorktreeIdentity::capture(Path::new(&worktree.path)).unwrap();
+        let failed =
+            manager.prepare_archive_worktree_checked(&worktree.id, &identity, ArchiveScript::Run);
+        assert!(matches!(failed, Err(NotArchived::Failed(_))), "{failed:?}");
+
         manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
         let kept = manager.archive_worktree(&worktree.id, false).unwrap_err();
-        assert_eq!(NotArchived::new(kept, false), holds_another(&worktree, "deps/library 2"));
+        assert_eq!(kept.0, why);
         assert!(Path::new(&worktree.path).join("deps/library\n2").exists());
+        // Not told from one named "done" if it were shown as it is.
+        let spaced = Worktree { name: "done ".into(), ..worktree };
+        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&spaced) else {
+            panic!("it is still there");
+        };
+        assert!(why.starts_with(r#"Kept "done ": it holds"#), "{why}");
     }
 
     #[test]

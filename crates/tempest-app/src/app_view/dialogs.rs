@@ -6612,7 +6612,8 @@ impl AppCore {
                                 return Err(VcsError::new(format!(
                                     "Stopped cleanup: kept worktree {} is missing or was replaced.",
                                     keep_context.winner_name
-                                )));
+                                ))
+                                .into());
                             }
                             let script_ran = {
                                 let manager = manager.lock();
@@ -6629,7 +6630,8 @@ impl AppCore {
                                 return Err(VcsError::new(format!(
                                     "Stopped cleanup: kept worktree {} is missing or was replaced.",
                                     keep_context.winner_name
-                                )));
+                                ))
+                                .into());
                             }
                             let hc_busy = if let Some(session_host) = &host {
                                 let caller = tempest_control::service::Caller {
@@ -6652,11 +6654,12 @@ impl AppCore {
                             } else if live_mode {
                                 return Err(VcsError::new(
                                     "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
-                                ));
+                                )
+                                .into());
                             } else {
                                 false
                             };
-                            Ok::<_, VcsError>((hc_busy, script_ran))
+                            Ok::<_, NotArchived>((hc_busy, script_ran))
                         })
                         .await
                 };
@@ -6677,7 +6680,7 @@ impl AppCore {
                     }
                 };
 
-                let (hc_busy, script_ran) = match phase1.map_err(|e| NotArchived::new(e, true)) {
+                let (hc_busy, script_ran) = match phase1 {
                     Ok(looked) => looked,
                     Err(kept @ NotArchived::HoldsOthers(_)) => {
                         let epochs = std::collections::HashMap::new();
@@ -6934,16 +6937,21 @@ impl AppCore {
                                 expected_branch.as_ref(),
                                 allow_dirty,
                                 &expected_identity,
-                            )?;
+                                script_ran,
+                            );
+                            let archived = match archived {
+                                Ok(archived) => archived,
+                                Err(kept) => return Ok(Err(kept)),
+                            };
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
                             let worktrees = manager.worktrees(&repo_id);
-                            Ok::<_, VcsError>(ArchiveOutcome {
+                            Ok::<_, VcsError>(Ok(ArchiveOutcome {
                                 repo_id,
                                 worktrees,
                                 archived,
                                 ticket_warning: None,
                                 done_ticket: None,
-                            })
+                            }))
                         })
                         .await
                 };
@@ -6951,7 +6959,7 @@ impl AppCore {
                 Self::finish_archive_worktree(
                     this,
                     worktree,
-                    archived.map_err(|error| NotArchived::new(error, script_ran)),
+                    archived.map_err(|error| NotArchived::new(error, script_ran)).flatten(),
                     dialog,
                     true,
                     baseline_editor_epochs,
@@ -9754,7 +9762,7 @@ mod tests {
         });
         assert_eq!(
             said.unwrap(),
-            "Kept wt-asked: it holds other worktrees (.claude/worktrees/child)."
+            "Kept wt-asked: it holds other worktrees (\".claude/worktrees/child\")."
         );
         assert!(work(&asked).exists());
         // Once that is dealt with, trying again goes on from there. Run again,

@@ -3730,9 +3730,9 @@ mod tests {
             view.read_with(cx, |app, _| {
                 app.dialog.as_ref().is_some_and(|s| {
                     !s.busy
-                        && s.error
-                            .as_deref()
-                            .is_some_and(|e| e.contains("it holds other worktrees (.claude/child)"))
+                        && s.error.as_deref().is_some_and(|e| {
+                            e.contains("it holds other worktrees (\".claude/child\")")
+                        })
                 })
             })
         });

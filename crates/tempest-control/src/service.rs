@@ -784,6 +784,19 @@ fn hc_error(error: HcError) -> ControlError {
     }
 }
 
+/// The status of a launch that got no answer, after which the agent may be
+/// running all the same.
+const UNANSWERED: u16 = 504;
+
+/// Why an agent's terminal was not started, as far as is known.
+fn run_error(error: HcError) -> ControlError {
+    let status = match error {
+        HcError::Timeout(_) | HcError::Disconnected => UNANSWERED,
+        HcError::Unavailable(_) | HcError::Refused { .. } => 500,
+    };
+    ControlError::new(status, "pty_create_failed", error.to_string())
+}
+
 fn worktree_name_from_path(path: &str) -> Option<String> {
     path.rsplit('/').find(|part| !part.is_empty()).map(str::to_owned)
 }
@@ -1765,24 +1778,32 @@ impl Control {
         }
 
         let prompt = prompt.or(default_issue_prompt);
-        let agent = match params.agent {
-            Some(agent) => Some(self.launch(LaunchAgentParams {
-                agent: Some(agent),
-                prompt,
-                worktree: Some(created.worktree.path.clone()),
-                cwd_fallback: None,
-                model: params.model,
-                effort: params.effort,
-                plan_mode: params.plan_mode,
-                omlx: params.omlx,
-                label: params.label,
-                focus: params.focus,
-                notify_on_complete: params.notify_on_complete,
-                from_agent_id: params.from_agent_id,
-                no_header: params.no_header,
-                ..Default::default()
-            })?),
-            None => None,
+        let launched = match params.agent {
+            Some(agent) => self
+                .launch(LaunchAgentParams {
+                    agent: Some(agent),
+                    prompt,
+                    worktree: Some(created.worktree.path.clone()),
+                    cwd_fallback: None,
+                    model: params.model,
+                    effort: params.effort,
+                    plan_mode: params.plan_mode,
+                    omlx: params.omlx,
+                    label: params.label,
+                    focus: params.focus,
+                    notify_on_complete: params.notify_on_complete,
+                    from_agent_id: params.from_agent_id,
+                    no_header: params.no_header,
+                    ..Default::default()
+                })
+                .map(Some),
+            None => Ok(None),
+        };
+        // The worktree is there either way, and its caller has to hear where.
+        let agent_may_be_running = launched.as_ref().is_err_and(|error| error.status == UNANSWERED);
+        let (agent, launch_error) = match launched {
+            Ok(agent) => (agent, None),
+            Err(error) => (None, Some(error.message)),
         };
         Ok(CreateWorktreeResult {
             worktree: Self::worktree_info(&repo, &created.worktree, &[]),
@@ -1794,6 +1815,8 @@ impl Control {
             pr_url,
             title_note,
             agent,
+            launch_error,
+            agent_may_be_running,
             machine: None,
             placement: busy_note,
         })
@@ -1922,23 +1945,31 @@ impl Control {
             None => format!("It was made on {machine}, as asked."),
         });
         let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
-        let agent = match params.agent {
-            Some(agent) => Some(self.launch(LaunchAgentParams {
-                agent: Some(agent),
-                prompt,
-                worktree: Some(path.clone()),
-                cwd_fallback: None,
-                model: params.model,
-                effort: params.effort,
-                plan_mode: params.plan_mode,
-                label: params.label,
-                focus: params.focus,
-                notify_on_complete: params.notify_on_complete,
-                from_agent_id: params.from_agent_id,
-                no_header: params.no_header,
-                ..Default::default()
-            })?),
-            None => None,
+        let launched = match params.agent {
+            Some(agent) => self
+                .launch(LaunchAgentParams {
+                    agent: Some(agent),
+                    prompt,
+                    worktree: Some(path.clone()),
+                    cwd_fallback: None,
+                    model: params.model,
+                    effort: params.effort,
+                    plan_mode: params.plan_mode,
+                    label: params.label,
+                    focus: params.focus,
+                    notify_on_complete: params.notify_on_complete,
+                    from_agent_id: params.from_agent_id,
+                    no_header: params.no_header,
+                    ..Default::default()
+                })
+                .map(Some),
+            None => Ok(None),
+        };
+        // The worktree is there either way, and its caller has to hear where.
+        let agent_may_be_running = launched.as_ref().is_err_and(|error| error.status == UNANSWERED);
+        let (agent, launch_error) = match launched {
+            Ok(agent) => (agent, None),
+            Err(error) => (None, Some(error.message)),
         };
         Ok(CreateWorktreeResult {
             worktree: WorktreeInfo {
@@ -1960,6 +1991,8 @@ impl Control {
             pr_url: None,
             title_note,
             agent,
+            launch_error,
+            agent_may_be_running,
             machine: Some(machine.to_owned()),
             placement,
         })
@@ -2919,7 +2952,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+            .map_err(run_error)?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3085,7 +3118,7 @@ impl Control {
                 rows: ROWS,
                 on: Some(machine.to_owned()),
             })
-            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+            .map_err(run_error)?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3316,7 +3349,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+            .map_err(run_error)?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -4527,9 +4560,19 @@ impl Control {
 mod tests {
     use std::collections::BTreeMap;
 
-    use tempest_hc::{Foreground, HcTerminal, Status, labels};
+    use tempest_hc::{Foreground, HcError, HcTerminal, Status, labels};
 
-    use super::{Caller, bracketed_paste_setting, busy_doing};
+    use super::{Caller, UNANSWERED, bracketed_paste_setting, busy_doing, run_error};
+
+    #[test]
+    fn a_launch_without_an_answer_is_told_from_one_refused() {
+        let status = |error| run_error(error).status;
+        assert_eq!(status(HcError::Timeout("terminal.run".into())), UNANSWERED);
+        assert_eq!(status(HcError::Disconnected), UNANSWERED);
+        assert_ne!(status(HcError::Unavailable("not installed".into())), UNANSWERED);
+        let refused = HcError::Refused { kind: "not_found".into(), message: "no such".into() };
+        assert_ne!(status(refused), UNANSWERED);
+    }
 
     #[test]
     fn a_terminal_is_busy_when_ending_it_would_interrupt_something() {

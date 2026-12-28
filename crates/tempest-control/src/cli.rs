@@ -201,7 +201,10 @@ fn execute(
                 no_header: agent.no_header,
                 place,
             })?;
-            io.show(json, &created, format::created_worktree(&created));
+            io.show(json, &created.to_json(), format::created_worktree(&created));
+            if created.launch_error.is_some() {
+                return Ok(ExitCode::Error);
+            }
         }
         Command::AgentLaunch { worktree, launch } => {
             let params = launch_params(&launch, worktree, io)?;
@@ -1498,12 +1501,7 @@ pub fn run_with_all(
         Ok(code) => code as i32,
         Err(error) => {
             if json {
-                io.json(&json!({
-                    "ok": false,
-                    "code": error.code,
-                    "error": error.message,
-                    "exitCode": error.exit_code,
-                }));
+                io.json(&error.to_json());
             } else {
                 let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
                 let _ = writeln!(io.err, "Error: {safe}");

@@ -4035,6 +4035,98 @@ fn create_worktree_omlx_prevalidates_before_creating_checkout() {
     );
 }
 
+/// The worktree is made and its agent then cannot be started: whoever asked is
+/// told that nothing runs there, and where the worktree is all the same.
+#[test]
+fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let paths = Paths::new(scratch.dir.path().join("data"));
+    let mut config = tempest_core::config::AppConfig::load(&paths);
+    config.claude_path = Some("/nonexistent/claude".into());
+    config.save(&paths).unwrap();
+
+    let made = scratch
+        .control(None)
+        .create_worktree(CreateWorktreeParams {
+            name: "one".into(),
+            agent: Some(AgentKind::Claude),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(Path::new(&made.worktree.path).is_dir());
+    assert!(made.agent.is_none());
+    let reason = made.launch_error.expect("why there is no agent");
+    assert!(reason.contains("claude"), "{reason}");
+
+    // The command line prints both, and still exits with an error.
+    let run = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input: &[u8] = b"";
+        let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut input };
+        let mut connect = || Ok(scratch.control(None));
+        let code = tempest_control::cli::run(&args, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap())
+    };
+    let path_of = |name: &str| {
+        let listed = scratch.control(None).worktrees(None).unwrap();
+        listed.into_iter().find(|worktree| worktree.name == name).expect(name).path
+    };
+    let (exit, out) = run("worktree create two --agent claude");
+    assert_eq!(exit, 1, "{out}");
+    assert!(out.contains(&format!("  path: {}\n", path_of("two"))), "{out}");
+    assert!(out.contains(&format!("could not be started in it: {reason}")), "{out}");
+    assert!(!out.contains("Launched"), "{out}");
+
+    let told = |answer: &serde_json::Value, name: &str| {
+        let path = path_of(name);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["code"], "agent_launch_failed");
+        assert_eq!(answer["exitCode"], 1);
+        assert_eq!(answer["launchError"], reason.as_str());
+        assert_eq!(answer["worktree"]["path"], path.as_str());
+        assert_eq!(answer["workspace"], answer["worktree"], "also under its old name");
+        assert!(answer.get("agent").is_none(), "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(error.contains(&path) && error.contains(&reason), "{error}");
+    };
+    let (exit, out) = run("worktree create three --agent claude --json");
+    assert_eq!(exit, 1, "{out}");
+    told(&serde_json::from_str(&out).unwrap(), "three");
+
+    // So does the MCP tool, whose answer is an error too.
+    let mut connect = || Ok(scratch.control(None));
+    let mut server = tempest_control::mcp::Server {
+        config: None,
+        pages: &scratch.dir.path().join("pages"),
+        host_machine: None,
+        browser: None,
+        reviews: None,
+        connect: &mut connect,
+    };
+    let mut call = |arguments: serde_json::Value| {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "create_worktree", "arguments": arguments },
+        });
+        let result = server.handle(&request).unwrap()["result"].take();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (result["isError"] == true, serde_json::from_str::<serde_json::Value>(text).unwrap())
+    };
+    let (failed, answer) = call(serde_json::json!({ "name": "four", "agent": "claude" }));
+    assert!(failed, "{answer}");
+    told(&answer, "four");
+
+    // With no agent asked for there is nothing to fail.
+    let (failed, answer) = call(serde_json::json!({ "name": "five" }));
+    assert!(!failed, "{answer}");
+    assert!(answer.get("ok").is_none() && answer.get("launchError").is_none(), "{answer}");
+    assert_eq!(run("worktree create six").0, 0);
+}
+
 /// Answers requests to archive a worktree in the app's place, one with each
 /// of `verdicts`, and says what was asked.
 fn stand_in_app(

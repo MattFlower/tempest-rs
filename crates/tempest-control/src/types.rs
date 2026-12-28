@@ -161,6 +161,16 @@ impl ControlError {
             "Could not connect to Tempest control API (is Tempest running?).",
         )
     }
+
+    /// How `--json` and the MCP tools answer with an error.
+    pub fn to_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([
+            ("ok".to_owned(), false.into()),
+            ("code".to_owned(), self.code.clone().into()),
+            ("error".to_owned(), self.message.clone().into()),
+            ("exitCode".to_owned(), (self.exit_code as u8).into()),
+        ])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,12 +356,58 @@ pub struct CreateWorktreeResult {
     pub title_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<LaunchAgentResult>,
+    /// Why the agent asked for could not be started. The worktree was made
+    /// all the same, and `agent` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_error: Option<String>,
+    /// With a `launch_error`: no answer came to whether the agent started, so
+    /// it may be running there after all.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_may_be_running: bool,
     /// The SSH host it was made on; absent when it was made on this Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     /// Why it was made where it was, when that was not simply here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<String>,
+}
+
+impl CreateWorktreeResult {
+    /// The error to answer with when the agent asked for could not be
+    /// started, though the worktree is there. Its code is its own, so that a
+    /// caller can tell this from a worktree that was not made.
+    pub fn launch_failure(&self) -> Option<ControlError> {
+        let error = self.launch_error.as_ref()?;
+        let (what, next) = if self.agent_may_be_running {
+            (
+                "it is not known whether the agent started in it",
+                "Do not create it again, and list the agents there before launching another",
+            )
+        } else {
+            (
+                "the agent could not be started in it",
+                "Do not create it again: launch an agent in that worktree instead",
+            )
+        };
+        let path = &self.worktree.path;
+        Some(ControlError::new(
+            500,
+            "agent_launch_failed",
+            format!(
+                "The worktree was created at {path}, but {what}. {next}. The agent's error: {error}"
+            ),
+        ))
+    }
+
+    /// This as JSON. With a [`launch_failure`](Self::launch_failure) it reads
+    /// as any other error does, with the worktree beside it.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self).unwrap_or_default();
+        if let (Some(failure), Some(object)) = (self.launch_failure(), value.as_object_mut()) {
+            object.extend(failure.to_json());
+        }
+        value
+    }
 }
 
 /// What came of giving a worktree a title.

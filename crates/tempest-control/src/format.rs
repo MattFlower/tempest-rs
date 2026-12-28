@@ -1,5 +1,6 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
+use tempest_core::browser::snapshot::strip_terminal_escapes;
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
 use tempest_core::issue::one_line;
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
@@ -131,6 +132,23 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
         lines.extend(activity_notes(agent, "  activity note: "));
+    }
+    if let Some(error) = &result.launch_error {
+        let (what, next) = if result.agent_may_be_running {
+            (
+                "it is not known whether the agent started in it",
+                "Look for it with `tempest agent list --all` before starting another there.",
+            )
+        } else {
+            (
+                "the agent could not be started in it",
+                "Start one there with `tempest agent launch` and --worktree.",
+            )
+        };
+        // A host's own words can be in it.
+        let error = strip_terminal_escapes(error);
+        lines.push(format!("Error: The worktree was created, but {what}: {error}"));
+        lines.push(next.to_owned());
     }
     lines.join("\n")
 }
@@ -833,6 +851,8 @@ mod tests {
             pr_url: None,
             title_note: None,
             agent: None,
+            launch_error: None,
+            agent_may_be_running: false,
             machine: None,
             placement: None,
         };
@@ -855,6 +875,30 @@ mod tests {
             "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  issue: OPS-7 Fix login   \
              host: staging (https://example.test/OPS-7)"
         );
+        let alone = CreateWorktreeResult {
+            issue: None,
+            launch_error: Some("box is \x1b[31mout of reach.".into()),
+            ..linked
+        };
+        assert_eq!(
+            created_worktree(&alone),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n\
+             Error: The worktree was created, but the agent could not be started in it: box is \
+             out of reach.\n\
+             Start one there with `tempest agent launch` and --worktree."
+        );
+        let error = alone.to_json()["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("could not be started") && error.contains("launch an agent"));
+        // It may be running: nobody is told to start another without looking.
+        let unsure = CreateWorktreeResult { agent_may_be_running: true, ..alone };
+        let shown = created_worktree(&unsure);
+        assert!(shown.contains("it is not known whether the agent started in it"), "{shown}");
+        assert!(shown.ends_with("before starting another there."), "{shown}");
+        let answer = unsure.to_json();
+        assert_eq!(answer["agentMayBeRunning"], true);
+        let error = answer["error"].as_str().unwrap();
+        assert!(!error.contains("could not be started"), "{error}");
+        assert!(error.contains("list the agents there before launching another"), "{error}");
         let quiet = LaunchAgentResult { notify_on_complete: false, ..launched() };
         assert!(launched_agent(&quiet).contains("  notify:    off (turn completion suppressed)"));
         assert!(!launched_agent(&launched()).contains("notify:"));

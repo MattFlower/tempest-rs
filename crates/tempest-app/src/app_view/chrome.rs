@@ -313,7 +313,7 @@ impl AppView {
         }
         checked
             .find_map(|(repo, tracker)| {
-                let error = core.linear_auto.status.get(&repo.path)?.last_error.clone()?;
+                let error = core.linear_auto.status.get(&repo.path)?.error_text()?;
                 Some(AutoPickupOverview::Failing { tracker, repo: repo.name.clone(), error })
             })
             .unwrap_or(AutoPickupOverview::On)
@@ -1302,8 +1302,8 @@ mod tests {
         assert_eq!(seen(cx), (AutoPickupOverview::On, IssueTracker::Ptrack));
 
         core.update(cx, |core, _| {
-            core.linear_auto.status.entry(path.clone()).or_default().last_error =
-                Some("Not connected.".into());
+            core.linear_auto.status.entry(path.clone()).or_default().last_errors =
+                vec!["Not connected.".into()];
         });
         let failing = AutoPickupOverview::Failing {
             tracker: IssueTracker::Ptrack,

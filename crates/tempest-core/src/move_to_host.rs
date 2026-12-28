@@ -2235,22 +2235,23 @@ fn host_canonical_dir(runner: &dyn HostRunner, dir: &str) -> Result<String, Stri
     Ok(resolved)
 }
 
+/// Prints the folder git names for the flag `$1`, links resolved. Git is not asked
+/// for a full path: one before 2.31 prints that option back, and does not fail.
+/// What it gives leads there from where this is run, unless `CDPATH` has `cd` look
+/// elsewhere first. A flag it does not know it prints back too, as one before 2.5
+/// does with `--git-common-dir`, and a folder can be called that.
+const GIT_DIR_SCRIPT: &str = "\
+p=$(git rev-parse \"$1\") || exit
+if [ \"$p\" = \"$1\" ]; then echo 'the Git there is too old' >&2; exit 1; fi
+CDPATH= cd -P -- \"$p\" && pwd -P";
+
+/// The folder git names for `flag` in `dir`, links resolved.
 fn host_canonical_git_dir(
     runner: &dyn HostRunner,
     dir: &str,
     flag: &str,
 ) -> Result<String, String> {
-    let out = runner.run(
-        &[
-            "/bin/sh",
-            "-c",
-            "p=$(git rev-parse --path-format=absolute \"$1\" 2>/dev/null) || p=$(git rev-parse \"$1\") && cd -P -- \"$p\" && pwd -P",
-            "_",
-            flag,
-        ],
-        Some(dir),
-        QUICK,
-    )?;
+    let out = runner.run(&["/bin/sh", "-c", GIT_DIR_SCRIPT, "_", flag], Some(dir), QUICK)?;
     if !out.succeeded() {
         return Err(format!("Could not resolve git {flag} in {dir}: {}", out.reason()));
     }
@@ -4692,6 +4693,39 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_off_is_checked_by_a_git_that_gives_no_full_paths() {
+        let fx = make_fixture("feat-old-git");
+        let old = host_worktrees::OldGit::new(&fx.runner, &fx.runner.home);
+        let repo = fx.host_repo.to_string_lossy().into_owned();
+        let worktree = fx.host_home.join("side").to_string_lossy().into_owned();
+        run_local_git_ok(&fx.host_repo, &["worktree", "add", "-q", "-b", "side", &worktree])
+            .unwrap();
+        let commit = run_local_git_ok(&fx.host_repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let id = host_git_common_dir_identity(&old, &repo).unwrap();
+        assert_eq!(host_git_common_dir_identity(&fx.runner, &repo), Ok(id.clone()));
+        for (folder, branch) in [(&repo, "main"), (&worktree, "side")] {
+            for flag in ["--show-toplevel", "--git-common-dir", "--git-dir"] {
+                let named = host_canonical_git_dir(&old, folder, flag);
+                assert_eq!(named, host_canonical_git_dir(&fx.runner, folder, flag));
+            }
+            let check = |id: &str| {
+                verify_host_worktree_for_fallback(&old, &repo, folder, id, branch, commit.trim())
+            };
+            assert_eq!(check(&id), Ok(()), "{folder}");
+            let error = check("1:1").unwrap_err();
+            assert!(error.contains("was replaced"), "{error}");
+        }
+
+        // One that does not know what it is asked for names no folder, though
+        // there is one that is called so.
+        fs::create_dir(fx.host_repo.join("--git-common-dir")).unwrap();
+        let older = host_worktrees::OldGit::without_worktrees(&fx.runner, &fx.runner.home);
+        let error = host_git_common_dir_identity(&older, &repo).unwrap_err();
+        assert!(error.contains("too old"), "{error}");
+    }
+
+    #[test]
     fn no_shared_remote_refused_and_sha256_commits_accepted() {
         assert!(is_commit_sha(&"a".repeat(40)));
         assert!(is_commit_sha(&"b".repeat(64)));
@@ -5627,7 +5661,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            spoof_err.contains("different Git repository"),
+            spoof_err.contains("no longer a registered checkout"),
             "separate clone at former worktree path must be refused, got: {spoof_err}"
         );
 

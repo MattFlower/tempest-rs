@@ -57,7 +57,8 @@ pub const TITLED: &str = "tempest.titled";
 /// The terminal's agent asks for its worktree to be archived: an
 /// `ArchiveRequest` of `tempest-core::archive_request`.
 pub const ARCHIVE: &str = "tempest.archive";
-/// What the app answered to that, an `ArchiveAnswer`.
+/// What the app answered to that, an `ArchiveAnswer`. Whoever asked takes it
+/// off once it has read it, so one that is still there was not read.
 pub const ARCHIVE_ANSWER: &str = "tempest.archive-answer";
 /// The schedule id that launched this terminal, when started by Scheduled Work.
 pub const SCHEDULE: &str = "tempest.schedule";

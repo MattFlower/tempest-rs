@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*, px,
 };
 use tempest_core::config::{
-    IssueTracker, LinearRepoConfig, LinearTicketScope, PerTracker, RepoSettings,
+    AutomaticHosts, IssueTracker, LinearRepoConfig, LinearTicketScope, PerTracker, RepoSettings,
 };
 use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
@@ -1630,6 +1630,8 @@ impl AppView {
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
                 if !*scripts {
+                    settings.automatic_hosts =
+                        settings.automatic_hosts.and_then(AutomaticHosts::normalized);
                     let chosen = *tracker;
                     for each in IssueTracker::ALL {
                         let config = settings.tracker_config_mut(each);
@@ -3979,6 +3981,9 @@ impl AppView {
                     }
                     section
                 });
+                let automatic_hosts = (!*scripts)
+                    .then(|| self.render_automatic_hosts(repo, draft, busy, cx))
+                    .flatten();
                 let body = body
                     .when(!*scripts, |body| {
                         body.child(label("Worktree setup"))
@@ -4008,6 +4013,7 @@ impl AppView {
                                     ),
                                 )
                             })
+                            .children(automatic_hosts)
                             .child(label("Language servers"))
                             .child(toggle(
                                 "repo-lsp",
@@ -6396,16 +6402,19 @@ fn matching_branches<'a>(branches: impl IntoIterator<Item = &'a str>, typed: &st
 }
 
 impl AppCore {
-    /// List a repository that was added, in every window.
+    /// List a repository that was added, in every window. `settings` are those
+    /// saved for it: it may have been here before.
     pub(super) fn show_added_repo(
         &mut self,
         repo: SourceRepo,
         worktrees: Vec<Worktree>,
+        settings: RepoSettings,
         cx: &mut Context<Self>,
     ) {
         if !self.repos.iter().any(|existing| existing.id == repo.id) {
             self.repos.push(repo.clone());
         }
+        self.repo_settings.insert(repo.path, settings);
         self.worktrees.insert(repo.id, worktrees);
         self.refresh_sidebar_info(cx);
         cx.notify();
@@ -7765,7 +7774,8 @@ impl AppView {
                             .add_repo(&clone.path.to_string_lossy())
                             .map_err(|error| clone.not_added(&error.0))?;
                         let worktrees = manager.worktrees(&repo.id);
-                        Ok::<_, String>((repo, worktrees))
+                        let settings = manager.repo_settings(&repo.path);
+                        Ok::<_, String>((repo, worktrees, settings))
                     });
                     (request, added)
                 })
@@ -7773,10 +7783,12 @@ impl AppView {
             // Listed first, and in every window: the one that asked may have
             // been closed.
             let added = added.map(|added| {
-                added.map(|(repo, worktrees)| {
+                added.map(|(repo, worktrees, settings)| {
                     let first = worktrees.first().map(|worktree| worktree.path.clone());
                     let name = repo.name.clone();
-                    let _ = core.update(cx, |core, cx| core.show_added_repo(repo, worktrees, cx));
+                    let _ = core.update(cx, |core, cx| {
+                        core.show_added_repo(repo, worktrees, settings, cx);
+                    });
                     (name, first)
                 })
             });
@@ -11016,9 +11028,26 @@ exec '{real}' -c 'url.{repo}.insteadOf=https://github.com/me/app.git' -c 'url.{r
         // Without an address nothing is tried.
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         view.read_with(cx, |app, _| assert!(app.dialog.as_ref().unwrap().error.is_some()));
+        // One that was here before, whose settings outlived its removal.
+        let path = fake.root.canonicalize().unwrap().join("clones/copy");
+        let path = path.to_string_lossy().into_owned();
+        view.read_with(cx, |app, cx| {
+            let mode = tempest_core::config::AutomaticHostsMode::ThisMac;
+            let settings = RepoSettings {
+                automatic_hosts: Some(AutomaticHosts { mode, hosts: Vec::new() }),
+                ..Default::default()
+            };
+            let manager = app.core.read(cx).manager.clone().unwrap();
+            manager.lock().save_repo_settings(&path, &settings).unwrap();
+        });
         fill(&view, cx, &scratch.repo.to_string_lossy(), &target);
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         is_gone_to(&view, cx, &target);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.repos.iter().any(|repo| repo.path == path));
+            assert!(!core.automatic_hosts(&path).allows("box"), "its settings apply at once");
+        });
     }
 
     #[gpui_kit::test]

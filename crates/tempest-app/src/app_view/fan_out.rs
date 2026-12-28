@@ -15,7 +15,7 @@ use tempest_control::placement::{ContestantPlacer, ContestantWorktree};
 use tempest_control::service::{Caller, Control, busy_doing};
 use tempest_control::types::LaunchAgentParams;
 use tempest_core::archive_request::{
-    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, BusyTab, from_label, to_label,
+    ArchiveAnswer, ArchiveReport, ArchiveRequest, ArchiveVerdict, BusyTab, from_label, to_label,
 };
 use tempest_core::attention::Activity;
 use tempest_core::fan_out::{
@@ -495,7 +495,12 @@ impl AppCore {
                     Err(reason) => return refused(reason),
                 };
                 let busy = this.busy_tabs(&worktree.path, &terminal_id, &terminals, cx);
-                let told = this.archives_told.get(&terminal_id).cloned().unwrap_or_default();
+                // The tool takes an answer off the terminal once it has read
+                // it. While one is there, nobody was told what it says.
+                let told = match asking(labels::ARCHIVE_ANSWER) {
+                    None => this.archives_told.get(&terminal_id).cloned().unwrap_or_default(),
+                    Some(_) => ArchiveReport::default(),
+                };
                 let changes = changes.map_err(|error| error.0);
                 let now = now_ms();
                 let (verdict, report) = ArchiveVerdict::on(&request, &told, busy, changes, now);
@@ -537,15 +542,17 @@ impl AppCore {
                     answered && !request.has_lapsed(now_ms())
                 })
                 .await;
-            // Only what the agent got to read can be confirmed. One that has
-            // ended asks nothing more.
-            if let Some(report) = report.filter(|_| answered) {
-                let _ = this.update(cx, |this, _| {
-                    if this.archives_asked.contains_key(&terminal_id) {
-                        this.archives_told.insert(terminal_id, report);
-                    }
-                });
-            }
+            // Only the report of the last answer counts. This answer took the
+            // place of the one before, read or not, and a refusal has no
+            // report. An agent that has ended asks nothing more.
+            let _ = this.update(cx, |this, _| match report.filter(|_| answered) {
+                Some(report) if this.archives_asked.contains_key(&terminal_id) => {
+                    this.archives_told.insert(terminal_id, report);
+                }
+                _ => {
+                    this.archives_told.remove(&terminal_id);
+                }
+            });
         })
         .detach();
     }
@@ -1029,21 +1036,25 @@ impl AppView {
                         .filter(|p| p.is_file());
 
                     // Each contestant goes where there is room: this Mac
-                    // until it is busy, then a host with the base commit.
-                    let (placement_config, origin, prepare_script) = {
+                    // until it is busy, then a host with the base commit that
+                    // the repository's settings allow.
+                    let (placement_config, origin, settings) = {
                         let mgr = manager.lock();
                         (
                             mgr.config().placement.clone().unwrap_or_default(),
                             mgr.origin_url(&repo.path),
-                            mgr.repo_settings(&repo.path).prepare_script,
+                            mgr.repo_settings(&repo.path),
                         )
                     };
+                    let prepare_script = settings.prepare_script;
+                    let allowed_hosts = settings.automatic_hosts.unwrap_or_default();
                     let placed_by = host.as_ref().filter(|_| repo.can_have_host_worktrees());
                     let placer = placed_by.map(|session_host| {
                         ContestantPlacer::new(
                             session_host.client(),
                             &paths,
                             placement_config,
+                            allowed_hosts,
                             &repo.path,
                             origin,
                             &resolved_base.commit,
@@ -5210,7 +5221,25 @@ mod archive_tests {
         });
     }
 
+    /// Read the answer as `archive_worktree` does, which takes it off then.
     fn answer(
+        host: &ScratchHost,
+        address: &str,
+        request: ArchiveRequest,
+        cx: &mut VisualTestContext,
+    ) -> ArchiveVerdict {
+        let verdict = unread_answer(host, address, request, cx);
+        take_off_answer(host, address);
+        verdict
+    }
+
+    fn take_off_answer(host: &ScratchHost, address: &str) {
+        let none = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), String::new())]);
+        host.client.label(address, &none).unwrap();
+    }
+
+    /// The answer, left on the terminal: whoever asked never got to read it.
+    fn unread_answer(
         host: &ScratchHost,
         address: &str,
         request: ArchiveRequest,
@@ -5386,6 +5415,62 @@ mod archive_tests {
         eventually(cx, "the worktree is archived", |cx| {
             !Path::new(&agreed).exists() && !listed(&view, &agreed, cx)
         });
+    }
+
+    #[gpui_kit::test]
+    fn what_an_answer_nobody_read_says_cannot_be_confirmed(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-unread") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "unread", &view, cx);
+        connect(&host, &view, cx);
+        let asking =
+            terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
+        list(&host, &view, cx);
+        std::fs::write(Path::new(&worktree).join("notes.txt"), "not committed\n").unwrap();
+        let changes = ArchiveVerdict::Unconfirmed {
+            busy_tabs: Vec::new(),
+            more_busy_tabs: 0,
+            uncommitted_changes: true,
+            changes_unknown: None,
+        };
+        let ask = |sure, cx: &mut VisualTestContext| {
+            let request = ArchiveRequest::new(sure, sure, now_ms());
+            ask(&host, &asking, request, &view, cx);
+            request
+        };
+        let relist = |inner: &str, there, cx: &mut VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.refresh_worktrees(cx)));
+            eventually(cx, "the worktrees are listed again", |cx| {
+                listed(&view, inner, cx) == there
+            });
+        };
+
+        // The one that asked lost herdr-core before it had the answer.
+        let lost = ask(false, cx);
+        assert_eq!(unread_answer(&host, &asking, lost, cx), changes);
+        let again = ask(true, cx);
+        assert_eq!(unread_answer(&host, &asking, again, cx), changes);
+
+        // A refusal takes the place of that one, and is read. It says nothing
+        // of the changes.
+        let inner = Path::new(&worktree).join("inner").to_string_lossy().into_owned();
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "inner", &inner]);
+        relist(&inner, true, cx);
+        let refused = ask(true, cx);
+        let verdict = answer(&host, &asking, refused, cx);
+        assert!(matches!(verdict, ArchiveVerdict::Refused { .. }), "{verdict:?}");
+        git(&scratch.repo, &["worktree", "remove", &inner]);
+        relist(&inner, false, cx);
+        let told = ask(true, cx);
+        assert_eq!(answer(&host, &asking, told, cx), changes);
+        assert!(Path::new(&worktree).join("notes.txt").exists() && live(&host, &asking));
+
+        // That one was read.
+        ask(true, cx);
+        eventually(cx, "the worktree is archived", |_| !Path::new(&worktree).exists());
     }
 
     #[gpui_kit::test]
@@ -5614,6 +5699,7 @@ mod archive_tests {
         std::thread::sleep(Duration::from_millis(300));
         cx.run_until_parked();
         assert!(Path::new(&worktree).exists() && live(&host, &asking));
+        take_off_answer(&host, &asking);
 
         let request = ArchiveRequest::new(true, false, now_ms());
         ask(&host, &asking, request, &view, cx);

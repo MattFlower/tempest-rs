@@ -4763,13 +4763,16 @@ impl AppView {
                     let mut manager = manager.lock();
                     let repo = manager.add_repo(&path.to_string_lossy())?;
                     let worktrees = manager.worktrees(&repo.id);
-                    Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees))
+                    let settings = manager.repo_settings(&repo.path);
+                    Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees, settings))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // A folder that is not a repository is ignored, as in tempest2.
-                if let Ok((repo, worktrees)) = added {
-                    this.core.update(cx, |core, cx| core.show_added_repo(repo, worktrees, cx));
+                if let Ok((repo, worktrees, settings)) = added {
+                    this.core.update(cx, |core, cx| {
+                        core.show_added_repo(repo, worktrees, settings, cx);
+                    });
                     cx.notify();
                 }
             });

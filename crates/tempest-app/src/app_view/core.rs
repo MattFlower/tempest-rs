@@ -22,7 +22,7 @@ use tempest_core::archive_request::ArchiveReport;
 use tempest_core::attention::Attention;
 use tempest_core::commands::KeybindingOverrides;
 use tempest_core::config::{
-    AppConfig, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
+    AppConfig, AutomaticHosts, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
 };
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
@@ -475,8 +475,8 @@ pub(crate) struct AppCore {
     pub(super) titles_read: HashMap<String, String>,
     /// The last request to archive its worktree seen from each terminal.
     pub(super) archives_asked: HashMap<String, u64>,
-    /// What each of those terminals was last told is in the way of that,
-    /// which is all that its next request can confirm.
+    /// What each of those terminals has been told is in the way of that, as of
+    /// its last answer. If that was read, its next request can confirm this.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
     /// Worktrees being archived, and what each gets back if it is kept.
     pub(super) set_aside: HashMap<String, SetAside>,
@@ -820,12 +820,20 @@ impl AppCore {
             paths: self.paths.clone(),
             config: self.config.placement.clone().unwrap_or_default(),
             folders: self.host_folders.clone(),
+            allowed: self.automatic_hosts(&repo.path),
             repo: repo.clone(),
             agent,
             systems: systems.collect(),
             own: self.worktrees_on_hosts(&repo.path),
             made_clones: self.made_clones.clone(),
         })
+    }
+
+    /// The SSH hosts Tempest may choose by itself for the repository at
+    /// `repo_path`.
+    pub(super) fn automatic_hosts(&self, repo_path: &str) -> AutomaticHosts {
+        let settings = self.repo_settings.get(repo_path);
+        settings.and_then(|settings| settings.automatic_hosts.clone()).unwrap_or_default()
     }
 
     /// The worktrees on hosts of the repository at `repo_path` here.

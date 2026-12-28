@@ -344,7 +344,8 @@ pub struct CreateWorktreeParams {
     pub no_header: bool,
     /// Where to make it: `auto` (or absent), `here`, or an SSH host's
     /// name. Automatic is here unless this Mac is busy and a host that
-    /// takes new worktrees, and keeps a clone of the repository, has room.
+    /// takes new worktrees, that the repository's settings allow and that
+    /// keeps a clone of it, has room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
 }
@@ -701,8 +702,9 @@ pub struct FanOutParams {
     pub from_agent_id: Option<String>,
     pub no_header: bool,
     /// Where the contestants go: `auto` (or absent) spreads them over this
-    /// Mac and the SSH hosts that take new worktrees; `here` keeps them
-    /// all on this Mac; an SSH host's name puts them all on that host.
+    /// Mac and the SSH hosts that take new worktrees and that the
+    /// repository's settings allow; `here` keeps them all on this Mac; an
+    /// SSH host's name puts them all on that host.
     pub place: Option<String>,
 }
 

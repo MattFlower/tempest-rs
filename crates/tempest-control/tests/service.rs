@@ -107,6 +107,10 @@ impl Scratch {
     /// A caller: an agent tab when `agent_id` is given, else a plain shell
     /// in the repository.
     fn control(&self, agent_id: Option<&str>) -> Control {
+        self.control_through(&self.socket, agent_id)
+    }
+
+    fn control_through(&self, socket: &Path, agent_id: Option<&str>) -> Control {
         let caller = Caller {
             agent_id: agent_id.map(str::to_owned),
             worktree_path: None,
@@ -114,7 +118,7 @@ impl Scratch {
             hc_terminal: None,
             host: None,
         };
-        let client = HcClient::connect_socket(&self.socket).unwrap();
+        let client = HcClient::connect_socket(socket).unwrap();
         let mut control = Control::new(client, Paths::new(self.dir.path().join("data")), caller);
         control.wait_slice = Duration::from_secs(2);
         control.poll = Duration::from_millis(15);
@@ -4134,7 +4138,7 @@ fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
     assert_eq!((exit, err.as_str()), (0, ""));
 }
 
-/// What becomes of herdr-core's answer to a launch on its way to who asked.
+/// What becomes of an answer of herdr-core's on its way to who asked.
 #[derive(Clone, Copy)]
 enum Spoilt {
     Lost,
@@ -4144,6 +4148,16 @@ enum Spoilt {
 /// A socket that passes on all that is said to and by the scratch core, but for
 /// its answers to launches.
 fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
+    spoiling_answers(scratch, move |method| (method == "terminal.run").then_some(how))
+}
+
+/// A socket that passes on all that is said to and by the scratch core, but for
+/// the answers `spoils` picks. It is told the method of each call before the
+/// core is.
+fn spoiling_answers(
+    scratch: &Scratch,
+    spoils: impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static,
+) -> PathBuf {
     /// One frame: its header and what it carries.
     fn frame(from: &mut impl Read) -> Option<([u8; 9], Vec<u8>)> {
         let mut header = [0; 9];
@@ -4155,6 +4169,7 @@ fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
     let socket = scratch.dir.path().join(format!("spoilt-{}.sock", uuid::Uuid::new_v4()));
     let listener = UnixListener::bind(&socket).unwrap();
     let core = scratch.socket.clone();
+    let spoils = Arc::new(spoils);
     std::thread::spawn(move || {
         while let Ok((mut caller, _)) = listener.accept() {
             let mut core = UnixStream::connect(&core).unwrap();
@@ -4168,14 +4183,14 @@ fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
             from_core.read_line(&mut hello).unwrap();
             caller.write_all(hello.as_bytes()).unwrap();
 
-            let launches = Arc::new(Mutex::new(Vec::new()));
-            let asked = launches.clone();
+            let spoilt = Arc::new(Mutex::new(Vec::new()));
+            let (asked, spoils) = (spoilt.clone(), spoils.clone());
             std::thread::spawn(move || {
                 while let Some((header, payload)) = frame(&mut from_caller) {
                     if let Ok(call) = serde_json::from_slice::<serde_json::Value>(&payload)
-                        && call["method"] == "terminal.run"
+                        && let Some(how) = call["method"].as_str().and_then(|it| spoils(it))
                     {
-                        asked.lock().unwrap().push(call["id"].clone());
+                        asked.lock().unwrap().push((call["id"].clone(), how));
                     }
                     if core.write_all(&[&header[..], &payload].concat()).is_err() {
                         break;
@@ -4185,8 +4200,12 @@ fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
             });
             std::thread::spawn(move || {
                 while let Some((mut header, mut payload)) = frame(&mut from_core) {
+                    let how = |answer: &serde_json::Value| {
+                        let spoilt = spoilt.lock().unwrap();
+                        spoilt.iter().find(|(id, _)| *id == answer["id"]).map(|(_, how)| *how)
+                    };
                     if let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&payload)
-                        && launches.lock().unwrap().contains(&answer["id"])
+                        && let Some(how) = how(&answer)
                     {
                         if matches!(how, Spoilt::Lost) {
                             break;
@@ -4330,6 +4349,72 @@ fn stand_in_app(
         }
         seen
     })
+}
+
+/// An answer still on the terminal tells the app that nobody read it, so it
+/// counts nothing in it as told.
+#[test]
+fn an_answer_to_an_archive_request_stays_until_it_is_read() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut shell = scratch.control(None);
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let verdict = ArchiveVerdict::Unconfirmed {
+        busy_tabs: Vec::new(),
+        more_busy_tabs: 0,
+        uncommitted_changes: true,
+        changes_unknown: None,
+    };
+    let answered = || {
+        let labels = scratch.client.get(&address).unwrap().labels;
+        labels.contains_key(tempest_hc::labels::ARCHIVE_ANSWER)
+    };
+
+    // herdr-core is lost while waiting for the app.
+    let losing =
+        spoiling_answers(&scratch, |method| (method == "terminal.get").then_some(Spoilt::Lost));
+    let app = stand_in_app(&scratch, &address, vec![verdict.clone(), verdict.clone()]);
+    let lost =
+        scratch.control_through(&losing, Some(&agent)).archive_worktree(false, false).unwrap_err();
+    assert_ne!(lost.code, "app_not_answering");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !answered() {
+        assert!(Instant::now() < deadline, "nobody read it, so it is there to stay");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The next one is read, and taken off.
+    assert!(!scratch.control(Some(&agent)).archive_worktree(false, false).unwrap().archiving);
+    app.join().unwrap();
+    assert!(!answered());
+
+    // The app answers after the last look for it: just before the look that
+    // finds what to take back.
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let (looks, there) = (Mutex::new(0), address.clone());
+    let late = spoiling_answers(&scratch, move |method| {
+        if method == "terminal.get" {
+            let mut looks = looks.lock().unwrap();
+            *looks += 1;
+            if *looks == 2 {
+                let request = client.get(&there).unwrap().labels;
+                let request = from_label::<ArchiveRequest>(&request[tempest_hc::labels::ARCHIVE]);
+                let answer = ArchiveAnswer { id: request.unwrap().id, verdict: verdict.clone() };
+                let name = tempest_hc::labels::ARCHIVE_ANSWER.to_owned();
+                client.label(&there, &BTreeMap::from([(name, to_label(&answer))])).unwrap();
+            }
+        }
+        None
+    });
+    let mut inside = scratch.control_through(&late, Some(&agent));
+    inside.app_wait = Duration::ZERO;
+    assert_eq!(code(inside.archive_worktree(false, false).unwrap_err()), "app_not_answering");
+    assert!(answered(), "nobody read it");
+    let labels = scratch.client.get(&address).unwrap().labels;
+    assert!(!labels.contains_key(tempest_hc::labels::ARCHIVE), "the request is taken back");
 }
 
 #[test]

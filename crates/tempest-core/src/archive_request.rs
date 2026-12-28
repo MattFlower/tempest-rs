@@ -107,8 +107,9 @@ pub enum ArchiveVerdict {
 }
 
 /// What a terminal has been told is in the way of archiving its worktree,
-/// which is all it can confirm. The app keeps the last one of each terminal.
-/// Started again it has none, and so tells once more.
+/// which is all it can confirm. The app keeps the last one of each terminal,
+/// and goes by it only if the answer that told it was read. Started again it
+/// has none, and so tells once more.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArchiveReport {
     /// When it was told, in milliseconds since the epoch.

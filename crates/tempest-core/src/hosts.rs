@@ -199,14 +199,18 @@ pub fn found_folder(path: &str, printed: &str) -> String {
 /// machine that runs Windows (`ssh://box/C:/Users/me`); none for a name or a
 /// path that would not survive the round trip.
 pub fn host_path(machine: &str, absolute: &str) -> Option<String> {
-    if !is_machine_name(machine) {
+    if !is_machine_name(machine) || !fits_host_path(absolute) {
         return None;
     }
-    if is_drive_path(absolute) {
-        return Some(format!("{PREFIX}{machine}/{absolute}"));
-    }
-    let from_root = absolute.strip_prefix('/')?;
-    (!is_drive_path(from_root)).then(|| format!("{PREFIX}{machine}{absolute}"))
+    let before = if is_drive_path(absolute) { "/" } else { "" };
+    Some(format!("{PREFIX}{machine}{before}{absolute}"))
+}
+
+/// Whether [`host_path`] can have this path: a full one, but not in a folder
+/// `/C:`, which would read as a drive.
+pub(crate) fn fits_host_path(absolute: &str) -> bool {
+    let from_root = absolute.strip_prefix('/');
+    is_drive_path(absolute) || from_root.is_some_and(|path| !is_drive_path(path))
 }
 
 /// The machine and the path there; none for a local or malformed path.
@@ -1702,7 +1706,11 @@ impl HostFolders {
     /// is forgotten only if it is in `said_gone`: it was known to be gone
     /// before this listing was asked for, because an earlier one did not have
     /// it, or git had just deleted it for Tempest. The others are in doubt: ask
-    /// git again, with those as `said_gone`.
+    /// again ([`crate::host_worktrees::list_again`]), with those as `said_gone`.
+    ///
+    /// This listing does not tell whether another repository has one at such a
+    /// path by now. If so, use that one's listing first: it takes the worktree
+    /// over, which is then not this repository's to forget.
     ///
     /// One that git has answered with since this listing was asked for is not
     /// even in doubt. If it is gone after all, the next listing says so.
@@ -1847,6 +1855,35 @@ impl HostFolders {
             }
         }
         changed
+    }
+
+    /// Keep a worktree of a repository as a plain folder, as one that was added
+    /// by hand: by an answer that was asked for at `asked`, there is a working
+    /// copy at its path of a repository that cannot be kept as one. Returns
+    /// whether it was that repository's until now. As in [`Self::add_listed`],
+    /// an older answer than the one it follows changes nothing.
+    pub fn make_plain(
+        &mut self,
+        machine: &str,
+        repo_path: &str,
+        path: &str,
+        asked: Instant,
+    ) -> bool {
+        let folder = self.folders.iter_mut().find(|folder| {
+            folder.machine == machine
+                && folder.path == path
+                && folder.repo.as_deref() == Some(repo_path)
+        });
+        let Some(folder) = folder else {
+            return false;
+        };
+        let path = folder.worktree_path();
+        if self.as_of.get(&path).is_some_and(|used| *used >= asked) {
+            return false;
+        }
+        (folder.repo, folder.branch) = (None, None);
+        self.as_of.insert(path, asked);
+        true
     }
 
     /// Stop keeping a repository; its working copies leave with it.
@@ -4077,6 +4114,41 @@ mod tests {
         assert_eq!(synced.gone, ["ssh://box/task"]);
         assert!(kept.add_listed("box", "/other", &listing(start, 4..5, &others)));
         assert_eq!(task(&kept), is("/other", "theirs"));
+    }
+
+    /// Made again from a repository that is not kept as one: a bare one.
+    #[test]
+    fn a_worktree_that_becomes_a_plain_folder_outlives_its_repository_s_listing() {
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let (main, with_task) = ([("/r", None)], [("/r", None), ("/task", Some("task"))]);
+        let first = || two_repos(&listing(start, 2..3, &with_task), &listing(start, 0..1, &[]));
+        let task = |kept: &HostFolders| {
+            let folder = kept.find("ssh://box/task").expect("it is kept");
+            (folder.repo.clone(), folder.branch.clone())
+        };
+        let is_ours = (Some("/r".to_owned()), Some("task".to_owned()));
+
+        let mut kept = first();
+        assert!(kept.make_plain("box", "/r", "/task", at(4)));
+        assert_eq!(task(&kept), (None, None));
+        let without_it = listing(start, 5..6, &main);
+        let synced = kept.sync_worktrees("box", "/r", &without_it, &task_is_gone());
+        assert_eq!(synced, SyncedWorktrees::default());
+        assert_eq!(task(&kept), (None, None));
+        // An older answer does not take it back; one from since then does.
+        assert!(!kept.add_listed("box", "/r", &listing(start, 3..4, &with_task)));
+        assert_eq!(task(&kept), (None, None));
+        assert!(kept.add_listed("box", "/r", &listing(start, 7..8, &with_task)));
+        assert_eq!(task(&kept), is_ours);
+
+        // It says nothing of one that a newer answer has listed since, nor of
+        // one that is another repository's or not there.
+        let mut kept = first();
+        assert!(!kept.make_plain("box", "/r", "/task", at(1)));
+        assert!(!kept.make_plain("box", "/other", "/task", at(4)));
+        assert!(!kept.make_plain("box", "/r", "/none", at(4)));
+        assert_eq!(task(&kept), is_ours);
     }
 
     #[test]

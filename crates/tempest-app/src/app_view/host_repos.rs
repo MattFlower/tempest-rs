@@ -20,11 +20,13 @@ use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
 use tempest_core::host_worktrees::{
-    self, Cloned, HostRunner, RemoteId, RunOutput, StartHostWorktree, StartedHostWorktree,
+    self, Cloned, HostRunner, RemoteId, RepoProbe, RunOutput, StartHostWorktree,
+    StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
+use tempest_core::vcs::Tool;
 use tempest_core::worktree::{SourceRepo, StartOnHost, read_origin_url};
 use tempest_term::hosted::SessionHost;
 
@@ -224,6 +226,39 @@ pub(super) const SYNC_EVERY_TICKS: u32 = 10;
 
 fn last_part(path: &str) -> String {
     path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
+}
+
+/// Those of the repositories here that can have worktrees on hosts.
+fn repos_for_hosts(repos: &[SourceRepo]) -> Vec<String> {
+    let repos = repos.iter().filter(|repo| repo.can_have_host_worktrees());
+    repos.map(|repo| repo.path.clone()).collect()
+}
+
+/// These repositories here, each with the address of its remote. One without is
+/// left out.
+fn origins_of(git: &Tool, repos: Vec<String>) -> Vec<(String, String)> {
+    let with_origin = |path: String| {
+        let origin = read_origin_url(git, &path).ok()??;
+        Some((path, origin))
+    };
+    repos.into_iter().filter_map(with_origin).collect()
+}
+
+/// A repository found on a machine, to be kept. It is linked to the one here
+/// that has its remote, going by `origins`: the paths and remotes of those here.
+fn found_repo(machine: &str, there: &RepoProbe, origins: &[(String, String)]) -> HostRepo {
+    let origin = there.origin.as_deref();
+    let local = origin.and_then(|origin| {
+        origins.iter().find(|(_, ours)| host_worktrees::same_remote(ours, origin))
+    });
+    HostRepo {
+        machine: machine.to_owned(),
+        path: there.main.clone(),
+        name: last_part(&there.main),
+        local_repo: local.map(|(path, _)| path.clone()),
+        origin: origin.map(RemoteId::of_clone),
+        managed: false,
+    }
 }
 
 fn describe_load(load: &MachineLoad) -> String {
@@ -951,8 +986,10 @@ impl AppView {
     }
 
     /// Ask a host's git once more which worktrees a repository has, and let go
-    /// of those `in_doubt` that it still does not list. It is not asked about
-    /// one that it is being asked about already.
+    /// of those `in_doubt` that it still does not list. One that was made again
+    /// from another repository stays open and goes to that one, which is kept
+    /// from then on if it was not. It is not asked about one that it is being
+    /// asked about already.
     fn ask_for_worktrees_again(
         &mut self,
         machine: &str,
@@ -973,27 +1010,70 @@ impl AppView {
         let runner = HcRunner { host, machine: machine.to_owned() };
         let (machine, repo) = (machine.to_owned(), repo.to_owned());
         let core = self.core.clone();
+        let (ours, git) = (repos_for_hosts(&core.read(cx).repos), core.read(cx).pr_tools().git);
+        let repos = &core.read(cx).host_folders.repos;
+        let repos = repos.iter().filter(|kept| kept.machine == machine);
+        let kept: Vec<String> = repos.map(|kept| kept.path.clone()).collect();
+        let there = in_doubt.iter().filter_map(|path| hosts::parse_host_path(path));
+        let there: Vec<String> = there.map(|(_, folder)| folder.to_owned()).collect();
         cx.spawn_in(window, async move |this, cx| {
             let main = repo.clone();
-            let listed = cx
+            let answer = cx
                 .background_executor()
-                .spawn(async move { host_worktrees::list_worktrees(&runner, &main) })
+                .spawn(async move {
+                    let again = host_worktrees::list_again(&runner, &main, &there, &kept)?;
+                    let is_new = again.others.iter().any(|(there, _)| !kept.contains(&there.main));
+                    let origins = if is_new { origins_of(&git, ours) } else { Vec::new() };
+                    Ok::<_, String>((again, origins))
+                })
                 .await;
-            // Also when it did not answer.
-            core.update(cx, |core, _| {
-                for path in &in_doubt {
-                    core.host_worktrees_in_doubt.remove(path);
-                }
-            });
-            // Out of reach is not gone: the next sync finds them missing again.
-            let Ok(listed) = listed else {
-                return;
+            let is_answered = |paths: &[String], cx: &mut gpui_kit::AsyncWindowContext| {
+                core.update(cx, |core, _| {
+                    for path in paths {
+                        core.host_worktrees_in_doubt.remove(path);
+                    }
+                });
             };
+            // Out of reach is not gone: the next sync finds them missing again.
+            let Ok((again, origins)) = answer else {
+                return is_answered(&in_doubt, cx);
+            };
+            // Nor is one that the host could not tell about. It is not asked
+            // about it again right away.
+            let (unsure, told): (Vec<String>, Vec<String>) =
+                in_doubt.into_iter().partition(|path| {
+                    hosts::parse_host_path(path)
+                        .is_some_and(|(_, folder)| again.unsure.iter().any(|path| path == folder))
+                });
+            is_answered(&told, cx);
             let used = this.update_in(cx, |this, window, cx| {
-                if this.apply_listed_worktrees(&machine, &repo, &listed, &in_doubt, window, cx) {
+                let is_ours = |this: &AppView, path: &str, cx: &App| {
+                    let folder = this.core.read(cx).host_folders.find(path);
+                    folder.map(|folder| folder.repo.as_deref() == Some(&repo))
+                };
+                let mut replaced = told.clone();
+                replaced.retain(|path| is_ours(this, path, cx) == Some(true));
+                // First those that have such a worktree now: it is not this
+                // repository's any more then.
+                let mut changed = false;
+                for (there, listed) in &again.others {
+                    changed |= this
+                        .take_over_worktrees(&machine, &repo, there, listed, &origins, window, cx);
+                }
+                this.core.update(cx, |core, _| {
+                    for path in &again.plain {
+                        changed |= core.host_folders.make_plain(&machine, &repo, path, again.asked);
+                    }
+                });
+                changed |=
+                    this.apply_listed_worktrees(&machine, &repo, &again.listed, &told, window, cx);
+                replaced.retain(|path| is_ours(this, path, cx) == Some(false));
+                this.core.update(cx, |core, cx| core.forget_replaced_worktrees(&replaced, cx));
+                if changed {
                     this.synced_worktrees_changed(cx);
                 }
             });
+            is_answered(&unsure, cx);
             // This window was closed meanwhile: another one is to ask.
             if used.is_err() {
                 core.update(cx, |core, cx| {
@@ -1003,6 +1083,37 @@ impl AppView {
             }
         })
         .detach();
+    }
+
+    /// Use what git lists for the repository `there`, which has a worktree now
+    /// where `repo` had one. If it is not kept yet, it is from now on, as when a
+    /// folder that is added turns out to be a repository: the worktree is shown
+    /// under it. Not if that one was closed here meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    fn take_over_worktrees(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        there: &RepoProbe,
+        listed: &HostListing,
+        origins: &[(String, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_wanted = self.core.update(cx, |core, _| {
+            let folders = &mut core.host_folders;
+            let found = found_repo(machine, there, origins);
+            if folders.repo_at(machine, &there.main).is_some() {
+                folders.saw_remote(machine, &there.main, found.origin.as_ref());
+                return true;
+            }
+            let has_one = folders.of(machine).any(|folder| {
+                folder.repo.as_deref() == Some(repo)
+                    && listed.worktrees.iter().any(|worktree| worktree.path == folder.path)
+            });
+            has_one && folders.add_repo(found).is_some()
+        });
+        is_wanted && self.apply_listed_worktrees(machine, &there.main, listed, &[], window, cx)
     }
 
     /// Save and show what a host's git was found to list.
@@ -1057,12 +1168,7 @@ impl AppView {
             .filter(|repo| probe && repo.machine == machine && repo.local_repo.is_none())
             .filter_map(|repo| Some((repo.path.clone(), repo.origin.clone()?)))
             .collect();
-        let ours: Vec<String> = core
-            .repos
-            .iter()
-            .filter(|repo| repo.can_have_host_worktrees())
-            .map(|repo| repo.path.clone())
-            .collect();
+        let ours = repos_for_hosts(&core.repos);
         let git = core.pr_tools().git;
         let machine = machine.to_owned();
         cx.spawn_in(window, async move |this, cx| {
@@ -1093,7 +1199,7 @@ impl AppView {
                         let Ok(main) = main else {
                             continue;
                         };
-                        if found.iter().any(|(known, _, _): &(String, _, _)| *known == main) {
+                        if found.iter().any(|(known, _): &(RepoProbe, _)| known.main == main) {
                             continue;
                         }
                         // The folder can be a worktree with a remote of its own.
@@ -1101,19 +1207,13 @@ impl AppView {
                             continue;
                         };
                         if let Ok(listed) = host_worktrees::list_worktrees(&runner, &main) {
-                            found.push((main, origin, listed));
+                            found.push((RepoProbe { main, origin, ..probe }, listed));
                         }
                     }
-                    let origins: Vec<(String, String)> = if found.is_empty() && unlinked.is_empty()
-                    {
+                    let origins = if found.is_empty() && unlinked.is_empty() {
                         Vec::new()
                     } else {
-                        ours.into_iter()
-                            .filter_map(|path| {
-                                let origin = read_origin_url(&git, &path).ok()??;
-                                Some((path, origin))
-                            })
-                            .collect()
+                        origins_of(&git, ours)
                     };
                     let to_link: Vec<(String, String)> = unlinked
                         .into_iter()
@@ -1137,26 +1237,13 @@ impl AppView {
                         changed |= core.host_folders.link_repo(&machine, &clone, &local);
                     });
                 }
-                for (main, origin, listed) in found {
-                    let local_repo = origin.as_deref().and_then(|origin| {
-                        origins
-                            .iter()
-                            .find(|(_, ours)| host_worktrees::same_remote(ours, origin))
-                            .map(|(path, _)| path.clone())
-                    });
-                    let kept = HostRepo {
-                        machine: machine.clone(),
-                        name: last_part(&main),
-                        path: main.clone(),
-                        local_repo,
-                        origin: origin.as_deref().map(RemoteId::of_clone),
-                        managed: false,
-                    };
+                for (there, listed) in found {
                     this.core.update(cx, |core, _| {
-                        core.host_folders.saw_remote(&machine, &main, kept.origin.as_ref());
+                        let kept = found_repo(&machine, &there, &origins);
+                        core.host_folders.saw_remote(&machine, &there.main, kept.origin.as_ref());
                         core.host_folders.add_repo(kept);
                     });
-                    this.apply_listed_worktrees(&machine, &main, &listed, &[], window, cx);
+                    this.apply_listed_worktrees(&machine, &there.main, &listed, &[], window, cx);
                     changed = true;
                 }
                 for (repo, listed) in listed {
@@ -2187,6 +2274,214 @@ mod tests {
             core.read_with(cx, |core, _| core.host_folders.find(&task).is_none())
         });
         assert_eq!(terminals(cx), Vec::<String>::new());
+    }
+
+    /// A worktree is deleted on its host, and another made at the same path from
+    /// another repository, which the first one's git knows nothing of. What was
+    /// open in it stays open, and it is shown with the repository it is of now.
+    #[gpui_kit::test]
+    fn a_worktree_made_again_from_another_repository_keeps_its_tabs(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("ot") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let (scratch, view, cx) = app_on_repo(cx);
+        let there = |name: &str| far_home.join(name).display().to_string();
+        let (a, b, bare) = (there("a"), there("b"), there("bare.git"));
+        for clone in [&a, &b] {
+            git(&scratch.repo, &["clone", "-q", ".", clone]);
+        }
+        git(&scratch.repo, &["clone", "-q", "--bare", ".", &bare]);
+        // `/b` is the same project as the repository here.
+        let address = "git@example.test:team/app.git";
+        git(&scratch.repo, &["remote", "add", "origin", address]);
+        git(&far_home.join("b"), &["remote", "set-url", "origin", address]);
+        let above = far_home.join("w");
+        std::fs::create_dir(&above).unwrap();
+        let folder = there("w/task");
+        let task = format!("ssh://box{folder}");
+        let make = |repo: &str| {
+            git(repo.as_ref(), &["worktree", "add", "-q", "-B", "task", &folder]);
+        };
+        let delete = |repo: &str| git(repo.as_ref(), &["worktree", "remove", "--force", &folder]);
+
+        make(&a);
+        let machines = host.client.machines().unwrap();
+        let runner =
+            HcRunner { host: SessionHost::from_client(host.client.clone()), machine: "box".into() };
+        let list = |repo: &str| host_worktrees::list_worktrees(&runner, repo).unwrap();
+        let first = list(&a);
+        let local = view.update_in(cx, |app, window, cx| {
+            let local = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                let kept = serde_json::json!({ "machine": "box", "path": a, "name": "a" });
+                core.host_folders.add_repo(serde_json::from_value(kept).unwrap());
+                core.repos[0].path.clone()
+            });
+            app.apply_listed_worktrees("box", &a, &first, &[], window, cx);
+            app.select_worktree(&task, window, cx);
+            local
+        });
+        let terminals = |cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+            view.read_with(cx, |app, cx| {
+                let tree = app.core.read(cx).trees.get(&task);
+                let panes = tree.map(|tree| tree.all_panes()).unwrap_or_default();
+                let tabs = panes.iter().flat_map(|pane| pane.tabs.iter());
+                tabs.filter_map(|tab| tab.terminal_id.clone()).collect()
+            })
+        };
+        let mut opened = Vec::new();
+        eventually(cx, "it has a terminal", |cx| {
+            opened = terminals(cx);
+            !opened.is_empty()
+        });
+        // Only this repository is asked, as after a worktree of it was made. The
+        // answer is used, and git asked again, until nothing is in doubt.
+        let use_list_of = |repo: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let listed = list(repo);
+            view.update_in(cx, |app, window, cx| {
+                app.apply_listed_worktrees("box", repo, &listed, &[], window, cx);
+                let in_doubt = &app.core.read(cx).host_worktrees_in_doubt;
+                assert!(in_doubt.contains(&task), "{repo} does not list it");
+            });
+            eventually(cx, "the host was asked again", |cx| {
+                view.read_with(cx, |app, cx| app.core.read(cx).host_worktrees_in_doubt.is_empty())
+            });
+        };
+        // The repository it is shown with, or none for a plain folder.
+        let shown_with = |cx: &mut gpui_kit::VisualTestContext| -> Option<String> {
+            view.read_with(cx, |app, cx| {
+                assert_eq!(app.selected.as_deref(), Some(task.as_str()));
+                let folders = &app.core.read(cx).host_folders;
+                folders.find(&task).expect("it is in the sidebar").repo.clone()
+            })
+        };
+
+        // The issue and the pull request of the worktree that is there.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+        eventually(cx, "what is saved was read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let pull = "https://github.com/o/r/pull/51";
+        let is_for = |cx: &mut gpui_kit::VisualTestContext| {
+            let links = serde_json::json!({ &task: {
+                "source": "linear",
+                "number": 17,
+                "title": "A bug",
+                "url": "https://linear.app/tempest-rs/issue/TEM-17",
+                "identifier": "TEM-17",
+            } });
+            std::fs::write(paths.issue_links_file(), links.to_string()).unwrap();
+            core.update(cx, |core, _| {
+                core.issue_links = serde_json::from_value(links).unwrap();
+                core.discovered_branch_heads.insert(task.clone(), Some("task".into()));
+                let watch = core.pr_watch.entry(pull);
+                watch.auto_archive = true;
+                watch.worktree_path = Some(task.clone());
+            });
+            // Saved with its tabs as well, once those are.
+            eventually(cx, "its pull request is saved with its tabs", |cx| {
+                core.update(cx, |core, cx| {
+                    let open = serde_json::json!({ "prURL": pull });
+                    core.remember_pr(&task, serde_json::from_value(open).unwrap(), cx);
+                    core.session.as_ref().is_some_and(|session| session.pr_state(&task).is_some())
+                })
+            });
+        };
+        // Whether they still are what the one there now is for: all or none.
+        let is_still_for = |cx: &mut gpui_kit::VisualTestContext| {
+            let (issue, found, open, watch) = core.read_with(cx, |core, _| {
+                (
+                    core.issue_links.contains_key(&task),
+                    core.discovered_branch_heads.contains_key(&task),
+                    core.worktree_pr_state(&task).is_some(),
+                    core.pr_watch.get(pull),
+                )
+            });
+            let watched = [watch.auto_archive, watch.worktree_path.is_some()];
+            assert_eq!((found, open, watched), (issue, issue, [issue; 2]));
+            eventually(cx, "the same is saved", |_| {
+                let saved = std::fs::read_to_string(paths.issue_links_file()).unwrap();
+                saved.contains(&format!("{task:?}")) == issue
+            });
+            issue
+        };
+        is_for(cx);
+
+        // 1. From one that is not in the sidebar. It is from then on, with the
+        //    repository here that has its remote.
+        delete(&a);
+        make(&b);
+        use_list_of(&a, cx);
+        assert_eq!(shown_with(cx), Some(b.clone()));
+        assert_eq!(terminals(cx), opened);
+        view.read_with(cx, |app, cx| {
+            let kept = app.core.read(cx).host_folders.repo_at("box", &b).expect("it is kept");
+            assert_eq!((kept.name.as_str(), kept.managed), ("b", false));
+            assert_eq!(kept.local_repo.as_deref(), Some(local.as_str()));
+        });
+        assert!(!is_still_for(cx));
+        let saved = paths.root().join("hosts.json");
+        eventually(cx, "that is saved", |_| {
+            std::fs::read_to_string(&saved).is_ok_and(|saved| saved.contains(&format!("{b:?}")))
+        });
+
+        // 2. From one that is in the sidebar, but was not asked.
+        is_for(cx);
+        delete(&b);
+        make(&a);
+        use_list_of(&b, cx);
+        assert_eq!(shown_with(cx), Some(a.clone()));
+        assert_eq!(terminals(cx), opened);
+        assert!(!is_still_for(cx));
+
+        // 3. The host cannot tell what is there: nothing is closed, and it is
+        //    not asked over and over.
+        let mode = |mode| {
+            let allowed = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&above, allowed).unwrap();
+        };
+        is_for(cx);
+        mode(0o000);
+        use_list_of(&a, cx);
+        mode(0o755);
+        assert_eq!(shown_with(cx), Some(a.clone()));
+        assert_eq!(terminals(cx), opened);
+        assert!(is_still_for(cx));
+
+        // 4. From a bare one, which is not shown as a repository.
+        delete(&a);
+        make(&bare);
+        use_list_of(&a, cx);
+        assert_eq!(shown_with(cx), None);
+        assert_eq!(terminals(cx), opened);
+        assert!(!is_still_for(cx));
+
+        // 5. Its repository's again, then gone for good: it is closed.
+        delete(&bare);
+        make(&a);
+        let again = list(&a);
+        view.update_in(cx, |app, window, cx| {
+            app.apply_listed_worktrees("box", &a, &again, &[], window, cx);
+        });
+        assert_eq!(shown_with(cx), Some(a.clone()));
+        delete(&a);
+        use_list_of(&a, cx);
+        assert_eq!(terminals(cx), Vec::<String>::new());
+        view.read_with(cx, |app, cx| {
+            let folders = &app.core.read(cx).host_folders;
+            assert!(folders.find(&task).is_none());
+            assert_eq!(folders.repos.len(), 2);
+        });
     }
 
     /// A new worktree of a local repository is made on a host: by choice

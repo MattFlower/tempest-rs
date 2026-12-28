@@ -10,6 +10,7 @@
 //! machine. The app's runner speaks to herdr-core; the tests' runs the
 //! program on this machine, against real repositories in a scratch home.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -211,7 +212,12 @@ fn without_tokens_of(url: &str, said: &str) -> String {
         true => "…".to_owned(),
         false => line.to_owned(),
     };
-    whole.replace_all(said, "/…/").split_inclusive('\n').map(shown).collect()
+    // One with a `/` of its own, escaped, can go on where another one ends.
+    let said = match read.iter().any(|part| part.contains('/')) {
+        true => Cow::Borrowed(said),
+        false => whole.replace_all(said, "/…/"),
+    };
+    said.split_inclusive('\n').map(shown).collect()
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -1973,7 +1979,9 @@ mod tests {
             ("token=foo=a1b2c3d4/a1b2c3d4-private", "no foo=a1b2c3d4-private", "…"),
             ("token=foo=a1b2c3d4/a1b2c3d4-private", "no /token=foo=a1b2c3d4-private/", "…"),
             ("token=a1b2c3d4%2Fprivate", "no a1b2c3d4/private", "…"),
-            ("token=a1b2c3d4%2Fprivate", "no /token=a1b2c3d4/private/app", "no /…/app"),
+            ("token=a1b2c3d4%2Fprivate", "no /token=a1b2c3d4/private/app", "…"),
+            ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key/app", "…"),
+            ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key", "…"),
             ("token=my%20a1b2c3d4", "no 'my a1b2c3d4'", "…"),
         ] {
             let url = format!("https://forge.test/{part}/app.git");

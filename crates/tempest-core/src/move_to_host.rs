@@ -37,6 +37,7 @@ use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
 use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW};
 use crate::hosts::{self, HostListing, ListedHostWorktree};
+use crate::url_utils::percent_decode;
 use crate::worktree::is_valid_worktree_name;
 use crate::worktree_include::WORKTREE_INCLUDE_FILE;
 
@@ -418,14 +419,17 @@ pub fn same_endpoint(a: &str, b: &str) -> bool {
 /// for `git` too: that is how forges are reached, where the path says it all.
 fn home_started_from(url: &str) -> Option<&str> {
     let url = url.trim();
+    // `~` alone is the home of who asks, `~team` that of `team`.
+    let first_is_home = |path: &str| path.split('/').next() == Some("~");
     let (authority, from_home) = match url.split_once("://") {
         Some((scheme, rest)) => {
             let (authority, path) = rest.split_once('/')?;
-            (authority, host_worktrees::is_over_ssh(scheme) && path.starts_with('~'))
+            let from_home = first_is_home(&percent_decode(path));
+            (authority, from_home && host_worktrees::is_over_ssh(scheme))
         }
         None => {
             let (authority, path) = url.split_once(':')?;
-            (authority, !path.starts_with('/'))
+            (authority, first_is_home(path) || !path.starts_with(['/', '~']))
         }
     };
     let sign_in = authority.rsplit_once('@').map_or("", |(sign_in, _)| sign_in);
@@ -4017,7 +4021,12 @@ mod tests {
             ("alice@git.corp:app.git", "git.corp:app.git", false),
             ("alice@git.corp:app.git", "https://git.corp/app", false),
             ("ssh://alice@git.corp/~/app", "ssh://bob@git.corp/~/app", false),
+            ("ssh://alice@git.corp/%7E/app", "ssh://bob@git.corp/%7e/app", false),
+            ("ssh://alice@git.corp/%7E/app", "ssh://bob@git.corp/%7E/app", false),
             ("ssh://alice:pw@git.corp/~/app", "ssh://alice@git.corp/~/app", true),
+            // One that is named is the same whoever asks.
+            ("ssh://alice@git.corp/~team/app", "ssh://bob@git.corp/~team/app", true),
+            ("alice@git.corp:~team/app", "ssh://bob@git.corp/~team/app", true),
             ("alice@git.corp:app.git", "alice@GIT.corp:app", true),
             ("alice@git.corp:/srv/app.git", "bob@git.corp:/srv/app.git", true),
             ("ssh://alice@git.corp/srv/app", "ssh://bob@git.corp/srv/app", true),

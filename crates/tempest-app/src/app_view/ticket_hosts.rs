@@ -358,7 +358,15 @@ impl TicketHosts {
     /// repository's limit and follow its settings. Nobody is there to ask
     /// whether the machine may be given what may be a token.
     fn clone_on(&self, machine: &str, origin: Option<&str>) -> Result<Option<&HostRepo>, String> {
-        if let Some(clone) = self.folders.repo_for(machine, &self.repo.path, origin) {
+        let runner = self.runner(machine)?;
+        let known = host_worktrees::clone_to_use(
+            &*runner,
+            &self.folders,
+            machine,
+            &self.repo.path,
+            origin,
+        )?;
+        if let Some(clone) = known {
             self.check_is_ours(clone)?;
             return Ok(Some(clone));
         }

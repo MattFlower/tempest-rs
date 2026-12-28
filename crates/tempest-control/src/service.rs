@@ -1916,21 +1916,21 @@ impl Control {
             Want::Here => None,
             _ => self.manager().origin_url(&repo.path),
         };
-        let kept = |machine: &str| host_folders.repo_for(machine, &repo.path, origin.as_deref());
-        let mut named = None;
-        if let Want::Host(machine) = want {
-            self.check_host_reachable(machine)?;
+        let ask = |machine: &str| {
             let runner =
-                crate::placement::HcRunner { client: self.hc.clone(), machine: machine.clone() };
-            // One that is chosen is looked at before it is used (`probe_same_clone`).
-            named = tempest_core::host_worktrees::clone_to_use(
+                crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
+            tempest_core::host_worktrees::clone_to_use(
                 &runner,
                 &host_folders,
                 machine,
                 &repo.path,
                 origin.as_deref(),
             )
-            .map_err(|error| {
+        };
+        let mut named = None;
+        if let Want::Host(machine) = want {
+            self.check_host_reachable(machine)?;
+            named = ask(machine).map_err(|error| {
                 ControlError::new(
                     503,
                     "host_unreachable",
@@ -1948,6 +1948,9 @@ impl Control {
                 ));
             }
         }
+        // The clone each host was chosen for. One that cannot be told about is no
+        // reason to choose its host.
+        let found = std::cell::RefCell::new(std::collections::BTreeMap::new());
         let placed = crate::placement::place_new_worktree(
             &self.hc,
             &self.paths,
@@ -1955,9 +1958,14 @@ impl Control {
             &host_folders,
             allowed,
             want,
-            &|machine| kept(machine).is_some(),
+            &|machine| {
+                let clone = ask(machine).ok().flatten();
+                found.borrow_mut().insert(machine.to_owned(), clone);
+                clone.is_some()
+            },
         );
-        let host_repo = named.or_else(|| placed.placement.machine().and_then(kept)).cloned();
+        let chosen = |machine: &str| found.borrow().get(machine).copied().flatten();
+        let host_repo = named.or_else(|| placed.placement.machine().and_then(chosen)).cloned();
         Ok((placed, host_repo))
     }
 

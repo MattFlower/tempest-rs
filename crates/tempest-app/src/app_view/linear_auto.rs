@@ -8122,6 +8122,51 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_ticket_passes_over_a_clone_of_a_repository_with_other_capitals(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tk", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        let remote = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        let ours = "git@forge.test:team/App.git";
+        let clone_of = |name: &str, url: &str| {
+            let path = format!("{home}/srv/{name}");
+            git(&scratch.repo, &["clone", "-q", &remote, &path]);
+            git(Path::new(&path), &["remote", "set-url", "origin", url]);
+            path
+        };
+        let small = clone_of("small", "git@forge.test:team/app.git");
+        let big = clone_of("big", ours);
+        git(&scratch.repo, &["remote", "set-url", "origin", ours]);
+        // Saved before capitals counted: the digest of `forge.test/team/app`.
+        let old = "97c5d42e59b2b7ad9877f24e857ad5577bea339651a0a008892525e7d6078b40";
+        for (branch, linked_to) in [("me/one", None), ("me/two", Some("/elsewhere"))] {
+            let hosts = view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.repos = [(&small, linked_to), (&big, None)]
+                        .map(|(path, local_repo)| {
+                            serde_json::from_value(json!({
+                                "machine": "box", "path": path, "name": "app",
+                                "localRepo": local_repo, "remoteId": old,
+                            }))
+                            .unwrap()
+                        })
+                        .to_vec();
+                    // Room for both rounds.
+                    core.config.placement.as_mut().unwrap().max_working_agents = Some(5);
+                    core.host_folders.set_takes_work("box", true);
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                })
+            });
+            let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+            let made = make_on_linux(&hosts, place, &ticket("TEM-1", branch))
+                .unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(made.kept.repo.path, big, "{linked_to:?}");
+        }
+    }
+
+    #[gpui_kit::test]
     fn a_ticket_waits_for_a_host_that_has_its_agent(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let Some((_host, home)) = linux_host("tv", &scratch, &view, cx) else {

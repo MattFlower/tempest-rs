@@ -1780,9 +1780,8 @@ impl AppView {
                         };
                         tempest_core::host_worktrees::list_worktrees(&runner, repo).is_ok_and(
                             |listed| {
-                                listed.worktrees.iter().any(|wt| {
-                                    wt.path == there && wt.branch.as_deref() == Some(branch)
-                                })
+                                tempest_core::host_worktrees::listed_at(&runner, &listed, there)
+                                    .is_some_and(|wt| wt.branch.as_deref() == Some(branch))
                             },
                         )
                     };

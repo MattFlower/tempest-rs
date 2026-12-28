@@ -109,8 +109,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   out to be one, and linked to the one here with its remote. One that is kept by
   another path is still that one (`kept_main`). A worktree of a bare repository
   stays as a plain folder (`HostFolders::make_plain`), as such a one does when
-  it is added, and so does one that the path leads to through a link, which git
-  lists by another path. Neither side alone tells whose worktree a folder is.
+  it is added, and so does a link to a main checkout. Neither side alone tells whose worktree a folder is.
   The folder of a worktree that was copied names a repository too, so git's
   record of it has to name the folder (`IS_OWN_SCRIPT`). And git goes on listing
   a locked worktree whose folder is gone, so what is at each path is always
@@ -162,7 +161,17 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   another worktree or a folder in one (`MovedMain::leads_elsewhere`). A main
   checkout kept by git's path, by an older Tempest, stays; ask
   `HostFolders::is_main_checkout`, not the folder's own, which only compares
-  paths. Going from a path git gave to a folder in the sidebar, use
+  paths. A worktree can come to go through a link too, when a folder above it
+  is moved. It stays known by the path it is kept by: `note_links` asks the
+  machine, once for all listings of a sync, which kept folders lead to a
+  worktree git lists by another path (`HostListing::linked`), but only when one
+  is missing or a listed one is not kept. `HostFolders::linked` remembers that
+  for listings that do not tell (`None`), such as the one after New Worktree.
+  `list_again` always asks, and fails if it is not told, as what is missing after
+  it is closed. A worktree is kept once: when it is also kept by git's path, the
+  folder that leads to it becomes a plain one, whose tabs stay and which is not
+  offered for deletion. To find a kept path in a listing use `listed_at`.
+  Going from a path git gave to a folder in the sidebar, use
   `HostFolders::kept_path_of`. Add a Folder by git's path goes to
   the main checkout that is there: it asks the host with `kept_main`, as the
   link can lead elsewhere since the last listing. It asks through

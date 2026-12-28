@@ -935,7 +935,11 @@ impl AppView {
         }
         self.host_folders_changed(cx);
         self.close_dialog(window, cx);
-        if let Some(path) = hosts::host_path(machine, &started.created.path) {
+        // One can be in the sidebar already by a path that leads there.
+        let folders = &self.core.read(cx).host_folders;
+        let made =
+            folders.kept_path_of(machine, &started.repo, &started.listed, &started.created.path);
+        if let Some(path) = hosts::host_path(machine, made) {
             self.select_worktree(&path, window, cx);
         }
         let mut said = Vec::new();
@@ -1109,7 +1113,8 @@ impl AppView {
             }
             let has_one = folders.of(machine).any(|folder| {
                 folder.repo.as_deref() == Some(repo)
-                    && listed.worktrees.iter().any(|worktree| worktree.path == folder.path)
+                    && (listed.worktrees.iter().any(|worktree| worktree.path == folder.path)
+                        || listed.linked.iter().flatten().any(|link| link.kept == folder.path))
             });
             has_one && folders.add_repo(found).is_some()
         });
@@ -1168,6 +1173,7 @@ impl AppView {
             .filter(|repo| probe && repo.machine == machine && repo.local_repo.is_none())
             .filter_map(|repo| Some((repo.path.clone(), repo.origin.clone()?)))
             .collect();
+        let folders: Vec<_> = core.host_folders.of(machine).cloned().collect();
         let ours = repos_for_hosts(&core.repos);
         let git = core.pr_tools().git;
         let machine = machine.to_owned();
@@ -1177,7 +1183,7 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let runner = HcRunner { host, machine: asked };
-                    let listed: Vec<(String, HostListing)> = repos
+                    let mut listed: Vec<(String, HostListing)> = repos
                         .iter()
                         .filter_map(|repo| {
                             let listed = host_worktrees::list_worktrees(&runner, repo).ok()?;
@@ -1185,7 +1191,7 @@ impl AppView {
                         })
                         .collect();
                     // A plain folder that is the top of a working copy.
-                    let mut found = Vec::new();
+                    let mut found: Vec<(RepoProbe, HostListing)> = Vec::new();
                     for dir in plain {
                         let Ok(Some(probe)) = host_worktrees::probe_repo(&runner, &dir) else {
                             continue;
@@ -1199,7 +1205,7 @@ impl AppView {
                         let Ok(main) = main else {
                             continue;
                         };
-                        if found.iter().any(|(known, _): &(RepoProbe, _)| known.main == main) {
+                        if found.iter().any(|(known, _)| known.main == main) {
                             continue;
                         }
                         // The folder can be a worktree with a remote of its own.
@@ -1210,6 +1216,11 @@ impl AppView {
                             found.push((RepoProbe { main, origin, ..probe }, listed));
                         }
                     }
+                    // Together: a worktree can have been made again from another.
+                    let kept = listed.iter_mut().map(|(repo, listed)| (repo.as_str(), listed));
+                    let new = found.iter_mut().map(|(there, listed)| (there.main.as_str(), listed));
+                    let mut all: Vec<(&str, &mut HostListing)> = kept.chain(new).collect();
+                    host_worktrees::note_links(&runner, &folders, &mut all);
                     let origins = if found.is_empty() && unlinked.is_empty() {
                         Vec::new()
                     } else {
@@ -1919,6 +1930,7 @@ mod tests {
                 .map(|path| hosts::ListedHostWorktree { path: (*path).to_owned(), branch: None })
                 .collect(),
             moved: None,
+            linked: None,
         }
     }
 
@@ -2482,6 +2494,102 @@ mod tests {
             assert!(folders.find(&task).is_none());
             assert_eq!(folders.repos.len(), 2);
         });
+    }
+
+    /// The folder above a worktree is moved on its host, and a link left in its
+    /// place: git lists the worktree by another path from then on. It stays the
+    /// one that is in the sidebar, with its tabs, whichever repository it is
+    /// made again from.
+    #[gpui_kit::test]
+    fn a_worktree_below_a_moved_folder_keeps_its_tabs(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("mv") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let (scratch, view, cx) = app_on_repo(cx);
+        let there = |name: &str| far_home.join(name).display().to_string();
+        let (a, b) = (there("a"), there("b"));
+        for clone in [&a, &b] {
+            git(&scratch.repo, &["clone", "-q", ".", clone]);
+        }
+        let (folder, by_git) = (there("work/task"), there("data/work/task"));
+        let task = format!("ssh://box{folder}");
+        git(a.as_ref(), &["worktree", "add", "-q", "-b", "task", &folder]);
+
+        let machines = host.client.machines().unwrap();
+        let runner =
+            HcRunner { host: SessionHost::from_client(host.client.clone()), machine: "box".into() };
+        let list = |repo: &str| host_worktrees::list_worktrees(&runner, repo).unwrap();
+        let first = list(&a);
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                let kept = serde_json::json!({ "machine": "box", "path": a, "name": "a" });
+                core.host_folders.add_repo(serde_json::from_value(kept).unwrap());
+            });
+            app.apply_listed_worktrees("box", &a, &first, &[], window, cx);
+            app.select_worktree(&task, window, cx);
+        });
+        let terminals = |cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+            view.read_with(cx, |app, cx| {
+                let tree = app.core.read(cx).trees.get(&task);
+                let panes = tree.map(|tree| tree.all_panes()).unwrap_or_default();
+                let tabs = panes.iter().flat_map(|pane| pane.tabs.iter());
+                tabs.filter_map(|tab| tab.terminal_id.clone()).collect()
+            })
+        };
+        let mut opened = Vec::new();
+        eventually(cx, "it has a terminal", |cx| {
+            opened = terminals(cx);
+            !opened.is_empty()
+        });
+        // The worktrees in the sidebar, each with its repository.
+        let shown = |cx: &mut gpui_kit::VisualTestContext| -> Vec<(String, Option<String>)> {
+            view.read_with(cx, |app, cx| {
+                let folders = app.core.read(cx).host_folders.of("box");
+                let worktrees = folders.filter(|folder| !folder.is_main_checkout());
+                worktrees.map(|f| (f.path.clone(), f.repo.clone())).collect()
+            })
+        };
+        let of = |repo: &str| vec![(folder.clone(), Some(repo.to_owned()))];
+
+        // 1. It is repaired where it is now, and the host is synced.
+        std::fs::create_dir(far_home.join("data")).unwrap();
+        std::fs::rename(far_home.join("work"), far_home.join("data/work")).unwrap();
+        std::os::unix::fs::symlink("data/work", far_home.join("work")).unwrap();
+        git(a.as_ref(), &["worktree", "repair", &by_git]);
+        assert!(list(&a).worktrees.iter().any(|worktree| worktree.path == by_git));
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        eventually(cx, "the host has answered", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).host_folders.linked.is_empty())
+        });
+        assert_eq!(shown(cx), of(&a));
+        assert_eq!(terminals(cx), opened);
+
+        // 2. It is made again from a repository that is not in the sidebar.
+        git(a.as_ref(), &["worktree", "remove", "--force", &by_git]);
+        git(b.as_ref(), &["worktree", "add", "-q", "-b", "task", &by_git]);
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        eventually(cx, "it is shown with that one", |cx| shown(cx) == of(&b));
+        assert_eq!(terminals(cx), opened);
+
+        // 3. And from the first again, when both are.
+        git(b.as_ref(), &["worktree", "remove", "--force", &by_git]);
+        git(a.as_ref(), &["worktree", "add", "-q", "-B", "task", &by_git]);
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        eventually(cx, "it is shown with the first", |cx| shown(cx) == of(&a));
+        assert_eq!(terminals(cx), opened);
+
+        // 4. Gone for good: it is closed.
+        git(a.as_ref(), &["worktree", "remove", "--force", &by_git]);
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        eventually(cx, "it leaves the sidebar", |cx| shown(cx).is_empty());
+        assert_eq!(terminals(cx), Vec::<String>::new());
     }
 
     /// A new worktree of a local repository is made on a host: by choice

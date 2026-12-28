@@ -5717,6 +5717,7 @@ mod tests {
                 path: "/data/app".into(),
                 leads_elsewhere: false,
             }),
+            linked: None,
         };
         let outcome = MoveExecutionOutcome {
             move_id: "move-1".into(),

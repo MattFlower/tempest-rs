@@ -977,12 +977,14 @@ pub fn taken_names(runner: &dyn HostRunner, repo: &str) -> Result<TakenNames, St
     }
     listed.require_complete_utf8("ls")?;
     let worktrees = listed.stdout.lines().filter(|n| !n.is_empty()).map(str::to_owned).collect();
-    let branches =
-        git_ok(runner, repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], QUICK)?
-            .lines()
-            .filter(|b| !b.is_empty())
-            .map(str::to_owned)
-            .collect();
+    // Full names: a short one is `heads/topic` when a tag `topic` exists.
+    let listing = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
+    let branches = git_ok(runner, repo, &listing, QUICK)?
+        .lines()
+        .filter_map(|reference| reference.strip_prefix("refs/heads/"))
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned)
+        .collect();
     Ok(TakenNames { worktrees, branches })
 }
 
@@ -1562,6 +1564,14 @@ mod tests {
         let taken = taken_names(&runner, &clone).unwrap();
         assert_eq!(taken.worktrees, vec!["c1".to_owned()]);
         assert!(taken.branches.contains(&"run-c1".to_owned()), "{:?}", taken.branches);
+
+        // A tag of a branch's name does not hide the branch.
+        sh(&runner, &clone, "git branch wip && git tag wip && git branch wip.LOCK/old");
+        let taken = taken_names(&runner, &clone).unwrap();
+        for branch in ["wip", "wip.LOCK/old", "run-c1"] {
+            assert!(taken.branches.contains(&branch.to_owned()), "{branch}: {:?}", taken.branches);
+        }
+        assert!(!taken.branches.iter().any(|b| b.starts_with("heads/")), "{:?}", taken.branches);
 
         // A clone whose only remote is not called origin fetches from it.
         sh(&runner, &home, &format!("git clone -q -o upstream {remote} other"));

@@ -120,12 +120,20 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   path the host cannot tell about (`unsure`) is not closed either; it stays in
   `host_worktrees_in_doubt` until the answer is used, or it would be asked about
   again at once, without end.
-- **Two repositories can list one path**, as git does list such a locked
-  worktree. So a listing does not take over a worktree that is kept for another
-  repository: `sync_worktrees` returns it as `contested`, and the host is asked
+- **Git lists worktrees that are another repository's by now.** One whose folder
+  was deleted by hand is `prunable` only while nothing has a `.git` at its path,
+  and never when it is locked. With a worktree of `/c` there, `/b` lists it too,
+  with the old branch. So `list_worktrees` asks whose working copy is at each
+  path (`leave_out_others`) and leaves out those of other repositories and
+  clones, for everything that uses a listing. A locked one whose folder is just
+  gone stays listed, as its disk may only not be connected. If the host does not
+  answer that, the listing fails.
+- **A listing does not take over a worktree that is kept for another
+  repository**: `sync_worktrees` returns it as `contested`, and the host is asked
   whose it is, as for one in doubt. Only then does it change hands and lose its
-  old issue and pull requests, in the regular sync too. While the stale record is
-  there, every sync asks. The answer to that is used without asking about others
+  old issue and pull requests, in the regular sync too. Two repositories can
+  still list one path, as when it is locked in both and its folder is gone; then
+  every sync asks. The answer to that is used without asking about others
   that are contested in it (`apply_listed_again`), or two repositories that each
   list one of the other's would have the host asked without end. If the old
   repository is gone and lists nothing (`ListedAgain::listed` is none), the

@@ -2806,8 +2806,9 @@ mod tests {
             assert!(!is_still_for(cx));
         }
 
-        //    Git goes on listing a locked one whose folder is gone. It does not
-        //    take the place, the ticket or the pull request of the one there.
+        //    Git goes on listing a locked one whose folder is gone. That is left
+        //    out, and does not take the place, the ticket or the pull request of
+        //    the one there.
         delete(&a);
         make(&b);
         git(b.as_ref(), &["worktree", "lock", &folder]);
@@ -2815,7 +2816,12 @@ mod tests {
         make(&a);
         is_for(cx);
         for _ in 0..2 {
-            use_list_of(&b, cx);
+            let listed = list(&b);
+            assert!(listed.worktrees.iter().all(|worktree| worktree.path != folder));
+            view.update_in(cx, |app, window, cx| {
+                app.apply_listed_worktrees("box", &b, &listed, &[], window, cx);
+                assert!(app.core.read(cx).host_worktrees_in_doubt.is_empty());
+            });
             assert_eq!(shown_with(cx), Some(a.clone()));
             assert!(is_still_for(cx));
         }

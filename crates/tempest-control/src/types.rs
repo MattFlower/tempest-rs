@@ -139,11 +139,21 @@ pub struct ControlError {
     pub code: String,
     pub message: String,
     pub exit_code: ExitCode,
+    /// The agent that was to be started may be running all the same. The
+    /// message says so too, and which to look for.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_may_be_running: bool,
 }
 
 impl ControlError {
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
-        Self { status, code: code.to_owned(), message: message.into(), exit_code: ExitCode::Error }
+        Self {
+            status,
+            code: code.to_owned(),
+            message: message.into(),
+            exit_code: ExitCode::Error,
+            agent_may_be_running: false,
+        }
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -164,12 +174,16 @@ impl ControlError {
 
     /// How `--json` and the MCP tools answer with an error.
     pub fn to_json(&self) -> serde_json::Map<String, serde_json::Value> {
-        serde_json::Map::from_iter([
+        let mut json = serde_json::Map::from_iter([
             ("ok".to_owned(), false.into()),
             ("code".to_owned(), self.code.clone().into()),
             ("error".to_owned(), self.message.clone().into()),
             ("exitCode".to_owned(), (self.exit_code as u8).into()),
-        ])
+        ]);
+        if self.agent_may_be_running {
+            json.insert("agentMayBeRunning".to_owned(), true.into());
+        }
+        json
     }
 }
 
@@ -360,8 +374,8 @@ pub struct CreateWorktreeResult {
     /// all the same, and `agent` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_error: Option<String>,
-    /// With a `launch_error`: no answer came to whether the agent started, so
-    /// it may be running there after all.
+    /// With a `launch_error`: it is not known whether the agent started, so it
+    /// may be running there after all. The error says which to look for.
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent_may_be_running: bool,
     /// The SSH host it was made on; absent when it was made on this Mac.
@@ -379,24 +393,22 @@ impl CreateWorktreeResult {
     pub fn launch_failure(&self) -> Option<ControlError> {
         let error = self.launch_error.as_ref()?;
         let (what, next) = if self.agent_may_be_running {
-            (
-                "it is not known whether the agent started in it",
-                "Do not create it again, and before launching another agent there, list all agents and look for one with that worktreePath",
-            )
+            ("it is not known whether the agent started in it", "Do not create it again")
         } else {
             (
                 "the agent could not be started in it",
                 "Do not create it again: launch an agent in that worktree instead",
             )
         };
-        let path = &self.worktree.path;
-        Some(ControlError::new(
-            500,
-            "agent_launch_failed",
-            format!(
-                "The worktree was created at {path}, but {what}. {next}. The agent's error: {error}"
-            ),
-        ))
+        // Printed, an escape sequence in it would take the rest with it.
+        let path = self.worktree.path.replace('\x1b', "\\u{1b}");
+        let message = format!(
+            "The worktree was created at {path}, but {what}. {next}. The agent's error: {error}"
+        );
+        Some(ControlError {
+            agent_may_be_running: self.agent_may_be_running,
+            ..ControlError::new(500, "agent_launch_failed", message)
+        })
     }
 
     /// This as JSON. With a [`launch_failure`](Self::launch_failure) it reads

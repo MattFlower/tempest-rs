@@ -10,13 +10,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -495,7 +496,7 @@ pub struct RenamedWorktree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptResult {
     pub exit_code: i32,
-    /// stdout followed by stderr, trimmed.
+    /// What it wrote to stdout and stderr, in the order it did, trimmed.
     pub output: String,
 }
 
@@ -549,26 +550,59 @@ pub fn parse_remote_slugs(remote_output: &str) -> Vec<String> {
 
 /// Run a script with the user's login shell and collect what it printed.
 pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
-    let output = Command::new(crate::shell::login_shell())
-        .args(["-l", "-c", script])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output();
-    match output {
-        Ok(output) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-            ScriptResult {
-                exit_code: output.status.code().unwrap_or(-1),
-                output: text.trim().to_owned(),
-            }
-        }
+    let run = || {
+        // One pipe for both: an address can be written partly to each, and its
+        // sign-in is only found in the whole.
+        let (mut said, to_us) = io::pipe()?;
+        let mut child = Command::new(crate::shell::login_shell())
+            .args(["-l", "-c", script])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(to_us.try_clone()?)
+            .stderr(to_us)
+            .spawn()?;
+        let mut output = Vec::new();
+        let read = said.read_to_end(&mut output);
+        let status = child.wait()?;
+        read.map(|_| (status, output))
+    };
+    match run() {
+        Ok((status, output)) => ScriptResult {
+            exit_code: status.code().unwrap_or(-1),
+            output: String::from_utf8_lossy(&output).trim().to_owned(),
+        },
         Err(error) => ScriptResult { exit_code: 1, output: error.to_string() },
     }
 }
 
+/// That a script failed and what it said, to be shown ([`without_sign_ins`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    format!("{kind} script failed (exit {}):\n{}", result.exit_code, result.output)
+    let said = hiding_in_escaped_too(&result.output, without_sign_ins);
+    format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
+}
+
+/// `said` with what `hide` leaves out of its addresses, also of one written with
+/// `https:\/\/`, as JSON may have it: `hide` would not know that for an address.
+/// One with nothing to hide stays as it was written.
+pub(crate) fn hiding_in_escaped_too(said: &str, hide: impl Fn(&str) -> String) -> String {
+    static ADDRESS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#":\\*/\\*/[^\s"<>`]*"#).expect("a valid pattern"));
+    static SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
+    let read = |line: &str| {
+        let plain = |address: &Captures<'_>| SLASH.replace_all(&address[0], "/").into_owned();
+        ADDRESS.replace_all(line, plain).into_owned()
+    };
+    // What `hide` finds depends on which address is the first of the line, and
+    // read, that can be another. So both are tried, and what hides more is shown.
+    let shown = |line: &str| {
+        let written = hide(line);
+        let plain = read(&written);
+        let (hidden, read_first) = (hide(&plain), hide(&read(line)));
+        let left = |text: &str| (text.chars().filter(|c| *c != '…').count(), text.chars().count());
+        let hidden = if left(&read_first) < left(&hidden) { read_first } else { hidden };
+        if hidden == plain { written } else { hidden }
+    };
+    said.split_inclusive('\n').map(shown).collect()
 }
 
 struct RepoEntry {
@@ -2200,16 +2234,36 @@ mod tests {
         let repo_path = repo_path.to_str().unwrap();
         let mut manager = fixture.manager();
         let repo = manager.add_repo(repo_path).unwrap();
-        let settings =
-            RepoSettings { prepare_script: "echo broken >&2; exit 7".into(), ..Default::default() };
+        let script = "echo broken: https://build:s3cret@forge.test/app.git >&2; exit 7";
+        let settings = RepoSettings { prepare_script: script.into(), ..Default::default() };
         manager.save_repo_settings(repo_path, &settings).unwrap();
 
         let created = manager.create_worktree(&repo.id, "w", None, false).unwrap();
+        // Agents are told too, so not of a sign-in it named.
         assert_eq!(
             created.prepare_error.as_deref(),
-            Some("Prepare script failed (exit 7):\nbroken")
+            Some("Prepare script failed (exit 7):\nbroken: https://…@forge.test/app.git")
         );
         assert!(Path::new(&created.worktree.path).exists());
+
+        // One it wrote partly to stderr and partly to stdout, or as JSON has it.
+        let script = r#"printf 'no https://build:' >&2; echo s3cret@forge.test/app.git
+            printf '%s\n' '{"a\/b":1}' '{"url":"https:\/\/build:s3cret@forge.test\/app.git"}' >&2
+            exit 7"#;
+        let failed = script_failure("Archive", &run_script(script, &fixture.root));
+        assert_eq!(
+            failed,
+            "Archive script failed (exit 7):\nno https://…@forge.test/app.git\n\
+             {\"a\\/b\":1}\n{\"url\":\"https://…@forge.test/app.git\"}"
+        );
+        // What is not an address stays as it is, and so does one with nothing to hide.
+        for (said, shown) in [
+            (r"'s/a\/b/c/' for https:\/\/me:x@a.test\/b", r"'s/a\/b/c/' for https://…@a.test/b"),
+            (r"'s/a\/b/c/' for https:\/\/a.test\/b", r"'s/a\/b/c/' for https:\/\/a.test\/b"),
+            (r"https:\\/\\/me:x@a.test", "https://…@a.test"),
+        ] {
+            assert_eq!(hiding_in_escaped_too(said, without_sign_ins), shown);
+        }
     }
 
     #[test]

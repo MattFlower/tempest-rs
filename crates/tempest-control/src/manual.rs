@@ -147,7 +147,7 @@ targets your current worktree and attaches your agent ID automatically.
     - Connect Linear first in the app's Settings → Linear, or set `LINEAR_API_KEY`. Connect ptrack in Settings → ptrack, or set `PTRACK_URL` (its address, such as `http://localhost:7878`) and `PTRACK_API_KEY`.
     - Both can have a `TEM-9`. Alone, it is in the tracker chosen in the repository's settings; with none chosen, in the one that is connected, or Linear when both are. `linear:TEM-9` and `ptrack:TEM-9` name one, and so does a URL.
   - `--place` says which machine it is made on. `auto` (the default) is this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; `here` is always this Mac; a host's name is that host. A worktree on a host has an `ssh://host/path` path and its agent runs there; it starts from the remote's default branch, so unpushed commits are not in it.
-  - If the worktree is made but its agent cannot be started, it exits `1` and still prints the worktree. With `--json` that is `worktree` beside `"ok": false`, `"code": "agent_launch_failed"` and `launchError`, the reason. Its name is taken now, so do not create it again: use `tempest agent launch` with `--worktree <path>`. `"agentMayBeRunning": true` means no answer came to whether it started: look first for an agent with that `worktreePath` in `tempest agent list --all --json`.
+  - If the worktree is made but its agent cannot be started, it exits `1` and still prints the worktree, with the error on standard error. With `--json` that is `worktree` beside `"ok": false`, `"code": "agent_launch_failed"` and `launchError`, the reason. Its name is taken now, so do not create it again: use `tempest agent launch` with `--worktree <path>`. `"agentMayBeRunning": true` means it is not known whether it started: look first for the agent ID that `launchError` names in `tempest agent list --all`.
   - `--plan-mode` is Claude-only.
   - `--omlx` launches the agent through `omlx-cli launch` to use locally hosted oMLX models (supported for `claude`, `codex`, `pi`, and `vibe` on this Mac).
 - `tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]`
@@ -160,6 +160,7 @@ targets your current worktree and attaches your agent ID automatically.
   - Runs in a background tab without stealing UI focus unless `--focus` is set.
   - Pass `--no-notify` to suppress turn-completion notifications (and Dock/Attention badge counts on completion) — useful for delegated helper sessions such as code reviews whose results you handle yourself. Permission prompts that need user input still notify.
   - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`, Mistral Vibe `--model/--thinking`).
+  - An error can say that the agent may be running all the same (with `--json`, `"agentMayBeRunning": true`), as when the answer to its launch was lost. Look for the agent ID it names in `tempest agent list --all` before you launch another.
   - `--plan-mode` is Claude-only.
   - `--omlx` launches the agent through `omlx-cli launch` to use locally hosted oMLX models (supported for `claude`, `codex`, `pi`, and `vibe` on this Mac); `--model` is forwarded to `omlx-cli`.
 - `tempest agent list [--worktree <id|name|path>] [--all] [--json]`
@@ -217,6 +218,7 @@ targets your current worktree and attaches your agent ID automatically.
   - Creates one sibling worktree per contestant from the exact same resolved base commit (`trunk` by default, `head` for the current worktree's HEAD, or a branch/ref), runs the repository's prepare script in each, launches each agent with the identical prompt, and records the run in `fan-out-runs.json` for side-by-side comparison.
   - Requires 2 to 5 `--agent` specs (the same agent kind may appear more than once with different models/efforts) and respects the global concurrent-agent cap (`maxConcurrentAgents`, default 8).
   - `--place` says which machines the contestants go to. `auto` (the default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), has room, and keeps a clone of the repository that has or can fetch the base commit; `here` keeps them all on this Mac; a host's name puts them all on that host. A contestant on a host has an `ssh://host/path` worktree path and its agent runs there.
+  - A contestant whose agent could not be started has a launch error (`launchError`). It says so if that agent may be running all the same, and names its ID.
   - Refused on SSH host folders.
 - `tempest run list [--repo <id|name>] [--json]`
   - Lists recorded fan-out runs, newest first.

@@ -239,6 +239,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     also hides the tokens of the address it was given. An error from
     herdr-core about running a fetch or clone goes through `without_secrets`
     as well. An address itself is shown with `shown_address`.
+  - What a prepare script says is shown to people and given to agents, so
+    `run_prepare_script` passes it through `without_secrets` too, after leaving
+    out the last line of what was cut off, which may end inside an address. It
+    has the script write to one stream, as an address can be split over two, and
+    reads `https:\/\/`, as JSON may have it, as an address
+    (`hiding_in_escaped_too`). Of
+    the scripts run on this Mac, `script_failure` hides the sign-ins only
+    (`without_sign_ins`): `worktree.rs` may not depend on this module.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.
@@ -298,9 +306,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   made (here or on a host) is no error of `create_worktree`'s: the result
   has the worktree and `launch_error`. `CreateWorktreeResult::to_json`
   makes that read as an error (`agent_launch_failed`) with the worktree
-  beside it, for `--json` (exit code 1) and the MCP tool (`isError`).
-  `agent_may_be_running` is set when herdr-core gave no answer to the
-  launch: the caller is then told to look before starting another.
+  beside it, for `--json` (exit code 1) and the MCP tool (`isError`); as
+  text, the worktree goes to standard output and the error to standard error.
+  Every launch, not only this one, can fail without it being known whether
+  the agent started (`HcError::may_be_done`): no answer came, it could not be
+  read, or the line to the host was lost during the call. `run_error` then
+  sets `agent_may_be_running` and has the message name the agent to look for
+  before starting another.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
   qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,
@@ -965,7 +977,10 @@ Found by experiment with hc 0.1.22, and pinned by tests in
   the program a second time. For the same reason a restored tab of a host
   folder always keeps its terminal id (`select_worktree`), where a local
   tab whose terminal is not listed gets a new one.
-- `terminal.run` and `machine.exec` are refused with kind `unavailable`.
+- `terminal.run` and `machine.exec` are refused with kind `unavailable`. So
+  is a call that was under way when the line was lost, which may have been
+  carried out: only the words differ (`lost the line to box during the call`,
+  not `box is unreachable: …`), and `HcError::may_be_done` goes by them.
 - An attach stream that was open stays open and carries on when the line
   is back. Nothing has to reattach.
 - Removing a machine ends its streams and listings here and leaves the

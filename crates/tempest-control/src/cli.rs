@@ -59,6 +59,12 @@ impl Io<'_> {
         let _ = writeln!(self.out, "{text}");
     }
 
+    /// Say on standard error what went wrong.
+    fn error(&mut self, error: &ControlError) {
+        let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+        let _ = writeln!(self.err, "Error: {safe}");
+    }
+
     /// Print a result as JSON or as text.
     fn show(&mut self, json: bool, value: &impl Serialize, text: String) {
         if json { self.json(value) } else { self.line(&text) }
@@ -202,8 +208,12 @@ fn execute(
                 place,
             })?;
             io.show(json, &created.to_json(), format::created_worktree(&created));
-            if created.launch_error.is_some() {
-                return Ok(ExitCode::Error);
+            if let Some(failure) = created.launch_failure() {
+                // As JSON, the result is the error too.
+                if !json {
+                    io.error(&failure);
+                }
+                return Ok(failure.exit_code);
             }
         }
         Command::AgentLaunch { worktree, launch } => {
@@ -1503,8 +1513,7 @@ pub fn run_with_all(
             if json {
                 io.json(&error.to_json());
             } else {
-                let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
-                let _ = writeln!(io.err, "Error: {safe}");
+                io.error(&error);
             }
             error.exit_code as i32
         }

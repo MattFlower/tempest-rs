@@ -153,7 +153,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "create_worktree",
-            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it. If the worktree is made but the agent cannot be started, the answer is an error with code agent_launch_failed that still has the worktree, and launchError saying why the agent is not running. Do not create it again; call launch_agent with worktree set to its path. With agentMayBeRunning=true the agent may have started after all: first call list_agents with all=true and look for one with that worktreePath.",
+            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it. If the worktree is made but the agent cannot be started, the answer is an error with code agent_launch_failed that still has the worktree, and launchError saying why the agent is not running. Do not create it again; call launch_agent with worktree set to its path. With agentMayBeRunning=true the agent may have started after all: do not launch another before you have called list_agents with all=true and looked for the agent ID that launchError names.",
             false,
             json!({
                 "name": text("Name for the new worktree (one plain directory name, without spaces). Required unless from_pr or from_issue is provided."),
@@ -199,7 +199,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "launch_agent",
-            "Launch a coding agent (claude, codex, pi, antigravity, or vibe) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent.",
+            "Launch a coding agent (claude, codex, pi, antigravity, or vibe) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent. An error with agentMayBeRunning=true means the agent may have started after all: do not launch another before you have called list_agents with all=true and looked for the agent ID that the error names.",
             false,
             json!({
                 "agent": agent_choice("Coding agent to launch."),
@@ -291,7 +291,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "fan_out_agents",
-            "Run one prompt across 2 to 5 coding agents side by side in sibling worktrees created from the exact same base commit. Respects the 2-5 contestant limit and the global concurrent-agent cap. Not supported on SSH hosts.",
+            "Run one prompt across 2 to 5 coding agents side by side in sibling worktrees created from the exact same base commit. Respects the 2-5 contestant limit and the global concurrent-agent cap. A contestant whose agent could not be started has launchError, which says so if that agent may be running all the same and names its ID. Not supported on SSH hosts.",
             false,
             json!({
                 "prompt": text("The identical prompt sent to every contestant."),

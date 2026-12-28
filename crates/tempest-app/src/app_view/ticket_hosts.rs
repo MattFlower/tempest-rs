@@ -25,7 +25,7 @@ use std::time::Instant;
 use futures::channel::mpsc::UnboundedSender;
 use parking_lot::Mutex;
 use tempest_control::host_images::HostImageFolder;
-use tempest_control::placement::{ReservationGuard, candidate_hosts, snapshot};
+use tempest_control::placement::{ReservationGuard, candidate_hosts, candidates_in, snapshot};
 use tempest_control::service::Control;
 use tempest_control::windows_agent;
 use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, Paths};
@@ -46,7 +46,8 @@ use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::windows::needs_git;
 use tempest_hc::{HcClient, HcError};
 
-/// Why a ticket waits when herdr-core did not list the hosts.
+/// Why a ticket waits when herdr-core did not list the hosts, or not so that
+/// this version can read it.
 const HOSTS_NOT_LISTED: &str = "herdr-core did not say which hosts are connected";
 
 /// Whether a ticket that asks for `systems` can be worked on on this Mac.
@@ -318,8 +319,8 @@ impl TicketHosts {
     /// The machine a name leads to now, if it leads to one; `Err` if
     /// herdr-core did not say.
     fn identity(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, HcError> {
-        let mut machines = client.machines()?.into_iter();
-        Ok(machines.find(|machine| machine.name == name).map(|m| (m.target, m.id)))
+        let listed = client.machine_list()?;
+        Ok(listed.named(name)?.map(|machine| (machine.target.clone(), machine.id.clone())))
     }
 
     /// Count worktrees with a launch on record as kept, each given with whether
@@ -556,9 +557,9 @@ impl TicketHosts {
         let mut able: BTreeMap<String, (Identity, HostOs)> = BTreeMap::new();
         // Any of these may be the one the ticket needs.
         let mut did_not_say = Vec::new();
-        let mut not_listed = None;
-        let candidates = candidate_hosts(client, &self.folders, &self.allowed, &fit)
-            .map_err(|_| HOSTS_NOT_LISTED)?;
+        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
+        let (candidates, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
+        let mut not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
         for machine in candidates {
             let now = match self.identity(client, &machine) {
                 Ok(Some(now)) => now,
@@ -1002,8 +1003,8 @@ impl TicketHosts {
             return Ok(Found::NotOurs(format!("{} is not on a host", shown_path(path))));
         };
         let (host_name, folder_name) = (one_line(machine), shown_path(folder));
-        let machines = self.core()?.0.machines().map_err(|error| error.to_string())?;
-        let Some(known) = machines.iter().find(|known| known.name == machine) else {
+        let listed = self.core()?.0.machine_list().map_err(|error| error.to_string())?;
+        let Some(known) = listed.named(machine).map_err(|error| error.to_string())? else {
             return Ok(Found::NotOurs(format!("there is no SSH host called {host_name} any more")));
         };
         if !known.is_connected() {

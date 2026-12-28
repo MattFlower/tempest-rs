@@ -1406,9 +1406,11 @@ impl HostFolders {
 
     /// Add a folder, named after its last part. Returns its worktree
     /// path; none if the machine's name or the path cannot be used. One
-    /// already there is not added twice.
+    /// already there is not added twice, nor is a main checkout that is there
+    /// by another path than this one, which is git's.
     pub fn add(&mut self, machine: &str, path: &str) -> Option<String> {
-        let trimmed = without_last_slash(path);
+        let trimmed = self.main_kept_for(machine, without_last_slash(path)).to_owned();
+        let trimmed = trimmed.as_str();
         let worktree = host_path(machine, trimmed)?;
         if !self.folders.iter().any(|folder| folder.worktree_path() == worktree) {
             let name = trimmed.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned();
@@ -1421,6 +1423,24 @@ impl HostFolders {
             });
         }
         Some(worktree)
+    }
+
+    /// The path that the folder at `path` on `machine` is kept by, if git last
+    /// gave `path` as that of a main checkout which is kept by another. `path`
+    /// itself if not, or if a folder is kept by it.
+    fn main_kept_for<'a>(&'a self, machine: &str, path: &'a str) -> &'a str {
+        let is_kept = |path: &str| {
+            self.folders.iter().any(|folder| folder.machine == machine && folder.path == path)
+        };
+        let is_moved_here = |repo: &&HostRepo| {
+            let main = host_path(machine, &repo.path).filter(|_| repo.machine == machine);
+            let moved = main.and_then(|main| self.moved_mains.get(&main));
+            moved.is_some_and(|moved| moved == path) && is_kept(&repo.path)
+        };
+        match self.repos.iter().find(is_moved_here) {
+            Some(repo) if !is_kept(path) => &repo.path,
+            _ => path,
+        }
     }
 
     /// Whether new worktrees may be sent to `machine` when this Mac is busy.
@@ -4089,6 +4109,9 @@ mod tests {
         assert_eq!(main_of(&kept), expected);
         assert_eq!(kept.find("ssh://box/srv/app").unwrap().branch.as_deref(), Some("main"));
         assert!(kept.find("ssh://box/data/app").is_none());
+        // Adding git's path goes to the folder that is there.
+        assert_eq!(kept.add("box", "/data/app/").as_deref(), Some("ssh://box/srv/app"));
+        assert_eq!(main_of(&kept), expected);
         // Nor when the listing does not say that git's path is the main one.
         let unsure = HostListing { moved: None, ..moved(4..5) };
         let synced = kept.sync_worktrees("box", "/srv/app", &unsure, &said_gone);
@@ -4119,6 +4142,7 @@ mod tests {
         // Git's own path is what it is kept by, for whoever has that one.
         let by_git = kept.kept_path_of("box", "/srv/app", &moved(3..4), "/data/app");
         assert_eq!(by_git, "/data/app");
+        assert_eq!(kept.add("box", "/data/app").as_deref(), Some("ssh://box/data/app"));
         // Not when git no longer says the link leads there.
         kept.sync_worktrees("box", "/srv/app", &listing(start, 4..5, &[("/srv/app", None)]), &[]);
         let legacy = kept.find("ssh://box/data/app").unwrap();

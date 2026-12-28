@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    HostFolder, HostListing, HostRepo, LinkedFolder, ListedHostWorktree, MovedMain, fits_host_path,
-    is_drive_path, is_full_path_there, join_remote_path, whole_drive,
+    HostFolder, HostFolders, HostListing, HostRepo, LinkedFolder, ListedHostWorktree, MovedMain,
+    fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
 use crate::redact::{
@@ -404,22 +404,44 @@ pub fn remote_fingerprint(url: &str) -> String {
 /// Ids saved before TEM-148 of remotes on IPv6 servers match nothing now. They
 /// are not to be accepted: one stood for the same path on many servers. Where the
 /// clone can be asked for its remote instead, see [`Self::may_be_of`].
+///
+/// Up to TEM-170 an id was the digest of the address in small letters. It still is
+/// on servers that ignore capitals. For others it is `exact:`, that digest, `:` and
+/// the digest with its capitals, so that one saved before is known for what it is:
+/// it stands for every way to write the path ([`Self::may_be`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteId(String);
 
 impl RemoteId {
     /// None for an address that names nothing another machine can reach.
     pub fn of(url: &str) -> Option<RemoteId> {
-        let name = normalize_remote_url(url)?.to_ascii_lowercase();
-        Some(RemoteId(hex::encode(Sha256::digest(name.as_bytes()))))
+        let name = normalize_remote_url(url)?;
+        let digest = |name: &str| hex::encode(Sha256::digest(name.as_bytes()));
+        let small = digest(&name.to_ascii_lowercase());
+        Some(RemoteId(match ignores_capitals(&name) {
+            true => small,
+            false => format!("exact:{small}:{}", digest(&name)),
+        }))
+    }
+
+    /// The id that was saved up to TEM-170 for what `self` stands for, if another.
+    fn before_capitals(&self) -> Option<&str> {
+        Some(self.0.strip_prefix("exact:")?.split_once(':')?.0)
+    }
+
+    /// Whether this id, on record, is `now`, or was saved before capitals counted
+    /// and can be: then only the clone's own remote tells.
+    pub fn may_be(&self, now: &RemoteId) -> bool {
+        self == now || now.before_capitals() == Some(&self.0)
     }
 
     /// Whether a clone with this on record is worth asking for its remote, to see
     /// if it is `url`. That is not yet to say it is: on an IPv6 server the id can
-    /// be from before TEM-148, and is not gone by.
+    /// be from before TEM-148, and is not gone by. On others it can be from before
+    /// TEM-170, and says nothing of capitals.
     pub fn may_be_of(&self, url: &str) -> bool {
         let is_on_ipv6 = || normalize_remote_url(url).is_some_and(|name| name.starts_with('['));
-        Self::of(url).as_ref() == Some(self) || is_on_ipv6()
+        Self::of(url).is_some_and(|id| self.may_be(&id)) || is_on_ipv6()
     }
 
     /// What is saved of the remote a clone on a machine has. One that names
@@ -492,12 +514,45 @@ fn split_scp_form(url: &str) -> Option<(&str, &str)> {
     Some((&url[..end], &url[end + 1..]))
 }
 
-/// Whether two remotes' addresses name the same repository.
+/// Servers known to take a repository's path in any capitals, by each name they
+/// are reached at. On any other, `team/App` and `team/app` can be two repositories.
+const IGNORE_CAPITALS: [&str; 8] = [
+    "github.com",
+    "ssh.github.com",
+    "gitlab.com",
+    "altssh.gitlab.com",
+    "bitbucket.org",
+    "altssh.bitbucket.org",
+    "codeberg.org",
+    // GitHub Enterprise Cloud: each company has a name of its own under it.
+    ".ghe.com",
+];
+
+/// Whether the server of a [`normalize_remote_url`] does. Its name can end in the
+/// dot that DNS has at the end of every name.
+fn ignores_capitals(name: &str) -> bool {
+    let host = name.split('/').next().unwrap_or_default();
+    let host = host.strip_suffix('.').unwrap_or(host);
+    IGNORE_CAPITALS.iter().any(|known| match known.starts_with('.') {
+        true => host.ends_with(known),
+        false => host == *known,
+    })
+}
+
+/// The one name of the repository at `url`: [`normalize_remote_url`], in small
+/// letters where its server does not tell capitals apart. Not to be shown, or
+/// cloned from.
+fn repository_name(url: &str) -> Option<String> {
+    let name = normalize_remote_url(url)?;
+    Some(if ignores_capitals(&name) { name.to_ascii_lowercase() } else { name })
+}
+
+/// Whether two remotes' addresses name the same repository. Paths that differ in
+/// capitals do only on a server known to ignore them: taking two repositories for
+/// one can put work in the wrong clone, while taking one for two only leaves a
+/// clone without its link.
 pub fn same_remote(a: &str, b: &str) -> bool {
-    match (normalize_remote_url(a), normalize_remote_url(b)) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-        _ => false,
-    }
+    repository_name(a).is_some_and(|a| repository_name(b) == Some(a))
 }
 
 /// What a folder on a machine turned out to be.
@@ -669,7 +724,15 @@ pub fn probe_same_clone(
     let probe = probe_main_checkout(runner, &clone.path)?;
     let now = probe.origin.as_deref();
     let is_ours = now.zip(ours).is_some_and(|(now, ours)| same_remote(now, ours));
-    if is_ours || clone.origin.is_none() || clone.origin == now.map(RemoteId::of_clone) {
+    let is_on_record = clone.origin.as_ref().zip(now).is_some_and(|(on_record, now)| {
+        let id = RemoteId::of_clone(now);
+        // Saved before capitals counted, it does not tell the repository's own
+        // remote from one that differs from it in these alone.
+        let is_mistakable =
+            || ours.and_then(RemoteId::of).is_some_and(|ours| on_record.may_be(&ours));
+        *on_record == id || (on_record.may_be(&id) && !is_mistakable())
+    });
+    if is_ours || clone.origin.is_none() || is_on_record {
         return Ok(probe);
     }
     // Its address is not said: it can have that machine's token in it.
@@ -1475,6 +1538,32 @@ pub fn worktree_dest(home: &str, repo_path: &str, name: &str) -> String {
     let slug = repo_slug(repo_path);
     let slug = if is_drive_path(repo_path) { slug.replace(':', "") } else { slug };
     join_remote_path(&join_remote_path(&join_remote_path(home, "tempest/worktrees"), &slug), name)
+}
+
+/// The clone kept on `machine` to use for the repository at `local_repo` here,
+/// whose remote is `origin`: the first of [`HostFolders::repos_for`]. One that is
+/// there only for an id from before capitals counted is asked for its remote, and
+/// passed over when that is another. `Err` when that could not be told.
+pub fn clone_to_use<'a>(
+    runner: &dyn HostRunner,
+    folders: &'a HostFolders,
+    machine: &str,
+    local_repo: &str,
+    origin: Option<&str>,
+) -> Result<Option<&'a HostRepo>, String> {
+    let id = origin.and_then(RemoteId::of);
+    for clone in folders.repos_for(machine, local_repo, origin) {
+        let is_certain = clone.local_repo.as_deref() == Some(local_repo) || clone.origin == id;
+        // What to do about one that is gone is for the caller to say.
+        if is_certain || is_free(runner, &clone.path)? {
+            return Ok(Some(clone));
+        }
+        let now = remote_of_clone(runner, &clone.path)?;
+        if now.as_deref().zip(origin).is_some_and(|(now, ours)| same_remote(now, ours)) {
+            return Ok(Some(clone));
+        }
+    }
+    Ok(None)
 }
 
 /// Where Tempest clones a repository it was not shown a checkout of.
@@ -2739,6 +2828,94 @@ mod tests {
         assert!(!same_remote("/srv/git/app.git", "/srv/git/app.git"));
         assert_eq!(clone_name("git@github.com:owner/my.app.git").as_deref(), Some("my.app"));
         assert_eq!(clone_name("/srv/app"), None);
+    }
+
+    #[test]
+    fn capitals_in_a_path_count_unless_the_server_is_known_to_ignore_them() {
+        for host in [
+            "github.com",
+            "ssh.github.com",
+            "GitLab.com",
+            "bitbucket.org",
+            "acme.ghe.com",
+            "github.com.",
+        ] {
+            let (a, b) = (format!("git@{host}:team/App.git"), format!("https://{host}/Team/app"));
+            assert!(same_remote(&a, &b), "{host}");
+            assert_eq!(RemoteId::of(&a), RemoteId::of(&b), "{host}");
+        }
+        // Names that only look like those are other servers.
+        for host in ["forge.test", "github.com.forge.test", "notgithub.com", "ghe.com", "[::1]"] {
+            let (a, b) = (format!("ssh://git@{host}/team/App"), format!("https://{host}/team/app"));
+            assert!(!same_remote(&a, &b), "{host}");
+            assert_ne!(RemoteId::of(&a), RemoteId::of(&b), "{host}");
+            assert!(same_remote(&a, &format!("https://{host}:8443/team/App.git")), "{host}");
+        }
+        // The server's own name is the same in any capitals everywhere.
+        assert!(same_remote("git@Forge.test:team/App", "git@forge.TEST:team/App"));
+    }
+
+    #[test]
+    fn a_remote_s_id_from_before_capitals_counted_is_worth_asking_about() {
+        // What was saved of `team/App`, in small letters then.
+        let old = RemoteId(hex::encode(Sha256::digest(b"forge.test/team/app")));
+        assert!(old.may_be_of("git@forge.test:team/App"));
+        assert!(!old.may_be_of("git@forge.test:team/Other"));
+        // One with capitals was saved since they count.
+        let new = RemoteId::of("git@forge.test:team/App").expect("a remote");
+        assert!(!new.may_be_of("git@forge.test:team/app"));
+        assert!(!new.may_be_of("/srv/git/team/App"));
+        let small = RemoteId::of("git@forge.test:team/app").expect("a remote");
+        assert!(old.may_be(&small) && old.may_be(&new));
+        assert!(!small.may_be(&new) && !small.may_be(&old));
+        // Where they do not count, ids are what they were.
+        let github = RemoteId(hex::encode(Sha256::digest(b"github.com/team/app")));
+        assert_eq!(RemoteId::of("git@github.com:Team/App"), Some(github));
+    }
+
+    #[test]
+    fn a_clone_saved_before_capitals_counted_is_used_only_for_its_own_repository() {
+        let (_dir, runner, _) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let clone = format!("{home}/clone");
+        sh(&runner, &home, "git init -q clone && git -C clone remote add origin x");
+        let now_at = |url: &str| {
+            sh(&runner, &clone, &format!("git remote set-url origin {url}"));
+        };
+        let (big, small) = ("git@forge.test:team/App.git", "git@forge.test:team/app.git");
+        let old = RemoteId(hex::encode(Sha256::digest(b"forge.test/team/app")));
+        let kept = HostRepo {
+            machine: "box".into(),
+            path: clone.clone(),
+            name: "clone".into(),
+            local_repo: None,
+            origin: Some(old),
+            managed: true,
+        };
+        let mut folders = HostFolders::default();
+        folders.add_repo(kept.clone());
+        let used = |folders: &HostFolders, origin: &str| {
+            clone_to_use(&runner, folders, "box", "/here", Some(origin)).unwrap().is_some()
+        };
+        now_at(big);
+        assert!(used(&folders, big) && !used(&folders, small));
+        // Nor is it when Tempest chooses it, linked or not.
+        assert!(probe_same_clone(&runner, &kept, Some(big)).is_ok());
+        assert!(probe_same_clone(&runner, &kept, Some(small)).is_err());
+        // Another remote here says nothing against one that did not change.
+        assert!(probe_same_clone(&runner, &kept, Some("git@forge.test:me/fork")).is_ok());
+        now_at(small);
+        assert!(probe_same_clone(&runner, &kept, Some(big)).is_err());
+        // It is still the one Tempest made, and known exactly once it is seen.
+        now_at(big);
+        folders.add_repo(HostRepo { origin: RemoteId::of(big), managed: false, ..kept.clone() });
+        let there = folders.repo_at("box", &clone).unwrap();
+        assert!(there.managed && there.origin == RemoteId::of(big));
+        assert!(used(&folders, big) && !used(&folders, small));
+        // One that is gone is left to the caller.
+        let mut gone = HostFolders::default();
+        gone.add_repo(HostRepo { path: format!("{home}/gone"), ..kept });
+        assert!(used(&gone, big));
     }
 
     #[test]
@@ -4131,7 +4308,7 @@ mod tests {
         let of = |url: &str| RemoteId::of(url).expect("a remote");
         let app = of("git@forge.test:team/app.git");
         for url in [
-            "https://build:s3cret@forge.test/Team/App",
+            "https://build:s3cret@forge.test/team/app",
             "ssh://git@FORGE.test:2222/team/app.git/",
             "https://forge.test/team/app",
         ] {

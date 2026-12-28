@@ -1917,9 +1917,27 @@ impl Control {
             _ => self.manager().origin_url(&repo.path),
         };
         let kept = |machine: &str| host_folders.repo_for(machine, &repo.path, origin.as_deref());
+        let mut named = None;
         if let Want::Host(machine) = want {
             self.check_host_reachable(machine)?;
-            if kept(machine).is_none() {
+            let runner =
+                crate::placement::HcRunner { client: self.hc.clone(), machine: machine.clone() };
+            // One that is chosen is looked at before it is used (`probe_same_clone`).
+            named = tempest_core::host_worktrees::clone_to_use(
+                &runner,
+                &host_folders,
+                machine,
+                &repo.path,
+                origin.as_deref(),
+            )
+            .map_err(|error| {
+                ControlError::new(
+                    503,
+                    "host_unreachable",
+                    format!("{machine} could not be asked about its clone: {error}"),
+                )
+            })?;
+            if named.is_none() {
                 return Err(ControlError::new(
                     400,
                     "host_repo_missing",
@@ -1939,7 +1957,7 @@ impl Control {
             want,
             &|machine| kept(machine).is_some(),
         );
-        let host_repo = placed.placement.machine().and_then(kept).cloned();
+        let host_repo = named.or_else(|| placed.placement.machine().and_then(kept)).cloned();
         Ok((placed, host_repo))
     }
 

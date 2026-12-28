@@ -236,6 +236,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   it) gets `local_repo`, and is drawn under that repository in the sidebar
   (`is_linked_host_repo`, `render_host_folder(.., tagged)`), not under
   Hosts. A path on the machine itself is not a remote two machines share.
+  Capitals in the path count (`team/App` is not `team/app`), except on servers
+  known to ignore them (`IGNORE_CAPITALS`: github.com, gitlab.com and such):
+  one repository taken for two is only not linked, two taken for one put work
+  in the wrong clone. An id in `hosts.json` from before that does not say which
+  capitals the path had. `RemoteId::may_be` tells it from a newer one, and the
+  clone is asked for its remote before it is linked or used (`clone_to_use`,
+  `probe_same_clone`).
+  A link made before that stays until the clone is taken out of the sidebar.
   Removing the local repository clears the link.
 - **Making one.** `start_worktree`: if no checkout is known, clone the
   local repository's remote to `~/tempest/repos/<name>` with the host's

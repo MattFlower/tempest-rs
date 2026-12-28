@@ -16,6 +16,7 @@ pub use git::GitProvider;
 pub(crate) use git::{has_own_commits, log_of_reflog};
 pub use jj::{JjProvider, parse_workspace_name};
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -503,7 +504,8 @@ impl Tool {
         env: &[(&str, &str)],
         input: Option<&[u8]>,
     ) -> Result<Output, VcsError> {
-        let (code, stdout, stderr) = self.run_with_env_raw(args, cwd, env, input)?;
+        let env: Vec<_> = env.iter().map(|(name, value)| (*name, OsStr::new(*value))).collect();
+        let (code, stdout, stderr) = self.run_with_env_raw(args, cwd, &env, input)?;
         Ok(Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
     }
 
@@ -511,7 +513,7 @@ impl Tool {
         &self,
         args: &[&str],
         cwd: &Path,
-        env: &[(&str, &str)],
+        env: &[(&str, &OsStr)],
         input: Option<&[u8]>,
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
         use std::io::Write;
@@ -1095,6 +1097,29 @@ pub(crate) mod test_support {
 
     pub fn tool(binary: &str) -> Tool {
         Tool::new(binary, None, resolver())
+    }
+
+    /// As [`resolver`], but finds first a git, made in `dir`, that refuses
+    /// `check-attr --source` as one before 2.40 does.
+    pub fn old_git_resolver(dir: &Path) -> PathResolver {
+        use std::os::unix::fs::PermissionsExt;
+        const GIT: &str = r#"#!/bin/sh
+PATH=${PATH#*:}
+before=
+for arg; do
+  case "$before $arg" in
+  'check-attr --source') echo "error: unknown option \`source'" >&2; exit 129 ;;
+  esac
+  before=$arg
+done
+exec git "$@"
+"#;
+        let bin = dir.join("old-git");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("git"), GIT).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        PathResolver::with_search_path(format!("{}:{path}", bin.display()))
     }
 
     pub fn has(binary: &str) -> bool {

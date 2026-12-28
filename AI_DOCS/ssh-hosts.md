@@ -258,7 +258,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   repository, and adopts the agent's terminal when it appears
   (`adopt_created`). `Control::launch` sends an `ssh://` worktree to
   `launch_on_machine`, which prepares the command as the app does and
-  runs it with `RunParams::on`.
+  runs it with `RunParams::on`. A launch that fails once the worktree is
+  made (here or on a host) is no error of `create_worktree`'s: the result
+  has the worktree and `launch_error`. `CreateWorktreeResult::to_json`
+  makes that read as an error (`agent_launch_failed`) with the worktree
+  beside it, for `--json` (exit code 1) and the MCP tool (`isError`).
+  `agent_may_be_running` is set when herdr-core gave no answer to the
+  launch: the caller is then told to look before starting another.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
   qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,

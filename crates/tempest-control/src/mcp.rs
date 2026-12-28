@@ -153,7 +153,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "create_worktree",
-            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it.",
+            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it. If the worktree is made but the agent cannot be started, the answer is an error with code agent_launch_failed that still has the worktree, and launchError saying why the agent is not running. Do not create it again; call launch_agent with worktree set to its path. With agentMayBeRunning=true the agent may have started after all: first call list_agents with all=true and look for one with that worktreePath.",
             false,
             json!({
                 "name": text("Name for the new worktree (one plain directory name, without spaces). Required unless from_pr or from_issue is provided."),
@@ -728,12 +728,14 @@ enum McpContent {
     },
     /// A block that is MCP content already.
     Raw(Value),
+    /// The text of an answer that is an error, though something was done.
+    Failed(String),
 }
 
 impl McpContent {
     fn into_json(self) -> Value {
         match self {
-            Self::Text(text) => json!({ "type": "text", "text": text }),
+            Self::Text(text) | Self::Failed(text) => json!({ "type": "text", "text": text }),
             Self::Raw(block) => block,
             Self::Image { data, mime_type } => {
                 json!({ "type": "image", "data": data, "mimeType": mime_type })
@@ -742,8 +744,12 @@ impl McpContent {
     }
 }
 
+fn pretty(value: Value) -> String {
+    serde_json::to_string_pretty(&old_names::add(value)).unwrap_or_default()
+}
+
 fn json_text(value: Value) -> Vec<McpContent> {
-    vec![McpContent::Text(serde_json::to_string_pretty(&old_names::add(value)).unwrap_or_default())]
+    vec![McpContent::Text(pretty(value))]
 }
 
 fn parse_rect_arg(args: &Args<'_>) -> Result<Option<CaptureRect>, ControlError> {
@@ -926,7 +932,11 @@ fn call_tool(
             };
             let mut control = connect()?;
             control.serving_agent = true;
-            done(serde_json::to_value(control.create_worktree(params)?).unwrap_or_default())
+            let created = control.create_worktree(params)?;
+            if created.launch_error.is_some() {
+                return Ok(vec![McpContent::Failed(pretty(created.to_json()))]);
+            }
+            done(created.to_json())
         }
         "set_worktree_title" => {
             let Some(title) = args.text("title")? else {
@@ -1372,21 +1382,14 @@ impl Server<'_> {
                     None => call_tool(name, args, self.connect, &browser, self.pages, on_host),
                 };
                 let (content, failed) = match called {
-                    Ok(blocks) => (blocks.into_iter().map(McpContent::into_json).collect(), false),
+                    Ok(blocks) => {
+                        let failed =
+                            blocks.iter().any(|block| matches!(block, McpContent::Failed(_)));
+                        (blocks.into_iter().map(McpContent::into_json).collect(), failed)
+                    }
                     Err(error) => {
-                        let body = json!({
-                            "ok": false,
-                            "code": error.code,
-                            "error": error.message,
-                            "exitCode": error.exit_code,
-                        });
-                        (
-                            vec![json!({
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&body).unwrap_or_default(),
-                            })],
-                            true,
-                        )
+                        let text = pretty(Value::Object(error.to_json()));
+                        (vec![McpContent::Failed(text).into_json()], true)
                     }
                 };
                 let mut result = json!({ "content": content });

@@ -301,6 +301,49 @@ fn a_worktree_its_host_cannot_list_is_made_with_a_warning() {
     assert!(shown.contains(&format!("  warning: {}", told[0])), "{shown}");
 }
 
+/// The host is lost once the worktree is there, before the agent is started:
+/// the worktree is told of, with what went wrong beside it.
+#[test]
+fn a_worktree_whose_host_is_lost_before_its_agent_starts_is_told_of() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // The prepare script is the last thing run there before the agent. This one
+    // takes the link away, so that nothing reconnects, and stops the far core.
+    let far_state = scratch.far_home.parent().unwrap();
+    let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let session = format!("tpf-{}", std::process::id());
+    let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
+    let cut = format!(
+        "mv {} {}; XDG_STATE_HOME={} HC_SOCKET={} HC_SESSION={session} {} server stop",
+        quoted(&far_state.join("link.sh")),
+        quoted(&far_state.join("link.off")),
+        quoted(far_state),
+        quoted(&tempest_hc::scratch_socket(far_state, &session)),
+        quoted(&hc),
+    );
+    let settings = tempest_core::config::RepoSettings { prepare_script: cut, ..Default::default() };
+    scratch.control().manager().save_repo_settings(&scratch.repo(), &settings).unwrap();
+
+    let params = CreateWorktreeParams {
+        name: "one".to_owned(),
+        place: Some("box".to_owned()),
+        agent: Some(AgentKind::Claude),
+        prompt: Some("go".to_owned()),
+        ..Default::default()
+    };
+    let made = scratch.control().create_worktree(params).unwrap();
+    let folder = scratch.far_home.join("tempest/worktrees/repos-app/one");
+    assert!(folder.join("notes.txt").exists());
+    assert_eq!(made.worktree.path, format!("ssh://box{}", folder.display()));
+    assert_eq!(made.machine.as_deref(), Some("box"));
+    assert!(made.agent.is_none());
+    let reason = made.launch_error.as_deref().expect("why there is no agent");
+    assert!(reason.contains("box"), "{reason}");
+    assert!(!folder.join(".claude-args").exists());
+}
+
 #[test]
 fn an_image_larger_than_one_message_is_saved_whole_on_a_host() {
     let Some(scratch) = Scratch::start() else {

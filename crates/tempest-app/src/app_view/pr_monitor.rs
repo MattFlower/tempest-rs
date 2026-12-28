@@ -61,6 +61,20 @@ impl AppCore {
     /// Lazily binds `pr-channel.sock` on a background thread and polls GitHub
     /// immediately and every 60 s thereafter.
     pub(super) fn start_pr_monitor(&mut self, config: PrMonitorConfig, cx: &mut Context<Self>) {
+        if let Some(socket) = self.pr_monitor.socket.clone() {
+            let worktree = config.worktree_path.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    socket.clear_workspace(&worktree);
+                })
+                .detach();
+        }
+        self.run_pr_monitor(config, cx);
+    }
+
+    /// [`Self::start_pr_monitor`], leaving what waits in the socket for the
+    /// worktree's agent.
+    fn run_pr_monitor(&mut self, config: PrMonitorConfig, cx: &mut Context<Self>) {
         let worktree = config.worktree_path.clone();
         self.pr_monitor.poll_tasks.remove(&worktree);
         self.pr_monitor.polling.remove(&worktree);
@@ -68,13 +82,7 @@ impl AppCore {
         let generation = self.pr_monitor.bump_gen(&worktree);
         self.pr_monitor.store.start_monitor(config);
 
-        if let Some(socket) = self.pr_monitor.socket.clone() {
-            let wt_clear = worktree.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    socket.clear_workspace(&wt_clear);
-                })
-                .detach();
+        if self.pr_monitor.socket.is_some() {
             self.pr_monitor.busy.remove(&worktree);
             self.spawn_pr_monitor_poll_loop(worktree, generation, cx);
             cx.notify();
@@ -172,25 +180,35 @@ impl AppCore {
         .detach();
     }
 
-    /// Go on with a monitor that [`Self::stop_pr_monitor`] ended, with what it
+    /// Go on with a monitor that [`Self::pause_pr_monitor`] ended, with what it
     /// had seen and its drafts.
     pub(super) fn resume_pr_monitor(&mut self, paused: PausedMonitor, cx: &mut Context<Self>) {
-        self.start_pr_monitor(paused.config().clone(), cx);
+        self.run_pr_monitor(paused.config().clone(), cx);
         self.pr_monitor.store.resume_monitor(paused);
+    }
+
+    /// Stop monitoring `worktree_path`, which may yet be kept. Comments that its
+    /// agent has not had count as seen, so they go on waiting in the socket
+    /// until [`Self::stop_pr_monitor`].
+    pub(super) fn pause_pr_monitor(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
+        self.pr_monitor.bump_gen(worktree_path);
+        self.pr_monitor.poll_tasks.remove(worktree_path);
+        self.pr_monitor.polling.remove(worktree_path);
+        self.pr_monitor.busy.remove(worktree_path);
+        self.pr_monitor.errors.remove(worktree_path);
+        if self.pr_monitor.store.stop_monitor(worktree_path) {
+            cx.notify();
+        }
     }
 
     /// Stop monitoring `worktree_path`, clear its drafts, and stop
     /// `pr-channel.sock` if no monitored worktrees remain. Never acquires locks
     /// or performs blocking I/O on the main thread.
     pub(super) fn stop_pr_monitor(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
-        self.pr_monitor.bump_gen(worktree_path);
-        self.pr_monitor.poll_tasks.remove(worktree_path);
-        self.pr_monitor.polling.remove(worktree_path);
-        self.pr_monitor.busy.remove(worktree_path);
-        self.pr_monitor.errors.remove(worktree_path);
-        let removed = self.pr_monitor.store.stop_monitor(worktree_path);
+        self.pause_pr_monitor(worktree_path, cx);
 
-        if self.pr_monitor.store.is_empty() {
+        let paused = self.set_aside.values().any(|aside| aside.pr_monitor.is_some());
+        if self.pr_monitor.store.is_empty() && !paused {
             if let Some(socket) = self.pr_monitor.socket.take() {
                 socket.stop();
                 self.pr_monitor.stopping_socket = Some(socket);
@@ -203,9 +221,6 @@ impl AppCore {
                     socket.clear_workspace(&wt);
                 })
                 .detach();
-        }
-        if removed {
-            cx.notify();
         }
     }
 
@@ -603,29 +618,33 @@ esac
 
         // Connect an SSE client AFTER the initial poll -> queued comments are replayed immediately!
         let encoded = percent_encode_segment(&worktree);
-        let mut sse = UnixStream::connect(&sock_path).unwrap();
-        sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        write!(
-            sse,
-            "GET /workspace/{encoded}/events HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n"
-        )
-        .unwrap();
-        sse.flush().unwrap();
-        let mut reader = BufReader::new(sse);
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if line == "\r\n" {
-                break;
+        let connect = || {
+            let mut sse = UnixStream::connect(&sock_path).unwrap();
+            sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                sse,
+                "GET /workspace/{encoded}/events HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .unwrap();
+            sse.flush().unwrap();
+            let mut reader = BufReader::new(sse);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
             }
-        }
-        // Read the first replayed SSE comment.
-        let mut ev = String::new();
-        let mut data = String::new();
-        let mut blank = String::new();
-        reader.read_line(&mut ev).unwrap();
-        reader.read_line(&mut data).unwrap();
-        reader.read_line(&mut blank).unwrap();
+            // Read the first replayed SSE comment.
+            let mut ev = String::new();
+            let mut data = String::new();
+            let mut blank = String::new();
+            reader.read_line(&mut ev).unwrap();
+            reader.read_line(&mut data).unwrap();
+            reader.read_line(&mut blank).unwrap();
+            (reader, ev, data)
+        };
+        let (reader, ev, data) = connect();
         assert_eq!(ev, "event: new_comment\n");
         assert!(data.contains("PRRC_501"), "expected replayed comment: {data}");
 
@@ -722,7 +741,13 @@ esac
         assert_eq!(core.read_with(cx, |c, _| c.pr_monitor.store.get_drafts(&worktree).len()), 1);
 
         // Archiving the worktree stops the monitor. If it is kept after all, the
-        // monitor goes on, and the draft that was not sent is still there.
+        // monitor goes on, and the draft that was not sent is still there. So is
+        // a comment that came while no agent was connected.
+        drop(reader);
+        core.read_with(cx, |c, _| {
+            let socket = c.pr_monitor.socket.as_ref().unwrap();
+            socket.send_event(&worktree, "new_comment", "PRRC_503");
+        });
         core.update(cx, |c, cx| c.set_worktree_aside(&worktree, cx));
         cx.run_until_parked();
         core.read_with(cx, |c, _| {
@@ -739,6 +764,8 @@ esac
             let drafts = c.pr_monitor.store.get_drafts(&worktree);
             assert_eq!(drafts.iter().map(|draft| &draft.id).collect::<Vec<_>>(), [&d1_id]);
         });
+        let (_reader, _, data) = connect();
+        assert!(data.contains("PRRC_503"), "expected the comment that waited: {data}");
 
         // Forgetting the worktree stops the monitor and closes the socket cleanly.
         core.update(cx, |c, cx| c.forget_worktree(&worktree, cx));

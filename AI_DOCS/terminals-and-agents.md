@@ -239,8 +239,8 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   it, as after a restart of the app. While a dialog asks, they wait for the answer.
   So they do when the dialog's window is closed. What could not be made again, or not
   after the app was quit while the dialog asked, is not dropped until the worktree is
-  gone (`forget_for_good`): the sign-ins of its agents' browser, and where it was
-  moved to.
+  gone (`forget_for_good`): the sign-ins of its agents' browser, where it was moved
+  to, and pull request comments that wait for an agent to connect.
   Its pull request monitor is resumed with the drafts that were not sent.
 - With a dialog open, the changes are looked for once more before the tabs are ended:
   the user may have had it open for long.

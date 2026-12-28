@@ -382,8 +382,8 @@ impl PendingLinearLaunch {
         self.images_warning = saved.warning(self.tracker.name(), &issue.label());
         if result.is_ok() {
             self.images_of = None;
-            self.record(paths);
         }
+        self.record(paths);
     }
 
     /// Get the images that the run which made the worktree did not get to
@@ -2595,7 +2595,12 @@ mod tests {
         assert!(
             launch.images_warning.as_ref().is_some_and(|told| told.contains("the host is away"))
         );
-        assert_eq!(on_record().images_of, Some(issue.to_linked()));
+        let waits = on_record();
+        assert_eq!(waits.images_of, Some(issue.to_linked()));
+        assert_eq!(
+            (waits.prompt, waits.images_warning),
+            (launch.prompt.clone(), launch.images_warning.clone())
+        );
 
         // What the next run finds if this one ends while saving them.
         launch.record_with_images(&paths, &issue, images(), &settings, |images| {

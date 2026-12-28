@@ -129,7 +129,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   host does not tell about in time, as on a network disk that hangs, is in
   `HostListing::unsure` and not in `worktrees`: it is not taken for this
   repository's (added, taken over, deleted, moved to), nor for gone. Do not add
-  it back to `worktrees`, except one Tempest just made (`is_known`).
+  it back to `worktrees`, except one Tempest just made or found to be this
+  repository's (`is_known`). Before something is done with one, `ask_whose` asks
+  about it alone, and `worktree_at` tells `Unsure` from `Nothing`: do not take an
+  answer that did not come for a worktree that is gone.
 - **A listing does not take over a worktree that is kept for another
   repository**: `sync_worktrees` returns it as `contested`, and the host is asked
   whose it is, as for one in doubt. Only then does it change hands and lose its

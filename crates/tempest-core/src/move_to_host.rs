@@ -1147,17 +1147,23 @@ pub fn find_shared_remote(
     None
 }
 
-/// The worktree of a listing that has `branch` out. `Err` when git lists one, but the
-/// host did not say in time whether it is another repository's by now.
+/// The worktree of a listing of `host_repo` that has `branch` out. `Err` when git
+/// lists one, but the host does not say whether it is another repository's by now.
 fn worktree_on_branch<'a>(
-    listed: &'a HostListing,
+    runner: &dyn HostRunner,
+    host_repo: &str,
+    listed: &'a mut HostListing,
     branch: &str,
 ) -> Result<Option<&'a ListedHostWorktree>, String> {
     let on_branch = |w: &&ListedHostWorktree| w.branch.as_deref() == Some(branch);
-    match (listed.worktrees.iter().find(on_branch), listed.unsure.iter().find(on_branch)) {
-        (None, Some(unsure)) => Err(host_worktrees::not_told(&unsure.path)),
-        (found, _) => Ok(found),
+    if listed.worktrees.iter().find(on_branch).is_none() {
+        let unsure = listed.unsure.iter().filter(on_branch);
+        let unsure: Vec<String> = unsure.map(|w| w.path.clone()).collect();
+        for path in unsure {
+            host_worktrees::ask_whose(runner, host_repo, listed, &path)?;
+        }
     }
+    Ok(listed.worktrees.iter().find(on_branch))
 }
 
 /// Sanitize a worktree name for creation on the host, picking a free `-2`, `-3` suffix if
@@ -1243,9 +1249,9 @@ pub fn inspect_host(
     };
 
     let home = canonical_host_home(runner)?;
-    let listed = host_worktrees::list_worktrees(runner, host_repo)?;
+    let mut listed = host_worktrees::list_worktrees(runner, host_repo)?;
     let existing_worktree = if let Some(branch) = local.branch.as_deref() {
-        if let Some(found) = worktree_on_branch(&listed, branch)? {
+        if let Some(found) = worktree_on_branch(runner, host_repo, &mut listed, branch)? {
             let head_commit = host_rev_parse_commit(runner, &found.path, "HEAD^{commit}")?;
             let uncommitted_count = host_worktrees::uncommitted_count(runner, &found.path)?;
             Some(ExistingHostWorktree {
@@ -2040,11 +2046,12 @@ pub fn setup_host_worktree(
     }
 
     // 3. Check if a worktree on the host already has this branch checked out (resuming a retry).
-    let listed_before = host_worktrees::list_worktrees(runner, host_repo)
+    let mut listed_before = host_worktrees::list_worktrees(runner, host_repo)
         .map_err(|e| make_err(format!("Could not list worktrees on host: {e}"), None, false))?;
 
     let (host_worktree_path, created_new, warnings) = if let Some(existing) =
-        worktree_on_branch(&listed_before, &push.branch).map_err(|e| make_err(e, None, false))?
+        worktree_on_branch(runner, host_repo, &mut listed_before, &push.branch)
+            .map_err(|e| make_err(e, None, false))?
     {
         let dirty = host_worktrees::uncommitted_count(runner, &existing.path).map_err(|e| {
             make_err(format!("Could not check existing host worktree: {e}"), None, false)
@@ -2340,7 +2347,9 @@ pub fn verify_host_worktree_for_fallback(
     let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
         format!("Could not verify host worktrees for {host_repo} before hand-off fallback: {e}")
     })?;
-    if !listed.worktrees.iter().any(|w| w.path == host_worktree_path) {
+    // Whose it is by now is looked at below, whether or not the host told in time.
+    let mut registered = listed.worktrees.iter().chain(&listed.unsure);
+    if !registered.any(|w| w.path == host_worktree_path) {
         return Err(format!(
             "Host worktree {host_worktree_path} is no longer a registered checkout of {host_repo}; refusing to start hand-off fallback."
         ));
@@ -2413,7 +2422,8 @@ pub fn abandon_host_worktree(
     runner: &dyn HostRunner,
     created: &CreatedHostWorktree,
 ) -> Result<(), String> {
-    let listed = host_worktrees::list_worktrees(runner, &created.host_repo)?;
+    let mut listed = host_worktrees::list_worktrees(runner, &created.host_repo)?;
+    host_worktrees::ask_whose(runner, &created.host_repo, &mut listed, &created.path)?;
     let Some(entry) = listed.worktrees.iter().find(|w| w.path == created.path) else {
         return Err(format!(
             "{} is no longer a registered worktree of {}; refusing to delete it.",
@@ -4017,6 +4027,17 @@ mod tests {
         );
         let (_, host, _) = inspect_shared(&fx, "feat-taken");
         assert_eq!((host.worktree_name.as_str(), host.existing_worktree), ("feat-taken-2", None));
+
+        // Names on the host that are not text do not matter to it.
+        run_sh(
+            &fx.host_repo,
+            "git pack-refs --all && f=.git/packed-refs && sed 1d $f > $f.new \
+             && printf '%s refs/heads/caf\\351\\n' $(git rev-parse HEAD) >> $f.new && mv $f.new $f",
+            None,
+        );
+        let host_repo = fx.host_repo.to_str().unwrap();
+        assert!(host_worktrees::taken_names(&fx.runner, host_repo).is_err());
+        assert_eq!(inspect_shared(&fx, "feat-taken").1.worktree_name, "feat-taken-2");
     }
 
     fn inspect_shared(

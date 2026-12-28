@@ -23,7 +23,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
 use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, RepoSettings};
 use tempest_core::host_worktrees::{
-    self, Cloned, HostRunner, RemoteId, RepoProbe, RunOutput, StartHostWorktree,
+    self, Cloned, FoundAt, HostRunner, RemoteId, RepoProbe, RunOutput, StartHostWorktree,
     StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
@@ -1713,15 +1713,33 @@ impl AppView {
             let (main, kept) = (repo.clone(), folder.path.clone());
             // What is deleted is what the user is asked about, wherever a link in
             // its path leads by then.
-            let (found, dirty) = cx
+            let asked = cx
                 .background_executor()
                 .spawn(async move {
-                    let found = host_worktrees::worktree_at(&runner, &main, &kept).ok().flatten();
+                    let found = match host_worktrees::worktree_at(&runner, &main, &kept) {
+                        Ok(FoundAt::Worktree(found)) => Some(found),
+                        // Nothing is closed for what would not be deleted.
+                        Ok(FoundAt::Unsure) => return Err(host_worktrees::not_told(&kept)),
+                        Ok(FoundAt::Nothing) | Err(_) => None,
+                    };
                     let there = found.as_ref().map_or(kept.as_str(), |found| &found.path);
                     let dirty = host_worktrees::uncommitted_count(&runner, there);
-                    (found.filter(|found| found.path != kept), dirty)
+                    Ok((found.filter(|found| found.path != kept), dirty))
                 })
                 .await;
+            let (found, dirty) = match asked {
+                Ok(asked) => asked,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice.set(format!(
+                            "The worktree could not be deleted on {machine}:\n{error}. Try again \
+                             in a moment."
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
             let by_git = found.as_ref().map_or(&folder.path, |found| &found.path).clone();
             let branch = match found {
                 Some(found) => found.branch,
@@ -1842,7 +1860,11 @@ impl AppView {
                         said.push(format!(
                             "The worktree could not be deleted on {machine}:\n{error}"
                         ));
-                        if by_git != folder.path {
+                        // Nor does the next listing add one it cannot tell about.
+                        let is_unsure = listed.as_ref().is_ok_and(|listed| {
+                            listed.unsure.iter().any(|worktree| worktree.path == by_git)
+                        });
+                        if by_git != folder.path || is_unsure {
                             this.core.update(cx, |core, _| {
                                 core.host_folders.put_back(folder.clone(), &by_git)
                             });

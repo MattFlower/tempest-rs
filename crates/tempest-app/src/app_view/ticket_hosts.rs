@@ -932,7 +932,11 @@ impl TicketHosts {
             Found::NotOurs(why) => return Ok(Found::NotOurs(why)),
         };
         let runner = self.runner(&repo.machine)?;
-        let listed = host_worktrees::list_worktrees(runner.as_ref(), &repo.path)?;
+        let mut listed = host_worktrees::list_worktrees(runner.as_ref(), &repo.path)?;
+        // It was found to be this clone's just now.
+        if let Some((_, folder)) = hosts::parse_host_path(path) {
+            listed.is_known(folder);
+        }
         // Asked of the clone itself, as when it was made: `remote` is what the
         // worktree has, which can be one of its own. Asked of every clone, as
         // one that was on record as Tempest's may be another by now.

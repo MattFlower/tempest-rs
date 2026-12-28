@@ -23,6 +23,7 @@ use tempest_core::fan_out::{
     FanOutStore, MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, plan_keep_cleanup, plan_run,
     reserve_agent_slots,
 };
+use tempest_core::host_worktrees::{self, FoundAt};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
@@ -1792,34 +1793,41 @@ impl AppView {
                     // cannot drive destructive Keep cleanup).
                     // A contestant on a host is the one made for the run when
                     // its host's git lists it at its path, on its branch.
-                    let found_on_host = |snap: &SiblingSnapshot| -> Option<String> {
+                    // `Err` when the host could not tell.
+                    let found_on_host = |snap: &SiblingSnapshot| -> Result<Option<String>, String> {
                         let (Some((machine, repo, branch)), Some(client), Some((_, there))) = (
                             &snap.on_host,
                             &client,
                             tempest_core::hosts::parse_host_path(&snap.path),
                         ) else {
-                            return None;
+                            return Ok(None);
                         };
                         if repo.is_empty() {
-                            return None;
+                            return Ok(None);
                         }
                         let runner = tempest_control::placement::HcRunner {
                             client: client.clone(),
                             machine: machine.clone(),
                         };
                         // By git's path, which is the one to delete.
-                        tempest_core::host_worktrees::worktree_at(&runner, repo, there)
-                            .ok()
-                            .flatten()
-                            .filter(|found| found.branch.as_deref() == Some(branch))
-                            .map(|found| found.path)
+                        match host_worktrees::worktree_at(&runner, repo, there)? {
+                            FoundAt::Worktree(found) => {
+                                let is_it = found.branch.as_deref() == Some(branch.as_str());
+                                Ok(is_it.then_some(found.path))
+                            }
+                            FoundAt::Nothing => Ok(None),
+                            FoundAt::Unsure => Err(host_worktrees::not_told(there)),
+                        }
                     };
+                    let mut untold = None;
                     let winner_identity = snapshots
                         .iter()
                         .find(|s| s.path == kept_path_bg)
                         .and_then(|winner| {
                             if winner.on_host.is_some() {
-                                return found_on_host(winner).map(|_| WinnerIdentity::Host);
+                                let found = found_on_host(winner);
+                                let found = found.map_err(|error| untold = Some(error)).ok()?;
+                                return found.map(|_| WinnerIdentity::Host);
                             }
                             let path = Path::new(&winner.path);
                             if winner.worktree.is_none() || !path.exists() {
@@ -1828,6 +1836,9 @@ impl AppView {
                             let id = winner.expected_identity.as_ref()?;
                             id.matches(path).then(|| WinnerIdentity::Local(id.clone()))
                         });
+                    if let Some(error) = untold {
+                        return Err(format!("Cannot keep {kept_name_bg}: {error}. Try again."));
+                    }
                     let Some(winner_identity) = winner_identity else {
                         return Err(format!(
                             "Cannot keep {kept_name_bg}: its worktree identity was not recorded, or the worktree is missing or was replaced."
@@ -1866,6 +1877,15 @@ impl AppView {
                     for snap in snapshots {
                         if let Some((machine, repo, branch)) = snap.on_host.clone() {
                             let there = found_on_host(&snap);
+                            if let Err(error) = &there
+                                && snap.path != kept_path_bg
+                            {
+                                unrecorded_siblings.push(format!(
+                                    "{} ({error}; delete it later if intended.)",
+                                    snap.name
+                                ));
+                            }
+                            let there = there.ok().flatten();
                             let found = there.is_some();
                             let there = there.unwrap_or_default();
                             let has_uncommitted = if found {
@@ -2177,7 +2197,11 @@ impl AppView {
                             ));
                             // By the path the run has it by, not git's.
                             if let Some(folder) = folders.remove(&loser.path)
-                                && folder.path != loser.there
+                                && (folder.path != loser.there
+                                    || listed.as_ref().is_ok_and(|listed| {
+                                        let mut unsure = listed.unsure.iter();
+                                        unsure.any(|worktree| worktree.path == loser.there)
+                                    }))
                             {
                                 this.core.update(cx, |core, _| {
                                     core.host_folders.put_back(folder, &loser.there)

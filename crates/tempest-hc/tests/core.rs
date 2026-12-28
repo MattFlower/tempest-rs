@@ -592,7 +592,7 @@ fn what_a_program_printed_before_it_ran_out_of_time_is_told() {
     let Some(scratch) = Scratch::start("cut-off") else {
         return;
     };
-    let argv = ["/bin/sh", "-c", "echo one; echo two; sleep 30"];
+    let argv = ["/bin/sh", "-c", "echo one; { sleep 30; echo never; } & echo two; wait"];
     let within = Duration::from_secs(1);
     let out = scratch.client.exec_argv(None, &argv, None, &Default::default(), None, within);
     let out = out.unwrap();

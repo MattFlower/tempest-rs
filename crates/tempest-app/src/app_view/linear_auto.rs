@@ -272,6 +272,12 @@ struct PendingLinearLaunch {
     issue_title: String,
     agent_kind: AgentKind,
     prompt: String,
+    /// Whether the prepare script of its worktree on a host has yet to run to
+    /// its end. The next run starts it again: cut off, it leaves the worktree
+    /// half prepared, and nobody is there to finish it.
+    unprepared: bool,
+    /// What the user is to be told about it once the agent is started.
+    prepare_warning: Option<String>,
     /// How many of the ticket's comments `prompt` was made from.
     comments: usize,
     /// The ticket, while its images are not all saved in the worktree. `prompt`
@@ -298,6 +304,8 @@ impl PendingLinearLaunch {
             "issueTitle": self.issue_title,
             "agentKind": self.agent_kind,
             "prompt": self.prompt,
+            "unprepared": self.unprepared,
+            "prepareWarning": self.prepare_warning,
             "comments": self.comments,
             "imagesOf": self.images_of,
             "imagesWarning": self.images_warning,
@@ -322,6 +330,8 @@ impl PendingLinearLaunch {
             issue_title: v["issueTitle"].as_str()?.to_owned(),
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
+            unprepared: v["unprepared"] == true,
+            prepare_warning: v["prepareWarning"].as_str().map(str::to_owned),
             comments: v["comments"].as_u64().unwrap_or_default() as usize,
             images_of: serde_json::from_value(v["imagesOf"].clone()).unwrap_or_default(),
             images_warning: v["imagesWarning"].as_str().map(str::to_owned),
@@ -354,6 +364,41 @@ impl PendingLinearLaunch {
         });
     }
 
+    /// Put it on record with the prompt of an agent that does without the
+    /// ticket's `images`, which are still to be got.
+    fn record_without_images(
+        &mut self,
+        paths: &Paths,
+        issue: &IssueDetail,
+        images: &DownloadedImages,
+        settings: &PromptSettings,
+    ) {
+        let unsaved = images.unsaved("Tempest ended before it was saved");
+        self.prompt = settings.prompt(issue, &unsaved);
+        self.comments = issue.comments.len();
+        self.images_of = (!images.is_empty()).then(|| issue.to_linked());
+        self.images_warning = None;
+        self.record(paths);
+    }
+
+    /// Prepare its worktree on a host with `run`, and put on record what came of
+    /// it. It has to be on record as `unprepared` by then: a script can take
+    /// minutes, and an agent has to be started even if Tempest ends meanwhile.
+    ///
+    /// `run` gives an error when the script could not be run to its end. It
+    /// stays on record as still to be run, for when the agent has to wait.
+    fn prepare(
+        &mut self,
+        paths: &Paths,
+        run: impl FnOnce() -> Result<Option<String>, String>,
+    ) -> Result<(), String> {
+        let result = run().map_err(|error| format!("The prepare script could not be run: {error}"));
+        self.unprepared = result.is_err();
+        self.prepare_warning = result.clone().unwrap_or_else(Some);
+        self.record(paths);
+        result.map(drop)
+    }
+
     /// Put it on record with its prompt, and only then save the ticket's
     /// images with `save`. On a host that can take minutes, and an agent has to
     /// be started even if Tempest ends meanwhile.
@@ -369,12 +414,7 @@ impl PendingLinearLaunch {
         settings: &PromptSettings,
         save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
     ) {
-        let unsaved = images.unsaved("Tempest ended before it was saved");
-        self.prompt = settings.prompt(issue, &unsaved);
-        self.comments = issue.comments.len();
-        self.images_of = (!images.is_empty()).then(|| issue.to_linked());
-        self.images_warning = None;
-        self.record(paths);
+        self.record_without_images(paths, issue, &images, settings);
         if self.images_of.is_none() {
             return;
         }
@@ -701,7 +741,7 @@ struct RecoveredLaunch {
     issue_title: String,
     tab: PaneTab,
     first_prompt: Option<String>,
-    warning: Option<String>,
+    warnings: Vec<String>,
 }
 
 struct PollOutcome {
@@ -1380,7 +1420,7 @@ impl AppCore {
                             }
                         }
                         let there = is_on_host(&entry.worktree_path);
-                        let (exists, on_host) = if there {
+                        let (exists, mut on_host) = if there {
                             match ticket_hosts.find(&entry.worktree_path, &entry.made_from) {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
@@ -1513,40 +1553,53 @@ impl AppCore {
                                 has_remaining_pending = true;
                                 continue;
                             };
-                            get_images(&mut entry);
-                            let params = LaunchAgentParams {
-                                agent: Some(entry.agent_kind),
-                                prompt: Some(entry.prompt.clone()),
-                                worktree: Some(entry.worktree_path.clone()),
-                                cwd_fallback: None,
-                                model: None,
-                                effort: None,
-                                plan_mode: false,
-                                label: None,
-                                focus: false,
-                                from_agent_id: None,
-                                no_header: true,
-                                ..Default::default()
-                            };
-                            let launched = if there {
-                                // Waiting for a slot and preparing the launch
-                                // took a while.
-                                let may_start = |path: &str| match ticket_hosts
-                                    .not_to_start_at(path, &entry.made_from)
-                                {
+                            let (path, made_from) =
+                                (entry.worktree_path.clone(), entry.made_from.clone());
+                            let unreachable =
+                                |why| ControlError::new(503, "host_unreachable", why);
+                            // To be asked right before anything is run there:
+                            // waiting for a slot, the prepare script and
+                            // preparing the launch each take a while.
+                            let may_start =
+                                |path: &str| match ticket_hosts.not_to_start_at(path, &made_from) {
                                     Ok(None) => Ok(()),
                                     Ok(Some(why)) => {
                                         Err(ControlError::new(409, NOT_THE_WORKTREE, why))
                                     }
-                                    Err(why) => {
-                                        Err(ControlError::new(503, "host_unreachable", why))
-                                    }
+                                    Err(why) => Err(unreachable(why)),
                                 };
-                                let path = &entry.worktree_path;
-                                control.launch_in_host_worktree(path, params, &may_start)
-                            } else {
-                                control.launch(params)
+                            let mut notes = Vec::new();
+                            let prepared = match &mut on_host {
+                                Some(kept) if entry.unprepared => may_start(&path).and_then(|()| {
+                                    let run = || ticket_hosts.prepare(&path, true);
+                                    entry.prepare(&paths, run).map_err(unreachable)?;
+                                    notes.extend(ticket_hosts.list_again(&path, kept));
+                                    Ok(())
+                                }),
+                                _ => Ok(()),
                             };
+                            let launched = prepared.and_then(|()| {
+                                get_images(&mut entry);
+                                let params = LaunchAgentParams {
+                                    agent: Some(entry.agent_kind),
+                                    prompt: Some(entry.prompt.clone()),
+                                    worktree: Some(path.clone()),
+                                    cwd_fallback: None,
+                                    model: None,
+                                    effort: None,
+                                    plan_mode: false,
+                                    label: None,
+                                    focus: false,
+                                    from_agent_id: None,
+                                    no_header: true,
+                                    ..Default::default()
+                                };
+                                if there {
+                                    control.launch_in_host_worktree(&path, params, &may_start)
+                                } else {
+                                    control.launch(params)
+                                }
+                            });
                             match launched {
                                 Ok(launched) => {
                                     res.consume_one();
@@ -1556,6 +1609,8 @@ impl AppCore {
                                     ));
                                     tab.terminal_id = Some(launched.id);
                                     tab.reattach = true;
+                                    notes.extend(entry.prepare_warning);
+                                    notes.extend(entry.images_warning);
                                     recovered.push(RecoveredLaunch {
                                         tracker: entry.tracker,
                                         worktree_path: entry.worktree_path,
@@ -1564,7 +1619,7 @@ impl AppCore {
                                         issue_title: entry.issue_title,
                                         tab,
                                         first_prompt: None,
-                                        warning: entry.images_warning,
+                                        warnings: notes,
                                     });
                                 }
                                 Err(err) if err.code == NOT_THE_WORKTREE => {
@@ -1596,7 +1651,7 @@ impl AppCore {
                                 issue_title: entry.issue_title,
                                 tab,
                                 first_prompt: Some(entry.prompt),
-                                warning: entry.images_warning,
+                                warnings: entry.images_warning.into_iter().collect(),
                             });
                         }
                     }
@@ -2028,7 +2083,7 @@ impl AppCore {
                                 }
                             }
                         };
-                        let created = match attempt {
+                        let mut created = match attempt {
                             CreateAttempt::Created(created) => created,
                             CreateAttempt::AlreadyLinked => {
                                 failed_issues
@@ -2100,6 +2155,8 @@ impl AppCore {
                             issue_title: detail.title.clone(),
                             agent_kind,
                             prompt: String::new(),
+                            unprepared: is_on_host(&worktree_path),
+                            prepare_warning: None,
                             comments: 0,
                             images_of: None,
                             images_warning: None,
@@ -2108,14 +2165,23 @@ impl AppCore {
                                 .then(|| mark_unstarted(&paths))
                                 .flatten(),
                         };
-                        pending.record_with_images(
-                            &paths,
-                            &detail,
-                            images,
-                            &prompt_settings[tracker],
-                            |images| Ok(save_images(&worktree_path, agent_kind, images)),
-                        );
-                        let (prompt, images_warning) = (pending.prompt, pending.images_warning);
+                        let settings = &prompt_settings[tracker];
+                        // One here was prepared as it was made.
+                        if let TicketWorktree::OnHost(made) = &mut created {
+                            pending.record_without_images(&paths, &detail, &images, settings);
+                            // The user is told if it could not be run. An agent
+                            // that can be started all the same does without.
+                            let run = || ticket_hosts.prepare(&made.path, false);
+                            let _ = pending.prepare(&paths, run);
+                            made.notes
+                                .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                        }
+                        pending.record_with_images(&paths, &detail, images, settings, |images| {
+                            Ok(save_images(&worktree_path, agent_kind, images))
+                        });
+                        let PendingLinearLaunch {
+                            prompt, prepare_warning, images_warning, ..
+                        } = pending;
 
                         let (tab, first_prompt, launch_warning) = if let Some(session_host) = &host
                         {
@@ -2230,11 +2296,16 @@ impl AppCore {
                             locally_claimed.lock().insert(ticket);
                         }
 
-                        let warnings: Vec<String> =
-                            [comments_warning, images_warning, created.notice(), launch_warning]
-                                .into_iter()
-                                .flatten()
-                                .collect();
+                        let warnings: Vec<String> = [
+                            comments_warning,
+                            images_warning,
+                            created.notice(),
+                            prepare_warning,
+                            launch_warning,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
                         let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
 
                         picked.push(PickedUpTicket {
@@ -2312,7 +2383,7 @@ impl AppCore {
                         one_line(&rec.issue_label),
                         one_line(&rec.issue_title)
                     ));
-                    notices.extend(rec.warning.iter().map(one_line_error));
+                    notices.extend(rec.warnings.iter().map(one_line_error));
                 }
                 for item in outcome.picked {
                     let label = item.detail.label();
@@ -2555,6 +2626,8 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
+            unprepared: true,
+            prepare_warning: Some("It failed".into()),
             comments: 3,
             images_of: Some(ticket("TEM-9", "me/task").to_linked()),
             images_warning: Some("One is missing".into()),
@@ -2565,12 +2638,14 @@ mod tests {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
             let images_of = launch.images_of.map(|issue| issue.label());
             let images = (launch.comments, images_of, launch.images_warning);
-            (launch.tracker, launch.made_from, launch.unstarted, images)
+            let prepare = (launch.unprepared, launch.prepare_warning);
+            (launch.tracker, launch.made_from, launch.unstarted, images, prepare)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
         let images = (3, Some("TEM-9".to_owned()), Some("One is missing".to_owned()));
         let unstarted = Some(uuid::Uuid::from_u128(7));
-        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, unstarted, images));
+        let prepare = (true, Some("It failed".to_owned()));
+        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, unstarted, images, prepare));
         for later in [
             "tracker",
             "hostRemote",
@@ -2580,11 +2655,16 @@ mod tests {
             "comments",
             "imagesOf",
             "imagesWarning",
+            "unprepared",
+            "prepareWarning",
         ] {
             kept.as_object_mut().unwrap().remove(later).expect(later);
         }
-        let none = (0, None, None);
-        assert_eq!(read(&kept), (IssueTracker::Linear, MadeFrom::default(), None, none));
+        let (no_images, prepared) = ((0, None, None), (false, None));
+        assert_eq!(
+            read(&kept),
+            (IssueTracker::Linear, MadeFrom::default(), None, no_images, prepared)
+        );
         // It names a file, and nothing outside its folder.
         kept["unstarted"] = json!("../../hosts.json");
         assert_eq!(read(&kept).2, None);
@@ -2607,6 +2687,8 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: AgentKind::Claude,
             prompt: String::new(),
+            unprepared: false,
+            prepare_warning: None,
             comments: 0,
             images_of: None,
             images_warning: None,
@@ -2671,6 +2753,67 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_is_on_record_as_unprepared_until_its_script_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let path = "ssh://box/1";
+        let on_record = || {
+            let launch = super::load_pending_launches(&paths).remove(path).expect("a record");
+            (launch.unprepared, launch.prepare_warning)
+        };
+        let mut launch = super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: path.into(),
+            issue_label: "TEM-9".into(),
+            issue_title: "Task".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: String::new(),
+            unprepared: true,
+            prepare_warning: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            unstarted: None,
+        };
+        let settings = super::PromptSettings::default();
+        let images = super::DownloadedImages::fetch(
+            std::time::Instant::now(),
+            [(
+                "/files/1".to_owned(),
+                tempest_core::issue::images::IssueImage {
+                    name: "shot".into(),
+                    url: "/files/1".into(),
+                },
+            )],
+            |_| Ok(PNG.to_vec()),
+        );
+        let issue = ticket("TEM-9", "me/task");
+        launch.record_without_images(&paths, &issue, &images, &settings);
+
+        // The line was lost: it is still to be run.
+        let lost = launch.prepare(&paths, || {
+            assert_eq!(on_record(), (true, None), "on record while it runs");
+            Err("lost the line".into())
+        });
+        let why = "The prepare script could not be run: lost the line";
+        assert_eq!(lost, Err(why.to_owned()));
+        assert_eq!(on_record(), (true, Some(why.to_owned())));
+        // One that failed has ended, and is not run again.
+        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        assert_eq!(on_record(), (false, Some("It failed".to_owned())));
+        assert_eq!(launch.prepare(&paths, || Ok(None)), Ok(()));
+        assert_eq!(on_record(), (false, None));
+
+        // The ticket's images are still to be got, whenever Tempest ends.
+        let left = super::load_pending_launches(&paths).remove(path).unwrap();
+        assert_eq!(left.images_of, Some(issue.to_linked()));
+        assert!(left.prompt.contains("Tempest ended before it was saved"), "{}", left.prompt);
+    }
+
+    #[test]
     fn that_an_agent_was_started_is_noted_without_writing_anything() {
         let dir = tempfile::tempdir().unwrap();
         let paths = super::Paths::new(dir.path());
@@ -2683,6 +2826,8 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
+            unprepared: false,
+            prepare_warning: None,
             comments: 0,
             images_of: None,
             images_warning: None,
@@ -3600,6 +3745,8 @@ mod tests {
                             issue_title: "Second repo\nticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
+                            unprepared: false,
+                            prepare_warning: None,
                             comments: 0,
                             images_of: None,
                             images_warning: Some("An image\nis missing".into()),
@@ -3756,6 +3903,8 @@ mod tests {
                         issue_title: "Claimed".into(),
                         agent_kind: tempest_core::types::AgentKind::Claude,
                         prompt: "WORK_ON_TEM_1".into(),
+                        unprepared: false,
+                        prepare_warning: None,
                         comments: 0,
                         images_of: None,
                         images_warning: None,
@@ -5391,6 +5540,162 @@ mod tests {
         assert_eq!(agents(), 1);
         // An agent that runs there keeps its worktree.
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
+    }
+
+    /// Tempest ends while a host prepares a ticket's worktree: the next run
+    /// prepares it again, and only then starts the agent.
+    #[gpui_kit::test]
+    fn a_prepare_script_that_was_cut_off_is_run_again_before_the_agent_starts(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tq", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                (core.manager.clone().unwrap(), core.paths.clone())
+            })
+        });
+        let file = super::pending_launches_path(&paths);
+        // The script notes each run and what was on record by then, and leaves
+        // the worktree on a branch of its own.
+        let far = |name: &str| Path::new(&home).join(name);
+        let (runs, noted) = (far("runs"), far("noted"));
+        let set_script = |then: &str| {
+            let prepare_script = format!(
+                "[ ! -e .args ] || echo late >> '{runs}'\necho run >> '{runs}'\n\
+                 cp '{}' '{}'\ngit switch -q -c run-$(grep -c run '{runs}')\n{then}",
+                file.display(),
+                noted.display(),
+                runs = runs.display(),
+            );
+            let settings =
+                tempest_core::config::RepoSettings { prepare_script, ..Default::default() };
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        };
+        let ran = || std::fs::read_to_string(&runs).unwrap();
+        let told = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).notice.as_deref().unwrap_or_default().to_owned()
+            })
+        };
+
+        // 1. Its launch is on record before the script runs, with all that the
+        //    next run has to know.
+        set_script("");
+        fake.add_file("/files/a/b", PNG);
+        let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
+        add_issue(&fake, "TEM-1", &text, &["linux"]);
+        poll(&view, &repo, 1, cx);
+        assert_eq!(ran(), "run\n");
+        assert!(!told(cx).contains("run again"), "{}", told(cx));
+        eventually(cx, "its launch is over", |_| !file.exists());
+        let left: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&noted).unwrap()).unwrap();
+        let [(path, launch)] = &left.as_object().unwrap().iter().collect::<Vec<_>>()[..] else {
+            panic!("one launch: {left}");
+        };
+        assert_eq!(launch["unprepared"], true);
+        assert_eq!(launch["hostNewClone"], format!("{home}/tempest/repos/app"));
+        assert!(launch["imagesOf"].is_object(), "{launch}");
+        let folder = path.strip_prefix("ssh://box").expect("it is on the host");
+        let args = Path::new(folder).join(".args");
+        eventually(cx, "the agent starts there", |_| args.exists());
+
+        // As it is when Tempest starts again after it ended while the script
+        // ran: no agent, a half prepared worktree, and nothing in the sidebar.
+        let cut_off = |cx: &mut gpui_kit::VisualTestContext| {
+            let agents = || {
+                let running = host.client.list(&Default::default()).unwrap();
+                let there = |terminal: &tempest_hc::HcTerminal| {
+                    terminal.labels.get(tempest_hc::labels::WORKTREE) == Some(*path)
+                };
+                running.into_iter().filter(|t| t.is_live() && there(t)).collect::<Vec<_>>()
+            };
+            for agent in agents() {
+                host.client.kill(&agent.address).unwrap();
+            }
+            eventually(cx, "its agent is gone", |_| agents().is_empty());
+            let _ = std::fs::remove_file(&args);
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.folders.clear();
+                    core.host_folders.repos.clear();
+                    core.linear_auto.recovered_on_startup.clear();
+                    core.notice.clear();
+                });
+            });
+            let mark = launch["unstarted"].as_str().unwrap().parse().unwrap();
+            std::fs::write(super::unstarted_mark(&paths, &mark), "").unwrap();
+            std::fs::write(&file, left.to_string()).unwrap();
+        };
+
+        // 2. The next run prepares it again, and then starts the agent with the
+        //    ticket's images. The clone is in the sidebar, and the branch that
+        //    the script left the worktree on.
+        cut_off(cx);
+        poll(&view, &repo, 1, cx);
+        assert_eq!(ran(), "run\nrun\n");
+        let notice = told(cx);
+        assert!(notice.starts_with("Resumed agent for Linear issue TEM-1 "), "{notice}");
+        let again = "The prepare script had not run to its end, so it was run again.";
+        assert!(notice.contains(again), "{notice}");
+        eventually(cx, "the agent starts", |_| args.exists());
+        let image = format!("- @{folder}/.tempest/issue-images-2/image-1.png (this");
+        let given = std::fs::read_to_string(&args).unwrap();
+        assert!(given.contains(&image), "{given}");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.host_folders.find(path).unwrap().branch.as_deref(), Some("run-2"));
+            let clones: Vec<_> = core.host_folders.repos_linked_to(&repo.path).collect();
+            assert!(matches!(clones[..], [clone] if clone.managed), "{clones:?}");
+        });
+        eventually(cx, "it is listed for good", |_| !file.exists());
+
+        // 3. It is not run in another project that was put there since.
+        cut_off(cx);
+        let clone = far("tempest/repos/app");
+        let set_remote = |url: &str| git(&clone, &["remote", "set-url", "origin", url]);
+        set_remote("git@example.test:team/another.git");
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("it is given up");
+        assert!(error.starts_with("TEM-1: Its agent was not started: "), "{error}");
+        assert_eq!(ran(), "run\nrun\n");
+        set_remote("git@example.test:team/app.git");
+
+        // 4. The line to the host is lost while it runs: no agent is started in
+        //    what is half prepared, and it is run once more when the host is back.
+        cut_off(cx);
+        let link = host.far_state_dir().join("link.pid");
+        set_script(&format!(
+            "touch '{0}.down'\nlink=$(cat '{0}')\npkill -P $link\nkill $link\nsleep 20\n",
+            link.display()
+        ));
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("it is not started");
+        let why = "TEM-1: Could not resume pending agent: The prepare script could not be run: ";
+        assert!(error.starts_with(why), "{error}");
+        assert_eq!(ran(), "run\n".repeat(3));
+        let waits = super::load_pending_launches(&paths).remove(*path).expect("a record");
+        assert!(waits.unprepared && !args.exists());
+
+        // 5. One that fails is told of, and does not keep the agent from
+        //    starting, as when the worktree is made.
+        set_script("echo no room; exit 3");
+        host.reachable(true);
+        eventually(cx, "the host is back", |_| {
+            let machines = host.client.machines().unwrap();
+            machines.iter().any(|machine| machine.name == "box" && machine.is_connected())
+        });
+        poll(&view, &repo, 1, cx);
+        assert_eq!(ran(), "run\n".repeat(4));
+        let notice = told(cx);
+        let failed = format!("{again} Prepare script failed (exit 3): · no room");
+        assert!(notice.contains(&failed), "{notice}");
+        eventually(cx, "the agent starts", |_| args.exists());
     }
 
     /// Put launches of earlier runs on record, each with its worktree, ticket,

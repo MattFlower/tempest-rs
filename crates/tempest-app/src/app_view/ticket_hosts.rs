@@ -232,6 +232,7 @@ pub(super) enum Found<T = KeptOnHost> {
 pub(super) struct HostTicketWorktree {
     /// Its `ssh://` path.
     pub path: String,
+    /// As of when it was made ([`TicketHosts::list_again`]).
     pub kept: KeptOnHost,
     folder: String,
     branch: String,
@@ -537,8 +538,10 @@ impl TicketHosts {
     /// chosen for it or, where the repository cannot be had there, on another
     /// that suits it. [`NotMade::Failed`] says what went wrong on each host
     /// tried, a line or more for each. Once making the worktree has begun no
-    /// other host is tried: it may be there, and its prepare script have run,
-    /// whatever went wrong after.
+    /// other host is tried: it may be there, whatever went wrong after.
+    ///
+    /// It is not prepared yet: that can take minutes too, and the agent it is
+    /// for is to be put on record first ([`Self::prepare`]).
     ///
     /// This can take minutes, and others can make worktrees meanwhile. So
     /// `in_the_way` is asked, with the repository's worktrees here, whether
@@ -603,8 +606,8 @@ impl TicketHosts {
         Ok(Checkout { main, cloned, taken })
     }
 
-    /// Make the worktree in a clone, link the ticket to it unless something
-    /// is in the way by then, and prepare it.
+    /// Make the worktree in a clone, and link the ticket to it unless something
+    /// is in the way by then.
     fn make_in<W>(
         &self,
         place: TicketPlace,
@@ -615,7 +618,6 @@ impl TicketHosts {
         let TicketPlace { machine, reservation, .. } = place;
         let Checkout { main, cloned, taken } = checkout;
         let runner = self.runner(&machine)?;
-        let prepare_script = self.manager.lock().repo_settings(&self.repo.path).prepare_script;
         let lowercase = |names: Vec<String>| -> HashSet<String> {
             names.into_iter().map(|name| name.to_ascii_lowercase()).collect()
         };
@@ -629,7 +631,7 @@ impl TicketHosts {
                 name,
                 branch: Some(branch),
                 use_existing_branch: false,
-                // Run below, once the ticket has its place.
+                // Run once the agent is on record.
                 prepare_script: None,
             },
         )
@@ -637,6 +639,18 @@ impl TicketHosts {
         let folder = started.created.path;
         let path = hosts::host_path(&machine, &folder)
             .ok_or_else(|| format!("{machine} made it at {folder}, which Tempest cannot use"))?;
+        // Asked for before the ticket is linked, so that its launch can be put on
+        // record right after.
+        let is_new_clone = cloned == Some(Cloned::New);
+        let mut made_from = match &started.origin {
+            Some(origin) => MadeFrom::remote(origin),
+            // Without its commit, no agent is started there by a later run.
+            None => MadeFrom {
+                commit: host_worktrees::head_commit(&*runner, &folder).ok(),
+                ..Default::default()
+            },
+        };
+        made_from.new_clone = is_new_clone.then(|| started.repo.clone());
         // The ticket counts against the repository's limit once it is linked.
         // Whoever makes a worktree from an issue here holds the manager's
         // lock until theirs is, so none can come between the two.
@@ -669,39 +683,15 @@ impl TicketHosts {
         };
         reservation.attach(&path);
         self.own.borrow_mut().push(path.clone());
-        let is_new_clone = cloned == Some(Cloned::New);
-        let mut made_from = match &started.origin {
-            Some(origin) => MadeFrom::remote(origin),
-            // Without its commit, no agent is started there by a later run.
-            None => MadeFrom {
-                commit: host_worktrees::head_commit(&*runner, &folder).ok(),
-                ..Default::default()
-            },
-        };
-        made_from.new_clone = is_new_clone.then(|| started.repo.clone());
-        let prepare_error = host_worktrees::prepare_worktree(&*runner, &prepare_script, &folder);
 
         let mut notes = Vec::new();
-        let (host_name, shown_path) = (one_line(&machine), one_line(&path));
-        // The script can have taken a while, or changed the branch.
-        let prepared = Instant::now();
-        let listed = match host_worktrees::list_worktrees(&*runner, &started.repo) {
-            Ok(listed) => listed,
-            Err(error) => {
-                notes.push(format!(
-                    "The branch of {shown_path} is not shown for now, as {host_name} could not \
-                     list its worktrees: {error}"
-                ));
-                HostListing::of_one_made(&folder, started.listed.answered, prepared)
-            }
-        };
         if is_new_clone {
-            let clone = one_line(&started.repo);
+            let (clone, host_name) = (one_line(&started.repo), one_line(&machine));
             notes.push(format!("The repository was cloned to {clone} on {host_name}."));
         }
         notes.extend(started.created.warnings);
-        notes.extend(prepare_error);
         if let Err(error) = linked {
+            let shown_path = one_line(&path);
             notes.push(format!("Could not remember the issue of {shown_path}: {error}"));
         }
         let repo = HostRepo {
@@ -714,12 +704,60 @@ impl TicketHosts {
         };
         Ok(HostTicketWorktree {
             path,
-            kept: KeptOnHost { repo, remote: started.origin, listed },
+            kept: KeptOnHost { repo, remote: started.origin, listed: started.listed },
             folder,
             branch: started.created.branch,
             made_from,
             notes,
         })
+    }
+
+    /// Run the repository's prepare script, as it is now, in the worktree at
+    /// `path`. Returns what the user is told: what went wrong with it, and that
+    /// it was run `again` where it had not got to its end before.
+    ///
+    /// `Err` when it could not be run, or the line to the host was lost. That
+    /// ends it there, as does the end of the Tempest that ran it: herdr-core
+    /// ends a program once nobody waits for it. So one that was cut off is not
+    /// still at work when it is run again.
+    pub fn prepare(&self, path: &str, again: bool) -> Result<Option<String>, String> {
+        let script = self.manager.lock().repo_settings(&self.repo.path).prepare_script;
+        if script.trim().is_empty() {
+            return Ok(None);
+        }
+        let (machine, folder) =
+            hosts::parse_host_path(path).ok_or("its worktree is not on a host")?;
+        let runner = self.runner(machine)?;
+        let failed = host_worktrees::run_prepare_script(&*runner, &script, folder)?;
+        let again = again
+            .then(|| "The prepare script had not run to its end, so it was run again.".to_owned());
+        let told: Vec<String> = again.into_iter().chain(failed).collect();
+        Ok((!told.is_empty()).then(|| told.join(" ")))
+    }
+
+    /// List the working copies beside the worktree at `path` again, now that it
+    /// is prepared: the script can have taken a while, or changed the branch.
+    /// Returns what the user is told if the host could not.
+    pub fn list_again(&self, path: &str, kept: &mut KeptOnHost) -> Option<String> {
+        let prepared = Instant::now();
+        let KeptOnHost { repo, listed, .. } = kept;
+        let runner = self.runner(&repo.machine);
+        match runner.and_then(|runner| host_worktrees::list_worktrees(&*runner, &repo.path)) {
+            Ok(now) => {
+                *listed = now;
+                None
+            }
+            Err(error) => {
+                let (_, folder) = hosts::parse_host_path(path)?;
+                *listed = HostListing::of_one_made(folder, listed.answered, prepared);
+                Some(format!(
+                    "The branch of {} is not shown for now, as {} could not list its worktrees: \
+                     {error}",
+                    one_line(path),
+                    one_line(&repo.machine)
+                ))
+            }
+        }
     }
 
     /// Save a ticket's images in its worktree on a host. `attached_only` is as

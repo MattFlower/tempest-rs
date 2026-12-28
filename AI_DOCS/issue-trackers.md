@@ -132,6 +132,22 @@ only: a worktree someone asks for is made where they asked.
   already runs there is left alone, and its worktree listed. The launch is kept
   while the host, or git there or here, cannot say, and the user is told when it
   is given up, unless the folder is simply gone.
+- **Its launch is on record before it is prepared.** A prepare script can take
+  minutes, and a Tempest that ends meanwhile must not leave a ticket In Progress
+  with no agent, nor a new clone that nothing lists. So `TicketHosts::make`
+  returns the worktree linked and not prepared, and pickup records the launch as
+  `unprepared` before it runs the script (`PendingLinearLaunch::prepare`) and
+  lists the clone again (`list_again`: the script can have changed the branch).
+  The next run **runs the script again**, as the repository has it by then, and
+  tells the user so; an agent in a half prepared worktree would fail in ways
+  nobody is there to explain. It asks right before whether the worktree is still
+  the repository's. The one that was cut off is not still at work: herdr-core
+  ends a program on a host, and what it started, once the client that asked for
+  it is gone or the line is lost (tried with `hc` 0.1.22). If the line is lost
+  the script stays to be run, and an agent that waits is not started before it
+  was. One that ran and failed, or took too long, has been run: the user is told
+  (`prepareWarning`, on record until the agent is started) and the agent starts,
+  as when a worktree is made by hand.
 - **The record of a launch on a host outlives the launch**: it goes
   once the worktree and its clone are in the saved `hosts.json`
   (`AppCore::keep_on_host`). A Tempest that ended before then lists them from the
@@ -280,7 +296,7 @@ place that makes a prompt from an issue does three things:
 - GitHub issues are not covered: they do not go through `tempest-linear`.
 - **On a host** the images are sent over herdr-core instead
   (`tempest-control::host_images`), into the same folder of the worktree there.
-- **Automatic pickup records the launch before it saves them**
+- **Automatic pickup records the launch before it saves them**, too
   (`PendingLinearLaunch::record_with_images`): on a host they take several calls
   each, and a Tempest that ends meanwhile must not leave a ticket In Progress
   with no agent. The prompt on record says the images are missing until they are

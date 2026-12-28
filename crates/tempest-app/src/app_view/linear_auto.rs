@@ -7372,7 +7372,7 @@ mod tests {
             format!(
                 "box: {clone} has another remote than it had, and may be another project now. If \
                  it is still the right clone, choose box in New Worktree and make one worktree \
-                 there, and it gets tickets again"
+                 there, and Tempest chooses it again"
             )
         );
         let why = refusal(None);

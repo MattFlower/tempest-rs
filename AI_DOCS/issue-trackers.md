@@ -150,6 +150,12 @@ only: a worktree someone asks for is made where they asked.
   or its agent has yet to start and pickup is off there. A poll
   reads the records before it looks at which worktrees are listed, as a record
   goes once its worktree is; the other way round one could be missed.
+- **The numbers shown count it too** (`AppCore::taken_ticket_places`: "Auto 1/2"
+  in the sidebar, "1/2 active" in Settings), by the same rule (`is_seen_to`).
+  They are drawn from `LaunchesOnRecord`, a copy in memory, as the records are on
+  disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, at
+  the end of a poll, and when `list_started_launches` drops a record. A poll does
+  not go by this copy: it can be a few seconds old.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

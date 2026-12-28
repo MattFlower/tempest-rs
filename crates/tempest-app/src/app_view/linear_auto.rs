@@ -176,6 +176,8 @@ pub(super) struct LinearAutoState {
     pub listed_started: Option<Instant>,
     /// The worktrees it could not list, and why.
     pub unlisted: HashMap<String, String>,
+    /// The launches on record when that was last read, for the numbers shown.
+    pub on_record: LaunchesOnRecord,
     /// Repositories with a background `repo-settings.json` save in flight from
     /// the sidebar auto-pickup toggle.
     pub saving_auto_pickup: HashSet<String>,
@@ -221,6 +223,7 @@ impl Default for LinearAutoState {
             listing_started: false,
             listed_started: None,
             unlisted: HashMap::new(),
+            on_record: LaunchesOnRecord::default(),
             saving_auto_pickup: HashSet::new(),
             pending_auto_pickup_save: HashMap::new(),
         }
@@ -467,6 +470,40 @@ fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLine
 fn load_pending_launches(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
     let _guard = PENDING_LAUNCH_LOCK.lock();
     load_pending_launches_unlocked(paths)
+}
+
+/// A worktree on a host that a launch is on record for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchOnRecord {
+    worktree_path: String,
+    repo_path: String,
+    /// As [`PendingLinearLaunch::is_started`] has it.
+    started: Option<bool>,
+}
+
+/// The launches on record for worktrees on hosts, as they were at one time.
+/// What is drawn goes by this: the records themselves are on disk.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LaunchesOnRecord {
+    /// When they were read; none before the first time.
+    as_of: Option<Instant>,
+    launches: Vec<LaunchOnRecord>,
+}
+
+impl LaunchesOnRecord {
+    /// Read them from disk.
+    pub fn read(paths: &Paths) -> Self {
+        // Held throughout, so that of two readings the later has what is newer.
+        let _guard = PENDING_LAUNCH_LOCK.lock();
+        let launches = load_pending_launches_unlocked(paths).into_values();
+        let launches = launches.filter(|launch| is_on_host(&launch.worktree_path));
+        let launches = launches.map(|launch| LaunchOnRecord {
+            started: launch.is_started(paths),
+            worktree_path: launch.worktree_path,
+            repo_path: launch.repo_path,
+        });
+        Self { launches: launches.collect(), as_of: Some(Instant::now()) }
+    }
 }
 
 fn update_pending_launches(
@@ -773,10 +810,50 @@ impl AppCore {
             .iter()
             .filter(|repo| repo.id == repo_id)
             .flat_map(|repo| self.worktrees_on_hosts(&repo.path));
-        here.chain(on_hosts)
-            .filter_map(|path| self.issue_links.get(&path))
-            .filter_map(|link| Ticket::linked(link).map(|ticket| ticket.id))
-            .collect()
+        here.chain(on_hosts).filter_map(|path| self.linked_ticket_id(&path)).collect()
+    }
+
+    /// The uppercase identifier of the ticket a worktree is linked to.
+    fn linked_ticket_id(&self, worktree_path: &str) -> Option<String> {
+        Ticket::linked(self.issue_links.get(worktree_path)?).map(|ticket| ticket.id)
+    }
+
+    /// How many of a repository's places for tickets are taken, to be shown.
+    /// As pickup does, this counts a worktree on a host that is not listed yet
+    /// while a launch is on record for it.
+    pub(super) fn taken_ticket_places(&self, repo: &SourceRepo) -> usize {
+        let mut taken = self.active_ticket_identifiers(&repo.id);
+        let on_record = self.linear_auto.on_record.launches.iter().filter(|launch| {
+            launch.repo_path == repo.path && self.is_seen_to(&launch.repo_path, launch.started)
+        });
+        taken.extend(on_record.filter_map(|launch| self.linked_ticket_id(&launch.worktree_path)));
+        taken.len()
+    }
+
+    /// Whether anything finds out that the worktree of a launch on record is
+    /// gone, so that it can count until then. Nothing does without its
+    /// repository, or with only an agent to start and pickup off.
+    fn is_seen_to(&self, repo_path: &str, started: Option<bool>) -> bool {
+        self.repos.iter().any(|repo| repo.path == repo_path)
+            && (started != Some(false) || self.auto_pickup_config(repo_path).is_some())
+    }
+
+    /// Show the numbers by this reading of the launches on record, unless they
+    /// already go by a later one.
+    pub(super) fn show_launches_on_record(
+        &mut self,
+        read: LaunchesOnRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = &mut self.linear_auto.on_record;
+        if read.as_of < shown.as_of {
+            return;
+        }
+        let changed = read.launches != shown.launches;
+        *shown = read;
+        if changed {
+            cx.notify();
+        }
     }
 
     /// The tracker chosen for a repository; Linear when none was.
@@ -1150,7 +1227,12 @@ impl AppCore {
                 });
                 if over.unwrap_or(false) {
                     let paths = paths.clone();
-                    background.spawn(async move { forget_started_launch(&paths, &path) }).await;
+                    let left = background.spawn(async move {
+                        forget_started_launch(&paths, &path);
+                        LaunchesOnRecord::read(&paths)
+                    });
+                    let left = left.await;
+                    let _ = this.update(cx, |this, cx| this.show_launches_on_record(left, cx));
                 }
             }
             let _ = this.update(cx, |this, _| {
@@ -1307,6 +1389,7 @@ impl AppCore {
         let hook_binary = self.hook_binary.clone();
 
         cx.spawn(async move |this, cx| {
+            let records = paths.clone();
             // Read before the hosts' worktrees are: a record goes once its
             // worktree is among those, so it is in one or the other.
             let from = paths.clone();
@@ -1320,15 +1403,9 @@ impl AppCore {
                 .await;
             let Ok(ticket_hosts) = this.update(cx, |this, _| {
                 let hosts = this.ticket_hosts(&repo, manager.clone(), agent_kind);
-                // Without its repository, or with only an agent to start and
-                // pickup off, nothing finds out that a worktree is gone.
-                let is_seen_to = |started: Option<bool>, launch: &PendingLinearLaunch| {
-                    this.repos.iter().any(|repo| repo.path == launch.repo_path)
-                        && (started != Some(false)
-                            || this.auto_pickup_config(&launch.repo_path).is_some())
-                };
                 let counted = launches.iter().filter(|(started, launch)| {
-                    is_on_host(&launch.worktree_path) && is_seen_to(*started, launch)
+                    is_on_host(&launch.worktree_path)
+                        && this.is_seen_to(&launch.repo_path, *started)
                 });
                 hosts.count_launches(counted.map(|(_, launch)| {
                     (launch.worktree_path.clone(), launch.repo_path == repo.path)
@@ -2269,8 +2346,14 @@ impl AppCore {
                     }
                 })
                 .await;
+            // Launches were put on record, or given up.
+            let on_record = cx
+                .background_executor()
+                .spawn(async move { LaunchesOnRecord::read(&records) })
+                .await;
 
             let _ = this.update(cx, |this, cx| {
+                this.show_launches_on_record(on_record, cx);
                 this.linear_auto.in_flight_repos.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_slots.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_cancel.remove(&outcome.repo_path);
@@ -5452,26 +5535,38 @@ mod tests {
             })
         };
         let none: [&str; 0] = [];
+        // The number in the sidebar and in Settings.
+        let shown = |repo: &SourceRepo, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| app.core.read(cx).taken_ticket_places(repo))
+        };
+        let core = |change: &dyn Fn(&mut super::AppCore), cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
+        };
+        let load_links = |core: &mut super::AppCore| {
+            core.issue_links = IssueLinkStore::load(&paths).all().clone();
+        };
 
         // 1. Its agent was started, or that cannot be found out: it takes up the
         //    only place.
         let path = "ssh://box/home/me/task";
         for started in [true, false] {
             leave_launches(&paths, &[(path, "TEM-1", &repo, started)], &MadeFrom::default());
+            core(&load_links, cx);
             assert_eq!(poll(1, cx), none, "started: {started}");
+            assert_eq!(shown(&repo, cx), 1, "started: {started}");
         }
         // 2. Another repository's takes no place here, but its ticket is taken.
         let another = SourceRepo { id: "another".into(), path: "/another".into(), ..repo.clone() };
-        let core = |change: &dyn Fn(&mut super::AppCore), cx: &mut gpui_kit::VisualTestContext| {
-            view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
-        };
         core(&|core| core.repos.push(another.clone()), cx);
         leave_launches(&paths, &[(path, "TEM-1", &another, true)], &MadeFrom::default());
         assert_eq!(poll(1, cx), ["TEM-2"]);
+        assert_eq!((shown(&repo, cx), shown(&another, cx)), (1, 1));
         // 3. With one more place, one more ticket is taken, and not the same.
         leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
         assert_eq!(poll(2, cx), ["TEM-2"]);
+        assert_eq!(shown(&repo, cx), 2);
         assert_eq!(poll(3, cx), ["TEM-2", "TEM-3"]);
+        assert_eq!((shown(&repo, cx), shown(&another, cx)), (3, 0));
         // 4. One that waits for another repository's pickup to start its agent
         //    counts while that is on. Off, nothing sees to it.
         let pickup = |on: bool, cx: &mut gpui_kit::VisualTestContext| {
@@ -5485,15 +5580,61 @@ mod tests {
         leave_launches(&paths, &[(path, "TEM-1", &another, false)], &MadeFrom::default());
         pickup(true, cx);
         assert_eq!(poll(5, cx), ["TEM-2", "TEM-3"]);
+        assert_eq!((shown(&repo, cx), shown(&another, cx)), (2, 1));
         pickup(false, cx);
+        assert_eq!(shown(&another, cx), 0);
         assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
         // 5. Nor does anything see to one whose repository was removed.
         add_issue(&fake, "TEM-4", "Fix it", &[]);
         let path = "ssh://box/home/me/another";
         leave_launches(&paths, &[(path, "TEM-4", &another, true)], &MadeFrom::default());
+        core(&load_links, cx);
         assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        assert_eq!(shown(&another, cx), 1);
         core(&|core| core.repos.retain(|repo| repo.path != another.path), cx);
+        assert_eq!(shown(&another, cx), 0);
         assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3", "TEM-4"]);
+        assert_eq!(shown(&repo, cx), 4);
+    }
+
+    #[gpui_kit::test]
+    fn a_place_taken_by_a_launch_on_record_is_shown_from_the_start(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (_fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let show = |read: super::LaunchesOnRecord, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.show_launches_on_record(read, cx);
+                    core.taken_ticket_places(&repo)
+                })
+            })
+        };
+        let nothing_yet = super::LaunchesOnRecord::read(&paths);
+
+        // 1. What is loaded at startup has it, before any check for tickets.
+        let made_from = MadeFrom::default();
+        let there = ("ssh://box/home/me/task", "TEM-1", &repo, true);
+        leave_launches(&paths, &[there], &made_from);
+        let loaded = crate::app_view::load(paths.clone(), false);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.issue_links = loaded.issue_links);
+        });
+        assert_eq!(show(loaded.launches_on_record, cx), 1);
+        // 2. One here is in the list of worktrees for as long as it is there.
+        leave_launches(&paths, &[there, ("/gone", "TEM-2", &repo, false)], &made_from);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+            });
+        });
+        assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 1);
+        // 3. A reading that comes in late does not take the place of a newer.
+        assert_eq!(show(nothing_yet, cx), 1);
+        // 4. Once it is off the record, the place is free, whatever is left of
+        //    its link.
+        super::forget_started_launch(&paths, there.0);
+        assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 0);
     }
 
     #[gpui_kit::test]
@@ -5560,10 +5701,36 @@ mod tests {
         std::fs::create_dir_all(format!("{folder}-plain")).unwrap();
         let left = [(&*gone, "TEM-3", &repo, false), (&*plain, "TEM-4", &repo, false)];
         leave_launches(&paths, &left, &made.made_from);
+        // As they are read every few seconds.
+        let read_again = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                    core.taken_ticket_places(&repo)
+                })
+            })
+        };
+        assert_eq!(read_again(cx), 2);
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         let error = error.expect("one is given up");
         assert!(error.starts_with("TEM-4: Its agent was not started: "), "{error}");
         assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| app.core.read(cx).taken_ticket_places(&repo))
+        };
+        assert_eq!(shown(cx), 1, "only TEM-2 has a place");
+
+        // 3. Nor does one whose agent was started, once its worktree is gone.
+        eventually(cx, "TEM-2 is listed for good", |_| {
+            !super::pending_launches_path(&paths).exists()
+        });
+        leave_launches(&paths, &[(&gone, "TEM-3", &repo, true)], &made.made_from);
+        assert_eq!(read_again(cx), 2);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.list_started_launches(cx));
+        });
+        eventually(cx, "its place is free", |cx| shown(cx) == 1);
     }
 
     #[gpui_kit::test]

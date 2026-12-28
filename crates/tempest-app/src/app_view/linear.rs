@@ -628,7 +628,7 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, tracker: IssueTracker, cx: &App
                 .filter(|(chosen, _)| *chosen == tracker)?
                 .1
                 .clone();
-            let active = core.active_ticket_identifiers(&repo.id).len();
+            let active = core.taken_ticket_places(repo);
             let status = core.linear_auto.status.get(&repo.path).cloned();
             let in_flight = core.linear_auto.in_flight_repos.contains(&repo.path);
             Some((repo.clone(), cfg, active, status, in_flight))

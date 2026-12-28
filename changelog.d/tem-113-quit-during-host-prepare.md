@@ -7,5 +7,7 @@
   working on it, and a repository just cloned to the host was missing from the
   sidebar. The next time Tempest runs, it now runs the prepare script again,
   since quitting stops it halfway, then starts the agent and shows the worktree
-  and its repository. The notice says that the script was run again, and what
-  went wrong if it failed.
+  and its repository. The notice says that the script was run, and what went
+  wrong if it failed. If the connection to the host is lost while the script
+  runs, no agent is started in the unfinished worktree any more: Tempest runs the
+  script again once the host is back, or gives the ticket back.

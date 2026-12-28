@@ -336,10 +336,7 @@ impl PendingLinearLaunch {
             prompt: v["prompt"].as_str()?.to_owned(),
             // Older versions did not say. What cannot be read is not taken for
             // prepared.
-            unprepared: !matches!(
-                v["unprepared"],
-                serde_json::Value::Null | serde_json::Value::Bool(false)
-            ),
+            unprepared: !matches!(v.get("unprepared"), None | Some(serde_json::Value::Bool(false))),
             prepare_warning: v["prepareWarning"].as_str().map(str::to_owned),
             comments: v["comments"].as_u64().unwrap_or_default() as usize,
             images_of: serde_json::from_value(v["imagesOf"].clone()).unwrap_or_default(),
@@ -367,9 +364,13 @@ impl PendingLinearLaunch {
         unstarted_mark(paths, mark).try_exists().ok().map(|there| !there)
     }
 
+    /// Bring what is on record of it up to date. One that is not on record
+    /// stays so: only [`Self::record_new`] sees to its mark.
     fn record(&self, paths: &Paths) -> io::Result<()> {
         update_pending_launches(paths, |map| {
-            map.insert(self.worktree_path.clone(), self.clone());
+            if let Some(on_record) = map.get_mut(&self.worktree_path) {
+                on_record.clone_from(self);
+            }
         })
     }
 
@@ -397,7 +398,9 @@ impl PendingLinearLaunch {
         if is_on_host(&self.worktree_path) {
             self.unstarted = Some(mark_unstarted(paths)?);
         }
-        let recorded = self.record(paths);
+        let recorded = update_pending_launches(paths, |map| {
+            map.insert(self.worktree_path.clone(), self.clone());
+        });
         if recorded.is_err()
             && let Some(mark) = self.unstarted.take()
         {
@@ -411,7 +414,8 @@ impl PendingLinearLaunch {
     /// minutes, and an agent has to be started even if Tempest ends meanwhile.
     ///
     /// `run` gives an error when the script could not be run to its end. It
-    /// stays on record as still to be run, for when the agent has to wait.
+    /// stays on record as still to be run, and its agent is not to be started
+    /// before it was.
     fn prepare(
         &mut self,
         paths: &Paths,
@@ -2330,45 +2334,53 @@ impl AppCore {
                                 .push((id_upper, append_rollback_errors(tracker, why, rb_errs)));
                             break;
                         }
-                        // One here was prepared as it was made. The user is told
-                        // if the script could not be run. An agent that can be
-                        // started all the same does without. One that is not on
-                        // record is prepared too, as it is not left to wait.
+                        // One here was prepared as it was made. One that is not
+                        // on record is prepared too, as it is not left to wait.
+                        let mut prepared = Ok(());
                         if let TicketWorktree::OnHost(made) = &mut created {
                             let run = || ticket_hosts.prepare(&made.path, false);
-                            let _ = pending.prepare(&paths, run);
+                            prepared = pending.prepare(&paths, run);
                             made.notes
                                 .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
                         }
-                        pending.save_images(&paths, &detail, images, settings, |images| {
-                            match &unrecorded {
-                                None => Ok(save_images(&worktree_path, agent_kind, images)),
-                                // Its worktree could not be taken back. The
-                                // agent is started at once, without them.
-                                Some(why) => Err(images.unsaved(why)),
-                            }
-                        });
+                        if prepared.is_ok() {
+                            pending.save_images(&paths, &detail, images, settings, |images| {
+                                match &unrecorded {
+                                    None => Ok(save_images(&worktree_path, agent_kind, images)),
+                                    // Its worktree could not be taken back. The
+                                    // agent is started at once, without them.
+                                    Some(why) => Err(images.unsaved(why)),
+                                }
+                            });
+                        }
                         let PendingLinearLaunch {
                             prompt, prepare_warning, images_warning, ..
                         } = pending;
+                        // Else it is why the agent could not be started.
+                        let prepare_warning = prepare_warning.filter(|_| prepared.is_ok());
 
                         let (tab, first_prompt, launch_warning) = if let Some(control) =
                             &mut control
                         {
-                            match control.launch(LaunchAgentParams {
-                                agent: Some(agent_kind),
-                                prompt: Some(prompt.clone()),
-                                worktree: Some(worktree_path.clone()),
-                                cwd_fallback: None,
-                                model: None,
-                                effort: None,
-                                plan_mode: false,
-                                label: None,
-                                focus: false,
-                                from_agent_id: None,
-                                no_header: true,
-                                ..Default::default()
-                            }) {
+                            let prepared = prepared
+                                .map_err(|why| ControlError::new(503, "host_unreachable", why));
+                            let launched = prepared.and_then(|()| {
+                                control.launch(LaunchAgentParams {
+                                    agent: Some(agent_kind),
+                                    prompt: Some(prompt.clone()),
+                                    worktree: Some(worktree_path.clone()),
+                                    cwd_fallback: None,
+                                    model: None,
+                                    effort: None,
+                                    plan_mode: false,
+                                    label: None,
+                                    focus: false,
+                                    from_agent_id: None,
+                                    no_header: true,
+                                    ..Default::default()
+                                })
+                            });
+                            match launched {
                                 Ok(launched) => {
                                     note_started(&paths, &worktree_path);
                                     if let Some(res) = slot_reservation.as_mut() {
@@ -2812,7 +2824,7 @@ mod tests {
             (IssueTracker::Linear, MadeFrom::default(), None, no_images, prepared)
         );
         // Anything but a plain no is not taken for prepared.
-        for (said, is) in [(json!(false), false), (json!("true"), true), (json!(1), true)] {
+        for (said, is) in [(json!(false), false), (json!("true"), true), (json!(null), true)] {
             kept["unprepared"] = said;
             assert_eq!(read(&kept).4.0, is);
         }
@@ -3066,6 +3078,18 @@ mod tests {
         assert_eq!(on_record(), (false, Some("It failed".to_owned())));
         assert_eq!(launch.prepare(&paths, || Ok(None)), Ok(()));
         assert_eq!(on_record(), (false, None));
+
+        // One that is not on record is not put there without its mark.
+        let mut unrecorded = super::PendingLinearLaunch {
+            worktree_path: "ssh://box/2".into(),
+            unstarted: None,
+            ..launch.clone()
+        };
+        assert_eq!(unrecorded.prepare(&paths, || Ok(None)), Ok(()));
+        unrecorded.save_images(&paths, &issue, images, &settings, |images| {
+            Err(images.unsaved("the disk is full"))
+        });
+        assert_eq!(super::load_pending_launches(&paths).keys().collect::<Vec<_>>(), [path]);
 
         // The ticket's images are still to be got, whenever Tempest ends.
         let left = super::load_pending_launches(&paths).remove(path).unwrap();
@@ -5884,6 +5908,73 @@ mod tests {
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
     }
 
+    /// A script that ends the line to the host it runs on, and works on.
+    fn cut_the_line(host: &crate::host_fs::test_support::ScratchHost) -> String {
+        let link = host.far_state_dir().join("link.pid");
+        format!(
+            "touch '{0}.down'\nlink=$(cat '{0}')\npkill -P $link\nkill $link\nsleep 20\n",
+            link.display()
+        )
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_waits_for_its_agent_when_its_host_is_lost_while_it_prepares(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tn", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (manager, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                (core.manager.clone().unwrap(), core.paths.clone())
+            })
+        });
+        let set_script = |prepare_script: String| {
+            let settings =
+                tempest_core::config::RepoSettings { prepare_script, ..Default::default() };
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        };
+        let told = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).notice.as_deref().unwrap_or_default().to_owned()
+            })
+        };
+
+        set_script(cut_the_line(&host));
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        poll(&view, &repo, 1, cx);
+        let notice = told(cx);
+        let why = "but could not start agent: The prepare script could not be run: ";
+        assert_eq!(notice.matches(why).count(), 1, "{notice}");
+        assert_eq!(notice.matches("The prepare script").count(), 1, "said once: {notice}");
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        let launches = super::load_pending_launches(&paths);
+        let [(path, launch)] = &launches.iter().collect::<Vec<_>>()[..] else {
+            panic!("one launch: {launches:?}");
+        };
+        assert!(launch.unprepared && launch.is_started(&paths) == Some(false));
+        let args = Path::new(path.strip_prefix("ssh://box").unwrap()).join(".args");
+        assert!(!args.exists());
+
+        // Once the host is back it is prepared, and the agent started.
+        let ready = Path::new(&home).join("ready");
+        set_script(format!("[ -e .args ] || touch '{}'", ready.display()));
+        host.reachable(true);
+        eventually(cx, "the host is back", |_| {
+            let machines = host.client.machines().unwrap();
+            machines.iter().any(|machine| machine.name == "box" && machine.is_connected())
+        });
+        poll(&view, &repo, 1, cx);
+        eventually(cx, "the agent starts", |_| args.exists());
+        assert!(ready.exists(), "prepared before that");
+        eventually(cx, "nothing is left to start", |_| {
+            !super::pending_launches_path(&paths).exists()
+        });
+    }
+
     /// Tempest ends while a host prepares a ticket's worktree: the next run
     /// prepares it again, and only then starts the agent.
     #[gpui_kit::test]
@@ -5933,7 +6024,7 @@ mod tests {
         add_issue(&fake, "TEM-1", &text, &["linux"]);
         poll(&view, &repo, 1, cx);
         assert_eq!(ran(), "run\n");
-        assert!(!told(cx).contains("run again"), "{}", told(cx));
+        assert!(!told(cx).contains("prepare script"), "{}", told(cx));
         eventually(cx, "its launch is over", |_| !file.exists());
         let left: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&noted).unwrap()).unwrap();
@@ -5983,7 +6074,8 @@ mod tests {
         assert_eq!(ran(), "run\nrun\n");
         let notice = told(cx);
         assert!(notice.starts_with("Resumed agent for Linear issue TEM-1 "), "{notice}");
-        let again = "The prepare script had not run to its end, so it was run again.";
+        let again = "Tempest had not seen the prepare script finish, so it ran it before starting \
+                     the agent.";
         assert!(notice.contains(again), "{notice}");
         eventually(cx, "the agent starts", |_| args.exists());
         let image = format!("- @{folder}/.tempest/issue-images-2/image-1.png (this");
@@ -6011,11 +6103,7 @@ mod tests {
         // 4. The line to the host is lost while it runs: no agent is started in
         //    what is half prepared, and it is run once more when the host is back.
         cut_off(cx);
-        let link = host.far_state_dir().join("link.pid");
-        set_script(&format!(
-            "touch '{0}.down'\nlink=$(cat '{0}')\npkill -P $link\nkill $link\nsleep 20\n",
-            link.display()
-        ));
+        set_script(&cut_the_line(&host));
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         let error = error.expect("it is not started");
         let why = "TEM-1: Could not resume pending agent: The prepare script could not be run: ";
@@ -6026,7 +6114,8 @@ mod tests {
 
         // 5. One that fails is told of, and does not keep the agent from
         //    starting, as when the worktree is made.
-        set_script("echo no room; exit 3");
+        //    Not with the sign-in of an address it names.
+        set_script("echo no room at https://me:s3cret@example.test/app; exit 3");
         host.reachable(true);
         eventually(cx, "the host is back", |_| {
             let machines = host.client.machines().unwrap();
@@ -6035,7 +6124,9 @@ mod tests {
         poll(&view, &repo, 1, cx);
         assert_eq!(ran(), "run\n".repeat(4));
         let notice = told(cx);
-        let failed = format!("{again} Prepare script failed (exit 3): · no room");
+        let failed = format!(
+            "{again} Prepare script failed (exit 3): · no room at https://…@example.test/app"
+        );
         assert!(notice.contains(&failed), "{notice}");
         eventually(cx, "the agent starts", |_| args.exists());
     }

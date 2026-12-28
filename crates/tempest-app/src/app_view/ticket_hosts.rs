@@ -714,13 +714,15 @@ impl TicketHosts {
 
     /// Run the repository's prepare script, as it is now, in the worktree at
     /// `path`. Returns what the user is told: what went wrong with it, and that
-    /// it was run `again` where it had not got to its end before.
+    /// it was only run now where it was `left` by an earlier try, which may not
+    /// have got to starting it. Sign-ins in addresses it printed are left out,
+    /// as this is kept on disk.
     ///
     /// `Err` when it could not be run, or the line to the host was lost. That
     /// ends it there, as does the end of the Tempest that ran it: herdr-core
     /// ends a program once nobody waits for it. So one that was cut off is not
     /// still at work when it is run again.
-    pub fn prepare(&self, path: &str, again: bool) -> Result<Option<String>, String> {
+    pub fn prepare(&self, path: &str, left: bool) -> Result<Option<String>, String> {
         let script = self.manager.lock().repo_settings(&self.repo.path).prepare_script;
         if script.trim().is_empty() {
             return Ok(None);
@@ -729,9 +731,12 @@ impl TicketHosts {
             hosts::parse_host_path(path).ok_or("its worktree is not on a host")?;
         let runner = self.runner(machine)?;
         let failed = host_worktrees::run_prepare_script(&*runner, &script, folder)?;
-        let again = again
-            .then(|| "The prepare script had not run to its end, so it was run again.".to_owned());
-        let told: Vec<String> = again.into_iter().chain(failed).collect();
+        let failed = failed.map(|said| host_worktrees::without_secrets(&said));
+        let left = left.then(|| {
+            "Tempest had not seen the prepare script finish, so it ran it before starting the agent."
+                .to_owned()
+        });
+        let told: Vec<String> = left.into_iter().chain(failed).collect();
         Ok((!told.is_empty()).then(|| told.join(" ")))
     }
 

@@ -211,6 +211,11 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     assert!(failed.contains("exit 5") && failed.contains("no such luck"), "{failed}");
     let listed = host_worktrees::list_worktrees(runner, &main).unwrap();
     assert_eq!(listed.worktrees.len(), 3, "{listed:?}");
+    // Lines end in `\n` alone there too: a `\r` would be read as part of these.
+    let is_first = |listed: &hosts::ListedHostWorktree| {
+        listed.path == folder && listed.branch.as_deref() == Some("me/tem-1")
+    };
+    assert!(listed.worktrees.iter().any(is_first), "{listed:?}");
     let taken = host_worktrees::taken_names(runner, &main).unwrap();
     assert!(taken.branches.contains(&"me/tem-1".to_owned()), "{:?}", taken.branches);
     assert!(taken.worktrees.contains(&"tem-2".to_owned()), "{:?}", taken.worktrees);

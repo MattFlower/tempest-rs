@@ -8457,9 +8457,11 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_ticket_waits_for_a_list_of_the_hosts_when_there_is_none(cx: &mut TestAppContext) {
+    fn a_ticket_waits_for_a_list_of_the_hosts_that_can_be_read(cx: &mut TestAppContext) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tempest_hc::Spoilt;
 
         use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
 
@@ -8468,20 +8470,24 @@ mod tests {
             return;
         };
         let (_fake, repo) = connect(&view, cx);
-        // Asked for once to see which hosts there are, and again to see which
-        // machine the name of each leads to.
-        for lost in [1, 2] {
-            let left = Arc::new(AtomicUsize::new(0));
-            let counted = left.clone();
+        // The hosts, where herdr-core's first and second answer to which there are
+        // are these, and how often it was asked.
+        let hosts_told = |answers: [Option<Spoilt>; 2],
+                          mac: &((String, String), HostOs),
+                          cx: &mut gpui_kit::VisualTestContext| {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counted = asked.clone();
             let socket = host.local_core.spoiling_answers(move |method| {
-                let is_lost =
-                    method == "machine.list" && counted.fetch_sub(1, Ordering::Relaxed) == 1;
-                is_lost.then_some(tempest_hc::Spoilt::Lost)
+                let is_list = method == "machine.list";
+                is_list
+                    .then(|| counted.fetch_add(1, Ordering::Relaxed))
+                    .and_then(|before| answers.get(before).copied().flatten())
             });
             let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
             let hosts = view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
                     core.host_folders.set_takes_work("box", true);
+                    core.host_folders.set_takes_work("mac", true);
                     let runner: RunnerOn = Box::new(|machine| panic!("{machine} is not asked"));
                     TicketHosts::new(TicketHostsParts {
                         core: Some((client, runner)),
@@ -8492,18 +8498,66 @@ mod tests {
                         allowed: Default::default(),
                         repo: repo.clone(),
                         agent: AgentKind::Claude,
-                        systems: Default::default(),
+                        systems: [("mac".to_owned(), mac.clone())].into(),
                         own: Vec::new(),
                         made_clones: core.made_clones.clone(),
                     })
                 })
             });
-            left.store(lost, Ordering::Relaxed);
-            assert_eq!(
-                hosts.place(&[HostOs::Linux]).err().as_deref(),
-                Some("herdr-core did not say which hosts are connected"),
-                "{lost}"
-            );
+            (hosts, asked)
+        };
+        const BOX_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"box"}]}"#);
+        const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
+        const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
+        const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
+        const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
+        const MAC_AND_BOX_UNREAD: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"mac","target":"me@mac","id":"m1","state":"connected"},
+                {"name":"box"}
+            ]}"#,
+        );
+        let not_said = "herdr-core did not say which hosts are connected";
+        let none_will_do = "no connected Linux host takes new worktrees (Settings → SSH Hosts)";
+        let mac = (("me@mac".to_owned(), "m1".to_owned()), HostOs::MacOs);
+        // Asked for once to see which hosts there are, and again to see which
+        // machine the name of each leads to.
+        for (answers, why) in [
+            ([Some(Spoilt::Lost), None], not_said),
+            ([None, Some(Spoilt::Lost)], not_said),
+            ([Some(Spoilt::Unreadable), None], not_said),
+            ([None, Some(Spoilt::Unreadable)], not_said),
+            ([Some(NULL), None], not_said),
+            ([Some(BOX_UNREAD), None], not_said),
+            ([None, Some(BOX_UNREAD)], not_said),
+            ([Some(NAMELESS), None], not_said),
+            // Another host can be read, but will not do.
+            ([Some(MAC_AND_BOX_UNREAD); 2], not_said),
+            // One that is not to take new worktrees is not the one it waits for.
+            ([Some(VPS_UNREAD), None], none_will_do),
+            ([Some(NOBODY), None], none_will_do),
+        ] {
+            let (hosts, asked) = hosts_told(answers, &mac, cx);
+            asked.store(0, Ordering::Relaxed);
+            let waits = hosts.place(&[HostOs::Linux]).err();
+            assert_eq!(waits.as_deref(), Some(why), "{answers:?}");
+        }
+
+        // Nor is a host taken for removed, and an agent that waits to be started
+        // there given up.
+        for (answer, is_removed) in [
+            (Spoilt::Lost, false),
+            (Spoilt::Unreadable, false),
+            (BOX_UNREAD, false),
+            (NAMELESS, false),
+            (VPS_UNREAD, true),
+            (NOBODY, true),
+        ] {
+            let (hosts, asked) = hosts_told([Some(answer), None], &mac, cx);
+            asked.store(0, Ordering::Relaxed);
+            let found = hosts.not_to_start_at("ssh://box/srv/app", &MadeFrom::default());
+            let removed = "there is no SSH host called box any more".to_owned();
+            assert_eq!(found.ok(), is_removed.then_some(Some(removed)), "{answer:?}");
         }
     }
 

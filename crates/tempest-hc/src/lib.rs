@@ -267,6 +267,51 @@ impl Machine {
     }
 }
 
+/// The machines herdr-core said it has, as far as this version can read them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineList {
+    pub machines: Vec<Machine>,
+    /// Those it cannot read: the name of each, unless that cannot be read either.
+    pub unread: Vec<Option<String>>,
+}
+
+impl MachineList {
+    /// `Err` if there is no list in the answer. One machine that cannot be read
+    /// does not keep the others from being used.
+    fn read(answer: &Value) -> Result<Self, HcError> {
+        let entries = answer["machines"].as_array().ok_or_else(Self::not_said)?;
+        let mut list = Self::default();
+        for entry in entries {
+            match HcClient::machine(entry.clone()) {
+                Ok(machine) => list.machines.push(machine),
+                Err(_) => list.unread.push(entry["name"].as_str().map(str::to_owned)),
+            }
+        }
+        Ok(list)
+    }
+
+    /// The machine called `name`, if there is one. `Err` if that cannot be told,
+    /// as it may be one that this version cannot read.
+    pub fn named(&self, name: &str) -> Result<Option<&Machine>, HcError> {
+        let found = self.machines.iter().find(|machine| machine.name == name);
+        let is_it = |unread: &Option<String>| unread.as_deref().is_none_or(|it| it == name);
+        if found.is_none() && self.unread.iter().any(is_it) {
+            return Err(Self::not_said());
+        }
+        Ok(found)
+    }
+
+    /// Not of the kind `unreadable`, which says that what was asked for may have
+    /// been done ([`HcError::may_be_done`]): the machines are also asked for
+    /// before something else is, which is then not sent.
+    fn not_said() -> HcError {
+        HcError::Refused {
+            kind: "machines_unreadable".into(),
+            message: "herdr-core did not say which hosts are connected".into(),
+        }
+    }
+}
+
 /// What a program run without a terminal left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecOutput {
@@ -1523,22 +1568,26 @@ impl HcClient {
     }
 
     /// The other machines this core has been given, and whether each is
-    /// connected. One that is not is listed, not waited for.
+    /// connected. One that is not is listed, not waited for. One that this
+    /// version cannot read is left out: [`Self::machine_list`] tells of those.
     pub fn machines(&self) -> Result<Vec<Machine>, HcError> {
-        self.machines_by(None)
+        Ok(self.machine_list()?.machines)
     }
 
-    /// [`Self::machines`], for a caller who stops waiting at `until`.
-    fn machines_by(&self, until: Option<Instant>) -> Result<Vec<Machine>, HcError> {
-        let result = self.send_call("machine.list", json!({}), CALL_TIMEOUT, until)?;
-        let machines =
-            result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
-        let machines: Vec<Machine> =
-            machines.into_iter().filter_map(|machine| Self::machine(machine).ok()).collect();
+    /// [`Self::machines`], for a caller to whom it matters that one is not there.
+    pub fn machine_list(&self) -> Result<MachineList, HcError> {
+        self.machine_list_by(None)
+    }
+
+    /// [`Self::machine_list`], for a caller who stops waiting at `until`.
+    fn machine_list_by(&self, until: Option<Instant>) -> Result<MachineList, HcError> {
+        let answer = self.send_call("machine.list", json!({}), CALL_TIMEOUT, until)?;
+        let list = MachineList::read(&answer)?;
         self.inner.systems.lock().retain(|name, (id, _)| {
-            machines.iter().any(|now| now.name == *name && (now.id == *id || now.id.is_empty()))
+            let mut machines = list.machines.iter();
+            machines.any(|now| now.name == *name && (now.id == *id || now.id.is_empty()))
         });
-        Ok(machines)
+        Ok(list)
     }
 
     /// Add a machine reached with ssh (`vps`, `me@10.0.0.7:2222`, a Host
@@ -1732,7 +1781,8 @@ impl HcClient {
 
     /// The id of the core a name leads to now, empty if that is not known.
     fn machine_id(&self, name: &str, until: Option<Instant>) -> Result<String, HcError> {
-        let known = self.machines_by(until)?.into_iter().find(|known| known.name == name);
+        let machines = self.machine_list_by(until)?.machines;
+        let known = machines.into_iter().find(|known| known.name == name);
         Ok(known.map(|known| known.id).unwrap_or_default())
     }
 
@@ -2038,6 +2088,43 @@ pub fn find_hc(search_path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_without_a_list_of_machines_is_not_an_empty_list() {
+        let list = |answer: Value| MachineList::read(&answer);
+        assert_eq!(list(json!({ "machines": [] })), Ok(MachineList::default()));
+        for answer in
+            [json!({}), json!({ "machines": null }), json!({ "machines": {} }), json!(null)]
+        {
+            let error = list(answer.clone()).unwrap_err();
+            assert_eq!(error.to_string(), "herdr-core did not say which hosts are connected");
+            // It is also asked for before something that is then not sent.
+            assert!(!error.may_be_done(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_machine_that_cannot_be_read_is_told_of_and_keeps_no_other_back() {
+        let read = |unread: Value| {
+            let known = json!({ "name": "box", "target": "me@box", "state": "connected" });
+            MachineList::read(&json!({ "machines": [unread, known] })).unwrap()
+        };
+        let named = |list: &MachineList, name: &str| {
+            list.named(name).map(|found| found.map(|machine| machine.target.clone()))
+        };
+        let list = read(json!({ "name": "vps", "target": "me@vps", "state": null }));
+        assert_eq!(list.unread, [Some("vps".to_owned())]);
+        assert_eq!(named(&list, "box"), Ok(Some("me@box".to_owned())));
+        assert_eq!(named(&list, "gone"), Ok(None));
+        assert!(named(&list, "vps").is_err());
+        // It may be any that is not there.
+        for nameless in [json!({ "target": "me@vps" }), json!({ "name": 7 }), json!(null)] {
+            let list = read(nameless);
+            assert_eq!(list.unread, [None]);
+            assert_eq!(named(&list, "box"), Ok(Some("me@box".to_owned())));
+            assert!(named(&list, "vps").is_err());
+        }
+    }
 
     #[test]
     fn versions_of_hc_are_compared_as_numbers() {

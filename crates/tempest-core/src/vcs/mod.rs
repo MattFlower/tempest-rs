@@ -13,6 +13,7 @@ mod jj;
 pub mod jj_changes;
 
 pub use git::GitProvider;
+pub(crate) use git::{has_own_commits, log_of_reflog};
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::path::{Path, PathBuf};

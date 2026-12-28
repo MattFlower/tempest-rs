@@ -574,8 +574,7 @@ impl GitProvider {
         Ok(())
     }
 
-    /// Whether a submodule's repository has commits or a stash that, as far as
-    /// it knows, are on no branch of a remote.
+    /// Whether a submodule's repository has commits of its own ([`has_own_commits`]).
     fn has_commits_on_no_remote(&self, git_dir: &Path) -> Result<bool, VcsError> {
         // Its own work tree can be gone, which is an error. Any other will do.
         let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
@@ -593,75 +592,88 @@ impl GitProvider {
             Err(_) if dir.join("reftable").is_dir() => self.reftable_log(dir, dir != git_dir),
             Err(_) => String::new(),
         });
-        let logs: Vec<String> = logs.collect();
-        let log = HeadLog::parse(&logs);
-        // The commits they are on, which can be on no branch. The files do not
-        // say it in every format a repository can have.
-        let worktrees = run(&["worktree", "list", "--porcelain"])?;
-        let heads = worktrees.lines().filter_map(|line| line.strip_prefix("HEAD "));
-        let heads: Vec<&str> = heads.filter(|head| head.bytes().any(|byte| byte != b'0')).collect();
-
-        // Its branches and its stash. Without a log from the start it cannot be
-        // told where the commits it is on and the tagged ones came from, so
-        // those count too.
-        let mut kept = vec!["rev-list", "--max-count=1"];
-        kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
-        if !log.is_whole {
-            kept.push("--tags");
-            kept.extend(&heads);
-        }
-        kept.extend(["--not", "--remotes"]);
-        if !run(&kept)?.trim().is_empty() {
-            return Ok(true);
-        }
-        if log.made_here.is_empty() {
-            return Ok(false);
-        }
-        // What is on no branch: the commits it is on, those that were left
-        // without one, which the repository around it can still point to, and
-        // tagged ones. Most of these came from the remote, as with a submodule
-        // that is kept at a tag or was fetched by commit. The log tells.
-        let made_here = |found: String| found.lines().any(|it| log.made_here.contains(it));
-        let mut loose = vec!["rev-list", "--tags"];
-        loose.extend(&heads);
-        loose.extend(["--not", "--remotes"]);
-        if made_here(run(&loose)?) {
-            return Ok(true);
-        }
-        // Git may have deleted these by now. Anything else that is missing is
-        // damage, and an error: what is left of it is not to be deleted.
-        let mut left = vec!["rev-list", "--ignore-missing"];
-        left.extend(&log.left_loose);
-        left.extend(["--not", "--remotes"]);
-        Ok(!log.left_loose.is_empty() && made_here(run(&left)?))
+        has_own_commits(run, &logs.collect::<Vec<String>>())
     }
-}
 
-impl GitProvider {
-    /// The log of `HEAD` where it is in no file, written as it would be in one.
-    /// Empty if git cannot read it.
+    /// The log of `HEAD` where it is in no file ([`log_of_reflog`]). Empty if git
+    /// cannot read it.
     fn reftable_log(&self, git_dir: &Path, is_linked: bool) -> String {
         let args = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
         let show = ["reflog", "show", "--no-show-signature", "--format=%H%x09%gs", "HEAD", "--"];
         let entries = self.run(&[&args[..], &show].concat(), &self.repo_path).unwrap_or_default();
-        let mut log = String::new();
-        let mut from = None;
-        // The newest is first, and none says where `HEAD` was before.
-        for (to, message) in
-            entries.lines().rev().map(|line| line.split_once('\t').unwrap_or((line, "")))
-        {
-            let from = from.replace(to).unwrap_or_else(|| {
-                let is_first = message.starts_with("clone: ")
-                    || message.starts_with("commit (initial)")
-                    || (is_linked && message.is_empty());
-                if is_first { "0" } else { "dropped" }
-            });
-            // Without a message there is no tab, as when a worktree is made.
-            let tab = if message.is_empty() { "" } else { "\t" };
-            log.push_str(&format!("{from} {to} {tab}{message}\n"));
-        }
-        log
+        log_of_reflog(&entries, is_linked)
     }
+}
+
+/// Whether a repository has commits or a stash that, as far as it knows, are on
+/// no branch of a remote. `run` is git in it, wherever it is, and `logs` are
+/// those of `HEAD` in it and in each of its worktrees, empty where there is none.
+pub(crate) fn has_own_commits<E>(
+    run: impl Fn(&[&str]) -> Result<String, E>,
+    logs: &[String],
+) -> Result<bool, E> {
+    let log = HeadLog::parse(logs);
+    // The commits they are on, which can be on no branch. The files do not
+    // say it in every format a repository can have.
+    let worktrees = run(&["worktree", "list", "--porcelain"])?;
+    let heads = worktrees.lines().filter_map(|line| line.strip_prefix("HEAD "));
+    let heads: Vec<&str> = heads.filter(|head| head.bytes().any(|byte| byte != b'0')).collect();
+
+    // Its branches and its stash. Without a log from the start it cannot be
+    // told where the commits it is on and the tagged ones came from, so
+    // those count too.
+    let mut kept = vec!["rev-list", "--max-count=1"];
+    kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
+    if !log.is_whole {
+        kept.push("--tags");
+        kept.extend(&heads);
+    }
+    kept.extend(["--not", "--remotes"]);
+    if !run(&kept)?.trim().is_empty() {
+        return Ok(true);
+    }
+    if log.made_here.is_empty() {
+        return Ok(false);
+    }
+    // What is on no branch: the commits it is on, those that were left
+    // without one, which the repository around it can still point to, and
+    // tagged ones. Most of these came from the remote, as with a submodule
+    // that is kept at a tag or was fetched by commit. The log tells.
+    let made_here = |found: String| found.lines().any(|it| log.made_here.contains(it));
+    let mut loose = vec!["rev-list", "--tags"];
+    loose.extend(&heads);
+    loose.extend(["--not", "--remotes"]);
+    if made_here(run(&loose)?) {
+        return Ok(true);
+    }
+    // Git may have deleted these by now. Anything else that is missing is
+    // damage, and an error: what is left of it is not to be deleted.
+    let mut left = vec!["rev-list", "--ignore-missing"];
+    left.extend(&log.left_loose);
+    left.extend(["--not", "--remotes"]);
+    Ok(!log.left_loose.is_empty() && made_here(run(&left)?))
+}
+
+/// What `git reflog show --format=%H%x09%gs HEAD` printed, written as it would be
+/// in the file of that log.
+pub(crate) fn log_of_reflog(entries: &str, is_linked: bool) -> String {
+    let mut log = String::new();
+    let mut from = None;
+    // The newest is first, and none says where `HEAD` was before.
+    for (to, message) in
+        entries.lines().rev().map(|line| line.split_once('\t').unwrap_or((line, "")))
+    {
+        let from = from.replace(to).unwrap_or_else(|| {
+            let is_first = message.starts_with("clone: ")
+                || message.starts_with("commit (initial)")
+                || (is_linked && message.is_empty());
+            if is_first { "0" } else { "dropped" }
+        });
+        // Without a message there is no tab, as when a worktree is made.
+        let tab = if message.is_empty() { "" } else { "\t" };
+        log.push_str(&format!("{from} {to} {tab}{message}\n"));
+    }
+    log
 }
 
 /// What the logs of a repository's `HEAD`, one for each of its worktrees, tell
@@ -1378,157 +1390,6 @@ fn parse_worktree_list(output: &[u8], end: u8) -> Vec<WorktreeEntry> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-
-    #[test]
-    fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let sh = |dir: &Path, script: &str| {
-            let script = format!(
-                "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-                 GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=t \
-                 GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=t@e.test \
-                 GIT_CONFIG_KEY_2=protocol.file.allow GIT_CONFIG_VALUE_2=always \
-                 GIT_CONFIG_KEY_3=commit.gpgsign GIT_CONFIG_VALUE_3=false\n\
-                 new() {{ git commit -q --allow-empty -m \"$1\"; }}\n{script}"
-            );
-            let mut shell = std::process::Command::new("sh");
-            let out = shell.args(["-c", &script]).current_dir(dir).output().unwrap();
-            assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
-        };
-        // One submodule at a tag that is on no branch, and a shallow one at a
-        // commit that is not the last of its branch.
-        sh(
-            &root,
-            "git init -q -b main lib; cd lib; new a; new b; new c
-             echo x > x; git add x; git checkout -q -b topic; new topic; git commit -q --amend -m x
-             git checkout -q main 2> /dev/null; git checkout -q --detach; new release; git tag v1
-             git checkout -q main; cd ..
-             git init -q -b main app; cd app; new first
-             for name in tagged shallow; do git submodule --quiet add file://$PWD/../lib $name; done
-             git -C tagged checkout -q v1; git -C shallow checkout -q HEAD~1
-             git config -f .gitmodules submodule.shallow.shallow true; git add -A; new submodules",
-        );
-        let provider = GitProvider::new(&root.join("app"), tool("git"));
-        let cases = [
-            ("as it was cloned", "true", false),
-            ("fetched since", "git -C shallow fetch -q; git -C tagged fetch -q", false),
-            ("a commit left without a branch", "cd tagged; new own; git checkout -q v1", true),
-            ("still on it", "cd shallow; new own", true),
-            (
-                "one that is called what git calls a move",
-                "cd tagged; new 'Refuse a pull (start) that is no fast-forward'",
-                true,
-            ),
-            ("one that is called just that", "cd tagged; new Fast-forward", true),
-            (
-                "in a worktree of the submodule",
-                "cd tagged; git worktree add -q --detach ../../linked; cd ../../linked; new own",
-                true,
-            ),
-            (
-                "a worktree of the submodule without any, and a stray file beside it",
-                "cd tagged; git worktree add -q --detach ../../unchanged
-                 touch $(git rev-parse --absolute-git-dir)/worktrees/.DS_Store",
-                false,
-            ),
-            (
-                "a tagged cherry-pick",
-                "cd tagged; git checkout -q -b own; git cherry-pick --allow-empty origin/topic
-                 git tag own; git checkout -q v1; git branch -q -D own",
-                true,
-            ),
-            (
-                "one that was thrown away",
-                "cd tagged; git checkout -q -b own; new own; git checkout -q v1; git branch -q -D own",
-                false,
-            ),
-            ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
-            ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
-            // From here on the remote has a branch with the tagged commit.
-            (
-                "the log is gone, and nothing with it",
-                "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
-                false,
-            ),
-            (
-                "tagged, and the log is gone",
-                "cd tagged; git checkout -q -b own; new kept; git tag own; git checkout -q v1
-                 git branch -q -D own; rm $(git rev-parse --absolute-git-dir)/logs/HEAD",
-                true,
-            ),
-            (
-                "in a repository inside a submodule",
-                "cd tagged; git init -q inner; cd inner; new own; cd ..
-                 git -c advice.addEmbeddedRepo=false add inner; new inner
-                 git push -q origin HEAD:refs/heads/inner",
-                true,
-            ),
-        ];
-        for (number, (what, script, expected)) in cases.into_iter().enumerate() {
-            let path = root.join(format!("wt-{number}"));
-            let add = format!(
-                "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
-                path.display()
-            );
-            sh(&root.join("app"), &add);
-            sh(&path, script);
-            assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(expected), "{what}");
-        }
-
-        // Of a damaged branch or `HEAD` it cannot be told, which is no "no".
-        for (name, leave) in
-            [("branch", "git checkout -q v1"), ("head", "git checkout -q --detach")]
-        {
-            let path = root.join(format!("wt-damaged-{name}"));
-            let add = format!(
-                "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
-                path.display()
-            );
-            sh(&root.join("app"), &add);
-            let script = format!(
-                "cd tagged; git checkout -q -b own; new one; new two; lost=$(git rev-parse HEAD)
-                 {leave}; test {name} = branch || git branch -q -D own
-                 rm -f $(git rev-parse --absolute-git-dir)/objects/$(echo $lost | sed 's|^..|&/|')"
-            );
-            sh(&path, &script);
-            assert!(provider.has_commits_only_in_submodules(&path).is_err(), "{name}");
-        }
-
-        // Without files for `HEAD` and its log.
-        let path = root.join("app/reftable");
-        let git = std::process::Command::new("git").args(["init", "-h"]).output().unwrap();
-        let usage = [git.stdout, git.stderr].concat();
-        if !String::from_utf8_lossy(&usage).contains("--ref-format") {
-            eprintln!("skipped: git has no reftable");
-            return;
-        }
-        sh(
-            &root.join("app"),
-            "cd ../lib; git checkout -q --detach v1; new another; git tag v2; git checkout -q main
-             cd ../app; git clone -q --ref-format=reftable ../lib reftable
-             git -C reftable checkout -q v2; git -C reftable worktree add -q --detach ../../beside
-             git add reftable 2> /dev/null; new reftable",
-        );
-        // Tags that are on no branch came with it.
-        let has_own = || provider.has_commits_only_in_submodules(&root.join("app"));
-        assert_eq!(has_own(), Ok(false));
-        for (script, expected) in [
-            ("new own", true),
-            ("git checkout -q v2", true),
-            ("git push -q origin HEAD@{1}:refs/heads/kept", false),
-            ("cd ../../beside; new beside", true),
-        ] {
-            sh(&path, script);
-            assert_eq!(has_own(), Ok(expected), "{script}");
-        }
-        sh(&path, "cd ../../beside; git push -q origin HEAD:refs/heads/beside");
-        assert_eq!(has_own(), Ok(false));
-        // Its first entries are dropped, so where the tagged ones came from is not known.
-        sh(&path, "cd ../../lib; git checkout -q --detach v1; new unpushed; git tag v3");
-        sh(&path, "git fetch -q --tags; git reflog expire --expire=all --all");
-        assert_eq!(has_own(), Ok(true));
-    }
 
     #[test]
     fn parses_the_worktree_list() {

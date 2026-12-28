@@ -23,7 +23,7 @@ use tempest_core::fan_out::{
     FanOutStore, MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, plan_keep_cleanup, plan_run,
     reserve_agent_slots,
 };
-use tempest_core::host_worktrees::{self, FoundAt};
+use tempest_core::host_worktrees::{self, FoundAt, HostRemoval};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
@@ -102,6 +102,35 @@ pub(super) struct HostLoser {
     pub there: String,
     pub branch: String,
     pub has_uncommitted: Option<bool>,
+    /// Whether a submodule in it has commits or stashes that are on no remote
+    /// branch. Looked for only if `has_uncommitted` is not `Some(false)`: git
+    /// keeps a worktree with submodules otherwise.
+    pub submodules: Option<bool>,
+}
+
+/// What is asked before losing contestants on hosts are deleted there.
+fn host_losers_question(winner: &str, losers: &[HostLoser]) -> String {
+    let names: Vec<String> =
+        losers.iter().map(|loser| format!("{} on {}", loser.name, loser.machine)).collect();
+    let mut detail = vec![format!(
+        "Kept {winner}. These contestants' worktrees are removed from their hosts: {}.",
+        names.join(", ")
+    )];
+    let those = |may_lose: fn(&HostLoser) -> Option<bool>| {
+        let found = losers.iter().filter(|loser| may_lose(loser) != Some(false));
+        let names: Vec<&str> = found.map(|loser| loser.name.as_str()).collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+    if let Some(dirty) = those(|loser| loser.has_uncommitted) {
+        detail.push(format!("{dirty} may have uncommitted changes, which will be lost."));
+    }
+    if let Some(with_commits) = those(|loser| loser.submodules) {
+        detail.push(format!(
+            "Submodules in {with_commits} may have commits or stashes that are on no remote \
+             branch, which will be lost."
+        ));
+    }
+    detail.join(" ")
 }
 
 /// One sibling worktree queued for user-confirmed deletion by "Keep this one".
@@ -113,17 +142,28 @@ pub(super) struct KeepDeleteCandidate {
     pub expected_identity: WorktreeIdentity,
 }
 
-fn keep_dirty_warning(has_uncommitted: Option<bool>) -> Option<String> {
-    match has_uncommitted {
-        Some(false) => None,
-        Some(true) => Some(
-            "This worktree has uncommitted changes that will be permanently discarded.".to_owned(),
-        ),
-        None => Some(
-            "Could not verify whether this worktree has uncommitted changes. Confirm below before deleting."
-                .to_owned(),
-        ),
-    }
+/// What is to be confirmed before a worktree is deleted. A submodule's commits
+/// (`submodules`) go only with changes: without any, Git keeps the worktree.
+fn keep_dirty_warning(has_uncommitted: Option<bool>, submodules: Option<bool>) -> Option<String> {
+    let changes = match has_uncommitted {
+        Some(false) => return None,
+        Some(true) => "This worktree has uncommitted changes that will be permanently discarded.",
+        None => "Could not verify whether this worktree has uncommitted changes.",
+    };
+    let commits = match submodules {
+        Some(false) => "",
+        Some(true) => {
+            " A submodule in it has commits or stashes that are on no remote branch, which will be deleted."
+        }
+        None => {
+            " Whether a submodule in it has commits or stashes that are on no remote branch could not be told. Any will be deleted."
+        }
+    };
+    let confirm = match (has_uncommitted, submodules) {
+        (Some(_), Some(_)) => "",
+        _ => " Confirm below before deleting.",
+    };
+    Some(format!("{changes}{commits}{confirm}"))
 }
 
 /// Commands that leave the Compare Agent Runs view open (same rule as Worktree Manager).
@@ -1895,13 +1935,15 @@ impl AppView {
                             let there = there.ok().flatten();
                             let found = there.is_some();
                             let there = there.unwrap_or_default();
+                            let runner = client.as_ref().map(|client| {
+                                tempest_control::placement::HcRunner {
+                                    client: client.clone(),
+                                    machine: machine.clone(),
+                                }
+                            });
                             let has_uncommitted = if found {
-                                client.as_ref().and_then(|client| {
-                                    let runner = tempest_control::placement::HcRunner {
-                                        client: client.clone(),
-                                        machine: machine.clone(),
-                                    };
-                                    tempest_core::host_worktrees::uncommitted_count(&runner, &there)
+                                runner.as_ref().and_then(|runner| {
+                                    host_worktrees::uncommitted_count(runner, &there)
                                         .ok()
                                         .map(|count| count > 0)
                                 })
@@ -1909,6 +1951,15 @@ impl AppView {
                                 Some(false)
                             };
                             if snap.path != kept_path_bg && found {
+                                let submodules = match has_uncommitted {
+                                    Some(false) => Some(false),
+                                    _ => runner.as_ref().and_then(|runner| {
+                                        host_worktrees::has_commits_only_in_submodules(
+                                            runner, &there,
+                                        )
+                                        .ok()
+                                    }),
+                                };
                                 host_losers.insert(
                                     snap.path.clone(),
                                     HostLoser {
@@ -1919,6 +1970,7 @@ impl AppView {
                                         there,
                                         branch,
                                         has_uncommitted,
+                                        submodules,
                                     },
                                 );
                             }
@@ -2108,24 +2160,7 @@ impl AppView {
         let Some(host) = self.core.read(cx).host.clone() else {
             return;
         };
-        let names: Vec<String> =
-            losers.iter().map(|loser| format!("{} on {}", loser.name, loser.machine)).collect();
-        let mut detail = vec![format!(
-            "Kept {}. These contestants' worktrees are removed from their hosts: {}.",
-            keep_ctx.winner_name,
-            names.join(", ")
-        )];
-        let dirty: Vec<&str> = losers
-            .iter()
-            .filter(|loser| loser.has_uncommitted != Some(false))
-            .map(|loser| loser.name.as_str())
-            .collect();
-        if !dirty.is_empty() {
-            detail.push(format!(
-                "{} may have uncommitted changes, which will be lost.",
-                dirty.join(", ")
-            ));
-        }
+        let detail = host_losers_question(&keep_ctx.winner_name, &losers);
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!(
@@ -2133,7 +2168,7 @@ impl AppView {
                 losers.len(),
                 if losers.len() == 1 { "worktree" } else { "worktrees" }
             ),
-            Some(&detail.join(" ")),
+            Some(&detail),
             &["Delete with Branches", "Delete Worktrees", "Keep Them"],
             cx,
         );
@@ -2177,7 +2212,7 @@ impl AppView {
                                 &runner,
                                 &loser.repo,
                                 &loser.there,
-                                loser.has_uncommitted != Some(false),
+                                HostRemoval::agreed(loser.has_uncommitted, loser.submodules),
                                 with_branches.then_some(loser.branch.as_str()),
                             );
                             let listed =
@@ -2297,24 +2332,26 @@ impl AppView {
             let winner_path = keep_ctx.winner_path.clone();
             let winner_identity = keep_ctx.winner_identity.clone();
             cx.spawn_in(window, async move |this, cx| {
-                let (winner_ok, still_matches, has_uncommitted) = cx
+                let (winner_ok, still_matches, has_uncommitted, submodules) = cx
                     .background_executor()
                     .spawn(async move {
                         let winner_ok = winner_identity.matches(Path::new(&winner_path));
                         if !winner_ok {
-                            return (false, false, Some(false));
+                            return (false, false, Some(false), Some(false));
                         }
                         let path = Path::new(&next_path);
                         let matches = path.exists() && expected_identity.matches(path);
                         if !matches {
-                            return (true, false, Some(false));
+                            return (true, false, Some(false), Some(false));
                         }
                         let targets = manager.lock().sidebar_targets();
-                        let dirty = targets
-                            .iter()
-                            .find(|t| t.worktree_path == next_path)
-                            .and_then(|t| t.has_uncommitted_changes().ok());
-                        (true, true, dirty)
+                        let target = targets.iter().find(|t| t.worktree_path == next_path);
+                        let dirty = target.and_then(|t| t.has_uncommitted_changes().ok());
+                        let submodules = match dirty {
+                            Some(false) => Some(false),
+                            _ => target.and_then(|t| t.has_commits_only_in_submodules().ok()),
+                        };
+                        (true, true, dirty, submodules)
                     })
                     .await;
 
@@ -2384,10 +2421,10 @@ impl AppView {
                         this.advance_keep_queue(keep_ctx, queue, window, cx);
                         return;
                     }
-                    let dirty_warning = keep_dirty_warning(has_uncommitted);
                     this.open_delete_worktree_for_keep(
                         next.worktree,
-                        dirty_warning,
+                        keep_dirty_warning(has_uncommitted, submodules),
+                        submodules,
                         next.expected_identity,
                         keep_ctx,
                         queue,
@@ -2938,6 +2975,175 @@ mod tests {
         assert!(!Path::new(&dirty_wt).exists(), "confirmed worktree removed");
         assert!(Path::new(&winner).exists(), "kept contestant preserved");
         assert!(Path::new(&busy_wt).exists(), "busy contestant never deleted");
+    }
+
+    /// Confirming either agrees to lose stashes too, so both have to name them.
+    #[test]
+    fn the_warning_names_stashes_also_where_it_could_not_be_told_if_there_are_any() {
+        for submodules in [Some(true), None] {
+            for has_uncommitted in [Some(true), None] {
+                let said = super::keep_dirty_warning(has_uncommitted, submodules).unwrap();
+                assert!(said.contains("commits or stashes"), "{said}");
+            }
+        }
+        assert_eq!(super::keep_dirty_warning(Some(false), Some(false)), None);
+    }
+
+    #[test]
+    fn the_question_about_losers_on_hosts_names_what_each_may_lose() {
+        let loser = |name: &str, has_uncommitted, submodules| super::HostLoser {
+            path: format!("ssh://box/{name}"),
+            name: name.to_owned(),
+            machine: "box".to_owned(),
+            repo: "/app".to_owned(),
+            there: format!("/{name}"),
+            branch: name.to_owned(),
+            has_uncommitted,
+            submodules,
+        };
+        let clean = loser("clean", Some(false), Some(false));
+        let said = super::host_losers_question("best", std::slice::from_ref(&clean));
+        assert_eq!(
+            said,
+            "Kept best. These contestants' worktrees are removed from their hosts: clean on box."
+        );
+        let losers = [
+            clean,
+            loser("changed", Some(true), Some(false)),
+            loser("stashed", Some(true), Some(true)),
+            loser("unsure", None, None),
+        ];
+        let said = super::host_losers_question("best", &losers);
+        assert!(said.contains(" changed, stashed, unsure may have uncommitted changes"), "{said}");
+        assert!(said.contains(" Submodules in stashed, unsure may have commits"), "{said}");
+    }
+
+    #[gpui_kit::test]
+    fn keep_this_one_tells_of_a_submodules_stash_before_it_is_confirmed(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root").to_string_lossy().into_owned();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let mut manager = core.manager.as_ref().unwrap().lock();
+                let mut config = manager.config().clone();
+                config.worktree_root = worktrees_root.clone();
+                manager.save_config(config).unwrap();
+                drop(manager);
+                core.config.worktree_root = worktrees_root;
+            });
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("fan-out.start", window, cx);
+            app.fan_out_add_contestant(window, cx);
+            if let Some(DialogState { dialog: Dialog::FanOut { prompt, name, .. }, .. }) =
+                &app.dialog
+            {
+                prompt.update(cx, |p, cx| p.set_value("Submodules", window, cx));
+                name.update(cx, |n, cx| n.set_value("submodules", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the run is made", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).fan_out_runs.first().is_some_and(|r| r.contestants.len() == 3)
+            })
+        });
+        let (run_id, paths) = view.read_with(cx, |app, cx| {
+            let run = &app.core.read(cx).fan_out_runs[0];
+            let paths = run.contestants.iter().map(|it| it.worktree_path.clone());
+            (run.id.clone(), paths.collect::<Vec<_>>())
+        });
+
+        // Two that have uncommitted changes, among them a submodule.
+        let sh = |dir: &Path, script: &str| {
+            let script = format!(
+                "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+                 GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@e.test GIT_COMMITTER_NAME=T \
+                 GIT_COMMITTER_EMAIL=t@e.test\n{script}"
+            );
+            let mut shell = std::process::Command::new("sh");
+            let out = shell.args(["-c", &script]).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        sh(
+            &scratch.config,
+            "git init -q library; cd library; echo a > a; git add a; git commit -q -m a",
+        );
+        let library = scratch.config.join("library").to_string_lossy().into_owned();
+        let add = "git -c protocol.file.allow=always submodule --quiet add";
+        let stash = "cd lib; echo stashed > a; git stash -q";
+        for path in &paths[1..] {
+            sh(Path::new(path), &format!("{add} '{library}' lib"));
+        }
+        let (told, later) = (Path::new(&paths[1]), Path::new(&paths[2]));
+        sh(told, stash);
+
+        let asked_about = |path: &Path, cx: &mut gpui_kit::VisualTestContext| {
+            let mut said = None;
+            eventually(cx, "the dialog asks", |cx| {
+                said = view.read_with(cx, |app, _| match &app.dialog {
+                    Some(DialogState {
+                        busy: false,
+                        dialog:
+                            Dialog::Archive {
+                                worktree,
+                                branch: ArchiveBranchState::Ready(_),
+                                dirty_warning,
+                                dirty_confirmed: false,
+                                ..
+                            },
+                        ..
+                    }) if Path::new(&worktree.path) == path => dirty_warning.clone(),
+                    _ => None,
+                });
+                said.is_some()
+            });
+            said.unwrap()
+        };
+        let confirm = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| {
+                if let Some(DialogState {
+                    dialog: Dialog::Archive { dirty_confirmed, .. }, ..
+                }) = &mut app.dialog
+                {
+                    *dirty_confirmed = true;
+                }
+                app.submit_dialog(window, cx);
+            });
+        };
+
+        // It says so at once, and is confirmed with the changes.
+        view.update_in(cx, |app, window, cx| {
+            app.keep_contestant(run_id.clone(), paths[0].clone(), window, cx);
+        });
+        let said = asked_about(told, cx);
+        assert!(said.contains("uncommitted changes"), "{said}");
+        assert!(said.contains("A submodule in it has commits or stashes"), "{said}");
+        confirm(cx);
+        // The next one has none, and nothing is said of any.
+        let said = asked_about(later, cx);
+        assert!(said.contains("uncommitted changes") && !said.contains("submodule"), "{said}");
+        assert!(!told.exists());
+
+        // Until one turns up, which was not confirmed.
+        sh(later, stash);
+        confirm(cx);
+        eventually(cx, "the dialog asks about the stash", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Archive { dirty_warning: Some(said), .. },
+                        ..
+                    }) if said.contains("a submodule in it has commits or stashes")
+                )
+            })
+        });
+        assert!(later.join("lib/.git").exists());
+        confirm(cx);
+        eventually(cx, "it is deleted", |cx| view.read_with(cx, |app, _| app.dialog.is_none()));
+        assert!(!later.exists() && Path::new(&paths[0]).exists());
     }
 
     #[gpui_kit::test]

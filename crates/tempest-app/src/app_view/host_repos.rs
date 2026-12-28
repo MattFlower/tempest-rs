@@ -23,8 +23,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
 use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, RepoSettings};
 use tempest_core::host_worktrees::{
-    self, Cloned, FoundAt, HostRunner, RemoteId, RepoProbe, RunOutput, StartHostWorktree,
-    StartedHostWorktree,
+    self, Cloned, FoundAt, HostRemoval, HostRunner, RemoteId, RepoProbe, RunOutput,
+    StartHostWorktree, StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
 use tempest_core::placement::{
@@ -1724,10 +1724,15 @@ impl AppView {
                     };
                     let there = found.as_ref().map_or(kept.as_str(), |found| &found.path);
                     let dirty = host_worktrees::uncommitted_count(&runner, there);
-                    Ok((found.filter(|found| found.path != kept), dirty))
+                    // Without changes git keeps one that has any submodule.
+                    let submodules = match dirty {
+                        Ok(0) => Some(false),
+                        _ => host_worktrees::has_commits_only_in_submodules(&runner, there).ok(),
+                    };
+                    Ok((found.filter(|found| found.path != kept), dirty, submodules))
                 })
                 .await;
-            let (found, dirty) = match asked {
+            let (found, dirty, submodules) = match asked {
                 Ok(asked) => asked,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -1754,6 +1759,19 @@ impl AppView {
                 )),
                 Err(_) => detail.push(
                     "Whether it has uncommitted changes could not be checked; any there are lost."
+                        .to_owned(),
+                ),
+            }
+            match submodules {
+                Some(false) => {}
+                Some(true) => detail.push(
+                    "A submodule in it has commits or stashes that are on no remote branch, which \
+                     will be lost."
+                        .to_owned(),
+                ),
+                None => detail.push(
+                    "Whether a submodule in it has commits or stashes that are on no remote branch \
+                     could not be checked; any there are lost."
                         .to_owned(),
                 ),
             }
@@ -1812,7 +1830,7 @@ impl AppView {
             };
             let (runner, main, there) =
                 (HcRunner { host, machine: machine.clone() }, repo.clone(), by_git.clone());
-            let force = !matches!(dirty, Ok(0));
+            let removal = HostRemoval::agreed(dirty.ok().map(|count| count > 0), submodules);
             let (gone, name) = (path.clone(), folder.name.clone());
             let (removed, listed, (ticket_warning, done_ticket)) = cx
                 .background_executor()
@@ -1821,7 +1839,7 @@ impl AppView {
                         &runner,
                         &main,
                         &there,
-                        force,
+                        removal,
                         delete_branch.as_deref(),
                     );
                     let finished = if removed.is_ok() {

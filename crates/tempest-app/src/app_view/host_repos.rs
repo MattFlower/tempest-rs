@@ -1580,14 +1580,15 @@ mod tests {
         let asked = far_home.join("asked");
         let config = format!("[trace2]\n\teventTarget = {}\n", asked.display());
         std::fs::write(far_home.join(".gitconfig"), config).unwrap();
-        let times_listed = || {
+        let times_asked = || {
             let asked = std::fs::read_to_string(&asked).unwrap();
-            let is_list = |line: &&str| {
-                let event: serde_json::Value = serde_json::from_str(line).unwrap();
-                let argv = &event["argv"];
-                event["event"] == "start" && argv[1] == "worktree" && argv[2] == "list"
-            };
-            asked.lines().filter(is_list).count()
+            // A line that git is still writing is none yet.
+            let events = asked.lines().filter_map(|line| serde_json::from_str(line).ok());
+            events
+                .filter(|event: &serde_json::Value| {
+                    event["event"] == "cmd_name" && event["name"] == "worktree"
+                })
+                .count()
         };
         let machines = host.client.machines().unwrap();
         view.update(cx, |app, cx| {
@@ -1691,12 +1692,12 @@ mod tests {
         //    that lack it are used at once: git is asked again only once.
         let outdated = is_deleted_there();
         git(&there, &["worktree", "add", "-q", "-b", "task", &folder]);
-        let before = times_listed();
+        let before = times_asked();
         use_answer(&outdated, cx);
         let used = use_answer(&outdated, cx);
         is_listed_after(used, cx);
         assert_eq!(terminals(cx), opened);
-        assert_eq!(times_listed() - before, 1);
+        assert_eq!(times_asked() - before, 1);
 
         // Gone for good: git is asked again, and it is closed. That is up to
         // another window if the one that asked is closed before the answer.

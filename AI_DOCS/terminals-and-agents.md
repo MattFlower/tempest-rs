@@ -290,7 +290,7 @@ look for both before anything is ended.
   worktree, and `git status` says nothing of them.
   A commit on no remote branch may still have come from the remote, as with a
   submodule kept at a tag. The submodule's log of its `HEAD` tells (`HeadLog`): only
-  what was made there counts, and without a whole log the commit it is on does.
+  what was made there counts, and without a whole log the commit it is on and all tagged ones do.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
   losing its uncommitted changes was confirmed, which forces it. A submodule's commits
   are then asked about too.

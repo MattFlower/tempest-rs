@@ -706,8 +706,8 @@ impl AppView {
     }
 
     /// The part of Repository Settings that says which hosts Tempest may choose
-    /// by itself: for a repository that can have worktrees on hosts, once there
-    /// is a host or something was said of them.
+    /// by itself: for a repository that can have worktrees on hosts, whether or
+    /// not there is a host yet, so that it can be kept on this Mac beforehand.
     pub(super) fn render_automatic_hosts(
         &self,
         repo: &SourceRepo,
@@ -715,11 +715,10 @@ impl AppView {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let core = self.core.read(cx);
-        let nothing_to_say = core.machines.is_empty() && draft.automatic_hosts.is_none();
-        if !repo.can_have_host_worktrees() || nothing_to_say {
+        if !repo.can_have_host_worktrees() {
             return None;
         }
+        let core = self.core.read(cx);
         let allowed = draft.automatic_hosts.clone().unwrap_or_default();
         let rows = automatic_host_rows(
             &core.machines,
@@ -771,6 +770,10 @@ impl AppView {
             .child(modes)
             .child(small(hint.to_owned()));
         if allowed.mode == AutomaticHostsMode::Selected {
+            let none_selected = match rows.is_empty() {
+                true => "There is no SSH host to select, so Tempest keeps the work on this Mac.",
+                false => "No host is selected, so Tempest keeps the work on this Mac.",
+            };
             for AutomaticHostRow { machine, note } in rows {
                 let id = format!("repo-automatic-host-{machine}");
                 let selector = id.clone();
@@ -801,10 +804,7 @@ impl AppView {
             }
             if allowed.hosts.is_empty() {
                 section = section.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme::yellow())
-                        .child("No host is selected, so Tempest keeps the work on this Mac."),
+                    div().text_size(px(11.)).text_color(theme::yellow()).child(none_selected),
                 );
             }
         }
@@ -2812,10 +2812,13 @@ mod tests {
             cx.run_until_parked();
         };
 
-        // Without any host there is nothing to ask.
+        // It can be kept on this Mac before there is any host.
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).machines.is_empty()));
         open(cx);
-        assert!(cx.debug_bounds("repo-automatic-hosts-Any host").is_none());
-        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        click("repo-automatic-hosts-Only selected hosts", cx);
+        click("repo-automatic-hosts-This Mac only", cx);
+        save(cx);
+        assert_eq!(on_disk(), Some(serde_json::json!({ "mode": "thisMac" })));
 
         // A host that is out of reach can be selected, and one that was removed
         // is listed with it, to be cleared.

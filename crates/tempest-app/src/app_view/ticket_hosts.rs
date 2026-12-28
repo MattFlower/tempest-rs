@@ -570,11 +570,27 @@ impl TicketHosts {
         }
         let measured = snapshot(client, &self.config, &self.folders, &machines);
         let placed = placement::place_on_host(&self.paths, &measured)
-            .ok_or_else(|| format!("{} busy, or did not answer", is_or_are(&machines)))?;
+            .ok_or_else(|| self.why_no_room(client, &machines, &asked))?;
         let reservation = ReservationGuard::new(&self.paths, placed.reservation);
         let machine = placed.placement.machine().unwrap_or_default().to_owned();
         let (identity, os) = able.remove(&machine).ok_or("no host was chosen")?;
         Ok(TicketPlace { machine, identity, os, reservation })
+    }
+
+    /// Why a ticket that `machines` would suit has to wait for them. A host
+    /// that runs one of the systems `asked` for, but that the repository's
+    /// settings leave out, is named: it may well have room.
+    fn why_no_room(&self, client: &HcClient, machines: &[String], asked: &[HostOs]) -> String {
+        let left_out = |machine: &str| {
+            !self.allowed.allows(machine)
+                && self.system_of(client, machine).is_some_and(|(_, os)| asked.contains(&os))
+        };
+        let others = candidate_hosts(client, &self.folders, &AutomaticHosts::default(), &left_out);
+        let mut why = format!("{} busy, or did not answer", is_or_are(machines));
+        if !others.is_empty() {
+            why.push_str(&format!(", and Repository Settings leave out {}", others.join(" and ")));
+        }
+        why
     }
 
     /// Make the worktree for a ticket that asks for `systems`, on the host

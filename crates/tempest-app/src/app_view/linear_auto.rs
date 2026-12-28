@@ -8311,6 +8311,32 @@ mod tests {
         let path = path_of("TEM-2", cx).expect("picked up");
         assert!(!super::is_on_host(&path), "{path}");
 
+        // While the one selected is full, what the settings leave out is named,
+        // if it would suit the ticket.
+        let limit = |machine: &str, agents, cx: &mut gpui_kit::VisualTestContext| {
+            let room = PlacementConfig { max_working_agents: Some(agents), ..Default::default() };
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| core.host_folders.set_placement(machine, room));
+            });
+        };
+        limit("vps", 1, cx);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.pretend_linux("vps", &home));
+        });
+        allow(AutomaticHostsMode::Selected, &["vps"], cx);
+        let full = "TEM-3 is only for Linux: vps is busy, or did not answer";
+        assert_eq!(
+            poll(&view, &repo, 9, cx),
+            Some(format!("{full}, and Repository Settings leave out box."))
+        );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.pretend_local("box", &home));
+        });
+        assert_eq!(poll(&view, &repo, 9, cx), Some(format!("{full}.")), "box is a Mac");
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.pretend_linux("box", &home));
+        });
+
         // 3. So it is with This Mac only.
         allow(AutomaticHostsMode::ThisMac, &[], cx);
         add_issue(&fake, "TEM-4", "For here too", &[]);

@@ -117,6 +117,12 @@ only: a worktree someone asks for is made where they asked.
   no second agent. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
   written again.
+- **A worktree on record counts before it is listed**, in the first poll after
+  a restart and for as long as its host is out of reach: against its
+  repository's limit, and its ticket as taken for every repository
+  (`TicketHosts::count_launches`). It stops when the launch is given up. A poll
+  reads the records before it looks at which worktrees are listed, as a record
+  goes once its worktree is; the other way round one could be missed.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

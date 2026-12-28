@@ -2112,6 +2112,8 @@ pub(crate) struct OldGit<'a> {
     path: String,
     /// Has `cd` find another `.git` than the one in the folder it is run in.
     cdpath: String,
+    /// What else `git rev-parse` prints back.
+    unknown: &'static str,
 }
 
 #[cfg(test)]
@@ -2125,7 +2127,10 @@ case "$1 $2" in
 rev-parse*)
   for arg; do
     shift
-    case $arg in --path-format=*) printf '%s\n' "$arg" ;; *) set -- "$@" "$arg" ;; esac
+    case $arg in
+    --path-format=* | "$UNKNOWN") printf '%s\n' "$arg" ;;
+    *) set -- "$@" "$arg" ;;
+    esac
   done ;;
 'worktree list')
   for arg; do
@@ -2144,14 +2149,20 @@ exec git "$@"
         std::fs::write(&git, GIT).unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("PATH={bin}:{}", std::env::var("PATH").unwrap());
-        OldGit { runner, path, cdpath: format!("CDPATH={bin}") }
+        OldGit { runner, path, cdpath: format!("CDPATH={bin}"), unknown: "UNKNOWN=" }
+    }
+
+    /// One before 2.5.
+    pub(crate) fn without_worktrees(runner: &'a dyn HostRunner, home: &str) -> Self {
+        OldGit { unknown: "UNKNOWN=--git-common-dir", ..Self::new(runner, home) }
     }
 }
 
 #[cfg(test)]
 impl HostRunner for OldGit<'_> {
     fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
-        self.runner.run(&[&["env", &self.path, &self.cdpath], argv].concat(), cwd, within)
+        let env = ["env", &self.path, &self.cdpath, self.unknown];
+        self.runner.run(&[&env, argv].concat(), cwd, within)
     }
 }
 
@@ -4330,22 +4341,8 @@ mod tests {
 
         // One git before 2.5 has no worktrees, and prints back what it is asked
         // for as well.
-        struct NoWorktrees<'a>(OldGit<'a>);
-        impl HostRunner for NoWorktrees<'_> {
-            fn run(
-                &self,
-                argv: &[&str],
-                cwd: Option<&str>,
-                within: Duration,
-            ) -> Result<RunOutput, String> {
-                if argv.last() != Some(&"--git-common-dir") {
-                    return self.0.run(argv, cwd, within);
-                }
-                let stdout = format!("{FULL_PATHS}\n--git-common-dir\n");
-                Ok(RunOutput { code: Some(0), stdout, ..Default::default() })
-            }
-        }
-        let error = probe_main_checkout(&NoWorktrees(old), &repo).unwrap_err();
+        let older = OldGit::without_worktrees(&runner, &home);
+        let error = probe_main_checkout(&older, &repo).unwrap_err();
         assert!(error.contains("Git is too old"), "{error}");
     }
 

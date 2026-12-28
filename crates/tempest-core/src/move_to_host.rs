@@ -2235,25 +2235,23 @@ fn host_canonical_dir(runner: &dyn HostRunner, dir: &str) -> Result<String, Stri
     Ok(resolved)
 }
 
-/// The folder git names for `flag` in `dir`, links resolved. Git is not asked for
-/// a full path: one before 2.31 prints that option back, and does not fail. What
-/// it gives leads there from `dir`, unless `CDPATH` has `cd` look elsewhere first.
+/// Prints the folder git names for the flag `$1`, links resolved. Git is not asked
+/// for a full path: one before 2.31 prints that option back, and does not fail.
+/// What it gives leads there from where this is run, unless `CDPATH` has `cd` look
+/// elsewhere first. A flag it does not know it prints back too, as one before 2.5
+/// does with `--git-common-dir`, and a folder can be called that.
+const GIT_DIR_SCRIPT: &str = "\
+p=$(git rev-parse \"$1\") || exit
+if [ \"$p\" = \"$1\" ]; then echo 'the Git there is too old' >&2; exit 1; fi
+CDPATH= cd -P -- \"$p\" && pwd -P";
+
+/// The folder git names for `flag` in `dir`, links resolved.
 fn host_canonical_git_dir(
     runner: &dyn HostRunner,
     dir: &str,
     flag: &str,
 ) -> Result<String, String> {
-    let out = runner.run(
-        &[
-            "/bin/sh",
-            "-c",
-            "p=$(git rev-parse \"$1\") && CDPATH= cd -P -- \"$p\" && pwd -P",
-            "_",
-            flag,
-        ],
-        Some(dir),
-        QUICK,
-    )?;
+    let out = runner.run(&["/bin/sh", "-c", GIT_DIR_SCRIPT, "_", flag], Some(dir), QUICK)?;
     if !out.succeeded() {
         return Err(format!("Could not resolve git {flag} in {dir}: {}", out.reason()));
     }
@@ -4718,6 +4716,13 @@ mod tests {
             let error = check("1:1").unwrap_err();
             assert!(error.contains("was replaced"), "{error}");
         }
+
+        // One that does not know what it is asked for names no folder, though
+        // there is one that is called so.
+        fs::create_dir(fx.host_repo.join("--git-common-dir")).unwrap();
+        let older = host_worktrees::OldGit::without_worktrees(&fx.runner, &fx.runner.home);
+        let error = host_git_common_dir_identity(&older, &repo).unwrap_err();
+        assert!(error.contains("too old"), "{error}");
     }
 
     #[test]

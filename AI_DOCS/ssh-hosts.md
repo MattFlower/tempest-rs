@@ -154,8 +154,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `--path-format=absolute`, and **does not fail**: it prints the option back as a
   line of its own, then the path, which can be relative (`.git`). So a fallback
   for when git fails never runs. `ask_for_path` takes that line off and resolves
-  what is left; a script that can `cd` leaves the option out. Other options it
-  lacks it refuses, `git diff --no-relative` among them (2.28). Tests have such a
+  what is left; a script that can `cd` leaves the option out (`GIT_DIR_SCRIPT`).
+  Either way, look whether it printed back what it was asked for as well: one
+  before 2.5 does with `--git-common-dir`. `git diff` refuses what it lacks, such
+  as `--no-relative` (2.28). Tests have such a
   git in `OldGit`. To try a real one, build it and put it first on `PATH` for the
   `host_worktrees` and `move_to_host` tests. What fails then is what needs a newer
   one: `git init -b` and `GIT_CONFIG_COUNT` in the tests themselves, names with a

@@ -87,16 +87,58 @@ pub fn is_git_shell_path(path: &str) -> bool {
     path.starts_with('/') && !path.starts_with("//")
 }
 
-/// A shell line that succeeds if there is a folder at this full path. `C:/app`
-/// is one on Windows only: elsewhere it would be looked for in the folder the
-/// line is run in.
-pub fn folder_is_there_line(path: &str) -> String {
-    let is_there = format!("test -d {}", shell_quote(path));
-    if is_drive_path(path) {
-        format!("case $(uname -s) in MINGW*|MSYS*|CYGWIN*) {is_there} ;; *) false ;; esac")
-    } else {
-        is_there
+/// Finds the folder `$1` (`C:/…`) on a machine that runs Windows, and prints
+/// the path to keep it under. There a folder usually answers to its name in any
+/// capitals, but not in every folder, so each name is looked up in the folder
+/// that holds it: one that is there as given is right. Names that cannot be
+/// listed stay as given. The other arguments are full paths too, and the first
+/// that leads to the same folder is printed instead.
+const FIND_ON_DRIVE_SCRIPT: &str = "\
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) ;; *) exit 1 ;; esac
+[ -d \"$1\" ] || exit 1
+folder=$1
+shift
+for kept; do
+  if [ \"$kept\" -ef \"$folder\" ]; then printf '\\n%s/' \"$kept\"; exit 0; fi
+done
+shopt -s nocasematch
+found=${folder%%/*}
+rest=${folder#*/}/
+while [ -n \"$rest\" ]; do
+  name=${rest%%/*}
+  rest=${rest#*/}
+  case $name in ''|.) continue ;; esac
+  there=$name
+  for entry in \"$found\"/* \"$found\"/.*; do
+    entry=${entry##*/}
+    if [ \"$entry\" = \"$name\" ]; then there=$name; break; fi
+    case $entry in \"$name\") there=$entry ;; esac
+  done
+  found=$found/$there
+done
+printf '\\n%s/' \"$found\"";
+
+/// A shell line that succeeds if there is a folder at this full path. For
+/// `C:/…` it also prints the path to keep the folder under ([`found_folder`]):
+/// the one of `alike` ([`HostFolders::alike`]) that is this folder, or else this
+/// path in the capitals the folders really have. Such a path is a full one on
+/// Windows only: elsewhere it would be looked for in the folder the line is run
+/// in.
+pub fn find_folder_line(path: &str, alike: &[String]) -> String {
+    if !is_drive_path(path) {
+        return format!("test -d {}", shell_quote(path));
     }
+    let paths = [path].into_iter().chain(alike.iter().map(String::as_str));
+    let quoted: Vec<String> = paths.map(shell_quote).collect();
+    format!("set -- {}\n{FIND_ON_DRIVE_SCRIPT}", quoted.join(" "))
+}
+
+/// The path to keep the folder at `path` under, once [`find_folder_line`] has
+/// found it: the last line it printed, for one on a drive.
+pub fn found_folder(path: &str, printed: &str) -> String {
+    let last = printed.lines().next_back().unwrap_or_default();
+    let found = if is_drive_path(path) && is_drive_path(last) { last } else { path };
+    without_last_slash(found).to_owned()
 }
 
 /// `ssh://<machine>/<absolute path there>`, with a `/` before the drive on a
@@ -1573,6 +1615,25 @@ impl HostFolders {
 
     pub fn of<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a HostFolder> {
         self.folders.iter().filter(move |folder| folder.machine == machine)
+    }
+
+    /// The paths of the folders kept on `machine` that may be the one at `path`
+    /// written in other capitals, `path` itself first. Which of them are is for
+    /// the machine to say, so this rather takes one too many.
+    pub fn alike(&self, machine: &str, path: &str) -> Vec<String> {
+        // In capitals, as Windows compares names: `σ` and `ς` are both `Σ`.
+        let capitals = |path: &str| -> Vec<String> {
+            let names = path.split('/').filter(|name| !matches!(*name, "" | "."));
+            names.map(str::to_uppercase).collect()
+        };
+        let (given, wanted) = (without_last_slash(path), capitals(path));
+        let mut alike: Vec<String> = self
+            .of(machine)
+            .filter(|folder| capitals(&folder.path) == wanted)
+            .map(|folder| folder.path.clone())
+            .collect();
+        alike.sort_by_key(|kept| kept != given);
+        alike
     }
 
     pub fn find(&self, worktree_path: &str) -> Option<&HostFolder> {
@@ -3906,18 +3967,105 @@ mod tests {
         assert!(!["C:/Users/me", "//server/share"].into_iter().any(is_git_shell_path));
     }
 
+    /// What [`find_folder_line`] finds in `home`, on a machine whose `uname`
+    /// says `system`; none if there is no folder.
+    fn found_in(home: &Path, system: &str, path: &str, alike: &[&str]) -> Option<String> {
+        let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
+        let line = format!("uname() {{ echo {system}; }}; {}", find_folder_line(path, &alike));
+        let mut shell = std::process::Command::new("/bin/sh");
+        let ran = shell.args(["-c", &line]).current_dir(home).output().unwrap();
+        let printed = String::from_utf8(ran.stdout).unwrap();
+        ran.status.success().then(|| super::found_folder(path, &printed))
+    }
+
+    const WINDOWS_UNAME: &str = "MINGW64_NT-10.0-26100";
+
     #[test]
     fn a_drive_is_no_full_path_where_there_are_none() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join("C:/a b")).unwrap();
-        let is_there = |system: &str, path: &str| {
-            let line = format!("uname() {{ echo {system}; }}; {}", folder_is_there_line(path));
-            let mut shell = std::process::Command::new("/bin/sh");
-            shell.args(["-c", &line]).current_dir(home.path()).status().unwrap().success()
-        };
+        let is_there =
+            |system: &str, path: &str| found_in(home.path(), system, path, &[]).is_some();
         assert!(!is_there("Linux", "C:/a b") && !is_there("Darwin", "C:/a b"));
-        assert!(is_there("MINGW64_NT-10.0-26100", "C:/a b"));
-        assert!(!is_there("MINGW64_NT-10.0-26100", "C:/other"));
+        assert!(is_there(WINDOWS_UNAME, "C:/a b"));
+        assert!(!is_there(WINDOWS_UNAME, "C:/other"));
         assert!(is_there("Linux", "/") && !is_there("Linux", "/no/such"));
+    }
+
+    #[test]
+    fn a_folder_on_a_drive_goes_by_the_capitals_it_has_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        for folder in ["C:/Users/Me/My [App]", "C:/Users/Me/.Config", "C:/Users/Other", "D:"] {
+            std::fs::create_dir_all(home.path().join(folder)).unwrap();
+        }
+        // Another name for a folder is not one to change to.
+        std::os::unix::fs::symlink("Users", home.path().join("C:/A link")).unwrap();
+        let find = |path: &str, alike: &[&str]| found_in(home.path(), WINDOWS_UNAME, path, alike);
+        for exact in ["C:/Users/Me/My [App]", "C:/A link/Me", "C:/", "D:/"] {
+            assert_eq!(find(exact, &[]).as_deref(), Some(exact));
+        }
+        if !home.path().join("C:/users").exists() {
+            // This disk tells capitals apart, as a folder on Windows can.
+            assert_eq!(find("C:/users/Me", &[]), None);
+            return;
+        }
+        for (typed, there) in [
+            ("C:/users/ME/my [aPP]", "C:/Users/Me/My [App]"),
+            ("C:/USERS//me/./.config/", "C:/Users/Me/.Config"),
+            ("C:/a LINK/me", "C:/A link/Me"),
+        ] {
+            assert_eq!(find(typed, &[]).as_deref(), Some(there), "{typed}");
+        }
+        assert_eq!(find("C:/users/you", &[]), None);
+
+        // One that was added in other capitals keeps the path it has.
+        let kept = "C:/users/me";
+        assert_eq!(find("C:/Users/Me", &[kept]).as_deref(), Some(kept));
+        assert_eq!(find("C:/Users/Me", &["C:/gone", kept]).as_deref(), Some(kept));
+        let another = "C:/Users/Other";
+        assert_eq!(find("C:/users/me", &[another]).as_deref(), Some("C:/Users/Me"));
+        assert_eq!(find("D:/", &["D:/"]).as_deref(), Some("D:/"));
+
+        // Names that may not be listed stay as they were typed.
+        let users = home.path().join("C:/Users");
+        let allow = |mode| {
+            std::fs::set_permissions(&users, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o311);
+        let hidden = find("C:/users/me/.config", &[]);
+        allow(0o755);
+        assert_eq!(hidden.as_deref(), Some("C:/Users/me/.Config"));
+    }
+
+    #[test]
+    fn folders_that_differ_in_capitals_are_kept_for_the_machine_to_tell_apart() {
+        let mut folders = HostFolders::default();
+        for path in ["C:/src/App", "C:/src/app/", "C:/src/app/sub", "C:/src/É", "C:/ΟΣ"] {
+            folders.add("box", path).unwrap();
+        }
+        folders.add("other", "C:/src/APP").unwrap();
+        assert_eq!(folders.of("box").count(), 5);
+        assert_eq!(folders.alike("box", "C:/SRC/app"), ["C:/src/App", "C:/src/app"]);
+        assert_eq!(folders.alike("box", "C:/src/app/"), ["C:/src/app", "C:/src/App"]);
+        assert_eq!(folders.alike("box", "C:/src/é"), ["C:/src/É"]);
+        assert_eq!(folders.alike("box", "C:/src//É/."), ["C:/src/É"]);
+        for sigma in ["C:/Οσ", "C:/ος"] {
+            assert_eq!(folders.alike("box", sigma), ["C:/ΟΣ"]);
+        }
+        assert!(folders.alike("box", "C:/src").is_empty());
+    }
+
+    #[test]
+    fn only_a_drive_path_is_replaced_by_what_a_machine_prints() {
+        let found = found_folder("C:/users/me/", "Welcome\nC:/Users/Me/");
+        assert_eq!(found, "C:/Users/Me");
+        assert_eq!(found_folder("c:/", "\nC:/"), "C:/");
+        for printed in ["", "Welcome", "C:/Users/Me/\nWelcome"] {
+            assert_eq!(found_folder("C:/users/me/", printed), "C:/users/me");
+        }
+        for printed in ["", "/home/me", "C:/Users/Me/"] {
+            assert_eq!(found_folder("/srv/app", printed), "/srv/app");
+        }
     }
 }

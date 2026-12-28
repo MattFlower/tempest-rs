@@ -2448,6 +2448,7 @@ impl AppView {
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);
         };
+        let alike = self.core.read(cx).host_folders.alike(&machine, &path);
         if let Some(state) = &mut self.dialog {
             state.busy = true;
             state.error = None;
@@ -2458,7 +2459,7 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
-                    let line = hosts::folder_is_there_line(&looked);
+                    let line = hosts::find_folder_line(&looked, &alike);
                     let client = host.client();
                     let ran = client.exec(Some(&asked), &line, None, ASK_WITHIN)?;
                     // Asked of the shell of Git for Windows, if it has no other.
@@ -2473,6 +2474,7 @@ impl AppView {
                     cx,
                 ),
                 Ok((ran, _)) if ran.succeeded() => {
+                    let path = hosts::found_folder(&path, &ran.text());
                     let added = this.core.update(cx, |core, cx| {
                         let worktree = core.host_folders.add(&machine, &path)?;
                         core.save_host_folders(cx);
@@ -3824,6 +3826,78 @@ mod tests {
         assert_eq!(state_words(&machine("connected", None)), "Connected");
         assert_eq!(state_words(&machine("unreachable", Some("no route"))), "no route");
         assert_eq!(state_words(&machine("unreachable", None)), "Out of reach");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_on_windows_is_added_once_whatever_its_capitals(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("capitals") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        // What stands in for Windows: Git's shell there, which finds `C:/` in a
+        // scratch folder.
+        let there = tempfile::tempdir().unwrap();
+        for folder in ["C:/Users/Me/App", "C:/Users/Me/Old", "git/bin"] {
+            std::fs::create_dir_all(there.path().join(folder)).unwrap();
+        }
+        if !there.path().join("C:/users").exists() {
+            eprintln!("skipped: this disk tells capitals apart");
+            return;
+        }
+        let shell = there.path().join("git/bin/sh.exe");
+        let script = format!(
+            "#!/bin/sh\nuname() {{ echo MINGW64_NT-10.0; }}\ncd '{}'\neval \"$2\"\n",
+            there.path().display()
+        );
+        std::fs::write(&shell, script).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let windows = tempest_hc::WindowsMachine {
+            arch: "x86_64".into(),
+            home: "C:/Users/Me".into(),
+            git_root: Some(there.path().join("git").to_string_lossy().into_owned()),
+        };
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                // As an earlier Tempest added it.
+                core.host_folders.add(&host.machine, "C:/users/me/old").unwrap();
+            });
+        });
+        // Add Folder with `typed`: the folders then listed, and the one gone to.
+        let add = |typed: &str, cx: &mut gpui_kit::VisualTestContext| {
+            // Forgotten each time git is to run in the folder, as nothing on
+            // this Mac can be started in `C:/`.
+            host.client.remember_windows(&host.machine, windows.clone()).unwrap();
+            view.update_in(cx, |app, window, cx| {
+                app.open_add_host_folder(&host.machine, window, cx);
+                app.submit_add_host_folder(host.machine.clone(), typed.to_owned(), window, cx);
+            });
+            eventually(cx, "the machine has answered", |cx| {
+                view.read_with(cx, |app, _| app.dialog.as_ref().is_none_or(|state| !state.busy))
+            });
+            view.read_with(cx, |app, cx| {
+                let failed = app.dialog.as_ref().map(|state| &state.error);
+                assert!(failed.is_none(), "{typed}: {failed:?}");
+                let folders = &app.core.read(cx).host_folders;
+                let paths: Vec<_> = folders.of(&host.machine).map(|f| f.path.clone()).collect();
+                let (_, gone_to) = hosts::parse_host_path(app.current_tree(cx).unwrap().0).unwrap();
+                (paths, gone_to.to_owned())
+            })
+        };
+        let (old, app) = ("C:/users/me/old", "C:/Users/Me/App");
+        for typed in ["c:\\users\\me\\app", "C:\\Users\\Me\\App\\", "C:/USERS/ME/APP"] {
+            assert_eq!(add(typed, cx), (vec![old.into(), app.into()], app.into()), "{typed}");
+        }
+        assert_eq!(add("C:\\Users\\Me\\Old", cx), (vec![old.into(), app.into()], old.into()));
     }
 
     #[gpui_kit::test]

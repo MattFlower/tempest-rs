@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use windows::WindowsMachine;
+pub use windows::WindowsMachine;
 use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
 /// How long a call waits for its reply.

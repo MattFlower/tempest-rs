@@ -355,6 +355,12 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   else there understands, so scripts get a `$HOME` and a `pwd` that say `C:/…`.
   A repository's prepare script runs in a login shell of its own (Git Bash),
   where `pwd` is the usual one.
+- **Capitals**: a folder there usually answers to its name in any, but that is
+  set per folder, so never compare paths without regard to them. Add a Folder
+  asks the host (`find_folder_line`), which prints the path in the capitals the
+  folders really have. The path is the folder's identity, so one kept in other
+  capitals is not renamed: `HostFolders::alike` finds those, and the host says
+  whether one of them is the same folder.
 - **Helpers**: there are none; `probe_host_helpers` answers
   `Unsupported { os: "Windows", … }`, which is also how tickets know the host.
 - **Agents** (`tempest-control/src/windows_agent.rs`): there is no login shell to

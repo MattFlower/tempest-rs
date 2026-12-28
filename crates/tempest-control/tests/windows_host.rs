@@ -218,6 +218,35 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let times = host_worktrees::worktree_timestamps(runner, &[folder]);
     assert!(matches!(&times[..], [(_, _, Some(_))]), "{times:?}");
 
+    // A folder that is added goes by the capitals it has there, or by those it
+    // was added in before.
+    let find = |path: &str, alike: &[&str]| {
+        let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
+        let line = hosts::find_folder_line(path, &alike);
+        let ran = runner.run(&["/bin/sh", "-c", &line], None, WITHIN).unwrap();
+        ran.succeeded().then(|| hosts::found_folder(path, &ran.stdout))
+    };
+    let (upper, lower) = (folder.to_uppercase(), folder.to_lowercase());
+    assert_ne!(folder, lower);
+    for typed in [folder, &upper, &format!("C{}", &lower[1..])] {
+        assert_eq!(find(typed, &[]).as_deref(), Some(folder), "{typed}");
+    }
+    let other = format!("{home}/set-up");
+    assert_eq!(find(folder, &[&other, &lower]), Some(lower.clone()));
+    assert_eq!(find(&format!("{folder}-gone"), &[]), None);
+    assert_eq!(find("C:/", &[]).as_deref(), Some("C:/"));
+    // Two that differ in capitals alone, where a folder tells those apart.
+    windows.sh(
+        "set -e; mkdir ~/set-up/exact; cd ~/set-up/exact
+        fsutil.exe file setCaseSensitiveInfo \"$(cygpath -wa .)\" enable
+        mkdir App app",
+        &[],
+    );
+    let (one, two) = (format!("{home}/set-up/exact/App"), format!("{home}/set-up/exact/app"));
+    assert_eq!(find(&one, &[&two]), Some(one.clone()));
+    assert_eq!(find(&two, &[&one]), Some(two.clone()));
+    assert_eq!(find(&format!("{home}/set-up/exact/APP"), &[&one, &two]), None);
+
     // 3. The ticket's images are put in it.
     let images = HostImageFolder { client: &client, machine: &machine, worktree: folder };
     let image = images.make().unwrap().join("image-1.png");

@@ -364,19 +364,27 @@ if [ "$(printf '%s\n%s\n' "$MIN_GIT" "$git_version" | sort -t. -k1,1n -k2,2n -k3
   exit 78
 fi
 CACHE="/Volumes/tempest-cache"
+cache_mounted() {
+  case "$(mount)" in
+  *" on $CACHE ("*) return 0 ;;
+  *) return 1 ;;
+  esac
+}
 for _ in $(seq 1 30); do
-  [ -w "$CACHE" ] && break
+  cache_mounted && break
   sleep 1
 done
-if [ -w "$CACHE" ]; then
+if ! cache_mounted; then
+  echo "warning: the cache disk did not mount; this job builds without a cache." >&2
+  echo "         If it keeps happening, delete the slot's .img file on the host." >&2
+elif [ ! -w "$CACHE" ]; then
+  echo "warning: $(id -un) cannot write to the cache disk; this job builds without a cache." >&2
+else
   mkdir -p "$CACHE/sccache" "$CACHE/cargo"
   touch "$CACHE/.metadata_never_index"
   export SCCACHE_DIR="$CACHE/sccache"
   export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-20G}"
   export CARGO_HOME="$CACHE/cargo"
-else
-  echo "warning: the cache disk did not mount; this job builds without a cache." >&2
-  echo "         If it keeps happening, delete the slot's .img file on the host." >&2
 fi
 
 cd "$HOME/actions-runner"
@@ -394,9 +402,11 @@ run_status=0
 ./run.sh </dev/null || run_status=$?
 # Write the caches out before the VM is stopped, which may not wait for it.
 cd "$HOME"
-if [ -d "$CACHE" ]; then
+if cache_mounted; then
   diskutil unmount force "$CACHE" >/dev/null || true
 fi
+# 255 is ssh's own, for a lost connection.
+[ "$run_status" -ne 255 ] || run_status=1
 exit "$run_status"
 EOF
   if [ "$job_status" -eq 255 ]; then
@@ -413,6 +423,7 @@ run_loop() {
   need tart
   need gh
   need jq
+  need lsof
 
   local once=0
   if [ "${1:-}" = "--once" ]; then

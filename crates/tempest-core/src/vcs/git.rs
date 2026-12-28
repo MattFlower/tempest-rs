@@ -1114,7 +1114,7 @@ mod tests {
     #[test]
     fn parses_the_worktree_list() {
         let output = "worktree /code/app\nHEAD abc\nbranch refs/heads/main\n\nworktree /ws/code-app/feature-x\nHEAD def\nbranch refs/heads/some/other-branch\n\nworktree /ws/code-app/detached\nHEAD 123\ndetached\n\n";
-        for end in [b'\n', b'\0'] {
+        for end in *b"\n\0" {
             let output = output.replace('\n', &char::from(end).to_string());
             let entries = parse_worktree_list(output.as_bytes(), end);
             let summary: Vec<(&str, &str)> =
@@ -1133,7 +1133,7 @@ mod tests {
 
     #[test]
     fn a_worktrees_path_is_kept_byte_for_byte() {
-        for end in [b'\n', b'\0'] {
+        for end in *b"\n\0" {
             let mut output =
                 b"worktree /app\n\nworktree /w/wt-\xff\n\nworktree /w/wt-\xef\xbf\xbd\n\n".to_vec();
             output.iter_mut().filter(|byte| **byte == b'\n').for_each(|byte| *byte = end);

@@ -6157,8 +6157,18 @@ mod tests {
 
         // Without a `.git` folder it waits.
         let set_colocated = |is_colocated: bool, cx: &mut gpui_kit::VisualTestContext| {
-            view.update(cx, |app, cx| {
-                app.core.update(cx, |core, _| core.repos[0].is_colocated = is_colocated);
+            let turn = if is_colocated { "enable" } else { "disable" };
+            let done = std::process::Command::new("jj")
+                .args(["--quiet", "git", "colocation", turn])
+                .current_dir(&scratch.repo)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            view.update(cx, |app, cx| app.refresh_worktrees(cx));
+            eventually(cx, "it is seen without a restart", |cx| {
+                view.read_with(cx, |app, cx| {
+                    app.core.read(cx).repos[0].is_colocated == is_colocated
+                })
             });
         };
         set_colocated(false, cx);

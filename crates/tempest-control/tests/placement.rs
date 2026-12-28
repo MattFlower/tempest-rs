@@ -335,6 +335,21 @@ fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
             .is_ok_and(|args| args.contains("go") && args.contains("not a Jujutsu one"))
     });
 
+    // One started there later is told as well, though only this made the
+    // worktree and the app has not written it down.
+    std::fs::remove_file(far.join(".claude-args")).unwrap();
+    let later = tempest_control::types::LaunchAgentParams {
+        agent: Some(AgentKind::Claude),
+        prompt: Some("again".into()),
+        worktree: Some(there.worktree.path.clone()),
+        ..Default::default()
+    };
+    scratch.control().launch(later).unwrap();
+    eventually("the second agent is told to use git", || {
+        std::fs::read_to_string(far.join(".claude-args"))
+            .is_ok_and(|args| args.contains("again") && args.contains("not a Jujutsu one"))
+    });
+
     // 3. A commit that was not pushed is no base for a run there, whatever
     //    room the host has.
     let hosts_file = scratch.dir.path().join("data").join("hosts.json");

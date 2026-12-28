@@ -1651,11 +1651,11 @@ impl Control {
         });
         let mut start_from = None;
         if let Some(bookmark) = bookmark.filter(|_| want != Want::Here) {
-            let git = {
+            let tools = {
                 let manager = self.manager();
-                tempest_core::pr::Tools::new(manager.config(), manager.resolver()).git
+                tempest_core::pr::Tools::new(manager.config(), manager.resolver())
             };
-            let start = StartOnHost::of_bookmark(&git, &repo.path, bookmark);
+            let start = StartOnHost::of_bookmark(&tools, &repo.path, bookmark);
             // No host could start from one that was not pushed.
             if want == Want::Auto && !start.is_pushed {
                 want = Want::Here;
@@ -3072,6 +3072,50 @@ impl Control {
         })
     }
 
+    /// What the repository of a folder on a machine is kept with here: Git
+    /// when none here is known to be the same.
+    fn vcs_here_of(
+        &self,
+        folders: &hosts::HostFolders,
+        machine: &str,
+        folder: &str,
+        worktree_path: &str,
+    ) -> VcsType {
+        let is_jj = |repo: &hosts::HostRepo| {
+            let local = repo.local_repo.as_deref().map(Path::new);
+            local.is_some_and(|local| {
+                tempest_core::vcs::detect_vcs_type(local).is_ok_and(|vcs| vcs == VcsType::Jj)
+            })
+        };
+        let jj: Vec<String> = folders
+            .repos
+            .iter()
+            .filter(|repo| repo.machine == machine && is_jj(repo))
+            .map(|repo| repo.path.clone())
+            .collect();
+        if jj.is_empty() {
+            return VcsType::Git;
+        }
+        let main = match folders.repo_of(worktree_path) {
+            Some(repo) => Some(repo.path.clone()),
+            // Only the app writes down a worktree that was made, once it sees it.
+            None => {
+                let runner = crate::placement::HcRunner {
+                    client: self.hc.clone(),
+                    machine: machine.to_owned(),
+                };
+                let probe = tempest_core::host_worktrees::probe_repo(&runner, folder);
+                probe.ok().flatten().and_then(|probe| {
+                    tempest_core::host_worktrees::kept_main(&runner, &jj, &probe.main).ok()
+                })
+            }
+        };
+        match main.is_some_and(|main| jj.contains(&main)) {
+            true => VcsType::Jj,
+            false => VcsType::Git,
+        }
+    }
+
     /// Start an agent from this Mac in a folder on an SSH host, as the app
     /// does when a tab is opened there: with the hooks and MCP tools the
     /// helpers there allow, and Keychain variables only where the user
@@ -3125,6 +3169,10 @@ impl Control {
 
         let sender = self.sender(params.from_agent_id.as_deref())?;
         let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let prompt = prompt.map(|prompt| {
+            let vcs = self.vcs_here_of(&host_folders, machine, folder, &worktree_path);
+            tempest_core::host_worktrees::prompt_on_host(vcs, prompt)
+        });
         let header = sender.as_ref().filter(|_| prompt.is_some() && !params.no_header);
         let mcp_hint = self.mcp_hint && agent != AgentKind::Pi;
         let prompt = match (&prompt, header) {

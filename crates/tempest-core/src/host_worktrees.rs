@@ -1328,21 +1328,23 @@ fn create_worktree_in(
     let dest = join_remote_path(&physical(runner, parent)?, new.name);
 
     let mut warnings = Vec::new();
+    let mut fetch_failed = None;
     let has_remote = !git(runner, new.repo, &["remote"], QUICK)?.stdout.trim().is_empty();
     if has_remote {
         let fetched = git(runner, new.repo, &["fetch", "--prune", "origin"], NETWORK)
             .map_err(|error| without_secrets(&error))?;
         if !fetched.succeeded() {
+            let failed = failed_with(runner, new.repo, Source::Remote("origin"), &fetched);
             warnings.push(format!(
-                "The remote could not be fetched there, so the worktree starts from what that machine already had:\n{}",
-                failed_with(runner, new.repo, Source::Remote("origin"), &fetched)
+                "The remote could not be fetched there, so the worktree starts from what that machine already had:\n{failed}"
             ));
+            fetch_failed = Some(failed);
         }
     }
 
     let base = match (new.use_existing_branch, new.start_from) {
         (true, _) => None,
-        (false, Some(start)) => Some(base_named(runner, new.repo, start)?),
+        (false, Some(start)) => Some(base_named(runner, new.repo, start, fetch_failed)?),
         (false, None) => Some(default_base(runner, new.repo)?),
     };
     if let Some(found) = found
@@ -1367,19 +1369,32 @@ fn create_worktree_in(
 
 /// What to start a new branch from for one that starts from the remote's
 /// `branch`. A branch only the clone has is another worktree's, whatever its
-/// name. `create_worktree` has fetched `origin`; a remote by another name is
-/// fetched here.
-fn base_named(runner: &dyn HostRunner, repo: &str, branch: &str) -> Result<String, String> {
+/// name. `create_worktree` has fetched `origin`, or `failed` to, as git said; a
+/// remote by another name is fetched here.
+fn base_named(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+    mut failed: Option<String>,
+) -> Result<String, String> {
     if !is_branch_name(branch) {
         return Err("That is not a branch's name".to_owned());
     }
     if let Some(remote) = tracked_remote(runner, repo)? {
         if remote != "origin" {
-            // One that fails leaves the answer at what is there already.
-            let _ = git(runner, repo, &["fetch", "--quiet", "--end-of-options", &remote], NETWORK)?;
+            let fetch = ["fetch", "--quiet", "--end-of-options", &remote];
+            let fetched = git(runner, repo, &fetch, NETWORK).map_err(|e| without_secrets(&e))?;
+            failed = (!fetched.succeeded())
+                .then(|| failed_with(runner, repo, Source::Remote(&remote), &fetched));
         }
         if ref_exists(runner, repo, &format!("refs/remotes/{remote}/{branch}"))? {
             return Ok(format!("{remote}/{branch}"));
+        }
+        // Whether the remote has it is not known then.
+        if let Some(failed) = failed {
+            return Err(format!(
+                "The remote could not be fetched there, and that machine does not have {branch} from before:\n{failed}"
+            ));
         }
     }
     Err(format!(
@@ -1395,10 +1410,12 @@ const GIT_NOT_JJ: &str = "This worktree is on an SSH host, where the repository 
 
 /// `prompt` for an agent in a worktree on a host, of a repository kept with
 /// `vcs` here. A slash command stays as it is: what follows one is its
-/// arguments.
+/// arguments. One that has the note already gets no second.
 pub fn prompt_on_host(vcs: VcsType, prompt: String) -> String {
-    let is_command = prompt.trim_start().starts_with('/');
-    if vcs == VcsType::Git || is_command || prompt.trim().is_empty() {
+    // A path has another `/`.
+    let first = prompt.split_whitespace().next().unwrap_or_default();
+    let is_command = first.strip_prefix('/').is_some_and(|name| !name.contains('/'));
+    if vcs == VcsType::Git || is_command || first.is_empty() || prompt.ends_with(GIT_NOT_JJ) {
         return prompt;
     }
     format!("{prompt}\n\n{GIT_NOT_JJ}")
@@ -3608,6 +3625,16 @@ mod tests {
         // A clone made by hand can call the remote something else.
         sh(&runner, &repo, "git remote rename origin upstream");
         assert_eq!(make("six", "topic").unwrap().base.as_deref(), Some("upstream/topic"));
+        // Whether it was pushed is not known when the remote cannot be asked.
+        for remote in ["upstream", "origin"] {
+            sh(&runner, &repo, &format!("git remote set-url {remote} /nowhere/app.git"));
+            let why = make("seven", "later").unwrap_err();
+            assert!(why.contains("could not be fetched") && !why.contains("Push it"), "{why}");
+            assert!(why.contains("does not appear to be a git repository"), "{why}");
+            if remote == "upstream" {
+                sh(&runner, &repo, "git remote rename upstream origin");
+            }
+        }
         let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
         assert_eq!(listed.len(), 4, "{listed:?}");
     }
@@ -3618,6 +3645,11 @@ mod tests {
         assert_eq!(said(VcsType::Git, "Fix it"), "Fix it");
         assert_eq!(said(VcsType::Jj, "Fix it"), format!("Fix it\n\n{GIT_NOT_JJ}"));
         assert_eq!(said(VcsType::Jj, "/review 12"), "/review 12");
+        assert_eq!(said(VcsType::Jj, "/review src/a.rs"), "/review src/a.rs");
+        let path = "/src/parser.rs panics";
+        assert_eq!(said(VcsType::Jj, path), format!("{path}\n\n{GIT_NOT_JJ}"));
+        let once = said(VcsType::Jj, "Fix it");
+        assert_eq!(said(VcsType::Jj, &once), once);
         assert_eq!(said(VcsType::Jj, " "), " ");
     }
 

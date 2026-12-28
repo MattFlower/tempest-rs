@@ -323,12 +323,19 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   - An existing bookmark given for it is where it starts, as here, and not the
     branch it has out: `start_from`, taken from the remote (`StartOnHost`
     turns `jj`'s `name@origin` into the branch). Automatic placement stays here
-    for one that was not pushed; a host asked for by name refuses it, also when
-    its clone has a branch of that name, which is another worktree's.
+    for one that was not pushed, or has commits here that were not. `jj` is asked
+    where the bookmark is: git's own branch stays behind when it is moved in a
+    `jj` workspace. A host asked for by name starts from what the remote has, and
+    refuses one it does not have, also when its clone has a branch of that name,
+    which is another worktree's. What is typed in New Worktree is always taken
+    for a bookmark, in the dialog's list or not.
   - `jj` commands in the prepare script fail there, and are reported as any
     failure of it is. An agent Tempest starts there with a prompt is told to use git
     (`prompt_on_host`), as instructions can name `jj`; a prompt that is a slash
-    command is left alone.
+    command is left alone. `Control::launch_on_machine` sees to it for every
+    launch there from this Mac, also in a worktree the app has not listed yet.
+  - Whether there is a `.git` folder is looked at again with the worktrees
+    (`refresh_worktrees`), so turning colocation on needs no restart.
   - A fan-out run's base is often a commit that was not pushed. No host has it,
     so its contestants stay here (`ensure_commit`).
   - Move Worktree to Host is for Git worktrees only.

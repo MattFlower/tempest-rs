@@ -123,7 +123,7 @@ case $(uname -s) in
     ;;
 esac
 [ -d \"$1\" ] || exit 1
-if [ \"$1\" = \"$2\" ]; then printf '\\n%s/' \"$1\"; exit 0; fi
+if [ \"$1\" = \"${2-}\" ]; then printf '\\n%s/' \"$1\"; exit 0; fi
 LC_ALL=C.UTF-8
 shopt -s nocasematch
 look_up() {
@@ -4698,6 +4698,11 @@ mod tests {
         let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app]);
         assert_eq!(at_once(&format!("{app}/")), Some(app.clone()));
         assert_eq!(at_once(&at("Src/Other")), None);
+        // Also in a shell that takes a variable that is not set for an error.
+        let strict = format!("uname() {{ echo {WINDOWS_UNAME}; }}; set -u");
+        for alike in [&[][..], &[app.as_str()]] {
+            assert_eq!(found_after(home.path(), &strict, &twice, alike), Some(at("Src/Other")));
+        }
         if !home.path().join("src").exists() {
             assert_eq!(find(&at("src/My [App]"), &[]), None);
             return;

@@ -824,7 +824,8 @@ impl AppCore {
     /// does not lose it, and stays if it is not among those listed. Working copies the host no longer has are left to
     /// `sync_host_repos`, which also closes what is open in them.
     pub(super) fn keep_on_host(&mut self, path: &str, kept: &KeptOnHost, cx: &mut Context<Self>) {
-        let KeptOnHost { repo, listed, .. } = kept;
+        let KeptOnHost { repo, clone_remote, listed, .. } = kept;
+        self.host_folders.saw_remote(&repo.machine, &repo.path, clone_remote.as_ref());
         self.host_folders.add_repo(repo.clone());
         self.host_folders.add_listed(&repo.machine, &repo.path, listed);
         // The same path can still be listed as another repository's.

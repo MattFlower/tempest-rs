@@ -163,7 +163,11 @@ only: a worktree someone asks for is made where they asked.
   no second agent. A clone made for the ticket is on the record by its path
   (`hostNewClone`), so that it is still saved as Tempest's own (`managed`): only
   while it is there with the remote it had, as the user can have moved it or put
-  another there. That the agent was started is noted by taking a file away
+  another there. One already saved as `managed` stops being that when it is saved
+  again and has another remote than the one on record, or none
+  (`HostFolders::saw_remote`). Nothing looks in between, so look at the remote
+  again before going by `managed`. That a launch did not make its clone says
+  nothing about who did. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
   written again.
 - **A worktree on record counts before it is listed**, in the first poll after

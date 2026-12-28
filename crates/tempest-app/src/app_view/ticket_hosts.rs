@@ -186,6 +186,10 @@ pub(super) struct KeptOnHost {
     /// The address of its remote there, to be compared: `repo` is saved, and
     /// has only what the address comes to.
     pub remote: Option<String>,
+    /// The remote the clone itself was found to have. The one in `repo` is left
+    /// out where the one on record is to stay, and `remote` can be one that only
+    /// the worktree has.
+    pub clone_remote: Option<RemoteId>,
     pub listed: HostListing,
 }
 
@@ -704,7 +708,12 @@ impl TicketHosts {
         };
         Ok(HostTicketWorktree {
             path,
-            kept: KeptOnHost { repo, remote: started.origin, listed: started.listed },
+            kept: KeptOnHost {
+                clone_remote: repo.origin.clone(),
+                repo,
+                remote: started.origin,
+                listed: started.listed,
+            },
             folder,
             branch: started.created.branch,
             made_from,
@@ -810,14 +819,14 @@ impl TicketHosts {
         };
         let runner = self.runner(&repo.machine)?;
         let listed = host_worktrees::list_worktrees(runner.as_ref(), &repo.path)?;
-        if made_from.new_clone.as_ref() == Some(&repo.path) {
-            // Asked of the clone itself, as when it was made: `remote` is what
-            // the worktree has, which can be one of its own.
-            let clone = host_worktrees::probe_repo(runner.as_ref(), &repo.path)
-                .map_err(|error| format!("{}: {error}", one_line(&repo.machine)))?;
-            repo.managed = clone.is_some_and(|clone| made_from.is_new_clone(&clone));
-        }
-        Ok(Found::Kept(KeptOnHost { repo, remote, listed }))
+        // Asked of the clone itself, as when it was made: `remote` is what the
+        // worktree has, which can be one of its own. Asked of every clone, as
+        // one that was on record as Tempest's may be another by now.
+        let clone = host_worktrees::probe_repo(runner.as_ref(), &repo.path)
+            .map_err(|error| format!("{}: {error}", one_line(&repo.machine)))?;
+        repo.managed = clone.as_ref().is_some_and(|clone| made_from.is_new_clone(clone));
+        let clone_remote = clone.and_then(|clone| clone.origin).as_deref().map(RemoteId::of_clone);
+        Ok(Found::Kept(KeptOnHost { repo, remote, clone_remote, listed }))
     }
 
     /// The clone of a worktree that [`Self::find`] looks for, and the address of

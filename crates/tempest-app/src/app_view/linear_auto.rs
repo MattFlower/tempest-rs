@@ -6618,17 +6618,23 @@ mod tests {
         // 4. An agent that was started is there, whatever has become of the
         //    remote: its worktree is only listed. That does not make the clone
         //    one for new tickets: the remote on record stays. Nor is it the one
-        //    that Tempest made.
+        //    that Tempest made, though it was saved as that, whether or not this
+        //    was the launch it was cloned for.
         set_remote(Some(another));
         let on_record = crate::app_view::ticket_hosts::on_record(own);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.repos[0].origin.clone_from(&on_record);
-                core.host_folders.repos[0].managed = false;
             });
         });
-        for started in [false, true] {
-            record(&made.made_from, started);
+        let later = MadeFrom { new_clone: None, ..made.made_from.clone() };
+        for (made_from, started) in
+            [(&made.made_from, false), (&made.made_from, true), (&later, true)]
+        {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| core.host_folders.repos[0].managed = true);
+            });
+            record(made_from, started);
             if started {
                 view.update(cx, |app, cx| {
                     app.core.update(cx, |core, cx| core.list_started_launches(cx));
@@ -6638,13 +6644,15 @@ mod tests {
             }
             eventually(cx, "it is listed", |_| !file.exists());
             assert!(is_saved(&paths, &made.path), "started: {started}");
+            view.read_with(cx, |app, cx| {
+                let clone = &app.core.read(cx).host_folders.repos[0];
+                assert_eq!((&clone.origin, clone.managed), (&on_record, false), "{made_from:?}");
+            });
         }
         assert_eq!(agents(), 1);
         view.read_with(cx, |app, cx| {
             let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
             assert!(!told.contains("Could not list"), "{told}");
-            let clone = &app.core.read(cx).host_folders.repos[0];
-            assert_eq!((&clone.origin, clone.managed), (&on_record, false));
         });
 
         // 5. It is the clone's own remote that tells, not one that only the

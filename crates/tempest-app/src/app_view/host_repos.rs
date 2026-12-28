@@ -734,6 +734,7 @@ impl AppView {
             managed: started.cloned == Some(Cloned::New),
         };
         self.core.update(cx, |core, _| {
+            core.host_folders.saw_remote(machine, &started.repo, kept.origin.as_ref());
             let known = core.host_folders.repo_at(machine, &started.repo);
             if let Some(on_record) = known.and_then(|known| known.origin.clone())
                 && request.because.is_some()
@@ -968,6 +969,7 @@ impl AppView {
                         managed: false,
                     };
                     this.core.update(cx, |core, _| {
+                        core.host_folders.saw_remote(&machine, &main, kept.origin.as_ref());
                         core.host_folders.add_repo(kept);
                     });
                     this.apply_listed_worktrees(&machine, &main, &listed, &[], window, cx);
@@ -1719,7 +1721,7 @@ mod tests {
                         name: "r".into(),
                         local_repo: Some("/here".into()),
                         origin: on_record.map(RemoteId::of_clone),
-                        managed: false,
+                        managed: true,
                     });
                 });
                 let (mut request, mut started) = task(listing(start, 0, &["/r", "/w/task"]));
@@ -1734,6 +1736,8 @@ mod tests {
                     Some(RemoteId::of_clone(then)),
                     "{because:?}, {cloned:?}, {on_record:?}"
                 );
+                // Whoever chose the host, Tempest did not make this one.
+                assert_eq!(there.managed, on_record.is_none(), "{because:?}, {cloned:?}");
             }
         });
     }
@@ -2207,6 +2211,30 @@ mod tests {
                         && !there.managed
                         && kept.worktrees_of(there).len() == 2
                 })
+            })
+        });
+
+        // 8. One on record as made by Tempest is not that any more once it is
+        //    found there without its remote.
+        let removed = std::process::Command::new("git")
+            .args(["remote", "remove", "origin"])
+            .current_dir(&clone)
+            .status()
+            .unwrap();
+        assert!(removed.success());
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.repos[0].managed = true;
+                core.host_folders.folders.clear();
+                core.host_folders
+                    .add("box", &format!("{far_home}/tempest/worktrees/repos-app/far-one"));
+            });
+            app.sync_host_repos("box", true, window, cx);
+        });
+        eventually(cx, "the clone is not taken for Tempest's", |cx| {
+            view.read_with(cx, |app, cx| {
+                let there = app.core.read(cx).host_folders.repo_at("box", &clone);
+                there.is_some_and(|there| !there.managed && there.origin.is_some())
             })
         });
     }

@@ -406,9 +406,31 @@ pub fn normalize_remote_endpoint(url: &str) -> Option<String> {
 
 /// Whether two remotes' addresses lead to the same repository on the same
 /// server. Stricter than [`host_worktrees::same_remote`]: another port can be
-/// another server, and paths that differ in case other repositories.
+/// another server, and paths that differ in case, or start in the homes of
+/// different users, other repositories.
 pub fn same_endpoint(a: &str, b: &str) -> bool {
-    normalize_remote_endpoint(a).is_some_and(|a| normalize_remote_endpoint(b) == Some(a))
+    let leads_to = |url| Some((normalize_remote_endpoint(url)?, home_started_from(url)));
+    leads_to(a).is_some_and(|a| leads_to(b) == Some(a))
+}
+
+/// Whose home on the server the path of an ssh address starts from, if it does:
+/// `alice` for `alice@host:app.git`, and nobody's name where it gives none. None
+/// for `git` too: that is how forges are reached, where the path says it all.
+fn home_started_from(url: &str) -> Option<&str> {
+    let url = url.trim();
+    let (authority, from_home) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            (authority, host_worktrees::is_over_ssh(scheme) && path.starts_with('~'))
+        }
+        None => {
+            let (authority, path) = url.split_once(':')?;
+            (authority, !path.starts_with('/'))
+        }
+    };
+    let sign_in = authority.rsplit_once('@').map_or("", |(sign_in, _)| sign_in);
+    let user = sign_in.split_once(':').map_or(sign_in, |(user, _)| user);
+    (from_home && user != "git").then_some(user)
 }
 
 fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
@@ -3988,6 +4010,22 @@ mod tests {
         assert!(same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/app"));
         assert!(!same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/App"));
         assert!(!same_endpoint("/tmp/repo.git", "/tmp/repo.git"));
+        // A path that starts in someone's home is another one in another's.
+        for (a, b, same) in [
+            ("alice@git.corp:app.git", "bob@git.corp:app.git", false),
+            ("alice@git.corp:app.git", "git@git.corp:app.git", false),
+            ("alice@git.corp:app.git", "git.corp:app.git", false),
+            ("alice@git.corp:app.git", "https://git.corp/app", false),
+            ("ssh://alice@git.corp/~/app", "ssh://bob@git.corp/~/app", false),
+            ("ssh://alice:pw@git.corp/~/app", "ssh://alice@git.corp/~/app", true),
+            ("alice@git.corp:app.git", "alice@GIT.corp:app", true),
+            ("alice@git.corp:/srv/app.git", "bob@git.corp:/srv/app.git", true),
+            ("ssh://alice@git.corp/srv/app", "ssh://bob@git.corp/srv/app", true),
+            ("git@git.corp:app.git", "ssh://git@git.corp/app.git", true),
+        ] {
+            assert_eq!(same_endpoint(a, b), same, "{a} {b}");
+            assert_eq!(same_endpoint(b, a), same, "{b} {a}");
+        }
         assert_eq!(normalize_remote_endpoint("/tmp/repo.git"), None);
         assert_eq!(normalize_remote_endpoint("file:///tmp/repo.git"), None);
     }

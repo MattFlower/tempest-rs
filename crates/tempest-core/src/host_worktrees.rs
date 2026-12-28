@@ -150,7 +150,7 @@ pub fn without_sign_in(url: &str) -> String {
     }
 }
 
-fn is_over_ssh(scheme: &str) -> bool {
+pub(crate) fn is_over_ssh(scheme: &str) -> bool {
     ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh))
 }
 

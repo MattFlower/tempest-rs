@@ -806,8 +806,9 @@ impl AppCore {
             .collect()
     }
 
-    /// The label that sends tickets to `machine`, once it is known what it
-    /// runs; none when that is what this Mac runs, which takes them itself.
+    /// The label that sends tickets to `machine` even while this Mac is free,
+    /// once it is known what it runs; none when that is what this Mac runs,
+    /// which only sends tickets there when busy.
     pub(super) fn ticket_label_of(&self, machine: &str) -> Option<&'static str> {
         let os = self.host_helpers.get(machine).and_then(hosts::HostHelperUiState::os)?;
         (!runs_here(&[os])).then(|| os.label())

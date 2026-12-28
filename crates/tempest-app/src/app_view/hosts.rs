@@ -208,6 +208,15 @@ impl AppCore {
         self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
     }
 
+    /// Take a host for one that runs the same system as this machine.
+    #[cfg(test)]
+    pub(super) fn pretend_local(&mut self, machine: &str, home: &str) {
+        let target = tempest_core::host_helpers::HostTarget::local()
+            .unwrap_or(tempest_core::host_helpers::HostTarget::DarwinAarch64);
+        let status = HostHelpersStatus::Missing { target, home: home.to_owned() };
+        self.host_helpers.insert(machine.to_owned(), HostHelperUiState::Status(status));
+    }
+
     /// The paths of the folders on hosts, as worktrees.
     pub(super) fn host_worktree_paths(&self) -> Vec<String> {
         self.host_folders.folders.iter().map(HostFolder::worktree_path).collect()
@@ -3455,7 +3464,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             Some(label) => {
                 format!("Take new worktrees when this Mac is busy, and tickets labelled {label}")
             }
-            None => "Take new worktrees when this Mac is busy".to_owned(),
+            None => "Take new worktrees and tickets when this Mac is busy".to_owned(),
         };
         let (work_view, work_machine) = (view.clone(), name.clone());
         let work_row = div()

@@ -3,9 +3,14 @@
 //! A ticket labelled with an operating system (`macos`, `linux`,
 //! `windows`: [`HostOs`]) is only worked on where that system runs. One
 //! this Mac cannot take goes to a connected host that takes new worktrees
-//! and runs it, or is left alone, unclaimed, until there is one. What a
-//! host runs is what checking its helpers says; nobody configures it. One that
-//! runs Windows needs Git for Windows as well ([`tempest_hc::windows`]).
+//! and runs it, or is left alone, unclaimed, until there is one. One this
+//! Mac can take stays here while this Mac is under its placement limits;
+//! when this Mac is busy, a connected host that takes new worktrees, runs
+//! an allowed system (this Mac's when unlabelled, or any labelled system),
+//! has the agent and has room takes it, falling back to this Mac if none
+//! can. What a host runs is what checking its helpers says; nobody
+//! configures it. One that runs Windows needs Git for Windows as well
+//! ([`tempest_hc::windows`]).
 //!
 //! [`TicketHosts`] is made on the main thread for one poll and used off it.
 //! Nothing here knows the app's state; `AppCore::ticket_hosts` hands over what
@@ -41,6 +46,12 @@ use tempest_hc::windows::needs_git;
 /// Whether a ticket that asks for `systems` can be worked on on this Mac.
 pub(super) fn runs_here(systems: &[HostOs]) -> bool {
     systems.is_empty() || HostOs::local().is_some_and(|os| systems.contains(&os))
+}
+
+/// The systems a host must run to take a ticket that asks for `systems`.
+/// Without labels, only hosts running this Mac's system count.
+fn host_systems(systems: &[HostOs]) -> Vec<HostOs> {
+    if systems.is_empty() { HostOs::local().into_iter().collect() } else { systems.to_vec() }
 }
 
 /// Whether a folder is there: 0 if so, 1 if not, and 2 when that cannot be
@@ -125,6 +136,23 @@ pub(super) struct TicketHosts {
     unfit: RefCell<HashSet<String>>,
 }
 
+/// Where a ticket is to be worked on, holding its machine's room until a
+/// worktree is made or this is dropped.
+pub(super) enum TicketTarget {
+    Here(ReservationGuard),
+    Host(TicketPlace),
+}
+
+impl TicketTarget {
+    /// Whether it still suits a ticket that now asks for `systems`.
+    pub fn suits(&self, systems: &[HostOs]) -> bool {
+        match self {
+            Self::Here(_) => runs_here(systems),
+            Self::Host(place) => place.suits(systems),
+        }
+    }
+}
+
 /// A host chosen for a ticket. Its room is held until this is dropped or a
 /// worktree is made.
 pub(super) struct TicketPlace {
@@ -204,10 +232,11 @@ pub(super) enum NotMade<W> {
     /// `what` came in its way while the host was at work. The worktree and
     /// its branch are gone again, unless `left` says what could not be, after
     /// what went wrong on the hosts tried before.
-    InTheWay {
-        what: W,
-        left: Option<String>,
-    },
+    InTheWay { what: W, left: Option<String> },
+    /// No host got as far as starting a worktree: if the ticket can run here,
+    /// this Mac may still take it.
+    BeforeStart(String),
+    /// Making the worktree on a host had already begun, so it may exist there.
     Failed(String),
 }
 
@@ -388,10 +417,59 @@ impl TicketHosts {
         look(Some(&HostHelperPaths::from_home(helpers.home())?.bin_dir()))
     }
 
-    /// Choose a host that runs one of `systems`, and hold its room. `Err`
-    /// says why the ticket has to wait.
+    /// Hold room on this Mac until a worktree is made or this is dropped.
+    /// Reserves nothing when herdr-core is not running.
+    pub fn reserve_here(&self) -> ReservationGuard {
+        let id = self
+            .core
+            .is_some()
+            .then(|| {
+                placement::place(
+                    &self.paths,
+                    &placement::Snapshot::default(),
+                    &placement::Want::Here,
+                )
+                .reservation
+            })
+            .flatten();
+        ReservationGuard::new(&self.paths, id)
+    }
+
+    fn reserve_here_with(&self, snapshot: &placement::Snapshot) -> ReservationGuard {
+        let placed = placement::place(&self.paths, snapshot, &placement::Want::Here);
+        ReservationGuard::new(&self.paths, placed.reservation)
+    }
+
+    /// Choose where a ticket that can run here goes, holding its machine's
+    /// room until the worktree is made or this is dropped.
+    ///
+    /// While this Mac is under its placement limits (or for a non-Git
+    /// repository), it stays here and no host is measured. When this Mac is
+    /// busy, a connected host that takes work, runs an allowed system, has
+    /// the agent and has room takes it; if none can, it stays here.
+    pub fn place_or_here(&self, systems: &[HostOs]) -> TicketTarget {
+        let Some((client, _)) = &self.core else {
+            return TicketTarget::Here(ReservationGuard::new(&self.paths, None));
+        };
+        if self.repo.vcs_type != VcsType::Git {
+            return TicketTarget::Here(self.reserve_here());
+        }
+        let here = snapshot(client, &self.config, &self.folders, &[]);
+        if let Some(placed) = placement::place_here_if_free(&self.paths, &here) {
+            return TicketTarget::Here(ReservationGuard::new(&self.paths, placed.reservation));
+        }
+        match self.place(systems) {
+            Ok(place) => TicketTarget::Host(place),
+            Err(_) => TicketTarget::Here(self.reserve_here_with(&here)),
+        }
+    }
+
+    /// Choose a host that runs one of `systems` (or this Mac's system when
+    /// `systems` is empty), and hold its room. `Err` says why the ticket has
+    /// to wait.
     pub fn place(&self, systems: &[HostOs]) -> Result<TicketPlace, String> {
-        let names = HostOs::names(systems);
+        let asked = host_systems(systems);
+        let names = HostOs::names(&asked);
         let (client, _) = self.core()?;
         if self.repo.vcs_type != VcsType::Git {
             return Err("only Git repositories can have worktrees on hosts".to_owned());
@@ -406,7 +484,7 @@ impl TicketHosts {
                 .into_iter()
                 .filter_map(|machine| {
                     let known = self.system_of(client, &machine)?;
-                    systems.contains(&known.1).then_some((machine, known))
+                    asked.contains(&known.1).then_some((machine, known))
                 })
                 .collect();
         let mut why_not = None;
@@ -470,7 +548,7 @@ impl TicketHosts {
             drop(place);
             place = match self.place(systems) {
                 Ok(next) => next,
-                Err(_) => return Err(listed_errors(&errors).into()),
+                Err(_) => return Err(NotMade::BeforeStart(listed_errors(&errors))),
             };
         };
         self.make_in(place, checkout, detail, in_the_way).map_err(|not_made| {
@@ -479,6 +557,7 @@ impl TicketHosts {
                 listed_errors(&errors)
             };
             match not_made {
+                NotMade::BeforeStart(error) => NotMade::BeforeStart(with_earlier(error)),
                 NotMade::Failed(error) => NotMade::Failed(with_earlier(error)),
                 NotMade::InTheWay { what, left } => {
                     NotMade::InTheWay { what, left: left.map(with_earlier) }
@@ -838,6 +917,13 @@ impl TicketHosts {
                 "the remote of {path} on {machine} is not what it was when its worktree was made"
             )
         }))
+    }
+
+    /// Whether `place` has asked `machine` what it runs or whether it has the
+    /// agent in this poll.
+    #[cfg(test)]
+    pub fn touched_host(&self, machine: &str) -> bool {
+        self.systems.borrow().contains_key(machine) || self.has_agent.borrow().contains_key(machine)
     }
 }
 

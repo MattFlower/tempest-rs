@@ -785,7 +785,7 @@ mod tests {
                     (0..random(6)).for_each(|_| text.push_str(BITS[random(BITS.len())]));
                 }
                 match c {
-                    ' ' => text.push_str([" ", "\n", "\r\n", "\x1bE", "\u{2028}"][random(5)]),
+                    ' ' => text.push_str([" ", "\n", "\r\n", "\x1bE", "\u{2028}", "\t"][random(6)]),
                     c => text.push(c),
                 }
             }

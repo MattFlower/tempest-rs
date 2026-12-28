@@ -94,7 +94,7 @@ fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
 pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     let worktree = &result.worktree;
     let mut lines = vec![
-        format!("Created worktree {}/{}", worktree.repo_name, worktree.name),
+        format!("Created worktree {}/{}", one_line(&worktree.repo_name), worktree.name),
         format!("  id:   {}", worktree.id),
     ];
     lines.extend(worktree.title.iter().map(|title| format!("  title: {title}")));
@@ -886,6 +886,10 @@ mod tests {
             "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  issue: OPS-7 Fix login   \
              host: staging (https://example.test/OPS-7)"
         );
+        // A tab in the repository's folder name does not split the line.
+        let mut tabbed = linked.clone();
+        tabbed.worktree.repo_name = "my\tapi".into();
+        assert!(created_worktree(&tabbed).starts_with("Created worktree my api/fix\n"));
         // That no agent could be started is an error of its own.
         let alone = CreateWorktreeResult {
             issue: None,

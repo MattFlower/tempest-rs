@@ -569,14 +569,15 @@ fn sanitize_issue_text(text: &str) -> String {
 /// Unicode's line breaks other than CR and LF.
 const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
 
-/// A name or title as Tempest shows it: on one line, without terminal escape
-/// sequences.
+/// A name or title as Tempest shows it: on one line, without tabs or terminal
+/// escape sequences. For showing only: a path no longer leads anywhere if this
+/// changed it.
 pub fn one_line(text: &str) -> String {
     // Some of these are control characters, which would be dropped with nothing
     // left between the words. ESC E is a line break too. It is kept, as it also
     // ends an escape sequence left open.
     let text = text.replace(OTHER_BREAKS, "\n").replace("\x1bE", "\n\x1bE");
-    sanitize_issue_text(&text).trim().replace('\n', " ")
+    sanitize_issue_text(&text).trim().replace(['\n', '\t'], " ")
 }
 
 /// What went wrong, on one line, for a notice that says other things as well.
@@ -1596,6 +1597,8 @@ mod tests {
             ("Fix\x1bElogin", "Fix login"),
             ("Fix \x1b]8;;https://example.test\x1bElogin", "Fix Elogin"),
             ("\x1b[31m\n", ""),
+            ("my\trepo", "my repo"),
+            ("\tmy\x1b[0m\trepo\t", "my repo"),
             ("Fix \x1b(Blogin \x1b$Bonce \x1b$(Dagain", "Fix login once again"),
             ("Fix\x1b(\nlogin", "Fix login"),
             ("Fix \x1b Glogin", "Fix login"),

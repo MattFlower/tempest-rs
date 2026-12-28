@@ -510,10 +510,13 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
     to `exec_argv` or `call_within` (20 s for the rest). `exec_argv` gives its
     program what is left. A `machine.exec` by `call_within` only waits that long:
     the `timeout` in its parameters is sent as given, so the program can outlive
-    the wait. With nothing left the operation is not sent: it would be carried
-    out after its caller was told that it was not. A plain connection waits for
-    the answer beyond its timeout, since there it is needed to run a script at
-    all, not only to refuse it.
+    the wait. With nothing left the operation is not sent. For all but
+    `exec_argv`, which waits 20 s longer than its program is given, the deadline
+    is looked at right before the send, with the connection in hand
+    (`send_before`). `Timeout` still never means that an operation was not
+    carried out: one sent in time can be answered too late, on any connection.
+    A plain connection waits for the answer beyond its timeout, since there it
+    is needed to run a script at all, not only to refuse it.
 
 Nothing on a Mac can stand in for such a host.
 `crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real

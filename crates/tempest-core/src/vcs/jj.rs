@@ -699,6 +699,10 @@ impl VcsProvider for JjProvider {
             .collect())
     }
 
+    fn is_worktree_at(&self, path: &Path) -> bool {
+        self.is_own_workspace(path)
+    }
+
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
         // Nothing is deleted that is not this repository's workspace.
         if path.exists() && !self.is_own_workspace(path) {

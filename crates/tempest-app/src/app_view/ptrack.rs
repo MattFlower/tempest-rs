@@ -363,7 +363,7 @@ mod tests {
 
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
     use tempest_core::config::{IssueTracker, LinearRepoConfig, RepoSettings};
-    use tempest_linear::fake::{FakeLinear, issue_json, ptrack_issue_json};
+    use tempest_linear::fake::{FakeLinear, comment_json, issue_json, ptrack_issue_json};
     use tempest_linear::{
         Auth, Credentials, LinearClient, LinearIssueProvider, MemoryStore, Saved,
     };
@@ -943,6 +943,139 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// Tempest ended while it saved a ticket's images. The next one gets them
+    /// again, from the tracker the ticket is in whichever the repository uses
+    /// by then, or has the agent start without them.
+    #[gpui_kit::test]
+    fn a_ticket_left_while_its_images_were_saved_gets_them_again(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (_linear, ptrack, repo) = connect_both(&view, cx);
+        let png = b"\x89PNG\r\n\x1a\n";
+        ptrack.add_file("/images/10cd", png);
+        let text = "![image.png](/images/10cd)";
+        ptrack.add_issue(ptrack_issue_json("PTR-1", "With an image", text, "me/ptr-1"));
+        let poll = |settings: RepoSettings, cx: &mut VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.first_prompts.clear();
+                    core.linear_auto.recovered_on_startup.clear();
+                    core.repo_settings.insert(repo.path.clone(), settings);
+                    core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+                });
+            });
+            eventually(cx, "the poll ends", |cx| {
+                view.read_with(cx, |app, cx| {
+                    !app.core.read(cx).linear_auto.in_flight_repos.contains(&repo.path)
+                })
+            });
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let prompt = core.first_prompts.values().next().expect("the agent's prompt");
+                (prompt.clone(), core.notice.as_deref().unwrap_or_default().to_owned())
+            })
+        };
+        let pickup = |team: &str, prompt: &str| {
+            Some(LinearRepoConfig {
+                auto_pickup: Some(true),
+                team_key: Some(team.into()),
+                max_concurrent: Some(1),
+                extra_prompt: Some(prompt.into()),
+                ..Default::default()
+            })
+        };
+        poll(
+            RepoSettings {
+                issue_tracker: Some(IssueTracker::Ptrack),
+                ptrack: pickup("PTR", "For ptrack"),
+                ..Default::default()
+            },
+            cx,
+        );
+        let (made, linked, paths) = view.read_with(cx, |app, cx| {
+            let made = worktree_of(app, &repo, IssueTracker::Ptrack, "PTR-1", cx).unwrap();
+            let core = app.core.read(cx);
+            (made.path.clone(), core.issue_links[&made.path].clone(), core.paths.clone())
+        });
+        let file = paths.root().join("linear-pending-launches.json");
+        assert!(!file.exists(), "its agent was started");
+
+        let leave = |comments: usize| {
+            let left = serde_json::json!({ &made: {
+                "tracker": "ptrack", "repoId": repo.id, "repoPath": repo.path,
+                "worktreePath": made, "issueLabel": "PTR-1", "issueTitle": "With an image",
+                "agentKind": "claude", "prompt": "As it was on record", "comments": comments,
+                "imagesOf": linked,
+            }});
+            std::fs::write(&file, left.to_string()).unwrap();
+        };
+        let in_linear_now = || RepoSettings {
+            issue_tracker: Some(IssueTracker::Linear),
+            linear: pickup("NONE", "For Linear"),
+            ptrack: pickup("PTR", "For ptrack"),
+            ..Default::default()
+        };
+        leave(0);
+        let (prompt, told) = poll(in_linear_now(), cx);
+        assert!(!file.exists());
+        // What was saved before is not touched.
+        let image = format!("{made}/.tempest/issue-images-2/image-1.png");
+        assert_eq!(std::fs::read(&image).unwrap(), png);
+        assert!(prompt.contains(&format!("\n- @{image} (image.png, ")), "{prompt}");
+        assert!(prompt.ends_with("For ptrack"), "{prompt}");
+        assert!(told.starts_with("Resumed agent for ptrack issue PTR-1 "), "{told}");
+        assert!(!told.contains("did not get"), "{told}");
+
+        // The prompt on record has all the comments, and is not given up for
+        // one that would lack some. Without any there is nothing to lack.
+        ptrack.set_comments_error(Some("busy"));
+        leave(0);
+        let (prompt, _) = poll(in_linear_now(), cx);
+        assert!(prompt.contains("/issue-images-3/image-1.png (image.png, "), "{prompt}");
+        leave(1);
+        let (prompt, told) = poll(in_linear_now(), cx);
+        assert!(!file.exists());
+        assert_eq!(prompt, "As it was on record");
+        let expected = "The agent did not get the images of ptrack issue PTR-1: Could not fetch";
+        assert!(told.contains(expected), "{told}");
+        ptrack.set_comments_error(None);
+
+        // The ticket is as it is now, and an image that cannot be had is no
+        // reason not to start it.
+        leave(0);
+        let comment = comment_json("c1", "Matt", "![gone](/images/20)", "2026-12-27T10:00:00.000Z");
+        ptrack.add_comment("PTR-1", comment);
+        let (prompt, told) = poll(in_linear_now(), cx);
+        assert!(prompt.contains("/issue-images-4/image-1.png (image.png, "), "{prompt}");
+        assert!(prompt.contains("\n- gone, shown as /images/20: ptrack: HTTP 404"), "{prompt}");
+        assert!(told.contains("did not get 1 image of ptrack issue PTR-1"), "{told}");
+
+        // Fewer comments than before are fine if those are all there are now,
+        // and not if the server stopped before the end.
+        for (all, on_record) in [(true, false), (false, true)] {
+            leave(300);
+            if !all {
+                ptrack.set_comments_repeat_cursor(true);
+                for n in 0..120 {
+                    let (id, when) = (format!("more-{n}"), "2026-12-27T11:00:00.000Z");
+                    ptrack.add_comment("PTR-1", comment_json(&id, "Matt", "More", when));
+                }
+            }
+            let (prompt, told) = poll(in_linear_now(), cx);
+            assert_eq!(prompt == "As it was on record", on_record, "{prompt}");
+            assert_eq!(told.contains("not all of its comments could be read"), on_record, "{told}");
+        }
+
+        // Another folder that is where the worktree was gets none of them.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::rename(&made, format!("{made}-moved")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &made).unwrap();
+        ptrack.set_comments_repeat_cursor(false);
+        leave(0);
+        let (_, told) = poll(in_linear_now(), cx);
+        assert!(told.contains("its worktree is no longer there"), "{told}");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
     /// What keeps a ticket from being picked up is work on that ticket, or on

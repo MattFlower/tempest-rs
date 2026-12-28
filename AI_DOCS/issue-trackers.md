@@ -220,7 +220,8 @@ place that makes a prompt from an issue does three things:
 2. `DownloadedImages::save`, into `.tempest/issue-images` in the worktree. All
    agents may read there without asking. The folder has a `.gitignore` of `*`,
    so nothing is committed, and it goes with the worktree. Only this user can
-   read it, and nothing already there is written over.
+   read it, and nothing already there is written over: where that name is taken
+   the folder is `issue-images-2`, and so on up to 9.
 3. `SavedImages` into `issue_agent_prompt` or `auto_pickup_agent_prompt`, and its
    `warning` to the user.
 
@@ -242,6 +243,19 @@ place that makes a prompt from an issue does three things:
 - GitHub issues are not covered: they do not go through `tempest-linear`.
 - **On a host** the images are sent over herdr-core instead
   (`tempest-control::host_images`), into the same folder of the worktree there.
+- **Automatic pickup records the launch before it saves them**
+  (`PendingLinearLaunch::record_with_images`): on a host they take several calls
+  each, and a Tempest that ends meanwhile must not leave a ticket In Progress
+  with no agent. The prompt on record says the images are missing until they are
+  there, and `imagesOf` says whose they are. The next run reads the ticket again
+  (the addresses can have expired), saves them in a new folder, since the host
+  can still be writing in the old one, and makes the prompt anew. Right before
+  it saves them it asks again whether the worktree is still the ticket's. If the
+  host cannot be asked, `imagesOf` stays for the next try. If the ticket
+  cannot be read, or fewer of its comments than the prompt on record has
+  (`comments`), the agent starts with that prompt and the user is told. What the
+  user is to hear of the images is on record too (`imagesWarning`), for when
+  Tempest ends once more before the agent is started.
 
 ## Testing
 

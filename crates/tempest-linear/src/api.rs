@@ -968,6 +968,12 @@ impl LinearClient {
     /// Comments are fetched in a separate query so a comment error or timeout
     /// never disguises an existing issue as missing or blocks worktree creation.
     pub fn issue(&self, id: &str) -> Result<Option<Issue>> {
+        Ok(self.issue_and_warning(id)?.map(|(issue, _)| issue))
+    }
+
+    /// [`Self::issue`], and what went wrong if its comments could not all be
+    /// loaded.
+    pub fn issue_and_warning(&self, id: &str) -> Result<Option<(Issue, Option<String>)>> {
         let client = self.on_connected_server()?;
         let fetched = if let Some(mcp_server) = client.claude_mode()? {
             claude::issue_without_comments(&*client.claude, mcp_server.as_deref(), id)?
@@ -986,11 +992,11 @@ impl LinearClient {
         match fetched {
             Some(mut issue) => {
                 client.read_all_labels(&mut issue.summary)?;
-                let (comments, comments_truncated, _warning) =
+                let (comments, comments_truncated, warning) =
                     client.load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
                 issue.comments = comments;
                 issue.comments_truncated = comments_truncated;
-                Ok(Some(issue))
+                Ok(Some((issue, warning)))
             }
             None => Ok(None),
         }

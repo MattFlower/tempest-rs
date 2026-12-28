@@ -242,6 +242,10 @@ pub trait VcsProvider: Send + Sync {
             .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
     }
 
+    /// Whether the directory at `path` is a worktree of this repository. The
+    /// VCS can still list one there after something else took its place.
+    fn is_worktree_at(&self, path: &Path) -> bool;
+
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,

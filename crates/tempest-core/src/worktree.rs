@@ -1750,6 +1750,14 @@ impl WorktreeManager {
             .unwrap_or_else(|_| entry.worktrees.clone())
     }
 
+    /// Whether a worktree of a repository is at `path` itself, and not a link
+    /// or something else that was put there since it was made.
+    pub fn is_worktree_at(&self, repo_id: &str, path: &str) -> bool {
+        let path = Path::new(path);
+        path.symlink_metadata().is_ok_and(|found| found.is_dir())
+            && self.entry(repo_id).is_some_and(|entry| entry.provider.is_worktree_at(path))
+    }
+
     /// Refresh every repository and return the ones whose set of worktrees
     /// changed, to pick up worktrees added, removed or given a title outside
     /// Tempest.
@@ -2219,6 +2227,34 @@ mod tests {
         assert_eq!(changes[0].0, repo.id);
         assert_eq!(names(&changes[0].1), ["default", "elsewhere"]);
         assert!(manager.check_for_worktree_changes().is_empty());
+    }
+
+    #[test]
+    fn what_was_put_in_a_worktrees_place_is_not_taken_for_it() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let add = |name: &str| {
+            let path = fixture.root.join(name);
+            sh(&repo_path, &format!("git worktree add -q -b {name} '{}'", path.display()));
+            path
+        };
+        let (path, sibling) = (add("one"), add("two"));
+        let is_there = || manager.is_worktree_at(&repo.id, path.to_str().unwrap());
+        assert!(is_there());
+
+        std::fs::rename(&path, fixture.root.join("moved")).unwrap();
+        assert!(!is_there(), "nothing is there");
+        std::os::unix::fs::symlink(&sibling, &path).unwrap();
+        assert!(!is_there(), "a link to another worktree");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!is_there(), "a plain folder");
+        std::fs::remove_dir(&path).unwrap();
+        let another = git_repo(&fixture.root, "another");
+        std::fs::rename(another, &path).unwrap();
+        assert!(!is_there(), "another repository");
     }
 
     #[test]

@@ -38,7 +38,7 @@ use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
 use tempest_core::types::{AgentKind, PaneTabKind};
 use tempest_core::worktree::{SourceRepo, Worktree};
-use tempest_linear::{ClaimOutcome, Error as LinearError, TeamWithStates};
+use tempest_linear::{ClaimOutcome, Error as LinearError, Providers, TeamWithStates};
 
 use super::core::AppCore;
 use super::ticket_hosts::{
@@ -235,6 +235,27 @@ fn agent_cap_wait_message(active: usize, cap: usize) -> String {
     )
 }
 
+/// What the settings add to the prompts of tickets from one tracker.
+#[derive(Clone, Debug, Default)]
+struct PromptSettings {
+    request_pr: bool,
+    /// Instructions for every repository, and for this one.
+    everywhere: Option<String>,
+    here: Option<String>,
+}
+
+impl PromptSettings {
+    fn prompt(&self, issue: &IssueDetail, images: &SavedImages) -> String {
+        auto_pickup_agent_prompt(
+            issue,
+            images,
+            self.request_pr,
+            self.everywhere.as_deref(),
+            self.here.as_deref(),
+        )
+    }
+}
+
 /// Durable record of a newly created ticket worktree whose agent has not yet
 /// finished launching. Persisted to `linear-pending-launches.json` so a crash
 /// or restart between `create_worktree_from_issue` and `control.launch` resumes
@@ -251,6 +272,13 @@ struct PendingLinearLaunch {
     issue_title: String,
     agent_kind: AgentKind,
     prompt: String,
+    /// How many of the ticket's comments `prompt` was made from.
+    comments: usize,
+    /// The ticket, while its images are not all saved in the worktree. `prompt`
+    /// says so until they are, and the next run gets them again.
+    images_of: Option<LinkedIssue>,
+    /// What the user is to be told about them once the agent is started.
+    images_warning: Option<String>,
     /// What tells the clone a worktree on a host was made in.
     made_from: MadeFrom,
     /// Names the file that is there until the agent of a worktree on a host
@@ -270,6 +298,9 @@ impl PendingLinearLaunch {
             "issueTitle": self.issue_title,
             "agentKind": self.agent_kind,
             "prompt": self.prompt,
+            "comments": self.comments,
+            "imagesOf": self.images_of,
+            "imagesWarning": self.images_warning,
             "hostRemote": self.made_from.remote,
             "hostCommit": self.made_from.commit,
             "unstarted": self.unstarted.map(|mark| mark.to_string()),
@@ -290,6 +321,9 @@ impl PendingLinearLaunch {
             issue_title: v["issueTitle"].as_str()?.to_owned(),
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
+            comments: v["comments"].as_u64().unwrap_or_default() as usize,
+            images_of: serde_json::from_value(v["imagesOf"].clone()).unwrap_or_default(),
+            images_warning: v["imagesWarning"].as_str().map(str::to_owned),
             made_from: MadeFrom {
                 remote: v["hostRemote"].as_str().map(str::to_owned),
                 commit: v["hostCommit"].as_str().map(str::to_owned),
@@ -310,6 +344,85 @@ impl PendingLinearLaunch {
             return Some(false);
         };
         unstarted_mark(paths, mark).try_exists().ok().map(|there| !there)
+    }
+
+    fn record(&self, paths: &Paths) {
+        update_pending_launches(paths, |map| {
+            map.insert(self.worktree_path.clone(), self.clone());
+        });
+    }
+
+    /// Put it on record with its prompt, and only then save the ticket's
+    /// images with `save`. On a host that can take minutes, and an agent has to
+    /// be started even if Tempest ends meanwhile.
+    ///
+    /// `save` gives an error when it could not try. The agent does without them
+    /// if it is started now, but they stay on record as still to be got, for
+    /// when it has to wait.
+    fn record_with_images(
+        &mut self,
+        paths: &Paths,
+        issue: &IssueDetail,
+        images: DownloadedImages,
+        settings: &PromptSettings,
+        save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
+    ) {
+        let unsaved = images.unsaved("Tempest ended before it was saved");
+        self.prompt = settings.prompt(issue, &unsaved);
+        self.comments = issue.comments.len();
+        self.images_of = (!images.is_empty()).then(|| issue.to_linked());
+        self.images_warning = None;
+        self.record(paths);
+        if self.images_of.is_none() {
+            return;
+        }
+        let result = save(images);
+        let (Ok(saved) | Err(saved)) = &result;
+        self.prompt = settings.prompt(issue, saved);
+        self.images_warning = saved.warning(self.tracker.name(), &issue.label());
+        if result.is_ok() {
+            self.images_of = None;
+        }
+        self.record(paths);
+    }
+
+    /// Get the images that the run which made the worktree did not get to
+    /// saving. If the ticket cannot be read again its agent does without: the
+    /// prompt says how else to see them.
+    fn get_images_again(
+        &mut self,
+        paths: &Paths,
+        trackers: &Providers,
+        settings: &PerTracker<PromptSettings>,
+        save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
+    ) {
+        let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
+            return;
+        };
+        let tracker = self.tracker;
+        let read = trackers[tracker].fetch_with_warning(&reference);
+        // The prompt on record has the comments there were. One without them
+        // would be worse than one without images.
+        let read = read.and_then(|(issue, warning)| {
+            let incomplete = warning.is_some() || issue.comments_truncated;
+            if incomplete && issue.comments.len() < self.comments {
+                let why = || "not all of its comments could be read".to_owned();
+                return Err(warning.unwrap_or_else(why));
+            }
+            Ok(issue)
+        });
+        match read {
+            Ok(issue) => {
+                let images = trackers[tracker].client().download_images(&issue);
+                self.record_with_images(paths, &issue, images, &settings[tracker], save)
+            }
+            Err(error) => {
+                self.images_warning = Some(format!(
+                    "The agent did not get the images of {tracker} issue {}: {error}",
+                    one_line(&self.issue_label)
+                ));
+            }
+        }
     }
 }
 
@@ -529,13 +642,6 @@ impl TicketWorktree {
             Self::OnHost(made) => made.made_from.clone(),
         }
     }
-
-    fn save_images(&self, images: DownloadedImages, attached_only: Option<&str>) -> SavedImages {
-        match self {
-            Self::Here(created) => images.save(Path::new(&created.worktree.path), attached_only),
-            Self::OnHost(made) => made.save_images(images, attached_only),
-        }
-    }
 }
 
 /// Tickets left alone in a poll because no machine that may take them can.
@@ -593,6 +699,7 @@ struct RecoveredLaunch {
     issue_title: String,
     tab: PaneTab,
     first_prompt: Option<String>,
+    warning: Option<String>,
 }
 
 struct PollOutcome {
@@ -916,6 +1023,19 @@ impl AppCore {
         Some((tracker, config.clone()))
     }
 
+    /// What the settings of a repository, and those of all, add to the prompts
+    /// of tickets from `tracker`.
+    fn prompt_settings(&self, repo_path: &str, tracker: IssueTracker) -> PromptSettings {
+        let settings = self.repo_settings.get(repo_path);
+        let config = settings.and_then(|settings| settings.tracker_config(tracker)).cloned();
+        let config = config.unwrap_or_default();
+        PromptSettings {
+            request_pr: config.should_request_pr(),
+            everywhere: self.config.auto_pickup_instructions(tracker).map(str::to_owned),
+            here: config.extra_prompt,
+        }
+    }
+
     /// Whether the agent of a ticket already claimed may be left to start in a
     /// repository, by an earlier run or because it could not be started.
     fn may_have_pending_launches(&self, repo_path: &str) -> bool {
@@ -1168,14 +1288,18 @@ impl AppCore {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = self.linear_auto.paused_flag[tracker].clone();
         let max_concurrent_agents = self.config.max_concurrent_agents;
-        let global_extra_prompt = self.config.auto_pickup_instructions(tracker).map(str::to_owned);
+        // A launch left over can be from the tracker the repository used before.
+        let prompt_settings = PerTracker {
+            linear: self.prompt_settings(&repo.path, IssueTracker::Linear),
+            ptrack: self.prompt_settings(&repo.path, IssueTracker::Ptrack),
+        };
 
         self.linear_auto.in_flight_repos.insert(repo.path.clone());
         self.linear_auto.in_flight_slots.insert(repo.path.clone(), slots);
         self.linear_auto.in_flight_cancel.insert(repo.path.clone(), cancel_flag.clone());
         self.linear_auto.last_poll.insert(repo.path.clone(), now);
 
-        let client = self.trackers[tracker].client().clone();
+        let trackers = self.trackers.clone();
         let host = self.host.clone();
         let paths = self.paths.clone();
         let hook_binary = self.hook_binary.clone();
@@ -1217,12 +1341,20 @@ impl AppCore {
                     let move_to_in_progress = linear_cfg.should_move_to_in_progress();
                     let available_status = linear_cfg.effective_available_status().to_owned();
                     let in_progress_status = linear_cfg.effective_in_progress_status().to_owned();
-                    let request_pr = linear_cfg.should_request_pr();
-                    let extra_prompt = linear_cfg.extra_prompt.clone();
+                    let client = trackers[tracker].client();
                     let mcp_binary = hook_binary
                         .as_deref()
                         .and_then(|hook| Some(hook.parent()?.join("tempest")))
                         .filter(|p| p.is_file());
+
+                    let save_images = |path: &str, agent: AgentKind, images: DownloadedImages| {
+                        let attached_only = agent.sees_attached_images_only();
+                        if is_on_host(path) {
+                            ticket_hosts.save_images(path, images, attached_only)
+                        } else {
+                            images.save(Path::new(path), attached_only)
+                        }
+                    };
 
                     let mut failed_issues = Vec::new();
                     let mut recovered = Vec::new();
@@ -1235,7 +1367,7 @@ impl AppCore {
                         .into_iter()
                         .map(|(_, entry)| entry)
                         .filter(|entry| entry.repo_path == repo.path);
-                    for entry in pending_for_repo {
+                    for mut entry in pending_for_repo {
                         match entry.is_started(&paths) {
                             Some(false) => {}
                             // Left to `list_started_launches`.
@@ -1274,6 +1406,25 @@ impl AppCore {
                             ticket_hosts.forget_launch(&entry.worktree_path);
                             continue;
                         }
+                        let get_images = |entry: &mut PendingLinearLaunch| {
+                            let (path, agent) = (entry.worktree_path.clone(), entry.agent_kind);
+                            let made_from = entry.made_from.clone();
+                            entry.get_images_again(&paths, &trackers, &prompt_settings, |images| {
+                                // Getting them took a while.
+                                let refused = if there {
+                                    ticket_hosts.not_to_start_at(&path, &made_from)
+                                } else if manager.lock().is_worktree_at(&repo.id, &path) {
+                                    Ok(None)
+                                } else {
+                                    Ok(Some("its worktree is no longer there".to_owned()))
+                                };
+                                match refused {
+                                    Ok(None) => Ok(save_images(&path, agent, images)),
+                                    Ok(Some(why)) => Ok(images.unsaved(&why)),
+                                    Err(why) => Err(images.unsaved(&why)),
+                                }
+                            })
+                        };
                         if let Some(session_host) = &host {
                             let caller = Caller {
                                 agent_id: None,
@@ -1360,6 +1511,7 @@ impl AppCore {
                                 has_remaining_pending = true;
                                 continue;
                             };
+                            get_images(&mut entry);
                             let params = LaunchAgentParams {
                                 agent: Some(entry.agent_kind),
                                 prompt: Some(entry.prompt.clone()),
@@ -1410,6 +1562,7 @@ impl AppCore {
                                         issue_title: entry.issue_title,
                                         tab,
                                         first_prompt: None,
+                                        warning: entry.images_warning,
                                     });
                                 }
                                 Err(err) if err.code == NOT_THE_WORKTREE => {
@@ -1427,6 +1580,7 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
+                            get_images(&mut entry);
                             update_pending_launches(&paths, |map| {
                                 map.remove(&entry.worktree_path);
                             });
@@ -1440,6 +1594,7 @@ impl AppCore {
                                 issue_title: entry.issue_title,
                                 tab,
                                 first_prompt: Some(entry.prompt),
+                                warning: entry.images_warning,
                             });
                         }
                     }
@@ -1912,41 +2067,38 @@ impl AppCore {
                         };
 
                         let worktree_path = created.path().to_owned();
-                        let images = created
-                            .save_images(images, agent_kind.sees_attached_images_only());
-                        let images_warning = images.warning(tracker.name(), &detail.label());
-                        let prompt = auto_pickup_agent_prompt(
+                        // Record the pending launch on disk before anything else
+                        // so a crash or restart before launch finishes resumes
+                        // the agent on the next startup.
+                        let mut pending = PendingLinearLaunch {
+                            tracker,
+                            repo_id: repo.id.clone(),
+                            repo_path: repo.path.clone(),
+                            worktree_path: worktree_path.clone(),
+                            // As the tracker has it: failures are kept by it.
+                            issue_label: issue.summary.identifier.clone(),
+                            issue_title: detail.title.clone(),
+                            agent_kind,
+                            prompt: String::new(),
+                            comments: 0,
+                            images_of: None,
+                            images_warning: None,
+                            made_from: created.made_from(),
+                            unstarted: is_on_host(&worktree_path)
+                                .then(|| mark_unstarted(&paths))
+                                .flatten(),
+                        };
+                        pending.record_with_images(
+                            &paths,
                             &detail,
-                            &images,
-                            request_pr,
-                            global_extra_prompt.as_deref(),
-                            extra_prompt.as_deref(),
+                            images,
+                            &prompt_settings[tracker],
+                            |images| Ok(save_images(&worktree_path, agent_kind, images)),
                         );
+                        let (prompt, images_warning) = (pending.prompt, pending.images_warning);
 
                         let (tab, first_prompt, launch_warning) = if let Some(session_host) = &host
                         {
-                            // Record the pending launch on disk before invoking
-                            // herdr-core so a crash or restart before launch
-                            // finishes resumes the agent on the next startup.
-                            let pending_record = PendingLinearLaunch {
-                                tracker,
-                                repo_id: repo.id.clone(),
-                                repo_path: repo.path.clone(),
-                                worktree_path: worktree_path.clone(),
-                                // As the tracker has it: failures are kept by it.
-                                issue_label: issue.summary.identifier.clone(),
-                                issue_title: detail.title.clone(),
-                                agent_kind,
-                                prompt: prompt.clone(),
-                                made_from: created.made_from(),
-                                unstarted: is_on_host(&worktree_path)
-                                    .then(|| mark_unstarted(&paths))
-                                    .flatten(),
-                            };
-                            update_pending_launches(&paths, |map| {
-                                map.insert(worktree_path.clone(), pending_record);
-                            });
-
                             let caller = Caller {
                                 agent_id: None,
                                 worktree_path: Some(worktree_path.clone()),
@@ -2039,6 +2191,7 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the tab and
                             // prompt without spawning an external agent binary.
+                            note_started(&paths, &worktree_path);
                             let tab = default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
                             (tab, Some(prompt), None)
                         };
@@ -2130,6 +2283,7 @@ impl AppCore {
                         one_line(&rec.issue_label),
                         one_line(&rec.issue_title)
                     ));
+                    notices.extend(rec.warning.iter().map(one_line_error));
                 }
                 for item in outcome.picked {
                     let label = item.detail.label();
@@ -2368,22 +2522,111 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
+            comments: 3,
+            images_of: Some(ticket("TEM-9", "me/task").to_linked()),
+            images_warning: Some("One is missing".into()),
             made_from: made_from.clone(),
             unstarted: Some(uuid::Uuid::from_u128(7)),
         };
         let read = |value: &serde_json::Value| {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
-            (launch.tracker, launch.made_from, launch.unstarted)
+            let images_of = launch.images_of.map(|issue| issue.label());
+            let images = (launch.comments, images_of, launch.images_warning);
+            (launch.tracker, launch.made_from, launch.unstarted, images)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
-        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, Some(uuid::Uuid::from_u128(7))));
-        for later in ["tracker", "hostRemote", "hostCommit", "unstarted"] {
+        let images = (3, Some("TEM-9".to_owned()), Some("One is missing".to_owned()));
+        let unstarted = Some(uuid::Uuid::from_u128(7));
+        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, unstarted, images));
+        let added = ["tracker", "hostRemote", "hostCommit", "unstarted", "comments", "imagesOf"];
+        for later in added.into_iter().chain(["imagesWarning"]) {
             kept.as_object_mut().unwrap().remove(later).expect(later);
         }
-        assert_eq!(read(&kept), (IssueTracker::Linear, MadeFrom::default(), None));
+        let none = (0, None, None);
+        assert_eq!(read(&kept), (IssueTracker::Linear, MadeFrom::default(), None, none));
         // It names a file, and nothing outside its folder.
         kept["unstarted"] = json!("../../hosts.json");
         assert_eq!(read(&kept).2, None);
+    }
+
+    #[test]
+    fn a_launch_is_on_record_before_its_images_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path().join("config"));
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let path = worktree.display().to_string();
+        let on_record = || super::load_pending_launches(&paths).remove(&path).expect("a record");
+        let mut launch = super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: path.clone(),
+            issue_label: "TEM-9".into(),
+            issue_title: "Task".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: String::new(),
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            unstarted: None,
+        };
+        let issue = ticket("TEM-9", "me/task");
+        let settings =
+            super::PromptSettings { here: Some("Be brief".into()), ..Default::default() };
+        let image = |name: &str, url: &str| {
+            let (name, url) = (name.to_owned(), url.to_owned());
+            (url.clone(), tempest_core::issue::images::IssueImage { name, url })
+        };
+        let images = || {
+            super::DownloadedImages::fetch(
+                std::time::Instant::now(),
+                [image("shot", "/files/1"), image("lost", "/files/2")],
+                |address| if address == "/files/1" { Ok(PNG.to_vec()) } else { Err("gone".into()) },
+            )
+        };
+        // Its host could not be asked. An agent started now is told, and one
+        // that has to wait gets them after all.
+        launch.record_with_images(&paths, &issue, images(), &settings, |images| {
+            Err(images.unsaved("the host is away"))
+        });
+        assert!(launch.prompt.contains("/files/1: the host is away"), "{}", launch.prompt);
+        assert!(
+            launch.images_warning.as_ref().is_some_and(|told| told.contains("the host is away"))
+        );
+        let waits = on_record();
+        assert_eq!(waits.images_of, Some(issue.to_linked()));
+        assert_eq!(
+            (waits.prompt, waits.images_warning),
+            (launch.prompt.clone(), launch.images_warning.clone())
+        );
+
+        // What the next run finds if this one ends while saving them.
+        launch.record_with_images(&paths, &issue, images(), &settings, |images| {
+            let left = on_record();
+            assert_eq!(left.images_of, Some(issue.to_linked()));
+            let why = "- shot, shown as /files/1: Tempest ended before it was saved";
+            assert!(left.prompt.contains(why), "{}", left.prompt);
+            assert!(left.prompt.ends_with("Be brief"), "{}", left.prompt);
+            Ok(images.save(&worktree, None))
+        });
+        // And if it ends before the agent is started.
+        let done = on_record();
+        assert_eq!((&done.images_of, &done.prompt), (&None, &launch.prompt));
+        assert_eq!(
+            done.images_warning.as_deref(),
+            Some("The agent did not get 1 image of Linear issue TEM-9: gone")
+        );
+        let saved = format!("- @{path}/.tempest/issue-images/image-1.png (shot");
+        assert!(done.prompt.contains(&saved), "{}", done.prompt);
+        assert!(!done.prompt.contains("Tempest ended"), "{}", done.prompt);
+
+        // Without images there is nothing left to get.
+        let none = super::DownloadedImages::default();
+        launch.record_with_images(&paths, &issue, none, &settings, |_| panic!("nothing to save"));
+        assert_eq!((on_record().images_of, on_record().images_warning), (None, None));
+        assert!(!on_record().prompt.contains("images"), "{}", on_record().prompt);
     }
 
     #[test]
@@ -2399,6 +2642,9 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
+            comments: 0,
+            images_of: None,
+            images_warning: None,
             made_from: Default::default(),
             unstarted: mark,
         };
@@ -3313,6 +3559,9 @@ mod tests {
                             issue_title: "Second repo\nticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
+                            comments: 0,
+                            images_of: None,
+                            images_warning: Some("An image\nis missing".into()),
                             made_from: Default::default(),
                             unstarted: None,
                         },
@@ -3344,7 +3593,8 @@ mod tests {
         assert_eq!(
             notice(cx),
             Some(
-                "Resumed agent for Linear issue OPS-7 again (Second repo ticket) in Second repo."
+                "Resumed agent for Linear issue OPS-7 again (Second repo ticket) in Second repo.\n\
+                 An image · is missing"
                     .to_owned()
             )
         );
@@ -3465,6 +3715,9 @@ mod tests {
                         issue_title: "Claimed".into(),
                         agent_kind: tempest_core::types::AgentKind::Claude,
                         prompt: "WORK_ON_TEM_1".into(),
+                        comments: 0,
+                        images_of: None,
+                        images_warning: None,
                         made_from: Default::default(),
                         unstarted: None,
                     },
@@ -4756,7 +5009,7 @@ mod tests {
         let Some((host, _home)) = linux_host("tr", &scratch, &view, cx) else {
             return;
         };
-        let (_fake, repo) = connect(&view, cx);
+        let (fake, repo) = connect(&view, cx);
         let (hosts, paths) = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.set_takes_work("box", true);
@@ -4797,10 +5050,11 @@ mod tests {
         let why = hosts.place(&[HostOs::Linux]).err().expect("no room for another");
         assert!(why.contains("box is busy"), "{why}");
 
-        // 2. Tempest ended before the agent was started: it is started by
-        //    the next poll, and the worktree is listed, though the remote's
-        //    address has changed here since. One that is gone from the host
-        //    is forgotten.
+        // 2. Tempest ended before the agent was started, while it copied the
+        //    ticket's image: the next poll copies it again and starts the
+        //    agent, and the worktree is listed, though the remote's address
+        //    has changed here since. One that is gone from the host is
+        //    forgotten.
         let made_from = again.made_from.remote.clone().expect("the clone's remote");
         assert!(!made_from.contains("team"), "it says nothing of the address: {made_from}");
         let pending = |id: &str, path: &str| {
@@ -4820,11 +5074,20 @@ mod tests {
         git(Path::new(&other_folder), &["init", "-q"]);
         let origin = "ssh://git@example.test:2223/team/app.git";
         git(Path::new(&other_folder), &["remote", "add", "origin", origin]);
+        fake.add_file("/files/a/b", PNG);
+        add_issue(&fake, "TEM-1", &format!("Like ![this]({}/a/b)", fake.endpoints.files), &[]);
+        fake.set_issue_state("TEM-1", "In Progress");
+        let folder = folder_of(&again.path);
+        let half = format!("{folder}/.tempest/issue-images/image-1.png.part");
+        std::fs::create_dir_all(Path::new(&half).parent().unwrap()).unwrap();
+        std::fs::write(&half, &PNG[..4]).unwrap();
+        let mut copying = pending("TEM-1", &again.path);
+        copying["imagesOf"] = json!(ticket("TEM-1", "me/task").to_linked());
         // A fourth is only a folder now.
         let plain = format!("{}-plain", again.path);
         std::fs::create_dir_all(folder_of(&plain)).unwrap();
         let left = json!({
-            &again.path: pending("TEM-1", &again.path),
+            &again.path: copying,
             &gone: pending("TEM-2", &gone),
             &other: pending("TEM-3", &other),
             &plain: pending("TEM-4", &plain),
@@ -4850,9 +5113,13 @@ mod tests {
         });
         eventually(cx, "nothing is left to start or list", |_| !file.exists());
         assert!(is_saved(&paths, &again.path));
-        let args = Path::new(&folder_of(&again.path)).join(".args");
+        let args = Path::new(&folder).join(".args");
         eventually(cx, "the agent starts", |_| args.exists());
-        assert!(std::fs::read_to_string(args).unwrap().contains("Go on with it"));
+        let args = std::fs::read_to_string(args).unwrap();
+        let image = format!("{folder}/.tempest/issue-images-2/image-1.png");
+        assert!(args.contains(&format!("- @{image} (this")), "{args}");
+        assert_eq!(std::fs::read(&image).unwrap(), PNG);
+        assert_eq!(std::fs::read(&half).unwrap(), PNG[..4], "it is left alone");
         view.read_with(cx, |app, cx| {
             let own = app.core.read(cx).worktrees_on_hosts(&repo.path);
             assert!(own.contains(&again.path) && !own.contains(&other), "{own:?}");

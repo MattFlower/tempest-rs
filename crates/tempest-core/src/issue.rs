@@ -375,6 +375,17 @@ impl LinkedIssue {
     pub fn workspace(&self) -> Option<String> {
         url_workspace(self.source.tracker()?, &self.url)
     }
+
+    /// What to ask for to read the issue again.
+    pub fn reference(&self) -> IssueRef {
+        IssueRef {
+            source: self.source,
+            repo_slug: self.repo_slug.clone(),
+            number: self.number,
+            identifier: self.identifier.clone(),
+            workspace: self.workspace(),
+        }
+    }
 }
 
 /// The Linear workspace or ptrack server in the address of an issue in `tracker`.

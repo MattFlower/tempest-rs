@@ -297,21 +297,32 @@ fn describe_load(load: &MachineLoad) -> String {
     )
 }
 
+/// What is known of the hosts in the dialog that the repository's settings allow
+/// and that take new worktrees. One that connected after the dialog opened is not
+/// among those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Takers {
+    /// At least one is connected.
+    Connected,
+    /// None is connected, or there are none.
+    NotConnected,
+    /// There are some, but herdr-core has stopped saying which are connected.
+    Unknown,
+}
+
 /// What the dialog says under the choice of where. `allowed` is what the
-/// repository's settings say of the hosts, and `any_takes_work` whether one of
-/// the dialog's hosts that they allow is connected and takes new worktrees. A
-/// host that connected after the dialog opened is not among those.
+/// repository's settings say of the hosts.
 pub(super) fn place_hint(
     state: &PlaceState,
     chosen: &Placement,
     allowed: &AutomaticHosts,
-    any_takes_work: bool,
+    takers: Takers,
 ) -> String {
     if state.no_remote {
         return "This repository has no remote a host could clone it from, so it is made on this Mac."
             .to_owned();
     }
-    let hint = place_of_choice(state, chosen, allowed, any_takes_work);
+    let hint = place_of_choice(state, chosen, allowed, takers);
     let on_host = match &state.place {
         Place::Here => false,
         Place::Host(_) => true,
@@ -335,7 +346,7 @@ fn place_of_choice(
     state: &PlaceState,
     chosen: &Placement,
     allowed: &AutomaticHosts,
-    any_takes_work: bool,
+    takers: Takers,
 ) -> String {
     match &state.place {
         Place::Here => "It is made on this Mac.".to_owned(),
@@ -356,22 +367,25 @@ fn place_of_choice(
             }
             Placement::Host { machine, because: None } => format!("It is made on {machine}."),
             Placement::Here { busy: Some(busy @ BusyHere { because, .. }) } => {
-                match (allowed.mode, any_takes_work) {
+                match (allowed.mode, takers) {
                     (AutomaticHostsMode::ThisMac, _) => format!(
                         "This Mac is busy ({because}), but Repository Settings keep this repository's work on this Mac: it is made here."
                     ),
-                    (AutomaticHostsMode::Selected, true) => format!(
+                    (_, Takers::Unknown) => format!(
+                        "This Mac is busy ({because}). herdr-core is not answering, so Tempest cannot tell which hosts are connected: it is made here."
+                    ),
+                    (AutomaticHostsMode::Selected, Takers::Connected) => format!(
                         "This Mac is busy ({because}), but no host selected for this repository {}: it is made here.",
                         busy.no_room()
                     ),
-                    (AutomaticHostsMode::Selected, false) => format!(
+                    (AutomaticHostsMode::Selected, Takers::NotConnected) => format!(
                         "This Mac is busy ({because}). None of the hosts above is connected, selected in Repository Settings and set to take new worktrees (Settings → SSH Hosts), so it is made here."
                     ),
-                    (AutomaticHostsMode::Any, true) => format!(
+                    (AutomaticHostsMode::Any, Takers::Connected) => format!(
                         "This Mac is busy ({because}), but no host that takes new worktrees {}: it is made here.",
                         busy.no_room()
                     ),
-                    (AutomaticHostsMode::Any, false) => format!(
+                    (AutomaticHostsMode::Any, Takers::NotConnected) => format!(
                         "This Mac is busy ({because}). None of the hosts above is connected and takes new worktrees (Settings → SSH Hosts), so it is made here."
                     ),
                 }
@@ -484,12 +498,30 @@ impl AppView {
         })
     }
 
-    /// Whether Automatic may choose `machine` now: there is a line to it, it
-    /// takes work, and the repository's settings allow it.
+    /// Whether Automatic may choose `machine` now: there is a line to it, going
+    /// by what herdr-core said not long ago, it takes work, and the repository's
+    /// settings allow it.
     fn may_take(&self, machine: &str, allowed: &AutomaticHosts, cx: &App) -> bool {
-        self.host_connected(machine, cx)
-            && self.core.read(cx).host_folders.takes_work(machine)
-            && allowed.allows(machine)
+        self.core.read(cx).machines_recent.is_some()
+            && self.host_connected(machine, cx)
+            && self.is_set_to_take(machine, allowed, cx)
+    }
+
+    fn is_set_to_take(&self, machine: &str, allowed: &AutomaticHosts, cx: &App) -> bool {
+        self.core.read(cx).host_folders.takes_work(machine) && allowed.allows(machine)
+    }
+
+    /// What is known now of those of `hosts` that Automatic could choose.
+    fn known_takers(&self, hosts: &[String], allowed: &AutomaticHosts, cx: &App) -> Takers {
+        if hosts.iter().any(|machine| self.may_take(machine, allowed, cx)) {
+            Takers::Connected
+        } else if self.core.read(cx).machines_recent.is_none()
+            && hosts.iter().any(|machine| self.is_set_to_take(machine, allowed, cx))
+        {
+            Takers::Unknown
+        } else {
+            Takers::NotConnected
+        }
     }
 
     /// The measurements of the hosts that Automatic may choose now for the
@@ -754,9 +786,9 @@ impl AppView {
             ));
         }
         let allowed = self.core.read(cx).automatic_hosts(&state.repo_path);
-        let any_takes_work = state.hosts.iter().any(|machine| self.may_take(machine, &allowed, cx));
+        let takers = self.known_takers(&state.hosts, &allowed, cx);
         let chosen = self.chosen_placement(state, cx);
-        let hint = place_hint(state, &chosen, &allowed, any_takes_work);
+        let hint = place_hint(state, &chosen, &allowed, takers);
         div()
             .flex()
             .flex_col()
@@ -2425,13 +2457,13 @@ mod tests {
         };
         let here = Placement::Here { busy: None };
         assert_eq!(
-            place_hint(&state, &here, &any, true),
+            place_hint(&state, &here, &any, Takers::Connected),
             "This Mac has room (load 2.0 on 8 cores): it is made here."
         );
         let there =
             Placement::Host { machine: "box".into(), because: Some("load 20.0 on 8 cores".into()) };
         assert_eq!(
-            place_hint(&state, &there, &any, true),
+            place_hint(&state, &there, &any, Takers::Connected),
             "This Mac is busy (load 20.0 on 8 cores), so it is made on box."
         );
         let busy = |unread: &[&str]| Placement::Here {
@@ -2442,23 +2474,29 @@ mod tests {
         };
         let (stuck, unread) = (busy(&[]), busy(&["box"]));
         assert!(
-            place_hint(&state, &stuck, &any, true)
+            place_hint(&state, &stuck, &any, Takers::Connected)
                 .contains("no host that takes new worktrees has room")
         );
         assert_eq!(
-            place_hint(&state, &unread, &any, true),
+            place_hint(&state, &unread, &any, Takers::Connected),
             "This Mac is busy (7 agents working), but no host that takes new worktrees is known to have room (the load of box could not be read): it is made here."
         );
-        assert!(place_hint(&state, &stuck, &any, false).contains("Settings → SSH Hosts"));
+        assert!(
+            place_hint(&state, &stuck, &any, Takers::NotConnected).contains("Settings → SSH Hosts")
+        );
+        assert_eq!(
+            place_hint(&state, &stuck, &any, Takers::Unknown),
+            "This Mac is busy (7 agents working). herdr-core is not answering, so Tempest cannot tell which hosts are connected: it is made here."
+        );
         state.measured = None;
         assert_eq!(
-            place_hint(&state, &here, &any, true),
+            place_hint(&state, &here, &any, Takers::Connected),
             "It is made here unless this Mac is busy."
         );
         state.place = Place::Here;
-        assert_eq!(place_hint(&state, &there, &any, true), "It is made on this Mac.");
+        assert_eq!(place_hint(&state, &there, &any, Takers::Connected), "It is made on this Mac.");
         state.place = Place::Host("box".into());
-        let on_box = place_hint(&state, &here, &any, true);
+        let on_box = place_hint(&state, &here, &any, Takers::Connected);
         assert!(on_box.starts_with("It is made on box") && !on_box.contains("jj"), "{on_box}");
 
         // What the repository's settings say comes before what the hosts do.
@@ -2466,32 +2504,35 @@ mod tests {
             mode: AutomaticHostsMode::Selected,
             hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
         };
-        let hint = place_hint(&state, &here, &only(&["vps"]), true);
+        let hint = place_hint(&state, &here, &only(&["vps"]), Takers::Connected);
         assert!(
             hint.ends_with("Repository Settings keep Automatic from using it for this repository.")
         );
-        assert!(!place_hint(&state, &here, &only(&["box"]), true).contains("Repository Settings"));
+        assert!(
+            !place_hint(&state, &here, &only(&["box"]), Takers::Connected)
+                .contains("Repository Settings")
+        );
         state.place = Place::Auto;
-        let hint = place_hint(&state, &stuck, &only(&["vps"]), true);
+        let hint = place_hint(&state, &stuck, &only(&["vps"]), Takers::Connected);
         assert!(hint.contains("no host selected for this repository has room"), "{hint}");
-        let hint = place_hint(&state, &unread, &only(&["box"]), true);
+        let hint = place_hint(&state, &unread, &only(&["box"]), Takers::Connected);
         assert!(hint.contains("for this repository is known to have room (the load of"), "{hint}");
-        let hint = place_hint(&state, &stuck, &only(&["vps"]), false);
+        let hint = place_hint(&state, &stuck, &only(&["vps"]), Takers::NotConnected);
         assert!(hint.contains("None of the hosts above is connected, selected in"), "{hint}");
         let here_only = AutomaticHosts { mode: AutomaticHostsMode::ThisMac, hosts: vec![] };
-        let hint = place_hint(&state, &stuck, &here_only, false);
+        let hint = place_hint(&state, &stuck, &here_only, Takers::NotConnected);
         assert!(hint.contains("keep this repository's work on this Mac"), "{hint}");
 
         // A Jujutsu repository is a Git one there, whoever chose the host.
         state.vcs = VcsType::Jj;
         for (place, chosen) in [(Place::Host("box".into()), &here), (Place::Auto, &there)] {
             state.place = place;
-            let hint = place_hint(&state, chosen, &any, true);
+            let hint = place_hint(&state, chosen, &any, Takers::Connected);
             assert!(hint.contains("on box") && hint.contains("have not pushed"), "{hint}");
         }
-        assert!(!place_hint(&state, &here, &any, true).contains("Git"));
+        assert!(!place_hint(&state, &here, &any, Takers::Connected).contains("Git"));
         state.no_remote = true;
-        assert!(place_hint(&state, &here, &any, true).contains("no remote"));
+        assert!(place_hint(&state, &here, &any, Takers::Connected).contains("no remote"));
     }
 
     /// What `box` said its git lists, `second` seconds after `start`.
@@ -3303,8 +3344,9 @@ mod tests {
             serde_json::from_value(machine).unwrap()
         };
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| {
-                core.machines = vec![machine("box", "connected"), machine("vps", "unreachable")];
+            app.core.update(cx, |core, cx| {
+                let machines = vec![machine("box", "connected"), machine("vps", "unreachable")];
+                core.apply_machines_update(machines, cx);
                 core.machines_verified = true;
                 core.host_folders.set_takes_work("box", true);
                 core.host_folders.set_takes_work("vps", true);
@@ -3312,23 +3354,78 @@ mod tests {
         });
     }
 
+    /// Open New Worktree with `measured` as what it measured.
+    fn open_measured(
+        view: &gpui_kit::Entity<AppView>,
+        measured: Snapshot,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        view.update_in(cx, |app, window, cx| {
+            let repo = app.core.read(cx).repos[0].id.clone();
+            app.open_new_worktree(&repo, window, cx);
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            from.place.as_mut().unwrap().measured = Some(measured);
+        });
+    }
+
+    /// What Automatic comes to in the New Worktree dialog that is open, for a
+    /// repository that allows any host, and what the dialog says of it.
+    fn automatic(
+        view: &gpui_kit::Entity<AppView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> (Option<String>, String) {
+        view.read_with(cx, |app, cx| {
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            let state = from.place.as_ref().unwrap();
+            let chosen = app.chosen_placement(state, cx);
+            let allowed = AutomaticHosts::default();
+            let takers = app.known_takers(&state.hosts, &allowed, cx);
+            let hint = place_hint(state, &chosen, &allowed, takers);
+            (chosen.machine().map(str::to_owned), hint)
+        })
+    }
+
+    /// Submit the New Worktree dialog that is open: the worktree is made on this
+    /// Mac.
+    fn submitted_it_is_made_here(
+        view: &gpui_kit::Entity<AppView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.simulate_input("stays");
+        cx.simulate_keystrokes("enter");
+        is_made_here(view, cx);
+    }
+
+    /// The worktree `stays`, which was asked for, is made on this Mac.
+    fn is_made_here(view: &gpui_kit::Entity<AppView>, cx: &mut gpui_kit::VisualTestContext) {
+        super::super::test_support::eventually(cx, "the worktree is made on this Mac", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                    panic!("the dialog failed: {error}");
+                }
+                app.dialog.is_none()
+                    && app.selected.as_deref().is_some_and(|path| path.ends_with("/stays"))
+            })
+        });
+        view.read_with(cx, |app, _| {
+            assert!(!hosts::is_host_path(app.selected.as_deref().unwrap()));
+        });
+    }
+
     /// Automatic in New Worktree goes by the settings of the repository, as they
     /// are when it is decided.
     #[gpui_kit::test]
     fn automatic_only_uses_the_hosts_the_repository_allows(cx: &mut gpui_kit::TestAppContext) {
-        use super::super::test_support::{app_on_repo_in_root, eventually};
+        use super::super::test_support::app_on_repo_in_root;
 
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         two_hosts(&view, cx);
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
-        view.update_in(cx, |app, window, cx| {
-            app.open_new_worktree(&repo.id, window, cx);
-            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
-                panic!("the New Worktree dialog is open");
-            };
-            let place = from.place.as_mut().unwrap();
-            place.measured = Some(measured(load(40.0, 4), load(0.1, 4)));
-        });
+        open_measured(&view, measured(load(40.0, 4), load(0.1, 4)), cx);
         let chosen = |mode, hosts: &[&str], cx: &mut gpui_kit::VisualTestContext| {
             let hosts = hosts.iter().map(|host| (*host).to_owned()).collect();
             view.update(cx, |app, cx| {
@@ -3349,27 +3446,14 @@ mod tests {
         assert_eq!(chosen(AutomaticHostsMode::ThisMac, &[], cx), None);
 
         // Submitted like that, it is made here though this Mac is busy.
-        cx.simulate_input("stays");
-        cx.simulate_keystrokes("enter");
-        eventually(cx, "the worktree is made on this Mac", |cx| {
-            view.read_with(cx, |app, _| {
-                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
-                    panic!("the dialog failed: {error}");
-                }
-                app.dialog.is_none()
-                    && app.selected.as_deref().is_some_and(|path| path.ends_with("/stays"))
-            })
-        });
-        view.read_with(cx, |app, _| {
-            assert!(!hosts::is_host_path(app.selected.as_deref().unwrap()));
-        });
+        submitted_it_is_made_here(&view, cx);
     }
 
     /// The hosts are measured when New Worktree opens. One that disconnects
     /// after that is not chosen by Automatic.
     #[gpui_kit::test]
     fn automatic_passes_over_a_host_that_disconnected(cx: &mut gpui_kit::TestAppContext) {
-        use super::super::test_support::{app_on_repo_in_root, eventually};
+        use super::super::test_support::app_on_repo_in_root;
 
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         two_hosts(&view, cx);
@@ -3384,61 +3468,114 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        // What Automatic comes to, and what the dialog says of it.
-        let chosen = |cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, cx| {
-                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
-                    panic!("the New Worktree dialog is open");
-                };
-                let state = from.place.as_ref().unwrap();
-                let chosen = app.chosen_placement(state, cx);
-                let allowed = AutomaticHosts::default();
-                let any = state.hosts.iter().any(|machine| app.may_take(machine, &allowed, cx));
-                let hint = place_hint(state, &chosen, &allowed, any);
-                (chosen.machine().map(str::to_owned), hint)
-            })
-        };
-
         connected(&["box", "vps"], cx);
-        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
-        view.update_in(cx, |app, window, cx| {
-            app.open_new_worktree(&repo.id, window, cx);
-            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
-                panic!("the New Worktree dialog is open");
-            };
-            // `box` has more room than `vps`.
-            let mut both = measured(load(40.0, 4), load(0.1, 4));
-            let vps = Candidate {
-                machine: "vps".into(),
-                load: Some(load(2.0, 4)),
-                ..both.hosts[0].clone()
-            };
-            both.hosts.push(vps);
-            from.place.as_mut().unwrap().measured = Some(both);
-        });
-        assert_eq!(chosen(cx).0.as_deref(), Some("box"));
+        // `box` has more room than `vps`.
+        let mut both = measured(load(40.0, 4), load(0.1, 4));
+        let vps =
+            Candidate { machine: "vps".into(), load: Some(load(2.0, 4)), ..both.hosts[0].clone() };
+        both.hosts.push(vps);
+        open_measured(&view, both, cx);
+        assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
         connected(&["vps"], cx);
-        assert_eq!(chosen(cx).0.as_deref(), Some("vps"), "the other one that is connected");
+        let (machine, _) = automatic(&view, cx);
+        assert_eq!(machine.as_deref(), Some("vps"), "the other one that is connected");
         connected(&[], cx);
-        let (machine, hint) = chosen(cx);
+        let (machine, hint) = automatic(&view, cx);
         assert_eq!(machine, None);
         assert!(hint.contains("None of the hosts above is connected and takes"), "{hint}");
 
         // Submitted like that, it is made here though this Mac is busy.
-        cx.simulate_input("stays");
-        cx.simulate_keystrokes("enter");
-        eventually(cx, "the worktree is made on this Mac", |cx| {
-            view.read_with(cx, |app, _| {
-                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
-                    panic!("the dialog failed: {error}");
-                }
-                app.dialog.is_none()
-                    && app.selected.as_deref().is_some_and(|path| path.ends_with("/stays"))
-            })
+        submitted_it_is_made_here(&view, cx);
+    }
+
+    /// A herdr-core that hung up: whatever it is asked fails at once.
+    fn core_that_hung_up() -> SessionHost {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let greeted = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut hello).unwrap();
+            stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+            stream
         });
-        view.read_with(cx, |app, _| {
-            assert!(!hosts::is_host_path(app.selected.as_deref().unwrap()));
+        let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+        drop(greeted.join().unwrap());
+        while client.is_connected() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        SessionHost::from_client(client)
+    }
+
+    /// While herdr-core does not say which hosts are connected, Automatic goes by
+    /// its last answer for a few seconds, and then chooses none.
+    #[gpui_kit::test]
+    fn automatic_chooses_no_host_once_herdr_core_stops_answering(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::AppCore;
+        use super::super::test_support::app_on_repo_in_root;
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        open_measured(&view, measured(load(40.0, 4), load(0.1, 4)), cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        // Long enough for another look, and twice is too long without an answer.
+        let wait = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.executor().advance_clock(AppCore::MACHINES_RECENT_FOR / 2);
+            cx.run_until_parked();
+        };
+        let unknown = "herdr-core is not answering, so Tempest cannot tell which hosts";
+
+        // Each look fails from now on. One that does makes no difference.
+        core.update(cx, |core, cx| {
+            core.host = Some(core_that_hung_up());
+            core.watch_machines(cx);
         });
+        wait(cx);
+        core.read_with(cx, |core, _| assert!(!core.machines_verified, "the look failed"));
+        let (machine, hint) = automatic(&view, cx);
+        assert_eq!(machine.as_deref(), Some("box"));
+        assert!(hint.ends_with("so it is made on box."), "{hint}");
+
+        // Going on like that, nobody knows whether `box` is still connected, and
+        // the dialog is drawn again to say so.
+        let redrawn = std::rc::Rc::new(std::cell::Cell::new(false));
+        let on_redraw = redrawn.clone();
+        cx.update(|_, cx| cx.observe(&core, move |_, _| on_redraw.set(true)).detach());
+        wait(cx);
+        assert!(redrawn.get());
+        let (machine, hint) = automatic(&view, cx);
+        assert_eq!(machine, None);
+        assert!(hint.contains(unknown), "{hint}");
+
+        // One that takes no work would not be chosen anyway.
+        let takes_work = |takes: bool, cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", takes);
+            });
+        };
+        takes_work(false, cx);
+        let (_, hint) = automatic(&view, cx);
+        assert!(hint.contains("None of the hosts above is connected and takes"), "{hint}");
+        takes_work(true, cx);
+
+        // It answers again, with what it said before.
+        core.update(cx, |core, cx| core.apply_machines_update(core.machines.clone(), cx));
+        assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
+
+        // Without a herdr-core there is nothing to wait for.
+        core.update(cx, |core, _| core.host = None);
+        wait(cx);
+        let (machine, hint) = automatic(&view, cx);
+        assert_eq!(machine, None);
+        assert!(hint.contains(unknown), "{hint}");
+
+        // Submitted like that, it is made here though this Mac is busy.
+        submitted_it_is_made_here(&view, cx);
     }
 
     /// Say of each of these machines whether there is a line to it.
@@ -3523,6 +3660,28 @@ mod tests {
         assert_eq!(reservations(&view, cx), expected, "none is left for the host");
         // The tests' worktrees are made outside the scratch folder.
         std::fs::remove_dir_all(&made).unwrap();
+    }
+
+    /// The same goes for a host that Automatic chose when herdr-core has not
+    /// answered for too long by the time that is decided.
+    #[gpui_kit::test]
+    fn automatic_decides_again_when_herdr_core_stops_answering_meanwhile(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::app_on_repo_in_root;
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        open_measured(&view, measured(load(40.0, 4), load(0.1, 4)), cx);
+        assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
+        cx.simulate_input("stays");
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            // What decides runs in the background, which the test has yet to run.
+            assert!(app.dialog.as_ref().is_some_and(|state| state.busy));
+            app.core.update(cx, |core, _| core.machines_recent = None);
+        });
+        is_made_here(&view, cx);
     }
 
     /// Two hosts that take turns being connected do not keep it from being
@@ -3785,9 +3944,10 @@ mod tests {
 
         let machines = host.client.machines().unwrap();
         let repo = view.update_in(cx, |app, _, cx| {
-            app.core.update(cx, |core, _| {
+            app.core.update(cx, |core, cx| {
                 core.host = Some(SessionHost::from_client(host.client.clone()));
                 core.machines = machines;
+                core.machines_answered(cx);
                 core.repos[0].clone()
             })
         });

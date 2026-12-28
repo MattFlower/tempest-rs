@@ -1556,6 +1556,15 @@ impl HostFolders {
         self.repos.get(at)
     }
 
+    /// Have a repository's clone at `path` come before the others on its machine
+    /// ([`Self::repos_for`]): it was made as none of them could be used.
+    pub fn prefer_repo(&mut self, machine: &str, path: &str) {
+        let at = self.repos.iter().position(|repo| repo.machine == machine && repo.path == path);
+        if let Some(at) = at {
+            self.repos[..=at].rotate_right(1);
+        }
+    }
+
     /// Take note of the remote a clone was found to have, none if it has none
     /// it can be known by. When that is not the one on record, the clone is not
     /// the one Tempest made any more: the user has put another project at its
@@ -4317,6 +4326,12 @@ mod tests {
         assert_eq!(paths("/elsewhere", Some(app)), ["/srv/first", "/srv/third"]);
         assert_eq!(paths("/elsewhere", Some("https://example.com/team/app")).len(), 2);
         assert!(paths("/elsewhere", None).is_empty());
+        let mut again = kept.clone();
+        again.prefer_repo("box", "/srv/third");
+        again.prefer_repo("box", "/srv/not-kept");
+        let by_origin = again.repos_for("box", "/elsewhere", Some(app));
+        let by_origin: Vec<_> = by_origin.iter().map(|repo| repo.path.as_str()).collect();
+        assert_eq!(by_origin, ["/srv/third", "/srv/first"]);
         // The one preferred is the first of them.
         assert_eq!(kept.repo_for("box", here, Some(app)).unwrap().path, "/srv/second");
         assert_eq!(kept.repo_for("box", "/elsewhere", Some(app)).unwrap().path, "/srv/first");

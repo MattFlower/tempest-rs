@@ -1765,8 +1765,13 @@ pub fn ensure_checkout(
     })?;
     let dest = clone_dest(&home_dir(runner)?, &name);
     let cloned = ensure_clone(runner, origin, &dest)?;
-    // As git names it, links resolved.
-    Ok((physical(runner, &dest)?, cloned))
+    // As git names it, links resolved. A clone just made is told of even if the
+    // machine is lost now: nobody else knows that Tempest made it.
+    match physical(runner, &dest) {
+        Ok(main) => Ok((main, cloned)),
+        Err(_) if cloned == Cloned::New => Ok((dest, cloned)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Make a worktree on a machine, first cloning the repository there
@@ -2067,8 +2072,8 @@ mod tests {
     }
 
     /// Runs git with a global configuration, which the scratch runner turns off.
-    struct WithConfig(Scratch, String);
-    impl HostRunner for WithConfig {
+    struct WithConfig<R>(R, String);
+    impl<R: HostRunner> HostRunner for WithConfig<R> {
         fn run(
             &self,
             argv: &[&str],
@@ -2082,6 +2087,36 @@ mod tests {
             wrapped.extend_from_slice(argv);
             self.0.run(&wrapped, cwd, within)
         }
+    }
+
+    /// A machine that is lost once git has cloned there.
+    struct LostAfterClone(Scratch);
+
+    impl HostRunner for LostAfterClone {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            if argv.contains(&PHYSICAL_SCRIPT) {
+                return Err("it is out of reach".to_owned());
+            }
+            self.0.run(argv, cwd, within)
+        }
+    }
+
+    #[test]
+    fn a_clone_is_told_of_even_if_the_machine_is_lost_right_after() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let origin = "https://example.test/team/app.git";
+        let config = format!("{home}/gitconfig");
+        std::fs::write(&config, format!("[url \"{remote}\"]\n\tinsteadOf = {origin}\n")).unwrap();
+        let runner = WithConfig(LostAfterClone(runner), config);
+        let dest = clone_dest(&home, "app");
+        assert_eq!(ensure_checkout(&runner, Some(origin)), Ok((dest, Cloned::New)));
+        assert!(ensure_checkout(&runner, Some(origin)).is_err(), "it was there");
     }
 
     #[test]

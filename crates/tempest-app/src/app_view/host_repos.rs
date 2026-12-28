@@ -31,7 +31,7 @@ use tempest_term::hosted::SessionHost;
 use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
-use super::ticket_hosts::forget_links;
+use super::ticket_hosts::{forget_links, usable_clone};
 use crate::{host_fs, theme};
 
 /// Runs a program on a machine through herdr-core.
@@ -606,27 +606,13 @@ impl AppView {
         cx.notify();
         // The repository there, if one is kept for this one here.
         let core = self.core.read(cx);
-        let known = request.repo.clone().or_else(|| {
-            let local = request.local_repo.as_deref()?;
-            core.host_folders
-                .repos_linked_to(local)
-                .find(|repo| repo.machine == machine)
-                .map(|repo| repo.path.clone())
-        });
-        // Failing that, one kept there whose remote is this one's.
-        let others: Vec<(String, RemoteId)> = core
-            .host_folders
-            .repos
-            .iter()
-            .filter(|repo| repo.machine == machine)
-            .filter_map(|repo| Some((repo.path.clone(), repo.origin.clone()?)))
-            .collect();
+        let folders = core.host_folders.clone();
         let manager = core.manager.clone();
         let paths = core.paths.clone();
         let asked = request.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let local_repo = asked.local_repo.clone();
-            let (repo, origin, prepare) = cx
+            let (local_repo, asked_repo) = (asked.local_repo.clone(), asked.repo.clone());
+            let looked = cx
                 .background_executor()
                 .spawn(async move {
                     let (origin, prepare) = match (&local_repo, &manager) {
@@ -636,16 +622,31 @@ impl AppView {
                         }
                         _ => (None, String::new()),
                     };
-                    let repo = known.or_else(|| {
-                        let origin = RemoteId::of(origin.as_deref()?)?;
-                        others
-                            .into_iter()
-                            .find(|(_, theirs)| *theirs == origin)
-                            .map(|(path, _)| path)
-                    });
-                    (repo, origin, prepare)
+                    // Without one here there is nothing to clone it from.
+                    let Some(local) = &local_repo else {
+                        return Ok((runner, asked_repo, origin, prepare));
+                    };
+                    let asked_for = asked_repo.as_deref().map(|repo| folders.repo_at(&machine, repo));
+                    let repo = match asked_for {
+                        // It is not on record.
+                        Some(None) => asked_repo,
+                        asked_for => {
+                            let clones = folders.repos_for(&machine, local, origin.as_deref());
+                            let clones = asked_for.flatten().into_iter().chain(clones);
+                            usable_clone(&runner, &folders, clones, &[])?
+                                .map(|clone| clone.path.clone())
+                        }
+                    };
+                    Ok::<_, String>((runner, repo, origin, prepare))
                 })
                 .await;
+            let (runner, repo, origin, prepare) = match looked {
+                Ok(looked) => looked,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| this.fail_dialog(error, cx));
+                    return;
+                }
+            };
             // To clone it, the host is given the address, with a token in its path.
             let to_clone = origin.as_deref().filter(|_| repo.is_none());
             if let Some(address) = to_clone.filter(|url| host_worktrees::may_hold_token(url)) {
@@ -747,6 +748,9 @@ impl AppView {
                 kept.origin = Some(on_record);
             }
             core.host_folders.add_repo(kept);
+            if started.cloned == Some(Cloned::New) {
+                core.host_folders.prefer_repo(machine, &started.repo);
+            }
         });
         if started.list_error.is_none() {
             let listed = &started.listed;
@@ -2237,6 +2241,82 @@ mod tests {
                 there.is_some_and(|there| !there.managed && there.origin.is_some())
             })
         });
+    }
+
+    /// A clone Tempest made that the user has deleted on its host is made again,
+    /// but not while a worktree of it is still there.
+    #[gpui_kit::test]
+    fn a_clone_deleted_on_a_host_is_made_again_for_a_new_worktree(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually, linux_host};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("da", &scratch, &view, cx) else {
+            return;
+        };
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        // One is on record from before, and was deleted.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.add_repo(HostRepo {
+                    machine: "box".into(),
+                    path: format!("{home}/tempest/repos/older"),
+                    name: "older".into(),
+                    local_repo: Some(repo.path.clone()),
+                    origin: None,
+                    managed: true,
+                });
+            })
+        });
+        // The path of the worktree that was made, or what the dialog says.
+        let make = |name: &str, cx: &mut gpui_kit::VisualTestContext| -> Result<String, String> {
+            let request = HostWorktreeRequest {
+                machine: "box".into(),
+                repo: None,
+                local_repo: Some(repo.path.clone()),
+                name: name.into(),
+                branch: None,
+                use_existing_branch: false,
+                because: None,
+                reservation: None,
+            };
+            view.update_in(cx, |app, window, cx| {
+                app.open_new_worktree(&repo.id, window, cx);
+                app.start_host_worktree(request, window, cx);
+            });
+            let path = format!("ssh://box{home}/tempest/worktrees/repos-app/{name}");
+            let error = |app: &AppView| app.dialog.as_ref().and_then(|state| state.error.clone());
+            eventually(cx, "it is made or refused", |cx| {
+                view.read_with(cx, |app, _| {
+                    app.selected.as_deref() == Some(&path) || error(app).is_some()
+                })
+            });
+            view.read_with(cx, |app, _| error(app).map_or(Ok(path), |error| Err(error.to_string())))
+        };
+        let clone = format!("{home}/tempest/repos/app");
+        let is_there = |path: &str| std::path::Path::new(path).exists();
+
+        let first = make("far-one", cx).unwrap();
+        assert!(is_there(&clone));
+        view.read_with(cx, |app, cx| {
+            let folders = &app.core.read(cx).host_folders;
+            let preferred = folders.repo_for("box", &repo.path, None).unwrap();
+            assert_eq!((&preferred.path, preferred.managed), (&clone, true));
+        });
+
+        std::fs::remove_dir_all(&clone).unwrap();
+        let folder = first.strip_prefix("ssh://box").unwrap();
+        let why = make("far-two", cx).unwrap_err();
+        assert!(why.contains(&format!("its worktree at {folder} is still there")), "{why}");
+        assert!(!is_there(&clone) && is_there(folder));
+        view.read_with(cx, |app, cx| {
+            assert!(app.core.read(cx).host_folders.find(&first).is_some(), "it stays listed");
+        });
+
+        std::fs::remove_dir_all(folder).unwrap();
+        make("far-two", cx).unwrap();
+        assert!(is_there(&clone));
     }
 
     /// A host that has to clone a repository whose address looks like it has a

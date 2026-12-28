@@ -34,7 +34,9 @@ use tempest_term::osc::ProgressState;
 
 #[cfg(test)]
 use super::load;
-use super::ticket_hosts::{KeptOnHost, TicketHosts, TicketHostsParts, forget_links, runs_here};
+use super::ticket_hosts::{
+    KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
+};
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
@@ -765,7 +767,7 @@ pub(crate) struct AppCore {
     #[cfg(test)]
     pub(super) background_loops_started: u32,
     /// Takes the clones pickup makes on hosts ([`Self::keep_made_clone`]).
-    pub(super) made_clones: UnboundedSender<tempest_core::hosts::HostRepo>,
+    pub(super) made_clones: UnboundedSender<MadeClone>,
     pub(super) _tasks: Vec<Task<()>>,
 }
 
@@ -825,14 +827,20 @@ impl AppCore {
 
     /// Save a clone pickup just made on a host as Tempest's own, whatever
     /// becomes of the worktree it was made for.
-    fn keep_made_clone(
-        &mut self,
-        mut clone: tempest_core::hosts::HostRepo,
-        cx: &mut Context<Self>,
-    ) {
-        // The repository can have been removed here while git was cloning.
+    fn keep_made_clone(&mut self, made: MadeClone, cx: &mut Context<Self>) {
+        let MadeClone { repo: mut clone, on: (target, id) } = made;
+        // The host or the repository can have been removed here while git was
+        // cloning, or the host's name given to another machine.
+        let is_same = |machine: &tempest_hc::Machine| {
+            machine.name == clone.machine && machine.target == target && machine.id == id
+        };
+        if !self.machines.iter().any(is_same) {
+            return;
+        }
         clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
+        let (machine, path) = (clone.machine.clone(), clone.path.clone());
         self.host_folders.add_repo(clone);
+        self.host_folders.prefer_repo(&machine, &path);
         self.save_host_folders(cx);
         cx.notify();
     }

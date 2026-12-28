@@ -2724,8 +2724,10 @@ mod tests {
     use crate::app_view::test_support::{
         app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
+    use tempest_core::hosts::HostRepo;
+
     use crate::app_view::ticket_hosts::{
-        HostTicketWorktree, MadeFrom, NotMade, TicketHosts, TicketPlace,
+        HostTicketWorktree, MadeClone, MadeFrom, NotMade, TicketHosts, TicketPlace,
     };
 
     fn connect_fake_linear(
@@ -5543,6 +5545,75 @@ mod tests {
             paths.root().join("hosts.json").exists() && is_saved(&paths, &path)
         });
         wait_for_made_clone(&paths, &clone, cx);
+
+        // 3. Once the user has deleted the clone but not that worktree, no other
+        //    is made for the next ticket: its git would not know the worktree.
+        std::fs::remove_dir_all(&clone).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.placement.as_mut().unwrap().max_working_agents = Some(3);
+            })
+        });
+        add_issue(&fake, "TEM-2", "Fix it", &["linux"]);
+        let (error, _) = poll_for_error(&view, &repo, 2, cx);
+        let error = error.expect("the user is told");
+        let kept = format!("its worktree at {} is still there", folder.display());
+        assert!(error.starts_with("TEM-2: box: ") && error.contains(&kept), "{error}");
+        assert!(!Path::new(&clone).exists() && is_saved(&paths, &path));
+        //    The user's own clone there is used, if there is one.
+        let own = far("code/app").display().to_string();
+        let bare = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        git(&scratch.repo, &["clone", "-q", &bare, &own]);
+        git(Path::new(&own), &["remote", "set-url", "origin", "git@example.test:team/app.git"]);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let made = core.host_folders.repo_at("box", &clone).unwrap().clone();
+                let own = own.clone();
+                core.host_folders.add_repo(HostRepo { path: own, managed: false, ..made });
+            })
+        });
+        std::fs::remove_file(paths.root().join(super::UNSTARTED_DIR)).unwrap();
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        assert!(!Path::new(&clone).exists());
+        view.read_with(cx, |app, cx| {
+            let folders = &app.core.read(cx).host_folders;
+            let used = folders.repo_at("box", &own).unwrap();
+            assert_eq!(folders.worktrees_of(used).len(), 2, "the clone and the ticket's");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_clone_is_not_saved_for_a_host_that_is_not_the_one_it_was_made_on(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some(_host) = linux_host("dh", &scratch, &view, cx) else {
+            return;
+        };
+        let saved = |machine: &str, id: Option<&str>, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    let known = &core.machines[0];
+                    let id = id.unwrap_or(&known.id).to_owned();
+                    let repo = HostRepo {
+                        machine: machine.into(),
+                        path: "/srv/app".into(),
+                        name: "app".into(),
+                        local_repo: None,
+                        origin: None,
+                        managed: true,
+                    };
+                    let on = (known.target.clone(), id);
+                    core.made_clones.unbounded_send(MadeClone { repo, on }).unwrap();
+                })
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).host_folders.repo_at(machine, "/srv/app").is_some()
+            })
+        };
+        assert!(!saved("removed", None, cx));
+        assert!(!saved("box", Some("another"), cx));
+        assert!(saved("box", None, cx));
     }
 
     #[gpui_kit::test]

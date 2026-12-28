@@ -243,11 +243,13 @@ pub(super) struct PrWork {
 }
 
 /// An archive that was put off, to be tried at a later poll.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PutOff {
     /// Why it last was, so that it is said once.
     why: String,
-    /// `Skip` once it was begun and then stopped, which is tried again once.
+    /// Whether it was begun and then stopped, which is tried again once.
+    stopped: bool,
+    /// `Skip` if the archive script had run by then.
     script: ArchiveScript,
 }
 
@@ -3070,15 +3072,14 @@ impl AppCore {
                 }
                 // The pull request's branch, and no other.
                 let branch = deletable.filter(|branch| delete_branch && branch.name == head_branch);
-                let put_off = this.pr_work.archive_put_off.get(&url);
-                let script = put_off.map(|put_off| put_off.script).unwrap_or_default();
+                let put_off = this.pr_work.archive_put_off.get(&url).cloned().unwrap_or_default();
                 let name = worktree.name.clone();
                 this.notice.set(format!("#{number} is done: archiving {name}."));
-                let end = this.try_archive_worktree(worktree, branch, work, script, cx);
+                let end = this.try_archive_worktree(worktree, branch, work, put_off.script, cx);
                 cx.spawn(async move |this, cx| {
                     let ended = end.await.ok();
                     let _ = this.update(cx, |this, cx| {
-                        this.auto_archive_ended(&url, number, &name, script, ended, cx);
+                        this.auto_archive_ended(&url, number, &name, put_off.stopped, ended, cx);
                     });
                 })
                 .detach();
@@ -3089,24 +3090,25 @@ impl AppCore {
 
     /// Archiving the worktree of a pull request has ended, or was not begun.
     /// If work turned up that would be lost, it is tried again once that is
-    /// dealt with, without running its script again: that would write the same
-    /// files. A second time ends the watch, or its tabs could be ended and
-    /// brought back at every poll.
+    /// dealt with, without running its script again if it had run: that would
+    /// write the same files. A second time ends the watch, or its tabs could be
+    /// ended and brought back at every poll.
     fn auto_archive_ended(
         &mut self,
         url: &str,
         number: u64,
         name: &str,
-        script: ArchiveScript,
+        stopped_before: bool,
         ended: Option<Result<(), NotArchived>>,
         cx: &mut Context<Self>,
     ) {
         self.pr_work.archiving.remove(url);
         match ended {
-            Some(Err(kept @ NotArchived::WouldLoseWork { why, .. }))
-                if script == ArchiveScript::Run && self.pr_watch.get(url).auto_archive =>
+            Some(Err(kept @ NotArchived::WouldLoseWork { why, script_ran }))
+                if !stopped_before && self.pr_watch.get(url).auto_archive =>
             {
-                let put_off = PutOff { why: why.to_owned(), script: ArchiveScript::Skip };
+                let script = if script_ran { ArchiveScript::Skip } else { ArchiveScript::Run };
+                let put_off = PutOff { why: why.to_owned(), stopped: true, script };
                 self.pr_work.archive_put_off.insert(url.to_owned(), put_off);
                 let hint = kept.script_hint();
                 let notice =
@@ -3458,12 +3460,24 @@ mod tests {
         core.update(cx, |core, cx| {
             let why = tempest_core::types::UNCOMMITTED_CHANGES;
             let ended = Some(Err(super::NotArchived::WouldLoseWork { why, script_ran: true }));
-            let skip = super::ArchiveScript::Skip;
-            core.auto_archive_ended(&detail.url, 2, "again", skip, ended, cx);
+            core.auto_archive_ended(&detail.url, 2, "again", true, ended, cx);
         });
         assert!(finished(&detail, cx) && file.exists());
         poll(&detail, &core, cx);
         assert!(file.exists() && runs() == 2);
+
+        // There was no script yet when it was stopped, so the one there is now
+        // has not run, and does.
+        let folder = add_second_worktree(&scratch, "later", &view, cx);
+        let detail = merged(3, "later", &folder, &core, cx);
+        core.update(cx, |core, cx| {
+            let why = tempest_core::types::UNCOMMITTED_CHANGES;
+            let ended = Some(Err(super::NotArchived::WouldLoseWork { why, script_ran: false }));
+            core.auto_archive_ended(&detail.url, 3, "later", false, ended, cx);
+        });
+        assert!(!finished(&detail, cx));
+        poll(&detail, &core, cx);
+        assert_eq!(runs(), 3);
     }
 
     #[gpui_kit::test]

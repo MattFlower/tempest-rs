@@ -241,8 +241,8 @@ look for both before anything is ended.
   it, as after a restart of the app. While a dialog asks, they wait for the answer.
   So they do when the dialog's window is closed. What could not be made again, or not
   after the app was quit while the dialog asked, is not dropped until the worktree is
-  gone (`forget_for_good`): the sign-ins of its agents' browser, and where it was
-  moved to.
+  gone (`forget_for_good`): the sign-ins of its agents' browser, where it was moved
+  to, and pull request comments that wait for an agent to connect.
   Its pull request monitor is resumed with the drafts that were not sent. How posting
   one ended is noted on the paused monitor (`finish_pr_monitor_draft`).
 - **Unsaved edits in the built-in editor are the one thing that cannot be given back**,
@@ -272,11 +272,14 @@ look for both before anything is ended.
   are not in the pull request. Files that no commit has, such as ones too large for
   Jujutsu to take in, are looked for besides, but first: each look takes the files as
   they are into the working-copy commit, so the last one has to be the one checked.
-- Git removes no worktree with submodules in it unless forced. `GitProvider` forces
-  it only after that has failed and a second look has found nothing changed, and no
-  submodule with commits or stashes of its own (`has_commits_only_in_submodules`; a tag
-  is no copy, since it may be the user's own): its repository is deleted with the
+- Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
+  forces it only after that has failed and a second look has found nothing changed, and
+  no submodule with commits or stashes of its own (`has_commits_only_in_submodules`; a
+  tag is no copy, since it may be the user's own): its repository is deleted with the
   worktree, and `git status` says nothing of them.
+  "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
+  losing its uncommitted changes was confirmed, which forces it. A submodule's commits
+  are then asked about too.
 - **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):
   a commit made after the look is on the branch and nowhere else. From a dialog that is
   where it was when the dialog opened. With `UnsavedWork::KeepIf` it is read again

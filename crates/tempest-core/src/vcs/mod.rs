@@ -280,7 +280,7 @@ pub trait VcsProvider: Send + Sync {
 
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
     /// refuses with [`DIRTY_WORKTREE_ERROR`] if the worktree has uncommitted
-    /// changes, or with [`SUBMODULE_COMMITS_ERROR`], and avoids forced removal.
+    /// changes and avoids forced removal.
     fn archive_worktree_checked(
         &self,
         name: &str,
@@ -291,6 +291,14 @@ pub trait VcsProvider: Send + Sync {
             return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
         }
         self.archive_worktree(name, path)
+    }
+
+    /// [`Self::archive_worktree_checked`] for a worktree without uncommitted
+    /// changes whose submodules may go with it. Git keeps one that has any
+    /// unless it is told otherwise. One of them with commits that are nowhere
+    /// else stops it with [`SUBMODULE_COMMITS_ERROR`].
+    fn archive_clean_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+        self.archive_worktree_checked(name, path, false)
     }
 
     fn rename_worktree(&self, path: &Path, new_name: &str, new_path: &Path)

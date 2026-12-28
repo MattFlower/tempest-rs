@@ -785,7 +785,7 @@ pub fn busy_doing(terminal: &HcTerminal) -> Option<String> {
 fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
     ControlError::bad_request(format!(
         "No worktree of {} can be made on {machine}: a Jujutsu repository needs a .git folder beside .jj for that.",
-        repo.name
+        one_line(&repo.name)
     ))
 }
 
@@ -1677,7 +1677,7 @@ impl Control {
                 ControlError::new(
                     500,
                     "placement_failed",
-                    format!("No clone of {} is kept on {machine}", repo.name),
+                    format!("No clone of {} is kept on {machine}", one_line(&repo.name)),
                 )
             })?;
             return self.create_host_worktree(
@@ -1919,7 +1919,7 @@ impl Control {
                     "host_repo_missing",
                     format!(
                         "{machine} keeps no clone of {}. Make one worktree of it there from New Worktree in Tempest first (it clones the repository there).",
-                        repo.name
+                        one_line(&repo.name)
                     ),
                 ));
             }

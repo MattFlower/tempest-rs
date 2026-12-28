@@ -6942,7 +6942,10 @@ impl AppCore {
                             {
                                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                             }
-                            if !may_lose_commits
+                            // Without changes to lose it is not forced, and
+                            // Git then keeps one with submodules anyway.
+                            if may_lose_changes
+                                && !may_lose_commits
                                 && manager.worktree_has_commits_only_in_submodules(&worktree.id)?
                             {
                                 return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
@@ -6955,7 +6958,7 @@ impl AppCore {
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
 expected_branch.as_ref(),
-may_lose_changes || may_lose_commits,
+may_lose_changes,
                                 &expected_identity,
                             )?;
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
@@ -7603,6 +7606,7 @@ may_lose_changes || may_lose_commits,
         if self.moved_worktrees.remove(path) {
             self.save_moved_worktrees(cx);
         }
+        self.stop_pr_monitor(path, cx);
         // Views for this worktree have been dropped, so identifier removal is safe.
         self.delete_agent_logins(path);
     }
@@ -7640,7 +7644,7 @@ may_lose_changes || may_lose_commits,
         }
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
-        self.stop_pr_monitor(path, cx);
+        self.pause_pr_monitor(path, cx);
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);

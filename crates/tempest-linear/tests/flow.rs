@@ -1139,6 +1139,15 @@ fn an_archive_warning_does_not_show_the_key_in_the_link_or_the_worktree_s_name()
          \"acme\", where TEM-83 is a different issue."
     );
 
+    // In the address the tracker answers with, in small letters there.
+    let mut answered = issue_json("TEM-85", "Fix it", "", "me/tem-85");
+    let url = format!("https://linear.app/{}/issue/TEM-85/x", KEY.to_lowercase());
+    answered["url"] = serde_json::json!(url);
+    fake.add_issue(answered);
+    let url = "https://linear.app/acme/issue/TEM-85/x";
+    let warning = archive_warning(&auth, "TEM-85", url, "tem-85");
+    assert!(warning.contains("Tempest is connected to \"[REDACTED]\", where"), "{warning}");
+
     // In the name the worktree was given for an identifier with the key, which
     // has it in small letters and without its end.
     let detail: tempest_core::issue::IssueDetail = serde_json::from_value(serde_json::json!({

@@ -1628,11 +1628,12 @@ impl LinearClient {
                     IssueTracker::Linear => "Linear workspace",
                     IssueTracker::Ptrack => "ptrack server",
                 };
-                // From the address in the same link.
+                // From the address in the same link, and from the tracker's
+                // answer, which was cleaned of the key as it is written alone.
                 let expected = client.without_secret(expected);
+                let actual = client.without_secret(&actual.unwrap_or_default());
                 return Err(client.api_error(format!(
-                    "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {shown} is a different issue.",
-                    actual.unwrap_or_default()
+                    "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{actual}\", where {shown} is a different issue."
                 )));
             }
         }

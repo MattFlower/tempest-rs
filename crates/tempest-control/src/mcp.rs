@@ -293,7 +293,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "fan_out_agents",
-            "Run one prompt across 2 to 5 coding agents side by side in sibling worktrees created from the exact same base commit. Respects the 2-5 contestant limit and the global concurrent-agent cap. A contestant whose agent could not be started has launchError, which says so if that agent may be running all the same and names its ID. Not supported on SSH hosts.",
+            "Run one prompt across 2 to 5 coding agents side by side in sibling worktrees created from the exact same base commit. Respects the 2-5 contestant limit and the global concurrent-agent cap. A contestant whose agent could not be started has launchError, which says so if that agent may be running all the same and names its ID. If a later worktree cannot be made, the error says that of the contestants before it. Not supported on SSH hosts.",
             false,
             json!({
                 "prompt": text("The identical prompt sent to every contestant."),

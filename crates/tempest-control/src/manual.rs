@@ -219,6 +219,7 @@ targets your current worktree and attaches your agent ID automatically.
   - Requires 2 to 5 `--agent` specs (the same agent kind may appear more than once with different models/efforts) and respects the global concurrent-agent cap (`maxConcurrentAgents`, default 8).
   - `--place` says which machines the contestants go to. `auto` (the default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), has room, and keeps a clone of the repository that has or can fetch the base commit; `here` keeps them all on this Mac; a host's name puts them all on that host. A contestant on a host has an `ssh://host/path` worktree path and its agent runs there.
   - A contestant whose agent could not be started has a launch error (`launchError`). It says so if that agent may be running all the same, and names its ID.
+  - If a worktree cannot be made, the run ends there, and only the contestants before it are saved. The error also names each agent of theirs that may be running although its launch failed (with `--json`, `"agentMayBeRunning": true`).
   - Refused on SSH host folders.
 - `tempest run list [--repo <id|name>] [--json]`
   - Lists recorded fan-out runs, newest first.

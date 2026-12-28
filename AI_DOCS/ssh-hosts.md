@@ -264,9 +264,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     out the last line of what was cut off, which may end inside an address. It
     has the script write to one stream, as an address can be split over two, and
     reads `https:\/\/`, as JSON may have it, as an address
-    (`hiding_in_escaped_too`). Of
-    the scripts run on this Mac, `script_failure` hides the sign-ins only
-    (`without_sign_ins`): `worktree.rs` may not depend on this module.
+    (`without_secrets_in_output`). `script_failure` does the same for the
+    scripts run on this Mac. These filters are in `redact.rs`, which depends on
+    nothing, as `worktree.rs` may not depend on `host_worktrees.rs`.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.

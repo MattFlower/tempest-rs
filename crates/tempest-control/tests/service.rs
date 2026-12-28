@@ -4240,6 +4240,23 @@ fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
         let error = contestant.launch_error.as_deref().unwrap();
         assert!(now.iter().any(|agent| error.contains(&format!("look for {agent} "))), "{error}");
     }
+    // One that ends early gives no run, so its error has it. Something is in the
+    // way of the second worktree.
+    let worktrees = Path::new(&run.contestants[0].worktree_path).parent().unwrap();
+    std::fs::create_dir_all(worktrees.join("cut-codex/taken")).unwrap();
+    let error = control
+        .fan_out(FanOutParams {
+            prompt: "go".into(),
+            name: Some("cut".into()),
+            contestants: vec![spec(AgentKind::Claude), spec(AgentKind::Codex)],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "workspace_create_failed");
+    assert!(error.agent_may_be_running && error.message.contains("\ncut-claude: "), "{error}");
+    let started: Vec<String> = running().into_iter().filter(|id| !now.contains(id)).collect();
+    assert_eq!(started.len(), 1);
+    assert!(error.message.contains(&format!("look for {} ", started[0])), "{error}");
 
     for how in [Spoilt::Lost, Spoilt::Unreadable] {
         let socket = spoiling_launch_answers(&scratch, how);

@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope, Paths};
 use tempest_core::issue::images::MAX_IMAGE_BYTES;
+use tempest_core::issue::linear::parse_identifier;
 use tempest_core::issue::{DownloadedImages, IssueDetail, one_line, one_line_error};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
@@ -29,7 +30,7 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::redact::redact;
+use crate::redact::{REDACTED, redact};
 use crate::{Error, Result};
 use crate::{http, ptrack};
 
@@ -811,9 +812,14 @@ impl LinearClient {
     /// `text` without the key kept for this tracker. Answers are cleaned as
     /// they come; this is for what Tempest saved itself before they were,
     /// such as the identifier of an issue a worktree was linked to then.
-    /// Reads the sign-in as kept, never refreshing it.
+    /// Reads the sign-in as kept, never refreshing it. When it cannot be
+    /// read, nothing of `text` is left but an identifier alone (`TEM-9`), as
+    /// the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
-        let authorization = self.auth.kept().map(|credentials| credentials.authorization());
+        let Ok(kept) = self.auth.kept() else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        let authorization = kept.map(|credentials| credentials.authorization());
         match authorization.as_deref().and_then(secret_of) {
             Some(secret) => redact(text, [secret]),
             None => text.to_owned(),

@@ -1060,3 +1060,63 @@ fn archiving_with_a_link_saved_with_the_key_does_not_show_it() {
     );
     assert!(!warning.contains(KEY), "{warning}");
 }
+
+/// Keeps a sign-in it cannot read, as a Keychain that is locked does.
+struct Unreadable;
+
+impl CredentialStore for Unreadable {
+    fn load(&self) -> tempest_linear::Result<Option<Saved>> {
+        Err(Error::Store(IssueTracker::Linear, "it is locked".into()))
+    }
+
+    fn save(&self, _: &Saved) -> tempest_linear::Result<()> {
+        unreachable!("nothing is saved")
+    }
+
+    fn clear(&self) -> tempest_linear::Result<()> {
+        unreachable!("nothing is cleared")
+    }
+
+    fn lock(&self) -> tempest_linear::Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+}
+
+/// What is said when the worktree `name`, made from the issue `identifier` at
+/// `url`, is archived and its issue cannot be moved.
+fn archive_warning(auth: &Auth, identifier: &str, url: &str, name: &str) -> String {
+    let client = LinearClient::new(auth.clone());
+    let trackers = tempest_core::config::PerTracker {
+        linear: LinearIssueProvider::new(client.clone()),
+        ptrack: LinearIssueProvider::new(client),
+    };
+    let linked = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Linear,
+        number: 0,
+        title: String::new(),
+        url: url.into(),
+        repo_slug: None,
+        identifier: Some(identifier.into()),
+    };
+    let settings = tempest_core::config::RepoSettings::default();
+    match tempest_linear::finish_issue(&trackers, &settings, Some(linked), name) {
+        (Some(warning), None) => warning,
+        other => panic!("expected a warning, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_archive_warning_does_not_show_a_key_that_cannot_be_read() {
+    let fake = FakeLinear::start();
+    let auth = Auth::new(Arc::new(Unreadable), fake.endpoints.clone());
+    let failed = "to \"Done\": Could not keep the Linear sign-in: it is locked";
+    // Whatever is not an identifier alone may have the key in it.
+    assert_eq!(
+        archive_warning(&auth, "TEM-83 lin_api_example12345", "", "tem-83"),
+        format!("Archived tem-83, but could not move Linear issue [REDACTED] {failed}")
+    );
+    assert_eq!(
+        archive_warning(&auth, "TEM-83", "", "tem-83"),
+        format!("Archived tem-83, but could not move Linear issue TEM-83 {failed}")
+    );
+}

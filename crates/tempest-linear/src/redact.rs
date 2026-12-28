@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 /// From how many characters on a secret is also found over two lines, or with
 /// a piece of it taken for part of an escape sequence. A shorter one could be

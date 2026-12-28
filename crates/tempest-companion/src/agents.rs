@@ -608,12 +608,12 @@ impl Agents {
             // The waiting is done on the host, which does not hear of it.
             Err(_) if withdrawn.load(Ordering::Acquire) && address.contains('/') => {
                 Err(delivery_unknown(
-                    "The agent changed while the message was waiting to be typed. \
-                     It is on another machine, so the message may still be typed there",
+                    "The message stopped being allowed while it waited to be typed. The \
+                     agent is on another machine, so it may still be typed there",
                 ))
             }
             Err(_) if withdrawn.load(Ordering::Acquire) => Err(delivery_unknown(
-                "The agent changed while the message was waiting to be typed, so it was withdrawn",
+                "The message stopped being allowed while it waited to be typed, so it was withdrawn",
             )),
             Err(error) => Err(control_failure(error)),
         }

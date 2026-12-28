@@ -555,13 +555,11 @@ impl Auth {
     }
 
     /// The sign-in kept (or else given by the environment), as it is: never
-    /// refreshed, so nothing is asked of anyone. `None` if there is none or
-    /// it cannot be read.
-    pub(crate) fn kept(&self) -> Option<Credentials> {
-        match self.store.load() {
-            Ok(Some(saved)) => Some(saved.credentials),
-            Ok(None) => self.environment().ok().flatten(),
-            Err(_) => None,
+    /// refreshed, so nothing is asked of anyone. `None` if there is none.
+    pub(crate) fn kept(&self) -> Result<Option<Credentials>> {
+        match self.store.load()? {
+            Some(saved) => Ok(Some(saved.credentials)),
+            None => self.environment(),
         }
     }
 

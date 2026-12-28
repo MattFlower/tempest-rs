@@ -61,10 +61,15 @@ pub fn finish_issue(
         Ok(done) => (done.cleanup_warning, Some(linked)),
         Err(error) => {
             // The link may have been saved before answers were cleaned of the
-            // key, with an identifier that repeated it.
+            // key, with an identifier that repeated it, and the worktree named
+            // after that.
             let identifier = client.without_secret(identifier);
+            let archived = match client.is_secret_in_name(worktree_name) {
+                true => "the worktree",
+                false => worktree_name,
+            };
             let warning = format!(
-                "Archived {worktree_name}, but could not move {tracker} issue {identifier} to \"{target}\": {error}"
+                "Archived {archived}, but could not move {tracker} issue {identifier} to \"{target}\": {error}"
             );
             (Some(warning), None)
         }

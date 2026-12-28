@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use tempest_core::config::{AppConfig, LinearRepoConfig, PathResolver, Paths};
+use tempest_core::config::{AppConfig, IssueTracker, LinearRepoConfig, PathResolver, Paths};
 use tempest_core::issue::{IssueProvider, IssueSource};
 use tempest_linear::claude::{
     ClaudeInvocation, ClaudeOutput, ClaudeRunner, ProcessClaudeRunner, ScriptedClaudeRunner,
@@ -758,6 +758,8 @@ enum StopDuring {
     /// Claude, here too old for one of the flags, refuses it for this request
     /// and is to be started without it.
     FlagRefused(usize),
+    /// Claude carries out this request. `claude` cannot be found for the next.
+    Answering(usize),
 }
 
 /// A `claude` during one of whose requests pickup is switched off.
@@ -786,6 +788,9 @@ impl ClaudeRunner for StoppingClaude {
     fn resolve_binary(&self) -> tempest_linear::Result<String> {
         let request = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
         self.stop_if(StopDuring::Preparing(request));
+        if self.stop == StopDuring::Answering(request - 1) {
+            return Err(Error::Api(IssueTracker::Linear, "claude is not there".into()));
+        }
         self.scripted.resolve_binary()
     }
 
@@ -811,6 +816,7 @@ impl ClaudeRunner for StoppingClaude {
                 ..Default::default()
             });
         }
+        self.stop_if(StopDuring::Answering(self.requests.load(Ordering::SeqCst)));
         self.scripted.run(invocation, timeout)
     }
 }
@@ -898,6 +904,11 @@ fn a_claude_claim_stopped_before_claude_has_the_first_change_changes_nothing() {
         let (outcome, attached, moved) = claim(true, stop);
         assert!(matches!(outcome, ClaimOutcome::Claimed { .. }), "{stop:?}: {outcome:?}");
         assert_eq!((attached, moved), (1, 1), "{stop:?}");
+    }
+    // Already stopped, Tempest does not get ready for the first change. If that
+    // failed, the claim would be rolled back, which writes the old status.
+    for (stop, attached) in [(StopDuring::Answering(1), 0), (StopDuring::Answering(2), 1)] {
+        assert_eq!(claim(false, stop), (ClaimOutcome::Stopped, attached, 0), "{stop:?}");
     }
 }
 

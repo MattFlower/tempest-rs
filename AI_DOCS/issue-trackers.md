@@ -40,11 +40,12 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   (`ClaimOutcome::Stopped`): right before each request that could be the first
   to change the ticket is sent, so after its lookups, after a sign-in had to be
   renewed, and after Claude's connector turned out unable to add the claim's
-  attachment. Through Claude, that is right before `claude` is started, and
-  again before it is started without a flag it refused; what Claude has been
-  asked cannot be taken back. It also checks at once what may be picked up
-  again. A ticket already claimed still gets its worktree and agent, with the
-  switch off also after a restart
+  attachment. Through Claude, that is before Tempest gets ready to start
+  `claude` (an error there would roll back a claim that changed nothing), right
+  before it is started, and again before it is started without a flag it
+  refused; what Claude has been asked cannot be taken back. It also checks at
+  once what may be picked up again. A ticket already claimed still gets its
+  worktree and agent, with the switch off also after a restart
   (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working
   on, from either tracker: after a move from one to the other it is most
@@ -259,7 +260,11 @@ What Tempest saved itself before answers were cleaned (a worktree's
 `LinkedIssue`, whose identifier came from one) may still hold the key. Text that
 names an issue from a saved link goes through `LinearClient::without_secret`,
 which takes out the key kept now, without refreshing it: `finish_issue` and
-`update_issue_state_to_done` do.
+`update_issue_state_to_done` do, for the workspace in the link's address too. If
+the sign-in cannot be read (a locked Keychain), it leaves nothing but an
+identifier alone, such as `TEM-9`. A worktree can be named after such an
+identifier, in small letters and cut off, so `finish_issue` leaves its name out
+if a piece of the key is in it (`is_secret_in_name`), or if that cannot be told.
 
 A secret can come back broken up: with a color code in it, over two lines, or
 with other line endings. `redact.rs` looks for it with any of that in the middle.
@@ -324,13 +329,14 @@ place that makes a prompt from an issue does three things:
   Tempest ends once more before the agent is started.
 - **A launch that cannot be recorded is not begun**, on a full disk say: nothing
   would start its agent if Tempest ended. Its worktree is taken back and its
-  ticket given back before it is prepared on a host or an image is copied, and
-  the poll takes no other ticket, whose launch could not be recorded either. If
-  the worktree cannot be taken back, it is prepared and the agent is started
-  without the images, and both it and the user are told. On a host the launch is only recorded with its mark in
-  `linear-unstarted-launches/`, and nothing later adds one that is not there
-  (`PendingLinearLaunch::record`). Later writes may fail: what is on record then
-  still says that the images are to be got, or the script to be run.
+  ticket given back before it is prepared on a host or an image is copied. If the
+  worktree cannot be taken back, it is prepared and the agent is started without
+  the images, and both it and the user are told. Either way the poll takes no
+  other ticket, whose launch could not be recorded either. On a host the launch
+  is only recorded with its mark in `linear-unstarted-launches/`, and nothing
+  later adds one that is not there (`PendingLinearLaunch::record`). Later writes
+  may fail: what is on record then still says that the images are to be got, or
+  the script to be run.
 
 ## Testing
 

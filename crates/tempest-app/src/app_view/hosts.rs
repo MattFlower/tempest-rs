@@ -4,7 +4,7 @@
 //! `ssh://<machine>/<path there>` (`tempest_core::hosts`); local-only features
 //! (scripts, pull requests, Find in Files, the Session panel) are refused there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -30,6 +30,7 @@ use tempest_core::host_helpers::{
     HostHelpersStatus, describe_install_source, helpers_cache_dir, resolve_helper_binaries,
 };
 use tempest_core::host_os::HostOs;
+use tempest_core::host_worktrees;
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
 use tempest_core::placement::{
@@ -45,6 +46,7 @@ use super::agents;
 use super::chrome::tab_icon;
 use super::core::AppCore;
 use super::dialogs::Dialog;
+use super::host_repos::HcRunner;
 use super::{AppView, TerminalView, TerminalViewEvent};
 use crate::{host_fs, theme};
 
@@ -2459,7 +2461,14 @@ impl AppView {
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);
         };
-        let alike = self.core.read(cx).host_folders.alike(&machine, &path);
+        let folders = &self.core.read(cx).host_folders;
+        let alike = folders.alike(&machine, &path);
+        let kept: HashSet<String> = folders.of(&machine).map(|f| f.path.clone()).collect();
+        let mains: Vec<String> = folders
+            .of(&machine)
+            .filter(|folder| folder.is_main_checkout())
+            .map(|folder| folder.path.clone())
+            .collect();
         if let Some(state) = &mut self.dialog {
             state.busy = true;
             state.error = None;
@@ -2472,20 +2481,29 @@ impl AppView {
                 .spawn(async move {
                     let line = hosts::find_folder_line(&looked, &alike);
                     let client = host.client();
-                    let ran = client.exec(Some(&asked), &line, None, ASK_WITHIN)?;
+                    let ran = client
+                        .exec(Some(&asked), &line, None, ASK_WITHIN)
+                        .map_err(|error| error.to_string())?;
                     // Asked of the shell of Git for Windows, if it has no other.
-                    let usable = client.known_windows(&asked).is_none()
-                        || !hosts::is_git_shell_path(&looked);
-                    Ok::<_, tempest_hc::HcError>((ran, usable))
+                    if client.known_windows(&asked).is_some() && hosts::is_git_shell_path(&looked) {
+                        return Err(format!(
+                            "{asked} runs Windows: give the folder's path from its drive, C:/…"
+                        ));
+                    }
+                    if !ran.succeeded() {
+                        return Err(format!("{asked} has no folder {looked}"));
+                    }
+                    let found = hosts::found_folder(&looked, &ran.text());
+                    if kept.contains(&found) {
+                        return Ok(found);
+                    }
+                    // A main checkout that is there by the path of a link to it.
+                    let runner = HcRunner { host, machine: asked };
+                    host_worktrees::kept_main(&runner, &mains, &found)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
-                Ok((_, false)) => this.fail_dialog(
-                    format!("{machine} runs Windows: give the folder's path from its drive, C:/…"),
-                    cx,
-                ),
-                Ok((ran, _)) if ran.succeeded() => {
-                    let path = hosts::found_folder(&path, &ran.text());
+                Ok(path) => {
                     let added = this.core.update(cx, |core, cx| {
                         let worktree = core.host_folders.add(&machine, &path)?;
                         core.save_host_folders(cx);
@@ -2500,8 +2518,7 @@ impl AppView {
                     // If it is a repository, its worktrees are listed too.
                     this.sync_host_repos(&machine, true, window, cx);
                 }
-                Ok(_) => this.fail_dialog(format!("{machine} has no folder {path}"), cx),
-                Err(error) => this.fail_dialog(error.to_string(), cx),
+                Err(error) => this.fail_dialog(error, cx),
             });
         })
         .detach();

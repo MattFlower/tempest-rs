@@ -16,7 +16,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope, Paths};
 use tempest_core::issue::images::MAX_IMAGE_BYTES;
-use tempest_core::issue::{DownloadedImages, IssueDetail, one_line, one_line_error};
+use tempest_core::issue::linear::parse_identifier;
+use tempest_core::issue::{DownloadedImages, IssueDetail, issue_slug, one_line, one_line_error};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
 pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
@@ -29,7 +30,7 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::redact::redact;
+use crate::redact::{REDACTED, redact};
 use crate::{Error, Result};
 use crate::{http, ptrack};
 
@@ -811,13 +812,37 @@ impl LinearClient {
     /// `text` without the key kept for this tracker. Answers are cleaned as
     /// they come; this is for what Tempest saved itself before they were,
     /// such as the identifier of an issue a worktree was linked to then.
-    /// Reads the sign-in as kept, never refreshing it.
+    /// Also where it was put in small letters, as the workspace of an address
+    /// is. Reads the sign-in as kept, never refreshing it. When it cannot be
+    /// read, nothing of `text` is left but an identifier alone (`TEM-9`), as
+    /// the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
-        let authorization = self.auth.kept().map(|credentials| credentials.authorization());
+        let Ok(kept) = self.auth.kept() else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        let authorization = kept.map(|credentials| credentials.authorization());
         match authorization.as_deref().and_then(secret_of) {
-            Some(secret) => redact(text, [secret]),
+            Some(secret) => redact(text, [secret, &secret.to_lowercase()]),
             None => text.to_owned(),
         }
+    }
+
+    /// Whether a worktree's name has the key kept for this tracker in it, or a
+    /// piece of it: a name can be made from an issue's identifier and title
+    /// ([`IssueDetail::worktree_name`]), in small letters and cut off. Also when
+    /// the sign-in cannot be read.
+    pub(crate) fn is_secret_in_name(&self, name: &str) -> bool {
+        /// How much of the key gives it away. Its start is the same for all.
+        const PIECE: usize = 12;
+        let Ok(kept) = self.auth.kept() else {
+            return true;
+        };
+        let authorization = kept.map(|credentials| credentials.authorization());
+        let secret = authorization.as_deref().and_then(secret_of).unwrap_or_default();
+        let (name, secret) = (issue_slug(name, usize::MAX), issue_slug(secret, usize::MAX));
+        // Both are ASCII alone.
+        let mut pieces = secret.as_bytes().windows(PIECE.min(secret.len()).max(1));
+        pieces.any(|piece| name.as_bytes().windows(piece.len()).any(|part| part == piece))
     }
 
     fn api_error(&self, text: impl Into<String>) -> Error {
@@ -1370,6 +1395,11 @@ impl LinearClient {
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<Issue>> {
         if let Some(mcp_server) = self.claude_mode()? {
+            // Asked again once Claude is about to be started. An error in getting
+            // ready for that would have the claim rolled back.
+            if stopped() {
+                return Ok(None);
+            }
             return claude::update_issue_state_unless(
                 &*self.claude,
                 mcp_server.as_deref(),
@@ -1412,6 +1442,10 @@ impl LinearClient {
         if let Some(snapshot) = self.auth.claude_connection_snapshot()? {
             if self.is_claude_claim_attachments_unsupported(&snapshot) {
                 return Ok(ClaimAttachmentWrite::Unsupported);
+            }
+            // Asked again once Claude is about to be started, as for the status.
+            if stopped() {
+                return Ok(ClaimAttachmentWrite::Stopped);
             }
             return match claude::upsert_claim_attachment(
                 &*self.claude,
@@ -1594,6 +1628,8 @@ impl LinearClient {
                     IssueTracker::Linear => "Linear workspace",
                     IssueTracker::Ptrack => "ptrack server",
                 };
+                // From the address in the same link.
+                let expected = client.without_secret(expected);
                 return Err(client.api_error(format!(
                     "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {shown} is a different issue.",
                     actual.unwrap_or_default()

@@ -152,6 +152,7 @@ entrypoints = [
     "crates/tempest-cli/src/main.rs",
     "crates/tempest-control/src/lib.rs",
     "crates/tempest-core/src/browser/mod.rs",
+    "crates/tempest-hc/src/lib.rs",
     "crates/tempest-linear/src/fake.rs",
     "crates/tempest-linear/src/lib.rs",
 ]

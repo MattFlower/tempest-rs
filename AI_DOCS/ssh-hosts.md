@@ -73,7 +73,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   repository for `git worktree list --porcelain`. With `probe` (when the
   line comes up, and when a folder is added) it also asks each plain
   folder whether it is the top of a working copy (`probe_repo`); one that
-  is becomes a repository, with all of its worktrees. Without `probe` it
+  is becomes a repository, with all of its worktrees, unless its main checkout
+  is one that is kept by another path (`kept_main` asks the host; if it does
+  not say, the folder stays as it is until the next probe). Without `probe` it
   runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
   how worktrees made or removed outside Tempest are followed. A listing
   that fails changes nothing: out of reach is not gone.
@@ -137,7 +139,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   checkout kept by git's path, by an older Tempest, stays; ask
   `HostFolders::is_main_checkout`, not the folder's own, which only compares
   paths. Going from a path git gave to a folder in the sidebar, use
-  `HostFolders::kept_path_of`. An agent moved into such a checkout still starts
+  `HostFolders::kept_path_of`. Add a Folder by git's path goes to
+  the main checkout that is there: it asks the host with `kept_main`, as the
+  link can lead elsewhere since the last listing. An agent moved into such a checkout still starts
   by git's path (its tab's `shell_cwd`): its transcript was copied for that
   path, and that is the checkout that was checked.
 - **Linking to a repository here.** A host repository whose remote is a
@@ -198,16 +202,25 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     sign-in, the query and fragment, and every part of the path that looks like
     a token (the last one too) of each `scheme://` address it finds; over ssh
     and in `file:` addresses all after the sign-in is kept, as there the path
-    is a path. An error from herdr-core itself
-    does not go through `reason()`, so `HcRunner` and `probe_repo` pass theirs
+    is a path. Git puts an address between apostrophes, and one can have an
+    apostrophe of its own, so only the last one before a space ends it
+    (`address_end`). An error from herdr-core itself
+    does not go through `reason()`, so `HcRunner` (the app's and the command
+    line's), `probe_repo` and `ensure_commit` pass theirs
     through `without_secrets` too. Do not call `without_sign_ins` on text
     first: it hides all up to the last `@`, and with it the `?` that says that
     what follows is a query and not a host.
   - A server can name a token in other ways, such as `token 'a1b2…' was
     revoked`. Where the address is known, `without_tokens_of` hides those lines
-    as well. After a failed fetch or clone, `failed_with` asks the host's Git
+    as well, and those with its password, a value from its query, or its user
+    name unless that is a plain word such as `git` (`secret_values`). One of
+    under 8 characters counts only where it stands alone. After a failed fetch
+    or clone, `failed_with` asks the host's Git
     for the address it went to (`git ls-remote --get-url`, which contacts
-    nothing and applies `insteadOf`), and its last part counts too:
+    nothing and applies `insteadOf`), and its last part counts too. If it cannot
+    say, or the command was stopped, every word that looks like a token is
+    hidden, a commit's name too; a password that does not look like one is then
+    still shown. It is used for
     `create_worktree`'s fetch warning, the
     "Host failed to fetch" error of moving a session, and `ensure_clone`, which
     also hides the tokens of the address it was given. An error from
@@ -487,11 +500,13 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
     `file.write` to a machine with no network in between), so it is not cached.
     What remains is a name given away between that call and the operation.
   - **Asking is on the caller's time.** All of it comes out of the timeout given
-    to `exec_argv` or `call_within` (20 s for the rest), and a program is given
-    what is left. With nothing left the operation is not sent: it would be
-    carried out after its caller was told that it was not. A plain connection
-    waits for the answer beyond its timeout, since there it is needed to run a
-    script at all, not only to refuse it.
+    to `exec_argv` or `call_within` (20 s for the rest). `exec_argv` gives its
+    program what is left. A `machine.exec` by `call_within` only waits that long:
+    the `timeout` in its parameters is sent as given, so the program can outlive
+    the wait. With nothing left the operation is not sent: it would be carried
+    out after its caller was told that it was not. A plain connection waits for
+    the answer beyond its timeout, since there it is needed to run a script at
+    all, not only to refuse it.
 
 Nothing on a Mac can stand in for such a host.
 `crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real

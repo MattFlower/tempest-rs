@@ -552,7 +552,7 @@ impl TicketHosts {
                     able.insert(machine, known);
                 }
                 Ok(_) => {}
-                Err(_) => did_not_say.push(one_line(&machine)),
+                Err(_) => did_not_say.push(machine),
             }
         }
         let mut why_not = None;
@@ -1211,9 +1211,10 @@ fn is_or_are(machines: &[String]) -> String {
 
 /// That `machines` did not say what they run.
 fn no_system_said(machines: &[String]) -> String {
-    match machines {
+    let shown: Vec<String> = machines.iter().map(|machine| shown_path(machine)).collect();
+    match &shown[..] {
         [one] => format!("{one} did not say which operating system it runs"),
-        _ => format!("{} did not say which operating systems they run", machines.join(" and ")),
+        _ => format!("{} did not say which operating systems they run", shown.join(" and ")),
     }
 }
 
@@ -1245,9 +1246,9 @@ pub(super) fn hosts_that_say(program: &'static str, code: i32, stdout: &'static 
     Box::new(move |_| Box::new(Says(program, code, stdout)))
 }
 
-/// A folder on a host, or a path to one, to be shown in a message: on one
-/// line, and with what of an address in it can be a secret left out
-/// ([`host_worktrees::without_secrets`]). A folder's name can be anything.
+/// A folder on a host, a path to one, or a host's name, to be shown in a
+/// message: on one line, and with what of an address in it can be a secret left
+/// out ([`host_worktrees::without_secrets`]). A folder's name can be anything.
 /// Hidden before and after it is put on one line, as that can make or undo
 /// what an address is told by.
 fn shown_path(path: &str) -> String {
@@ -1275,6 +1276,20 @@ mod tests {
         shown("/srv/https:/\x1b[0m/alice:s3cret@example.test/app");
         shown("/srv/https://alice:s3cret\x1b[@example.test/app");
         assert!(!shown("/srv/a\nb").contains('\n'));
+    }
+
+    #[test]
+    fn a_host_that_did_not_say_what_it_runs_is_named_without_a_secret() {
+        let said = |machines: &[&str]| {
+            no_system_said(&machines.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(said(&["me@box"]), "me@box did not say which operating system it runs");
+        let two = said(&["box", "https://alice:s3cret@example.test/app\nmore"]);
+        assert!(two.starts_with("box and "), "{two}");
+        assert!(two.ends_with(" did not say which operating systems they run"), "{two}");
+        for hidden in ["alice", "s3cret", "\n"] {
+            assert!(!two.contains(hidden), "{two}");
+        }
     }
 
     #[test]

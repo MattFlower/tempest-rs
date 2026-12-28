@@ -311,10 +311,10 @@ place that makes a prompt from an issue does three things:
   Tempest ends once more before the agent is started.
 - **A launch that cannot be recorded is not begun**, on a full disk say: nothing
   would start its agent if Tempest ended. Its worktree is taken back and its
-  ticket given back before an image is copied, and the poll takes no other
-  ticket, whose launch could not be recorded either. If the worktree cannot be
-  taken back, the agent is started at once without the images, and both it and
-  the user are told. On a host the launch is only recorded with its mark in
+  ticket given back before an image is copied. If the worktree cannot be taken
+  back, the agent is started at once without the images, and both it and the
+  user are told. Either way the poll takes no other ticket, whose launch could
+  not be recorded either. On a host the launch is only recorded with its mark in
   `linear-unstarted-launches/`. Later writes may fail: what is on record then
   still says that the images are to be got.
 

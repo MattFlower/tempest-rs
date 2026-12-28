@@ -1850,6 +1850,9 @@ impl AppCore {
                     let mut fatal_error = None;
                     let mut cap_wait = None;
                     let mut system_wait = WaitingForSystem::default();
+                    // A launch could not be put on record. The next one could
+                    // not be either, so no other ticket is taken.
+                    let mut cannot_record = false;
                     // Pickup was switched off or paused, or the repository's
                     // settings changed.
                     let stopped = || {
@@ -1857,7 +1860,7 @@ impl AppCore {
                     };
 
                     for candidate in candidates {
-                        if picked.len() >= slots || stopped() {
+                        if picked.len() >= slots || cannot_record || stopped() {
                             break;
                         }
                         let team_upper = candidate.team.key.to_ascii_uppercase();
@@ -2262,9 +2265,9 @@ impl AppCore {
                             let folder = paths.root().display();
                             format!("Tempest could not save the launch in {folder}: {error}")
                         });
+                        cannot_record = unrecorded.is_some();
                         // If Tempest ended now, nothing would start its agent.
-                        // So the ticket is given back, and no other is taken:
-                        // its launch could not be saved either.
+                        // So the ticket is given back.
                         if let Some(why) = &unrecorded
                             && created.discard(&paths, &manager, &ticket_hosts, control.as_ref())
                         {
@@ -2277,7 +2280,7 @@ impl AppCore {
                             let why = format!("Could not start agent: {why}");
                             failed_issues
                                 .push((id_upper, append_rollback_errors(tracker, why, rb_errs)));
-                            break;
+                            continue;
                         }
                         pending.save_images(&paths, &detail, images, settings, |images| {
                             match &unrecorded {
@@ -2887,7 +2890,7 @@ mod tests {
         assert!(IssueLinkStore::load(&paths).all().is_empty());
 
         // 2. One whose worktree cannot be taken back gets its agent at once,
-        //    without its images.
+        //    without its images. The next ticket is left alone here too.
         let archive = |script: &str, cx: &mut gpui_kit::VisualTestContext| {
             let settings = tempest_core::config::RepoSettings {
                 archive_script: script.to_owned(),
@@ -2899,10 +2902,11 @@ mod tests {
             });
         };
         archive("exit 1", cx);
-        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
         assert_eq!(
-            (state(&fake, "TEM-1"), state(&fake, "TEM-2")),
-            ("In Progress".into(), "Todo".into())
+            (state(&fake, "TEM-2").as_str(), fake.attachment_claim_id("TEM-2")),
+            ("Todo", None)
         );
         let [path] = &made(cx)[..] else { panic!("one worktree: {:?}", made(cx)) };
         assert!(!Path::new(path).join(".tempest/issue-images").exists());

@@ -31,6 +31,7 @@ use tempest_term::hosted::SessionHost;
 use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
+use super::linear_auto::LaunchesOnRecord;
 use super::ticket_hosts::{forget_links, usable_clone};
 use crate::{host_fs, theme};
 
@@ -611,6 +612,7 @@ impl AppView {
         let paths = core.paths.clone();
         let asked = request.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let looked_in = paths.clone();
             let (local_repo, chosen) = (asked.local_repo.clone(), asked.repo.clone());
             let looked = cx
                 .background_executor()
@@ -630,9 +632,14 @@ impl AppView {
                     if let Some(None) = on_record {
                         return Ok((runner, chosen, None, origin, prepare));
                     }
-                    let clones = folders.repos_for(&machine, local, origin.as_deref());
-                    let clones = on_record.flatten().into_iter().chain(clones);
-                    let used = usable_clone(&runner, &folders, clones, &[])?.cloned();
+                    let known = on_record
+                        .flatten()
+                        .or_else(|| folders.repo_for(&machine, local, origin.as_deref()));
+                    let unlisted = LaunchesOnRecord::read(&looked_in).worktrees_of(local);
+                    let used = match known {
+                        Some(clone) => usable_clone(&runner, &folders, clone, &unlisted)?.cloned(),
+                        None => None,
+                    };
                     let repo = used.as_ref().map(|clone| clone.path.clone());
                     // The one nobody chose.
                     let kept = used.filter(|clone| chosen.as_ref() != Some(&clone.path));
@@ -2359,6 +2366,24 @@ mod tests {
         view.read_with(cx, |app, cx| {
             assert!(app.core.read(cx).host_folders.find(&first).is_some(), "it stays listed");
         });
+
+        //    Nor while only its launch is on record, as it is not listed yet.
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.folders.clear();
+                core.paths.clone()
+            })
+        });
+        let launch = serde_json::json!({ &first: {
+            "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+            "worktreePath": first, "issueLabel": "TEM-1", "issueTitle": "Task",
+            "agentKind": "claude", "prompt": "Go on with it",
+        } });
+        let launches = paths.root().join("linear-pending-launches.json");
+        std::fs::write(&launches, launch.to_string()).unwrap();
+        let why = make("far-two", cx).unwrap_err();
+        assert!(why.contains(&format!("its worktree at {folder} is still there")), "{why}");
+        assert!(!is_there(&clone));
 
         std::fs::remove_dir_all(folder).unwrap();
         make("far-two", cx).unwrap();

@@ -145,6 +145,9 @@ pub(super) struct TicketHosts {
     /// Hosts where no worktree of the repository could be made in this poll.
     unfit: RefCell<HashSet<String>>,
     made_clones: UnboundedSender<MadeClone>,
+    /// The clone on each host that was made, or found where it would be, in
+    /// this poll. `folders` is from before.
+    cloned: RefCell<HashMap<String, HostRepo>>,
 }
 
 /// Where a ticket is to be worked on, holding its machine's room until a
@@ -303,6 +306,7 @@ impl TicketHosts {
             own: RefCell::new(own),
             launched: RefCell::default(),
             unfit: RefCell::default(),
+            cloned: RefCell::default(),
             made_clones,
         }
     }
@@ -614,11 +618,17 @@ impl TicketHosts {
         }
         let runner = self.runner(machine)?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
-        let clones = self.folders.repos_for(machine, &self.repo.path, origin.as_deref());
-        let known = usable_clone(&*runner, &self.folders, clones, &self.own_worktrees())?;
-        match known {
-            Some(clone) => self.check_is_ours(clone)?,
-            None => check_may_clone(machine, origin.as_deref())?,
+        let cloned = self.cloned.borrow().get(machine).cloned();
+        let known = match &cloned {
+            Some(clone) => Some(clone),
+            None => self.clone_on(machine, origin.as_deref())?,
+        };
+        let known = match known {
+            Some(clone) => usable_clone(&*runner, &self.folders, clone, &self.own_worktrees())?,
+            None => None,
+        };
+        if known.is_none() {
+            check_may_clone(machine, origin.as_deref())?;
         }
         // `start_worktree` looks again, but by then no other host is tried.
         let (main, accepted, cloned) = match known {
@@ -629,21 +639,25 @@ impl TicketHosts {
             }
             None => {
                 let (main, cloned) = host_worktrees::ensure_checkout(&*runner, origin.as_deref())?;
+                if let Some(found) = self.folders.repo_at(machine, &main) {
+                    self.check_is_ours(found)?;
+                }
+                let repo = HostRepo {
+                    machine: machine.clone(),
+                    name: last_part(&main),
+                    path: main.clone(),
+                    local_repo: Some(self.repo.path.clone()),
+                    // What git there was given.
+                    origin: origin
+                        .as_deref()
+                        .map(|url| RemoteId::of_clone(&host_worktrees::without_sign_in(url))),
+                    managed: cloned == Cloned::New,
+                };
+                self.cloned.borrow_mut().insert(machine.clone(), repo.clone());
                 if cloned == Cloned::New {
                     // Saved now, not with the worktree: the clone stays when
                     // that cannot be made or is taken back, and would later be
                     // found as one Tempest did not make.
-                    let repo = HostRepo {
-                        machine: machine.clone(),
-                        name: last_part(&main),
-                        path: main.clone(),
-                        local_repo: Some(self.repo.path.clone()),
-                        // What git there was given.
-                        origin: origin
-                            .as_deref()
-                            .map(|url| RemoteId::of_clone(&host_worktrees::without_sign_in(url))),
-                        managed: true,
-                    };
                     let on = place.identity.clone();
                     let _ = self.made_clones.unbounded_send(MadeClone { repo, on });
                 }
@@ -1076,45 +1090,40 @@ fn check_may_clone(machine: &str, origin: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// The first of `clones`, those on record on a machine, to work in. One that
-/// Tempest made and the user has deleted there is passed over, so none means
-/// that the repository can be cloned there (again).
+/// `clone`, on record on a machine, unless Tempest made it and the user has
+/// deleted it there: none means that the repository can be cloned there (again).
+/// Another clone on record is not used in its place, as it can be another
+/// repository's, or be gone too.
 ///
-/// `Err` when only such ones are left and a worktree of one is still there,
-/// among those listed or `more`. A new clone's git would not know of it, and
-/// Tempest would let go of it with what is open there.
+/// `Err` when one of its worktrees is still there, among those listed or
+/// `more`. A new clone's git would not know of it, and Tempest would let go of
+/// it with what is open there.
 pub(super) fn usable_clone<'a>(
     runner: &dyn HostRunner,
     folders: &HostFolders,
-    clones: impl IntoIterator<Item = &'a HostRepo>,
+    clone: &'a HostRepo,
     more: &[String],
 ) -> Result<Option<&'a HostRepo>, String> {
-    let mut deleted = Vec::new();
-    for clone in clones {
-        if !clone.managed || is_there(runner, &one_line(&clone.machine), &clone.path)? {
-            return Ok(Some(clone));
-        }
-        deleted.push(clone);
+    let host_name = one_line(&clone.machine);
+    if !clone.managed || is_there(runner, &host_name, &clone.path)? {
+        return Ok(Some(clone));
     }
-    for clone in deleted {
-        let host_name = one_line(&clone.machine);
-        let listed = folders.worktrees_of(clone).into_iter();
-        let listed = listed.filter(|folder| !folders.is_main_checkout(folder));
-        // Which clone one that is not listed yet is of is not known.
-        let unlisted = more.iter().filter(|path| folders.find(path).is_none());
-        let unlisted = unlisted.filter_map(|path| hosts::parse_host_path(path));
-        let unlisted = unlisted.filter(|(machine, _)| *machine == clone.machine);
-        let paths = listed.map(|folder| folder.path.as_str()).chain(unlisted.map(|(_, path)| path));
-        for path in paths {
-            if is_there(runner, &host_name, path)? {
-                return Err(format!(
-                    "the clone at {} on {host_name} is gone, but its worktree at {} is still \
-                     there. Put the clone back, or delete that folder once nothing in it is \
-                     needed, and the repository is cloned there again",
-                    shown_path(&clone.path),
-                    shown_path(path)
-                ));
-            }
+    let listed = folders.worktrees_of(clone).into_iter();
+    let listed = listed.filter(|folder| !folders.is_main_checkout(folder));
+    // Which clone one that is not listed yet is of is not known.
+    let unlisted = more.iter().filter(|path| folders.find(path).is_none());
+    let unlisted = unlisted.filter_map(|path| hosts::parse_host_path(path));
+    let unlisted = unlisted.filter(|(machine, _)| *machine == clone.machine);
+    let paths = listed.map(|folder| folder.path.as_str()).chain(unlisted.map(|(_, path)| path));
+    for path in paths {
+        if is_there(runner, &host_name, path)? {
+            return Err(format!(
+                "the clone at {} on {host_name} is gone, but its worktree at {} is still there. \
+                 Put the clone back, or delete that folder once nothing in it is needed, and the \
+                 repository is cloned there again",
+                shown_path(&clone.path),
+                shown_path(path)
+            ));
         }
     }
     Ok(None)

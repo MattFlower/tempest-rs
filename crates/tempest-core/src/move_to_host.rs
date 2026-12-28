@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::agents::claude_project_dir_name;
 use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
-use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW};
+use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW, Source};
 use crate::hosts::{self, HostListing, ListedHostWorktree};
 use crate::url_utils::percent_decode;
 use crate::worktree::is_valid_worktree_name;
@@ -2000,14 +2000,9 @@ pub fn setup_host_worktree(
             make_err(format!("Could not reach host to fetch '{host_remote}': {e}"), None, false)
         })?;
     if !fetched.succeeded() {
-        return Err(make_err(
-            format!(
-                "Host failed to fetch '{host_remote}':\n{}",
-                crate::host_worktrees::failed_with(runner, host_repo, host_remote, &fetched)
-            ),
-            None,
-            false,
-        ));
+        let source = Source::Remote(host_remote);
+        let why = crate::host_worktrees::failed_with(runner, host_repo, source, &fetched);
+        return Err(make_err(format!("Host failed to fetch '{host_remote}':\n{why}"), None, false));
     }
 
     // 2. Confirm the remote tracking ref on the host matches the pushed commit.

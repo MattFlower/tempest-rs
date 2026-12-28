@@ -221,9 +221,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     as a password can have one and a query an `@`). A `+` in the query counts as a space too. One of
     under 8 characters counts only where it stands alone. After a failed fetch
     or clone, `failed_with` asks the host's Git
-    for the address it went to (`git ls-remote --get-url`, which contacts
-    nothing and applies `insteadOf`), and its last part counts too. If it cannot
-    say (for a remote that was removed since, it prints the name), or the command was stopped, every word that looks like a token is
+    for the address it went to (`git remote get-url` for a remote's name,
+    `git ls-remote --get-url` for an address: both contact nothing and apply
+    `insteadOf`, but the second takes the name of a remote that was removed since
+    for an address), and its last part counts too. If it cannot say, or the command was stopped, every word that looks like a token is
     hidden, a commit's name too; a password that does not look like one is then
     still shown. It is used for
     `create_worktree`'s fetch warning, the

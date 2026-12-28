@@ -282,32 +282,41 @@ fn looks_like_token(part: &str) -> bool {
     part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some()
 }
 
-/// The address git on the machine goes to for `remote`, a remote's name or an
-/// address, after its own settings (`url.*.insteadOf`) have had their say:
-/// what it may name when that fails. Git contacts nothing to tell it. None
-/// when it cannot, or has no remote of that name (any more).
-pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) -> Option<String> {
-    if remote.starts_with('-') {
-        return None;
-    }
-    let out = runner.run(&["git", "ls-remote", "--get-url", remote], Some(cwd), QUICK).ok()?;
+/// What git on a machine was told to talk to. Git takes either in the same
+/// place, and a remote it does not know for an address.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// A remote of the repository, by its name.
+    Remote(&'a str),
+    Address(&'a str),
+}
+
+/// The address git on the machine goes to for `source`, after its own settings
+/// (`url.*.insteadOf`) have had their say: what it may name when that fails.
+/// Git contacts nothing to tell it. None when it cannot, or has no remote of
+/// that name (any more).
+fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<String> {
+    let ask = match source {
+        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => return None,
+        Source::Remote(name) => ["git", "remote", "get-url", name],
+        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
+    };
+    let out = runner.run(&ask, Some(cwd), QUICK).ok()?;
     if !out.succeeded() || !out.is_complete_utf8() {
         return None;
     }
     let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    // Git prints the name itself for a remote it does not know.
-    let is_name = url == remote && !remote.contains(':') && !remote.starts_with('/');
-    (!is_name && !url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
+    (!url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
 }
 
-/// What git said when talking to `remote` failed, to be shown: without what
+/// What git said when talking to `source` failed, to be shown: without what
 /// may be secret in the address it went to, however git or the server wrote it.
 /// [`RunOutput::reason`] hides that only where it finds an address. When the
 /// address cannot be had, without every word that looks like a token.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
-    remote: &str,
+    source: Source,
     out: &RunOutput,
 ) -> String {
     let reason = out.reason();
@@ -315,7 +324,7 @@ pub(crate) fn failed_with(
         return reason;
     }
     // One that was stopped is not asked about: the machine may be gone.
-    match out.code.and_then(|_| address_there(runner, cwd, remote)) {
+    match out.code.and_then(|_| address_there(runner, cwd, source)) {
         // Its last part too: the repository's name is not told from a token.
         Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), &reason),
         None => without_token_like_words(&reason),
@@ -1029,7 +1038,10 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
                 Ok(Cloned::New)
             } else {
                 // The machine's own settings can have sent git elsewhere.
-                let reason = without_tokens_of(url, &failed_with(runner, parent, url, &out));
+                let reason = without_tokens_of(
+                    url,
+                    &failed_with(runner, parent, Source::Address(url), &out),
+                );
                 let own_access = if url == given {
                     ""
                 } else {
@@ -1162,7 +1174,7 @@ pub fn create_worktree(
         if !fetched.succeeded() {
             warnings.push(format!(
                 "The remote could not be fetched there, so the worktree starts from what that machine already had:\n{}",
-                failed_with(runner, new.repo, "origin", &fetched)
+                failed_with(runner, new.repo, Source::Remote("origin"), &fetched)
             ));
         }
     }
@@ -2582,7 +2594,7 @@ mod tests {
         }
         let shown = |went: Option<&'static str>, code: Option<i32>, said: &str| {
             let out = RunOutput { code, stderr: said.to_owned(), ..Default::default() };
-            failed_with(&Went(went), "/r", "origin", &out)
+            failed_with(&Went(went), "/r", Source::Remote("origin"), &out)
         };
         for (url, said, expected) in [
             // The password, however short or common, and what may be one.
@@ -2617,16 +2629,25 @@ mod tests {
                         fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
         assert_eq!(shown(None, Some(128), said), expected);
         assert_eq!(shown(Some("https://forge.test/app.git"), None, said), expected);
-        // Nor is it when the remote was removed since: git then prints its name.
+        // Nor is it when the remote was removed since: git can then take its
+        // name for an address, and settings can have another for that.
         let (_dir, runner, _) = fixture();
         let out = RunOutput { code: Some(128), stderr: said.to_owned(), ..Default::default() };
         let seed = format!("{}/seed", runner.home);
-        assert_eq!(failed_with(&runner, &seed, "origin", &out), expected);
+        let origin = Source::Remote("origin");
+        assert_eq!(failed_with(&runner, &seed, origin, &out), expected);
+        sh(&runner, &seed, "git config url.https://other.test/.insteadOf origin");
+        assert_eq!(failed_with(&runner, &seed, origin, &out), expected);
         sh(&runner, &seed, "git remote add origin https://forge.test/app.git");
-        let went = address_there(&runner, &seed, "origin");
-        assert_eq!(went.as_deref(), Some("https://forge.test/app.git"));
-        for address in ["https://forge.test/app.git", "git@forge.test:app.git", "/srv/app.git"] {
-            assert_eq!(address_there(&runner, &seed, address).as_deref(), Some(address));
+        sh(&runner, &seed, "git config url.https://went.test/.insteadOf https://forge.test/");
+        let went = address_there(&runner, &seed, origin);
+        assert_eq!(went.as_deref(), Some("https://went.test/app.git"));
+        let went = address_there(&runner, &seed, Source::Address("https://forge.test/app.git"));
+        assert_eq!(went.as_deref(), Some("https://went.test/app.git"));
+        // An address can look like a name.
+        for address in ["git@forge.test:app.git", "/srv/app.git", "../mirror.git", "mirror"] {
+            let went = address_there(&runner, &seed, Source::Address(address));
+            assert_eq!(went.as_deref(), Some(address));
         }
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");

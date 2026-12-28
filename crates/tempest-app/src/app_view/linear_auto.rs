@@ -118,14 +118,17 @@ impl FailedTicket {
         Self { id, why, worktree: None, available }
     }
 
-    /// One that was claimed, and given back but for `rollback_errors`.
+    /// One that was claimed, and given back but for `rollback_errors`. It is
+    /// only available again if its status was `restorable`: one that is not
+    /// known is not put back, which is no error.
     fn given_back(
         id: String,
         tracker: IssueTracker,
         why: String,
+        restorable: bool,
         rollback_errors: Vec<String>,
     ) -> Self {
-        let available = rollback_errors.is_empty();
+        let available = restorable && rollback_errors.is_empty();
         Self::new(id, append_rollback_errors(tracker, why, rollback_errors), available)
     }
 
@@ -807,15 +810,17 @@ fn append_rollback_errors(
 
 /// What went wrong with a ticket that is given back because `what` came in its
 /// way, if anything did: what is `left` on the host that was at work on it, and
-/// that the tracker did not take it back.
+/// that the tracker did not take it back. For `restorable`, see
+/// [`FailedTicket::given_back`].
 fn failed_in_giving_way(
     id: String,
     tracker: IssueTracker,
     what: String,
     left: Option<String>,
+    restorable: bool,
     rollback_errors: Vec<String>,
 ) -> Option<FailedTicket> {
-    let available = rollback_errors.is_empty();
+    let available = restorable && rollback_errors.is_empty();
     let not_given_back = (!rollback_errors.is_empty())
         .then(|| append_rollback_errors(tracker, what, rollback_errors));
     let errors: Vec<String> = left.into_iter().chain(not_given_back).collect();
@@ -2225,6 +2230,9 @@ impl AppCore {
                             }
                         };
 
+                        // Whether its status is as it was once it is given back.
+                        let restorable = !move_to_in_progress || previous_state_id.is_some();
+
                         // Its labels can have changed since the tickets were
                         // listed. Leave it for whoever may take it now.
                         let labels = issue.summary.labels.nodes.iter().map(|l| l.name.as_str());
@@ -2240,7 +2248,7 @@ impl AppCore {
                                 let systems = HostOs::names(&systems);
                                 let why = format!("It was labelled for {systems} meanwhile");
                                 failed_issues.push(FailedTicket::given_back(
-                                    id_upper, tracker, why, rb_errs,
+                                    id_upper, tracker, why, restorable, rb_errs,
                                 ));
                             }
                             continue;
@@ -2383,6 +2391,7 @@ impl AppCore {
                                     tracker,
                                     what,
                                     left_there,
+                                    restorable,
                                     rb_errs,
                                 ));
                                 known_ids.insert(id_upper);
@@ -2401,6 +2410,7 @@ impl AppCore {
                                     tracker,
                                     what.to_owned(),
                                     left_there,
+                                    restorable,
                                     rb_errs,
                                 ));
                                 break;
@@ -2413,7 +2423,7 @@ impl AppCore {
                                     claim_attachment_id.as_deref(),
                                 );
                                 failed_issues.push(FailedTicket::given_back(
-                                    id_upper, tracker, err_msg, rb_errs,
+                                    id_upper, tracker, err_msg, restorable, rb_errs,
                                 ));
                                 continue;
                             }
@@ -2479,8 +2489,9 @@ impl AppCore {
                                 claim_attachment_id.as_deref(),
                             );
                             let why = format!("Could not start agent: {why}");
-                            failed_issues
-                                .push(FailedTicket::given_back(id_upper, tracker, why, rb_errs));
+                            failed_issues.push(FailedTicket::given_back(
+                                id_upper, tracker, why, restorable, rb_errs,
+                            ));
                             continue;
                         }
                         // One here was prepared as it was made. One that is not
@@ -2563,7 +2574,7 @@ impl AppCore {
                                         let why =
                                             format!("Could not start agent: {}", err.message);
                                         failed_issues.push(FailedTicket::given_back(
-                                            id_upper, tracker, why, rb_errs,
+                                            id_upper, tracker, why, restorable, rb_errs,
                                         ));
                                         continue;
                                     }
@@ -3403,26 +3414,30 @@ mod tests {
 
     #[test]
     fn a_ticket_that_was_given_back_can_be_taken_before_a_check_has_seen_it() {
-        let given_back = |id: &str, errors: &[&str]| {
-            let errors = errors.iter().map(|error| (*error).to_owned()).collect();
-            super::FailedTicket::given_back(id.into(), IssueTracker::Linear, "no".into(), errors)
+        let tracker = IssueTracker::Linear;
+        let denied = |is: bool| is.then(|| "denied".to_owned()).into_iter().collect::<Vec<_>>();
+        let given_back = |id: &str, restorable, is_denied| {
+            let errors = denied(is_denied);
+            super::FailedTicket::given_back(id.into(), tracker, "no".into(), restorable, errors)
         };
-        let gave_way = |id: &str, errors: &[&str]| {
-            let errors = errors.iter().map(|error| (*error).to_owned()).collect();
-            let (tracker, left) = (IssueTracker::Linear, Some("a branch is left".into()));
-            super::failed_in_giving_way(id.into(), tracker, "no room".into(), left, errors).unwrap()
+        let gave_way = |id: &str, restorable, is_denied| {
+            let (what, left) = ("no room".into(), Some("a branch is left".into()));
+            let errors = denied(is_denied);
+            super::failed_in_giving_way(id.into(), tracker, what, left, restorable, errors).unwrap()
         };
         let mut status = super::RepoPickupStatus::default();
         let tickets = vec![
-            given_back("TEM-1", &[]),
-            given_back("TEM-2", &["denied"]),
-            gave_way("TEM-3", &[]),
-            gave_way("TEM-4", &["denied"]),
+            given_back("TEM-1", true, false),
+            given_back("TEM-2", true, true),
+            given_back("TEM-3", false, false),
+            gave_way("TEM-4", true, false),
+            gave_way("TEM-5", true, true),
+            gave_way("TEM-6", false, false),
         ];
         status.note_errors(None, tickets);
         status.note_available(&Default::default());
         let kept: Vec<&str> = status.skipped.iter().map(|it| it.ticket.id.as_str()).collect();
-        assert_eq!(kept, ["TEM-2", "TEM-4"], "the tracker did not take these back");
+        assert_eq!(kept, ["TEM-2", "TEM-3", "TEM-5", "TEM-6"], "these can still be claimed");
     }
 
     #[test]

@@ -209,10 +209,12 @@ A ticket is skipped no longer, and its error goes, before the time is up when
   (`is_begun_in`): someone began it by hand;
 - it was available and a later check does not find it so (`note_available`):
   someone took or changed it in the tracker. It was if it failed before anything
-  was changed there, if it was given back without an error
+  was changed there, if it was given back and its status put back
   (`FailedTicket::available`), or if a check found it since. Otherwise that it is
-  not available says nothing, as the tracker may not have taken it back, and that
-  is just what the error is about;
+  not available says nothing, as it may still be claimed, and that is just what
+  the error is about. A tracker that does not give the ID of a ticket's status
+  leaves nothing to put back, and that is no error in the rollback
+  (`restorable`);
 - someone chooses Check Now or changes the repository's settings.
 
 **The notice** has the first three and names the other tickets that failed: every

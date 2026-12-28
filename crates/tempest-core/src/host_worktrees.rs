@@ -631,6 +631,42 @@ pub fn leads_to(runner: &dyn HostRunner, path: &str, real: &str) -> Result<bool,
     Ok(path == real || physical(runner, path)? == real)
 }
 
+/// Prints the first of the other paths that leads to the directory `$1`, given
+/// as [`PHYSICAL_SCRIPT`] names it. The dot keeps a line break its name ends in.
+const FIND_KEPT_SCRIPT: &str = "\
+real=$1
+shift
+for kept; do
+  there=$(cd -P -- \"$kept\" 2>/dev/null && pwd -P && echo .)
+  if [ \"$there\" = \"$real
+.\" ]; then printf '%s\\n' \"$kept\"; exit 0; fi
+done
+exit 1";
+
+/// The path among `kept`, those that main checkouts on a machine are kept by,
+/// which leads to the directory git calls `main`: a clone can have been moved,
+/// and a link left in its place. `main` itself if none does. `Err` when the
+/// machine did not say: `main` can then be there by another path.
+pub fn kept_main(runner: &dyn HostRunner, kept: &[String], main: &str) -> Result<String, String> {
+    if kept.is_empty() || kept.iter().any(|kept| kept == main) {
+        return Ok(main.to_owned());
+    }
+    let mut ask = vec!["/bin/sh", "-c", FIND_KEPT_SCRIPT, "_", main];
+    ask.extend(kept.iter().map(String::as_str));
+    let out = runner.run(&ask, None, QUICK).map_err(|error| without_secrets(&error))?;
+    match out.code {
+        Some(0) => {
+            out.require_complete_utf8("pwd -P")?;
+            let found = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+            let found = kept.iter().find(|kept| *kept == found);
+            found.cloned().ok_or_else(|| "The host named another folder".to_owned())
+        }
+        Some(1) => Ok(main.to_owned()),
+        Some(_) => Err(out.reason()),
+        None => Err("Finding out where the folders lead took too long".to_owned()),
+    }
+}
+
 /// The remote a repository on a machine is known by: `origin`, or the
 /// only remote it has. None when it has none, or several and no `origin`.
 fn tracked_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, String> {
@@ -2557,6 +2593,41 @@ mod tests {
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
         assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
+    }
+
+    #[test]
+    fn a_main_checkout_is_found_by_the_link_it_is_kept_by() {
+        let (_dir, runner, _) = fixture();
+        let home = home_dir(&runner).unwrap();
+        // A name can have a quote or a line break in it, and end in one.
+        sh(
+            &runner,
+            &home,
+            "mkdir -p srv \"it's\" data 'data\n' && ln -s ../data srv/app \
+             && ln -s 'nowhere' srv/gone && ln -s '../data\n' srv/break",
+        );
+        let at = |path: &str| format!("{home}/{path}");
+        let kept = [at("srv/gone"), at("it's"), at("srv/break"), at("srv/app"), at("removed")];
+        let find = |main: &str| kept_main(&runner, &kept, &at(main));
+        assert_eq!(find("data"), Ok(at("srv/app")));
+        assert_eq!(find("data\n"), Ok(at("srv/break")));
+        assert_eq!(find("it's"), Ok(at("it's")));
+        assert_eq!(find("srv"), Ok(at("srv")), "none leads there");
+        assert_eq!(kept_main(&runner, &[], "/data"), Ok("/data".to_owned()));
+
+        // Not told is not the same as none.
+        struct Says(Result<RunOutput, String>);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                self.0.clone()
+            }
+        }
+        let code = |code| Ok(RunOutput { code, ..Default::default() });
+        let printed = Ok(RunOutput { code: Some(0), stdout: "/x\n".into(), ..Default::default() });
+        for said in [code(None), code(Some(127)), Err("no https://me:pw@a.test".into()), printed] {
+            let error = kept_main(&Says(said), &kept, "/data").unwrap_err();
+            assert!(!error.contains("pw"), "{error}");
+        }
     }
 
     #[test]

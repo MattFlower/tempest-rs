@@ -125,17 +125,6 @@ impl HostRunner for BoundHcRunner {
     }
 }
 
-/// The path the repository whose main checkout git calls `main` is kept under
-/// among `repos`: its clone can have been moved, and a link left at the path it
-/// is kept by. It is then not a second repository. `main` when none leads there.
-fn kept_main(runner: &dyn HostRunner, repos: &[String], main: String) -> String {
-    if repos.contains(&main) {
-        return main;
-    }
-    let leads_there = |repo: &&String| host_worktrees::leads_to(runner, repo, &main) == Ok(true);
-    repos.iter().find(leads_there).cloned().unwrap_or(main)
-}
-
 /// Where the New Worktree dialog is to make the worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Place {
@@ -941,7 +930,12 @@ impl AppView {
                         if probe.toplevel != dir {
                             continue;
                         }
-                        let main = kept_main(&runner, &repos, probe.main);
+                        // Not a second repository when its clone is kept by
+                        // another path; not to be told apart, asked again later.
+                        let main = host_worktrees::kept_main(&runner, &repos, &probe.main);
+                        let Ok(main) = main else {
+                            continue;
+                        };
                         if found.iter().any(|(known, _, _): &(String, _, _)| *known == main) {
                             continue;
                         }
@@ -1496,7 +1490,7 @@ mod tests {
         });
         assert_eq!(kept_now(cx), expected);
 
-        // One that was added before that was known is no repository either.
+        // One that is in the sidebar already is no repository either.
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.moved_mains.clear();
@@ -1508,6 +1502,20 @@ mod tests {
             view.read_with(cx, |app, cx| !app.core.read(cx).host_folders.moved_mains.is_empty())
         });
         assert_eq!(kept_now(cx).0, expected.0);
+
+        // Where the link leads now counts, not where it led when last asked.
+        let other = at("data/other");
+        git(&scratch.repo, &["clone", "-q", ".", &other]);
+        std::fs::remove_file(&kept).unwrap();
+        std::os::unix::fs::symlink(&other, &kept).unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host_folders.remove(&on_host(&moved)));
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
+        });
+        eventually(cx, "the folder itself is gone to", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(on_host(&moved).as_str()))
+        });
     }
 
     #[test]

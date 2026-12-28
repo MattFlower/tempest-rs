@@ -74,7 +74,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   line comes up, and when a folder is added) it also asks each plain
   folder whether it is the top of a working copy (`probe_repo`); one that
   is becomes a repository, with all of its worktrees, unless its main checkout
-  is one that is kept by another path (`kept_main`). Without `probe` it
+  is one that is kept by another path (`kept_main` asks the host; if it does
+  not say, the folder stays as it is until the next probe). Without `probe` it
   runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
   how worktrees made or removed outside Tempest are followed. A listing
   that fails changes nothing: out of reach is not gone.
@@ -138,8 +139,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   checkout kept by git's path, by an older Tempest, stays; ask
   `HostFolders::is_main_checkout`, not the folder's own, which only compares
   paths. Going from a path git gave to a folder in the sidebar, use
-  `HostFolders::kept_path_of`. Adding a folder by git's path (`HostFolders::add`)
-  goes to the main checkout that is there. An agent moved into such a checkout still starts
+  `HostFolders::kept_path_of`. Add a Folder by git's path goes to
+  the main checkout that is there: it asks the host with `kept_main`, as the
+  link can lead elsewhere since the last listing. An agent moved into such a checkout still starts
   by git's path (its tab's `shell_cwd`): its transcript was copied for that
   path, and that is the checkout that was checked.
 - **Linking to a repository here.** A host repository whose remote is a

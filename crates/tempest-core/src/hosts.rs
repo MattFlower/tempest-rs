@@ -1600,11 +1600,14 @@ impl HostFolders {
         };
         let seen = &mut self.seen;
         // The main checkout of a clone that was moved is listed by where the
-        // link left in its place leads. It is there by both paths.
+        // link left in its place leads. It is there by both paths. By the path
+        // the repository is kept under it is there whatever git lists, as git
+        // answered there; the machine may not have said where that leads.
         let listed = |path: &str| {
-            listing.worktrees.iter().any(|worktree| {
-                worktree.path == path || listing.kept_path(repo_path, &worktree.path) == path
-            })
+            path == repo_path
+                || listing.worktrees.iter().any(|worktree| {
+                    worktree.path == path || listing.kept_path(repo_path, &worktree.path) == path
+                })
         };
         self.folders.retain(|folder| {
             let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
@@ -1646,11 +1649,11 @@ impl HostFolders {
         }
         let is_newer = |used: Option<&Instant>| used.is_some_and(|used| *used >= listing.asked);
         let main = host_path(machine, repo_path);
-        let newer_synced = is_newer(main.and_then(|main| self.synced.get(&main)));
+        let newer_synced = is_newer(main.as_ref().and_then(|main| self.synced.get(main)));
         let mut changed = false;
         // Only a listing that has the main checkout says where it is: not the
-        // one made of a single new worktree.
-        if let Some(main) = &main {
+        // one made of a single new worktree, nor one older than that used last.
+        if !newer_synced && let Some(main) = &main {
             if let Some(moved) = listing.moved_main(repo_path) {
                 self.moved_mains.insert(main.clone(), moved.to_owned());
             } else if listing.worktrees.iter().any(|worktree| worktree.path == repo_path) {
@@ -4043,6 +4046,11 @@ mod tests {
         assert_eq!(main_of(&kept), expected);
         assert_eq!(kept.find("ssh://box/srv/app").unwrap().branch.as_deref(), Some("main"));
         assert!(kept.find("ssh://box/data/app").is_none());
+        // Nor when the machine could not say where the link leads.
+        let unsure = HostListing { linked: None, ..moved(4..5) };
+        let synced = kept.sync_worktrees("box", "/srv/app", &unsure, &said_gone);
+        assert!(synced.gone.is_empty() && synced.in_doubt.is_empty(), "{synced:?}");
+        assert!(kept.is_main_checkout(kept.find("ssh://box/srv/app").unwrap()));
 
         // First listed after it was moved: it is kept by the same path.
         let mut kept = HostFolders::default();

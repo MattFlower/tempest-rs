@@ -2048,7 +2048,7 @@ impl AppView {
                                 cx,
                             );
                         }
-                        if !core.worktrees.values().flatten().any(|wt| wt.path == ctx.winner_path) {
+                        if !ctx.winner_is_listed(core) {
                             return self.fail_dialog(
                                 format!(
                                     "Stopped cleanup: kept worktree {} is missing or was replaced.",
@@ -6637,16 +6637,8 @@ impl AppCore {
                     let paths = paths.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            if !keep_context
-                                .winner_identity
-                                .matches(std::path::Path::new(&keep_context.winner_path))
-                            {
-                                return Err(VcsError::new(format!(
-                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
-                                    keep_context.winner_name
-                                ))
-                                .into());
-                            }
+                            let client = host.as_ref().map(|host| host.client().clone());
+                            keep_context.check_winner(client.as_ref()).map_err(VcsError::new)?;
                             let script_ran = {
                                 let manager = manager.lock();
                                 manager.prepare_archive_worktree_checked(
@@ -6655,16 +6647,7 @@ impl AppCore {
                                     script,
                                 )?
                             };
-                            if !keep_context
-                                .winner_identity
-                                .matches(std::path::Path::new(&keep_context.winner_path))
-                            {
-                                return Err(VcsError::new(format!(
-                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
-                                    keep_context.winner_name
-                                ))
-                                .into());
-                            }
+                            keep_context.check_winner(client.as_ref()).map_err(VcsError::new)?;
                             let hc_busy = if let Some(session_host) = &host {
                                 let caller = tempest_control::service::Caller {
                                     agent_id: None,
@@ -6758,12 +6741,7 @@ impl AppCore {
                                     .to_owned(),
                             );
                         }
-                        if !core
-                            .worktrees
-                            .values()
-                            .flatten()
-                            .any(|wt| wt.path == keep_context.winner_path)
-                        {
+                        if !keep_context.winner_is_listed(core) {
                             return Err(format!(
                                 "Stopped cleanup: kept worktree {} is missing or was replaced.",
                                 keep_context.winner_name

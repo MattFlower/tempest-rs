@@ -2708,6 +2708,7 @@ impl Control {
                 worktree_path: created.worktree_path,
                 branch_name: planned.branch_name,
                 worktree_identity: created.identity,
+                host_repo: created.host_repo,
                 agent_id,
                 prepare_error: created.prepare_error,
                 launch_error,
@@ -2729,7 +2730,7 @@ impl Control {
         }
 
         reservation.release();
-        Ok(run)
+        Ok(to_show(run))
     }
 
     /// List recorded fan-out runs, optionally filtered by repository.
@@ -2747,6 +2748,7 @@ impl Control {
             .runs
             .into_iter()
             .filter(|run| only.as_ref().is_none_or(|id| run.repo_id == *id))
+            .map(to_show)
             .collect())
     }
 
@@ -2755,7 +2757,7 @@ impl Control {
         self.ensure_not_on_host("Viewing fan-out runs")?;
         let id = id.trim();
         let store = FanOutStore::load(&self.paths);
-        store.find(id).cloned().ok_or_else(|| {
+        store.find(id).cloned().map(to_show).ok_or_else(|| {
             ControlError::not_found("run_not_found", format!("Fan-out run not found: {id}"))
         })
     }
@@ -4954,6 +4956,15 @@ impl Control {
             sessions.iter().filter(|terminal| self.hc.kill(&terminal.address).is_ok()).count();
         Ok((stopped, sessions.len() - stopped))
     }
+}
+
+/// A run as callers are told of it: without the clones on hosts, as the path of one
+/// can hold a sign-in.
+fn to_show(mut run: FanOutRun) -> FanOutRun {
+    for contestant in &mut run.contestants {
+        contestant.host_repo = None;
+    }
+    run
 }
 
 #[cfg(test)]

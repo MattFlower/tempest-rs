@@ -194,6 +194,8 @@ pub struct ContestantWorktree {
     pub include_report: Option<tempest_core::worktree_include::WorktreeIncludeReport>,
     /// The host it is on; none for this Mac.
     pub machine: Option<String>,
+    /// The clone there that it was made from.
+    pub host_repo: Option<String>,
 }
 
 impl ContestantWorktree {
@@ -218,6 +220,7 @@ impl ContestantWorktree {
             prepare_error: created.prepare_error,
             include_report: created.include_report.filter(|report| !report.is_empty()),
             machine: None,
+            host_repo: None,
         }
     }
 }
@@ -397,7 +400,10 @@ impl<'a> ContestantPlacer<'a> {
             branch_name,
             &self.base_commit,
         )
-        .map_err(|error| format!("{machine}: {error}"))?;
+        .map_err(|error| {
+            let error = tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &error);
+            format!("{machine}: {error}")
+        })?;
         let path = hosts::host_path(&machine, &made.path).ok_or_else(|| {
             format!("{machine} made the worktree at {}, which Tempest cannot use", made.path)
         })?;
@@ -407,6 +413,9 @@ impl<'a> ContestantPlacer<'a> {
         } else {
             tempest_core::host_worktrees::run_prepare_script(&runner, prepare_script, &made.path)
                 .unwrap_or_else(Some)
+                .map(|said| {
+                    tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &said)
+                })
         };
         Ok(ContestantWorktree {
             worktree_id: path.clone(),
@@ -416,6 +425,7 @@ impl<'a> ContestantPlacer<'a> {
             prepare_error,
             include_report: None,
             machine: Some(machine),
+            host_repo: Some(repo.path.clone()),
         })
     }
 }

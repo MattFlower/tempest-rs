@@ -1099,6 +1099,9 @@ pub struct FanOutContestant {
     /// path reuse cannot target a replacement worktree for deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_identity: Option<WorktreeIdentity>,
+    /// On an SSH host, the clone there that the worktree was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2084,6 +2087,7 @@ mod tests {
             created_at_ms: 1_700_000_000_000,
             kept_worktree_path: None,
             contestants: vec![FanOutContestant {
+                host_repo: None,
                 id: "c1".into(),
                 agent: AgentKind::Claude,
                 model: Some("opus".into()),
@@ -2128,6 +2132,7 @@ mod tests {
         let mut second_stage = run.clone();
         second_stage.kept_worktree_path = None;
         second_stage.contestants.push(FanOutContestant {
+            host_repo: None,
             id: "c2".into(),
             agent: AgentKind::Codex,
             model: None,
@@ -2731,6 +2736,7 @@ mod tests {
             kept_worktree_path: None,
             contestants: vec![
                 FanOutContestant {
+                    host_repo: None,
                     id: "c1".into(),
                     agent: AgentKind::Claude,
                     model: None,
@@ -2751,6 +2757,7 @@ mod tests {
                     }),
                 },
                 FanOutContestant {
+                    host_repo: None,
                     id: "c2".into(),
                     agent: AgentKind::Codex,
                     model: None,

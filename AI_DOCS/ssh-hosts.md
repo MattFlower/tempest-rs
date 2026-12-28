@@ -133,6 +133,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   repository's (`is_known`). Before something is done with one, `ask_whose` asks
   about it alone, and `worktree_at` tells `Unsure` from `Nothing`: do not take an
   answer that did not come for a worktree that is gone.
+  One whose deletion failed stays in the sidebar, unless the host lists nothing
+  for its repository and says that both folders are gone (`is_gone_with_repo`).
+- **A fan-out's record says which clone each contestant was made from**
+  (`FanOutContestant::host_repo`), whoever started the run. Keep asks that one, not
+  another that has something at its path by now, and not the sidebar, which may
+  not have the contestant yet. The record is no reason to take an `unsure`
+  worktree for that clone's: it can be old. The path can hold a sign-in, so the
+  command line and MCP tools leave it out.
 - **A listing does not take over a worktree that is kept for another
   repository**: `sync_worktrees` returns it as `contested`, and the host is asked
   whose it is, as for one in doubt. Only then does it change hands and lose its

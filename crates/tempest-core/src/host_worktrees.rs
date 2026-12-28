@@ -611,8 +611,21 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
     let Some(main) = main.filter(|main| is_full_path_there(main)) else {
         return Ok(None);
     };
+    let origin = read_remote(runner, dir)?;
+    Ok(Some(RepoProbe { main: main.to_owned(), toplevel, origin }))
+}
+
+/// The address of the remote of the clone at `main`, as [`RepoProbe::origin`]
+/// has it: a worktree of it can have another. It is told as well for a clone
+/// with `core.bare` on, whose worktrees alone are used and which
+/// [`probe_repo`] takes for none. `Err` when git could not tell.
+pub fn remote_of_clone(runner: &dyn HostRunner, main: &str) -> Result<Option<String>, String> {
+    read_remote(runner, main).map_err(|error| without_secrets(&error))
+}
+
+fn read_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, String> {
     let remote = tracked_remote(runner, dir)?;
-    let origin = match remote.as_deref() {
+    match remote.as_deref() {
         // As configured, not as `insteadOf` rewrites it: the address the
         // repository is known by, which another machine's will match.
         Some(remote) => {
@@ -628,11 +641,10 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
                 return Err("git config said too much".to_owned());
             }
             let printed = printed_remote_url(&url.stdout).filter(|_| !url.stdout_lossy);
-            printed.map(|url| without_sign_in(&url))
+            Ok(printed.map(|url| without_sign_in(&url)))
         }
-        None => None,
-    };
-    Ok(Some(RepoProbe { main: main.to_owned(), toplevel, origin }))
+        None => Ok(None),
+    }
 }
 
 /// Ask `git rev-parse` for one path. `Ok(None)` when `dir` is not in a working

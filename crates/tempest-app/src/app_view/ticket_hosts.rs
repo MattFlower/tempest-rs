@@ -861,7 +861,14 @@ impl TicketHosts {
         let clone = host_worktrees::probe_repo(runner.as_ref(), &repo.path)
             .map_err(|error| format!("{}: {error}", one_line(&repo.machine)))?;
         repo.managed = clone.as_ref().is_some_and(|clone| made_from.is_new_clone(clone));
-        let clone_remote = clone.and_then(|clone| clone.origin).as_deref().map(RemoteId::of_clone);
+        let clone_remote = match clone {
+            Some(clone) => clone.origin,
+            // Its worktrees are listed, so it is there, with `core.bare` on.
+            // That does not make it another one.
+            None => host_worktrees::remote_of_clone(runner.as_ref(), &repo.path)
+                .map_err(|error| format!("{}: {error}", one_line(&repo.machine)))?,
+        };
+        let clone_remote = clone_remote.as_deref().map(RemoteId::of_clone);
         Ok(Found::Kept(KeptOnHost { repo, remote, clone_remote, listed }))
     }
 

@@ -906,9 +906,14 @@ pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Resul
 /// is printed is not repeated: this is saved.
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
-    let head = head.trim();
-    let is_full = crate::vcs::is_commit_id(head) && matches!(head.len(), 40 | 64);
-    is_full.then(|| head.to_owned()).ok_or_else(|| "git rev-parse gave no commit".to_owned())
+    Ok(printed_commit(&head)?.to_owned())
+}
+
+/// The one commit `git rev-parse` printed, by its full name.
+fn printed_commit(printed: &str) -> Result<&str, String> {
+    let commit = printed.trim();
+    let is_full = crate::vcs::is_commit_id(commit) && matches!(commit.len(), 40 | 64);
+    is_full.then_some(commit).ok_or_else(|| "git rev-parse gave no commit".to_owned())
 }
 
 /// Whether the repository at `repo` has `commit`, given by its full name, asking
@@ -924,7 +929,7 @@ pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<b
         // Less than a full name can be a branch's, of any commit.
         Some(0) => {
             out.require_complete_utf8("git rev-parse")?;
-            Ok(out.stdout.trim().eq_ignore_ascii_case(commit))
+            Ok(printed_commit(&out.stdout)?.eq_ignore_ascii_case(commit))
         }
         Some(1) => Ok(false),
         Some(_) => Err(out.reason()),
@@ -2123,8 +2128,10 @@ mod tests {
         }
         assert_eq!(head_commit(&Prints(format!("{commit}\n")), "/r"), Ok(commit.clone()));
         for said in [&format!("https://me:s3cret@a.test/x\n{commit}\n"), "", &commit[..12]] {
-            let error = head_commit(&Prints(said.to_owned()), "/r").unwrap_err();
-            assert!(!error.contains("s3cret"), "{error}");
+            let git = Prints(said.to_owned());
+            for error in [head_commit(&git, "/r").err(), has_commit(&git, "/r", &commit).err()] {
+                assert_eq!(error.as_deref(), Some("git rev-parse gave no commit"), "{said}");
+            }
         }
 
         /// A git that names an address in what it says of a failure.

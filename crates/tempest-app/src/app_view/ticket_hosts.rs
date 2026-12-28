@@ -164,7 +164,6 @@ pub(super) struct HostTicketWorktree {
     /// Its `ssh://` path.
     pub path: String,
     pub kept: KeptOnHost,
-    client: HcClient,
     folder: String,
     branch: String,
     /// What the user is told about how it was made.
@@ -193,19 +192,6 @@ impl HostTicketWorktree {
     /// The fingerprint of the remote of the clone it was made in.
     pub fn made_from(&self) -> Option<String> {
         self.kept.repo.origin.as_deref().map(host_worktrees::remote_fingerprint)
-    }
-
-    pub fn save_images(
-        &self,
-        images: DownloadedImages,
-        attached_only: Option<&str>,
-    ) -> SavedImages {
-        let folder = HostImageFolder {
-            client: &self.client,
-            machine: &self.kept.repo.machine,
-            worktree: &self.folder,
-        };
-        images.save_in(&folder, attached_only)
     }
 }
 
@@ -477,7 +463,6 @@ impl TicketHosts {
     ) -> Result<HostTicketWorktree, NotMade<W>> {
         let TicketPlace { machine, reservation, .. } = place;
         let Checkout { main, cloned, taken } = checkout;
-        let (client, _) = self.core()?;
         let runner = self.runner(&machine)?;
         let prepare_script = self.manager.lock().repo_settings(&self.repo.path).prepare_script;
         let lowercase = |names: Vec<String>| -> HashSet<String> {
@@ -566,11 +551,28 @@ impl TicketHosts {
         Ok(HostTicketWorktree {
             path,
             kept: KeptOnHost { repo, listed },
-            client: client.clone(),
             folder,
             branch: started.created.branch,
             notes,
         })
+    }
+
+    /// Save a ticket's images in its worktree on a host. `attached_only` is as
+    /// [`DownloadedImages::save`] has it.
+    pub fn save_images(
+        &self,
+        path: &str,
+        images: DownloadedImages,
+        attached_only: Option<&str>,
+    ) -> SavedImages {
+        let client = match self.core() {
+            Ok((client, _)) => client,
+            Err(why) => return images.unsaved(&why),
+        };
+        let Some((machine, worktree)) = hosts::parse_host_path(path) else {
+            return images.unsaved("its worktree is not on a host");
+        };
+        images.save_in(&HostImageFolder { client, machine, worktree }, attached_only)
     }
 
     /// Take back a worktree whose agent could not be started. Refused when

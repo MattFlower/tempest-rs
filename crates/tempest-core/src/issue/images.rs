@@ -35,9 +35,16 @@ const MAX_ADDRESSES: usize = 3;
 /// What [`extension`] can answer.
 const EXTENSIONS: [&str; 4] = ["png", "jpg", "gif", "webp"];
 
-/// The folder they are saved in, in the worktree.
+/// The folder they are saved in, in the worktree. Where there is something of
+/// that name already it is `issue-images-2`, and so on up to [`MAX_FOLDERS`].
 const PARENT: &str = ".tempest";
 const FOLDER: &str = "issue-images";
+const MAX_FOLDERS: usize = 9;
+
+fn folder_names() -> impl Iterator<Item = String> {
+    let more = (2..=MAX_FOLDERS).map(|number| format!("{FOLDER}-{number}"));
+    std::iter::once(FOLDER.to_owned()).chain(more)
+}
 
 /// An image is given to the agent as `@path`. Mistral Vibe, whose tool for
 /// reading files does not take images, attaches those to the prompt; the
@@ -289,6 +296,20 @@ impl DownloadedImages {
         Self(downloaded)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// What their agent is told while none of them is saved: `why`, or why one
+    /// could not be downloaded.
+    pub fn unsaved(&self, why: &str) -> SavedImages {
+        let missing = self.0.iter().map(|(image, data)| {
+            let why = data.as_ref().err().map_or(why, String::as_str);
+            (image.clone(), why.to_owned())
+        });
+        SavedImages { saved: Vec::new(), missing: missing.collect() }
+    }
+
     /// Save them in the worktree made for the issue. `attached_only` names its
     /// agent if that can look at an image only when it is attached to the prompt
     /// (`AgentKind::sees_attached_images_only`).
@@ -316,9 +337,10 @@ impl DownloadedImages {
                 let attach = attached < MAX_ATTACHED && data.len() <= MAX_ATTACHED_BYTES;
                 attached += usize::from(attach);
                 if let (false, Some(agent)) = (attach, attached_only) {
+                    let folder = folder.file_name().unwrap_or_default().to_string_lossy();
                     return Err(format!(
                         "{agent} is given at most {MAX_ATTACHED} images, of up to {} MiB each \
-                         ({name} is only saved in {PARENT}/{FOLDER})",
+                         ({name} is only saved in {PARENT}/{folder})",
                         MAX_ATTACHED_BYTES / (1024 * 1024),
                     ));
                 }
@@ -340,7 +362,9 @@ fn not_saved(error: String) -> String {
 /// The folder in an issue's worktree that its images are saved in.
 pub trait ImageFolder {
     /// Make it, for this user only and ignored by Git, and say where it is.
-    /// One that is there already is not Tempest's to use.
+    /// What is there already is left alone and another name taken: it can be
+    /// the repository's own, or what a Tempest that ended while saving left,
+    /// which another machine can still be writing in.
     fn make(&self) -> Result<PathBuf, String>;
     /// Write a file in it that is not there yet.
     fn write(&self, path: &Path, data: &[u8]) -> Result<(), String>;
@@ -365,14 +389,19 @@ pub const MAKE_FOLDER_SCRIPT: &str = "\
 set -eu
 parent=$1/.tempest
 if [ -L \"$parent\" ] || [ ! -d \"$parent\" ]; then mkdir -- \"$parent\"; fi
+folder=$parent/issue-images
+for number in 2 3 4 5 6 7 8 9; do
+  if [ ! -e \"$folder\" ] && [ ! -L \"$folder\" ]; then break; fi
+  folder=$parent/issue-images-$number
+done
 umask 077
-mkdir -- \"$parent/issue-images\"
-printf '*\\n' > \"$parent/issue-images/.gitignore\"
-printf '%s\\n' \"$parent/issue-images\"";
+mkdir -- \"$folder\"
+printf '*\\n' > \"$folder/.gitignore\"
+printf '%s\\n' \"$folder\"";
 
 /// Make the folder in `worktree`, for this user only: who may look at the
-/// checkout may not be allowed to see the ticket. One that is there already is
-/// the repository's own, and is left alone, as is a link that leads elsewhere.
+/// checkout may not be allowed to see the ticket. What is there already is left
+/// alone ([`ImageFolder::make`]), as is a link that leads elsewhere.
 fn make_folder(worktree: &Path) -> io::Result<PathBuf> {
     let parent = worktree.join(PARENT);
     match fs::create_dir(&parent) {
@@ -381,11 +410,18 @@ fn make_folder(worktree: &Path) -> io::Result<PathBuf> {
                 && fs::symlink_metadata(&parent)?.is_dir() => {}
         made => made?,
     }
-    let folder = parent.join(FOLDER);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&folder)?;
+    let mut made = Err(io::ErrorKind::AlreadyExists.into());
+    for name in folder_names() {
+        let folder = parent.join(name);
+        made = builder.create(&folder).map(|()| folder);
+        if !made.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists) {
+            break;
+        }
+    }
+    let folder = made?;
     // Git and jj both read this one, and it covers itself.
     write_new(&folder.join(".gitignore"), b"*\n")?;
     Ok(folder)
@@ -463,7 +499,7 @@ impl SavedImages {
 /// prompt that only leads to that one has to attach them itself: an agent does
 /// not attach what it reads in a file.
 pub fn attached_in<'a>(prompt: &'a str, worktree: &str) -> Vec<&'a str> {
-    let folder = format!("{worktree}/{PARENT}/{FOLDER}/image-");
+    let parent = format!("{worktree}/{PARENT}/");
     let attached = |line: &'a str| {
         let item = line.strip_prefix("- ")?;
         let (path, length) = match item.strip_prefix("@\"") {
@@ -472,10 +508,11 @@ pub fn attached_in<'a>(prompt: &'a str, worktree: &str) -> Vec<&'a str> {
                 item.strip_prefix('@')?.split_once(' ').map(|(path, _)| (path, path.len() + 1))?
             }
         };
-        let name = path.strip_prefix(&folder)?;
-        // Of the prompt, much is not Tempest's own words: only a name it gives.
+        // Of the prompt, much is not Tempest's own words: only names it gives.
+        let (folder, name) = path.strip_prefix(&parent)?.split_once("/image-")?;
         let (number, extension) = name.split_once('.')?;
-        let given = (1..=MAX_IMAGES).any(|index| index.to_string() == number);
+        let given = folder_names().any(|name| name == folder)
+            && (1..=MAX_IMAGES).any(|index| index.to_string() == number);
         (given && EXTENSIONS.contains(&extension)).then(|| &item[..length])
     };
     let mut found = Vec::new();
@@ -684,8 +721,18 @@ mod tests {
         let far = there.path().join(".tempest/issue-images");
         assert_eq!(make(there.path()).unwrap(), format!("{}\n", far.display()));
         assert_eq!(files(&far), files(&folder));
-        // One that is there already is left alone, as is a link.
+        // One that is there already is left alone and another made beside it,
+        // up to a point.
+        for name in folder_names().skip(1) {
+            let folder = make_folder(here.path()).unwrap();
+            assert_eq!(folder, here.path().join(".tempest").join(&name));
+            let far = there.path().join(".tempest").join(&name);
+            assert_eq!(make(there.path()).unwrap(), format!("{}\n", far.display()));
+            assert_eq!(files(&far), files(&folder));
+        }
+        assert_eq!(make_folder(here.path()).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(make(there.path()), None);
+        // A link is not followed.
         let linked = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(there.path(), linked.path().join(".tempest")).unwrap();
         assert_eq!(make(linked.path()), None);
@@ -740,6 +787,22 @@ mod tests {
             Some(
                 "The agent did not get 3 images of ptrack issue PTR-1 more: it is not a PNG, JPEG, GIF or WebP image"
             )
+        );
+    }
+
+    #[test]
+    fn images_not_saved_yet_are_missing_and_say_why() {
+        let images = download(vec![
+            (image("a", "/images/1"), Ok(PNG.to_vec())),
+            (image("b", "/images/2"), Err("HTTP 404".into())),
+        ]);
+        assert!(!images.is_empty() && DownloadedImages::default().is_empty());
+        let section = images.unsaved("not yet").prompt_section("the site");
+        assert!(section.contains("could not give you. Use the site"), "{section}");
+        assert!(
+            section
+                .ends_with("\n- a, shown as /images/1: not yet\n- b, shown as /images/2: HTTP 404"),
+            "{section}"
         );
     }
 
@@ -815,25 +878,40 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("target");
         fs::write(&target, "mine").unwrap();
-        for setup in [
+        for (setup, saved_beside) in [
             // A link in place of either folder, or of a file in it.
-            &(|worktree: &Path| symlink(outside.path(), worktree.join(".tempest")).unwrap())
-                as &dyn Fn(&Path),
-            &|worktree| {
-                fs::create_dir(worktree.join(".tempest")).unwrap();
-                symlink(outside.path(), worktree.join(".tempest/issue-images")).unwrap();
-            },
-            &|worktree| {
-                fs::create_dir_all(worktree.join(".tempest/issue-images")).unwrap();
-                symlink(&target, worktree.join(".tempest/issue-images/image-1.png")).unwrap();
-            },
+            (
+                &(|worktree: &Path| symlink(outside.path(), worktree.join(".tempest")).unwrap())
+                    as &dyn Fn(&Path),
+                false,
+            ),
+            (
+                &|worktree| {
+                    fs::create_dir(worktree.join(".tempest")).unwrap();
+                    symlink(outside.path(), worktree.join(".tempest/issue-images")).unwrap();
+                },
+                true,
+            ),
+            (
+                &|worktree| {
+                    fs::create_dir_all(worktree.join(".tempest/issue-images")).unwrap();
+                    symlink(&target, worktree.join(".tempest/issue-images/image-1.png")).unwrap();
+                },
+                true,
+            ),
         ] {
             let worktree = tempfile::tempdir().unwrap();
             setup(worktree.path());
             let saved = download(vec![(image("", "/images/1"), Ok(PNG.to_vec()))]);
             let saved = saved.save(worktree.path(), None);
-            assert!(saved.saved.is_empty());
-            assert!(saved.missing[0].1.starts_with("it could not be saved"), "{saved:?}");
+            if saved_beside {
+                let path = worktree.path().join(".tempest/issue-images-2/image-1.png");
+                assert_eq!(saved.saved[0].path, path);
+                assert_eq!(fs::read(path).unwrap(), PNG);
+            } else {
+                assert!(saved.saved.is_empty());
+                assert!(saved.missing[0].1.starts_with("it could not be saved"), "{saved:?}");
+            }
             assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
         }
@@ -855,7 +933,9 @@ mod tests {
                 "Fix it\n- @/etc/passwd (x)\n- @{folder}/.tempest/issue-images/image-1/../../a (x)\n\
                  - @\"{folder}/.tempest/issue-images/image-1/../../a\" (x)\n\
                  - @{folder}/.tempest/issue-images/image-{long}.png (x)\n\
-                 - @{folder}/.tempest/issue-images/image-1.{long} (x){section}"
+                 - @{folder}/.tempest/issue-images/image-1.{long} (x)\n\
+                 - @{folder}/.tempest/issue-images-10/image-1.png (x)\n\
+                 - @{folder}/.tempest/prompts/image-1.png (x){section}"
             );
             let whole = |number: usize| {
                 let path = format!("{folder}/.tempest/issue-images/image-{number}.png");
@@ -865,6 +945,10 @@ mod tests {
             let often = format!("- {} (x)\n", whole(1)).repeat(MAX_ATTACHED);
             assert_eq!(attached_in(&(often + &prompt), folder), [whole(1), whole(3)]);
             assert!(attached_in(&prompt, "/elsewhere").is_empty());
+            // One saved again after Tempest ended while saving.
+            let again = Path::new(folder).join(".tempest/issue-images-2/image-2.png");
+            let again = path_text(&again, true);
+            assert_eq!(attached_in(&format!("- {again} (x)"), folder), [again]);
         }
     }
 }

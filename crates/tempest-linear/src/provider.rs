@@ -105,6 +105,57 @@ impl LinearIssueProvider {
     pub fn client(&self) -> &LinearClient {
         &self.client
     }
+
+    /// An issue, and what went wrong if its comments could not all be loaded.
+    pub fn fetch_with_warning(
+        &self,
+        reference: &IssueRef,
+    ) -> Result<(IssueDetail, Option<String>), String> {
+        let tracker = self.client.tracker();
+        let Some(identifier) = &reference.identifier else {
+            return Err(format!("Not a {tracker} issue."));
+        };
+        if reference.source.tracker() != Some(tracker) {
+            return Err(format!("Not a {tracker} issue."));
+        }
+        // An address on another server is never asked about there: the key is
+        // for the connected one.
+        if let (IssueTracker::Ptrack, Some(wanted)) = (tracker, &reference.workspace) {
+            let connected =
+                self.client.auth().server_address().map_err(|error| error.to_string())?;
+            match connected {
+                Some(connected) if connected == *wanted => {}
+                Some(connected) => {
+                    return Err(format!(
+                        "That link is to an issue on {wanted}, but Tempest is connected to the ptrack server {connected}."
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{wanted} is not a tracker Tempest is connected to. If it is your ptrack server, connect it in Settings → ptrack."
+                    ));
+                }
+            }
+        }
+        match self.client.issue_and_warning(identifier) {
+            Ok(Some((issue, warning))) => {
+                // A link names its workspace; the same identifier in the
+                // connected workspace would be another issue.
+                let found = tempest_core::issue::url_workspace(tracker, &issue.summary.url);
+                if let Some(wanted) = &reference.workspace
+                    && found.as_ref().is_some_and(|found| found != wanted)
+                {
+                    return Err(format!(
+                        "That link is to an issue in the {wanted} workspace, but Tempest is connected to {}, where {identifier} is another issue.",
+                        found.unwrap_or_default()
+                    ));
+                }
+                Ok((detail(tracker, &issue), warning))
+            }
+            Ok(None) => Err(format!("No {tracker} issue {identifier} found.")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
 }
 
 fn summary(tracker: IssueTracker, issue: &api::IssueSummary) -> IssueSummary {
@@ -190,49 +241,6 @@ impl IssueProvider for LinearIssueProvider {
     }
 
     fn fetch_issue(&self, _repo_path: &Path, reference: &IssueRef) -> Result<IssueDetail, String> {
-        let tracker = self.client.tracker();
-        let Some(identifier) = &reference.identifier else {
-            return Err(format!("Not a {tracker} issue."));
-        };
-        if reference.source.tracker() != Some(tracker) {
-            return Err(format!("Not a {tracker} issue."));
-        }
-        // An address on another server is never asked about there: the key is
-        // for the connected one.
-        if let (IssueTracker::Ptrack, Some(wanted)) = (tracker, &reference.workspace) {
-            let connected =
-                self.client.auth().server_address().map_err(|error| error.to_string())?;
-            match connected {
-                Some(connected) if connected == *wanted => {}
-                Some(connected) => {
-                    return Err(format!(
-                        "That link is to an issue on {wanted}, but Tempest is connected to the ptrack server {connected}."
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "{wanted} is not a tracker Tempest is connected to. If it is your ptrack server, connect it in Settings → ptrack."
-                    ));
-                }
-            }
-        }
-        match self.client.issue(identifier) {
-            Ok(Some(issue)) => {
-                // A link names its workspace; the same identifier in the
-                // connected workspace would be another issue.
-                let found = tempest_core::issue::url_workspace(tracker, &issue.summary.url);
-                if let Some(wanted) = &reference.workspace
-                    && found.as_ref().is_some_and(|found| found != wanted)
-                {
-                    return Err(format!(
-                        "That link is to an issue in the {wanted} workspace, but Tempest is connected to {}, where {identifier} is another issue.",
-                        found.unwrap_or_default()
-                    ));
-                }
-                Ok(detail(tracker, &issue))
-            }
-            Ok(None) => Err(format!("No {tracker} issue {identifier} found.")),
-            Err(error) => Err(error.to_string()),
-        }
+        Ok(self.fetch_with_warning(reference)?.0)
     }
 }

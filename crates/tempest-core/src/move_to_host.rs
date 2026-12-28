@@ -2000,7 +2000,10 @@ pub fn setup_host_worktree(
         })?;
     if !fetched.succeeded() {
         return Err(make_err(
-            format!("Host failed to fetch '{host_remote}':\n{}", fetched.reason()),
+            format!(
+                "Host failed to fetch '{host_remote}':\n{}",
+                crate::host_worktrees::failed_with(runner, host_repo, host_remote, &fetched)
+            ),
             None,
             false,
         ));

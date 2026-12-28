@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::diff_filter::{
     LinguistAttrOverride, encode_nul_byte_paths, linguist_attrs_at,
@@ -601,10 +602,9 @@ impl GitProvider {
         // It can have worktrees of its own, which keep their commits in it.
         let mut dirs = vec![git_dir.to_owned()];
         if let Ok(worktrees) = std::fs::read_dir(git_dir.join("worktrees")) {
-            // Not what else is put there, such as Finder's `.DS_Store`.
-            let is_worktree =
-                |dir: &PathBuf| ["HEAD", "gitdir"].iter().any(|it| dir.join(it).is_file());
-            dirs.extend(worktrees.flatten().map(|it| it.path()).filter(is_worktree));
+            // Not files, such as Finder's `.DS_Store`. A folder counts whatever is
+            // missing in it: its log can be all that tells of a commit.
+            dirs.extend(worktrees.flatten().map(|it| it.path()).filter(|it| it.is_dir()));
         }
         let logs = dirs.iter().map(|dir| match std::fs::read(dir.join("logs/HEAD")) {
             Ok(log) => String::from_utf8_lossy(&log).into_owned(),
@@ -618,8 +618,10 @@ impl GitProvider {
     /// cannot read it.
     fn reftable_log(&self, git_dir: &Path, is_linked: bool) -> String {
         let args = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
-        let show = ["reflog", "show", "--no-show-signature", "--format=%H%x09%gs", "HEAD", "--"];
-        let entries = self.run(&[&args[..], &show].concat(), &self.repo_path).unwrap_or_default();
+        let show = ["reflog", "show", "--no-show-signature", "--date=unix"];
+        let of_head = ["--format=%H%x09%gd%x09%gs", "HEAD", "--"];
+        let show = [&args[..], &show, &of_head].concat();
+        let entries = self.run(&show, &self.repo_path).unwrap_or_default();
         log_of_reflog(&entries, is_linked)
     }
 }
@@ -696,21 +698,42 @@ pub(crate) fn has_own_commits<E>(
     Ok(left.lines().any(|it| log.made_here.contains(it) || recorded.contains(&it)))
 }
 
-/// What `git reflog show --format=%H%x09%gs HEAD` printed, written as it would be
-/// in the file of that log.
+/// How old an entry of a log is before git drops it though newer and older ones
+/// stay (`gc.reflogExpireUnreachable`), unless it is told otherwise.
+const LOG_KEPT_WHOLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// What `git reflog show --date=unix --format=%H%x09%gd%x09%gs HEAD` printed,
+/// written as it would be in the file of that log.
+///
+/// Git does not print where `HEAD` was before an entry, so one that was dropped in
+/// between seldom shows. A log old enough for that is written as one whose start is
+/// missing.
 pub(crate) fn log_of_reflog(entries: &str, is_linked: bool) -> String {
     let mut log = String::new();
-    let mut from = None;
-    // The newest is first, and none says where `HEAD` was before.
-    for (to, message) in
-        entries.lines().rev().map(|line| line.split_once('\t').unwrap_or((line, "")))
-    {
-        let from = from.replace(to).unwrap_or_else(|| {
-            let is_first = message.starts_with("clone: ")
-                || message.starts_with("commit (initial)")
-                || (is_linked && message.is_empty());
-            if is_first { "0" } else { "dropped" }
-        });
+    let mut before = None;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    // The newest is first.
+    for line in entries.lines().rev() {
+        let mut parts = line.splitn(3, '\t');
+        let [to, at, message] = [(); 3].map(|()| parts.next().unwrap_or_default());
+        // `HEAD@{1798500531}`
+        let at = at.split(['{', '}']).nth(1).and_then(|at| at.parse().ok());
+        let is_recent =
+            at.is_some_and(|at| now.saturating_sub(Duration::from_secs(at)) < LOG_KEPT_WHOLE);
+        // This one does say it, if `HEAD` was on no branch.
+        let left =
+            message.strip_prefix("checkout: moving from ").and_then(|it| it.split(' ').next());
+        let left =
+            left.filter(|it| it.len() == to.len() && it.bytes().all(|b| b.is_ascii_hexdigit()));
+        let from = match before.replace(to) {
+            Some(before) => left.unwrap_or(before),
+            None => {
+                let is_first = message.starts_with("clone: ")
+                    || message.starts_with("commit (initial)")
+                    || (is_linked && message.is_empty());
+                if is_first && is_recent { "0" } else { "dropped" }
+            }
+        };
         // Without a message there is no tab, as when a worktree is made.
         let tab = if message.is_empty() { "" } else { "\t" };
         log.push_str(&format!("{from} {to} {tab}{message}\n"));
@@ -725,20 +748,29 @@ struct HeadLog<'a> {
     made_here: HashSet<&'a str>,
     /// Those it was on without a branch when it went to another.
     left_loose: Vec<&'a str>,
-    /// Whether all go back to when the worktree was made: git drops old entries.
+    /// Whether all go back to when the worktree was made, and each entry starts
+    /// where the one before it ended: git drops old entries, also from between.
     is_whole: bool,
 }
 
 impl<'a> HeadLog<'a> {
     fn parse(logs: &'a [String]) -> Self {
-        let starts_at_nothing = |log: &String| {
-            let first = log.split(' ').next().unwrap_or_default();
-            !first.is_empty() && first.bytes().all(|byte| byte == b'0')
+        let is_whole = |log: &'a String| {
+            let mut before = None;
+            let mut follows = |line: &'a str| {
+                let mut ids = line.split(' ');
+                let (from, to) = (ids.next().unwrap_or_default(), ids.next());
+                match before.replace(to) {
+                    Some(before) => before == Some(from),
+                    None => !from.is_empty() && from.bytes().all(|byte| byte == b'0'),
+                }
+            };
+            !log.is_empty() && log.lines().all(&mut follows)
         };
         let mut found = HeadLog {
             made_here: HashSet::new(),
             left_loose: Vec::new(),
-            is_whole: logs.iter().all(starts_at_nothing),
+            is_whole: logs.iter().all(is_whole),
         };
         for line in logs.iter().flat_map(|log| log.lines()) {
             let Some((ids, entry)) = line.split_once('\t') else { continue };

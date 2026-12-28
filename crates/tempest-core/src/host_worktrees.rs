@@ -2461,7 +2461,8 @@ head_log() {
     printf L; cat -- "$1/logs/HEAD"
   elif [ -d "$1/reftable" ]; then
     printf R
-    git --git-dir "$1" --work-tree . reflog show --no-show-signature --format=%H%x09%gs HEAD --
+    git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
+      --format=%H%x09%gd%x09%gs HEAD --
   else
     printf L
   fi
@@ -2471,7 +2472,7 @@ tell() (
   printf 'G%s\0' "$1"
   head_log "$1"
   for at in "$1"/worktrees/*; do
-    if [ -f "$at/HEAD" ] || [ -f "$at/gitdir" ]; then head_log "$at"; fi
+    if [ -d "$at" ]; then head_log "$at"; fi
   done
 )
 stored() (

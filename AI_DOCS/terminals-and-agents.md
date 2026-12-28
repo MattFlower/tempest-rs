@@ -291,6 +291,11 @@ look for both before anything is ended.
   A commit on no remote branch may still have come from the remote, as with a
   submodule kept at a tag. The submodule's log of its `HEAD` tells (`HeadLog`): only
   what was made there counts, and without a whole log the commit it is on and all tagged ones do.
+  Git drops old entries from the middle of a log too, so one is whole only if each
+  entry starts where the one before it ended. In a reftable repository git does not
+  print that, and a log older than 30 days, when git starts to do this, is not whole.
+  Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
+  coming back to it were dropped.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
   losing its uncommitted changes was confirmed, which forces it. A submodule's commits
   are therefore looked for only if there are changes. The dialog names both at once,

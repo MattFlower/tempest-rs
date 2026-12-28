@@ -66,7 +66,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 | `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
 | `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
 | `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
-| `tempest-control::host_launch` | `prepare_host_agent_launch(_with)`, `probe_host_helpers` | Preparing an agent's command on a host (helpers, hooks, MCP, Keychain only where allowed). The app re-exports it from `host_fs`; `Control::launch_on_machine` uses it for agents the command line starts in host worktrees from this Mac. |
+| `tempest-control::host_launch` | `prepare_host_agent_launch(_with, _unsaved)`, `probe_host_helpers` | Preparing an agent's command on a host (helpers, hooks, MCP, Keychain only where allowed). The app re-exports it from `host_fs`; `Control::launch_on_machine` uses it for agents the command line starts in host worktrees from this Mac. |
 | `tempest-app/src/app_view/host_repos.rs` | `HcRunner`, `PlaceState`, `host_worktree_request`, `start_host_worktree`, `sync_host_repos`, `remove_host_worktree`, `remove_host_repo`, `render_host_repo`, `render_place` | The app's side. |
 
 - **Finding them.** `sync_host_repos(machine, probe)` asks each kept
@@ -128,11 +128,18 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a
   repository stays known by the path it was kept under, and so does its main
-  checkout in the sidebar: `list_worktrees` says where the path it was asked
-  about leads when git lists it otherwise (`HostListing::linked`), and
-  `sync_worktrees` keeps that entry by the kept path. A main checkout kept by
-  git's path, by an older Tempest, stays; ask `HostFolders::is_main_checkout`,
-  not the folder's own, which only compares paths.
+  checkout in the sidebar: when git does not list the path it was asked about,
+  `list_worktrees` says which one is the main checkout (`HostListing::moved`,
+  the first git lists), and `sync_worktrees` keeps that entry by the kept path.
+  So too when the host could not say where that path leads, or there would be
+  two folders for one checkout; not when it is known to lead elsewhere, to
+  another worktree or a folder in one (`MovedMain::leads_elsewhere`). A main
+  checkout kept by git's path, by an older Tempest, stays; ask
+  `HostFolders::is_main_checkout`, not the folder's own, which only compares
+  paths. Going from a path git gave to a folder in the sidebar, use
+  `HostFolders::kept_path_of`. An agent moved into such a checkout still starts
+  by git's path (its tab's `shell_cwd`): its transcript was copied for that
+  path, and that is the checkout that was checked.
 - **Linking to a repository here.** A host repository whose remote is a
   local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
   of the scp, `ssh://` and `https://` forms each side has, read from
@@ -192,8 +199,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     a token (the last one too) of each `scheme://` address it finds; over ssh
     and in `file:` addresses all after the sign-in is kept, as there the path
     is a path. An error from herdr-core itself
-    does not go through `reason()`, so `probe_repo` passes its own through
-    `without_secrets` too.
+    does not go through `reason()`, so `HcRunner` and `probe_repo` pass theirs
+    through `without_secrets` too. Do not call `without_sign_ins` on text
+    first: it hides all up to the last `@`, and with it the `?` that says that
+    what follows is a query and not a host.
   - A server can name a token in other ways, such as `token 'a1b2…' was
     revoked`. Where the address is known, `without_tokens_of` hides those lines
     as well. After a failed fetch or clone, `failed_with` asks the host's Git
@@ -259,7 +268,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   repository, and adopts the agent's terminal when it appears
   (`adopt_created`). `Control::launch` sends an `ssh://` worktree to
   `launch_on_machine`, which prepares the command as the app does and
-  runs it with `RunParams::on`.
+  runs it with `RunParams::on`. A launch that fails once the worktree is
+  made (here or on a host) is no error of `create_worktree`'s: the result
+  has the worktree and `launch_error`. `CreateWorktreeResult::to_json`
+  makes that read as an error (`agent_launch_failed`) with the worktree
+  beside it, for `--json` (exit code 1) and the MCP tool (`isError`).
+  `agent_may_be_running` is set when herdr-core gave no answer to the
+  launch: the caller is then told to look before starting another.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
   qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,
@@ -438,6 +453,10 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   prompt that does not fit on a command line is saved in the worktree, in a new
   folder under `.tempest/prompts/` that git ignores, and the agent is told to
   read it. The images attached to it are attached to what the agent is told.
+  `prepare_host_agent_launch_unsaved` leaves the saving to its caller
+  (`PromptToSave`): `launch_on_machine` first asks whether the folder is still
+  the one that was meant (`may_start`), asks again once the prompt is saved, and
+  takes it away if the agent is not to be started there after all.
 - **Load**: over ssh an account that is not an administrator's may not ask WMI;
   `LOAD_SCRIPT` measures Git's `/proc/stat` over one second. That never says more
   than one busy processor for each there is, so with next to none idle it adds
@@ -460,6 +479,19 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   each host and connection, and none before a `/bin/sh` script, which says as
   much by starting. A host that has no `/bin/sh` and is not known to be Windows is
   left alone too, and asked again the next time.
+  - **The answer is the machine's, not the name's.** Any connection can give a
+    name to another machine, and herdr-core announces nothing when one does. So
+    before each operation the id the answer was kept with is compared to the one
+    `machine.list` gives now, and a machine not asked yet is asked. That call is
+    answered from the local core's memory (about 60 µs, against 260 µs for a
+    `file.write` to a machine with no network in between), so it is not cached.
+    What remains is a name given away between that call and the operation.
+  - **Asking is on the caller's time.** All of it comes out of the timeout given
+    to `exec_argv` or `call_within` (20 s for the rest), and a program is given
+    what is left. With nothing left the operation is not sent: it would be
+    carried out after its caller was told that it was not. A plain connection
+    waits for the answer beyond its timeout, since there it is needed to run a
+    script at all, not only to refuse it.
 
 Nothing on a Mac can stand in for such a host.
 `crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real

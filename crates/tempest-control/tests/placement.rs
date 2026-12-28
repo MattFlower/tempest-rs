@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tempest_control::host_images::HostImageFolder;
+use tempest_control::placement::HcRunner;
+use tempest_control::placement::host_worktrees::{self, HostRunner};
 use tempest_control::service::{Caller, Control};
-use tempest_control::types::{AgentKind, CreateWorktreeParams};
+use tempest_control::types::{AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams};
 use tempest_core::config::Paths;
 use tempest_core::issue::ImageFolder;
 use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
@@ -73,7 +75,8 @@ impl Scratch {
         std::fs::write(
             &script,
             format!(
-                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} SHELL=/bin/sh XDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
+                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nPATH={}:$PATH HOME={} SHELL=/bin/sh XDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
+                bin.display(),
                 far_home.display(),
                 far_state.path().display(),
                 tempest_hc::scratch_socket(far_state.path(), &far_session).display(),
@@ -158,6 +161,10 @@ impl Scratch {
     }
 
     fn control(&self) -> Control {
+        self.control_through(HcClient::connect_socket(&self.socket).unwrap())
+    }
+
+    fn control_through(&self, client: HcClient) -> Control {
         let caller = Caller {
             agent_id: None,
             worktree_path: None,
@@ -165,7 +172,6 @@ impl Scratch {
             hc_terminal: None,
             host: None,
         };
-        let client = HcClient::connect_socket(&self.socket).unwrap();
         Control::new(client, Paths::new(self.dir.path().join("data")), caller)
     }
 
@@ -297,6 +303,64 @@ fn a_worktree_its_host_cannot_list_is_made_with_a_warning() {
     assert!(shown.contains(&format!("  warning: {}", told[0])), "{shown}");
 }
 
+/// What herdr-core says when it could not run a program there names the folder,
+/// which can have an address in it.
+#[test]
+fn a_host_that_cannot_run_a_program_does_not_show_a_sign_in() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let runner = HcRunner { client: scratch.client.clone(), machine: "box".to_owned() };
+    let folder = Some("/srv/https://me:s3cret@a.test/x");
+    let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
+    assert!(error.starts_with("box: ") && error.contains("a.test/x"), "{error}");
+    assert!(!error.contains("s3cret"), "{error}");
+}
+
+/// The host is lost once the worktree is there, before the agent is started:
+/// the worktree is told of, with what went wrong beside it.
+#[test]
+fn a_worktree_whose_host_is_lost_before_its_agent_starts_is_told_of() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // The prepare script is the last thing run there before the agent. This one
+    // takes the link away, so that nothing reconnects, and stops the far core.
+    let far_state = scratch.far_home.parent().unwrap();
+    let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let session = format!("tpf-{}", std::process::id());
+    let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
+    let cut = format!(
+        "mv {} {}; XDG_STATE_HOME={} HC_SOCKET={} HC_SESSION={session} {} server stop",
+        quoted(&far_state.join("link.sh")),
+        quoted(&far_state.join("link.off")),
+        quoted(far_state),
+        quoted(&tempest_hc::scratch_socket(far_state, &session)),
+        quoted(&hc),
+    );
+    let settings = tempest_core::config::RepoSettings { prepare_script: cut, ..Default::default() };
+    scratch.control().manager().save_repo_settings(&scratch.repo(), &settings).unwrap();
+
+    let params = CreateWorktreeParams {
+        name: "one".to_owned(),
+        place: Some("box".to_owned()),
+        agent: Some(AgentKind::Claude),
+        prompt: Some("go".to_owned()),
+        ..Default::default()
+    };
+    let made = scratch.control().create_worktree(params).unwrap();
+    let folder = scratch.far_home.join("tempest/worktrees/repos-app/one");
+    assert!(folder.join("notes.txt").exists());
+    assert_eq!(made.worktree.path, format!("ssh://box{}", folder.display()));
+    assert_eq!(made.machine.as_deref(), Some("box"));
+    assert!(made.agent.is_none());
+    let reason = made.launch_error.as_deref().expect("why there is no agent");
+    assert!(reason.contains("box"), "{reason}");
+    assert!(!folder.join(".claude-args").exists());
+}
+
 #[test]
 fn an_image_larger_than_one_message_is_saved_whole_on_a_host() {
     let Some(scratch) = Scratch::start() else {
@@ -329,6 +393,86 @@ fn an_image_larger_than_one_message_is_saved_whole_on_a_host() {
     left.sort();
     assert_eq!(left, [".gitignore", "image-1.png", "image-2.png"]);
     assert_eq!(std::fs::read_dir(folder.join("image-2.png")).unwrap().count(), 0);
+}
+
+/// The far machine is taken for one that runs Windows, with stand-ins for what is
+/// used of it: Git's shell, and the PowerShell that says where the agent is.
+#[test]
+fn a_long_prompt_is_only_left_on_a_windows_host_where_its_agent_starts() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let (git_root, bin) = (scratch.far_home.join("Git"), scratch.far_home.join("bin"));
+    std::fs::create_dir_all(git_root.join("bin")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", git_root.join("bin/sh.exe")).unwrap();
+    let powershell = bin.join("powershell.exe");
+    let says = format!("#!/bin/sh\necho '{}'\n", bin.join("claude").display());
+    std::fs::write(&powershell, says).unwrap();
+    std::fs::set_permissions(&powershell, PermissionsExt::from_mode(0o755)).unwrap();
+    let windows = tempest_hc::windows::WindowsMachine {
+        arch: "x86_64".into(),
+        home: scratch.far_home.display().to_string(),
+        git_root: Some(git_root.display().to_string()),
+    };
+    scratch.client.remember_windows("box", windows).unwrap();
+
+    let worktree = scratch.far_home.join("a worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let path = format!("ssh://box{}", worktree.display());
+    // The prompts that are saved there now.
+    let saved = || -> Vec<String> {
+        let Ok(folders) = std::fs::read_dir(worktree.join(".tempest/prompts")) else {
+            return Vec::new();
+        };
+        let prompt = |folder: std::fs::DirEntry| folder.path().join("prompt.md");
+        folders.map(|folder| std::fs::read_to_string(prompt(folder.unwrap())).unwrap()).collect()
+    };
+    // Launches an agent that may be started going by the first of `answers`, then
+    // the next. Returns what was saved there each time that was asked.
+    let launch = |prompt: &str, answers: &[bool]| {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let may_start = |asked_of: &str| {
+            assert_eq!(asked_of, path);
+            let mut asked = asked.borrow_mut();
+            asked.push(saved());
+            match answers[asked.len() - 1] {
+                true => Ok(()),
+                false => Err(ControlError::new(409, "not_the_worktree", "another project")),
+            }
+        };
+        let params = LaunchAgentParams {
+            agent: Some(AgentKind::Claude),
+            prompt: Some(prompt.to_owned()),
+            no_header: true,
+            ..Default::default()
+        };
+        let mut control = scratch.control_through(scratch.client.clone());
+        let launched = control.launch_in_host_worktree(&path, params, &may_start);
+        (launched.map(drop).map_err(|error| error.code), asked.into_inner())
+    };
+    let refused = || Err("not_the_worktree".to_owned());
+    let long = "Fix \"it's\" at $HOME\n".repeat(2_000);
+    let nothing = Vec::<String>::new;
+
+    // Another project was put there while the launch was prepared.
+    assert_eq!(launch(&long, &[false]), (refused(), vec![nothing()]));
+    assert!(!worktree.join(".tempest").exists());
+    // Or while the prompt was being saved.
+    assert_eq!(launch(&long, &[true, false]), (refused(), vec![nothing(), vec![long.clone()]]));
+    assert_eq!(saved(), nothing());
+    assert_eq!(std::fs::read_dir(worktree.join(".tempest/prompts")).unwrap().count(), 0);
+    let started = || worktree.join(".claude-args").exists();
+    assert!(!started());
+
+    // One that fits on the command line is not saved, so that is asked once.
+    assert_eq!(launch("Fix it", &[false]), (refused(), vec![nothing()]));
+    // Nothing is in the way: the agent is told where to read it.
+    assert_eq!(launch(&long, &[true, true]), (Ok(()), vec![nothing(), vec![long.clone()]]));
+    eventually("the agent starts there", started);
+    let told = std::fs::read_to_string(worktree.join(".claude-args")).unwrap();
+    assert!(told.contains("is in the file .tempest/prompts/"), "{told}");
+    assert_eq!(saved(), [long]);
 }
 
 #[test]

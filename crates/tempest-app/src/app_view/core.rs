@@ -3070,6 +3070,7 @@ impl AppCore {
             cloud_worktrees,
             moved_worktrees,
             issue_links,
+            launches_on_record,
             pr_checkouts,
             diff_comments,
             diff_comments_warning,
@@ -3119,6 +3120,7 @@ impl AppCore {
         self.fan_out_runs = fan_out_runs;
         self.computer.available = computer_included;
         self.issue_links = issue_links;
+        self.show_launches_on_record(launches_on_record, cx);
         self.pr_checkouts = pr_checkouts;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
@@ -3354,7 +3356,7 @@ impl AppCore {
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
                 let paths = refresh_paths.clone();
-                let (changes, infos, issue_links, pr_checkouts) = cx
+                let (changes, infos, on_record, issue_links, pr_checkouts) = cx
                     .background_executor()
                     .spawn(async move {
                         trace.measure_sync("sidebar.refresh", None, || {
@@ -3381,11 +3383,13 @@ impl AppCore {
                                 })
                                 .collect();
                             infos.extend(collect_host_worktree_timestamps(host_batches));
+                            // Before the links: a ticket is linked first.
+                            let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                             let issue_links =
                                 tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
                             let pr_checkouts =
                                 tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
-                            (changes, infos, issue_links, pr_checkouts)
+                            (changes, infos, on_record, issue_links, pr_checkouts)
                         })
                     })
                     .await;
@@ -3397,6 +3401,7 @@ impl AppCore {
                     this.apply_sidebar_infos(scan_gen, infos);
                     // Runs end and survivors appear without the app's doing.
                     this.refresh_gardening(cx);
+                    this.show_launches_on_record(on_record, cx);
                     if this.issue_links != issue_links {
                         this.issue_links = issue_links;
                     }

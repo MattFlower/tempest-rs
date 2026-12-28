@@ -1,5 +1,6 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
+use tempest_core::browser::snapshot::strip_terminal_escapes;
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
 use tempest_core::issue::one_line;
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
@@ -120,17 +121,34 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         );
     }
     if let Some(error) = &result.prepare_script_error {
-        lines.push(format!("  warning: {error}"));
+        lines.push(format!("  warning: {}", sanitize_terminal_lines(error)));
     }
     if let Some(note) = &result.title_note {
         lines.push(format!("  note: {note}"));
     }
     for warning in &result.warnings {
-        lines.push(format!("  warning: {warning}"));
+        lines.push(format!("  warning: {}", sanitize_terminal_lines(warning)));
     }
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
         lines.extend(activity_notes(agent, "  activity note: "));
+    }
+    if let Some(error) = &result.launch_error {
+        let (what, next) = if result.agent_may_be_running {
+            (
+                "it is not known whether the agent started in it",
+                "Before starting another there, look for one with that worktreePath in `tempest agent list --all --json`.",
+            )
+        } else {
+            (
+                "the agent could not be started in it",
+                "Start one there with `tempest agent launch` and --worktree.",
+            )
+        };
+        // A host's own words can be in it.
+        let error = strip_terminal_escapes(error);
+        lines.push(format!("Error: The worktree was created, but {what}: {error}"));
+        lines.push(next.to_owned());
     }
     lines.join("\n")
 }
@@ -320,6 +338,13 @@ fn sanitize_terminal_text(text: &str) -> String {
     out
 }
 
+/// [`sanitize_terminal_text`] for what a host or a program said, which can be
+/// of several lines: line breaks stay, and so do tabs, which git indents with.
+fn sanitize_terminal_lines(text: &str) -> String {
+    let line = |line: &str| line.split('\t').map(sanitize_terminal_text).collect::<Vec<_>>();
+    text.lines().map(|said| line(said).join("\t")).collect::<Vec<_>>().join("\n")
+}
+
 pub fn fan_out_run(run: &FanOutRun) -> String {
     let mut lines = vec![format!(
         "Fan-out run {} ({}) in {} from {} ({})",
@@ -334,9 +359,9 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
         .iter()
         .map(|c| {
             let status = if let Some(err) = &c.launch_error {
-                format!("launch error: {err}")
+                format!("launch error: {}", sanitize_terminal_lines(err))
             } else if let Some(err) = &c.prepare_error {
-                format!("running (prepare warning: {err})")
+                format!("running (prepare warning: {})", sanitize_terminal_lines(err))
             } else {
                 "launched".to_owned()
             };
@@ -833,6 +858,8 @@ mod tests {
             pr_url: None,
             title_note: None,
             agent: None,
+            launch_error: None,
+            agent_may_be_running: false,
             machine: None,
             placement: None,
         };
@@ -854,6 +881,46 @@ mod tests {
             created_worktree(&linked),
             "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  issue: OPS-7 Fix login   \
              host: staging (https://example.test/OPS-7)"
+        );
+        let alone = CreateWorktreeResult {
+            issue: None,
+            launch_error: Some("box is \x1b[31mout of reach.".into()),
+            ..linked
+        };
+        assert_eq!(
+            created_worktree(&alone),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n\
+             Error: The worktree was created, but the agent could not be started in it: box is \
+             out of reach.\n\
+             Start one there with `tempest agent launch` and --worktree."
+        );
+        let error = alone.to_json()["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("could not be started") && error.contains("launch an agent"));
+        // It may be running: nobody is told to start another without looking.
+        let unsure = CreateWorktreeResult { agent_may_be_running: true, ..alone };
+        let shown = created_worktree(&unsure);
+        assert!(shown.contains("it is not known whether the agent started in it"), "{shown}");
+        assert!(shown.ends_with("worktreePath in `tempest agent list --all --json`."), "{shown}");
+        let answer = unsure.to_json();
+        assert_eq!(answer["agentMayBeRunning"], true);
+        let error = answer["error"].as_str().unwrap();
+        assert!(!error.contains("could not be started"), "{error}");
+        assert!(
+            error.contains("list all agents and look for one with that worktreePath"),
+            "{error}"
+        );
+        // What a host said keeps its lines, and cannot write over the warning.
+        let told = CreateWorktreeResult {
+            launch_error: None,
+            prepare_script_error: Some("Prepare script failed (exit 1):\nno\x1b[2K\rfine".into()),
+            warnings: vec!["Fetching failed:\r\n\tnotes.txt\nfatal: \u{9b}2J403\x07\n".into()],
+            ..unsure
+        };
+        assert_eq!(
+            created_worktree(&told),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  \
+             warning: Prepare script failed (exit 1):\nno\\u{1b}[2K\\rfine\n  \
+             warning: Fetching failed:\n\tnotes.txt\nfatal: \\u{9b}2J403\\u{7}"
         );
         let quiet = LaunchAgentResult { notify_on_complete: false, ..launched() };
         assert!(launched_agent(&quiet).contains("  notify:    off (turn completion suppressed)"));
@@ -1063,7 +1130,14 @@ mod tests {
             skipped_overflow: 0,
             limit_reached: None,
         });
+        tricky.contestants[0].prepare_error = Some("exit 1:\nno\x1b[2K\rfine".into());
+        tricky.contestants[1].launch_error = Some("box:\n\u{9b}2Jgone".into());
         let safe_text = fan_out_run(&tricky);
+        assert!(
+            safe_text.contains("running (prepare warning: exit 1:\nno\\u{1b}[2K\\rfine)\n"),
+            "{safe_text:?}"
+        );
+        assert!(safe_text.contains("launch error: box:\n\\u{9b}2Jgone\n"), "{safe_text:?}");
         assert!(
             !safe_text.contains('\x1b') && !safe_text.contains('\u{9b}'),
             "raw ANSI/C1 escape sequences must be neutralized in CLI text: {safe_text:?}"

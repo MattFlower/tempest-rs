@@ -40,8 +40,11 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   (`ClaimOutcome::Stopped`): right before each request that could be the first
   to change the ticket is sent, so after its lookups, after a sign-in had to be
   renewed, and after Claude's connector turned out unable to add the claim's
-  attachment. It also checks at once what may be picked up again. A ticket already claimed still gets its
-  worktree and agent, with the switch off also after a restart
+  attachment. Through Claude, that is right before `claude` is started, and
+  again before it is started without a flag it refused; what Claude has been
+  asked cannot be taken back. It also checks at once what may be picked up
+  again. A ticket already claimed still gets its worktree and agent, with the
+  switch off also after a restart
   (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working
   on, from either tracker: after a move from one to the other it is most
@@ -127,17 +130,19 @@ only: a worktree someone asks for is made where they asked.
   remotes (`not_to_start_in`). Ports, case and whose home a path over ssh starts
   in count there (`same_endpoint`), as they do not where a clone is linked
   (`same_remote`). A clone with no remote it can be known by has to have the
-  commit the worktree was made at (`hostCommit`, its full name). All of it is asked again right before the agent is started
-  (`launch_in_host_worktree`), as preparing that takes a while. An agent that
-  already runs there is left alone, and its worktree listed. The launch is kept
+  commit the worktree was made at (`hostCommit`, its full name). All of it is
+  asked again right before the agent is started (`launch_in_host_worktree`), as
+  preparing that takes a while, and before a prompt too long for a Windows
+  command line is saved in a file there. An agent that already runs there is
+  left alone, and its worktree listed. The launch is kept
   while the host, or git there or here, cannot say, and the user is told when it
   is given up, unless the folder is simply gone.
 - **Its launch is on record before it is prepared.** A prepare script can take
   minutes, and a Tempest that ends meanwhile must not leave a ticket In Progress
   with no agent, nor a new clone that nothing lists. So `TicketHosts::make`
   returns the worktree linked and not prepared, and pickup records the launch as
-  `unprepared` before it runs the script (`PendingLinearLaunch::prepare`) and
-  lists the clone again (`list_again`: the script can have changed the branch).
+  `unprepared` (`PendingLinearLaunch::record_new`) before it runs the script
+  (`prepare`) and lists the clone again (`list_again`: the script can have changed the branch).
   The next run **runs the script again**, as the repository has it by then, and
   tells the user so; an agent in a half prepared worktree would fail in ways
   nobody is there to explain. It asks right before whether the worktree is still
@@ -166,6 +171,12 @@ only: a worktree someone asks for is made where they asked.
   or its agent has yet to start and pickup is off there. A poll
   reads the records before it looks at which worktrees are listed, as a record
   goes once its worktree is; the other way round one could be missed.
+- **The numbers shown count it too** (`AppCore::taken_ticket_places`: "Auto 1/2"
+  in the sidebar, "1/2 active" in Settings), by the same rule (`is_seen_to`).
+  They are drawn from `LaunchesOnRecord`, a copy in memory, as the records are on
+  disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, at
+  the end of a poll, and when `list_started_launches` drops a record. A poll does
+  not go by this copy: it can be a few seconds old.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared
@@ -297,7 +308,7 @@ place that makes a prompt from an issue does three things:
 - **On a host** the images are sent over herdr-core instead
   (`tempest-control::host_images`), into the same folder of the worktree there.
 - **Automatic pickup records the launch before it saves them**, too
-  (`PendingLinearLaunch::record_with_images`): on a host they take several calls
+  (`PendingLinearLaunch::record_new`, then `save_images`): on a host they take several calls
   each, and a Tempest that ends meanwhile must not leave a ticket In Progress
   with no agent. The prompt on record says the images are missing until they are
   there, and `imagesOf` says whose they are. The next run reads the ticket again
@@ -309,6 +320,14 @@ place that makes a prompt from an issue does three things:
   (`comments`), the agent starts with that prompt and the user is told. What the
   user is to hear of the images is on record too (`imagesWarning`), for when
   Tempest ends once more before the agent is started.
+- **A launch that cannot be recorded is not begun**, on a full disk say: nothing
+  would start its agent if Tempest ended. Its worktree is taken back and its
+  ticket given back before it is prepared on a host or an image is copied, and
+  the poll takes no other ticket, whose launch could not be recorded either. If
+  the worktree cannot be taken back, it is prepared and the agent is started
+  without the images, and both it and the user are told. On a host the launch is only recorded with its mark in
+  `linear-unstarted-launches/`. Later writes may fail: what is on record then
+  still says that the images are to be got, or the script to be run.
 
 ## Testing
 

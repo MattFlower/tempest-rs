@@ -12,7 +12,7 @@ use std::time::Duration;
 use tempest_core::hosts;
 use tempest_core::issue::ImageFolder as _;
 use tempest_hc::windows::NO_GIT_FOR_WINDOWS;
-use tempest_hc::{HcClient, HcError};
+use tempest_hc::{ExecOutput, HcClient, HcError};
 
 use crate::host_images::HostImageFolder;
 use crate::types::AgentKind;
@@ -403,26 +403,94 @@ fn build_host_agent_env(
     (env, vibe_mcp_env)
 }
 
+/// A prompt that is too long for a command line on Windows. The agent is told to
+/// read it from a file in its folder, which is not there until [`Self::save`].
+pub struct PromptToSave<'a> {
+    client: &'a HcClient,
+    machine: &'a str,
+    /// See [`HostAgentOptions::approved_target`].
+    approved_target: Option<&'a str>,
+    folder: &'a str,
+    /// What its own folder is called, which no other prompt's is.
+    name: String,
+    prompt: String,
+}
+
+/// A [`PromptToSave`] whose file is there.
+pub struct SavedPrompt<'a>(PromptToSave<'a>);
+
+impl SavedPrompt<'_> {
+    /// Take the file away again, for an agent that is not started after all. It
+    /// stays if the machine cannot be reached.
+    pub fn remove(self) {
+        let _ = self.0.run(windows_agent::REMOVE_PROMPT_FOLDER_SCRIPT);
+    }
+}
+
+impl<'a> PromptToSave<'a> {
+    /// Write the file, before the agent is started. If that fails, nothing of
+    /// the prompt is left there.
+    pub fn save(self) -> Result<SavedPrompt<'a>, String> {
+        let machine = self.machine;
+        if let Some(approved) = self.approved_target {
+            let machines = self.client.machines().map_err(|error| hc_error(machine, error))?;
+            if !machines.iter().any(|now| now.name == machine && now.target == approved) {
+                return Err(format!(
+                    "{machine} is another machine now, so the prompt was not sent"
+                ));
+            }
+        }
+        // Until this has made the folder, there is none of its own to take away.
+        let made = self.run(windows_agent::MAKE_PROMPT_FOLDER_SCRIPT)?;
+        if !made.succeeded() {
+            let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
+            return Err(format!("The prompt could not be saved on {machine}: {said}"));
+        }
+        let path = format!("{}/{}", self.folder, windows_agent::saved_prompt_path(&self.name));
+        let written = HostImageFolder { client: self.client, machine, worktree: self.folder }
+            .write(std::path::Path::new(&path), self.prompt.as_bytes());
+        let saved = SavedPrompt(self);
+        if let Err(error) = written {
+            saved.remove();
+            return Err(format!("The prompt could not be saved: {error}"));
+        }
+        Ok(saved)
+    }
+
+    /// Run one of the scripts for a prompt's own folder.
+    fn run(&self, script: &str) -> Result<ExecOutput, String> {
+        let argv = ["/bin/sh", "-c", script, "_", self.folder, &self.name];
+        self.client
+            .exec_argv(
+                Some(self.machine),
+                &argv,
+                None,
+                &BTreeMap::new(),
+                None,
+                windows_agent::WITHIN,
+            )
+            .map_err(|error| hc_error(self.machine, error))
+    }
+}
+
 /// What starts an agent in `folder` on `machine`, which runs Windows. A prompt
-/// that does not fit on the command line is saved there, and the agent told
-/// where.
-fn windows_command(
-    client: &HcClient,
-    machine: &str,
-    approved_target: Option<&str>,
-    folder: &str,
+/// that does not fit on the command line has to be saved there first: the agent
+/// is told where.
+fn windows_command<'a>(
+    client: &'a HcClient,
+    machine: &'a str,
+    approved_target: Option<&'a str>,
+    folder: &'a str,
     spec: &hosts::HostAgentSpec<'_>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Option<PromptToSave<'a>>), String> {
     let unsupported = || format!("Unsupported host agent kind: {}", spec.kind);
     let agent = AgentKind::parse(spec.kind).ok_or_else(unsupported)?;
     let find = hosts::host_agent_program(spec.kind).map(windows_agent::find_argv);
     let find = find.ok_or_else(unsupported)?;
-    let ask = |argv: &[&str]| {
-        client
-            .exec_argv(Some(machine), argv, None, &BTreeMap::new(), None, windows_agent::WITHIN)
-            .map_err(|error| hc_error(machine, error))
-    };
-    let out = ask(&find.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let find: Vec<&str> = find.iter().map(String::as_str).collect();
+    let out = client
+        .exec_argv(Some(machine), &find, None, &BTreeMap::new(), None, windows_agent::WITHIN)
+        .map_err(|error| hc_error(machine, error))?;
     let code = out.code.filter(|_| !out.timed_out && !out.truncated);
     let program = windows_agent::read_found(machine, agent, code, &out.text())?
         .ok_or_else(|| format!("{} is not installed on {machine}", agent.default_label()))?;
@@ -433,7 +501,7 @@ fn windows_command(
     };
     let whole = asking(spec.prompt)?;
     if windows_agent::fits(&whole) {
-        return Ok(whole);
+        return Ok((whole, None));
     }
     let name = uuid::Uuid::new_v4().to_string();
     let instead = spec.prompt.map(|all| windows_agent::read_saved_prompt(&name, all, folder));
@@ -444,23 +512,8 @@ fn windows_command(
             agent.default_label()
         ));
     };
-    if let Some(approved) = approved_target {
-        let machines = client.machines().map_err(|error| hc_error(machine, error))?;
-        if !machines.iter().any(|now| now.name == machine && now.target == approved) {
-            return Err(format!("{machine} is another machine now, so the prompt was not sent"));
-        }
-    }
-    let make = ["/bin/sh", "-c", windows_agent::MAKE_PROMPT_FOLDER_SCRIPT, "_", folder, &name];
-    let made = ask(&make)?;
-    if !made.succeeded() {
-        let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
-        return Err(format!("The prompt could not be saved on {machine}: {said}"));
-    }
-    let path = format!("{folder}/{}", windows_agent::saved_prompt_path(&name));
-    HostImageFolder { client, machine, worktree: folder }
-        .write(std::path::Path::new(&path), prompt.as_bytes())
-        .map_err(|error| format!("The prompt could not be saved: {error}"))?;
-    Ok(shorter)
+    let prompt = prompt.to_owned();
+    Ok((shorter, Some(PromptToSave { client, machine, approved_target, folder, name, prompt })))
 }
 
 /// Prepare a coding agent launch on an SSH host: probe helpers if needed,
@@ -511,6 +564,21 @@ pub fn prepare_host_agent_launch_with(
     req: &HostAgentLaunchRequest<'_>,
     options: &HostAgentOptions<'_>,
 ) -> Result<PreparedHostAgent, String> {
+    let (prepared, prompt) = prepare_host_agent_launch_unsaved(client, req, options)?;
+    if let Some(prompt) = prompt {
+        prompt.save()?;
+    }
+    Ok(prepared)
+}
+
+/// [`prepare_host_agent_launch_with`], but a prompt that has to be saved in the
+/// agent's folder is yet to be: for a caller that first makes sure what is in
+/// that folder.
+pub fn prepare_host_agent_launch_unsaved<'a>(
+    client: &'a HcClient,
+    req: &HostAgentLaunchRequest<'a>,
+    options: &HostAgentOptions<'a>,
+) -> Result<(PreparedHostAgent, Option<PromptToSave<'a>>), String> {
     use std::path::Path;
     use tempest_core::agents::{
         ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, PI_EXTENSION, antigravity_args_override_settings,
@@ -939,17 +1007,19 @@ pub fn prepare_host_agent_launch_with(
         omlx_config: options.use_omlx.then_some(req.config.omlx.as_ref()).flatten(),
         omlx_args: &remote_omlx_args,
     };
-    let command = if on_windows {
+    let (command, prompt) = if on_windows {
         windows_command(client, req.machine, options.approved_target, req.remote_cwd, &spec)?
     } else {
-        host_agent_command(&spec)
-            .ok_or_else(|| format!("Could not build host command for {}", req.kind))?
+        let command = host_agent_command(&spec)
+            .ok_or_else(|| format!("Could not build host command for {}", req.kind))?;
+        (command, None)
     };
 
-    Ok(PreparedHostAgent {
+    let prepared = PreparedHostAgent {
         command: AgentCommand { command, env, hooks_active, hooks_disabled_reason, mcp_active },
         probed_helpers,
-    })
+    };
+    Ok((prepared, prompt))
 }
 
 #[cfg(test)]

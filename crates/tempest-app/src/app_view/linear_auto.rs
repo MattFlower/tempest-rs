@@ -17,6 +17,7 @@
 //! launches run off the main thread.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +38,7 @@ use tempest_core::issue::{
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
 use tempest_core::types::{AgentKind, PaneTabKind};
-use tempest_core::worktree::{SourceRepo, Worktree};
+use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_linear::{ClaimOutcome, Error as LinearError, Providers, TeamWithStates};
 
 use super::core::AppCore;
@@ -176,6 +177,8 @@ pub(super) struct LinearAutoState {
     pub listed_started: Option<Instant>,
     /// The worktrees it could not list, and why.
     pub unlisted: HashMap<String, String>,
+    /// The launches on record when that was last read, for the numbers shown.
+    pub on_record: LaunchesOnRecord,
     /// Repositories with a background `repo-settings.json` save in flight from
     /// the sidebar auto-pickup toggle.
     pub saving_auto_pickup: HashSet<String>,
@@ -221,6 +224,7 @@ impl Default for LinearAutoState {
             listing_started: false,
             listed_started: None,
             unlisted: HashMap::new(),
+            on_record: LaunchesOnRecord::default(),
             saving_auto_pickup: HashSet::new(),
             pending_auto_pickup_save: HashMap::new(),
         }
@@ -363,17 +367,18 @@ impl PendingLinearLaunch {
         unstarted_mark(paths, mark).try_exists().ok().map(|there| !there)
     }
 
-    fn record(&self, paths: &Paths) {
+    fn record(&self, paths: &Paths) -> io::Result<()> {
         update_pending_launches(paths, |map| {
             map.insert(self.worktree_path.clone(), self.clone());
-        });
+        })
     }
 
-    /// Put it on record with the prompt of an agent that does without the
-    /// ticket's `images`, which are still to be got.
-    fn record_without_images(
+    /// Make its prompt, for now one that says the ticket's images are missing.
+    /// It is put on record like that before they are saved
+    /// ([`Self::save_images`]): on a host that can take minutes, and an agent
+    /// has to be started even if Tempest ends meanwhile.
+    fn prompt_without_images(
         &mut self,
-        paths: &Paths,
         issue: &IssueDetail,
         images: &DownloadedImages,
         settings: &PromptSettings,
@@ -383,7 +388,22 @@ impl PendingLinearLaunch {
         self.comments = issue.comments.len();
         self.images_of = (!images.is_empty()).then(|| issue.to_linked());
         self.images_warning = None;
-        self.record(paths);
+    }
+
+    /// Put the launch in a worktree just made on record. One on a host needs
+    /// its mark as well. After an error nothing is on record, and a Tempest
+    /// that ended would leave the ticket without an agent.
+    fn record_new(&mut self, paths: &Paths) -> io::Result<()> {
+        if is_on_host(&self.worktree_path) {
+            self.unstarted = Some(mark_unstarted(paths)?);
+        }
+        let recorded = self.record(paths);
+        if recorded.is_err()
+            && let Some(mark) = self.unstarted.take()
+        {
+            let _ = std::fs::remove_file(unstarted_mark(paths, &mark));
+        }
+        recorded
     }
 
     /// Prepare its worktree on a host with `run`, and put on record what came of
@@ -400,18 +420,18 @@ impl PendingLinearLaunch {
         let result = run().map_err(|error| format!("The prepare script could not be run: {error}"));
         self.unprepared = result.is_err();
         self.prepare_warning = result.clone().unwrap_or_else(Some);
-        self.record(paths);
+        // If this fails, what is on record still has it as to be run.
+        let _ = self.record(paths);
         result.map(drop)
     }
 
-    /// Put it on record with its prompt, and only then save the ticket's
-    /// images with `save`. On a host that can take minutes, and an agent has to
-    /// be started even if Tempest ends meanwhile.
+    /// Save the ticket's images with `save`, and put the prompt that has them
+    /// on record.
     ///
     /// `save` gives an error when it could not try. The agent does without them
     /// if it is started now, but they stay on record as still to be got, for
     /// when it has to wait.
-    fn record_with_images(
+    fn save_images(
         &mut self,
         paths: &Paths,
         issue: &IssueDetail,
@@ -419,7 +439,6 @@ impl PendingLinearLaunch {
         settings: &PromptSettings,
         save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
     ) {
-        self.record_without_images(paths, issue, &images, settings);
         if self.images_of.is_none() {
             return;
         }
@@ -430,7 +449,8 @@ impl PendingLinearLaunch {
         if result.is_ok() {
             self.images_of = None;
         }
-        self.record(paths);
+        // If this fails, what is on record still has them as to be got.
+        let _ = self.record(paths);
     }
 
     /// Get the images that the run which made the worktree did not get to
@@ -461,7 +481,11 @@ impl PendingLinearLaunch {
         match read {
             Ok(issue) => {
                 let images = trackers[tracker].client().download_images(&issue);
-                self.record_with_images(paths, &issue, images, &settings[tracker], save)
+                let settings = &settings[tracker];
+                self.prompt_without_images(&issue, &images, settings);
+                // If this fails, the launch is still on record as it was read.
+                let _ = self.record(paths);
+                self.save_images(paths, &issue, images, settings, save)
             }
             Err(error) => {
                 self.images_warning = Some(format!(
@@ -485,10 +509,10 @@ fn unstarted_mark(paths: &Paths, mark: &uuid::Uuid) -> PathBuf {
 /// Make the file that says an agent has yet to be started. It is taken away
 /// once it was, which works on a full disk. A record that could not be written
 /// again would have the agent started a second time.
-fn mark_unstarted(paths: &Paths) -> Option<uuid::Uuid> {
+fn mark_unstarted(paths: &Paths) -> io::Result<uuid::Uuid> {
     let mark = uuid::Uuid::new_v4();
-    write_atomic_private_under(paths.root(), &[UNSTARTED_DIR], &mark.to_string(), b"").ok()?;
-    Some(mark)
+    write_atomic_private_under(paths.root(), &[UNSTARTED_DIR], &mark.to_string(), b"")?;
+    Ok(mark)
 }
 
 fn pending_launches_path(paths: &Paths) -> PathBuf {
@@ -514,10 +538,45 @@ fn load_pending_launches(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch>
     load_pending_launches_unlocked(paths)
 }
 
+/// A worktree on a host that a launch is on record for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchOnRecord {
+    worktree_path: String,
+    repo_path: String,
+    /// As [`PendingLinearLaunch::is_started`] has it.
+    started: Option<bool>,
+}
+
+/// The launches on record for worktrees on hosts, as they were at one time.
+/// What is drawn goes by this: the records themselves are on disk.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LaunchesOnRecord {
+    /// When they were read; none before the first time.
+    as_of: Option<Instant>,
+    launches: Vec<LaunchOnRecord>,
+}
+
+impl LaunchesOnRecord {
+    /// Read them from disk.
+    pub fn read(paths: &Paths) -> Self {
+        // Held throughout, so that of two readings the later has what is newer.
+        let _guard = PENDING_LAUNCH_LOCK.lock();
+        let launches = load_pending_launches_unlocked(paths).into_values();
+        let launches = launches.filter(|launch| is_on_host(&launch.worktree_path));
+        let launches = launches.map(|launch| LaunchOnRecord {
+            started: launch.is_started(paths),
+            worktree_path: launch.worktree_path,
+            repo_path: launch.repo_path,
+        });
+        Self { launches: launches.collect(), as_of: Some(Instant::now()) }
+    }
+}
+
+/// Change which launches are on record. After an error it is as it was.
 fn update_pending_launches(
     paths: &Paths,
     f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
-) {
+) -> io::Result<()> {
     let _guard = PENDING_LAUNCH_LOCK.lock();
     let mut map = load_pending_launches_unlocked(paths);
     let marks = |map: &BTreeMap<String, PendingLinearLaunch>| -> HashSet<uuid::Uuid> {
@@ -526,22 +585,29 @@ fn update_pending_launches(
     let before = marks(&map);
     f(&mut map);
     let after = marks(&map);
-    let path = pending_launches_path(paths);
-    let saved = if map.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        !path.exists()
+    if map.is_empty() {
+        match std::fs::remove_file(pending_launches_path(paths)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     } else {
         let obj: serde_json::Map<String, serde_json::Value> =
             map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
-        serde_json::to_vec_pretty(&serde_json::Value::Object(obj)).is_ok_and(|bytes| {
-            write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes).is_ok()
-        })
-    };
-    if saved {
-        for mark in before.difference(&after) {
-            let _ = std::fs::remove_file(unstarted_mark(paths, mark));
-        }
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?;
+        write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes)?;
     }
+    for mark in before.difference(&after) {
+        let _ = std::fs::remove_file(unstarted_mark(paths, mark));
+    }
+    Ok(())
+}
+
+/// Take a launch off the record. If that cannot be written, a later run looks
+/// at its worktree again.
+fn drop_launch(paths: &Paths, worktree_path: &str) {
+    let _ = update_pending_launches(paths, |map| {
+        map.remove(worktree_path);
+    });
 }
 
 /// Take note that the agent in a worktree was started. The record of one on a
@@ -550,15 +616,13 @@ fn note_started(paths: &Paths, worktree_path: &str) {
     let launch = load_pending_launches(paths).remove(worktree_path);
     let mark = launch.and_then(|launch| launch.unstarted);
     if !mark.is_some_and(|mark| std::fs::remove_file(unstarted_mark(paths, &mark)).is_ok()) {
-        update_pending_launches(paths, |map| {
-            map.remove(worktree_path);
-        });
+        drop_launch(paths, worktree_path);
     }
 }
 
 /// Drop the record of a launch, unless its agent has yet to be started.
 pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
-    update_pending_launches(paths, |map| {
+    let _ = update_pending_launches(paths, |map| {
         map.retain(|path, launch| path != worktree_path || launch.is_started(paths) != Some(true));
     });
 }
@@ -575,9 +639,7 @@ fn give_up(
     launch: &PendingLinearLaunch,
     why: &str,
 ) -> (String, String) {
-    update_pending_launches(paths, |map| {
-        map.remove(&launch.worktree_path);
-    });
+    drop_launch(paths, &launch.worktree_path);
     hosts.forget_launch(&launch.worktree_path);
     (launch.issue_label.to_ascii_uppercase(), format!("Its agent was not started: {why}."))
 }
@@ -687,6 +749,28 @@ impl TicketWorktree {
         match self {
             Self::Here(_) => MadeFrom::default(),
             Self::OnHost(made) => made.made_from.clone(),
+        }
+    }
+
+    /// Take it back, as its agent is not started. Whether it is gone.
+    fn discard(
+        &self,
+        paths: &Paths,
+        manager: &parking_lot::Mutex<WorktreeManager>,
+        hosts: &TicketHosts,
+        control: Option<&Control>,
+    ) -> bool {
+        match self {
+            Self::Here(created) => {
+                let ok = manager.lock().archive_worktree(&created.worktree.id, true).is_ok();
+                if ok {
+                    tempest_core::placement::release_worktree(paths, &created.worktree.path);
+                }
+                ok
+            }
+            Self::OnHost(made) => {
+                control.is_some_and(|control| hosts.discard(made, control).is_ok())
+            }
         }
     }
 }
@@ -818,10 +902,50 @@ impl AppCore {
             .iter()
             .filter(|repo| repo.id == repo_id)
             .flat_map(|repo| self.worktrees_on_hosts(&repo.path));
-        here.chain(on_hosts)
-            .filter_map(|path| self.issue_links.get(&path))
-            .filter_map(|link| Ticket::linked(link).map(|ticket| ticket.id))
-            .collect()
+        here.chain(on_hosts).filter_map(|path| self.linked_ticket_id(&path)).collect()
+    }
+
+    /// The uppercase identifier of the ticket a worktree is linked to.
+    fn linked_ticket_id(&self, worktree_path: &str) -> Option<String> {
+        Ticket::linked(self.issue_links.get(worktree_path)?).map(|ticket| ticket.id)
+    }
+
+    /// How many of a repository's places for tickets are taken, to be shown.
+    /// As pickup does, this counts a worktree on a host that is not listed yet
+    /// while a launch is on record for it.
+    pub(super) fn taken_ticket_places(&self, repo: &SourceRepo) -> usize {
+        let mut taken = self.active_ticket_identifiers(&repo.id);
+        let on_record = self.linear_auto.on_record.launches.iter().filter(|launch| {
+            launch.repo_path == repo.path && self.is_seen_to(&launch.repo_path, launch.started)
+        });
+        taken.extend(on_record.filter_map(|launch| self.linked_ticket_id(&launch.worktree_path)));
+        taken.len()
+    }
+
+    /// Whether anything finds out that the worktree of a launch on record is
+    /// gone, so that it can count until then. Nothing does without its
+    /// repository, or with only an agent to start and pickup off.
+    fn is_seen_to(&self, repo_path: &str, started: Option<bool>) -> bool {
+        self.repos.iter().any(|repo| repo.path == repo_path)
+            && (started != Some(false) || self.auto_pickup_config(repo_path).is_some())
+    }
+
+    /// Show the numbers by this reading of the launches on record, unless they
+    /// already go by a later one.
+    pub(super) fn show_launches_on_record(
+        &mut self,
+        read: LaunchesOnRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = &mut self.linear_auto.on_record;
+        if read.as_of < shown.as_of {
+            return;
+        }
+        let changed = read.launches != shown.launches;
+        *shown = read;
+        if changed {
+            cx.notify();
+        }
     }
 
     /// The tracker chosen for a repository; Linear when none was.
@@ -1195,7 +1319,12 @@ impl AppCore {
                 });
                 if over.unwrap_or(false) {
                     let paths = paths.clone();
-                    background.spawn(async move { forget_started_launch(&paths, &path) }).await;
+                    let left = background.spawn(async move {
+                        forget_started_launch(&paths, &path);
+                        LaunchesOnRecord::read(&paths)
+                    });
+                    let left = left.await;
+                    let _ = this.update(cx, |this, cx| this.show_launches_on_record(left, cx));
                 }
             }
             let _ = this.update(cx, |this, _| {
@@ -1352,6 +1481,7 @@ impl AppCore {
         let hook_binary = self.hook_binary.clone();
 
         cx.spawn(async move |this, cx| {
+            let records = paths.clone();
             // Read before the hosts' worktrees are: a record goes once its
             // worktree is among those, so it is in one or the other.
             let from = paths.clone();
@@ -1365,15 +1495,9 @@ impl AppCore {
                 .await;
             let Ok(ticket_hosts) = this.update(cx, |this, _| {
                 let hosts = this.ticket_hosts(&repo, manager.clone(), agent_kind);
-                // Without its repository, or with only an agent to start and
-                // pickup off, nothing finds out that a worktree is gone.
-                let is_seen_to = |started: Option<bool>, launch: &PendingLinearLaunch| {
-                    this.repos.iter().any(|repo| repo.path == launch.repo_path)
-                        && (started != Some(false)
-                            || this.auto_pickup_config(&launch.repo_path).is_some())
-                };
                 let counted = launches.iter().filter(|(started, launch)| {
-                    is_on_host(&launch.worktree_path) && is_seen_to(*started, launch)
+                    is_on_host(&launch.worktree_path)
+                        && this.is_seen_to(&launch.repo_path, *started)
                 });
                 hosts.count_launches(counted.map(|(_, launch)| {
                     (launch.worktree_path.clone(), launch.repo_path == repo.path)
@@ -1447,9 +1571,7 @@ impl AppCore {
                             (Path::new(&entry.worktree_path).exists(), None)
                         };
                         if !exists {
-                            update_pending_launches(&paths, |map| {
-                                map.remove(&entry.worktree_path);
-                            });
+                            drop_launch(&paths, &entry.worktree_path);
                             ticket_hosts.forget_launch(&entry.worktree_path);
                             continue;
                         }
@@ -1643,9 +1765,7 @@ impl AppCore {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
                             get_images(&mut entry);
-                            update_pending_launches(&paths, |map| {
-                                map.remove(&entry.worktree_path);
-                            });
+                            drop_launch(&paths, &entry.worktree_path);
                             let tab =
                                 default_worktree_tab(Some(entry.agent_kind.to_pane_tab_kind()));
                             recovered.push(RecoveredLaunch {
@@ -2166,30 +2286,9 @@ impl AppCore {
                             images_of: None,
                             images_warning: None,
                             made_from: created.made_from(),
-                            unstarted: is_on_host(&worktree_path)
-                                .then(|| mark_unstarted(&paths))
-                                .flatten(),
+                            unstarted: None,
                         };
-                        let settings = &prompt_settings[tracker];
-                        // One here was prepared as it was made.
-                        if let TicketWorktree::OnHost(made) = &mut created {
-                            pending.record_without_images(&paths, &detail, &images, settings);
-                            // The user is told if it could not be run. An agent
-                            // that can be started all the same does without.
-                            let run = || ticket_hosts.prepare(&made.path, false);
-                            let _ = pending.prepare(&paths, run);
-                            made.notes
-                                .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
-                        }
-                        pending.record_with_images(&paths, &detail, images, settings, |images| {
-                            Ok(save_images(&worktree_path, agent_kind, images))
-                        });
-                        let PendingLinearLaunch {
-                            prompt, prepare_warning, images_warning, ..
-                        } = pending;
-
-                        let (tab, first_prompt, launch_warning) = if let Some(session_host) = &host
-                        {
+                        let mut control = host.as_ref().map(|session_host| {
                             let caller = Caller {
                                 agent_id: None,
                                 worktree_path: Some(worktree_path.clone()),
@@ -2206,6 +2305,56 @@ impl AppCore {
                             control.mcp_binary = mcp_binary.clone();
                             control.mcp_hint = mcp_binary.is_some();
                             control.host_env = host_env(&worktree_path);
+                            control
+                        });
+                        let settings = &prompt_settings[tracker];
+                        pending.prompt_without_images(&detail, &images, settings);
+                        let unrecorded = pending.record_new(&paths).err().map(|error| {
+                            let folder = paths.root().display();
+                            format!("Tempest could not save the launch in {folder}: {error}")
+                        });
+                        // If Tempest ended now, nothing would start its agent.
+                        // So the ticket is given back, and no other is taken:
+                        // its launch could not be saved either.
+                        if let Some(why) = &unrecorded
+                            && created.discard(&paths, &manager, &ticket_hosts, control.as_ref())
+                        {
+                            let rb_errs = rollback_linear_claim(
+                                &client,
+                                &issue.summary.id,
+                                previous_state_id.as_deref(),
+                                claim_attachment_id.as_deref(),
+                            );
+                            let why = format!("Could not start agent: {why}");
+                            failed_issues
+                                .push((id_upper, append_rollback_errors(tracker, why, rb_errs)));
+                            break;
+                        }
+                        // One here was prepared as it was made. The user is told
+                        // if the script could not be run. An agent that can be
+                        // started all the same does without. One that is not on
+                        // record is prepared too, as it is not left to wait.
+                        if let TicketWorktree::OnHost(made) = &mut created {
+                            let run = || ticket_hosts.prepare(&made.path, false);
+                            let _ = pending.prepare(&paths, run);
+                            made.notes
+                                .extend(ticket_hosts.list_again(&made.path, &mut made.kept));
+                        }
+                        pending.save_images(&paths, &detail, images, settings, |images| {
+                            match &unrecorded {
+                                None => Ok(save_images(&worktree_path, agent_kind, images)),
+                                // Its worktree could not be taken back. The
+                                // agent is started at once, without them.
+                                Some(why) => Err(images.unsaved(why)),
+                            }
+                        });
+                        let PendingLinearLaunch {
+                            prompt, prepare_warning, images_warning, ..
+                        } = pending;
+
+                        let (tab, first_prompt, launch_warning) = if let Some(control) =
+                            &mut control
+                        {
                             match control.launch(LaunchAgentParams {
                                 agent: Some(agent_kind),
                                 prompt: Some(prompt.clone()),
@@ -2236,28 +2385,14 @@ impl AppCore {
                                     // Clean up the fresh worktree and roll back the
                                     // ticket's status so a transient herdr-core error
                                     // does not permanently occupy a pickup slot.
-                                    let cleaned = match &created {
-                                        TicketWorktree::Here(created) => {
-                                            let ok = manager
-                                                .lock()
-                                                .archive_worktree(&created.worktree.id, true)
-                                                .is_ok();
-                                            if ok {
-                                                tempest_core::placement::release_worktree(
-                                                    &paths,
-                                                    &created.worktree.path,
-                                                );
-                                            }
-                                            ok
-                                        }
-                                        TicketWorktree::OnHost(made) => {
-                                            ticket_hosts.discard(made, &control).is_ok()
-                                        }
-                                    };
+                                    let cleaned = created.discard(
+                                        &paths,
+                                        &manager,
+                                        &ticket_hosts,
+                                        Some(control),
+                                    );
                                     if cleaned {
-                                        update_pending_launches(&paths, |map| {
-                                            map.remove(&worktree_path);
-                                        });
+                                        drop_launch(&paths, &worktree_path);
                                         let rb_errs = rollback_linear_claim(
                                             &client,
                                             &issue.summary.id,
@@ -2345,8 +2480,14 @@ impl AppCore {
                     }
                 })
                 .await;
+            // Launches were put on record, or given up.
+            let on_record = cx
+                .background_executor()
+                .spawn(async move { LaunchesOnRecord::read(&records) })
+                .await;
 
             let _ = this.update(cx, |this, cx| {
+                this.show_launches_on_record(on_record, cx);
                 this.linear_auto.in_flight_repos.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_slots.remove(&outcome.repo_path);
                 this.linear_auto.in_flight_cancel.remove(&outcome.repo_path);
@@ -2721,7 +2862,9 @@ mod tests {
         };
         // Its host could not be asked. An agent started now is told, and one
         // that has to wait gets them after all.
-        launch.record_with_images(&paths, &issue, images(), &settings, |images| {
+        launch.prompt_without_images(&issue, &images(), &settings);
+        launch.record_new(&paths).unwrap();
+        launch.save_images(&paths, &issue, images(), &settings, |images| {
             Err(images.unsaved("the host is away"))
         });
         assert!(launch.prompt.contains("/files/1: the host is away"), "{}", launch.prompt);
@@ -2736,7 +2879,9 @@ mod tests {
         );
 
         // What the next run finds if this one ends while saving them.
-        launch.record_with_images(&paths, &issue, images(), &settings, |images| {
+        launch.prompt_without_images(&issue, &images(), &settings);
+        launch.record_new(&paths).unwrap();
+        launch.save_images(&paths, &issue, images(), &settings, |images| {
             let left = on_record();
             assert_eq!(left.images_of, Some(issue.to_linked()));
             let why = "- shot, shown as /files/1: Tempest ended before it was saved";
@@ -2757,9 +2902,113 @@ mod tests {
 
         // Without images there is nothing left to get.
         let none = super::DownloadedImages::default();
-        launch.record_with_images(&paths, &issue, none, &settings, |_| panic!("nothing to save"));
+        launch.prompt_without_images(&issue, &none, &settings);
+        launch.record_new(&paths).unwrap();
+        launch.save_images(&paths, &issue, none, &settings, |_| panic!("nothing to save"));
         assert_eq!((on_record().images_of, on_record().images_warning), (None, None));
         assert!(!on_record().prompt.contains("images"), "{}", on_record().prompt);
+
+        // One on a host has a mark as well, and without either it is not on
+        // record. Nothing is left of the other then.
+        let marks = paths.root().join(super::UNSTARTED_DIR);
+        let file = super::pending_launches_path(&paths);
+        launch.worktree_path = "ssh://box/w".into();
+        std::fs::write(&marks, "").unwrap();
+        launch.record_new(&paths).unwrap_err();
+        assert!(!super::load_pending_launches(&paths).contains_key(&launch.worktree_path));
+        std::fs::remove_file(&marks).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        block_launches(&paths);
+        launch.record_new(&paths).unwrap_err();
+        assert_eq!(launch.unstarted, None);
+        assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 0);
+        std::fs::remove_dir_all(&file).unwrap();
+        launch.record_new(&paths).unwrap();
+        assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 1);
+        assert_eq!(launch.is_started(&paths), Some(false));
+    }
+
+    /// Let no launch be put on record, as when the disk is full.
+    fn block_launches(paths: &super::Paths) {
+        std::fs::create_dir_all(super::pending_launches_path(paths).join("in the way")).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_is_given_back_when_its_launch_cannot_be_saved(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        fake.add_file("/files/a/b", PNG);
+        let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
+        add_issue(&fake, "TEM-1", &text, &[]);
+        add_issue(&fake, "TEM-2", "Fix it", &[]);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let made = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let manager = app.core.read(cx).manager.clone().unwrap();
+                let made = manager.lock().worktrees(&repo.id);
+                made.into_iter()
+                    .map(|wt| wt.path)
+                    .filter(|path| *path != repo.path)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let nothing: Vec<String> = Vec::new();
+
+        // 1. No worktree is left of it, and the next ticket is not even
+        //    claimed: its launch could not be saved either.
+        block_launches(&paths);
+        let (error, _) = poll_for_error(&view, &repo, 2, cx);
+        let error = error.expect("the user is told");
+        let why = format!(
+            "TEM-1: Could not start agent: Tempest could not save the launch in {}: ",
+            paths.root().display()
+        );
+        assert!(error.starts_with(&why) && !error.contains("TEM-2"), "{error}");
+        assert_eq!(made(cx), nothing);
+        for id in ["TEM-1", "TEM-2"] {
+            assert_eq!((state(&fake, id).as_str(), fake.attachment_claim_id(id)), ("Todo", None));
+        }
+        assert!(IssueLinkStore::load(&paths).all().is_empty());
+
+        // 2. One whose worktree cannot be taken back gets its agent at once,
+        //    without its images.
+        let archive = |script: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let settings = tempest_core::config::RepoSettings {
+                archive_script: script.to_owned(),
+                ..Default::default()
+            };
+            view.update(cx, |app, cx| {
+                let manager = app.core.read(cx).manager.clone().unwrap();
+                manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+            });
+        };
+        archive("exit 1", cx);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(
+            (state(&fake, "TEM-1"), state(&fake, "TEM-2")),
+            ("In Progress".into(), "Todo".into())
+        );
+        let [path] = &made(cx)[..] else { panic!("one worktree: {:?}", made(cx)) };
+        assert!(!Path::new(path).join(".tempest/issue-images").exists());
+        let missing = format!("Tempest could not save the launch in {}: ", paths.root().display());
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let prompts: Vec<_> =
+                core.first_prompts.iter().filter(|((at, _), _)| at == path).collect();
+            let [(_, prompt)] = prompts[..] else { panic!("one agent: {prompts:?}") };
+            assert!(prompt.contains("- this, shown as "), "{prompt}");
+            assert!(prompt.contains(&missing), "{prompt}");
+            let told = core.notice.as_deref().unwrap_or_default();
+            let image = "The agent did not get 1 image of Linear issue TEM-1: ";
+            assert!(told.contains(&format!("{image}{missing}")), "{told}");
+        });
+
+        // 3. Once launches can be saved again, so can the next ticket's.
+        archive("", cx);
+        std::fs::remove_dir_all(super::pending_launches_path(&paths)).unwrap();
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        assert_eq!(made(cx).len(), 2);
     }
 
     #[test]
@@ -2801,7 +3050,8 @@ mod tests {
             |_| Ok(PNG.to_vec()),
         );
         let issue = ticket("TEM-9", "me/task");
-        launch.record_without_images(&paths, &issue, &images, &settings);
+        launch.prompt_without_images(&issue, &images, &settings);
+        launch.record_new(&paths).unwrap();
 
         // The line was lost: it is still to be run.
         let lost = launch.prepare(&paths, || {
@@ -2848,10 +3098,11 @@ mod tests {
         let (first, second, here) = ("ssh://box/1", "ssh://box/2", "/w/3");
         super::update_pending_launches(&paths, |map| {
             for path in [first, second] {
-                map.insert(path.into(), launch(path, super::mark_unstarted(&paths)));
+                map.insert(path.into(), launch(path, super::mark_unstarted(&paths).ok()));
             }
             map.insert(here.into(), launch(here, None));
-        });
+        })
+        .unwrap();
         let assert_started = |expected: &[(&str, Option<bool>)]| {
             let launches = super::load_pending_launches(&paths);
             let started: Vec<_> = launches
@@ -2896,7 +3147,7 @@ mod tests {
         super::forget_started_launch(&paths, second);
         assert_started(&[(second, no)]);
         // Its mark goes with a record.
-        super::update_pending_launches(&paths, |map| map.clear());
+        super::update_pending_launches(&paths, |map| map.clear()).unwrap();
         assert_eq!((marks(), file.exists()), (0, false));
 
         // For a while the record itself said that an agent was started.
@@ -3764,7 +4015,8 @@ mod tests {
                             unstarted: None,
                         },
                     );
-                });
+                })
+                .unwrap();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -3922,7 +4174,8 @@ mod tests {
                         unstarted: None,
                     },
                 );
-            });
+            })
+            .unwrap();
             core.config.auto_pickup_disabled = Some(true);
             core.sync_auto_pickup_pauses(cx);
             core.poll_linear_auto(cx);
@@ -5111,6 +5364,85 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_ticket_on_a_host_is_given_back_when_its_launch_cannot_be_saved(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tb", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        fake.add_file("/files/a/b", PNG);
+        let text = format!("Like ![this]({}/a/b)", fake.endpoints.files);
+        add_issue(&fake, "TEM-1", &text, &["linux"]);
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.paths.clone()
+            })
+        });
+        let made = || -> Vec<std::path::PathBuf> {
+            let folder = std::fs::read_dir(Path::new(&home).join("tempest/worktrees/repos-app"));
+            folder.into_iter().flatten().map(|entry| entry.unwrap().path()).collect()
+        };
+        let agents = || {
+            let running = host.client.list(&Default::default()).unwrap();
+            running.iter().filter(|terminal| terminal.is_live()).count()
+        };
+        let marks = || std::fs::read_dir(paths.root().join(super::UNSTARTED_DIR)).unwrap().count();
+
+        let far = |name: &str| Path::new(&home).join(name);
+        let ran = far("ran");
+        let settings = tempest_core::config::RepoSettings {
+            prepare_script: format!("touch '{}'", ran.display()),
+            ..Default::default()
+        };
+        view.update(cx, |app, cx| {
+            let manager = app.core.read(cx).manager.clone().unwrap();
+            manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+        });
+
+        // 1. Its worktree there is gone again without having been prepared, and
+        //    no agent was started.
+        block_launches(&paths);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let missing = format!("Tempest could not save the launch in {}: ", paths.root().display());
+        let error = error.expect("the user is told");
+        assert!(error.starts_with(&format!("TEM-1: Could not start agent: {missing}")), "{error}");
+        assert_eq!(state(&fake, "TEM-1"), "Todo");
+        assert_eq!((made().len(), agents(), marks()), (0, 0, 0));
+        assert!(!ran.exists());
+        assert!(IssueLinkStore::load(&paths).all().is_empty());
+
+        // 2. Where it cannot be taken back, as git there locks it, it is
+        //    prepared and the agent started, without the images. This time only
+        //    its mark cannot be made.
+        let (file, folder) =
+            (super::pending_launches_path(&paths), paths.root().join(super::UNSTARTED_DIR));
+        std::fs::remove_dir_all(&file).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        let hook = far("tempest/repos/app/.git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ngit worktree lock .\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&hook, mode).unwrap();
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+        let [folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
+        let args = folder.join(".args");
+        eventually(cx, "the agent starts there", |_| args.exists());
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(args.contains("TEM-1") && args.contains(&missing), "{args}");
+        assert!(!folder.join(".tempest/issue-images").exists());
+        assert!(ran.exists(), "it was prepared");
+        assert_eq!(agents(), 1);
+        assert!(!file.exists(), "nothing is left to start");
+        let path = format!("ssh://box{}", folder.display());
+        eventually(cx, "it is in the sidebar for good", |_| {
+            paths.root().join("hosts.json").exists() && is_saved(&paths, &path)
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_ticket_for_linux_is_worked_on_and_finished_on_a_linux_host(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let Some((host, home)) = linux_host("tk", &scratch, &view, cx) else {
@@ -5767,26 +6099,38 @@ mod tests {
             })
         };
         let none: [&str; 0] = [];
+        // The number in the sidebar and in Settings.
+        let shown = |repo: &SourceRepo, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| app.core.read(cx).taken_ticket_places(repo))
+        };
+        let core = |change: &dyn Fn(&mut super::AppCore), cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
+        };
+        let load_links = |core: &mut super::AppCore| {
+            core.issue_links = IssueLinkStore::load(&paths).all().clone();
+        };
 
         // 1. Its agent was started, or that cannot be found out: it takes up the
         //    only place.
         let path = "ssh://box/home/me/task";
         for started in [true, false] {
             leave_launches(&paths, &[(path, "TEM-1", &repo, started)], &MadeFrom::default());
+            core(&load_links, cx);
             assert_eq!(poll(1, cx), none, "started: {started}");
+            assert_eq!(shown(&repo, cx), 1, "started: {started}");
         }
         // 2. Another repository's takes no place here, but its ticket is taken.
         let another = SourceRepo { id: "another".into(), path: "/another".into(), ..repo.clone() };
-        let core = |change: &dyn Fn(&mut super::AppCore), cx: &mut gpui_kit::VisualTestContext| {
-            view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
-        };
         core(&|core| core.repos.push(another.clone()), cx);
         leave_launches(&paths, &[(path, "TEM-1", &another, true)], &MadeFrom::default());
         assert_eq!(poll(1, cx), ["TEM-2"]);
+        assert_eq!((shown(&repo, cx), shown(&another, cx)), (1, 1));
         // 3. With one more place, one more ticket is taken, and not the same.
         leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
         assert_eq!(poll(2, cx), ["TEM-2"]);
+        assert_eq!(shown(&repo, cx), 2);
         assert_eq!(poll(3, cx), ["TEM-2", "TEM-3"]);
+        assert_eq!((shown(&repo, cx), shown(&another, cx)), (3, 0));
         // 4. One that waits for another repository's pickup to start its agent
         //    counts while that is on. Off, nothing sees to it.
         let pickup = |on: bool, cx: &mut gpui_kit::VisualTestContext| {
@@ -5800,15 +6144,61 @@ mod tests {
         leave_launches(&paths, &[(path, "TEM-1", &another, false)], &MadeFrom::default());
         pickup(true, cx);
         assert_eq!(poll(5, cx), ["TEM-2", "TEM-3"]);
+        assert_eq!((shown(&repo, cx), shown(&another, cx)), (2, 1));
         pickup(false, cx);
+        assert_eq!(shown(&another, cx), 0);
         assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
         // 5. Nor does anything see to one whose repository was removed.
         add_issue(&fake, "TEM-4", "Fix it", &[]);
         let path = "ssh://box/home/me/another";
         leave_launches(&paths, &[(path, "TEM-4", &another, true)], &MadeFrom::default());
+        core(&load_links, cx);
         assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        assert_eq!(shown(&another, cx), 1);
         core(&|core| core.repos.retain(|repo| repo.path != another.path), cx);
+        assert_eq!(shown(&another, cx), 0);
         assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3", "TEM-4"]);
+        assert_eq!(shown(&repo, cx), 4);
+    }
+
+    #[gpui_kit::test]
+    fn a_place_taken_by_a_launch_on_record_is_shown_from_the_start(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (_fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let show = |read: super::LaunchesOnRecord, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.show_launches_on_record(read, cx);
+                    core.taken_ticket_places(&repo)
+                })
+            })
+        };
+        let nothing_yet = super::LaunchesOnRecord::read(&paths);
+
+        // 1. What is loaded at startup has it, before any check for tickets.
+        let made_from = MadeFrom::default();
+        let there = ("ssh://box/home/me/task", "TEM-1", &repo, true);
+        leave_launches(&paths, &[there], &made_from);
+        let loaded = crate::app_view::load(paths.clone(), false);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.issue_links = loaded.issue_links);
+        });
+        assert_eq!(show(loaded.launches_on_record, cx), 1);
+        // 2. One here is in the list of worktrees for as long as it is there.
+        leave_launches(&paths, &[there, ("/gone", "TEM-2", &repo, false)], &made_from);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+            });
+        });
+        assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 1);
+        // 3. A reading that comes in late does not take the place of a newer.
+        assert_eq!(show(nothing_yet, cx), 1);
+        // 4. Once it is off the record, the place is free, whatever is left of
+        //    its link.
+        super::forget_started_launch(&paths, there.0);
+        assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 0);
     }
 
     #[gpui_kit::test]
@@ -5875,10 +6265,36 @@ mod tests {
         std::fs::create_dir_all(format!("{folder}-plain")).unwrap();
         let left = [(&*gone, "TEM-3", &repo, false), (&*plain, "TEM-4", &repo, false)];
         leave_launches(&paths, &left, &made.made_from);
+        // As they are read every few seconds.
+        let read_again = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                    core.taken_ticket_places(&repo)
+                })
+            })
+        };
+        assert_eq!(read_again(cx), 2);
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         let error = error.expect("one is given up");
         assert!(error.starts_with("TEM-4: Its agent was not started: "), "{error}");
         assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| app.core.read(cx).taken_ticket_places(&repo))
+        };
+        assert_eq!(shown(cx), 1, "only TEM-2 has a place");
+
+        // 3. Nor does one whose agent was started, once its worktree is gone.
+        eventually(cx, "TEM-2 is listed for good", |_| {
+            !super::pending_launches_path(&paths).exists()
+        });
+        leave_launches(&paths, &[(&gone, "TEM-3", &repo, true)], &made.made_from);
+        assert_eq!(read_again(cx), 2);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.list_started_launches(cx));
+        });
+        eventually(cx, "its place is free", |cx| shown(cx) == 1);
     }
 
     #[gpui_kit::test]
@@ -6859,6 +7275,88 @@ mod tests {
         assert_eq!(unsure, Err(expected));
         std::fs::remove_file(&saved).unwrap();
         assert_eq!(find(), Ok(moved));
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_found_again_in_a_second_clone_through_a_link_keeps_that_clone(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("ty", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        let url = "git@example.test:team/app.git";
+        let remote = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        let clone_at = |path: &str| {
+            git(&scratch.repo, &["clone", "-q", &remote, path]);
+            git(Path::new(path), &["remote", "set-url", "origin", url]);
+        };
+        // Two clones of the repository there; the second is kept by a path
+        // through a link.
+        let first = format!("{home}/srv/first");
+        let (second, moved) = (format!("{home}/srv/second"), format!("{home}/data/second"));
+        clone_at(&first);
+        clone_at(&moved);
+        std::os::unix::fs::symlink(&moved, &second).unwrap();
+        let known = |path: &str, linked: bool| -> tempest_core::hosts::HostRepo {
+            let local_repo = linked.then_some(repo.path.as_str());
+            serde_json::from_value(json!({
+                "machine": "box", "path": path, "name": "app",
+                "localRepo": local_repo, "origin": url,
+            }))
+            .unwrap()
+        };
+        let hosts_with = |clones: &[(&str, bool)], cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    for (path, _) in [(first.as_str(), false), (second.as_str(), false)] {
+                        core.host_folders.remove_repo("box", path);
+                    }
+                    for (path, linked) in clones {
+                        core.host_folders.add_repo(known(path, *linked));
+                    }
+                    core.host_folders.set_takes_work("box", true);
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                })
+            })
+        };
+        // The ticket's worktree is made in the second clone.
+        let hosts = hosts_with(&[(&second, true)], cx);
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(made.kept.repo.path, second);
+
+        // After a restart the first clone is the one asked about first, but
+        // the worktree is still found to be of the second, by its saved path,
+        // not of a third repository by the path git reports.
+        let find = |hosts: &super::TicketHosts| match hosts.find(&made.path, &made.made_from) {
+            Ok(super::Found::Kept(kept)) => Ok(kept.repo.path),
+            Ok(super::Found::Gone) => panic!("it is there"),
+            Ok(super::Found::NotOurs(why)) => panic!("{why}"),
+            Err(why) => Err(why),
+        };
+        let hosts = hosts_with(&[(&first, true), (&second, true)], cx);
+        assert_eq!(find(&hosts), Ok(second.clone()));
+
+        // A clone the host cannot say anything about does not keep it from
+        // the one that is it. Without that one, it is asked about again later.
+        let locked = format!("{home}/locked");
+        let unreadable = format!("{locked}/app");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let hosts = hosts_with(&[(&first, true), (&unreadable, true), (&second, true)], cx);
+        mode(0o000);
+        let past_it = find(&hosts);
+        let hosts = hosts_with(&[(&first, true), (&unreadable, true)], cx);
+        let without = find(&hosts);
+        mode(0o700);
+        assert_eq!(past_it, Ok(second));
+        assert_eq!(without, Err(format!("box could not say whether {unreadable} is there")));
     }
 
     #[gpui_kit::test]

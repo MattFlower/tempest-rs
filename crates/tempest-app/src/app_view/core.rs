@@ -423,6 +423,16 @@ pub(super) enum NoticeActionKind {
     PrAutoFix { url: String, worktree_path: Option<String>, agent_id: Option<String> },
 }
 
+/// What a worktree gets back when it is kept although archiving it had begun.
+#[derive(Default)]
+pub(super) struct SetAside {
+    pub(super) moved: Option<tempest_core::move_to_host::MovedWorktreeRecord>,
+    pub(super) pr_monitor: Option<super::pr_monitor::PausedMonitor>,
+    /// The tabs of its detached windows, by window. The others are in the
+    /// saved session.
+    pub(super) detached: Vec<(String, tempest_core::pane::PaneNodeState)>,
+}
+
 pub(crate) struct AppCore {
     pub(super) manager: Option<Arc<Mutex<WorktreeManager>>>,
     pub(super) session: Option<SessionStateStore>,
@@ -468,7 +478,10 @@ pub(crate) struct AppCore {
     /// which is all that its next request can confirm.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
     /// Worktrees being archived, and what each gets back if it is kept.
-    pub(super) set_aside: HashMap<String, super::dialogs::SetAside>,
+    pub(super) set_aside: HashMap<String, SetAside>,
+    /// The worktrees whose agent browser has lost its sign-ins for good.
+    #[cfg(test)]
+    pub(super) logins_deleted: Vec<String>,
     /// Primary pane tree per worktree path.
     pub(super) trees: HashMap<String, PaneNode>,
     /// Terminals by `(worktree_path, terminal_id)`.
@@ -1061,6 +1074,8 @@ impl AppCore {
             archives_asked: HashMap::new(),
             archives_told: HashMap::new(),
             set_aside: HashMap::new(),
+            #[cfg(test)]
+            logins_deleted: Vec::new(),
             trees: HashMap::new(),
             terminals: HashMap::new(),
             save_scheduled: false,

@@ -24,11 +24,9 @@ use tempest_core::repo_sources::{self, CloneRequest, GithubRepo};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::{AgentKind, ScriptOutputBehavior, VcsType};
+use tempest_core::types::{AgentKind, ScriptOutputBehavior, UNCOMMITTED_CHANGES, VcsType};
 use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
-use tempest_core::worktree::{
-    NotArchived, SourceRepo, UNCOMMITTED_CHANGES, UnsavedWork, Worktree, holds,
-};
+use tempest_core::worktree::{NotArchived, SourceRepo, UnsavedWork, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
@@ -209,15 +207,6 @@ fn script_hint(why: &str, script_ran: bool) -> &'static str {
         true => " Its archive script may be the reason.",
         false => "",
     }
-}
-
-/// What a worktree gets back when it is kept although archiving it had begun.
-#[derive(Default)]
-pub(super) struct SetAside {
-    moved: Option<tempest_core::move_to_host::MovedWorktreeRecord>,
-    /// The tabs of its detached windows, by window. The others are in the
-    /// saved session.
-    detached: Vec<(String, tempest_core::pane::PaneNodeState)>,
 }
 
 struct ArchiveOutcome {
@@ -7085,6 +7074,8 @@ impl AppCore {
                                 cx,
                             )
                         } else {
+                            // The rest went before its script ran (`release_worktree`).
+                            this.delete_agent_logins(&worktree.path);
                             (std::collections::HashSet::new(), false)
                         };
                         this.unbind_pr_watches_for_worktree(&worktree.path, cx);
@@ -7333,8 +7324,9 @@ impl AppCore {
 
     /// Drop everything held for a worktree that is about to be removed. What
     /// it would miss if it is kept after all is held on to.
-    fn set_worktree_aside(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn set_worktree_aside(&mut self, path: &str, cx: &mut Context<Self>) {
         let moved = self.moved_worktrees.get(path).cloned();
+        let pr_monitor = self.pr_monitor.store.paused_monitor(path);
         let detached: Vec<_> = self
             .windows
             .iter()
@@ -7343,22 +7335,26 @@ impl AppCore {
                 Some((window.id.clone(), window.detached_tree.as_ref()?.to_state()))
             })
             .collect();
-        self.forget_worktree(path, cx);
+        self.release_worktree(path, cx);
         // Archived again after it was stopped, it has nothing left to drop.
         let aside = self.set_aside.entry(path.to_owned()).or_default();
         aside.moved = moved.or(aside.moved.take());
+        aside.pr_monitor = pr_monitor.or(aside.pr_monitor.take());
         aside.detached.extend(detached);
     }
 
     /// A worktree that was being archived is kept: the windows that show it
     /// get its tabs back, started afresh as after a restart of the app.
-    fn put_worktree_back(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn put_worktree_back(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(aside) = self.set_aside.remove(path) else {
             return;
         };
         if let Some(record) = aside.moved {
             self.moved_worktrees.set(record);
             self.save_moved_worktrees(cx);
+        }
+        if let Some(paused) = aside.pr_monitor {
+            self.resume_pr_monitor(paused, cx);
         }
         for (window_id, tabs) in aside.detached {
             let is_empty = |window: &&mut super::core::WindowRecord| {
@@ -7378,8 +7374,11 @@ impl AppCore {
         if self.primary_window_for(path).is_some() {
             self.ensure_worktree_tree(path, cx);
         }
-        // Reads its ticket and its pull requests again.
+        // What is not kept is read again: its ticket, its branch, and its pull
+        // requests with the agents they belong to.
         self.refresh_worktrees(cx);
+        self.refresh_sidebar_info(cx);
+        self.nudge_branch_pr_discovery();
         cx.notify();
     }
 
@@ -7493,13 +7492,29 @@ impl AppCore {
             }
         });
         // Views for this worktree have been dropped above, so identifier removal is safe.
-        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+        self.delete_agent_logins(path);
         self.drop_closed_terminals(cx);
         (preserved_detached, preserved_any)
     }
 
     /// Drop everything held for a worktree, ending its terminals.
     pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.release_worktree(path, cx);
+        // Views for this worktree have been dropped above, so identifier removal is safe.
+        self.delete_agent_logins(path);
+    }
+
+    /// Delete the website data of a worktree's agent browser. Only once nothing
+    /// shows a page of it, and the worktree is gone: it cannot be given back.
+    fn delete_agent_logins(&mut self, path: &str) {
+        #[cfg(test)]
+        self.logins_deleted.push(path.to_owned());
+        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+    }
+
+    /// [`Self::forget_worktree`] for one that may yet be kept: what it could
+    /// not get back, the sign-ins of its agents' browser, is left alone.
+    fn release_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         self.replace_undos.remove(path);
         if let Some(tree) = self.trees.remove(path) {
             for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
@@ -7546,8 +7561,6 @@ impl AppCore {
                 });
             }
         });
-        // Views for this worktree have been dropped above, so identifier removal is safe.
-        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
         self.drop_closed_terminals(cx);
     }
 }
@@ -9615,6 +9628,7 @@ mod tests {
         assert_eq!(detached_tabs(cx), Some(1));
         core.read_with(cx, |core, _| {
             assert!(core.moved_worktrees.get(&path).is_some() && core.set_aside.is_empty());
+            assert!(core.logins_deleted.is_empty(), "its browser is still signed in");
         });
 
         // Archived after all, now that the file is known of.
@@ -9626,6 +9640,7 @@ mod tests {
         assert!(!Path::new(&path).exists());
         core.read_with(cx, |core, _| {
             assert!(core.moved_worktrees.get(&path).is_none() && core.set_aside.is_empty());
+            assert_eq!(core.logins_deleted, [path.as_str()]);
         });
     }
 

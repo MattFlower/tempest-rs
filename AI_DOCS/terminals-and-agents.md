@@ -230,13 +230,17 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   folder during the last look. A worktree that is then kept gets them back from the
   saved session (`set_worktree_aside`, `put_worktree_back`), in the windows that show
   it, as after a restart of the app. While a dialog asks, they wait for the answer.
+  What could not be made again is not dropped until the worktree is gone
+  (`release_worktree` against `forget_worktree`): the sign-ins of its agents' browser.
+  Its pull request monitor is resumed with the drafts that were not sent.
 - With a dialog open, the changes are looked for once more before the tabs are ended:
   the user may have had it open for long.
 - **"Uncommitted" is not the test for a pull request that is done.** In Jujutsu its
   changes can be the working-copy commit itself. Automatic archiving passes
   `UnsavedWork::KeepIf` with `watch::archive_blocker`, which also finds commits that
   are not in the pull request. Files that no commit has, such as ones too large for
-  Jujutsu to take in, are looked for besides.
+  Jujutsu to take in, are looked for besides, but first: each look takes the files as
+  they are into the working-copy commit, so the last one has to be the one checked.
 - Git removes no worktree with submodules in it unless forced. `GitProvider` forces
   it only after that has failed and a second look has found nothing changed.
 - `git status` is asked with `UNCOMMITTED_STATUS`, which overrides settings that hide

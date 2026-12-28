@@ -9,10 +9,10 @@ use super::diff_filter::{
 };
 use super::{
     BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
-    UNCOMMITTED_STATUS, VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp,
-    path_modified_ms, symlink_modified_ms,
+    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms,
+    symlink_modified_ms,
 };
-use crate::types::VcsType;
+use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
 pub struct GitProvider {
     repo_path: PathBuf,

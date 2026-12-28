@@ -26,7 +26,7 @@ use crate::config::{
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
 use crate::redact::{without_secrets_in_output, without_sign_ins};
-use crate::types::VcsType;
+use crate::types::{UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
     detect_vcs_type, path_created_ms,
@@ -588,15 +588,14 @@ pub struct ArchivedWorktree {
     pub removed_issue_link: Option<crate::issue::LinkedIssue>,
 }
 
-/// Why a worktree with changes that are not committed is not archived.
-pub const UNCOMMITTED_CHANGES: &str = "it has uncommitted changes";
-
 /// What archiving does about work in the worktree that would be lost.
+#[derive(Default)]
 pub enum UnsavedWork {
     /// It was agreed to lose it.
     Discard,
     /// Nobody agreed to lose it: uncommitted changes stop the archive, also
     /// ones that turn up while the archive script runs.
+    #[default]
     Keep,
     /// As `Keep`, but what would be lost is for this to say: in Jujutsu the
     /// uncommitted changes can be the pull request that is done
@@ -1692,16 +1691,18 @@ impl WorktreeManager {
             UnsavedWork::KeepIf(would_lose) => {
                 let path = Path::new(&worktree.path);
                 let kept = |why| Err(NotArchived::WouldLoseWork { why, script_ran });
-                if !is_gone(path)
-                    && let Some(why) = would_lose(path)
-                {
-                    return kept(why);
-                }
-                // What Jujutsu calls changed here is in the pull request,
+                // What Jujutsu calls changed can be the pull request itself,
                 // except for what it has not taken into any commit.
                 let is_jj = entry.provider.vcs_type() == VcsType::Jj;
                 if is_jj && !is_gone(path) && entry.provider.has_changes_in_no_commit(path)? {
                     return kept(UNCOMMITTED_CHANGES);
+                }
+                // Last, as every look at a Jujutsu worktree takes the files as
+                // they are into its commit: this is the one that is checked.
+                if !is_gone(path)
+                    && let Some(why) = would_lose(path)
+                {
+                    return kept(why);
                 }
                 is_jj
             }

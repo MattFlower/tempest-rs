@@ -27,12 +27,6 @@ use crate::types::VcsType;
 /// uncommitted changes, so the UI can re-prompt with explicit confirmation.
 pub const DIRTY_WORKTREE_ERROR: &str = "Worktree has uncommitted changes";
 
-/// Asks Git for everything in a worktree that is not committed, also what the
-/// user's settings leave out of `git status`: untracked files, and changes in
-/// submodules.
-pub(crate) const UNCOMMITTED_STATUS: [&str; 4] =
-    ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
-
 /// A failed VCS or worktree operation, with a message fit to show the user.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{0}")]

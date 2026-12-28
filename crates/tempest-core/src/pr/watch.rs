@@ -19,7 +19,7 @@ use super::checks;
 use super::review::{self, Check, CheckState, Detail, DetailState, MergeMethod, Mergeable};
 use crate::config::{Paths, PrDefaultsConfig, read_json, to_pretty_json, write_atomic};
 use crate::time::parse_iso8601;
-use crate::types::VcsType;
+use crate::types::{UNCOMMITTED_CHANGES, UNCOMMITTED_STATUS, VcsType};
 
 /// How long a head must go without any checks before it is taken to have
 /// none, and merged.
@@ -935,14 +935,14 @@ pub fn archive_blocker(
     head_oid: &str,
 ) -> Option<&'static str> {
     const UNSURE: &str = "it could not be told whether it has unsaved work";
-    const DIRTY: &str = crate::worktree::UNCOMMITTED_CHANGES;
+    const DIRTY: &str = UNCOMMITTED_CHANGES;
     const AHEAD: &str = "it has commits that are not in the pull request";
     if !review::is_commit_oid(head_oid) {
         return Some(UNSURE);
     }
     match vcs {
         VcsType::Git => {
-            let Ok(status) = tools.git.output(&crate::vcs::UNCOMMITTED_STATUS, worktree) else {
+            let Ok(status) = tools.git.output(&UNCOMMITTED_STATUS, worktree) else {
                 return Some(UNSURE);
             };
             if status.code != 0 {

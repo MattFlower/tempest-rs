@@ -739,12 +739,7 @@ mod tests {
         // The one from Linear is done there. That frees ptrack's own TEM-9.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.archive_worktree_now(
-                    from_linear,
-                    None,
-                    tempest_core::worktree::UnsavedWork::Keep,
-                    cx,
-                )
+                core.archive_worktree_now(from_linear, None, Default::default(), cx)
             });
         });
         eventually(cx, "ptrack's TEM-9 picked up", |cx| {
@@ -775,12 +770,7 @@ mod tests {
 
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.archive_worktree_now(
-                    from_ptrack,
-                    None,
-                    tempest_core::worktree::UnsavedWork::Keep,
-                    cx,
-                )
+                core.archive_worktree_now(from_ptrack, None, Default::default(), cx)
             });
         });
         eventually(cx, "ptrack's TEM-9 is done", |_| {

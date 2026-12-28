@@ -1879,6 +1879,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut problems = Vec::new();
                 for (loser, removed, listed) in results {
+                    let deleted = removed.is_ok().then(|| loser.path.clone());
                     match removed {
                         Ok(None) => {}
                         Ok(Some(branch_error)) => problems.push(format!(
@@ -1895,6 +1896,7 @@ impl AppView {
                             &loser.machine,
                             &loser.repo,
                             &listed,
+                            deleted.as_slice(),
                             window,
                             cx,
                         );

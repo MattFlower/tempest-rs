@@ -83,11 +83,24 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   answer, and `sync_worktrees` forgets one that is not listed only if it
   has not been seen since the listing was asked for. A path alone does not
   tell: a worktree can be deleted and another made in its place meanwhile.
-  What is kept wrongly leaves with the next listing. Code that cannot close
-  what is open in a worktree (`keep_on_host`, Move Worktree to Host) uses
-  `add_listed`, which forgets nothing. So does the New Worktree dialog when
-  `start_worktree` has a `list_error`, as it then lists the new worktree alone
-  (see "Making one").
+  What is kept wrongly leaves with the next listing.
+- **One listing never closes a worktree.** Another may have been made in its
+  place that no answer has listed yet: by hand, by the `tempest` command line
+  (perhaps with an agent in it already), or by New Worktree, whose prepare
+  script can run for minutes before `start_worktree` lists anything. So
+  `sync_worktrees` returns what is missing as `in_doubt`, and
+  `apply_listed_worktrees` asks git again (`ask_for_worktrees_again`) and passes
+  those as `said_gone`; what is still not listed is closed. If the host does not
+  answer, nothing is closed, and the next sync begins again. A worktree that
+  Tempest has just had git delete is `said_gone` with the first listing. Tabs
+  left open in a deleted worktree are therefore kept for one made at its path
+  only if it is there by the second answer: what counts is the path, as
+  everywhere else, not which worktree the tabs were opened in. One made in the
+  moment between that answer and its use still loses them.
+- **Where nothing can be closed.** Code that cannot close what is open in a
+  worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
+  forgets nothing. So does the New Worktree dialog when `start_worktree` has a
+  `list_error`, as it then lists the new worktree alone (see "Making one").
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because

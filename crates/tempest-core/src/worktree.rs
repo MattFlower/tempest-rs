@@ -601,8 +601,11 @@ pub enum UnsavedWork {
     /// As `Keep`, but what would be lost is for this to say: in Jujutsu the
     /// uncommitted changes can be the pull request that is done
     /// ([`crate::pr::watch::archive_blocker`]).
-    KeepIf(Box<dyn Fn(&Path) -> Option<&'static str> + Send>),
+    KeepIf(WouldLose),
 }
+
+/// Why removing the worktree at a path would lose work, if it would.
+pub type WouldLose = Box<dyn Fn(&Path) -> Option<&'static str> + Send>;
 
 /// Why a worktree was not archived. It is still there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1688,17 +1691,19 @@ impl WorktreeManager {
             UnsavedWork::Keep => false,
             UnsavedWork::KeepIf(would_lose) => {
                 let path = Path::new(&worktree.path);
-                if !is_gone(path) {
-                    if let Some(why) = would_lose(path) {
-                        return Err(NotArchived::WouldLoseWork { why, script_ran });
-                    }
-                    if entry.provider.has_changes_in_no_commit(path)? {
-                        let why = UNCOMMITTED_CHANGES;
-                        return Err(NotArchived::WouldLoseWork { why, script_ran });
-                    }
+                let kept = |why| Err(NotArchived::WouldLoseWork { why, script_ran });
+                if !is_gone(path)
+                    && let Some(why) = would_lose(path)
+                {
+                    return kept(why);
                 }
-                // What Jujutsu calls changed here is in the pull request.
-                entry.provider.vcs_type() == VcsType::Jj
+                // What Jujutsu calls changed here is in the pull request,
+                // except for what it has not taken into any commit.
+                let is_jj = entry.provider.vcs_type() == VcsType::Jj;
+                if is_jj && !is_gone(path) && entry.provider.has_changes_in_no_commit(path)? {
+                    return kept(UNCOMMITTED_CHANGES);
+                }
+                is_jj
             }
         };
         self.commit_archive_worktree_with_policy(worktree_id, policy, allow_dirty, None)

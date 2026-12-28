@@ -128,11 +128,15 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a
   repository stays known by the path it was kept under, and so does its main
-  checkout in the sidebar: `list_worktrees` says where the path it was asked
-  about leads when git lists it otherwise (`HostListing::linked`), and
-  `sync_worktrees` keeps that entry by the kept path. A main checkout kept by
-  git's path, by an older Tempest, stays; ask `HostFolders::is_main_checkout`,
-  not the folder's own, which only compares paths.
+  checkout in the sidebar: when git does not list the path it was asked about,
+  `list_worktrees` says which one is the main checkout (`HostListing::moved`,
+  the first git lists), and `sync_worktrees` keeps that entry by the kept path.
+  So too when the host could not say where that path leads, or there would be
+  two folders for one checkout; not when it is known to lead to another
+  worktree (`MovedMain::leads_elsewhere`). A main checkout kept by git's path,
+  by an older Tempest, stays; ask `HostFolders::is_main_checkout`, not the
+  folder's own, which only compares paths. Going from a path git gave to a
+  folder in the sidebar, use `HostFolders::kept_path_of`.
 - **Linking to a repository here.** A host repository whose remote is a
   local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
   of the scp, `ssh://` and `https://` forms each side has, read from
@@ -191,8 +195,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     a token (the last one too) of each `scheme://` address it finds; over ssh
     and in `file:` addresses all after the sign-in is kept, as there the path
     is a path. An error from herdr-core itself
-    does not go through `reason()`, so `probe_repo` passes its own through
-    `without_secrets` too.
+    does not go through `reason()`, so `HcRunner` and `probe_repo` pass theirs
+    through `without_secrets` too. Do not call `without_sign_ins` on text
+    first: it hides all up to the last `@`, and with it the `?` that says that
+    what follows is a query and not a host.
   - A server can name a token in other ways, such as `token 'a1b2…' was
     revoked`. Where the address is known, `without_tokens_of` hides those lines
     as well. After a failed fetch or clone, `failed_with` asks the host's Git

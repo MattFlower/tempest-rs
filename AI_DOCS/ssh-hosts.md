@@ -430,8 +430,12 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   terminal, `file.read` and `file.write` there (`NOT_ON_WINDOWS`), whether or not
   it would work. Some of their scripts delete and overwrite, and rely on links,
   inodes and Python as POSIX has them; none has been tried on Windows. Use it for
-  anything new that has not been, too. Scripts in the Run menu and terminal
-  editors fail to start, and ssh-agent is not forwarded.
+  anything new that has not been, too. The general `HcClient::call` and
+  `call_within` refuse the same on it, given `machine.exec`, `terminal.run`,
+  `file.read` or `file.write` with `on` (`POSIX_ONLY_METHODS`); the typed methods,
+  having checked, and asking a host what it runs go by the unchecked `send_call`.
+  Scripts in the Run menu and terminal editors fail to start, and ssh-agent is
+  not forwarded.
 - **Asking first**: a `git`, a `python3` or a `file.read` can succeed on Windows,
   so such a connection cannot wait for something to fail. It asks a host what it
   runs before the first of them, and remembers the answer for all copies of the

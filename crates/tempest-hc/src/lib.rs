@@ -888,6 +888,10 @@ fn is_not_started<T>(result: &Result<T, HcError>) -> bool {
     matches!(result, Err(error) if error.kind() == Some("spawn_failed"))
 }
 
+/// The methods a [`HcClient::posix_only`] connection refuses on a machine that
+/// runs Windows, when they name one (`on`).
+const POSIX_ONLY_METHODS: [&str; 4] = ["machine.exec", "terminal.run", "file.read", "file.write"];
+
 /// A connection to a core. Cheap to clone.
 #[derive(Clone)]
 pub struct HcClient {
@@ -1026,9 +1030,10 @@ impl HcClient {
         }
     }
 
-    /// Call any API method and wait for its result.
+    /// Call any API method and wait for its result. On a [`Self::posix_only`]
+    /// connection, what it refuses is refused here too.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, HcError> {
-        self.start_call(method, params, Pending::Call, CALL_TIMEOUT)
+        self.call_within(method, params, CALL_TIMEOUT)
     }
 
     /// Call a method that is slow by design, such as `terminal.wait` or a
@@ -1039,6 +1044,15 @@ impl HcClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HcError> {
+        if POSIX_ONLY_METHODS.contains(&method) {
+            self.refuse_windows(params.get("on").and_then(Value::as_str))?;
+        }
+        self.send_call(method, params, timeout)
+    }
+
+    /// [`Self::call_within`] without the check for [`Self::posix_only`], for
+    /// what has checked already, or is how a machine is asked what it runs.
+    fn send_call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, HcError> {
         self.start_call(method, params, Pending::Call, timeout)
     }
 
@@ -1082,7 +1096,7 @@ impl HcClient {
         if let Some(machine) = params.on {
             request["on"] = Value::from(machine);
         }
-        Self::terminal(self.call("terminal.run", request)?)
+        Self::terminal(self.send_call("terminal.run", request, CALL_TIMEOUT)?)
     }
 
     /// Live terminals carrying all of `labels`.
@@ -1490,8 +1504,10 @@ impl HcClient {
     /// of it changes files, and relies on how they are named there): on a
     /// machine that runs Windows, running a program and reading or writing a
     /// file are refused as [`windows::NOT_ON_WINDOWS`], whether or not they
-    /// would work there. A machine is asked what it runs before the first of
-    /// them, once for all copies of the connection.
+    /// would work there. That holds for [`Self::call`] and [`Self::call_within`]
+    /// too, given `machine.exec`, `terminal.run`, `file.read` or `file.write`.
+    /// A machine is asked what it runs before the first of them, once for all
+    /// copies of the connection.
     pub fn posix_only(&self) -> HcClient {
         HcClient { posix_only: true, ..self.clone() }
     }
@@ -1622,7 +1638,8 @@ impl HcClient {
 
     fn finish_exec(&self, request: Value, timeout: Duration) -> Result<ExecOutput, HcError> {
         use base64::Engine;
-        let result = self.call_within("machine.exec", request, timeout + CALL_TIMEOUT)?;
+        // Unchecked: this is also how a machine is asked what it runs.
+        let result = self.send_call("machine.exec", request, timeout + CALL_TIMEOUT)?;
         let decode = |field: &str| {
             base64::engine::general_purpose::STANDARD
                 .decode(result[field].as_str().unwrap_or_default())
@@ -1671,7 +1688,7 @@ impl HcClient {
         if let Some(limit) = limit {
             request["limit"] = Value::from(limit);
         }
-        let result = self.call("file.read", request)?;
+        let result = self.send_call("file.read", request, CALL_TIMEOUT)?;
         Ok(FileReadOutput {
             text: result["text"].as_str().unwrap_or_default().to_owned(),
             first: result["first"].as_u64().unwrap_or(0) as usize,
@@ -1701,7 +1718,7 @@ impl HcClient {
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
         }
-        let result = self.call("file.write", request)?;
+        let result = self.send_call("file.write", request, CALL_TIMEOUT)?;
         Ok(result["bytes"].as_u64().unwrap_or(0) as usize)
     }
 
@@ -1947,7 +1964,7 @@ mod tests {
     }
 
     /// All that can be done on a machine, and what of it reaches the machine.
-    const ATTEMPTS: [(&str, Attempt); 8] = [
+    const ATTEMPTS: [(&str, Attempt); 12] = [
         ("/bin/sh", |client| client.exec(Some("box"), ":", None, Duration::from_secs(5)).map(drop)),
         ("git", |client| attempt(client, "git")),
         ("env", |client| attempt(client, "env")),
@@ -1956,7 +1973,23 @@ mod tests {
         ("file.write", |client| client.file_write(Some("box"), "C:/a", None, b"").map(drop)),
         ("python3", |client| client.run(python_there()).map(drop)),
         ("python3", |client| client.run_ephemeral(python_there()).map(drop)),
+        // The same, asked for by name.
+        ("python3", |client| client.call("machine.exec", python_on_box()).map(drop)),
+        ("python3", |client| {
+            client.call_within("terminal.run", python_on_box(), Duration::from_secs(5)).map(drop)
+        }),
+        ("file.read", |client| {
+            client.call("file.read", json!({ "on": "box", "path": "C:/a" })).map(drop)
+        }),
+        ("file.write", |client| {
+            let params = json!({ "on": "box", "path": "C:/a", "data": "" });
+            client.call_within("file.write", params, Duration::from_secs(5)).map(drop)
+        }),
     ];
+
+    fn python_on_box() -> Value {
+        json!({ "on": "box", "argv": ["python3"], "timeout": 5.0 })
+    }
 
     fn python_there() -> RunParams {
         RunParams {

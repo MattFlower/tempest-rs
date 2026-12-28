@@ -125,8 +125,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   with the old branch. So `list_worktrees` asks whose working copy is at each
   path (`leave_out_others`) and leaves out those of other repositories and
   clones, for everything that uses a listing. A locked one whose folder is just
-  gone stays listed, as its disk may only not be connected. If the host does not
-  answer that, the listing fails.
+  gone stays listed, as its disk may only not be connected. So does
+  one the host does not tell about in time, as on a network disk that hangs.
 - **A listing does not take over a worktree that is kept for another
   repository**: `sync_worktrees` returns it as `contested`, and the host is asked
   whose it is, as for one in doubt. Only then does it change hands and lose its
@@ -210,7 +210,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   by git's path. One that leads to another repository's worktree is contested, as
   one at the same path is, and goes to it once the host was asked
   (`take_over_worktrees`). When git's path is kept, the folder that leads there becomes a plain one, whose tabs
-  stay and which is not offered for deletion. To find a kept path in a listing
+  stay and which is not offered for deletion. `remove_worktree` takes git's path only: ask
+  `worktree_at` before the user is asked, as the link can lead to another worktree
+  afterwards. To find a kept path in a listing
   use `listed_at`.
   Going from a path git gave to a folder in the sidebar, use
   `HostFolders::kept_path_of`. Add a Folder by git's path goes to

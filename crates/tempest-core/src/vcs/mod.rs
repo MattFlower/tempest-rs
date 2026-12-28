@@ -27,6 +27,20 @@ use crate::types::VcsType;
 /// uncommitted changes, so the UI can re-prompt with explicit confirmation.
 pub const DIRTY_WORKTREE_ERROR: &str = "Worktree has uncommitted changes";
 
+/// Why a branch was not deleted: it is not where it was when what is on it was
+/// looked at.
+pub const BRANCH_MOVED_ERROR: &str =
+    "it has changed since Tempest looked at it, and may have new commits";
+
+/// A branch (Git) or local bookmark (Jujutsu), and where it was when somebody
+/// looked at what is on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchAt {
+    pub name: String,
+    /// As [`VcsProvider::branch_target`] tells it.
+    pub at: String,
+}
+
 /// A failed VCS or worktree operation, with a message fit to show the user.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{0}")]
@@ -288,9 +302,15 @@ pub trait VcsProvider: Send + Sync {
     /// the main worktree).
     fn deletable_branch(&self, worktree_path: &Path) -> Option<String>;
 
+    /// What a local branch or bookmark points at, or `None` if there is none of
+    /// that name. For Git, its commit. For Jujutsu, its change: the commit
+    /// is made anew whenever a file in the worktree changes.
+    fn branch_target(&self, branch: &str) -> Result<Option<String>, VcsError>;
+
     /// Delete a local branch (Git) or forget a local bookmark (Jujutsu) after
-    /// its worktree has been removed.
-    fn delete_branch(&self, branch: &str) -> Result<(), VcsError>;
+    /// its worktree has been removed, but only if it is still where it was
+    /// seen: otherwise it is kept, with [`BRANCH_MOVED_ERROR`].
+    fn delete_branch(&self, branch: &BranchAt) -> Result<(), VcsError>;
 
     /// When the worktree's latest commit was made, in seconds since the
     /// epoch (committer time). For Jujutsu, the newest non-empty change

@@ -8,9 +8,9 @@ use super::diff_filter::{
     parse_numstat_z_bytes, should_include_bytes_in_diff_stats,
 };
 use super::{
-    BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
-    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms,
-    symlink_modified_ms,
+    BRANCH_MOVED_ERROR, BaseSpec, BranchAt, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR,
+    DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, WorktreeEntry, is_commit_id,
+    max_timestamp, path_modified_ms, symlink_modified_ms,
 };
 use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
@@ -513,6 +513,33 @@ impl GitProvider {
         }
     }
 
+    /// Whether a rebase or bisect under way in any worktree is of this branch.
+    /// `HEAD` is detached there meanwhile, so git does not list the branch as
+    /// checked out.
+    fn is_rebased_or_bisected(&self, branch: &str) -> Result<bool, VcsError> {
+        let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let common = PathBuf::from(strip_trailing_newline(&self.run(&args, &self.repo_path)?));
+        let mut git_dirs = vec![common.clone()];
+        // There is no such directory before the first worktree is added.
+        if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+            git_dirs.extend(entries.flatten().map(|entry| entry.path()));
+        }
+        let reference = format!("refs/heads/{branch}");
+        let states = [
+            ("rebase-merge/head-name", reference.as_str()),
+            ("rebase-apply/head-name", reference.as_str()),
+            // The branches `--update-refs` moves along, among their commits.
+            ("rebase-merge/update-refs", reference.as_str()),
+            ("BISECT_START", branch),
+        ];
+        Ok(git_dirs.iter().any(|dir| {
+            states.iter().any(|(file, named)| {
+                std::fs::read(dir.join(file))
+                    .is_ok_and(|text| text.split(|b| *b == b'\n').any(|l| l == named.as_bytes()))
+            })
+        }))
+    }
+
     /// Whether `branch` must never be deleted when archiving a worktree:
     /// the repository's default branch or the branch checked out in the main
     /// checkout. Errors propagate so callers fail closed.
@@ -916,11 +943,41 @@ impl VcsProvider for GitProvider {
         (!self.is_protected_branch(&branch).ok()?).then_some(branch)
     }
 
-    fn delete_branch(&self, branch: &str) -> Result<(), VcsError> {
-        if self.is_protected_branch(branch)? {
-            return Err(VcsError::new(format!("Cannot delete protected branch '{branch}'")));
+    fn branch_target(&self, branch: &str) -> Result<Option<String>, VcsError> {
+        let reference = format!("refs/heads/{branch}");
+        if !self.ref_exists(&reference)? {
+            return Ok(None);
         }
-        self.run(&["branch", "-D", "--", branch], &self.repo_path).map(drop)
+        let commit = self.run(&["rev-parse", "--verify", &reference], &self.repo_path)?;
+        Ok(Some(commit.trim().to_owned()))
+    }
+
+    fn delete_branch(&self, branch: &BranchAt) -> Result<(), VcsError> {
+        let BranchAt { name, at } = branch;
+        if self.is_protected_branch(name)? {
+            return Err(VcsError::new(format!("Cannot delete protected branch '{name}'")));
+        }
+        // `git branch -D` cannot be told which commit is expected. What it does
+        // besides is done here: it keeps a branch another worktree is on or
+        // will go back to, and removes the branch's settings.
+        let reference = format!("refs/heads/{name}");
+        let used_at =
+            self.run(&["for-each-ref", "--format=%(worktreepath)", &reference], &self.repo_path)?;
+        if !used_at.trim().is_empty() {
+            return Err(VcsError::new(format!("it is checked out at {}", used_at.trim())));
+        }
+        if self.is_rebased_or_bisected(name)? {
+            return Err(VcsError::new("a worktree is in the middle of a rebase or bisect of it"));
+        }
+        let args = ["update-ref", "--no-deref", "-d", &reference, at];
+        if let Err(error) = self.run(&args, &self.repo_path) {
+            let moved = self.branch_target(name)?.is_some_and(|now| now != *at);
+            return Err(if moved { VcsError::new(BRANCH_MOVED_ERROR) } else { error });
+        }
+        // Fails when the branch had no settings.
+        let section = format!("branch.{name}");
+        let _ = self.run(&["config", "--local", "--remove-section", &section], &self.repo_path);
+        Ok(())
     }
 
     fn last_commit_time(&self, worktree_path: &Path) -> Option<i64> {
@@ -1396,7 +1453,7 @@ mod tests {
         sh(&feature, "echo unmerged > u.txt && git add . && git commit -q -m unmerged");
         assert_eq!(git.deletable_branch(&feature).as_deref(), Some("feature"));
         git.archive_worktree("feature", &feature).unwrap();
-        git.delete_branch("feature").unwrap();
+        delete(&git, "feature").unwrap();
         assert!(!git.list_branches().unwrap().contains(&"feature".to_owned()));
 
         // Detached HEAD has no branch to delete.
@@ -1411,7 +1468,7 @@ mod tests {
         let on_default = worktrees.join("on-default");
         git.create_worktree("on-default", &on_default, Some("develop"), true).unwrap();
         assert_eq!(git.deletable_branch(&on_default), None);
-        assert!(git.delete_branch("develop").is_err());
+        assert!(delete(&git, "develop").is_err());
 
         // A branch checked out in the main checkout is also protected.
         let same_as_main = worktrees.join("same-as-main");
@@ -1420,7 +1477,7 @@ mod tests {
             &format!("git worktree add -q --force {} main-checkout-branch", same_as_main.display()),
         );
         assert_eq!(git.deletable_branch(&same_as_main), None);
-        assert!(git.delete_branch("main-checkout-branch").is_err());
+        assert!(delete(&git, "main-checkout-branch").is_err());
 
         // A branch sharing a name with a tag is resolved cleanly (not `heads/dup`).
         let dup = worktrees.join("dup");
@@ -1428,7 +1485,7 @@ mod tests {
         sh(&repo, "git tag dup");
         assert_eq!(git.deletable_branch(&dup).as_deref(), Some("dup"));
         git.archive_worktree("dup", &dup).unwrap();
-        git.delete_branch("dup").unwrap();
+        delete(&git, "dup").unwrap();
 
         // Trailing Unicode whitespace (U+00A0) is preserved so it never conflates
         // with a separate plain `topic` branch.
@@ -1438,9 +1495,56 @@ mod tests {
         git.create_worktree("nbsp", &nbsp_ws, Some(nbsp_branch), false).unwrap();
         assert_eq!(git.deletable_branch(&nbsp_ws).as_deref(), Some(nbsp_branch));
         git.archive_worktree("nbsp", &nbsp_ws).unwrap();
-        git.delete_branch(nbsp_branch).unwrap();
+        delete(&git, nbsp_branch).unwrap();
         assert!(git.ref_exists("refs/heads/topic").unwrap(), "plain `topic` stayed untouched");
         assert!(!git.ref_exists(&format!("refs/heads/{nbsp_branch}")).unwrap());
+    }
+
+    /// Delete a branch where it is now.
+    fn delete(git: &GitProvider, name: &str) -> Result<(), VcsError> {
+        let at = git.branch_target(name)?.expect("the branch exists");
+        git.delete_branch(&BranchAt { name: name.to_owned(), at })
+    }
+
+    #[test]
+    fn a_branch_is_deleted_only_where_it_was_seen() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "repo");
+        let git = GitProvider::new(&repo, tool("git"));
+        sh(&repo, "git branch topic && git tag topic && git config branch.topic.remote origin");
+        let seen =
+            BranchAt { name: "topic".into(), at: git.branch_target("topic").unwrap().unwrap() };
+
+        let elsewhere = root.join("elsewhere");
+        git.create_worktree("elsewhere", &elsewhere, Some("topic"), true).unwrap();
+        let error = git.delete_branch(&seen).unwrap_err();
+        assert!(error.0.contains("checked out at"), "{error}");
+
+        // In the middle of either, no worktree has it checked out.
+        for (start, stop) in [
+            ("git bisect start -q && git checkout -q --detach", "git bisect reset 2>&1"),
+            ("! git rebase -q --force-rebase --exec false HEAD~1 2>&1", "git rebase --abort"),
+        ] {
+            sh(&elsewhere, "git commit -q --allow-empty -m more");
+            let at = git.branch_target("topic").unwrap().unwrap();
+            sh(&elsewhere, start);
+            let error = git.delete_branch(&BranchAt { name: "topic".into(), at }).unwrap_err();
+            assert!(error.0.contains("rebase or bisect"), "{error}");
+            sh(&elsewhere, stop);
+        }
+
+        sh(&elsewhere, "git commit -q --allow-empty -m late");
+        let late = git.branch_target("topic").unwrap();
+        git.archive_worktree("elsewhere", &elsewhere).unwrap();
+        assert_eq!(git.delete_branch(&seen), Err(VcsError::new(BRANCH_MOVED_ERROR)));
+        assert_eq!(git.branch_target("topic").unwrap(), late);
+        sh(&repo, "git config branch.topic.remote");
+
+        delete(&git, "topic").unwrap();
+        assert_eq!(git.branch_target("topic").unwrap(), None);
+        sh(&repo, "! git config branch.topic.remote && git rev-parse -q --verify refs/tags/topic");
+        // Gone already: git says so.
+        assert_ne!(git.delete_branch(&seen).unwrap_err().0, BRANCH_MOVED_ERROR);
     }
 
     #[test]
@@ -1462,12 +1566,12 @@ mod tests {
         let on_master = worktrees.join("on-master");
         git.create_worktree("on-master", &on_master, Some("master"), true).unwrap();
         assert_eq!(git.deletable_branch(&on_master), None, "tag `main` must not unprotect master");
-        assert!(git.delete_branch("master").is_err());
+        assert!(delete(&git, "master").is_err());
 
         // A dangling `refs/remotes/origin/HEAD` pointing at a missing ref is ignored.
         sh(&repo, "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone");
         assert_eq!(git.deletable_branch(&on_master), None);
-        assert!(git.delete_branch("master").is_err());
+        assert!(delete(&git, "master").is_err());
     }
 
     #[test]

@@ -28,8 +28,8 @@ use crate::config::{
 use crate::redact::{without_secrets_in_output, without_sign_ins};
 use crate::types::{UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
-    BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
-    detect_vcs_type, path_created_ms,
+    BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
+    detect_vcs, detect_vcs_type, path_created_ms,
 };
 use crate::worktree_include::{
     CopyLimits, DirIdentity, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE,
@@ -668,7 +668,7 @@ impl From<VcsError> for NotArchived {
 enum ArchiveBranch {
     Keep,
     Current,
-    Expected(String),
+    Expected(BranchAt),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1737,20 +1737,20 @@ impl WorktreeManager {
     /// the worktree is still exclusively on that exact deletable branch or
     /// bookmark immediately before removal. If the worktree switched refs (or
     /// the ref became protected), both refs are kept and a notice is returned
-    /// on [`ArchivedWorktree::branch_delete_error`]. `work` says whether the
-    /// worktree may be removed with uncommitted changes in it; that is looked
-    /// at after the archive script, right before the removal.
+    /// on [`ArchivedWorktree::branch_delete_error`]. So is a branch that is no
+    /// longer where it was seen: with [`UnsavedWork::KeepIf`] that is where it
+    /// is when the check is made, otherwise where `expected_branch` says.
+    /// `work` says whether the worktree may be removed with uncommitted changes
+    /// in it; that is looked at after the archive script, right before the
+    /// removal.
     pub fn archive_worktree_deleting_branch(
         &mut self,
         worktree_id: &str,
-        expected_branch: Option<&str>,
+        expected_branch: Option<&BranchAt>,
         work: &UnsavedWork,
         script: ArchiveScript,
     ) -> Result<ArchivedWorktree, NotArchived> {
-        let policy = match expected_branch {
-            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
-            None => ArchiveBranch::Keep,
-        };
+        let mut expected_branch = expected_branch.cloned();
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let entry = &self.repos[repo_index];
@@ -1762,6 +1762,13 @@ impl WorktreeManager {
             UnsavedWork::KeepIf(would_lose) => {
                 let provider = entry.provider.as_ref();
                 let path = Path::new(&worktree.path);
+                // Before the check, so that a commit the check did not see is
+                // one the branch has moved to.
+                if let Some(branch) = &mut expected_branch
+                    && let Some(at) = provider.branch_target(&branch.name)?
+                {
+                    branch.at = at;
+                }
                 if let Some(why) = work_to_lose(provider, path, would_lose)? {
                     return Err(NotArchived::WouldLoseWork { why, script_ran });
                 }
@@ -1771,6 +1778,7 @@ impl WorktreeManager {
                 }
             }
         };
+        let policy = expected_branch.map_or(ArchiveBranch::Keep, ArchiveBranch::Expected);
         self.commit_archive_worktree_with_policy(worktree_id, policy, removal, None)
             .map_err(|error| NotArchived::new(error, script_ran))
     }
@@ -1844,12 +1852,12 @@ impl WorktreeManager {
     pub fn commit_archive_worktree_checked(
         &mut self,
         worktree_id: &str,
-        expected_branch: Option<&str>,
+        expected_branch: Option<&BranchAt>,
         allow_dirty: bool,
         expected_identity: &crate::fan_out::WorktreeIdentity,
     ) -> Result<ArchivedWorktree, VcsError> {
         let policy = match expected_branch {
-            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            Some(branch) => ArchiveBranch::Expected(branch.clone()),
             None => ArchiveBranch::Keep,
         };
         self.commit_archive_worktree_with_policy(
@@ -1869,12 +1877,12 @@ impl WorktreeManager {
     pub fn archive_worktree_checked(
         &mut self,
         worktree_id: &str,
-        expected_branch: Option<&str>,
+        expected_branch: Option<&BranchAt>,
         allow_dirty: bool,
         expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
     ) -> Result<ArchivedWorktree, VcsError> {
         let policy = match expected_branch {
-            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            Some(branch) => ArchiveBranch::Expected(branch.clone()),
             None => ArchiveBranch::Keep,
         };
         self.archive_worktree_with_policy(worktree_id, policy, allow_dirty, expected_identity)
@@ -1945,22 +1953,18 @@ impl WorktreeManager {
         // another terminal may have changed it.
         let (branch_to_delete, stale_notice) = match policy {
             ArchiveBranch::Keep => (None, None),
-            ArchiveBranch::Current => {
-                let current =
-                    (worktree.name != "default").then(|| provider.deletable_branch(path)).flatten();
-                (current, None)
-            }
+            ArchiveBranch::Current => (self.deletable_branch(&worktree.path), None),
             ArchiveBranch::Expected(expected) => {
                 let current =
                     (worktree.name != "default").then(|| provider.deletable_branch(path)).flatten();
-                if current.as_deref() == Some(expected.as_str()) {
+                if current.as_ref() == Some(&expected.name) {
                     (Some(expected), None)
                 } else {
                     (
                         None,
                         Some(format!(
-                            "Archived {}, but kept {kind} “{expected}” because the worktree is no longer exclusively on it (or it is now protected).",
-                            worktree.name
+                            "Archived {}, but kept {kind} “{}” because the worktree is no longer exclusively on it (or it is now protected).",
+                            worktree.name, expected.name
                         )),
                     )
                 }
@@ -1997,8 +2001,9 @@ impl WorktreeManager {
         let branch_delete_error = match branch_to_delete {
             Some(branch) => provider.delete_branch(&branch).err().map(|error| {
                 format!(
-                    "Archived {}, but could not delete {kind} “{branch}”: {}",
+                    "Archived {}, but could not delete {kind} “{}”: {}",
                     worktree.name,
+                    branch.name,
                     error.0.trim()
                 )
             }),
@@ -2127,13 +2132,16 @@ impl WorktreeManager {
     }
 
     /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
-    /// archiving `worktree_path`, or `None` if there is none or it is protected.
-    pub fn deletable_branch(&self, worktree_path: &str) -> Option<String> {
+    /// archiving `worktree_path`, and where it is now, or `None` if there is
+    /// none or it is protected.
+    pub fn deletable_branch(&self, worktree_path: &str) -> Option<BranchAt> {
         let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
         if worktree.name == "default" {
             return None;
         }
-        entry.provider.deletable_branch(Path::new(&worktree.path))
+        let name = entry.provider.deletable_branch(Path::new(&worktree.path))?;
+        let at = entry.provider.branch_target(&name).ok()??;
+        Some(BranchAt { name, at })
     }
 
     /// The repository path and branch of a worktree that is on a branch.
@@ -2471,16 +2479,17 @@ mod tests {
         let would_lose = |why, script_ran| Err(NotArchived::WouldLoseWork { why, script_ran });
 
         assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let done = manager.deletable_branch(&worktree.path).unwrap();
         let kept = manager.archive_worktree_deleting_branch(
             &worktree.id,
-            Some("done"),
+            Some(&done),
             &UnsavedWork::Keep,
             ArchiveScript::Run,
         );
         assert_eq!(kept, would_lose(UNCOMMITTED_CHANGES, true));
         assert_eq!(std::fs::read_to_string(&handoff).unwrap(), "hello\n");
         assert_eq!(names(&manager.worktrees(&stable_id(&worktree.repo_path))), ["default", "done"]);
-        assert_eq!(manager.deletable_branch(&worktree.path).as_deref(), Some("done"));
+        assert_eq!(deletable(&manager, &worktree).as_deref(), Some("done"));
 
         // What only the caller knows of stops it just as late.
         let written = handoff.clone();
@@ -2510,6 +2519,66 @@ mod tests {
             .archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, on)
             .unwrap();
         assert!(!Path::new(&worktree.path).exists());
+    }
+
+    /// The branch that may be deleted with a worktree.
+    fn deletable(manager: &WorktreeManager, worktree: &Worktree) -> Option<String> {
+        manager.deletable_branch(&worktree.path).map(|branch| branch.name)
+    }
+
+    #[test]
+    fn a_branch_with_a_commit_made_after_the_check_is_kept() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let commit = "git commit -q --allow-empty -m";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, &format!("{commit} script"));
+        let repo_id = stable_id(&worktree.repo_path);
+        let last = |branch: &str| {
+            let out = std::process::Command::new("git")
+                .args(["log", "-1", "--format=%s", branch, "--"])
+                .current_dir(&repo_path)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        // The check passes, and only then something else commits.
+        let seen = manager.deletable_branch(&worktree.path).unwrap();
+        let work = UnsavedWork::KeepIf(Box::new(move |path| {
+            sh(path, &format!("{commit} late"));
+            None
+        }));
+        let archived = manager
+            .archive_worktree_deleting_branch(&worktree.id, Some(&seen), &work, ArchiveScript::Run)
+            .unwrap();
+        assert!(!Path::new(&worktree.path).exists());
+        let notice = archived.branch_delete_error.expect("the user is told");
+        assert!(notice.contains("“done”") && notice.contains("may have new commits"), "{notice}");
+        assert_eq!(last("done"), "late");
+
+        // What the check did see goes, also when the script made it.
+        let checked = manager.create_worktree(&repo_id, "checked", None, false).unwrap().worktree;
+        let seen = manager.deletable_branch(&checked.path).unwrap();
+        let work = UnsavedWork::KeepIf(Box::new(|_| None));
+        let archived = manager
+            .archive_worktree_deleting_branch(&checked.id, Some(&seen), &work, ArchiveScript::Run)
+            .unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!git_branch_exists(&repo_path, "checked"));
+
+        // From a dialog, it is what the branch had when the dialog looked.
+        let asked = manager.create_worktree(&repo_id, "asked", None, false).unwrap().worktree;
+        let seen = manager.deletable_branch(&asked.path).unwrap();
+        let archived = manager
+            .archive_worktree_deleting_branch(
+                &asked.id,
+                Some(&seen),
+                &UnsavedWork::Discard,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(archived.branch_delete_error.is_some());
+        assert_eq!(last("asked"), "script");
     }
 
     #[test]
@@ -2640,14 +2709,20 @@ mod tests {
         manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
         std::fs::remove_file(path.join("large.bin")).unwrap();
         assert_eq!(would_lose(&manager), None);
-        manager
+        sh(path, "jj --quiet bookmark create topic -r @");
+        let topic = manager.deletable_branch(&worktree.path).unwrap();
+        // An edit makes the bookmark's commit anew, but does not move it.
+        std::fs::write(path.join("work.txt"), "edited\n").unwrap();
+        let archived = manager
             .archive_worktree_deleting_branch(
                 &worktree.id,
-                None,
+                Some(&topic),
                 &in_the_pull_request,
                 ArchiveScript::Run,
             )
             .unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!jj_local_bookmarks(&repo_path).contains(&"topic".to_owned()));
         assert!(!path.exists());
     }
 
@@ -2833,10 +2908,7 @@ mod tests {
             Path::new(&ws_delete.worktree.path),
             "echo work > work.txt && git add . && git commit -q -m unmerged",
         );
-        assert_eq!(
-            manager.deletable_branch(&ws_delete.worktree.path).as_deref(),
-            Some("delete-me")
-        );
+        assert_eq!(deletable(&manager, &ws_delete.worktree).as_deref(), Some("delete-me"));
         let archived = manager.archive_worktree(&ws_delete.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(!Path::new(&ws_delete.worktree.path).exists());
@@ -2870,11 +2942,12 @@ mod tests {
         // preserves both branches and reports why the confirmed one was kept.
         let ws_switched =
             manager.create_worktree(&repo.id, "switch-ws", Some("branch-a"), false).unwrap();
+        let branch_a = manager.deletable_branch(&ws_switched.worktree.path).unwrap();
         sh(Path::new(&ws_switched.worktree.path), "git checkout -q -b branch-b");
         let archived = manager
             .archive_worktree_deleting_branch(
                 &ws_switched.worktree.id,
-                Some("branch-a"),
+                Some(&branch_a),
                 &UnsavedWork::Keep,
                 ArchiveScript::Run,
             )
@@ -2973,7 +3046,7 @@ mod tests {
         // Worktree with a bookmark: forgotten when requested, kept when not.
         let forget_ws = manager.create_worktree(&repo.id, "forget-me", None, false).unwrap();
         sh(Path::new(&forget_ws.worktree.path), "jj --quiet bookmark create topic-a -r @");
-        assert_eq!(manager.deletable_branch(&forget_ws.worktree.path).as_deref(), Some("topic-a"));
+        assert_eq!(deletable(&manager, &forget_ws.worktree).as_deref(), Some("topic-a"));
         let archived = manager.archive_worktree(&forget_ws.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(!jj_local_bookmarks(&repo_path).contains(&"topic-a".to_owned()));

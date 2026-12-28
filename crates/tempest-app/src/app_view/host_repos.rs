@@ -611,7 +611,7 @@ impl AppView {
         let paths = core.paths.clone();
         let asked = request.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (local_repo, asked_repo) = (asked.local_repo.clone(), asked.repo.clone());
+            let (local_repo, chosen) = (asked.local_repo.clone(), asked.repo.clone());
             let looked = cx
                 .background_executor()
                 .spawn(async move {
@@ -624,23 +624,22 @@ impl AppView {
                     };
                     // Without one here there is nothing to clone it from.
                     let Some(local) = &local_repo else {
-                        return Ok((runner, asked_repo, origin, prepare));
+                        return Ok((runner, chosen, None, origin, prepare));
                     };
-                    let asked_for = asked_repo.as_deref().map(|repo| folders.repo_at(&machine, repo));
-                    let repo = match asked_for {
-                        // It is not on record.
-                        Some(None) => asked_repo,
-                        asked_for => {
-                            let clones = folders.repos_for(&machine, local, origin.as_deref());
-                            let clones = asked_for.flatten().into_iter().chain(clones);
-                            usable_clone(&runner, &folders, clones, &[])?
-                                .map(|clone| clone.path.clone())
-                        }
-                    };
-                    Ok::<_, String>((runner, repo, origin, prepare))
+                    let on_record = chosen.as_deref().map(|repo| folders.repo_at(&machine, repo));
+                    if let Some(None) = on_record {
+                        return Ok((runner, chosen, None, origin, prepare));
+                    }
+                    let clones = folders.repos_for(&machine, local, origin.as_deref());
+                    let clones = on_record.flatten().into_iter().chain(clones);
+                    let used = usable_clone(&runner, &folders, clones, &[])?.cloned();
+                    let repo = used.as_ref().map(|clone| clone.path.clone());
+                    // The one nobody chose.
+                    let kept = used.filter(|clone| chosen.as_ref() != Some(&clone.path));
+                    Ok::<_, String>((runner, repo, kept, origin, prepare))
                 })
                 .await;
-            let (runner, repo, origin, prepare) = match looked {
+            let (runner, repo, kept, origin, prepare) = match looked {
                 Ok(looked) => looked,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| this.fail_dialog(error, cx));
@@ -673,17 +672,28 @@ impl AppView {
             let started = cx
                 .background_executor()
                 .spawn(async move {
-                    let started = host_worktrees::start_worktree(
-                        &runner,
-                        &StartHostWorktree {
-                            repo,
-                            origin,
-                            name: asked.name.clone(),
-                            branch: asked.branch.clone(),
-                            use_existing_branch: asked.use_existing_branch,
-                            prepare_script: Some(prepare),
-                        },
-                    );
+                    // Only a user who chose the host says that a clone which has
+                    // another remote now is still the right one.
+                    let accepted = kept
+                        .filter(|_| asked.because.is_some())
+                        .map(|kept| {
+                            host_worktrees::probe_same_clone(&runner, &kept, origin.as_deref())
+                        })
+                        .transpose();
+                    let started = accepted.and_then(|accepted| {
+                        host_worktrees::start_worktree(
+                            &runner,
+                            &StartHostWorktree {
+                                repo,
+                                accepted,
+                                origin,
+                                name: asked.name.clone(),
+                                branch: asked.branch.clone(),
+                                use_existing_branch: asked.use_existing_branch,
+                                prepare_script: Some(prepare),
+                            },
+                        )
+                    });
                     if let (Ok(started), Some(reservation)) = (&started, &asked.reservation)
                         && let Some(path) = hosts::host_path(&asked.machine, &started.created.path)
                     {
@@ -741,10 +751,9 @@ impl AppView {
                 && request.because.is_some()
                 && started.cloned.is_none()
             {
-                // Tempest chose the host, and did not look at the clone's
-                // remote: another project can have been put at its path, and
-                // tickets must not follow there. Only a user who chose the
-                // host says that it is still the right clone.
+                // Tempest chose the host. Only a user who did says that a
+                // clone whose remote changed is still the right one, and that
+                // tickets may follow there.
                 kept.origin = Some(on_record);
             }
             core.host_folders.add_repo(kept);
@@ -2109,9 +2118,9 @@ mod tests {
         );
 
         // 3. Because this Mac is busy: a host that takes work and has room
-        //    gets it, in the clone that is already there. Its remote was
-        //    changed since, and stays on record as it was, for tickets not to
-        //    go there: nobody said that it is still the right clone.
+        //    gets it, in the clone that is already there. Not while that has
+        //    another remote than it had, though: it may be another project,
+        //    and nobody said that it is still the right clone.
         let set_remote = |url: &str| {
             git(std::path::Path::new(&clone), &["remote", "set-url", "origin", url]);
         };
@@ -2135,6 +2144,20 @@ mod tests {
         });
         cx.simulate_input("far-two");
         cx.simulate_keystrokes("enter");
+        eventually(cx, "the clone is refused", |cx| {
+            view.read_with(cx, |app, _| {
+                let error = app.dialog.as_ref().and_then(|state| state.error.as_ref());
+                error.is_some_and(|error| error.contains("has another remote than it had"))
+            })
+        });
+        let task = std::path::Path::new(&far_home).join("tempest/worktrees/repos-app/far-two");
+        assert!(!task.exists());
+        view.read_with(cx, |app, cx| {
+            let [there] = &app.core.read(cx).host_folders.repos[..] else { panic!("one clone") };
+            assert_eq!(there.origin, RemoteId::of("git@example.test:team/app.git"));
+        });
+        set_remote("git@example.test:team/app.git");
+        cx.simulate_keystrokes("enter");
         let second = format!("ssh://box{far_home}/tempest/worktrees/repos-app/far-two");
         eventually(cx, "the busy Mac sends it to the host", |cx| {
             view.read_with(cx, |app, _| app.selected.as_deref() == Some(second.as_str()))
@@ -2146,8 +2169,6 @@ mod tests {
             assert!(said.contains("This Mac is busy (load 40.0 on 4 cores)"), "{said}");
             assert!(!said.contains("cloned"), "{said}");
         });
-
-        set_remote("git@example.test:team/app.git");
 
         // 4. What git does there outside Tempest is followed.
         git(

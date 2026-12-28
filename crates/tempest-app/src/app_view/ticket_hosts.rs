@@ -184,6 +184,8 @@ impl TicketPlace {
 /// The repository's clone on a host.
 struct Checkout {
     main: String,
+    /// What was found there when it was accepted for the ticket.
+    accepted: RepoProbe,
     /// Whether it had to be cloned; none if it was known of.
     cloned: Option<Cloned>,
     taken: TakenNames,
@@ -618,12 +620,12 @@ impl TicketHosts {
             Some(clone) => self.check_is_ours(clone)?,
             None => check_may_clone(machine, origin.as_deref())?,
         }
-        let (main, cloned) = match known {
+        // `start_worktree` looks again, but by then no other host is tried.
+        let (main, accepted, cloned) = match known {
             Some(known) => {
-                // `start_worktree` asks too, but by then no other host is tried.
-                let there = host_worktrees::probe_main_checkout(&*runner, &known.path)?;
-                check_is_same_clone(known, there.origin.as_deref(), origin.as_deref())?;
-                (known.path.clone(), None)
+                let accepted =
+                    host_worktrees::probe_same_clone(&*runner, known, origin.as_deref())?;
+                (known.path.clone(), accepted, None)
             }
             None => {
                 let (main, cloned) = host_worktrees::ensure_checkout(&*runner, origin.as_deref())?;
@@ -645,11 +647,12 @@ impl TicketHosts {
                     let on = place.identity.clone();
                     let _ = self.made_clones.unbounded_send(MadeClone { repo, on });
                 }
-                (main, Some(cloned))
+                let accepted = host_worktrees::probe_main_checkout(&*runner, &main)?;
+                (main, accepted, Some(cloned))
             }
         };
         let taken = host_worktrees::taken_names(&*runner, &main)?;
-        Ok(Checkout { main, cloned, taken })
+        Ok(Checkout { main, accepted, cloned, taken })
     }
 
     /// Make the worktree in a clone, and link the ticket to it unless something
@@ -662,7 +665,7 @@ impl TicketHosts {
         in_the_way: impl FnOnce(&[Worktree]) -> Option<W>,
     ) -> Result<HostTicketWorktree, NotMade<W>> {
         let TicketPlace { machine, reservation, .. } = place;
-        let Checkout { main, cloned, taken } = checkout;
+        let Checkout { main, accepted, cloned, taken } = checkout;
         let runner = self.runner(&machine)?;
         let lowercase = |names: Vec<String>| -> HashSet<String> {
             names.into_iter().map(|name| name.to_ascii_lowercase()).collect()
@@ -673,6 +676,7 @@ impl TicketHosts {
             &*runner,
             &StartHostWorktree {
                 repo: Some(main),
+                accepted: Some(accepted),
                 origin: None,
                 name,
                 branch: Some(branch),
@@ -961,7 +965,7 @@ impl TicketHosts {
             path: probe.main,
             local_repo: Some(self.repo.path.clone()),
             // A linked clone keeps the one on record: finding it does not say
-            // that the clone is still the same (`check_is_same_clone`).
+            // that the clone is still the same (`probe_same_clone`).
             origin: probe.origin.as_deref().filter(|_| !is_linked).map(RemoteId::of_clone),
             managed: false,
         };
@@ -1120,37 +1124,6 @@ fn is_there(runner: &dyn HostRunner, host_name: &str, folder: &str) -> Result<bo
             Err(format!("{host_name} could not say whether {folder} is there"))
         }
     }
-}
-
-/// `Err` when a new ticket is not to be given to `clone`, whose remote is at
-/// `now`, as another project can have been put at its path since. Its remote
-/// has to be the repository's, `ours`, or the one on record. That is another
-/// one where the user linked the clone on purpose, or has chosen its host for a
-/// worktree since its remote changed. With none on record, the link is all there
-/// is to go by.
-fn check_is_same_clone(
-    clone: &HostRepo,
-    now: Option<&str>,
-    ours: Option<&str>,
-) -> Result<(), String> {
-    let is_ours = now.zip(ours).is_some_and(|(now, ours)| host_worktrees::same_remote(now, ours));
-    if is_ours || clone.origin.is_none() || clone.origin == now.map(RemoteId::of_clone) {
-        return Ok(());
-    }
-    // Its address is not said: it can have that machine's token in it.
-    let path = one_line(&clone.path);
-    let host_name = one_line(&clone.machine);
-    Err(match now {
-        Some(_) => format!(
-            "{path} has another remote than it had, and may be another project now. If it is \
-             still the right clone, choose {host_name} in New Worktree and make one worktree \
-             there, and it gets tickets again"
-        ),
-        None => format!(
-            "{path} no longer has a remote it can be known by, and may be another project now. It \
-             gets tickets again once its origin is this repository's, or the one it had"
-        ),
-    })
 }
 
 fn last_part(path: &str) -> String {

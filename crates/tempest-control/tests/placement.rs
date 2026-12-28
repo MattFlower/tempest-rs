@@ -260,6 +260,34 @@ fn a_busy_mac_sends_new_worktrees_to_a_host_until_it_too_is_full() {
     assert_eq!(here_anyway.machine, None);
 }
 
+/// Another project may have been put at the path of the clone a host keeps: a
+/// busy Mac makes nothing in it, and who names the host still can.
+#[test]
+fn a_busy_mac_makes_no_worktree_in_a_clone_that_has_another_remote_now() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let hosts = scratch.dir.path().join("data/hosts.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts).unwrap()).unwrap();
+    let had = tempest_core::host_worktrees::RemoteId::of("git@example.test:team/app.git");
+    saved["repos"][0]["remoteId"] = serde_json::json!(had);
+    std::fs::write(&hosts, saved.to_string()).unwrap();
+    let make = |place: Option<&str>| {
+        scratch.busy_here();
+        scratch.control().create_worktree(CreateWorktreeParams {
+            name: "one".to_owned(),
+            place: place.map(str::to_owned),
+            ..Default::default()
+        })
+    };
+    let refused = make(None).unwrap_err();
+    assert!(refused.message.contains("another remote than it had"), "{}", refused.message);
+    assert!(!scratch.far_home.join("tempest/worktrees/repos-app/one").exists());
+    assert_eq!(make(Some("box")).unwrap().machine.as_deref(), Some("box"));
+}
+
 /// The host stops answering for its repository just as a worktree is there: it
 /// is made all the same, and whoever asked for it is told.
 #[test]

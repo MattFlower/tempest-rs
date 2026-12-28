@@ -85,7 +85,7 @@ only: a worktree someone asks for is made where they asked.
   worktree creation has begun in `make` (`NotMade::BeforeStart`), it runs here
   instead, holding a reservation, rather than waiting or failing. A remembered clone has
   to have this repository's remote or the one on record in `hosts.json`
-  (`check_is_same_clone`), as another project can have been put at its path. The
+  (`probe_same_clone`), as another project can have been put at its path. The
   second is for a clone linked on purpose that has another remote: with none on
   record its link is taken at its word, and the first ticket records its remote.
   Only making a worktree there changes that record, by New Worktree or for a
@@ -93,7 +93,11 @@ only: a worktree someone asks for is made where they asked.
   (`HostFolders::add_repo`, `find_clone`). So one worktree made on a host the
   user chose, in a clone whose remote was changed, is how they say it is still
   the right one. Where Tempest chose the host, as this Mac is busy, nobody said
-  so, and what is on record stays (`host_worktree_started`).
+  so: New Worktree and `tempest worktree create` then ask the same of the clone,
+  and make nothing in one that fails; what is on record stays
+  (`host_worktree_started`). What was accepted goes to `start_worktree`
+  (`StartHostWorktree::accepted`), which makes nothing if the folder is anything
+  else by then (`ssh-hosts.md`, "Making one").
   If the ticket gets no worktree, the error has what went wrong on each host
   tried, not only the last: the first one's is often what someone has to fix.
   Further lines of an error are indented (`listed_errors`), as what a program

@@ -1901,10 +1901,24 @@ impl Control {
         let prepare = self.manager().repo_settings(&repo.path).prepare_script;
         let runner =
             crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
+        let failed = |error| ControlError::new(400, "workspace_create_failed", error);
+        // Only someone who named the host says that a clone which has another
+        // remote now is still the right one.
+        let accepted = match because {
+            Some(_) => {
+                let ours = self.manager().origin_url(&repo.path);
+                let ours = ours.as_deref();
+                tempest_core::host_worktrees::probe_same_clone(&runner, host_repo, ours)
+                    .map(Some)
+                    .map_err(failed)?
+            }
+            None => None,
+        };
         let started = tempest_core::host_worktrees::start_worktree(
             &runner,
             &tempest_core::host_worktrees::StartHostWorktree {
                 repo: Some(host_repo.path.clone()),
+                accepted,
                 origin: None,
                 name: name.to_owned(),
                 branch: params.branch.clone().filter(|branch| !branch.trim().is_empty()),
@@ -1912,7 +1926,7 @@ impl Control {
                 prepare_script: Some(prepare),
             },
         )
-        .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
+        .map_err(failed)?;
         let path = hosts::host_path(machine, &started.created.path).ok_or_else(|| {
             ControlError::new(
                 500,

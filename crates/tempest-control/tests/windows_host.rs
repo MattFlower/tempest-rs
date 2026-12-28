@@ -191,6 +191,7 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     let start = |name: &str, prepare_script: &str| {
         let start = StartHostWorktree {
             repo: Some(main.clone()),
+            accepted: None,
             origin: None,
             name: name.to_owned(),
             branch: Some(format!("me/{name}")),

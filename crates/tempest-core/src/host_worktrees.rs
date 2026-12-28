@@ -80,7 +80,7 @@ impl RunOutput {
 /// of its path that looks like a token. The last part too, unlike in
 /// [`shown_address`]: where an address in a message ends is a guess, and a
 /// name hidden there costs little. Over ssh, and in a `file:` address, the
-/// path is a path.
+/// path is a path, and all after the sign-in is kept.
 pub fn without_secrets(said: &str) -> String {
     // To the first space or quote: git puts an address it names in quotes.
     static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
@@ -90,14 +90,18 @@ pub fn without_secrets(said: &str) -> String {
     let shown = ADDRESS.replace_all(&said, |found: &regex::Captures<'_>| {
         let scheme = &found[1];
         let rest = &found[2];
+        let is_path = !is_over_ssh(scheme) && !scheme.eq_ignore_ascii_case("file");
+        if !is_path {
+            return found[0].to_owned();
+        }
         let (rest, asked) = match rest.find(['?', '#']) {
+            Some(at) if rest[at..].starts_with('#') => (&rest[..at], "#…"),
             Some(at) => (&rest[..at], "?…"),
             None => (rest, ""),
         };
-        let is_path = !is_over_ssh(scheme) && !scheme.eq_ignore_ascii_case("file");
         let mut parts = rest.split('/');
         let authority = parts.next().unwrap_or_default();
-        let parts = parts.map(|part| match is_path && looks_like_token(part) {
+        let parts = parts.map(|part| match looks_like_token(part) {
             true => "…",
             false => part,
         });
@@ -202,11 +206,19 @@ fn mixed_runs(text: &str) -> impl Iterator<Item = &str> {
 /// token from a name. The last part is the repository's name whatever it looks
 /// like, and over ssh it is a key that gives access.
 fn token_parts(url: &str) -> Vec<&str> {
+    path_token_parts(url, false)
+}
+
+/// [`token_parts`], with the last part too when `last` is true: for an
+/// address a machine went to, whose last part can be a token as well.
+fn path_token_parts(url: &str, last: bool) -> Vec<&str> {
     let Some((_, rest)) = url.split_once("://").filter(|(scheme, _)| !is_over_ssh(scheme)) else {
         return Vec::new();
     };
     let mut parts: Vec<&str> = rest.trim_end_matches('/').split('/').skip(1).collect();
-    parts.pop();
+    if !last {
+        parts.pop();
+    }
     parts.retain(|part| looks_like_token(part));
     parts
 }
@@ -243,8 +255,13 @@ pub(crate) fn failed_with(
     out: &RunOutput,
 ) -> String {
     let reason = out.reason();
+    // One that was stopped is not asked about: the machine may be gone.
+    if out.code.is_none() || reason.is_empty() {
+        return reason;
+    }
     match address_there(runner, cwd, remote) {
-        Some(url) => without_tokens_of(&url, &reason),
+        // Its last part too: the repository's name is not told from a token.
+        Some(url) => without_these_tokens(path_token_parts(&url, true), &reason),
         None => reason,
     }
 }
@@ -260,7 +277,12 @@ pub fn may_hold_token(url: &str) -> bool {
 /// that it is, and for all of a line that names a piece of it in another way,
 /// such as the value of `token=…` alone. Where that ends cannot be told.
 fn without_tokens_of(url: &str, said: &str) -> String {
-    let parts: BTreeSet<&str> = token_parts(url).into_iter().collect();
+    without_these_tokens(token_parts(url), said)
+}
+
+/// [`without_tokens_of`] for these parts of an address's path.
+fn without_these_tokens(parts: Vec<&str>, said: &str) -> String {
+    let parts: BTreeSet<&str> = parts.into_iter().collect();
     if parts.is_empty() {
         return said.to_owned();
     }
@@ -303,8 +325,9 @@ pub fn shown_address(url: &str) -> String {
     let is_token = |part: &str| {
         !part.is_empty() && tokens.iter().any(|token| token.split('?').next() == Some(part))
     };
-    let (address, asked) = match url.split_once('?') {
-        Some((address, _)) => (address, "?…"),
+    let (address, asked) = match url.find(['?', '#']) {
+        Some(at) if url[at..].starts_with('#') => (&url[..at], "#…"),
+        Some(at) => (&url[..at], "?…"),
         None => (url.as_str(), ""),
     };
     let parts = address.split('/').map(|part| if is_token(part) { "…" } else { part });
@@ -803,7 +826,11 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
             if !made.succeeded() {
                 return Err(made.reason());
             }
-            let out = runner.run(&["git", "clone", "--", url, dest], Some(parent), NETWORK)?;
+            let clone = ["git", "clone", "--", url, dest];
+            // What kept it from being run at all can name the address too.
+            let out = runner
+                .run(&clone, Some(parent), NETWORK)
+                .map_err(|error| without_tokens_of(url, &without_secrets(&error)))?;
             if out.succeeded() {
                 Ok(Cloned::New)
             } else {
@@ -936,7 +963,8 @@ pub fn create_worktree(
     let mut warnings = Vec::new();
     let has_remote = !git(runner, new.repo, &["remote"], QUICK)?.stdout.trim().is_empty();
     if has_remote {
-        let fetched = git(runner, new.repo, &["fetch", "--prune", "origin"], NETWORK)?;
+        let fetched = git(runner, new.repo, &["fetch", "--prune", "origin"], NETWORK)
+            .map_err(|error| without_secrets(&error))?;
         if !fetched.succeeded() {
             warnings.push(format!(
                 "The remote could not be fetched there, so the worktree starts from what that machine already had:\n{}",
@@ -2164,7 +2192,7 @@ mod tests {
             ),
             (
                 "in https://forge.test/team/app.git#a1b2c3d4e5f6a7b8c9d0.",
-                "in https://forge.test/team/app.git?…",
+                "in https://forge.test/team/app.git#…",
             ),
             (
                 "https://forge.test/team/app.git\nhttp://x.test/v1/a1b2c3d4e5f6a7b8c9d0",
@@ -2186,6 +2214,10 @@ mod tests {
             (
                 "fatal: not a git repository: /w/a1b2c3d4e5f6a7b8c9d0",
                 "fatal: not a git repository: /w/a1b2c3d4e5f6a7b8c9d0",
+            ),
+            (
+                "fatal: 'file:///srv/c#tools/app.git' is not one",
+                "fatal: 'file:///srv/c#tools/app.git' is not one",
             ),
         ] {
             assert_eq!(without_secrets(said), shown, "{said}");
@@ -2251,6 +2283,14 @@ mod tests {
             NewHostWorktree { repo: &repo, name: "fix", branch: None, use_existing_branch: false };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(warnings.ends_with(":\n…\nfatal: 403"), "{warnings}");
+        assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
+
+        // A token can be the last part of the address there, too.
+        let last = "https://mirror.test/team/a1b2c3d4e5f6a7b8c9d0";
+        sh(&runner.0, &repo, &format!("git remote set-url origin {last}"));
+        let new =
+            NewHostWorktree { repo: &repo, name: "fix2", branch: None, use_existing_branch: false };
+        let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
     }
 

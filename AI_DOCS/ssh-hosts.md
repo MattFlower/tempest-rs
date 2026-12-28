@@ -184,17 +184,20 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     cut off and passes the rest through `without_secrets`, which leaves out the
     sign-in, the query and fragment, and every part of the path that looks like
     a token (the last one too) of each `scheme://` address it finds; over ssh
-    and in `file:` addresses the path is kept. An error from herdr-core itself
+    and in `file:` addresses all after the sign-in is kept, as there the path
+    is a path. An error from herdr-core itself
     does not go through `reason()`, so `probe_repo` passes its own through
     `without_secrets` too.
   - A server can name a token in other ways, such as `token 'a1b2…' was
     revoked`. Where the address is known, `without_tokens_of` hides those lines
     as well. After a failed fetch or clone, `failed_with` asks the host's Git
     for the address it went to (`git ls-remote --get-url`, which contacts
-    nothing and applies `insteadOf`): `create_worktree`'s fetch warning, the
+    nothing and applies `insteadOf`), and its last part counts too:
+    `create_worktree`'s fetch warning, the
     "Host failed to fetch" error of moving a session, and `ensure_clone`, which
-    also hides the tokens of the address it was given. An address itself is
-    shown with `shown_address`.
+    also hides the tokens of the address it was given. An error from
+    herdr-core about running a fetch or clone goes through `without_secrets`
+    as well. An address itself is shown with `shown_address`.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.

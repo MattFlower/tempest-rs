@@ -25,8 +25,12 @@ use tempest_core::repo_sources::{self, CloneRequest, GithubRepo};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::{AgentKind, ScriptOutputBehavior, VcsType};
-use tempest_core::vcs::{BranchAt, BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
+use tempest_core::types::{
+    AgentKind, SUBMODULE_COMMITS, ScriptOutputBehavior, UNCOMMITTED_CHANGES, VcsType,
+};
+use tempest_core::vcs::{
+    BranchAt, BranchOption, DIRTY_WORKTREE_ERROR, SUBMODULE_COMMITS_ERROR, VcsError,
+};
 use tempest_core::worktree::{
     ArchiveScript, NotArchived, SourceRepo, UnsavedWork, Worktree, holds,
 };
@@ -203,6 +207,14 @@ fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
     }
 }
 
+/// Why a worktree with unsaved edits in the built-in editor is not removed.
+fn unsaved_editors_error(deleting: bool) -> String {
+    let remove = if deleting { "delete" } else { "archive" };
+    format!(
+        "Cannot {remove} this worktree while it has unsaved editor changes. Save or close them first."
+    )
+}
+
 /// How archiving a worktree ended. Nothing comes of it (`Canceled`) if it was
 /// not begun.
 pub(super) type ArchiveEnd = oneshot::Receiver<Result<(), NotArchived>>;
@@ -304,6 +316,9 @@ pub(super) enum Dialog {
         /// looks before it asks. The dialog says what was found, so archiving
         /// from it agrees to lose that, and nothing that turns up later.
         uncommitted: Option<bool>,
+        /// As `uncommitted`, whether a submodule has commits or stashes that are
+        /// on no remote branch.
+        submodules: Option<bool>,
         /// Asked from the Worktree Manager or Compare Agent Runs, which calls it deleting.
         deleting: bool,
         /// True when opened by "Keep this one" from Compare Agent Runs, so
@@ -1019,7 +1034,8 @@ impl AppView {
                     vcs,
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
-                    uncommitted: None,
+                    uncommitted: from_keep.then_some(dirty_warning.is_some()),
+                    submodules: from_keep.then_some(false),
                     deleting,
                     from_keep,
                     expected_identity,
@@ -1040,7 +1056,8 @@ impl AppView {
                 vcs,
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
-                uncommitted: None,
+                uncommitted: from_keep.then_some(dirty_warning.is_some()),
+                submodules: from_keep.then_some(false),
                 deleting,
                 from_keep,
                 expected_identity,
@@ -1056,7 +1073,7 @@ impl AppView {
         let dialog_id = self.dialog.as_ref().expect("archive dialog was just opened").id;
 
         cx.spawn(async move |this, cx| {
-            let (deletable, changed) = cx
+            let (deletable, changed, commits) = cx
                 .background_executor()
                 .spawn(async move {
                     let (deletable, target) = {
@@ -1064,20 +1081,23 @@ impl AppView {
                         let target = manager.sidebar_target(&worktree_path).filter(|_| !from_keep);
                         (manager.deletable_branch(&worktree_path), target)
                     };
-                    let changed = target.and_then(|it| it.has_uncommitted_changes().ok());
-                    (deletable, changed)
+                    let changed = target.as_ref().and_then(|it| it.has_uncommitted_changes().ok());
+                    let commits = target.and_then(|it| it.has_commits_only_in_submodules().ok());
+                    (deletable, changed, commits)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(DialogState {
                     id,
-                    dialog: Dialog::Archive { branch, uncommitted, .. },
+                    dialog: Dialog::Archive { branch, uncommitted, submodules, .. },
                     ..
                 }) = &mut this.dialog
                     && *id == dialog_id
                 {
                     *branch = ArchiveBranchState::Ready(deletable);
-                    *uncommitted = changed;
+                    if !from_keep {
+                        (*uncommitted, *submodules) = (changed, commits);
+                    }
                     cx.notify();
                 }
             });
@@ -1967,6 +1987,7 @@ impl AppView {
                 branch,
                 delete_branch,
                 uncommitted,
+                submodules,
                 deleting,
                 from_keep,
                 expected_identity,
@@ -1984,16 +2005,16 @@ impl AppView {
                 if dirty_warning.is_some() && !*dirty_confirmed {
                     let doing = if *deleting { "deleting" } else { "archiving" };
                     return self.fail_dialog(
-                        format!(
-                            "Confirm discarding uncommitted changes before {doing} this worktree."
-                        ),
+                        format!("Confirm discarding these changes before {doing} this worktree."),
                         cx,
                     );
                 }
-                let (from_keep, script) = (*from_keep, *script);
+                let (from_keep, script, deleting) = (*from_keep, *script, *deleting);
                 // Confirmed, or said by the dialog before it was submitted.
-                let agreed = dirty_warning.is_some() || (!from_keep && *uncommitted != Some(false));
-                let work = if agreed { UnsavedWork::Discard } else { UnsavedWork::Keep };
+                let work = UnsavedWork::Discard {
+                    changes: *uncommitted != Some(false),
+                    submodules: *submodules != Some(false),
+                };
                 let expected_identity = expected_identity.clone();
                 let keep_context = keep_context.clone();
                 let worktree = worktree.clone();
@@ -2038,11 +2059,9 @@ impl AppView {
                             cx,
                         );
                     }
-                    if from_keep && core.has_unsaved_editors_in_worktree(&worktree.path, cx) {
-                        return self.fail_dialog(
-                            "Cannot delete this worktree while it has unsaved editor changes. Save or close them first.",
-                            cx,
-                        );
+                    // Its editors go with its tabs, and cannot be given back.
+                    if core.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                        return self.fail_dialog(unsaved_editors_error(deleting), cx);
                     }
                 }
                 if let Some(state) = &mut self.dialog {
@@ -2669,6 +2688,7 @@ impl AppView {
                 branch,
                 delete_branch,
                 uncommitted,
+                submodules,
                 deleting,
                 from_keep,
                 dirty_warning,
@@ -2682,20 +2702,29 @@ impl AppView {
                 // What was found when it opened. What turned up since has to
                 // be confirmed (`dirty_warning`).
                 let looked = matches!(branch, ArchiveBranchState::Ready(_)) && !*from_keep;
+                let looked = looked && dirty_warning.is_none();
+                let commits = match submodules {
+                    _ if !looked => None,
+                    Some(false) => None,
+                    Some(true) => Some(
+                        "A submodule in it has commits or stashes that are on no remote branch, which will be deleted.",
+                    ),
+                    None => Some(
+                        "Whether a submodule in it has commits that are on no remote branch could not be told. Any will be deleted.",
+                    ),
+                };
                 let changes = match uncommitted {
-                    _ if !looked || dirty_warning.is_some() => None,
+                    _ if !looked => None,
                     Some(false) => None,
                     Some(true) => Some("It has uncommitted changes, which will be deleted."),
                     None => Some(
                         "Whether it has uncommitted changes could not be told. Any will be deleted.",
                     ),
                 };
-                let changes = changes.map(|changes| {
-                    div()
-                        .debug_selector(|| "archive-uncommitted".to_owned())
-                        .text_size(px(12.))
-                        .text_color(theme::yellow())
-                        .child(changes)
+                let lost = [("archive-uncommitted", changes), ("archive-submodules", commits)];
+                let lost = lost.into_iter().filter_map(|(name, lost)| {
+                    let line = div().debug_selector(|| name.to_owned()).text_size(px(12.));
+                    Some(line.text_color(theme::yellow()).child(lost?))
                 });
                 let branch_row = match branch {
                     ArchiveBranchState::Pending => Some(
@@ -2754,9 +2783,7 @@ impl AppView {
                                 .small()
                                 .checked(*dirty_confirmed)
                                 .disabled(state.busy)
-                                .label(format!(
-                                    "Discard uncommitted changes and {action} this worktree"
-                                ))
+                                .label(format!("Discard these changes and {action} this worktree"))
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         dialog: Dialog::Archive { dirty_confirmed, .. },
@@ -2782,7 +2809,7 @@ impl AppView {
                         "This removes the worktree and its directory:\n{}",
                         worktree.path
                     )))
-                    .children(changes)
+                    .children(lost)
                     .children(dirty_block)
                     .children(branch_row)
                     .into_any_element();
@@ -6584,7 +6611,7 @@ impl AppCore {
                 }
                 return;
             };
-            let allow_dirty = matches!(work, UnsavedWork::Discard);
+            let (may_lose_changes, may_lose_commits) = work.agreed();
             let host = self.host.clone();
             let paths = self.paths.clone();
             let live_mode = self.live;
@@ -6922,10 +6949,18 @@ impl AppCore {
                                     "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
                                 ));
                             }
-                            if !allow_dirty
+                            if !may_lose_changes
                                 && manager.worktree_has_uncommitted_changes(&worktree.id)?
                             {
                                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+                            }
+                            // Without changes to lose it is not forced, and
+                            // Git then keeps one with submodules anyway.
+                            if may_lose_changes
+                                && !may_lose_commits
+                                && manager.worktree_has_commits_only_in_submodules(&worktree.id)?
+                            {
+                                return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
                             }
                             if editors_changed() {
                                 return Err(VcsError::new(
@@ -6934,8 +6969,8 @@ impl AppCore {
                             }
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
-                                expected_branch.as_ref(),
-                                allow_dirty,
+expected_branch.as_ref(),
+may_lose_changes,
                                 &expected_identity,
                                 script_ran,
                             );
@@ -6974,33 +7009,39 @@ impl AppCore {
         // Changes made since the dialog looked are found here while the
         // worktree still has its tabs. Without a dialog, the caller has just
         // looked, and nothing may come between that and the tabs being ended.
-        if dialog.is_none() || !matches!(work, UnsavedWork::Keep) {
+        let (changes, submodules) = work.agreed();
+        if dialog.is_none() || (changes && submodules) {
             drop(self.remove_worktree_now(worktree, expected_branch, work, script, dialog, cx));
             return;
         }
         cx.spawn(async move |this, cx| {
             let path = worktree.path.clone();
-            let changed = cx
+            let in_the_way = cx
                 .background_executor()
                 .spawn(async move {
                     let target = manager.lock().sidebar_target(&path);
-                    target.map_or(Ok(false), |target| target.has_uncommitted_changes())
+                    target.map_or(Ok(None), |it| it.work_not_agreed_to(changes, submodules))
                 })
                 .await;
-            let in_the_way = match changed {
-                Ok(false) => None,
-                Ok(true) => Some(VcsError::new(DIRTY_WORKTREE_ERROR)),
-                Err(error) => Some(error),
-            };
-            if let Some(error) = in_the_way {
+            if let Some(error) = in_the_way.unwrap_or_else(Some) {
                 let kept = Err(NotArchived::new(error, false));
                 let epochs = std::collections::HashMap::new();
                 Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
+            // Typed in while it was looked for changes.
+            let unsaved = this.update(cx, |this, cx| {
+                if this.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                    return Some((worktree, dialog));
+                }
                 drop(this.remove_worktree_now(worktree, expected_branch, work, script, dialog, cx));
+                None
             });
+            if let Ok(Some((worktree, dialog))) = unsaved {
+                let kept = Err(NotArchived::Failed(VcsError::new(unsaved_editors_error(false))));
+                let epochs = std::collections::HashMap::new();
+                Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
+            }
         })
         .detach();
     }
@@ -7146,6 +7187,7 @@ impl AppCore {
                         let mut warnings: Vec<String> = [
                             archived.branch_delete_error,
                             archived.issue_link_error,
+                            archived.leftover,
                             ticket_warning,
                         ]
                         .into_iter()
@@ -7339,9 +7381,9 @@ impl AppCore {
                         cx.notify();
                         return None;
                     };
-                    if let NotArchived::WouldLoseWork { script_ran, .. } = &reason
+                    if let NotArchived::WouldLoseWork { why, script_ran } = &reason
                         && let Dialog::Archive {
-                            dirty_warning, dirty_confirmed, script, deleting, ..
+                            dirty_warning, dirty_confirmed, script, deleting, uncommitted, submodules, ..
                         } = &mut state.dialog
                     {
                         if *script_ran {
@@ -7351,15 +7393,28 @@ impl AppCore {
                             true => ("deleted", "delete"),
                             false => ("archived", "archive"),
                         };
+                        let (found, now) = match *why {
+                            UNCOMMITTED_CHANGES => (
+                                format!("Uncommitted changes appeared in this worktree before it was {removed}."),
+                                "Worktree now has uncommitted changes".to_owned(),
+                            ),
+                            why => (
+                                format!("This worktree was not {removed}: {why}."),
+                                format!("Worktree was not {removed}"),
+                            ),
+                        };
+                        // Confirming it counts for this, and for what was said before.
+                        match *why {
+                            SUBMODULE_COMMITS => *submodules = Some(true),
+                            _ => *uncommitted = Some(true),
+                        }
                         *dirty_warning = Some(format!(
-                            "Uncommitted changes appeared in this worktree before it was {removed}.{} Confirm below to discard them.",
+                            "{found}{} Confirm below to discard them.",
                             reason.script_hint(),
                         ));
                         *dirty_confirmed = false;
                         state.busy = false;
-                        state.error = Some(format!(
-                            "Worktree now has uncommitted changes; confirm below to {remove}."
-                        ));
+                        state.error = Some(format!("{now}; confirm below to {remove}."));
                         cx.notify();
                         return Some(app.window_id.clone());
                     }
@@ -8159,8 +8214,8 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        Scratch, add_second_worktree, app_on_repo, app_on_repo_in_root, eventually, git,
-        set_archive_script,
+        Scratch, add_second_worktree, app_on_repo, app_on_repo_in_root, edit_unsaved, eventually,
+        git, set_archive_script,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -9699,6 +9754,12 @@ mod tests {
         // Its tabs were ended for the script, and wait for the answer. Were the
         // app quit now, it would still be known where the worktree was moved to.
         assert!(!has_tabs(cx) && detached_tabs(cx).is_none());
+        // So would what its other window had open.
+        core.read_with(cx, |core, _| {
+            let saved = core.snapshot_windows_for_persistence().unwrap();
+            let other = saved.iter().find(|window| window.detached).unwrap();
+            assert!(other.pane_tree.is_some());
+        });
         core.read_with(cx, |core, _| assert!(core.moved_worktrees.get(&path).is_some()));
 
         // Kept: the windows get its tabs back, and it is what it was.
@@ -9784,7 +9845,12 @@ mod tests {
         core.update(cx, |core, cx| {
             let worktree = core.worktrees.values().flatten().find(|it| it.path == unasked);
             let worktree = worktree.unwrap().clone();
-            core.archive_worktree_now(worktree, None, UnsavedWork::Discard, cx);
+            core.archive_worktree_now(
+                worktree,
+                None,
+                UnsavedWork::Discard { changes: true, submodules: true },
+                cx,
+            );
         });
         eventually(cx, "the user is told", |cx| {
             core.read_with(cx, |core, _| {
@@ -9796,6 +9862,73 @@ mod tests {
         assert!(work(&unasked).exists());
         assert!(has_tabs(cx), "it has its tabs back");
         core.read_with(cx, |core, _| assert!(core.set_aside.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn commits_in_a_submodule_are_told_of_before_anything_is_ended(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let runs = scratch.config.join("script-runs");
+        let script = format!("echo ran >> '{}'", runs.display());
+        set_archive_script(&scratch, &script, &view, cx);
+        // A repository committed in the worktree, with a commit of its own.
+        let with_commit = |name: &str, cx: &mut VisualTestContext| {
+            let path = add_second_worktree(&scratch, name, &view, cx);
+            let library = Path::new(&path).join("library");
+            std::fs::create_dir(&library).unwrap();
+            let who = ["-c", "user.name=T", "-c", "user.email=t@e.test"];
+            let commit = ["commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "own"];
+            git(&library, &["init", "-q"]);
+            git(&library, &[&who[..], &commit].concat());
+            path
+        };
+        let commit = |path: &str| {
+            let who = ["-c", "user.name=T", "-c", "user.email=t@e.test"];
+            git(Path::new(path), &["-c", "advice.addEmbeddedRepo=false", "add", "library"]);
+            let commit = ["commit", "-q", "--no-gpg-sign", "-m", "library"];
+            git(Path::new(path), &[&who[..], &commit].concat());
+        };
+
+        let path = with_commit("told", cx);
+        commit(&path);
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("archive-submodules").is_some());
+        assert!(cx.debug_bounds("archive-uncommitted").is_none());
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        // Turned up since the dialog looked: asked about, and the script not run.
+        let path = with_commit("later", cx);
+        let library = Path::new(&path).join("library");
+        let away = scratch.config.join("library");
+        std::fs::rename(&library, &away).unwrap();
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        std::fs::rename(&away, &library).unwrap();
+        commit(&path);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let said = changes_turned_up(&view, cx);
+        assert!(said.contains("a submodule in it has commits"), "{said}");
+        assert!(!runs.exists() && library.exists());
+        confirm_discarding(&view, cx);
+        assert!(runs.exists() && !Path::new(&path).exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_with_unsaved_edits_in_an_editor_is_not_archived(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        let editor = edit_unsaved(&view, &path, cx);
+
+        ask_to_archive(&view, &path, cx);
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            let state = app.dialog.as_ref().unwrap();
+            let error = state.error.as_deref().unwrap();
+            assert!(!state.busy && error.contains("unsaved editor changes"), "{error}");
+        });
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
+        assert!(!Path::new(&path).join("handoff.txt").exists(), "nothing was begun");
     }
 
     #[gpui_kit::test]

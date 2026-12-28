@@ -16,7 +16,7 @@ use tempest_core::hosts::HostFolders;
 use tempest_core::placement::{
     self, Candidate, MachineLoad, Placed, Placement, PlacementConfig, Snapshot, Want,
 };
-use tempest_hc::{HcClient, HcTerminal, labels};
+use tempest_hc::{HcClient, HcError, HcTerminal, labels};
 
 /// What an [`HcRunner`] is given to.
 pub use tempest_core::{host_worktrees, hosts};
@@ -94,22 +94,20 @@ pub fn host_load(client: &HcClient, machine: &str) -> Option<MachineLoad> {
 
 /// The hosts that could take a new worktree: connected, set to take work,
 /// allowed for the repository, and accepted by `eligible`, which is asked last
-/// (it may have to ask the host).
+/// (it may have to ask the host). `Err` if herdr-core did not list them.
 pub fn candidate_hosts(
     client: &HcClient,
     host_folders: &HostFolders,
     allowed: &AutomaticHosts,
     eligible: &dyn Fn(&str) -> bool,
-) -> Vec<String> {
-    client
-        .machines()
-        .unwrap_or_default()
-        .into_iter()
+) -> Result<Vec<String>, HcError> {
+    let machines = client.machines()?.into_iter();
+    Ok(machines
         .filter(|machine| machine.is_connected())
         .map(|machine| machine.name)
         .filter(|machine| host_folders.takes_work(machine) && allowed.allows(machine))
         .filter(|machine| eligible(machine))
-        .collect()
+        .collect())
 }
 
 /// Measure this Mac and `hosts` (asked all at once) for a placement.
@@ -175,7 +173,7 @@ pub fn place_new_worktree(
     let here = snapshot(client, config, host_folders, &[]);
     let busy = matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) });
     let measured = if busy {
-        let hosts = candidate_hosts(client, host_folders, allowed, eligible);
+        let hosts = candidate_hosts(client, host_folders, allowed, eligible).unwrap_or_default();
         snapshot(client, config, host_folders, &hosts)
     } else {
         here

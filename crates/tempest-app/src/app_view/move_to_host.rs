@@ -5712,6 +5712,7 @@ mod tests {
                 path: "/data/app".into(),
                 branch: Some("feat".into()),
             }],
+            unsure: Vec::new(),
             moved: Some(hosts::MovedMain {
                 kept: "/srv/app".into(),
                 path: "/data/app".into(),

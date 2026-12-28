@@ -258,6 +258,32 @@ pub(super) fn add_second_worktree(
     wt_path
 }
 
+/// Open `notes.txt` of a worktree in the built-in editor and type in it.
+pub(super) fn edit_unsaved(
+    view: &Entity<AppView>,
+    worktree: &str,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::editor_view::EditorView> {
+    let file = std::path::Path::new(worktree).join("notes.txt").to_string_lossy().into_owned();
+    view.update_in(cx, |app, window, cx| {
+        app.select_worktree(worktree, window, cx);
+        app.open_file(&file, None, None, window, cx);
+    });
+    let mut editor = None;
+    eventually(cx, "the file is open", |cx| {
+        editor = view.read_with(cx, |app, cx| {
+            let editors = &app.core.read(cx).editors;
+            editors.values().find(|editor| editor.read(cx).is_ready()).cloned()
+        });
+        editor.is_some()
+    });
+    let editor = editor.unwrap();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_text_for_test("typed and not saved\n", window, cx);
+    });
+    editor
+}
+
 /// Give the scratch repository an archive script.
 pub(super) fn set_archive_script(
     scratch: &Scratch,

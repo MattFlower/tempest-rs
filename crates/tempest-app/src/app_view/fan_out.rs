@@ -23,6 +23,7 @@ use tempest_core::fan_out::{
     FanOutStore, MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, plan_keep_cleanup, plan_run,
     reserve_agent_slots,
 };
+use tempest_core::host_worktrees::{self, FoundAt};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
@@ -455,13 +456,19 @@ impl AppCore {
                     let host = host.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            let changes =
-                                manager.lock().worktree_has_uncommitted_changes(&worktree.id);
+                            let (changes, commits) = {
+                                let manager = manager.lock();
+                                let commits =
+                                    manager.worktree_has_commits_only_in_submodules(&worktree.id);
+                                (manager.worktree_has_uncommitted_changes(&worktree.id), commits)
+                            };
+                            // There may be some where that could not be told.
+                            let commits = commits != Ok(false);
                             // Last, so that it is as fresh as can be.
                             let terminals = host.hosted().map_err(|error| {
                                 format!("what its tabs are doing could not be told ({error}).")
                             })?;
-                            Ok((terminals, changes))
+                            Ok((terminals, changes, commits))
                         })
                         .await
                 }
@@ -472,7 +479,7 @@ impl AppCore {
             // may end before it is there, which says the same.
             let decided = this.update(cx, |this, cx| {
                 let refused = |reason| Some((ArchiveVerdict::Refused { reason }, None, Vec::new()));
-                let (terminals, changes) = match looked {
+                let (terminals, changes, commits) = match looked {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
                 };
@@ -503,7 +510,8 @@ impl AppCore {
                 };
                 let changes = changes.map_err(|error| error.0);
                 let now = now_ms();
-                let (verdict, report) = ArchiveVerdict::on(&request, &told, busy, changes, now);
+                let (verdict, report) =
+                    ArchiveVerdict::on(&request, &told, busy, changes, commits, now);
                 if verdict != ArchiveVerdict::Archiving {
                     return Some((verdict, Some(report), Vec::new()));
                 }
@@ -515,9 +523,9 @@ impl AppCore {
                 );
                 // It is gone by the time its archive script writes something,
                 // so the user is told of that (`kept_notice`).
-                let work = match told.confirms_loss(&request, now) {
-                    true => UnsavedWork::Discard,
-                    false => UnsavedWork::Keep,
+                let work = UnsavedWork::Discard {
+                    changes: told.confirms_loss(&request, now),
+                    submodules: told.confirms_submodules(&request, now),
                 };
                 this.archive_worktree_now(worktree, None, work, cx);
                 Some((verdict, None, there))
@@ -1792,34 +1800,41 @@ impl AppView {
                     // cannot drive destructive Keep cleanup).
                     // A contestant on a host is the one made for the run when
                     // its host's git lists it at its path, on its branch.
-                    let found_on_host = |snap: &SiblingSnapshot| -> Option<String> {
+                    // `Err` when the host could not tell.
+                    let found_on_host = |snap: &SiblingSnapshot| -> Result<Option<String>, String> {
                         let (Some((machine, repo, branch)), Some(client), Some((_, there))) = (
                             &snap.on_host,
                             &client,
                             tempest_core::hosts::parse_host_path(&snap.path),
                         ) else {
-                            return None;
+                            return Ok(None);
                         };
                         if repo.is_empty() {
-                            return None;
+                            return Ok(None);
                         }
                         let runner = tempest_control::placement::HcRunner {
                             client: client.clone(),
                             machine: machine.clone(),
                         };
                         // By git's path, which is the one to delete.
-                        tempest_core::host_worktrees::worktree_at(&runner, repo, there)
-                            .ok()
-                            .flatten()
-                            .filter(|found| found.branch.as_deref() == Some(branch))
-                            .map(|found| found.path)
+                        match host_worktrees::worktree_at(&runner, repo, there)? {
+                            FoundAt::Worktree(found) => {
+                                let is_it = found.branch.as_deref() == Some(branch.as_str());
+                                Ok(is_it.then_some(found.path))
+                            }
+                            FoundAt::Nothing => Ok(None),
+                            FoundAt::Unsure => Err(host_worktrees::not_told(there)),
+                        }
                     };
+                    let mut untold = None;
                     let winner_identity = snapshots
                         .iter()
                         .find(|s| s.path == kept_path_bg)
                         .and_then(|winner| {
                             if winner.on_host.is_some() {
-                                return found_on_host(winner).map(|_| WinnerIdentity::Host);
+                                let found = found_on_host(winner);
+                                let found = found.map_err(|error| untold = Some(error)).ok()?;
+                                return found.map(|_| WinnerIdentity::Host);
                             }
                             let path = Path::new(&winner.path);
                             if winner.worktree.is_none() || !path.exists() {
@@ -1828,6 +1843,9 @@ impl AppView {
                             let id = winner.expected_identity.as_ref()?;
                             id.matches(path).then(|| WinnerIdentity::Local(id.clone()))
                         });
+                    if let Some(error) = untold {
+                        return Err(format!("Cannot keep {kept_name_bg}: {error}. Try again."));
+                    }
                     let Some(winner_identity) = winner_identity else {
                         return Err(format!(
                             "Cannot keep {kept_name_bg}: its worktree identity was not recorded, or the worktree is missing or was replaced."
@@ -1866,6 +1884,15 @@ impl AppView {
                     for snap in snapshots {
                         if let Some((machine, repo, branch)) = snap.on_host.clone() {
                             let there = found_on_host(&snap);
+                            if let Err(error) = &there
+                                && snap.path != kept_path_bg
+                            {
+                                unrecorded_siblings.push(format!(
+                                    "{} ({error}; delete it later if intended.)",
+                                    snap.name
+                                ));
+                            }
+                            let there = there.ok().flatten();
                             let found = there.is_some();
                             let there = there.unwrap_or_default();
                             let has_uncommitted = if found {
@@ -2176,9 +2203,7 @@ impl AppView {
                                 loser.name, loser.machine
                             ));
                             // By the path the run has it by, not git's.
-                            if let Some(folder) = folders.remove(&loser.path)
-                                && folder.path != loser.there
-                            {
+                            if let Some(folder) = folders.remove(&loser.path) {
                                 this.core.update(cx, |core, _| {
                                     core.host_folders.put_back(folder, &loser.there)
                                 });
@@ -5453,7 +5478,8 @@ mod archive_tests {
                 busy_tabs: Vec::new(),
                 more_busy_tabs: 0,
                 uncommitted_changes: true,
-                changes_unknown: None
+                changes_unknown: None,
+                submodule_commits: false,
             }
         );
         assert!(Path::new(&worktree).exists());
@@ -5472,7 +5498,8 @@ mod archive_tests {
                 busy_tabs: vec![BusyTab::new("The late", Some("late".to_owned()), waits)],
                 more_busy_tabs: 0,
                 uncommitted_changes: false,
-                changes_unknown: None
+                changes_unknown: None,
+                submodule_commits: false,
             }
         );
         assert!(Path::new(&worktree).exists() && live(&host, &late));
@@ -5553,6 +5580,7 @@ mod archive_tests {
             more_busy_tabs: 0,
             uncommitted_changes: true,
             changes_unknown: None,
+            submodule_commits: false,
         };
         let ask = |sure, cx: &mut VisualTestContext| {
             let request = ArchiveRequest::new(sure, sure, now_ms());

@@ -8412,6 +8412,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_ticket_waits_for_a_list_of_the_hosts_when_there_is_none(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, _home)) = linux_host("nl", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        // Asked for once to see which hosts there are, and again to see which
+        // machine the name of each leads to.
+        for lost in [1, 2] {
+            let left = Arc::new(AtomicUsize::new(0));
+            let counted = left.clone();
+            let socket = host.local_core.spoiling_answers(move |method| {
+                let is_lost =
+                    method == "machine.list" && counted.fetch_sub(1, Ordering::Relaxed) == 1;
+                is_lost.then_some(tempest_hc::Spoilt::Lost)
+            });
+            let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+            let hosts = view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.set_takes_work("box", true);
+                    let runner: RunnerOn = Box::new(|machine| panic!("{machine} is not asked"));
+                    TicketHosts::new(TicketHostsParts {
+                        core: Some((client, runner)),
+                        manager: core.manager.clone().unwrap(),
+                        paths: core.paths.clone(),
+                        config: Default::default(),
+                        folders: core.host_folders.clone(),
+                        allowed: Default::default(),
+                        repo: repo.clone(),
+                        agent: AgentKind::Claude,
+                        systems: Default::default(),
+                        own: Vec::new(),
+                        made_clones: core.made_clones.clone(),
+                    })
+                })
+            });
+            left.store(lost, Ordering::Relaxed);
+            assert_eq!(
+                hosts.place(&[HostOs::Linux]).err().as_deref(),
+                Some("herdr-core did not say which hosts are connected"),
+                "{lost}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
     fn a_busy_mac_keeps_an_unlabelled_ticket_here_when_no_same_system_host_has_room(
         cx: &mut TestAppContext,
     ) {

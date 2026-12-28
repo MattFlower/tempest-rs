@@ -536,6 +536,20 @@ impl PausedMonitor {
     pub fn config(&self) -> &PrMonitorConfig {
         &self.state.config
     }
+
+    /// As [`PrMonitorStore::finish_approve_draft`], for a reply that was being
+    /// posted when the monitor was stopped. Returns whether it is one of its.
+    pub fn finish_approve_draft(&mut self, draft_id: &str, result: &Result<(), String>) -> bool {
+        let Some(draft) = self.drafts.iter_mut().find(|draft| draft.id == draft_id) else {
+            return false;
+        };
+        draft.failure_message = result.as_ref().err().cloned();
+        draft.status = match result {
+            Ok(()) => DraftStatus::Sent,
+            Err(_) => DraftStatus::Failed,
+        };
+        true
+    }
 }
 
 /// Pure in-memory orchestrator for all active PR monitors and their drafts.
@@ -1235,6 +1249,35 @@ esac
         let parsed: Value = serde_json::from_str(&reply_body).unwrap();
         assert_eq!(parsed["body"], "Added nil guard.");
         assert!(stub.log().contains("repos/owner/repo/pulls/7/comments/101/replies"));
+    }
+
+    #[test]
+    fn a_reply_that_was_being_posted_when_its_monitor_stopped_is_told_how_it_ended() {
+        let post = |result: Result<(), String>| {
+            let mut store = PrMonitorStore::new();
+            let path = "/tmp/wt";
+            store.start_monitor(PrMonitorConfig {
+                worktree_path: path.into(),
+                pr_number: 9,
+                pr_url: "https://github.com/owner/repo/pull/9".into(),
+                owner: "owner".into(),
+                repo: "repo".into(),
+            });
+            let at = "2026-04-01T10:06:30Z".to_owned();
+            let (_, draft, _) = store.receive_draft("wt", make_post_body("PRRC_1"), at).unwrap();
+            store.drafts.approve_draft(&draft.id);
+            let mut paused = store.paused_monitor(path).unwrap();
+            store.stop_monitor(path);
+            assert!(store.finish_approve_draft(&draft.id, result.clone()).is_none());
+            assert!(!paused.finish_approve_draft("another", &result));
+            assert!(paused.finish_approve_draft(&draft.id, &result));
+            store.resume_monitor(paused);
+            store.drafts.get_draft_by_id(&draft.id).unwrap().clone()
+        };
+        assert_eq!(post(Ok(())).status, DraftStatus::Sent);
+        let failed = post(Err("no network".into()));
+        assert_eq!(failed.status, DraftStatus::Failed);
+        assert_eq!(failed.failure_message.as_deref(), Some("no network"));
     }
 
     #[test]

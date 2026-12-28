@@ -26,7 +26,7 @@ use crate::config::{
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
 use crate::redact::{without_secrets_in_output, without_sign_ins};
-use crate::types::{UNCOMMITTED_CHANGES, VcsType};
+use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
     detect_vcs, detect_vcs_type, path_created_ms,
@@ -517,6 +517,21 @@ impl SidebarTarget {
     pub fn has_uncommitted_changes(&self) -> Result<bool, VcsError> {
         self.provider.has_uncommitted_changes(Path::new(&self.worktree_path))
     }
+
+    /// Whether a submodule in it has commits or stashes that would be lost with it.
+    pub fn has_commits_only_in_submodules(&self) -> Result<bool, VcsError> {
+        self.provider.has_commits_only_in_submodules(Path::new(&self.worktree_path))
+    }
+
+    /// What would be lost with the worktree, but for what it was agreed to lose.
+    pub fn work_not_agreed_to(
+        &self,
+        changes: bool,
+        submodules: bool,
+    ) -> Result<Option<VcsError>, VcsError> {
+        let path = Path::new(&self.worktree_path);
+        work_not_agreed_to(self.provider.as_ref(), path, changes, submodules)
+    }
 }
 
 /// Policy controlling whether and how a repository's prepare script runs
@@ -592,13 +607,21 @@ pub struct ArchivedWorktree {
     pub issue_link_error: Option<String>,
     /// The issue that was linked to this worktree before archiving, if any.
     pub removed_issue_link: Option<crate::issue::LinkedIssue>,
+    /// Part of its directory could not be deleted. It is no worktree any more.
+    pub leftover: Option<String>,
 }
 
 /// What archiving does about work in the worktree that would be lost.
 #[derive(Default)]
 pub enum UnsavedWork {
-    /// It was agreed to lose it.
-    Discard,
+    /// It was agreed to lose what is true here, by somebody who was told of
+    /// it. Anything else stops the archive as with `Keep`.
+    Discard {
+        /// Uncommitted changes.
+        changes: bool,
+        /// Commits and stashes of a submodule ([`SUBMODULE_COMMITS`]).
+        submodules: bool,
+    },
     /// Nobody agreed to lose it: uncommitted changes stop the archive, also
     /// ones that turn up while the archive script runs.
     #[default]
@@ -607,6 +630,16 @@ pub enum UnsavedWork {
     /// uncommitted changes can be the pull request that is done
     /// ([`crate::pr::watch::archive_blocker`]).
     KeepIf(WouldLose),
+}
+
+impl UnsavedWork {
+    /// Whether it was agreed to lose uncommitted changes, and a submodule's commits.
+    pub fn agreed(&self) -> (bool, bool) {
+        match self {
+            UnsavedWork::Discard { changes, submodules } => (*changes, *submodules),
+            UnsavedWork::Keep | UnsavedWork::KeepIf(_) => (false, false),
+        }
+    }
 }
 
 /// Why removing the worktree at a path would lose work, if it would.
@@ -640,11 +673,12 @@ pub enum NotArchived {
 
 impl NotArchived {
     pub fn new(error: VcsError, script_ran: bool) -> NotArchived {
-        if error.0 == crate::vcs::DIRTY_WORKTREE_ERROR {
-            NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran }
-        } else {
-            NotArchived::Failed(error)
-        }
+        let why = match error.0.as_str() {
+            crate::vcs::DIRTY_WORKTREE_ERROR => UNCOMMITTED_CHANGES,
+            crate::vcs::SUBMODULE_COMMITS_ERROR => SUBMODULE_COMMITS,
+            _ => return NotArchived::Failed(error),
+        };
+        NotArchived::WouldLoseWork { why, script_ran }
     }
 
     /// That the archive script may be behind what keeps a worktree, to be said
@@ -811,9 +845,32 @@ fn work_to_lose(
     if provider.vcs_type() == VcsType::Jj && provider.has_changes_in_no_commit(path)? {
         return Ok(Some(UNCOMMITTED_CHANGES));
     }
+    if provider.has_commits_only_in_submodules(path)? {
+        return Ok(Some(SUBMODULE_COMMITS));
+    }
     // Last, as every look at a Jujutsu worktree takes the files as they are
     // into its commit: this is the one that is checked.
     Ok(would_lose(path))
+}
+
+/// What is in a worktree that would be lost with it, except for what it was
+/// agreed to lose.
+fn work_not_agreed_to(
+    provider: &dyn VcsProvider,
+    path: &Path,
+    changes: bool,
+    submodules: bool,
+) -> Result<Option<VcsError>, VcsError> {
+    if is_gone(path) {
+        return Ok(None);
+    }
+    if !changes && provider.has_uncommitted_changes(path)? {
+        return Ok(Some(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
+    }
+    if !submodules && provider.has_commits_only_in_submodules(path)? {
+        return Ok(Some(VcsError::new(crate::vcs::SUBMODULE_COMMITS_ERROR)));
+    }
+    Ok(None)
 }
 
 /// Whether nothing is at `path` any more, as after a script that removed it.
@@ -1773,7 +1830,15 @@ impl WorktreeManager {
         // it is in, a worktree counts as one, and could be agreed to be lost.
         self.refuse_if_it_holds_others(worktree)?;
         let removal = match work {
-            UnsavedWork::Discard => Removal::Forced,
+            UnsavedWork::Discard { changes, submodules } => {
+                let path = Path::new(&worktree.path);
+                if let Some(error) =
+                    work_not_agreed_to(entry.provider.as_ref(), path, *changes, *submodules)?
+                {
+                    return Err(NotArchived::new(error, script_ran));
+                }
+                if *changes || *submodules { Removal::Forced } else { Removal::Clean }
+            }
             UnsavedWork::Keep => Removal::Clean,
             UnsavedWork::KeepIf(would_lose) => {
                 let provider = entry.provider.as_ref();
@@ -1868,6 +1933,18 @@ impl WorktreeManager {
         let entry = &self.repos[repo_index];
         let path = Path::new(&entry.worktrees[index].path);
         entry.provider.has_uncommitted_changes(path)
+    }
+
+    /// Whether a submodule in `worktree_id` has commits or stashes that would be
+    /// lost with it.
+    pub fn worktree_has_commits_only_in_submodules(
+        &self,
+        worktree_id: &str,
+    ) -> Result<bool, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        entry.provider.has_commits_only_in_submodules(Path::new(&entry.worktrees[index].path))
     }
 
     /// Phase 1 of checked Keep deletion: verifies `expected_identity`, runs the
@@ -2036,6 +2113,12 @@ impl WorktreeManager {
                 }
             }
         };
+        let is_listed = || {
+            let listed = self.list_worktrees(&entry.repo, provider.as_ref());
+            listed.map(|listed| listed.iter().any(|it| it.path == worktree.path))
+        };
+        let was_listed = matches!(is_listed(), Ok(true));
+        let mut leftover = None;
         // The last check, as one can be made at any time until the removal.
         self.refuse_if_it_holds_others(&worktree)?;
         let removed = match removal {
@@ -2045,7 +2128,21 @@ impl WorktreeManager {
                 provider.archive_worktree_checked(&worktree.name, path, forced)
             }
         };
-        removed.map_err(kept)?;
+        if let Err(error) = removed {
+            // The VCS drops a worktree also when it cannot delete all of its
+            // directory. What is left is no worktree to go on working in.
+            if !was_listed || !matches!(is_listed(), Ok(false)) {
+                return Err(kept(error));
+            }
+            leftover = (!is_gone(path)).then(|| {
+                format!(
+                    "Archived {}, but part of its folder could not be deleted. It is still at {}: {}",
+                    worktree.name,
+                    worktree.path,
+                    error.0.trim()
+                )
+            });
+        }
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
         let mut removed_issue_link = None;
         let issue_link_error =
@@ -2078,7 +2175,7 @@ impl WorktreeManager {
             }),
             None => stale_notice,
         };
-        Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link })
+        Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link, leftover })
     }
 
     /// Ask the VCS again which worktrees a repository has, and look again
@@ -2515,6 +2612,7 @@ mod tests {
                 branch_delete_error: None,
                 issue_link_error: None,
                 removed_issue_link: None,
+                leftover: None,
             }
         );
         assert!(!Path::new(&renamed.new_path).exists());
@@ -2642,7 +2740,7 @@ mod tests {
             .archive_worktree_deleting_branch(
                 &asked.id,
                 Some(&seen),
-                &UnsavedWork::Discard,
+                &UnsavedWork::Discard { changes: true, submodules: true },
                 ArchiveScript::Run,
             )
             .unwrap();
@@ -2716,7 +2814,7 @@ mod tests {
             .map_err(VcsError::from)
             .unwrap_err();
         assert!(refused.0.contains("submodules"), "{refused:?}");
-        sh(&path.join("lib"), "git rev-parse -q --verify refs/stash");
+        sh(&path.join("lib"), "git stash drop -q");
 
         let mut archive = || {
             manager.archive_worktree_deleting_branch(
@@ -2733,10 +2831,119 @@ mod tests {
         assert_eq!(archive(), Err(kept));
         assert!(path.join("lib/new.txt").exists());
 
-        // Git removes no worktree with a submodule in it unless forced.
+        // Nor of a commit on a branch of its own, or a stash.
         std::fs::remove_file(path.join("lib/new.txt")).unwrap();
+        let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
+        let lib = path.join("lib");
+        for (make, drop) in [
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own && git checkout -q -",
+                "git branch -q -D own",
+            ),
+            ("echo more >> file.txt && git stash -q", "git stash drop -q"),
+            // A tag of the user's own is no copy, nor is what was fetched from here.
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own && git tag own \
+                 && git checkout -q - && git branch -q -D own",
+                "git tag -d own > /dev/null",
+            ),
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own \
+                 && git fetch -q . own:other && git checkout -q -",
+                "git branch -q -D own other",
+            ),
+        ] {
+            sh(&lib, make);
+            sh(path, "test -z \"$(git status --porcelain --ignore-submodules=none)\"");
+            assert_eq!(archive(), Err(kept.clone()), "{make}");
+            assert!(lib.join(".git").exists());
+            sh(&lib, drop);
+        }
+
+        // Agreeing to lose uncommitted changes is not agreeing to lose commits.
+        sh(&lib, "git checkout -q -b own && git commit -q --allow-empty -m own");
+        std::fs::write(path.join("lib/new.txt"), "new").unwrap();
+        let mut discard = |changes, submodules| {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Discard { changes, submodules },
+                ArchiveScript::Run,
+            )
+        };
+        assert_eq!(discard(true, false), Err(kept.clone()));
+        let changed = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        assert_eq!(discard(false, true), Err(changed));
+        std::fs::remove_file(path.join("lib/new.txt")).unwrap();
+        sh(&lib, "git checkout -q - && git branch -q -D own");
+
+        // A repository can be committed without `.gitmodules` listing it.
+        sh(path, "git clone -q lib unlisted && git add unlisted 2> /dev/null");
+        sh(path, "git commit -q -m unlisted");
+
+        // It is still found when the submodule's directory is gone.
+        sh(&lib, "git checkout -q -b own && git commit -q --allow-empty -m own");
+        std::fs::rename(&lib, path.join("moved")).unwrap();
+        let only_there = |provider: &dyn VcsProvider| provider.has_commits_only_in_submodules(path);
+        let provider = manager.provider_for_worktree(&worktree.path).unwrap().1.provider.clone();
+        assert_eq!(only_there(provider.as_ref()), Ok(true));
+        std::fs::rename(path.join("moved"), &lib).unwrap();
+        sh(&lib, "git checkout -q - && git branch -q -D own");
+        std::fs::rename(&lib, path.join("moved")).unwrap();
+        assert_eq!(only_there(provider.as_ref()), Ok(false));
+        std::fs::rename(path.join("moved"), &lib).unwrap();
+
+        // Git removes no worktree with a submodule in it unless forced.
+        let mut archive = || {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+        };
         archive().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_worktree_git_removes_only_in_part_is_archived() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
+        let path = Path::new(&worktree.path);
+        // A file in a directory that may not be written to cannot be deleted.
+        sh(path, "mkdir stuck && echo x > stuck/file && git add . && git commit -q -m stuck");
+        sh(path, "chmod 555 stuck");
+        let provider = manager.provider_for_worktree(&worktree.path).unwrap().1.provider.clone();
+        let at = provider.branch_target("done").unwrap().unwrap();
+        let archived = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            Some(&BranchAt { name: "done".to_owned(), at }),
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        sh(path, "chmod 755 stuck");
+        let archived = archived.unwrap();
+        let leftover = archived.leftover.expect("the user is told");
+        assert!(leftover.contains(&worktree.path), "{leftover}");
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(path.join("stuck/file").exists());
+        let repo_id = stable_id(&worktree.repo_path);
+        assert_eq!(names(&manager.worktrees(&repo_id)), ["default"]);
+        assert_eq!(names(&manager.refresh_worktrees(&repo_id)), ["default"]);
+
+        // One that could not be removed at all is still there, and kept.
+        let locked = manager.create_worktree(&repo_id, "locked", None, false).unwrap().worktree;
+        sh(Path::new(&locked.path), "git worktree lock .");
+        let kept = manager.archive_worktree_deleting_branch(
+            &locked.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert!(matches!(kept, Err(NotArchived::Failed(_))), "{kept:?}");
+        assert_eq!(names(&manager.worktrees(&repo_id)), ["default", "locked"]);
     }
 
     #[test]
@@ -2830,7 +3037,10 @@ mod tests {
         let mut archive = |work: &UnsavedWork, script| {
             manager.archive_worktree_deleting_branch(&worktree.id, Some(&done), work, script)
         };
-        assert_eq!(archive(&UnsavedWork::Discard, skip), Err(kept.clone()));
+        assert_eq!(
+            archive(&UnsavedWork::Discard { changes: true, submodules: true }, skip),
+            Err(kept.clone())
+        );
         let nothing_lost = UnsavedWork::KeepIf(Box::new(|_| None));
         assert_eq!(archive(&nothing_lost, skip), Err(kept.clone()));
         let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();

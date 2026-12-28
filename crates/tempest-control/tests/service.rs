@@ -41,6 +41,10 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Takes what is typed and never says what it is doing, as an agent without
+/// hooks.
+const SILENT_AGENT: &str = "#!/bin/sh\nexec cat\n";
+
 struct Scratch {
     socket: PathBuf,
     client: HcClient,
@@ -313,6 +317,7 @@ fn what_cannot_be_observed_is_refused_up_front() {
     };
     let mut shell = scratch.control(None);
     // Launched without the hook helper: nothing will report its turns.
+    std::fs::write(scratch.dir.path().join("fake-agent"), SILENT_AGENT).unwrap();
     let agent = launch(&mut shell, AgentKind::Claude, None);
     let refused = shell.wait(&agent, WaitTarget::Idle, LONG).unwrap();
     assert_eq!(
@@ -4278,6 +4283,7 @@ fn an_answer_to_an_archive_request_stays_until_it_is_read() {
         more_busy_tabs: 0,
         uncommitted_changes: true,
         changes_unknown: None,
+        submodule_commits: false,
     };
     let answered = || {
         let labels = scratch.client.get(&address).unwrap().labels;
@@ -4366,18 +4372,21 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
                 more_busy_tabs: 2,
                 uncommitted_changes: true,
                 changes_unknown: None,
+                submodule_commits: false,
             },
             ArchiveVerdict::Unconfirmed {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 0,
                 uncommitted_changes: false,
                 changes_unknown: None,
+                submodule_commits: false,
             },
             ArchiveVerdict::Unconfirmed {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 0,
                 uncommitted_changes: true,
                 changes_unknown: Some("fatal: bad index".into()),
+                submodule_commits: false,
             },
             ArchiveVerdict::Refused { reason: "it is the repository's own folder.".into() },
             ArchiveVerdict::Archiving,

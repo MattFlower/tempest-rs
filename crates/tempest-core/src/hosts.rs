@@ -1108,6 +1108,10 @@ pub struct HostListing {
     /// Once it had answered.
     pub answered: Instant,
     pub worktrees: Vec<ListedHostWorktree>,
+    /// Those git lists of which the machine did not tell in time whether they are
+    /// another repository's by now. They are not to be taken for this one's, nor
+    /// for gone: what is kept of them stays as it is.
+    pub unsure: Vec<ListedHostWorktree>,
     /// The main checkout, when git lists no worktree by the path it was asked
     /// about: that path goes through a link, and git resolves links.
     pub moved: Option<MovedMain>,
@@ -1153,8 +1157,16 @@ impl HostListing {
             asked: prepared,
             answered: made,
             worktrees: vec![worktree],
+            unsure: Vec::new(),
             moved: None,
             linked: Vec::new(),
+        }
+    }
+
+    /// Take the worktree at `path` for this repository's, as Tempest just made it.
+    pub fn is_known(&mut self, path: &str) {
+        if let Some(at) = self.unsure.iter().position(|worktree| worktree.path == path) {
+            self.worktrees.push(self.unsure.remove(at));
         }
     }
 
@@ -1799,7 +1811,7 @@ impl HostFolders {
         // answered there. A worktree is there as well by a path that leads to it.
         let listed = |path: &str| {
             path == repo_path
-                || listing.worktrees.iter().any(|worktree| {
+                || listing.worktrees.iter().chain(&listing.unsure).any(|worktree| {
                     worktree.path == path
                         || listing.kept_path(repo_path, &worktree.path) == path
                         || leads_to(path, &worktree.path)
@@ -4186,6 +4198,7 @@ mod tests {
             asked: at(seconds.start),
             answered: at(seconds.end),
             worktrees: worktrees.collect(),
+            unsure: Vec::new(),
             moved: None,
             linked: Vec::new(),
         }
@@ -4396,6 +4409,49 @@ mod tests {
         let synced = kept.sync_worktrees("box", "/r", &listing(start, 6..7, &ours), &[]);
         assert_eq!(synced.contested, [("ssh://box/task".to_owned(), "/other".to_owned())]);
         assert_eq!(task(&kept), is("/other", "theirs"));
+    }
+
+    /// The host did not say in time whose the worktree at a path is.
+    #[test]
+    fn a_worktree_nobody_could_tell_about_stays_as_it_is_kept() {
+        let start = Instant::now();
+        let task = || ListedHostWorktree { path: "/task".into(), branch: Some("old".into()) };
+        let unsure = |seconds| HostListing {
+            unsure: vec![task()],
+            ..listing(start, seconds, &[("/r", None)])
+        };
+        let ours = [("/r", None), ("/task", Some("ours"))];
+        let theirs = [("/other", None), ("/task", Some("theirs"))];
+        let kept_as = |kept: &HostFolders| {
+            kept.find("ssh://box/task").map(|folder| (folder.repo.clone(), folder.branch.clone()))
+        };
+        let gone = task_is_gone();
+
+        // This repository's, another's, a plain folder, and none.
+        let of_ours = two_repos(&listing(start, 0..1, &ours), &listing(start, 0..1, &theirs[..1]));
+        let of_theirs =
+            two_repos(&listing(start, 0..1, &ours[..1]), &listing(start, 0..1, &theirs));
+        let mut plain = of_ours.clone();
+        assert!(plain.hand_over(
+            "box",
+            "/r",
+            "/task",
+            None,
+            start + std::time::Duration::from_secs(1)
+        ));
+        let none =
+            two_repos(&listing(start, 0..1, &ours[..1]), &listing(start, 0..1, &theirs[..1]));
+        for mut kept in [of_ours, of_theirs, plain, none] {
+            let before = kept_as(&kept);
+            let synced = kept.sync_worktrees("box", "/r", &unsure(2..3), &gone);
+            assert_eq!(synced, SyncedWorktrees::default());
+            assert!(!kept.add_listed("box", "/r", &unsure(4..5)));
+            assert_eq!(kept_as(&kept), before);
+        }
+        // Tempest knows of one it just made.
+        let mut made = unsure(2..3);
+        made.is_known("/task");
+        assert_eq!((made.worktrees.last(), made.unsure.len()), (Some(&task()), 0));
     }
 
     /// Made again from a repository that is not kept as one: a bare one.

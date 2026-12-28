@@ -23,6 +23,12 @@ asked every three seconds). Tempest keeps only the folders the user added on
 them and the repositories those turned out to be, in `hosts.json` beside
 the settings.
 
+An answer without a list in it is an error, like no answer: it does not say that
+there are no machines. A machine in it that this version cannot read does not
+keep the others from being used, so `machines` leaves it out. Where it matters
+that a machine is not there, ask with `machine_list`, which says what was left
+out, and look it up with `MachineList::named`.
+
 ## A folder on a host is a worktree
 
 Its path is `ssh://<machine>/<absolute path there>` wherever a worktree
@@ -392,8 +398,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   repository that can have worktrees on hosts) carries a `PlaceState`:
   Automatic, This Mac, or a host.
   `measure_place` takes a `tempest_control::placement::snapshot` of this
-  Mac and every connected host, with the reservations on file counted, for
-  the hint. If the repository has no remote it leaves out the hosts that keep
+  Mac and every connected host, and keeps it twice (`Measured`): with the
+  reservations on file counted, for the hint, and without, for `place`, which
+  counts those on file by then (given the first, it would count them twice).
+  If the repository has no remote it leaves out the hosts that keep
   no clone of it, which could not make one. Submitting first calls
   `decide_place`, which runs `place` off the main thread against the hosts
   Automatic may choose at that moment (`AppView::may_take`: still connected,

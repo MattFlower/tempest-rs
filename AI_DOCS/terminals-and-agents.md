@@ -193,8 +193,11 @@ unsaved changes, and because archiving takes what it shows with it.
     off the terminal once it has read it, and leaves it there when it gave up or lost
     herdr-core first. An answer still there at the next request was therefore never
     read, and the app tells everything again. Do not clear one that was not read.
-  - The app remembers what its last answer named, so nothing after a refusal, which
-    names nothing. It forgets that when it quits, and then tells once more.
+  - The app keeps one report for each terminal, made anew with every answer: what that
+    answer named, and what was confirmed then and is still in the way. A tab that was
+    idle at the last answer is not in it, nor are changes if there were none. After a
+    refusal there is no report. It is gone too when the app quits, which then tells
+    once more.
 - **A label outlives an app that never saw it.** A request therefore lapses after 15
   seconds, less than its asker waits: once the agent has been told that nothing was
   archived, nothing will be. It is also ignored when the label no longer holds it by

@@ -536,9 +536,9 @@ impl AppCore {
                     answered && !request.has_lapsed(now_ms())
                 })
                 .await;
-            // Only what the last answer named can be confirmed. This one took
-            // the place of the one before, read or not, and a refusal names
-            // nothing. An agent that has ended asks nothing more.
+            // Only the report of the last answer counts. This answer took the
+            // place of the one before, read or not, and a refusal has no
+            // report. An agent that has ended asks nothing more.
             let _ = this.update(cx, |this, _| match report.filter(|_| answered) {
                 Some(report) if this.archives_asked.contains_key(&terminal_id) => {
                     this.archives_told.insert(terminal_id, report);

@@ -2271,7 +2271,7 @@ impl Control {
                     needed.push(format!("Other tabs in this worktree are busy{more}."));
                     if confirm_busy {
                         needed.push(format!(
-                            "confirm_busy did not count for them: it counts only for tabs Tempest has listed for you, until {minutes} minutes after its last answer or until it is started again."
+                            "confirm_busy did not count for them: it counts only for tabs Tempest has listed for you and not found idle since, until {minutes} minutes after its last answer or until it is started again."
                         ));
                     }
                 }
@@ -2284,7 +2284,7 @@ impl Control {
                     });
                     if discard_changes {
                         needed.push(format!(
-                            "discard_changes did not count: it counts only once Tempest has told you so, until {minutes} minutes after its last answer or until it is started again."
+                            "discard_changes did not count: it counts only once Tempest has told you so and not found otherwise since, until {minutes} minutes after its last answer or until it is started again."
                         ));
                     }
                 }

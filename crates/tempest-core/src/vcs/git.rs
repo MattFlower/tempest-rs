@@ -580,17 +580,30 @@ impl GitProvider {
         // Its own work tree can be gone, which is an error. Any other will do.
         let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
         let run = |args: &[&str]| self.run(&[&in_it[..], args].concat(), &self.repo_path);
-        let log = std::fs::read(git_dir.join("logs/HEAD")).unwrap_or_default();
-        let log = String::from_utf8_lossy(&log);
-        let log = HeadLog::parse(&log);
+        // It can have worktrees of its own, which keep their commits in it.
+        let mut dirs = vec![git_dir.to_owned()];
+        if let Ok(worktrees) = std::fs::read_dir(git_dir.join("worktrees")) {
+            dirs.extend(worktrees.flatten().map(|worktree| worktree.path()));
+        }
+        let read = |path: PathBuf| {
+            String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
+        };
+        let logs: Vec<String> = dirs.iter().map(|dir| read(dir.join("logs/HEAD"))).collect();
+        let log = HeadLog::parse(&logs);
+        // The commits they are on without a branch.
+        let heads: Vec<String> = dirs.iter().map(|dir| read(dir.join("HEAD"))).collect();
+        let heads = heads.iter().map(|head| head.trim()).filter(|head| is_commit_id(head));
+        let heads: Vec<&str> = heads.collect();
 
         // Its branches and its stash. Without a log from the start it cannot be
-        // told where the commit it is on came from either.
-        let mut kept = vec!["rev-list", "--max-count=1"];
+        // told where the commits it is on and the tagged ones came from, so
+        // those count too.
+        let mut kept = vec!["rev-list", "--max-count=1", "--ignore-missing"];
         kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
-        let has_head = run(&["rev-parse", "--quiet", "--verify", "HEAD^{commit}"]).is_ok();
-        let head = has_head.then_some("HEAD");
-        kept.extend(head.filter(|_| !log.is_whole));
+        if !log.is_whole {
+            kept.push("--tags");
+            kept.extend(&heads);
+        }
         kept.extend(["--not", "--remotes"]);
         if !run(&kept)?.trim().is_empty() {
             return Ok(true);
@@ -598,40 +611,49 @@ impl GitProvider {
         if log.made_here.is_empty() {
             return Ok(false);
         }
-        // What is on no branch: the commit it is on, those that were left
+        // What is on no branch: the commits it is on, those that were left
         // without one, which the repository around it can still point to, and
         // tagged ones. Most of these came from the remote, as with a submodule
         // that is kept at a tag or was fetched by commit. The log tells.
         let mut loose = vec!["rev-list", "--ignore-missing", "--tags"];
-        loose.extend(head);
+        loose.extend(&heads);
         loose.extend(&log.left_loose);
         loose.extend(["--not", "--remotes"]);
         Ok(run(&loose)?.lines().any(|commit| log.made_here.contains(commit)))
     }
 }
 
-/// What a repository's log of its `HEAD` tells of where commits came from.
+/// What the logs of a repository's `HEAD`, one for each of its worktrees, tell
+/// of where commits came from.
 struct HeadLog<'a> {
     /// The commits made in it, and not fetched into it.
     made_here: HashSet<&'a str>,
     /// Those it was on without a branch when it went to another.
     left_loose: Vec<&'a str>,
-    /// Whether it goes back to when the repository was made: git drops old entries.
+    /// Whether all go back to when the worktree was made: git drops old entries.
     is_whole: bool,
 }
 
 impl<'a> HeadLog<'a> {
-    fn parse(log: &'a str) -> Self {
-        let mut found =
-            HeadLog { made_here: HashSet::new(), left_loose: Vec::new(), is_whole: false };
-        for (number, line) in log.lines().enumerate() {
-            let Some((ids, action)) = line.split_once('\t') else { continue };
+    fn parse(logs: &'a [String]) -> Self {
+        let starts_at_nothing = |log: &String| {
+            let first = log.split(' ').next().unwrap_or_default();
+            !first.is_empty() && first.bytes().all(|byte| byte == b'0')
+        };
+        let mut found = HeadLog {
+            made_here: HashSet::new(),
+            left_loose: Vec::new(),
+            is_whole: logs.iter().all(starts_at_nothing),
+        };
+        for line in logs.iter().flat_map(|log| log.lines()) {
+            let Some((ids, entry)) = line.split_once('\t') else { continue };
             let mut ids = ids.split(' ');
             let (Some(from), Some(to)) = (ids.next(), ids.next()) else { continue };
-            if number == 0 {
-                found.is_whole = from.bytes().all(|byte| byte == b'0');
-            }
-            if let Some(moved) = action.strip_prefix("checkout: moving from ")
+            // What follows can be the subject of a commit, which can say anything.
+            let (action, message) = entry.split_once(": ").unwrap_or((entry, ""));
+            let command = action.split(' ').next().unwrap_or_default();
+            if command == "checkout"
+                && let Some(moved) = message.strip_prefix("moving from ")
                 && moved.split(' ').next() == Some(from)
                 && !found.left_loose.contains(&from)
             {
@@ -639,10 +661,13 @@ impl<'a> HeadLog<'a> {
             }
             // Everything else makes one: `commit`, `cherry-pick`, `revert`, `am`,
             // a merge that is one, a step of a rebase.
-            let only_moves = ["clone", "checkout", "reset"].iter().any(|it| action.starts_with(it))
-                || action.contains("(start)")
-                || action.ends_with("Fast-forward")
-                || action.ends_with("fast-forward");
+            let only_moves = match command {
+                "clone" | "checkout" | "reset" => true,
+                "merge" | "pull" | "rebase" => {
+                    action.ends_with(" (start)") || message.eq_ignore_ascii_case("fast-forward")
+                }
+                _ => false,
+            };
             if !only_moves {
                 found.made_here.insert(to);
             }
@@ -1350,6 +1375,22 @@ mod tests {
             ("a commit left without a branch", "cd tagged; new own; git checkout -q v1", true),
             ("still on it", "cd shallow; new own", true),
             (
+                "one that is called what git calls a move",
+                "cd tagged; new 'Refuse a pull (start) that is no fast-forward'",
+                true,
+            ),
+            ("one that is called just that", "cd tagged; new Fast-forward", true),
+            (
+                "in a worktree of the submodule",
+                "cd tagged; git worktree add -q --detach ../../linked; cd ../../linked; new own",
+                true,
+            ),
+            (
+                "a worktree of the submodule without any",
+                "cd tagged; git worktree add -q --detach ../../unchanged",
+                false,
+            ),
+            (
                 "a tagged cherry-pick",
                 "cd tagged; git checkout -q -b own; git cherry-pick --allow-empty origin/topic
                  git tag own; git checkout -q v1; git branch -q -D own",
@@ -1362,6 +1403,18 @@ mod tests {
             ),
             ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
             ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
+            // From here on the remote has a branch with the tagged commit.
+            (
+                "the log is gone, and nothing with it",
+                "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
+                false,
+            ),
+            (
+                "tagged, and the log is gone",
+                "cd tagged; git checkout -q -b own; new kept; git tag own; git checkout -q v1
+                 git branch -q -D own; rm $(git rev-parse --absolute-git-dir)/logs/HEAD",
+                true,
+            ),
             (
                 "in a repository inside a submodule",
                 "cd tagged; git init -q inner; cd inner; new own; cd ..

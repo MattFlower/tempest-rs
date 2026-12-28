@@ -105,6 +105,15 @@ fn needs_input() -> Failure {
     )
 }
 
+fn core_too_old() -> Failure {
+    failure(
+        StatusCode::CONFLICT,
+        "herdr_core_too_old",
+        "Sending messages needs herdr-core 0.1.20 or later, so nothing was typed. \
+         Run `hc update` on the Mac",
+    )
+}
+
 fn delivery_unknown(message: &str) -> Failure {
     failure(StatusCode::CONFLICT, "delivery_unknown", message)
 }
@@ -533,6 +542,12 @@ impl Agents {
         let needs_shells = shells && (runs_in_a_shell(&message) || in_shell_mode(&screen));
         if terminal.reported_state() == Some("blocked") || looks_like_a_prompt(&screen) {
             return Err(needs_input());
+        }
+        // It may have to wait for a draft, which cannot be told from here,
+        // and an older core types it even after it is withdrawn. (On another
+        // machine that machine's core does the waiting, and none withdraws.)
+        if !address.contains('/') && !client.withdraws_on_hang_up() {
+            return Err(core_too_old());
         }
         if cut_off(ended) {
             return Err(session_over());

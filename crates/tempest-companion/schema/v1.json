@@ -734,7 +734,7 @@
       "properties": {
         "kind": {
           "type": "string",
-          "description": "`unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,\n`approval_timeout`, `too_busy`, `not_found`, `bad_request`,\n`herdr_core_unavailable`, `internal`, and with reading and\nanswering an agent `agent_not_found`, `not_an_agent`,\n`agent_not_running`, `agent_changed`, `agent_needs_input`,\n`shell_input_off`, `screen_changed`, `epoch_changed`,\n`request_id_reused`, `delivery_unknown`, `multiline_unsafe`,\n`host_unreachable`. More kinds may be added; treat an unknown one as\n`internal`."
+          "description": "`unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,\n`approval_timeout`, `too_busy`, `not_found`, `bad_request`,\n`herdr_core_unavailable`, `internal`, and with reading and\nanswering an agent `agent_not_found`, `not_an_agent`,\n`agent_not_running`, `agent_changed`, `agent_needs_input`,\n`shell_input_off`, `screen_changed`, `epoch_changed`,\n`request_id_reused`, `delivery_unknown`, `multiline_unsafe`,\n`host_unreachable`, `herdr_core_too_old`. More kinds may be added;\ntreat an unknown one as `internal`."
         },
         "message": {
           "type": "string"

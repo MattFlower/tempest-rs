@@ -9,7 +9,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,10 @@ use tempest_hc::{RunParams, ScratchCore, find_hc, labels, skipped_for_old_hc};
 
 use common::{AGENT, Daemon, Phone, Scratch, kind};
 
+/// The first herdr-core that withdraws a message when whoever sent it hangs
+/// up. Messages are refused with an older one.
+const WITHDRAWS: [u32; 3] = [0, 1, 20];
+
 struct Rig {
     scratch: Scratch,
     daemon: Daemon,
@@ -33,9 +37,14 @@ struct Rig {
 
 impl Rig {
     async fn start() -> Option<Rig> {
+        Rig::start_with(|scratch| scratch.socket.clone()).await
+    }
+
+    /// With the daemon talking to herdr-core at the socket `core` gives.
+    async fn start_with(core: impl FnOnce(&Scratch) -> PathBuf) -> Option<Rig> {
         let scratch = Scratch::start(AGENT)?;
         let hub = Hub::new();
-        let core = CoreAddress { socket: scratch.socket.clone() };
+        let core = CoreAddress { socket: core(&scratch) };
         hub::follow_core(hub.clone(), core.clone());
         hub::follow_worktrees(hub.clone(), scratch.paths(), Duration::from_millis(100));
         hub::follow_saved(hub.clone(), scratch.paths(), Duration::from_millis(250));
@@ -160,6 +169,9 @@ async fn wait(what: &str, done: impl Fn() -> bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_phone_reads_and_answers_an_agent() {
+    if skipped_for_old_hc(WITHDRAWS) {
+        return;
+    }
     let Some(rig) = Rig::start().await else {
         eprintln!("skipped: hc is not installed");
         return;
@@ -327,6 +339,9 @@ async fn a_phone_reads_and_answers_an_agent() {
 /// Never a shell: the five ways one might be reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_typed_into_a_shell() {
+    if skipped_for_old_hc(WITHDRAWS) {
+        return;
+    }
     let Some(rig) = Rig::start().await else {
         eprintln!("skipped: hc is not installed");
         return;
@@ -421,8 +436,7 @@ impl tempest_hc::AttachSink for Nothing {
 /// turns into a shell meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_message_is_not_typed_into_what_became_a_shell() {
-    // Older ones type a waiting message although whoever sent it hung up.
-    if skipped_for_old_hc([0, 1, 20]) {
+    if skipped_for_old_hc(WITHDRAWS) {
         return;
     }
     let Some(rig) = Rig::start().await else {
@@ -445,6 +459,31 @@ async fn a_waiting_message_is_not_typed_into_what_became_a_shell() {
     assert_eq!(after["inputRefused"], "shell_input_off");
     assert!(!text(&after).contains("touch pwned"), "{after:#}");
     assert!(!Path::new(&rig.scratch.repo()).join("pwned").exists());
+}
+
+/// A herdr-core that would type a message after it was withdrawn is given
+/// none. What waits for nobody still goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_message_is_left_with_a_core_that_would_not_withdraw_it() {
+    let Some(rig) = Rig::start_with(|scratch| scratch._core.claiming_version("0.1.19")).await
+    else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let id = rig.launch().await;
+    let (status, reply) = rig.send(&id, "touch pwned").await;
+    assert_eq!((status, kind(&reply)), (409, "herdr_core_too_old"), "{reply}");
+    // Nor when shells may be typed into: a removed phone's is withdrawn too.
+    rig.daemon.allow_shells(true);
+    let (status, reply) = rig.send(&id, "touch pwned").await;
+    assert_eq!((status, kind(&reply)), (409, "herdr_core_too_old"), "{reply}");
+    rig.daemon.allow_shells(false);
+    // Longer than a message waits for nobody to be typing.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(rig.log().is_empty(), "{:?}", rig.log());
+    let shown = rig.screen(&id).await;
+    typed(rig.key(&id, &shown, "enter").await);
+    wait("the key to arrive", || rig.logged("line ") == 1).await;
 }
 
 /// An agent on another machine, reached by a command instead of ssh.

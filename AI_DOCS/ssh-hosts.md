@@ -165,12 +165,16 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   is moved. It stays known by the path it is kept by: `note_links` asks the
   machine, once for all listings of a sync, which kept folders lead to a
   worktree git lists by another path (`HostListing::linked`), but only when one
-  is missing or a listed one is not kept. `HostFolders::linked` remembers that
-  for listings that do not tell (`None`), such as the one after New Worktree.
-  `list_again` always asks, and fails if it is not told, as what is missing after
-  it is closed. A worktree is kept once: when it is also kept by git's path, the
-  folder that leads to it becomes a plain one, whose tabs stay and which is not
-  offered for deletion. To find a kept path in a listing use `listed_at`.
+  is missing or a listed one is not kept. `HostFolders::linked` remembers where
+  each leads, for the folders a listing was not asked about: all of them after
+  New Worktree, all but those in doubt in `list_again`. That one fails if it is
+  not told, as what is missing after it is closed. A worktree is kept once.
+  `AppCore::settle_linked_worktrees` chooses the path before a listing is used:
+  one that a listing without links had added by git's path makes way for the
+  folder with the tabs, unless anything (an agent, an issue, a fan-out run) goes
+  by git's path. Then the folder that leads there becomes a plain one, whose tabs
+  stay and which is not offered for deletion. To find a kept path in a listing
+  use `listed_at`.
   Going from a path git gave to a folder in the sidebar, use
   `HostFolders::kept_path_of`. Add a Folder by git's path goes to
   the main checkout that is there: it asks the host with `kept_main`, as the

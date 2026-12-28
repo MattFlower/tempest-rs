@@ -849,6 +849,33 @@ impl AppCore {
         cx.notify();
     }
 
+    /// Choose the path that each worktree in a host's listing is kept by, when a
+    /// folder in the sidebar leads to it through a link: git's when anything goes
+    /// by that already, or it is that of `made`, which an agent is started in.
+    /// Before the listing is used. Returns whether anything changed.
+    pub(super) fn settle_linked_worktrees(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        listed: &tempest_core::hosts::HostListing,
+        made: Option<&str>,
+    ) -> bool {
+        let Self {
+            host_folders, trees, hosted, issue_links, windows, fan_out_runs, session, ..
+        } = self;
+        host_folders.settle_linked(machine, repo, listed, |path| {
+            made == Some(path)
+                || trees.contains_key(path)
+                || issue_links.contains_key(path)
+                || hosted.values().any(|hosted| hosted.worktree == path)
+                || windows.iter().any(|window| window.worktree.as_deref() == Some(path))
+                || session.as_ref().is_some_and(|session| session.pane_state(path).is_some())
+                || fan_out_runs
+                    .iter()
+                    .any(|run| run.contestants.iter().any(|one| one.worktree_path == path))
+        })
+    }
+
     /// List the worktree at `path`, made on a host, in the sidebar. The record
     /// of its launch goes once that is saved, so that quitting before then
     /// does not lose it, and stays if it is not among those listed. Working copies the host no longer has are left to
@@ -857,6 +884,7 @@ impl AppCore {
         let KeptOnHost { repo, clone_remote, listed, .. } = kept;
         self.host_folders.saw_remote(&repo.machine, &repo.path, clone_remote.as_ref());
         self.host_folders.add_repo(repo.clone());
+        self.settle_linked_worktrees(&repo.machine, &repo.path, listed, Some(path));
         self.host_folders.add_listed(&repo.machine, &repo.path, listed);
         // The same path can still be listed as another repository's.
         let found = self.host_folders.find(path);

@@ -979,7 +979,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> bool {
         let SyncedWorktrees { gone, in_doubt, changed } = self.core.update(cx, |core, _| {
-            core.host_folders.sync_worktrees(machine, repo, listed, said_gone)
+            let settled = core.settle_linked_worktrees(machine, repo, listed, None);
+            let mut synced = core.host_folders.sync_worktrees(machine, repo, listed, said_gone);
+            synced.changed |= settled;
+            synced
         });
         self.core.update(cx, |core, cx| core.forget_host_issues(&gone, cx));
         for path in gone {
@@ -1113,8 +1116,14 @@ impl AppView {
             }
             let has_one = folders.of(machine).any(|folder| {
                 folder.repo.as_deref() == Some(repo)
-                    && (listed.worktrees.iter().any(|worktree| worktree.path == folder.path)
-                        || listed.linked.iter().flatten().any(|link| link.kept == folder.path))
+                    && listed.worktrees.iter().any(|worktree| {
+                        let mut links = listed.linked.iter();
+                        worktree.path == folder.path
+                            || links.any(|link| {
+                                link.kept == folder.path
+                                    && link.path.as_ref() == Some(&worktree.path)
+                            })
+                    })
             });
             has_one && folders.add_repo(found).is_some()
         });
@@ -1930,7 +1939,7 @@ mod tests {
                 .map(|path| hosts::ListedHostWorktree { path: (*path).to_owned(), branch: None })
                 .collect(),
             moved: None,
-            linked: None,
+            linked: Vec::new(),
         }
     }
 
@@ -2569,6 +2578,24 @@ mod tests {
             view.read_with(cx, |app, cx| !app.core.read(cx).host_folders.linked.is_empty())
         });
         assert_eq!(shown(cx), of(&a));
+        assert_eq!(terminals(cx), opened);
+
+        // As when the first answer after that is one that does not tell of the
+        // link, such as after another worktree was made.
+        let other = there("data/work/other");
+        git(a.as_ref(), &["worktree", "add", "-q", "-b", "other", &other]);
+        let untold = list(&a);
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host_folders.linked.clear());
+            app.apply_listed_worktrees("box", &a, &untold, &[], window, cx);
+        });
+        let with_other = [of(&a), vec![(other.clone(), Some(a.clone()))]].concat();
+        eventually(cx, "there is no second one", |cx| shown(cx) == with_other);
+        assert_eq!(terminals(cx), opened);
+        // Nor when the other one is gone.
+        git(a.as_ref(), &["worktree", "remove", "--force", &other]);
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        eventually(cx, "the other one is closed", |cx| shown(cx) == of(&a));
         assert_eq!(terminals(cx), opened);
 
         // 2. It is made again from a repository that is not in the sidebar.

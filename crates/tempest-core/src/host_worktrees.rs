@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    HostFolder, HostListing, HostRepo, LinkedWorktree, ListedHostWorktree, MovedMain,
-    fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
+    HostFolder, HostListing, HostRepo, LinkedFolder, ListedHostWorktree, MovedMain, fits_host_path,
+    is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
 pub use crate::redact::without_secrets;
@@ -753,7 +753,7 @@ pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing
         }
         None => None,
     };
-    Ok(HostListing { asked, answered, worktrees, moved, linked: None })
+    Ok(HostListing { asked, answered, worktrees, moved, linked: Vec::new() })
 }
 
 /// Prints where each of the paths leads, as [`PHYSICAL_SCRIPT`] names it, each
@@ -765,43 +765,30 @@ for kept; do
   printf '%s\\0' \"${there%.}\"
 done";
 
-/// Write down in each listing, given with the path its repository is kept
-/// under, which of `folders` lead to one of its worktrees through a link. Not
-/// to its main checkout: [`HostListing::moved`] is for that.
-fn add_links(
-    runner: &dyn HostRunner,
-    folders: &[&str],
-    listings: &mut [(&str, &mut HostListing)],
-) -> Result<(), String> {
-    let mut found: Vec<LinkedWorktree> = Vec::new();
-    if !folders.is_empty() {
-        let mut ask = vec!["/bin/sh", "-c", WHERE_SCRIPT, "_"];
-        ask.extend(folders);
-        let out = runner.run(&ask, None, QUICK).map_err(|error| without_secrets(&error))?;
-        match out.code {
-            Some(0) => {}
-            Some(_) => return Err(out.reason()),
-            None => return Err("Finding out where the folders lead took too long".to_owned()),
-        }
-        // A name that is not text would be another path here, which is no
-        // worktree's. It must not keep the others from being found.
-        let there: Vec<&str> = out.stdout.split_terminator('\0').map(printed_path).collect();
-        if out.truncated || there.len() != folders.len() {
-            return Err("The host did not say where each folder leads".to_owned());
-        }
-        let leading = folders.iter().zip(there).filter(|(kept, there)| *kept != there);
-        found.extend(
-            leading
-                .map(|(kept, there)| LinkedWorktree { kept: (*kept).into(), path: there.into() }),
-        );
+/// Where each of `folders` leads.
+fn links_of(runner: &dyn HostRunner, folders: &[&str]) -> Result<Vec<LinkedFolder>, String> {
+    if folders.is_empty() {
+        return Ok(Vec::new());
     }
-    for (repo, listing) in listings {
-        let main = listing.moved.as_ref().map_or(*repo, |moved| &moved.path);
-        let leads_here = |link: &&LinkedWorktree| link.path != main && lists(listing, &link.path);
-        let links = found.iter().filter(leads_here).cloned().collect();
-        listing.linked = Some(links);
+    let mut ask = vec!["/bin/sh", "-c", WHERE_SCRIPT, "_"];
+    ask.extend(folders);
+    let out = runner.run(&ask, None, QUICK).map_err(|error| without_secrets(&error))?;
+    match out.code {
+        Some(0) => {}
+        Some(_) => return Err(out.reason()),
+        None => return Err("Finding out where the folders lead took too long".to_owned()),
     }
-    Ok(())
+    // A name that is not text is another path here, which is no worktree's. It
+    // must not keep the others from being found.
+    let there: Vec<&str> = out.stdout.split_terminator('\0').map(printed_path).collect();
+    if out.truncated || there.len() != folders.len() {
+        return Err("The host did not say where each folder leads".to_owned());
+    }
+    let links = folders.iter().zip(there).map(|(kept, there)| LinkedFolder {
+        kept: (*kept).to_owned(),
+        path: Some(there).filter(|there| !there.is_empty()).map(str::to_owned),
+    });
+    Ok(links.collect())
 }
 
 /// Find out which of the `folders` kept on a machine lead to a worktree that
@@ -831,7 +818,11 @@ pub fn note_links(
         let missing: Vec<&str> = missing.iter().map(|folder| folder.path.as_str()).collect();
         // Not knowing takes nothing from what git answered: one that is missing
         // is asked about again before anything is closed.
-        let _ = add_links(runner, &missing, listings);
+        if let Ok(links) = links_of(runner, &missing) {
+            for (_, listing) in listings {
+                listing.linked.clone_from(&links);
+            }
+        }
     }
 }
 
@@ -954,21 +945,19 @@ pub fn list_again(
     for (there, listing) in &mut others {
         let is_theirs =
             |at: &str| owned.iter().any(|(path, main)| path.as_str() == at && *main == there.main);
-        let links = listing.linked.get_or_insert_default();
+        let links = &listing.linked;
         listing.worktrees.retain(|worktree| {
-            let leading = links.iter().filter(|link| link.path == worktree.path);
-            let mut asked = leading
-                .map(|link| &link.kept)
-                .chain(paths.iter().filter(|path| **path == worktree.path))
-                .peekable();
-            asked.peek().is_none() || asked.any(|path| is_theirs(path))
+            let leading = links.iter().filter(|link| link.path.as_ref() == Some(&worktree.path));
+            let leading = leading.map(|link| &link.kept);
+            let mut at = leading.chain(paths.iter().filter(|path| **path == worktree.path));
+            let first = at.next();
+            first.is_none_or(|first| is_theirs(first) || at.any(|path| is_theirs(path)))
         });
-        links.retain(|link| is_theirs(&link.kept));
     }
     let mut listed = list_worktrees(runner, repo)?;
     // What is not listed after this is closed, so not knowing is no answer.
     let there: Vec<&str> = paths.iter().map(String::as_str).collect();
-    add_links(runner, &there, &mut [(repo, &mut listed)])?;
+    listed.linked = links_of(runner, &there)?;
     Ok(ListedAgain { asked, others, plain, unsure, listed })
 }
 
@@ -1013,7 +1002,7 @@ fn now_there(
         Some(main) if !is_linked_main && fits_host_path(&main) => {
             // Of all the paths: this can be the listing used for each of them.
             let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-            add_links(runner, &paths, &mut [(&main, &mut listing)])?;
+            listing.linked = links_of(runner, &paths)?;
             // Not asked at the path: a worktree can have a remote of its own.
             let origin = remote_of_clone(runner, &main)?;
             NowThere::Of(Box::new((RepoProbe { main, toplevel, origin }, listing)))
@@ -1973,6 +1962,13 @@ pub fn remove_worktree(
     let Some(found) = listed_at(runner, &listed, worktree) else {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     };
+    // The link can lead to another one than when the user was asked.
+    if found.path != worktree
+        && let Some(branch) = delete_branch
+        && found.branch.as_deref() != Some(branch)
+    {
+        return Err(format!("{worktree} leads to a worktree with another branch than {branch}"));
+    }
     let worktree = found.path.as_str();
     if worktree == repo || listed.moved_main(repo) == Some(worktree) {
         return Err("The repository's main checkout is not removed".to_owned());
@@ -2772,12 +2768,14 @@ mod tests {
             "git -C data/b worktree move w/task ../../w/moved && ln -s moved w/task",
         );
         let linked = again(&[&a, &b]);
-        let link_to = |to: &str| {
-            Some(vec![LinkedWorktree { kept: task.clone(), path: format!("{home}/{to}") }])
-        };
+        let link_to =
+            |to: &str| [LinkedFolder { kept: task.clone(), path: Some(format!("{home}/{to}")) }];
         assert_eq!(others(&linked), [b.as_str()]);
         assert_eq!(linked.others[0].1.linked, link_to("w/moved"));
-        assert_eq!((linked.plain.len(), linked.listed.linked.clone()), (0, Some(Vec::new())));
+        assert_eq!(
+            (linked.plain.len(), linked.listed.linked.as_slice()),
+            (0, &link_to("w/moved")[..])
+        );
         // To a main checkout: there is no second folder for that one.
         sh(&runner, &home, "rm w/task && ln -s ../data/b w/task");
         let to_main = again(&[&a, &b]);
@@ -2846,21 +2844,24 @@ mod tests {
         };
         let main = folder(&repo, Some(&repo));
         let gone = folder(&format!("{home}/gone\n"), None);
-        let found = Some(vec![LinkedWorktree { kept: task.clone(), path: by_git.clone() }]);
+        let task_there = LinkedFolder { kept: task.clone(), path: Some(by_git.clone()) };
+        let nowhere = LinkedFolder { kept: gone.path.clone(), path: None };
         let kept = [main.clone(), gone.clone(), folder(&task, Some(&repo))];
-        assert_eq!(links(&runner, &kept), found);
-        assert_eq!(links(&runner, &[main.clone(), folder(&task, None)]), found);
+        assert_eq!(links(&runner, &kept), [nowhere, task_there.clone()]);
+        assert_eq!(links(&runner, &[main.clone(), folder(&task, None)]), [task_there]);
         // Not told is not the same as leading nowhere.
-        assert_eq!(links(&Slow(&runner, WHERE_SCRIPT, false), &kept), None);
+        assert_eq!(links(&Slow(&runner, WHERE_SCRIPT, false), &kept), []);
         // With nothing missing and nothing new, the machine is not asked.
         let same = [main, folder(&by_git, Some(&repo)), gone];
-        assert_eq!(links(&runner, &same), None);
+        assert_eq!(links(&runner, &same), []);
 
         // It is deleted by the path it is kept by, but not the main checkout.
         sh(&runner, &home, "ln -s a link");
         let refused = remove_worktree(&runner, &repo, &format!("{home}/link"), true, None);
         assert!(refused.unwrap_err().contains("main checkout is not removed"));
-        assert_eq!(remove_worktree(&runner, &repo, &task, false, None), Ok(None));
+        let refused = remove_worktree(&runner, &repo, &task, true, Some("other")).unwrap_err();
+        assert!(refused.contains("another branch"), "{refused}");
+        assert_eq!(remove_worktree(&runner, &repo, &task, false, Some("task")), Ok(None));
         assert!(!std::path::Path::new(&by_git).exists());
     }
 

@@ -1096,6 +1096,25 @@ pub(crate) mod test_support {
         Tool::new(binary, None, resolver())
     }
 
+    /// As [`resolver`], but finds first a git, made in `dir`, that refuses
+    /// `check-attr --source` as one before 2.40 does.
+    pub fn old_git_resolver(dir: &Path) -> PathResolver {
+        use std::os::unix::fs::PermissionsExt;
+        const GIT: &str = r#"#!/bin/sh
+PATH=${PATH#*:}
+case " $* " in
+*' check-attr --source '*) echo "error: unknown option \`source'" >&2; exit 129 ;;
+esac
+exec git "$@"
+"#;
+        let bin = dir.join("old-git");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("git"), GIT).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        PathResolver::with_search_path(format!("{}:{path}", bin.display()))
+    }
+
     pub fn has(binary: &str) -> bool {
         resolver().resolve(binary, None).is_ok()
     }

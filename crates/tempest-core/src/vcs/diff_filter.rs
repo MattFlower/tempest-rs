@@ -2,8 +2,9 @@
 //! worktree diff statistics, and parsing `git diff --numstat -z` records.
 
 use std::collections::HashMap;
+use std::path::Path;
 
-use super::DiffStats;
+use super::{DiffStats, Tool};
 
 /// Override from `.gitattributes` (`linguist-generated` / `linguist-vendored`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +293,37 @@ pub fn parse_linguist_check_attr_z(raw: &[u8]) -> HashMap<String, LinguistAttrOv
         .into_iter()
         .filter_map(|(k, v)| String::from_utf8(k).ok().map(|s| (s, v)))
         .collect()
+}
+
+/// What `git check-attr` prints for [`parse_linguist_check_attr_z_bytes`] when the
+/// `.gitattributes` files are those of the commit `base`. `options` are git's
+/// own, which go before the command, and `paths` is from [`encode_nul_byte_paths`].
+pub(super) fn linguist_attrs_at(
+    git: &Tool,
+    options: &[&str],
+    cwd: &Path,
+    base: &str,
+    paths: &[u8],
+) -> Option<Vec<u8>> {
+    let check = |from: &[&str], env: &[(&str, &str)]| {
+        let ask = ["--stdin", "-z", "linguist-generated", "linguist-vendored"];
+        let args = [options, &["check-attr"], from, &ask].concat();
+        git.run_with_env_raw(&args, cwd, env, Some(paths)).ok()
+    };
+    let (mut code, mut stdout, _) = check(&["--source", base], &[])?;
+    // An option it does not know: a git before 2.40 has no `--source`. It can read
+    // them from an index, so it is given one of that commit.
+    if code == 129 {
+        let scratch = tempfile::tempdir().ok()?;
+        let index = scratch.path().join("index");
+        let env = [("GIT_INDEX_FILE", index.to_str()?)];
+        let read_tree = [options, &["read-tree", base]].concat();
+        if git.output_with_env(&read_tree, cwd, &env).ok()?.code != 0 {
+            return None;
+        }
+        (code, stdout, _) = check(&["--cached"], &env)?;
+    }
+    (code == 0).then_some(stdout)
 }
 
 /// Build NUL-delimited stdin payload for `git check-attr --stdin -z` from `&str` paths.

@@ -2390,6 +2390,7 @@ mod tests {
                 .iter()
                 .map(|path| hosts::ListedHostWorktree { path: (*path).to_owned(), branch: None })
                 .collect(),
+            unsure: Vec::new(),
             moved: None,
             linked: Vec::new(),
         }

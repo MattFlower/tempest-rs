@@ -868,7 +868,10 @@ impl TicketHosts {
         let KeptOnHost { repo, listed, .. } = kept;
         let runner = self.runner(&repo.machine);
         match runner.and_then(|runner| host_worktrees::list_worktrees(&*runner, &repo.path)) {
-            Ok(now) => {
+            Ok(mut now) => {
+                if let Some((_, folder)) = hosts::parse_host_path(path) {
+                    now.is_known(folder);
+                }
                 *listed = now;
                 None
             }

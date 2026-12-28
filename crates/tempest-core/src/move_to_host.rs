@@ -1147,15 +1147,28 @@ pub fn find_shared_remote(
     None
 }
 
+/// The worktree of a listing that has `branch` out. `Err` when git lists one, but the
+/// host did not say in time whether it is another repository's by now.
+fn worktree_on_branch<'a>(
+    listed: &'a HostListing,
+    branch: &str,
+) -> Result<Option<&'a ListedHostWorktree>, String> {
+    let on_branch = |w: &&ListedHostWorktree| w.branch.as_deref() == Some(branch);
+    match (listed.worktrees.iter().find(on_branch), listed.unsure.iter().find(on_branch)) {
+        (None, Some(unsure)) => Err(host_worktrees::not_told(&unsure.path)),
+        (found, _) => Ok(found),
+    }
+}
+
 /// Sanitize a worktree name for creation on the host, picking a free `-2`, `-3` suffix if
-/// another branch already occupies that destination path, or anything else is there (`taken`).
+/// another branch already occupies that destination path, or anything else is there.
 fn pick_host_worktree_name(
+    runner: &dyn HostRunner,
     home: &str,
     host_repo: &str,
     preferred: &str,
     listed: &[ListedHostWorktree],
-    taken: &[String],
-) -> (String, String) {
+) -> Result<(String, String), String> {
     let base: String = preferred
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
@@ -1167,8 +1180,9 @@ fn pick_host_worktree_name(
     let mut n = 2u32;
     loop {
         let dest = host_worktrees::worktree_dest(home, host_repo, &candidate);
-        if !listed.iter().any(|w| w.path == dest) && !taken.contains(&candidate) {
-            return (candidate, dest);
+        // One of another repository there is not listed for this one.
+        if !listed.iter().any(|w| w.path == dest) && host_worktrees::is_free(runner, &dest)? {
+            return Ok((candidate, dest));
         }
         candidate = format!("{base}-{n}");
         n += 1;
@@ -1231,7 +1245,7 @@ pub fn inspect_host(
     let home = canonical_host_home(runner)?;
     let listed = host_worktrees::list_worktrees(runner, host_repo)?;
     let existing_worktree = if let Some(branch) = local.branch.as_deref() {
-        if let Some(found) = listed.worktrees.iter().find(|w| w.branch.as_deref() == Some(branch)) {
+        if let Some(found) = worktree_on_branch(&listed, branch)? {
             let head_commit = host_rev_parse_commit(runner, &found.path, "HEAD^{commit}")?;
             let uncommitted_count = host_worktrees::uncommitted_count(runner, &found.path)?;
             Some(ExistingHostWorktree {
@@ -1256,9 +1270,9 @@ pub fn inspect_host(
             .to_owned();
         (name, existing.path.clone())
     } else {
-        // One of another repository there is not listed for this one.
-        let taken = host_worktrees::taken_names(runner, host_repo)?.worktrees;
-        pick_host_worktree_name(&home, host_repo, local_worktree_name, &listed.worktrees, &taken)
+        // Git lists it, so none is made there although its folder may be gone.
+        let known = [listed.worktrees.as_slice(), &listed.unsure].concat();
+        pick_host_worktree_name(runner, &home, host_repo, local_worktree_name, &known)?
     };
 
     let python3_unavailable_reason = probe_host_python3(runner);
@@ -2030,7 +2044,7 @@ pub fn setup_host_worktree(
         .map_err(|e| make_err(format!("Could not list worktrees on host: {e}"), None, false))?;
 
     let (host_worktree_path, created_new, warnings) = if let Some(existing) =
-        listed_before.worktrees.iter().find(|w| w.branch.as_deref() == Some(&push.branch))
+        worktree_on_branch(&listed_before, &push.branch).map_err(|e| make_err(e, None, false))?
     {
         let dirty = host_worktrees::uncommitted_count(runner, &existing.path).map_err(|e| {
             make_err(format!("Could not check existing host worktree: {e}"), None, false)
@@ -2179,13 +2193,15 @@ pub fn setup_host_worktree(
             })?;
     }
 
-    let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
+    let mut listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
         make_err(
             format!("Worktree was created at {host_worktree_path}, but listing host worktrees failed: {e}"),
             created_identity(&host_worktree_path),
             false,
         )
     })?;
+
+    listed.is_known(&host_worktree_path);
 
     let host_common_dir_id = host_git_common_dir_identity(runner, host_repo).ok();
 

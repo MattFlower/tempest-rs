@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Task, WeakEntity, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Task, WeakEntity, Window, div, px};
 use tempest_core::config::RepoSettings;
 use tempest_core::scripts::{self, BuildFiles, Launch};
 use tempest_core::types::ScriptOutputBehavior;
@@ -449,6 +449,16 @@ impl AppCore {
         self.run_panes
             .values()
             .flat_map(|pane| pane.tabs.iter().map(|tab| tab.terminal_id.as_str()))
+    }
+
+    /// The names of the scripts a worktree's Run pane is running.
+    pub(super) fn running_scripts(&self, worktree: &str, cx: &App) -> Vec<String> {
+        let tabs = self.run_panes.get(worktree).map(|pane| pane.tabs.as_slice());
+        tabs.unwrap_or_default()
+            .iter()
+            .filter(|tab| !tab.spawn_failed && tab.view.read(cx).exit_code().is_none())
+            .map(|tab| tab.label.clone())
+            .collect()
     }
 
     /// Every Run pane terminal: `(worktree_path, terminal_id, label)`.

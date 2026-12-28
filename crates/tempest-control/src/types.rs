@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use tempest_core::agents::PermissionMode;
+pub use tempest_core::archive_request::BusyTab;
 pub use tempest_core::fan_out::{ContestantSpec, FanOutContestant, FanOutRun};
 pub use tempest_core::types::AgentKind;
 pub use tempest_core::vcs::BaseSpec;
@@ -363,6 +364,22 @@ pub struct SetWorktreeTitleResult {
     pub changed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// What came of asking for the caller's worktree to be archived.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveWorktreeResult {
+    /// True when Tempest is archiving it, which ends the caller's own
+    /// terminal too. False when something has to be confirmed first.
+    pub archiving: bool,
+    /// The other tabs archiving would interrupt, when they are in the way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy_tabs: Vec<BusyTab>,
+    /// Whether changes that are not committed are in the way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uncommitted_changes: bool,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

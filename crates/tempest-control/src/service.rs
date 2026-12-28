@@ -20,6 +20,9 @@ use tempest_core::agents::{
     AgentCommand, AgentLauncher, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
     HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
+use tempest_core::archive_request::{
+    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
+};
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
 use tempest_core::fan_out::{
@@ -38,11 +41,11 @@ use crate::text::{
 };
 use crate::time::{iso8601, now_ms};
 use crate::types::{
-    ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult, ControlError,
-    CreateWorktreeParams, CreateWorktreeResult, Delivery, ExitCode, FanOutParams, InboxMessage,
-    InboxStatus, IncomingMessage, LaunchAgentParams, LaunchAgentResult, ReadOutputResult, RepoInfo,
-    SendMessageParams, SendMessageResult, SetWorktreeTitleResult, WaitResult, WaitStatus,
-    WaitTarget, WhoamiResult, WorktreeInfo,
+    ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult,
+    ArchiveWorktreeResult, ControlError, CreateWorktreeParams, CreateWorktreeResult, Delivery,
+    ExitCode, FanOutParams, InboxMessage, InboxStatus, IncomingMessage, LaunchAgentParams,
+    LaunchAgentResult, ReadOutputResult, RepoInfo, SendMessageParams, SendMessageResult,
+    SetWorktreeTitleResult, WaitResult, WaitStatus, WaitTarget, WhoamiResult, WorktreeInfo,
 };
 use crate::{inbox, resolve};
 
@@ -753,6 +756,27 @@ impl Agent {
     }
 }
 
+/// What ending a terminal would interrupt, if anything: an agent that is
+/// working, waiting for an answer, or cannot be told to be idle, or a
+/// program running in a shell.
+pub fn busy_doing(terminal: &HcTerminal) -> Option<String> {
+    if !terminal.is_live() {
+        return None;
+    }
+    if let Some(agent) = Agent::of(terminal.clone()) {
+        return match agent.activity() {
+            ActivityLabel::Working => Some("working".to_owned()),
+            ActivityLabel::NeedsInput => Some("waiting for the user's answer".to_owned()),
+            ActivityLabel::Unknown => {
+                Some("running, without saying whether it is working".to_owned())
+            }
+            ActivityLabel::Idle => None,
+        };
+    }
+    let program = terminal.foreground.as_ref()?;
+    (!program.is_shell_at_prompt()).then(|| format!("running {}", program.name))
+}
+
 fn hc_error(error: HcError) -> ControlError {
     match error {
         HcError::Refused { kind, message } => ControlError::new(500, &kind, message),
@@ -867,6 +891,8 @@ pub struct Control {
     pub wait_slice: Duration,
     /// How often to look again when herdr-core has nothing to wait on.
     pub poll: Duration,
+    /// How long the app is given to answer a request to archive a worktree.
+    pub app_wait: Duration,
     /// MCP tool toggles propagated from the Mac when running on an SSH host.
     pub mcp_tools_override: Option<McpToolConfig>,
     /// Configured extra agent arguments propagated from the Mac when running on an SSH host.
@@ -910,6 +936,7 @@ impl Control {
             serving_agent: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
+            app_wait: tempest_core::archive_request::ANSWER_WAIT,
             mcp_tools_override: None,
             host_agent_args: None,
             host_env: BTreeMap::new(),
@@ -2003,6 +2030,139 @@ impl Control {
             changed,
             note,
         })
+    }
+
+    /// The terminal of the app's that the caller runs in. Codex starts its
+    /// MCP servers without the variables that name it, so failing those it
+    /// is the terminal this process descends from.
+    fn own_terminal(&self) -> Result<Option<HcTerminal>, ControlError> {
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        let mut here = self.hc.list(&ours).map_err(hc_error)?;
+        here.retain(|terminal| terminal.is_live() && !terminal.address.contains('/'));
+        let named = here.iter().position(|terminal| match &self.caller.hc_terminal {
+            Some(address) => terminal.address == *address,
+            None => {
+                self.caller.agent_id.is_some()
+                    && terminal.labels.get(labels::TERMINAL) == self.caller.agent_id.as_ref()
+            }
+        });
+        let found = named.or_else(|| {
+            let line = tempest_hc::ancestry(std::process::id());
+            here.iter().position(|terminal| terminal.pid.is_some_and(|pid| line.contains(&pid)))
+        });
+        Ok(found.map(|index| here.swap_remove(index)))
+    }
+
+    /// Ask the app to archive the worktree the caller works in. Nothing is
+    /// archived while other tabs there are busy or it has changes that are
+    /// not committed, until asked again with those confirmed. The app
+    /// decides (see `tempest_core::archive_request`): this asks and waits.
+    pub fn archive_worktree(
+        &mut self,
+        confirm_busy: bool,
+        discard_changes: bool,
+    ) -> Result<ArchiveWorktreeResult, ControlError> {
+        self.ensure_not_on_host("archive_worktree")?;
+        let Some(terminal) = self.own_terminal()? else {
+            return Err(ControlError::new(
+                400,
+                "not_in_a_tab",
+                "Only an agent running in one of Tempest's tabs can archive its worktree. Nothing was archived.",
+            ));
+        };
+        let request = ArchiveRequest::new(confirm_busy, discard_changes, now_ms());
+        let label = |name: &str, value: String| {
+            self.hc.label(&terminal.address, &BTreeMap::from([(name.to_owned(), value)]))
+        };
+        label(labels::ARCHIVE, to_label(&request)).map_err(hc_error)?;
+        let deadline = Instant::now() + self.app_wait;
+        let verdict = loop {
+            match self.hc.get(&terminal.address) {
+                Ok(now) if now.is_live() => {
+                    let answer = now.labels.get(labels::ARCHIVE_ANSWER);
+                    let answer = answer.and_then(|label| from_label::<ArchiveAnswer>(label));
+                    if let Some(answer) = answer.filter(|answer| answer.id == request.id) {
+                        break Some(answer.verdict);
+                    }
+                }
+                // Ended with the rest of the worktree's.
+                Ok(_) => break Some(ArchiveVerdict::Archiving),
+                Err(error) if error.kind() == Some("not_found") => {
+                    break Some(ArchiveVerdict::Archiving);
+                }
+                Err(error) => return Err(hc_error(error)),
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(self.poll.min(Duration::from_millis(100)));
+        };
+        // Taken back, unless another call has asked since: that one is still
+        // waiting for its own.
+        if let Ok(now) = self.hc.get(&terminal.address) {
+            let of = |name| now.labels.get(name).map(String::as_str).unwrap_or_default();
+            if from_label::<ArchiveRequest>(of(labels::ARCHIVE)) == Some(request) {
+                let _ = label(labels::ARCHIVE, String::new());
+            }
+            if from_label::<ArchiveAnswer>(of(labels::ARCHIVE_ANSWER))
+                .is_some_and(|answer| answer.id == request.id)
+            {
+                let _ = label(labels::ARCHIVE_ANSWER, String::new());
+            }
+        }
+        match verdict {
+            Some(ArchiveVerdict::Archiving) => Ok(ArchiveWorktreeResult {
+                archiving: true,
+                busy_tabs: Vec::new(),
+                uncommitted_changes: false,
+                note: "Tempest is archiving this worktree. Its tabs, this one included, end now."
+                    .to_owned(),
+            }),
+            Some(ArchiveVerdict::Unconfirmed {
+                busy_tabs,
+                more_busy_tabs,
+                uncommitted_changes,
+            }) => {
+                let mut needed = Vec::new();
+                if !busy_tabs.is_empty() {
+                    let more = match more_busy_tabs {
+                        0 => String::new(),
+                        more => format!(" ({more} more are not listed)"),
+                    };
+                    needed.push(format!("Other tabs in this worktree are busy{more}."));
+                }
+                if uncommitted_changes {
+                    needed.push(
+                        "This worktree has changes that are not committed, which archiving deletes."
+                            .to_owned(),
+                    );
+                }
+                // Those given already are needed again.
+                let flags: Vec<&str> = [
+                    (confirm_busy || !busy_tabs.is_empty(), "confirm_busy=true"),
+                    (discard_changes || uncommitted_changes, "discard_changes=true"),
+                ]
+                .into_iter()
+                .filter_map(|(needed, flag)| needed.then_some(flag))
+                .collect();
+                let note = format!(
+                    "Nothing was archived. {} Unless the user has already agreed to that, ask them. Then call archive_worktree again with {}.",
+                    needed.join(" "),
+                    flags.join(" and "),
+                );
+                Ok(ArchiveWorktreeResult { archiving: false, busy_tabs, uncommitted_changes, note })
+            }
+            Some(ArchiveVerdict::Refused { reason }) => Err(ControlError::new(
+                409,
+                "cannot_archive",
+                format!("Nothing was archived: {reason}"),
+            )),
+            None => Err(ControlError::new(
+                503,
+                "app_not_answering",
+                "Tempest did not answer, so nothing was archived. The app has to be open for this: ask the user to open it.",
+            )),
+        }
     }
 
     // --- Multi-agent fan-out runs ---
@@ -4365,7 +4525,45 @@ impl Control {
 
 #[cfg(test)]
 mod tests {
-    use super::{Caller, bracketed_paste_setting};
+    use std::collections::BTreeMap;
+
+    use tempest_hc::{Foreground, HcTerminal, Status, labels};
+
+    use super::{Caller, bracketed_paste_setting, busy_doing};
+
+    #[test]
+    fn a_terminal_is_busy_when_ending_it_would_interrupt_something() {
+        let terminal = |kind: &str, state: Option<&str>, program: Option<&str>| HcTerminal {
+            state: "live".into(),
+            labels: BTreeMap::from([
+                (labels::TERMINAL.to_owned(), "t".to_owned()),
+                (labels::KIND.to_owned(), kind.to_owned()),
+            ]),
+            status: state.map(|state| Status { state: state.into(), ..Default::default() }),
+            foreground: program.map(|name| Foreground { name: name.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let doing = |kind, state, program| busy_doing(&terminal(kind, state, program));
+
+        assert_eq!(doing("claude", Some("working"), None).as_deref(), Some("working"));
+        assert!(doing("codex", Some("blocked"), None).unwrap().contains("answer"));
+        // An agent that reports nothing may be in the middle of anything.
+        assert!(doing("pi", None, None).is_some());
+        // Its own program in the foreground is not what makes one busy.
+        assert_eq!(doing("claude", Some("idle"), Some("claude")), None);
+        assert_eq!(doing("claude", Some("done"), Some("claude")), None);
+
+        assert_eq!(doing("shell", None, Some("cargo")).as_deref(), Some("running cargo"));
+        assert_eq!(doing("shell", None, Some("-zsh")), None);
+        assert_eq!(doing("shell", None, None), None);
+        // A script goes by its shell's name.
+        let mut script = terminal("shell", None, Some("bash"));
+        script.foreground.as_mut().unwrap().argv = vec!["/bin/bash".into(), "build.sh".into()];
+        assert_eq!(busy_doing(&script).as_deref(), Some("running bash"));
+
+        let finished = HcTerminal { state: "finished".into(), ..terminal("pi", None, None) };
+        assert_eq!(busy_doing(&finished), None);
+    }
 
     #[test]
     fn the_caller_worktree_comes_from_either_name_of_the_variable() {

@@ -823,6 +823,38 @@ fn back_to_back_worktrees_see_each_other_before_any_agent_reports() {
     assert_eq!(second.machine, None, "{:?}", second.placement);
 }
 
+/// Both look at this Mac while it has room for one. The one that does not get
+/// it goes to the host, as it would have if it had come later.
+#[test]
+fn two_worktrees_made_at_once_do_not_both_take_the_last_room_here() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // No reservation can be made until both have measured this Mac. (They wait
+    // two seconds for the lock at most.)
+    let lock = scratch.dir.path().join("data/.placement-reservations.lock");
+    let lock = std::fs::File::create(lock).unwrap();
+    lock.lock().unwrap();
+    let made = std::thread::scope(|scope| {
+        let making = ["a", "b"].map(|name| {
+            let scratch = &scratch;
+            let params = CreateWorktreeParams { name: name.to_owned(), ..Default::default() };
+            scope.spawn(move || scratch.control().create_worktree(params).unwrap())
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        lock.unlock().unwrap();
+        making.map(|made| made.join().unwrap())
+    });
+    let (there, here): (Vec<_>, Vec<_>) = made.iter().partition(|made| made.machine.is_some());
+    let notes = made.each_ref().map(|made| &made.placement);
+    assert_eq!((here.len(), there.len()), (1, 1), "{notes:?}");
+    assert_eq!(here[0].placement, None);
+    assert_eq!(there[0].machine.as_deref(), Some("box"));
+    let why = there[0].placement.as_deref().unwrap();
+    assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
+}
+
 #[test]
 fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit() {
     let Some(scratch) = Scratch::start() else {

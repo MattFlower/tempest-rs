@@ -14,7 +14,7 @@ use tempest_core::config::{AutomaticHosts, Paths};
 use tempest_core::host_worktrees::{HostRunner, QUICK, RunOutput};
 use tempest_core::hosts::HostFolders;
 use tempest_core::placement::{
-    self, Candidate, MachineLoad, Placed, Placement, PlacementConfig, Snapshot, Want,
+    self, Candidate, MachineLoad, Placed, PlacementConfig, Snapshot, Want,
 };
 use tempest_hc::{HcClient, HcError, HcTerminal, labels};
 
@@ -170,15 +170,14 @@ pub fn place_new_worktree(
     if *want != Want::Auto {
         return placement::place(paths, &Snapshot::default(), want);
     }
+    // Looked at and reserved in one step: another worktree made at the same
+    // time may take the last room here, and the hosts must be measured then too.
     let here = snapshot(client, config, host_folders, &[]);
-    let busy = matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) });
-    let measured = if busy {
-        let hosts = candidate_hosts(client, host_folders, allowed, eligible).unwrap_or_default();
-        snapshot(client, config, host_folders, &hosts)
-    } else {
-        here
-    };
-    placement::place(paths, &measured, want)
+    if let Some(placed) = placement::place_here_if_free(paths, &here) {
+        return placed;
+    }
+    let hosts = candidate_hosts(client, host_folders, allowed, eligible).unwrap_or_default();
+    placement::place(paths, &snapshot(client, config, host_folders, &hosts), want)
 }
 
 /// A fan-out contestant's worktree, wherever it was made.

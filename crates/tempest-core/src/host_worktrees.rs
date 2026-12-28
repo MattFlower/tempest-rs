@@ -324,6 +324,12 @@ pub struct RepoProbe {
     pub origin: Option<String>,
 }
 
+/// The lines git printed, which end in `\n` alone, on Windows too. `str::lines`
+/// would also take a `\r` that a folder's name ends in.
+fn printed_lines(printed: &str) -> impl Iterator<Item = &str> {
+    printed.split_terminator('\n')
+}
+
 /// The directory's own name for itself, links resolved, as git reports
 /// paths. `cd` alone would take `link/..` for the folder `link` is in, not the
 /// one above where it leads.
@@ -361,7 +367,7 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
         };
     }
     out.require_complete_utf8("git rev-parse")?;
-    let mut lines = out.stdout.lines();
+    let mut lines = printed_lines(&out.stdout);
     let (Some(toplevel), Some(common)) = (lines.next(), lines.next()) else {
         return Ok(None);
     };
@@ -435,7 +441,7 @@ pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
         let mut path = None;
         let mut branch = None;
         let mut usable = true;
-        for line in block.lines() {
+        for line in printed_lines(block) {
             if let Some(rest) = line.strip_prefix("worktree ") {
                 path = Some(rest.to_owned());
             } else if let Some(rest) = line.strip_prefix("branch ") {
@@ -761,8 +767,8 @@ fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
         }
     }
     out.require_complete_utf8("pwd -P")?;
-    // Only the end of the line: a folder's name can end in a space.
-    Ok(out.stdout.trim_end_matches(['\r', '\n']).to_owned())
+    // Only the end of the line: a folder's name can end in a space, or a `\r`.
+    Ok(out.stdout.strip_suffix('\n').unwrap_or(&out.stdout).to_owned())
 }
 
 fn ref_exists(runner: &dyn HostRunner, repo: &str, name: &str) -> Result<bool, String> {
@@ -1388,8 +1394,7 @@ pub struct StartedHostWorktree {
     pub created: CreatedHostWorktree,
     /// The repository's working copies, the new one among them. Only the
     /// new one if there is a `list_error`, so nothing is to be taken for gone
-    /// because it is not here ([`crate::hosts::HostFolders::add_listed`]), and
-    /// without its branch: the prepare script may have checked out another.
+    /// because it is not here ([`HostListing::of_one_made`]).
     pub listed: HostListing,
     /// The machine could not list them. The worktree exists all the same.
     pub list_error: Option<String>,
@@ -1444,12 +1449,10 @@ pub fn start_worktree(
     let made = Instant::now();
     let script = start.prepare_script.as_deref().unwrap_or_default();
     let prepare_error = prepare_worktree(runner, script, &created.path);
+    let prepared = Instant::now();
     let (listed, list_error) = match list_worktrees(runner, &repo) {
         Ok(listed) => (listed, None),
-        Err(error) => {
-            let new = ListedHostWorktree { path: created.path.clone(), branch: None };
-            (HostListing { asked: made, answered: made, worktrees: vec![new] }, Some(error))
-        }
+        Err(error) => (HostListing::of_one_made(&created.path, made, prepared), Some(error)),
     };
     Ok(StartedHostWorktree {
         repo,
@@ -2572,6 +2575,38 @@ mod tests {
         let error = physical(&said(None, "", false), "/mnt/https://me:s3cret@example.test/app");
         let error = error.unwrap_err();
         assert!(error.contains("too long") && !error.contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn a_clone_is_recognised_though_its_folders_name_ends_in_a_carriage_return() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let origin = "https://example.test/team/app.git";
+        let config = format!("{home}/gitconfig");
+        std::fs::write(&config, format!("[url \"{remote}\"]\n\tinsteadOf = {origin}\n")).unwrap();
+        let runner = WithConfig(runner, config);
+        // Where Tempest clones to is a link to it.
+        let clone = format!("{home}/data/app\r");
+        ensure_clone(&runner, origin, &clone).unwrap();
+        std::fs::create_dir_all(format!("{home}/tempest/repos")).unwrap();
+        std::os::unix::fs::symlink(&clone, clone_dest(&home, "app")).unwrap();
+
+        let start = StartHostWorktree {
+            origin: Some(origin.into()),
+            name: "one".into(),
+            ..Default::default()
+        };
+        let started = start_worktree(&runner, &start).unwrap();
+        assert_eq!((&started.repo, started.cloned), (&clone, Some(Cloned::Found)));
+        let made = started.created.path;
+        assert_eq!(made, format!("{home}/tempest/worktrees/data-app\r/one"));
+        // Git's answers name the same folders.
+        let listed: Vec<_> = started.listed.worktrees.iter().map(|listed| &listed.path).collect();
+        assert_eq!(listed, [&clone, &made]);
+        for folder in [&clone, &made] {
+            let probe = probe_repo(&runner, folder).unwrap().unwrap();
+            assert_eq!((&probe.main, &probe.toplevel), (&clone, folder));
+        }
     }
 
     #[test]

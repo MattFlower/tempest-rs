@@ -101,11 +101,28 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
   forgets nothing. So does the New Worktree dialog when `start_worktree` has a
   `list_error`, as it then lists the new worktree alone (see "Making one").
+- **Listings can be used in another order than they were asked for in.** The
+  sync asks every repository of a host and uses the answers together at the
+  end, while a worktree is made or deleted. Of two listings the one asked for
+  later counts (`add_listed`, for `sync_worktrees` too): an older one does not
+  change the branch or repository of a worktree, as Delete with Branch would
+  then offer one that is not its own, and does not list one that has left
+  since. `HostFolders::as_of` keeps when the answer that each worktree follows
+  was asked for, or when the user took it out (`remove`), also for those that
+  are gone; `synced` keeps the same for each repository's whole list, for
+  worktrees that came to a repository and left it between two answers. Neither
+  is saved. The order is that of asking, not of answering, so that a sync git
+  is still at does not hold back a worktree Tempest just made, which it lists
+  after making it. Of two that git was at together the later one can be wrong;
+  the next listing puts that right.
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because
   `git worktree list` does: a home behind a link would otherwise give one
   folder two names. Bare repositories and submodules are plain folders.
+  A name can end in a space or a `\r`, so take only the `\n` off what was
+  printed (`printed_lines`), not `trim` or `str::lines`; Git for Windows ends
+  its lines with `\n` alone too.
   A path kept in `hosts.json` can come to go through a link later (the clone
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a
@@ -134,10 +151,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   if the machine is lost: a caller told of a failure would leave the worktree
   behind, and automatic pickup would make another beside it. A prepare script
   that could not be run is a `prepare_error`. A listing that failed is a
-  `list_error`, and `listed` then has only the new worktree, without a branch:
-  the prepare script may have checked out another, and Delete with Branch
-  would offer the wrong one. Ticket pickup, which lists again after its own
-  prepare script, leaves the branch out for the same reason. The command line
+  `list_error`, and `listed` then has only the new worktree, without a branch
+  (`HostListing::of_one_made`): the prepare script may have checked out
+  another, and Delete with Branch would offer the wrong one. It counts as asked
+  for once the script had ended, so that a sync from while it ran does not
+  bring the branch back. Ticket pickup, which lists again after its own prepare
+  script, does the same. The command line
   and the MCP tools pass a `list_error` on as a warning. The worktree's path is
   resolved before it is made, as the machine may be lost afterwards.
 - **Tokens in a remote's address.** They can be this Mac's or the host's, and

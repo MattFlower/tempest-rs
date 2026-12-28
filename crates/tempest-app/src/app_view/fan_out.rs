@@ -1023,21 +1023,25 @@ impl AppView {
                         .filter(|p| p.is_file());
 
                     // Each contestant goes where there is room: this Mac
-                    // until it is busy, then a host with the base commit.
-                    let (placement_config, origin, prepare_script) = {
+                    // until it is busy, then a host with the base commit that
+                    // the repository's settings allow.
+                    let (placement_config, origin, settings) = {
                         let mgr = manager.lock();
                         (
                             mgr.config().placement.clone().unwrap_or_default(),
                             mgr.origin_url(&repo.path),
-                            mgr.repo_settings(&repo.path).prepare_script,
+                            mgr.repo_settings(&repo.path),
                         )
                     };
+                    let prepare_script = settings.prepare_script;
+                    let allowed_hosts = settings.automatic_hosts.unwrap_or_default();
                     let placed_by = host.as_ref().filter(|_| repo.can_have_host_worktrees());
                     let placer = placed_by.map(|session_host| {
                         ContestantPlacer::new(
                             session_host.client(),
                             &paths,
                             placement_config,
+                            allowed_hosts,
                             &repo.path,
                             origin,
                             &resolved_base.commit,

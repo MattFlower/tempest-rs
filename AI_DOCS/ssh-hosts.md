@@ -165,7 +165,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   there: see "SSH agent" below) (a directory already there is used only if it is a
   main checkout of the same remote; what its address may hold is under
   "Tokens in a remote's address" below); fetch `origin` (a failure is a
-  warning); `git worktree add` under `~/tempest/worktrees/<repo
+  warning); look at the clone again, and stop if its folder or remote is not
+  what it was before the fetch, or when the caller accepted it, as another
+  project can have been put at its path; `git worktree add` under `~/tempest/worktrees/<repo
   slug>/<name>`, a new branch from the remote's default branch, or an
   existing branch by name; then the linked local repository's prepare
   script through the login shell. Nothing of a repository is sent from

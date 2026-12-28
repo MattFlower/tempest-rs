@@ -6744,6 +6744,13 @@ mod tests {
             assert_eq!(MadeFrom::remote(&remote), MadeFrom::remote(of_worktree));
             assert_eq!(kept.repo.managed, managed, "{of_clone}");
         }
+
+        // 6. A clone of which only the worktrees are used has the remote it had.
+        git(clone, &["config", "--worktree", "core.bare", "true"]);
+        let Ok(Found::Kept(kept)) = ticket_hosts(cx).find(&made.path, &made.made_from) else {
+            panic!("its worktree is still there");
+        };
+        assert_eq!(kept.clone_remote, on_record);
     }
 
     #[gpui_kit::test]
@@ -7427,7 +7434,7 @@ mod tests {
             format!(
                 "box: {clone} has another remote than it had, and may be another project now. If \
                  it is still the right clone, choose box in New Worktree and make one worktree \
-                 there, and it gets tickets again"
+                 there, and Tempest chooses it again"
             )
         );
         let why = refusal(None);

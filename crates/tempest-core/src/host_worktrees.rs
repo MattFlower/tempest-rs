@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    HostListing, ListedHostWorktree, MovedMain, is_drive_path, is_full_path_there,
+    HostListing, HostRepo, ListedHostWorktree, MovedMain, is_drive_path, is_full_path_there,
     join_remote_path, whole_drive,
 };
+use crate::issue::one_line;
 use crate::types::VcsType;
 use crate::url_utils::percent_decode;
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins};
@@ -611,8 +612,21 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
     let Some(main) = main.filter(|main| is_full_path_there(main)) else {
         return Ok(None);
     };
+    let origin = read_remote(runner, dir)?;
+    Ok(Some(RepoProbe { main: main.to_owned(), toplevel, origin }))
+}
+
+/// The address of the remote of the clone at `main`, as [`RepoProbe::origin`]
+/// has it: a worktree of it can have another. It is told as well for a clone
+/// with `core.bare` on, whose worktrees alone are used and which
+/// [`probe_repo`] takes for none. `Err` when git could not tell.
+pub fn remote_of_clone(runner: &dyn HostRunner, main: &str) -> Result<Option<String>, String> {
+    read_remote(runner, main).map_err(|error| without_secrets(&error))
+}
+
+fn read_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, String> {
     let remote = tracked_remote(runner, dir)?;
-    let origin = match remote.as_deref() {
+    match remote.as_deref() {
         // As configured, not as `insteadOf` rewrites it: the address the
         // repository is known by, which another machine's will match.
         Some(remote) => {
@@ -628,11 +642,10 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
                 return Err("git config said too much".to_owned());
             }
             let printed = printed_remote_url(&url.stdout).filter(|_| !url.stdout_lossy);
-            printed.map(|url| without_sign_in(&url))
+            Ok(printed.map(|url| without_sign_in(&url)))
         }
-        None => None,
-    };
-    Ok(Some(RepoProbe { main: main.to_owned(), toplevel, origin }))
+        None => Ok(None),
+    }
 }
 
 /// Ask `git rev-parse` for one path. `Ok(None)` when `dir` is not in a working
@@ -673,6 +686,39 @@ pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoPr
         return Ok(probe);
     }
     Err(format!("{repo} is not a Git repository's main checkout"))
+}
+
+/// Ask git about a clone Tempest remembers, for a worktree nobody chose it for.
+/// `Err` when it is not to be used, as another project can have been put at its
+/// path since. Its remote has to be the repository's, `ours`, or the one on
+/// record. That is another one where the user linked the clone on purpose, or
+/// has chosen its host for a worktree since its remote changed. With none on
+/// record, the link is all there is to go by.
+pub fn probe_same_clone(
+    runner: &dyn HostRunner,
+    clone: &HostRepo,
+    ours: Option<&str>,
+) -> Result<RepoProbe, String> {
+    let probe = probe_main_checkout(runner, &clone.path)?;
+    let now = probe.origin.as_deref();
+    let is_ours = now.zip(ours).is_some_and(|(now, ours)| same_remote(now, ours));
+    if is_ours || clone.origin.is_none() || clone.origin == now.map(RemoteId::of_clone) {
+        return Ok(probe);
+    }
+    // Its address is not said: it can have that machine's token in it.
+    let path = one_line(&clone.path);
+    let host_name = one_line(&clone.machine);
+    Err(match now {
+        Some(_) => format!(
+            "{path} has another remote than it had, and may be another project now. If it is \
+             still the right clone, choose {host_name} in New Worktree and make one worktree \
+             there, and Tempest chooses it again"
+        ),
+        None => format!(
+            "{path} no longer has a remote it can be known by, and may be another project now. \
+             Tempest chooses it again once its origin is this repository's, or the one it had"
+        ),
+    })
 }
 
 /// Whether `path` is the directory git calls `real`: git resolves the links
@@ -1179,6 +1225,17 @@ pub fn create_worktree(
     runner: &dyn HostRunner,
     new: &NewHostWorktree<'_>,
 ) -> Result<CreatedHostWorktree, String> {
+    create_worktree_in(runner, new, None)
+}
+
+/// [`create_worktree`], in the repository that `new.repo` was `found` to be.
+/// Another can be put at its path meanwhile, as fetching takes a while, so it is
+/// looked at again right before the worktree is made.
+fn create_worktree_in(
+    runner: &dyn HostRunner,
+    new: &NewHostWorktree<'_>,
+    found: Option<&RepoProbe>,
+) -> Result<CreatedHostWorktree, String> {
     if !is_valid_worktree_name(new.name) {
         return Err("Name contains invalid characters".to_owned());
     }
@@ -1214,24 +1271,28 @@ pub fn create_worktree(
         }
     }
 
-    let base = if new.use_existing_branch {
+    let base = match (new.use_existing_branch, new.start_from) {
+        (true, _) => None,
+        (false, Some(start)) => Some(base_named(runner, new.repo, start)?),
+        (false, None) => Some(default_base(runner, new.repo)?),
+    };
+    if let Some(found) = found
+        && probe_main_checkout(runner, new.repo)? != *found
+    {
+        // Neither remote is said: it can have that machine's token in it.
+        return Err(format!(
+            "{} was replaced or got another remote just now, and may be another project, so no \
+             worktree was made in it",
+            one_line(new.repo)
+        ));
+    }
+    let add = match &base {
         // git makes a local branch that follows the remote's when only
         // the remote has it.
-        git_ok(runner, new.repo, &["worktree", "add", "--", &dest, branch], SLOW)?;
-        None
-    } else {
-        let base = match new.start_from {
-            Some(start) => base_named(runner, new.repo, start)?,
-            None => default_base(runner, new.repo)?,
-        };
-        git_ok(
-            runner,
-            new.repo,
-            &["worktree", "add", "--no-track", "-b", branch, "--", &dest, &base],
-            SLOW,
-        )?;
-        Some(base)
+        None => vec!["worktree", "add", "--", &dest, branch],
+        Some(base) => vec!["worktree", "add", "--no-track", "-b", branch, "--", &dest, base],
     };
+    git_ok(runner, new.repo, &add, SLOW)?;
     Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
 }
 
@@ -1768,6 +1829,9 @@ pub fn prepare_worktree(runner: &dyn HostRunner, script: &str, worktree: &str) -
 pub struct StartHostWorktree {
     /// The repository's main checkout there, when one is known.
     pub repo: Option<String>,
+    /// What `repo` was when it was accepted for this worktree, if it was looked
+    /// at before. No worktree is made if it is anything else by then.
+    pub accepted: Option<RepoProbe>,
     /// Otherwise, where the machine clones it from.
     pub origin: Option<String>,
     pub name: String,
@@ -1832,8 +1896,11 @@ pub fn start_worktree(
             (repo, Some(cloned))
         }
     };
-    let probe = probe_main_checkout(runner, &repo)?;
-    let created = create_worktree(
+    let probe = match &start.accepted {
+        Some(accepted) => accepted.clone(),
+        None => probe_main_checkout(runner, &repo)?,
+    };
+    let created = create_worktree_in(
         runner,
         &NewHostWorktree {
             repo: &repo,
@@ -1842,6 +1909,7 @@ pub fn start_worktree(
             use_existing_branch: start.use_existing_branch,
             start_from: start.start_from.as_deref(),
         },
+        Some(&probe),
     )?;
     let made = Instant::now();
     let script = start.prepare_script.as_deref().unwrap_or_default();
@@ -3262,6 +3330,106 @@ mod tests {
         .unwrap();
         assert_eq!(again.cloned, Some(Cloned::Found));
         drop(dir);
+    }
+
+    /// Has `1` done on the machine once a program was run with the argument `0`.
+    struct Meanwhile<'a>(&'a str, &'a dyn Fn(), &'a Scratch);
+
+    impl HostRunner for Meanwhile<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let out = self.2.run(argv, cwd, within);
+            if argv.contains(&self.0) {
+                (self.1)();
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn no_worktree_is_made_in_a_repository_put_in_the_place_of_the_one_accepted() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        for project in ["app", "website"] {
+            let address = format!("git@example.test:team/{project}.git");
+            sh(
+                &runner,
+                &home,
+                &format!(
+                    "git clone -q {remote} {project} && cd {project} \
+                     && git config url.{remote}.insteadOf {address} \
+                     && git remote set-url origin {address}"
+                ),
+            );
+        }
+        let current = format!("{home}/current");
+        let lead_to = |project: &str| {
+            sh(&runner, &home, &format!("rm -f current && ln -s {project} current"));
+        };
+        let nothing_made = || {
+            for project in ["app", "website"] {
+                let listed = list_worktrees(&runner, &format!("{home}/{project}")).unwrap();
+                assert_eq!(listed.worktrees.len(), 1, "{project}");
+                assert_eq!(
+                    ref_exists(&runner, &format!("{home}/{project}"), "refs/heads/task"),
+                    Ok(false)
+                );
+            }
+        };
+        let start = |accepted: Option<RepoProbe>| StartHostWorktree {
+            repo: Some(current.clone()),
+            accepted,
+            name: "task".into(),
+            ..Default::default()
+        };
+
+        // 1. Between the look that accepted it and making the worktree.
+        lead_to("app");
+        let clone = HostRepo {
+            machine: "box".into(),
+            path: current.clone(),
+            name: "current".into(),
+            local_repo: None,
+            origin: RemoteId::of("git@example.test:team/app.git"),
+            managed: false,
+        };
+        let accepted = probe_same_clone(&runner, &clone, None).unwrap();
+        lead_to("website");
+        let error = start_worktree(&runner, &start(Some(accepted.clone()))).unwrap_err();
+        assert!(error.starts_with(&format!("{current} was replaced")), "{error}");
+        nothing_made();
+        let error = probe_same_clone(&runner, &clone, None).unwrap_err();
+        assert!(error.contains("another remote than it had"), "{error}");
+
+        // 2. While the remote is fetched, whether it was accepted before or not.
+        for accepted in [Some(accepted.clone()), None] {
+            lead_to("app");
+            let switch = || lead_to("website");
+            let runner = Meanwhile("fetch", &switch, &runner);
+            let error = start_worktree(&runner, &start(accepted)).unwrap_err();
+            assert!(error.starts_with(&format!("{current} was replaced")), "{error}");
+            nothing_made();
+        }
+
+        // 3. The same folder, with another remote.
+        lead_to("app");
+        let set_remote = |project: &str| {
+            let address = format!("git@example.test:team/{project}.git");
+            sh(&runner, &current, &format!("git remote set-url origin {address}"));
+        };
+        set_remote("website");
+        assert!(start_worktree(&runner, &start(Some(accepted.clone()))).is_err());
+        nothing_made();
+
+        // 4. Nothing changed.
+        set_remote("app");
+        let started = start_worktree(&runner, &start(Some(accepted))).unwrap();
+        assert_eq!(started.repo, current);
+        assert_eq!(started.origin.as_deref(), Some("git@example.test:team/app.git"));
     }
 
     /// The line to the machine is lost as soon as a worktree is made there.

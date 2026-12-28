@@ -13,6 +13,159 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.59.0] - 2026-12-28
+
+### Added
+
+- **Change Review works on SSH hosts.** An agent in a folder on a host can now
+  review its change there, before a pull request or when you ask, as **Settings →
+  Agents → Change Review** says. `/tempest:change-review` works in Claude Code,
+  Antigravity, Pi and Mistral Vibe on a host, `tempest:change-review` in Codex, and
+  `tempest review` in a shell there. The review runs on the host with the Claude and
+  Codex installed on it, so at least one of them must be signed in there. Reports
+  stay on the host. Update the host's helpers in **Settings → SSH Hosts** and start
+  the agent again to get it. **Review Changes** in the app is still for worktrees on
+  this Mac.
+
+### Fixed
+
+- **Archiving a worktree no longer deletes files written after Tempest looked for
+  uncommitted changes.** A file written while the worktree was being archived, for
+  example by the repository's archive script or by a command that was still
+  running, was deleted with it, and nothing said so. Tempest now looks again right
+  before it removes the worktree. If changes turned up that nobody agreed to lose,
+  the worktree is kept: the Archive and Delete dialogs ask whether to discard them,
+  and a notice tells you when a worktree was being archived because an agent asked
+  or because its pull request was done. Windows that show the worktree get its tabs
+  back. Automatic archiving goes on once the changes are dealt with. If your archive
+  script leaves files behind on purpose, have it write them outside the worktree or
+  to files that Git ignores, or Tempest will ask each time.
+- **Archiving a worktree no longer loses unsaved edits, or commits that only a
+  submodule has.** While a file has unsaved changes in the built-in editor, the
+  Archive and Delete dialogs ask you to save or close it first. When a submodule has
+  commits or stashes that are on no remote branch, the dialogs say so before anything
+  is ended, and an agent that asks for the archive is told. Automatic archiving waits
+  in both cases. **Keep this one** asks about a submodule's commits too, when you
+  confirm that a worktree's uncommitted changes can be deleted.
+- **Archiving a worktree no longer deletes a branch that got a new commit in the
+  meantime.** When a pull request was done, automatic archiving checked that its
+  commits were all in the pull request and then deleted the branch by name. A
+  commit made in between, for example by another Git client, was deleted with it.
+  Tempest now deletes the branch only if it is still where it was when it was
+  checked. Otherwise the branch is kept, and a notice says so. The Archive and
+  Delete dialogs do the same for commits made after the dialog opened, also by the
+  repository's archive script.
+- **Archiving a worktree no longer deletes another worktree that was made inside it in
+  the meantime.** Tempest keeps a worktree that has other worktrees in its folder, but
+  looked for them only before the archive began. One that the repository's archive
+  script, or a command still running, made after that (for example in
+  `.claude/worktrees`) was deleted with the outer one, along with its uncommitted
+  files. Tempest now looks again right before it removes the worktree. If there is one
+  inside, the outer worktree is kept, and the Archive or Delete dialog, or a notice,
+  tells you which one it is. This also finds Jujutsu workspaces that were made outside
+  Tempest's own folder, with Jujutsu 0.40 or newer.
+- A worktree whose folder could only be deleted in part is archived, with a notice
+  that says where the rest is.
+- Quitting Tempest while a worktree is being archived, or while the dialog asks about
+  changes that turned up, no longer loses the tabs in its other windows.
+- A reply to a review comment that could not be posted while its worktree was being
+  archived says so and can be sent again, if the worktree is kept. It stayed at
+  "Approved".
+- **Keep this one runs the archive script once per worktree.** If the script left
+  uncommitted changes, confirming that they can be deleted ran it a second time.
+- **"Run with Several Agents" tells you which agents may be running when a run
+  ends early.** If the worktree of a later contestant could not be made, the
+  dialog showed only that error, and not that an earlier contestant's agent may
+  be running although its launch failed. It now names that agent too, so that
+  you can look for it before you start the run again.
+- **A change review's report no longer has a key in it when a reviewer prints one.**
+  If Claude or Codex failed and repeated its key in the error, the key was saved with
+  the report and shown to the agent that asked for the review. It now says
+  `[REDACTED]`. This covers the variables you set for each agent in **Settings →
+  Environment**, on your Mac and on SSH hosts.
+- Reviewers on an SSH host no longer get access to the browser panes of the terminal
+  the review was started from.
+- **Tempest's tools work properly in Codex on an SSH host.** Codex did not tell them
+  that they were on a host, so they behaved as if they were on your Mac and could not
+  find the host's agents.
+- **Delete Worktree on an SSH host removes only the folder it asks about.** For a
+  worktree whose path goes through a symlink, the link could have been pointed at
+  another worktree since Tempest last checked, and that one was deleted. The
+  question now names the folder and branch the link leads to, and only that
+  folder is removed. If it cannot be deleted, it stays in the sidebar with its
+  ticket.
+- A worktree on an SSH host that is reached through a symlink no longer keeps the
+  ticket and pull request of another repository's worktree that was there before.
+- Adding a folder on an SSH host that is already in the sidebar through a symlink
+  goes to it, instead of listing it a second time.
+- **A slow SSH host, or a disk on one that hangs, no longer upsets the list of a
+  repository's worktrees.** One worktree on a disk that hangs kept all the others
+  from being listed. When the host did not say in time whose worktree is at a path,
+  Tempest could also list it for a repository that no longer has it, and Move
+  Worktree to Host could update another repository's branch there. Tempest now waits
+  only a few seconds, lists what the host told it about, and leaves the rest as it
+  was until the host answers.
+- A worktree on an SSH host that is deleted while Tempest is checking on it no
+  longer stays in the sidebar as a plain folder.
+- Tabs stay open when a clone made with `--separate-git-dir` takes the place of a
+  deleted worktree on an SSH host. It is shown as a plain folder.
+- **Move Worktree to Host** chooses another name when there is already something
+  in the place of the new worktree, such as a worktree of another repository. It
+  could fail part way before. It also works when a folder or branch on the host has
+  a name that is not valid UTF-8.
+- **Automatic** in New Worktree no longer chooses an SSH host that disconnected
+  while the dialog was open. It said the host was out of reach, and submitting
+  again failed the same way. The worktree now goes to another connected host
+  with room, or is made on this Mac, and the dialog says which.
+- When this Mac is busy and the load of an SSH host cannot be read, New Worktree
+  no longer says that no host has room. The worktree is still made on this Mac,
+  but it now says which host's load could not be read. `tempest worktree create`
+  and agents' `create_worktree` say the same.
+- **A ticket that waits for an SSH host says why when Tempest could not find out
+  about the hosts.** With a ticket labelled `linux`, `windows` or `macos`,
+  **Settings → Linear** and **Settings → ptrack** said that no such host was
+  connected and took new worktrees, even when one was and did. They now name the
+  hosts that did not say which operating system they run, and say so when Tempest
+  could not get the list of hosts.
+- **A password in an address with escaped slashes is left out of messages about
+  tickets on SSH hosts.** In the name of a host or of a folder on one, an
+  address written as `https:\/\/user:password@…` was shown whole.
+- A repository on an SSH host is linked to the one on this Mac when their
+  remotes write the same IPv6 address in different ways, such as `[2001:db8::1]`
+  and `[2001:db8:0:0::1]`.
+- A repository on an SSH host that was in the sidebar before you added the same
+  one on this Mac is linked to it when their Git server's address is IPv6, also
+  if an earlier version of Tempest saved it.
+- `tempest worktree create` shows a tab in a repository's name as a space, in its
+  first line and in the note about where the worktree was made. Before, the tab was
+  printed as it is, so the name was pulled apart and output split on tabs got an
+  extra field. Names and titles in Tempest's other messages are shown the same way.
+- **A message from your phone can no longer run in a shell after it was
+  withdrawn.** With herdr-core older than 0.1.20, a message that waited for
+  something half typed on the Mac was still typed after Tempest had withdrawn
+  it, even if the agent had become a shell by then and "Allow typing into
+  shells" was off. Tempest now refuses messages from a phone to agents on the
+  Mac while such an old herdr-core is running, types nothing, and says how
+  to update it (`HC_SESSION=tempest hc update` in a terminal on the Mac). Keys,
+  stopping an agent and typing in the live terminal still work.
+- When a message from your phone to an agent on an SSH host is given up while it
+  waits to be typed there, for example because the agent became a shell, the
+  phone is no longer told that it was withdrawn. It cannot be taken back from
+  the Mac, so the phone now says that it may still be typed.
+
+### Changed
+
+- **The Archive and Delete dialogs say whether the worktree has uncommitted
+  changes.** Until now they gave the same warning for every worktree.
+- **On an SSH host, filing a follow-up as a ticket always asks you where it goes,**
+  unless you have said. If the host had old Tempest settings of its own for the
+  repository, the agent could file it with the wrong team without asking.
+- `tempest review --worktree` on an SSH host takes the folder as Tempest shows it,
+  such as `ssh://my-host/home/me/project`.
+- **If the agent that checks a review's findings cannot be reached, a reviewer that
+  finished checks them.** When Claude was installed but not signed in, for example,
+  every finding was reported as not checked.
+
 ## [0.58.0] - 2026-12-28
 
 ### Added

@@ -13,6 +13,59 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.57.0] - 2026-12-27
+
+### Added
+
+- **Agents can archive the worktree they are working in.** Ask an agent to archive
+  its worktree when it is done, and it does what **Archive** in the sidebar does,
+  with the new `archive_worktree` tool. The worktree's branch is kept.
+  - If other tabs in the worktree are busy, nothing is archived. The agent is told
+    which tabs they are and has to ask again with a separate confirmation
+    (`confirm_busy`). A tab is busy when its agent is working or waiting for your
+    answer, or when it has a command or script running or a file with unsaved
+    changes.
+  - Uncommitted changes need a confirmation of their own (`discard_changes`).
+  - Tempest has to be open. The tool comes with the other agent control tools, and
+    is not available on SSH hosts.
+
+### Fixed
+
+- **A clone on an SSH host is recognised when its folder's name ends in a
+  carriage return.** If `~/tempest/repos/<name>` was a symlink to such a folder,
+  making a worktree there stopped with "… is already there, and is not a clone
+  of …". Tempest now uses the clone, and lists it by its real name.
+- **Tabs stay open when a worktree on an SSH host is deleted and made again.**
+  Tempest closes a worktree's tabs once the host's Git no longer lists it. If you
+  had just made another at the same path, an answer from before it could still
+  close the tabs left open there: while New Worktree was running its prepare
+  script, or when the worktree was made on the host by hand or with the `tempest`
+  command, which could also end an agent already started in it. Tempest now asks
+  the host again before it closes a worktree, and leaves it open if there is one
+  at that path by then. A worktree that is really gone still closes by itself.
+- **An SSH host's worktrees no longer go back to how they were a moment ago.**
+  Tempest regularly asks a host's Git which worktrees it has. When two answers
+  were used in the wrong order, the older one won until the next, up to about
+  30 seconds later. A worktree you had deleted and made again could show its old
+  branch, and deleting it then offered **Delete with Branch** for that branch
+  instead of its own. It could also be listed under the repository it belonged
+  to before, and a worktree you had just deleted could come back to the sidebar.
+  Tempest now goes by the answer it asked for last.
+- **Keys and tokens stay hidden in errors when they come back broken up.** If
+  Linear, ptrack or Claude repeated your key with a color code in it or over two
+  lines, the error could show it, and `tempest worktree create --from-issue`
+  even put the key back together. Tempest now puts `[REDACTED]` in its place
+  then too, also when the key is in a ticket that an agent is given.
+- A Keychain variable of several lines, such as a private key, stays hidden in
+  Claude's errors when its line endings have changed. So does the token of a
+  `Bearer` header that continues on the next line.
+- An error from Linear about connecting, or about renewing the connection, no
+  longer shows the code or token that Tempest sent.
+
+### Changed
+
+- **Automatic ticket pickup uses SSH hosts when this Mac is busy.** When this Mac is over its placement limits, Git tickets picked up automatically that could run here now go to a connected host whose **Take new worktrees and tickets when this Mac is busy** box in **Settings → SSH Hosts** is ticked and that has room. Tickets without an operating system label only go to hosts running the same system as this Mac, while labelled tickets can go to any system they name; if no host can take a ticket before its worktree is begun, it runs on this Mac as before instead of waiting or failing.
+
 ## [0.56.0] - 2026-12-27
 
 ### Added

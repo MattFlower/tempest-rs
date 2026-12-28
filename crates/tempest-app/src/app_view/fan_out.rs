@@ -2196,13 +2196,7 @@ impl AppView {
                                 loser.name, loser.machine
                             ));
                             // By the path the run has it by, not git's.
-                            if let Some(folder) = folders.remove(&loser.path)
-                                && (folder.path != loser.there
-                                    || listed.as_ref().is_ok_and(|listed| {
-                                        let mut unsure = listed.unsure.iter();
-                                        unsure.any(|worktree| worktree.path == loser.there)
-                                    }))
-                            {
+                            if let Some(folder) = folders.remove(&loser.path) {
                                 this.core.update(cx, |core, _| {
                                     core.host_folders.put_back(folder, &loser.there)
                                 });

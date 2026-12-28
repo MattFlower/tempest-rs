@@ -594,9 +594,12 @@ fn what_a_program_printed_before_it_ran_out_of_time_is_told() {
     };
     let argv = ["/bin/sh", "-c", "echo one; { sleep 30; echo never; } & echo two; wait"];
     let within = Duration::from_secs(1);
+    let started = Instant::now();
     let out = scratch.client.exec_argv(None, &argv, None, &Default::default(), None, within);
     let out = out.unwrap();
     assert!(out.timed_out);
+    // Not once what still runs in the background has ended.
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert_eq!(out.stdout, b"one\ntwo\n");
 }
 

@@ -1718,7 +1718,7 @@ impl AppView {
                 .spawn(async move {
                     let found = match host_worktrees::worktree_at(&runner, &main, &kept) {
                         Ok(FoundAt::Worktree(found)) => Some(found),
-                        // Nothing is closed for what would not be deleted.
+                        // Nothing is closed for one that would not be deleted then.
                         Ok(FoundAt::Unsure) => return Err(host_worktrees::not_told(&kept)),
                         Ok(FoundAt::Nothing) | Err(_) => None,
                     };
@@ -1860,15 +1860,11 @@ impl AppView {
                         said.push(format!(
                             "The worktree could not be deleted on {machine}:\n{error}"
                         ));
-                        // Nor does the next listing add one it cannot tell about.
-                        let is_unsure = listed.as_ref().is_ok_and(|listed| {
-                            listed.unsure.iter().any(|worktree| worktree.path == by_git)
+                        // The listing below may fail, or not tell about it. It
+                        // finds out if the worktree is gone after all.
+                        this.core.update(cx, |core, _| {
+                            core.host_folders.put_back(folder.clone(), &by_git)
                         });
-                        if by_git != folder.path || is_unsure {
-                            this.core.update(cx, |core, _| {
-                                core.host_folders.put_back(folder.clone(), &by_git)
-                            });
-                        }
                     }
                 }
                 if !said.is_empty() {

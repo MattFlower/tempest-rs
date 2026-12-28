@@ -816,6 +816,10 @@ done
 wait
 exit 0";
 
+/// How many worktrees [`OF_OTHERS_SCRIPT`] is given, which starts a process or two
+/// for each.
+const WHOSE_AT_ONCE: usize = 32;
+
 /// Which of the worktrees at `paths`, that git lists for `repo`, are another
 /// repository's by now, and of which the machine did not tell `within` this time.
 /// `Err` when it was not reached.
@@ -835,6 +839,10 @@ fn others_among(
     let mut argv = vec!["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_"];
     argv.extend(paths);
     let out = ask(&argv)?;
+    // A git that is too old to be asked: the script ends without a word.
+    if out.succeeded() && out.stdout.is_empty() {
+        return Ok((others, unsure));
+    }
     // Without the end of a line that was cut off.
     let whole = out.stdout.rsplit_once('\n').map_or("", |(whole, _)| whole);
     let told: BTreeMap<usize, bool> = whole
@@ -853,8 +861,7 @@ fn others_among(
                 _ => _ = unsure.insert((*path).to_owned()),
             },
             Some(false) => {}
-            // It ended, and could not tell of any.
-            None if out.code.is_some() => {}
+            // In time, or at all: the machine can be short of processes.
             None => _ = unsure.insert((*path).to_owned()),
         }
     }
@@ -901,7 +908,12 @@ fn leave_out_others(
     // Git answered in the main checkout, or beside it.
     let linked = worktrees.iter().map(|worktree| worktree.path.as_str());
     let linked: Vec<&str> = linked.filter(|path| Some(*path) != main).collect();
-    let (others, unsure) = others_among(runner, repo, &linked, WHOSE)?;
+    let (mut others, mut unsure) = (BTreeSet::new(), BTreeSet::new());
+    for some in linked.chunks(WHOSE_AT_ONCE) {
+        let (theirs, untold) = others_among(runner, repo, some, WHOSE)?;
+        others.extend(theirs);
+        unsure.extend(untold);
+    }
     worktrees.retain(|worktree| !others.contains(&worktree.path));
     let is_unsure = |worktree: &ListedHostWorktree| unsure.contains(&worktree.path);
     let (unsure, sure) = std::mem::take(worktrees).into_iter().partition(is_unsure);
@@ -3217,6 +3229,22 @@ mod tests {
         }
     }
 
+    /// The machine has no processes left for the script that asks whose they are.
+    struct Short<'a>(&'a Scratch);
+    impl HostRunner for Short<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            match argv.contains(&OF_OTHERS_SCRIPT) {
+                true => Ok(RunOutput { code: Some(2), ..Default::default() }),
+                false => self.0.run(argv, cwd, within),
+            }
+        }
+    }
+
     /// The worktree is deleted when another repository, this one, is listed.
     struct Deletes<'a>(&'a Scratch, &'a str, &'a str);
     impl HostRunner for Deletes<'_> {
@@ -3318,6 +3346,9 @@ mod tests {
             let listed = list_worktrees(&Hangs(&runner, &kept), &b).unwrap();
             assert!(is_unsure(&listed, &kept) && listed.unsure.len() == 1, "{listed:?}");
             assert!(lists(&listed, &b) && !lists(&listed, &side));
+            // Nor is one untold when the script ends early.
+            let listed = list_worktrees(&Short(&runner), &b).unwrap();
+            assert_eq!(listed.unsure.len(), 2, "{listed:?}");
             // What is done with one of them asks about it alone.
             for (path, is_ours) in [(&kept, true), (&side, false)] {
                 let found = worktree_at(&Hangs(&runner, path), &b, path).unwrap();

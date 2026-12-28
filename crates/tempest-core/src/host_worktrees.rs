@@ -127,13 +127,17 @@ fn has_only_a_path(scheme: &str) -> bool {
     is_over_ssh(scheme) || scheme.eq_ignore_ascii_case("file")
 }
 
+/// Whether no address has this in it, wherever it is written.
+fn ends_address(c: char) -> bool {
+    c.is_whitespace() || "\"<>`".contains(c)
+}
+
 /// Where an address ends that `text` starts in the middle of: at the first
 /// space, or mark that none has in it. Git puts an address it names between
 /// apostrophes, but one can have an apostrophe of its own, as in `/o'brien/`.
 /// So the last one ends it, and only if no letter or digit follows it.
 fn address_end(text: &str) -> usize {
-    let is_end = |c: char| c.is_whitespace() || "\"<>`".contains(c);
-    let end = text.find(is_end).unwrap_or(text.len());
+    let end = text.find(ends_address).unwrap_or(text.len());
     match text[..end].rfind('\'') {
         Some(quote) if !text[quote..end].contains(char::is_alphanumeric) => quote,
         _ => end,
@@ -149,10 +153,12 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
         return Cow::Borrowed(line);
     };
     let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
-    // Of several with no space between, one that is only a path says nothing
-    // of the others.
-    let mut schemes = word.match_indices("://").map(|(at, found)| (at, at + found.len()));
-    let Some((_, start)) = schemes.find(|(at, _)| !has_only_a_path(scheme_at_end(&word[..*at])))
+    // Of several addresses with no space between, the `@` is in one that has not
+    // ended before it. One that is only a path says nothing of the others.
+    let open = word.rsplit(ends_address).next().unwrap_or_default();
+    let word = if open.contains("://") { open } else { word };
+    let mut addresses = word.match_indices("://").map(|(at, found)| (at, at + found.len()));
+    let Some((_, start)) = addresses.find(|(at, _)| !has_only_a_path(scheme_at_end(&word[..*at])))
     else {
         return Cow::Borrowed(line);
     };
@@ -2965,6 +2971,10 @@ mod tests {
         let said = r#"{"a":"ssh:\/\/host","b":"https://api/path?token=part@private"}"#;
         let shown = hiding_in_escaped_too(said, without_secrets);
         assert!(!shown.contains("part") && !shown.contains("private"), "{shown}");
+        // Nor does another's query hide where one over ssh leads.
+        let said = r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"ssh://git@c.test/app"}"#;
+        assert_eq!(without_secrets(said), r#"{"a":"ssh://…@c.test/app"}"#);
+        assert_eq!(without_secrets("no https://a.test/?b=\"c@s3cret"), "no https://…@…");
 
         /// A machine that kept only the start of what the script wrote.
         struct CutOff;

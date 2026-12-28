@@ -908,9 +908,12 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
 }
 
 /// Why a fan-out run ended early (`message`), and of which contestants `unsure`
-/// told that they may be running: whoever asked is not shown the run.
+/// told that they may be running: whoever asked is not shown the run. Each is
+/// cleaned by itself: an escape sequence one does not end would take the rest
+/// with it where the whole is cleaned.
 pub fn cut_short_message(message: String, unsure: &[String]) -> String {
-    std::iter::once(&message).chain(unsure).map(String::as_str).collect::<Vec<_>>().join("\n")
+    let parts = std::iter::once(&message).chain(unsure);
+    parts.map(|part| sanitize_message(part)).collect::<Vec<_>>().join("\n")
 }
 
 /// [`cut_short_message`] as an error.
@@ -2618,10 +2621,12 @@ impl Control {
                     } else {
                         String::new()
                     };
+                    // As in `cut_short_message`, for the note that follows.
+                    let reason = sanitize_message(&error);
                     return Err(cut_short(
                         400,
                         "workspace_create_failed",
-                        format!("{error}{note}"),
+                        format!("{reason}{note}"),
                         &unsure,
                     ));
                 }
@@ -4921,7 +4926,7 @@ mod tests {
 
     use super::{
         Caller, REMOTE_HANDSHAKE_SEND_PYTHON, base64_encode, bracketed_paste_setting, busy_doing,
-        run_error,
+        cut_short, run_error,
     };
 
     /// A stand-in for `hc connect` on a host. It logs what is asked of it, and
@@ -5145,6 +5150,20 @@ os.fsync = slow
         let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"));
         assert_eq!(error.message, "no such program");
         assert!(!error.agent_may_be_running && !error.to_json().contains_key("agentMayBeRunning"));
+    }
+
+    #[test]
+    fn an_unended_escape_sequence_does_not_hide_which_agents_may_be_running() {
+        let unsure = ["cut-claude\u{1b}P: look for a1".to_owned(), "cut-codex: look for a2".into()];
+        for start in ["\u{1b}]", "\u{1b}P", "\u{1b}[", "\u{9d}", "\u{1b}"] {
+            let error = cut_short(400, "failed", format!("no folder /r/{start}"), &unsure);
+            let shown = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+            assert!(shown.starts_with("no folder /r/\ncut-claude"), "{start:?}: {shown:?}");
+            assert!(shown.ends_with("\ncut-codex: look for a2"), "{start:?}: {shown:?}");
+            assert!(error.agent_may_be_running);
+        }
+        let error = cut_short(400, "failed", "no\nfolder".into(), &[]);
+        assert!(error.message == "no\nfolder" && !error.agent_may_be_running);
     }
 
     #[test]

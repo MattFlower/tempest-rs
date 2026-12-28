@@ -199,15 +199,15 @@ pub(super) struct HostWorktreeRequest {
 /// The room held for a worktree while it is made, let go when this is dropped
 /// unless the worktree was named. That waits for a lock, so another thread does
 /// it.
-struct HeldRoom(Option<ReservationGuard>);
+pub(super) struct HeldRoom(Option<ReservationGuard>);
 
 impl HeldRoom {
-    fn new(paths: &Paths, reservation: Option<String>) -> HeldRoom {
+    pub fn new(paths: &Paths, reservation: Option<String>) -> HeldRoom {
         HeldRoom(reservation.map(|id| ReservationGuard::new(paths, Some(id))))
     }
 
     /// The worktree was made. Blocks: keep it off the main thread.
-    fn attach(mut self, worktree: &str) {
+    pub fn attach(mut self, worktree: &str) {
         if let Some(reservation) = self.0.take() {
             reservation.attach(worktree);
         }

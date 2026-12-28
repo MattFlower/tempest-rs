@@ -27,7 +27,9 @@ use tempest_core::host_worktrees::{
     StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
-use tempest_core::placement::{self, Candidate, MachineLoad, Placed, Placement, Snapshot, Want};
+use tempest_core::placement::{
+    self, BusyHere, Candidate, MachineLoad, Placed, Placement, Snapshot, Want,
+};
 use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
 use tempest_core::worktree::{SourceRepo, StartOnHost, read_origin_url};
@@ -334,23 +336,27 @@ fn place_of_choice(
                 format!("This Mac is busy ({because}), so it is made on {machine}.")
             }
             Placement::Host { machine, because: None } => format!("It is made on {machine}."),
-            Placement::Here { busy: Some(because) } => match (allowed.mode, any_takes_work) {
-                (AutomaticHostsMode::ThisMac, _) => format!(
-                    "This Mac is busy ({because}), but Repository Settings keep this repository's work on this Mac: it is made here."
-                ),
-                (AutomaticHostsMode::Selected, true) => format!(
-                    "This Mac is busy ({because}), but no host selected for this repository has room: it is made here."
-                ),
-                (AutomaticHostsMode::Selected, false) => format!(
-                    "This Mac is busy ({because}). None of the hosts above is connected, selected in Repository Settings and set to take new worktrees (Settings → SSH Hosts), so it is made here."
-                ),
-                (AutomaticHostsMode::Any, true) => format!(
-                    "This Mac is busy ({because}), but no host that takes new worktrees has room: it is made here."
-                ),
-                (AutomaticHostsMode::Any, false) => format!(
-                    "This Mac is busy ({because}). None of the hosts above is connected and takes new worktrees (Settings → SSH Hosts), so it is made here."
-                ),
-            },
+            Placement::Here { busy: Some(busy @ BusyHere { because, .. }) } => {
+                match (allowed.mode, any_takes_work) {
+                    (AutomaticHostsMode::ThisMac, _) => format!(
+                        "This Mac is busy ({because}), but Repository Settings keep this repository's work on this Mac: it is made here."
+                    ),
+                    (AutomaticHostsMode::Selected, true) => format!(
+                        "This Mac is busy ({because}), but no host selected for this repository {}: it is made here.",
+                        busy.no_room()
+                    ),
+                    (AutomaticHostsMode::Selected, false) => format!(
+                        "This Mac is busy ({because}). None of the hosts above is connected, selected in Repository Settings and set to take new worktrees (Settings → SSH Hosts), so it is made here."
+                    ),
+                    (AutomaticHostsMode::Any, true) => format!(
+                        "This Mac is busy ({because}), but no host that takes new worktrees {}: it is made here.",
+                        busy.no_room()
+                    ),
+                    (AutomaticHostsMode::Any, false) => format!(
+                        "This Mac is busy ({because}). None of the hosts above is connected and takes new worktrees (Settings → SSH Hosts), so it is made here."
+                    ),
+                }
+            }
             Placement::Here { busy: None } => match state.measured.as_ref().and_then(|m| m.local) {
                 Some(load) => {
                     format!("This Mac has room ({}): it is made here.", describe_load(&load))
@@ -2267,10 +2273,20 @@ mod tests {
             place_hint(&state, &there, &any, true),
             "This Mac is busy (load 20.0 on 8 cores), so it is made on box."
         );
-        let stuck = Placement::Here { busy: Some("7 agents working".into()) };
+        let busy = |unread: &[&str]| Placement::Here {
+            busy: Some(BusyHere {
+                because: "7 agents working".into(),
+                unread: unread.iter().map(|host| (*host).to_owned()).collect(),
+            }),
+        };
+        let (stuck, unread) = (busy(&[]), busy(&["box"]));
         assert!(
             place_hint(&state, &stuck, &any, true)
                 .contains("no host that takes new worktrees has room")
+        );
+        assert_eq!(
+            place_hint(&state, &unread, &any, true),
+            "This Mac is busy (7 agents working), but no host that takes new worktrees is known to have room (the load of box could not be read): it is made here."
         );
         assert!(place_hint(&state, &stuck, &any, false).contains("Settings → SSH Hosts"));
         state.measured = None;
@@ -2297,6 +2313,8 @@ mod tests {
         state.place = Place::Auto;
         let hint = place_hint(&state, &stuck, &only(&["vps"]), true);
         assert!(hint.contains("no host selected for this repository has room"), "{hint}");
+        let hint = place_hint(&state, &unread, &only(&["box"]), true);
+        assert!(hint.contains("for this repository is known to have room (the load of"), "{hint}");
         let hint = place_hint(&state, &stuck, &only(&["vps"]), false);
         assert!(hint.contains("None of the hosts above is connected, selected in"), "{hint}");
         let here_only = AutomaticHosts { mode: AutomaticHostsMode::ThisMac, hosts: vec![] };

@@ -113,7 +113,7 @@ impl RepoPickupStatus {
 
 /// What a notice says of the errors of a check: the first few, and which other
 /// tickets failed. `errors` has one for each of `tickets`, in their order,
-/// after the check's own if it has one.
+/// after the one that ended the check if there is one.
 fn errors_notice(errors: &[String], tickets: &[String]) -> String {
     let (told, more) = errors.split_at(errors.len().min(ERRORS_IN_NOTICE));
     let told = listed_errors(told);
@@ -2017,8 +2017,14 @@ impl AppCore {
                             Err(err) => {
                                 // Do NOT create the worktree if transitioning to
                                 // In Progress failed; otherwise the ticket would
-                                // stay Available and be picked up again.
-                                fatal_error = Some(one_line_error(&err));
+                                // stay Available and be picked up again. The
+                                // next claim would most likely fail too, so the
+                                // check ends, and this ticket gets no cooldown.
+                                fatal_error = Some(format!(
+                                    "{}: {}",
+                                    one_line(&id_upper),
+                                    one_line_error(&err)
+                                ));
                                 break;
                             }
                         };
@@ -3042,7 +3048,7 @@ mod tests {
             super::errors_notice(&errors, &tickets),
             format!("{three}\nAlso failed: TEM-4, TEM-5.")
         );
-        // The check's own error is no ticket's.
+        // The error that ended the check is not in the list of tickets.
         errors.insert(0, "No answer".to_owned());
         let two = listed(&["TEM-1", "TEM-2"]);
         assert_eq!(super::errors_notice(&errors[..3], &tickets[..2]), format!("No answer\n{two}"));
@@ -3050,6 +3056,40 @@ mod tests {
             super::errors_notice(&errors, &tickets),
             format!("No answer\n{two}\nAlso failed: TEM-3, TEM-4, TEM-5.")
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_whose_claim_is_refused_is_named_and_tried_again(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        // Another ticket fails in the same check, for a reason of its own.
+        let mut states = tempest_linear::fake::default_team_states("API");
+        states.retain(|state| state["name"] != "In Progress");
+        fake.set_team_states("API", states);
+        for id in ["API-1", "TEM-1", "TEM-2"] {
+            add_issue(&fake, id, "Fix it", &[]);
+        }
+        fake.set_update_error(Some("Write permission denied"));
+        let (error, _) = poll_for_error(&view, &repo, 5, cx);
+
+        // The check ends at the refusal: TEM-2 is not tried.
+        let error = error.expect("two failed");
+        let lines: Vec<&str> = error.lines().collect();
+        assert_eq!(lines.len(), 2, "{error}");
+        assert!(lines[0].starts_with("TEM-1: "), "{error}");
+        assert!(lines[0].contains("Write permission denied"), "{error}");
+        assert!(lines[1].starts_with("API-1: Linear team API has no "), "{error}");
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core_notice(cx)),
+            Some(format!("Linear auto-pickup for {}: {error}", repo.name))
+        );
+
+        // The refused ticket does not have to wait before it is tried again.
+        view.read_with(cx, |app, cx| {
+            let cooldowns = &app.core.read(cx).linear_auto.cooldowns;
+            let waiting: Vec<&str> = cooldowns.keys().map(|(_, id)| id.as_str()).collect();
+            assert_eq!(waiting, ["API-1"]);
+        });
     }
 
     #[gpui_kit::test]
@@ -5164,8 +5204,8 @@ mod tests {
         assert_eq!(
             error.as_deref(),
             Some(
-                "Linear: Linear: Denied · Picked up TEM-1; rollback incomplete (could not restore \
-                 previous status: Linear: Denied · Picked up TEM-1)"
+                "OPS-1 AGAIN: Linear: Linear: Denied · Picked up TEM-1; rollback incomplete \
+                 (could not restore previous status: Linear: Denied · Picked up TEM-1)"
             )
         );
         fake.set_update_error(None);

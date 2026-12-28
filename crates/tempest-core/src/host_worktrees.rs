@@ -1054,6 +1054,11 @@ pub fn create_worktree(
 /// first when it does not. A commit only this Mac has (not pushed) is
 /// not there either way: `Ok(false)`.
 pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
+    // What kept a command from being run at all can name an address too.
+    fetch_commit(runner, repo, commit).map_err(|error| without_secrets(&error))
+}
+
+fn fetch_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
     if !crate::vcs::is_commit_id(commit) {
         return Err(format!("{commit} is not a commit"));
     }
@@ -2390,6 +2395,34 @@ mod tests {
             NewHostWorktree { repo: &repo, name: "fix2", branch: None, use_existing_branch: false };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
+    }
+
+    #[test]
+    fn asking_for_a_commit_shows_no_token_of_an_address() {
+        /// Cannot run the fetch, and says so with the address in it.
+        struct Unable(Scratch, &'static str);
+        impl HostRunner for Unable {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                match argv.contains(&self.1) {
+                    true => Err("no https://me:pw@forge.test/app.git?token=s3cret".to_owned()),
+                    false => self.0.run(argv, cwd, within),
+                }
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let mut unable = Unable(runner, "");
+        for argument in ["cat-file", "remote", "fetch"] {
+            unable.1 = argument;
+            let error = ensure_commit(&unable, &repo, &"a".repeat(40)).unwrap_err();
+            assert_eq!(error, "no https://…@forge.test/app.git?…", "{argument}");
+        }
     }
 
     #[test]

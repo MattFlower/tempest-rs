@@ -93,6 +93,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `start_worktree` return paths with links resolved (`pwd -P`), because
   `git worktree list` does: a home behind a link would otherwise give one
   folder two names. Bare repositories and submodules are plain folders.
+  A name can end in a space or a `\r`, so take only the `\n` off what was
+  printed (`printed_lines`), not `trim` or `str::lines`; Git for Windows ends
+  its lines with `\n` alone too.
   A path kept in `hosts.json` can come to go through a link later (the clone
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a

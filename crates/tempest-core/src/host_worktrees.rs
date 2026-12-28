@@ -300,7 +300,8 @@ pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) ->
 
 /// What git said when talking to `remote` failed, to be shown: without what
 /// may be secret in the address it went to, however git or the server wrote it.
-/// [`RunOutput::reason`] hides that only where it finds an address.
+/// [`RunOutput::reason`] hides that only where it finds an address. When the
+/// address cannot be had, without every word that looks like a token.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
@@ -308,15 +309,29 @@ pub(crate) fn failed_with(
     out: &RunOutput,
 ) -> String {
     let reason = out.reason();
-    // One that was stopped is not asked about: the machine may be gone.
-    if out.code.is_none() || reason.is_empty() {
+    if reason.is_empty() {
         return reason;
     }
-    match address_there(runner, cwd, remote) {
+    // One that was stopped is not asked about: the machine may be gone.
+    match out.code.and_then(|_| address_there(runner, cwd, remote)) {
         // Its last part too: the repository's name is not told from a token.
         Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), &reason),
-        None => reason,
+        None => without_token_like_words(&reason),
     }
+}
+
+/// `said` with `…` for each word that looks like a token, addresses apart. A
+/// commit's name and many a path look like one too.
+fn without_token_like_words(said: &str) -> String {
+    let is_between = |c: char| c.is_whitespace() || "'\"<>`()[]{},;".contains(c);
+    let shown = |word: &str| {
+        let (word, end) = word.split_at(word.trim_end_matches(is_between).len());
+        match looks_like_token(word) && !word.contains("://") {
+            true => format!("…{end}"),
+            false => format!("{word}{end}"),
+        }
+    };
+    said.split_inclusive(is_between).map(shown).collect()
 }
 
 /// What may be secret in an address besides its path: the password, the user
@@ -2529,6 +2544,15 @@ mod tests {
         ] {
             assert_eq!(shown(Some(url), Some(128), said), expected, "{url}");
         }
+        // Where it went is not known, or not asked: a guess at what is a token.
+        let said = "remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n\
+                    fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
+        let expected = "remote: token '…' was revoked\n\
+                        fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
+        assert_eq!(shown(None, Some(128), said), expected);
+        assert_eq!(shown(Some("https://forge.test/app.git"), None, said), expected);
+        let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
+        assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
     }
 
     #[test]

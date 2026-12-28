@@ -1318,7 +1318,12 @@ impl AppView {
                     changed |= this.apply_listed_again(&machine, &repo, listed, &told, window, cx);
                 }
                 replaced.retain(|path| is_ours(this, path, cx) == Some(false));
-                this.core.update(cx, |core, cx| core.forget_replaced_worktrees(&replaced, cx));
+                // A clone that was moved is another repository by its path, but
+                // its worktrees are the same ones, for the same work. Then git
+                // answers no more where it was, as when it was deleted.
+                if again.listed.is_some() {
+                    this.core.update(cx, |core, cx| core.forget_replaced_worktrees(&replaced, cx));
+                }
                 if changed {
                     this.synced_worktrees_changed(cx);
                 }
@@ -2816,6 +2821,22 @@ mod tests {
         assert_eq!(terminals(cx), opened);
         git(b.as_ref(), &["worktree", "unlock", &folder]);
         std::fs::remove_dir_all(far_home.join("b/.git/worktrees/task")).unwrap();
+
+        //    A clone that is moved, and added by its new path, takes along its
+        //    worktree, which is still for the same ticket and pull request.
+        let moved = there("moved");
+        core.update(cx, |core, _| {
+            let kept = serde_json::json!({ "machine": "box", "path": moved, "name": "moved" });
+            core.host_folders.add_repo(serde_json::from_value(kept).unwrap());
+        });
+        for (from, to) in [(&a, &moved), (&moved, &a)] {
+            std::fs::rename(from, to).unwrap();
+            git(to.as_ref(), &["worktree", "repair", &folder]);
+            use_list_of(to, cx);
+            assert_eq!(shown_with(cx).as_ref(), Some(to));
+            assert!(is_still_for(cx));
+        }
+        core.update(cx, |core, _| core.host_folders.remove_repo("box", &moved));
 
         // 3. The host cannot tell what is there: nothing is closed, and it is
         //    not asked over and over.

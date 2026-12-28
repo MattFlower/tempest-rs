@@ -129,7 +129,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   that are contested in it (`apply_listed_again`), or two repositories that each
   list one of the other's would have the host asked without end. If the old
   repository is gone and lists nothing (`ListedAgain::listed` is none), the
-  worktree still goes to the new one. A worktree that New Worktree just made is
+  worktree still goes to the new one, but keeps its issue and pull requests: a
+  clone that was moved, with no link left, looks the same, and its worktrees are
+  the same ones. A worktree that New Worktree just made is
   handed over at once, as Tempest knows whose it is.
 - **Where nothing can be closed.** Code that cannot close what is open in a
   worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which

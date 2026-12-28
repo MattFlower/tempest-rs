@@ -108,15 +108,22 @@ fn is_share_path(path: &str) -> bool {
 /// files' numbers and goes by the path in capitals, so `App` and `app` are one
 /// folder to it where there are both. A drive can be such a share too. So the
 /// names that are listed have to be the same (`names`, with `?`, which is in no
-/// name there, for one that is not listed).
+/// name there, for one that is not listed). If the first is the very path that is
+/// looked for, nothing is listed: on a share that can take long.
 ///
-/// Elsewhere nothing is printed: there is no `C:/`, and `//` is `/`.
+/// Elsewhere there is no `C:/`, and `//` is `/`: such a path is printed as given.
 const FIND_ON_WINDOWS_SCRIPT: &str = "\
 case $(uname -s) in
   MINGW*|MSYS*|CYGWIN*) ;;
-  *) case $1 in //*) [ -d \"$1\" ]; exit ;; esac; exit 1 ;;
+  *)
+    case $1 in //*) ;; *) exit 1 ;; esac
+    [ -d \"$1\" ] || exit 1
+    printf '\\n%s/' \"$1\"
+    exit 0
+    ;;
 esac
 [ -d \"$1\" ] || exit 1
+if [ \"$1\" = \"$2\" ]; then printf '\\n%s/' \"$1\"; exit 0; fi
 LC_ALL=C.UTF-8
 shopt -s nocasematch
 look_up() {
@@ -156,16 +163,17 @@ for kept; do
 done
 printf '\\n%s/' \"$folder_found\"";
 
-/// A shell line that succeeds if there is a folder at this full path. On Windows
-/// it also prints the path to keep the folder under ([`found_folder`]): the one
-/// of `alike` ([`HostFolders::alike`]) that is this folder, or else this path in
-/// the capitals the folders really have. `C:/…` is a full path on Windows only:
-/// elsewhere it would be looked for in the folder the line is run in.
+/// A shell line that succeeds if there is a folder at this full path. For `C:/…`
+/// and `//server/share/…` it also prints the path to keep the folder under
+/// ([`found_folder`]): on Windows the one of `alike` ([`HostFolders::alike`]) that
+/// is this folder, or else this path in the capitals the folders really have.
+/// `C:/…` is a full path on Windows only: elsewhere it would be looked for in the
+/// folder the line is run in.
 pub fn find_folder_line(path: &str, alike: &[String]) -> String {
     if !is_drive_path(path) && !is_share_path(path) {
         return format!("test -d {}", shell_quote(path));
     }
-    let paths = [path].into_iter().chain(alike.iter().map(String::as_str));
+    let paths = [without_last_slash(path)].into_iter().chain(alike.iter().map(String::as_str));
     let quoted: Vec<String> = paths.map(shell_quote).collect();
     format!("set -- {}\n{FIND_ON_WINDOWS_SCRIPT}", quoted.join(" "))
 }
@@ -4581,8 +4589,13 @@ mod tests {
     /// What [`find_folder_line`] finds in `home`, on a machine whose `uname`
     /// says `system`; none if there is no folder.
     fn found_in(home: &Path, system: &str, path: &str, alike: &[&str]) -> Option<String> {
+        found_after(home, &format!("uname() {{ echo {system}; }}"), path, alike)
+    }
+
+    /// The same in a shell that has run `first`.
+    fn found_after(home: &Path, first: &str, path: &str, alike: &[&str]) -> Option<String> {
         let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
-        let line = format!("uname() {{ echo {system}; }}; {}", find_folder_line(path, &alike));
+        let line = format!("{first}\n{}", find_folder_line(path, &alike));
         let mut shell = std::process::Command::new("/bin/sh");
         for locale in ["LANG", "LC_ALL", "LC_CTYPE"] {
             shell.env_remove(locale);
@@ -4676,6 +4689,15 @@ mod tests {
             assert_eq!(found_in(home.path(), system, &twice, &[&app]), Some(twice.clone()));
             assert_eq!(found_in(home.path(), system, &at("Src/none"), &[]), None);
         }
+        // Nor is it replaced by what else is printed there.
+        let greets = format!("uname() {{ echo Linux; }}; echo '{}/'", at("SRC/other"));
+        assert_eq!(found_after(home.path(), &greets, &twice, &[]), Some(twice.clone()));
+        // One that is kept by the very path it is typed in is found before any
+        // name is looked up.
+        let stops = format!("uname() {{ echo {WINDOWS_UNAME}; }}; shopt() {{ exit 9; }}");
+        let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app]);
+        assert_eq!(at_once(&format!("{app}/")), Some(app.clone()));
+        assert_eq!(at_once(&at("Src/Other")), None);
         if !home.path().join("src").exists() {
             assert_eq!(find(&at("src/My [App]"), &[]), None);
             return;

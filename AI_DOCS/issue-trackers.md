@@ -166,6 +166,10 @@ only: a worktree someone asks for is made where they asked.
   another there. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
   written again.
+- **A clone made for a ticket is saved when it is made**
+  (`AppCore::keep_made_clone`), not with the worktree. It stays on the host when
+  the worktree cannot be made or is taken back, and no launch is on record then:
+  the next pickup would find it there and take it for the user's.
 - **A worktree on record counts before it is listed**, in the first poll after
   a restart and for as long as its host is out of reach: against its
   repository's limit, and its ticket as taken for every repository

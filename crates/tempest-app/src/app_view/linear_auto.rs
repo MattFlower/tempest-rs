@@ -5291,6 +5291,14 @@ mod tests {
         tempest_linear::provider::detail(Default::default(), &issue)
     }
 
+    /// Wait until the one clone kept on hosts is saved as made by Tempest.
+    fn wait_for_made_clone(paths: &super::Paths, path: &str, cx: &mut gpui_kit::VisualTestContext) {
+        eventually(cx, "the clone is saved as Tempest's own", |_| {
+            let saved = tempest_core::hosts::HostFolders::load(paths);
+            matches!(&saved.repos[..], [clone] if clone.path == path && clone.managed)
+        });
+    }
+
     /// Whether a worktree on a host is in the saved `hosts.json`.
     fn is_saved(paths: &super::Paths, path: &str) -> bool {
         let text = std::fs::read(paths.root().join("hosts.json")).unwrap();
@@ -5495,6 +5503,9 @@ mod tests {
         assert_eq!((made().len(), agents(), marks()), (0, 0, 0));
         assert!(!ran.exists());
         assert!(IssueLinkStore::load(&paths).all().is_empty());
+        //    The clone stays, and is Tempest's.
+        let clone = far("tempest/repos/app").display().to_string();
+        wait_for_made_clone(&paths, &clone, cx);
 
         // 2. Where it cannot be taken back, as git there locks it, it is
         //    prepared and the agent started, without the images. This time only
@@ -5524,6 +5535,7 @@ mod tests {
         eventually(cx, "it is in the sidebar for good", |_| {
             paths.root().join("hosts.json").exists() && is_saved(&paths, &path)
         });
+        wait_for_made_clone(&paths, &clone, cx);
     }
 
     #[gpui_kit::test]
@@ -6857,6 +6869,7 @@ mod tests {
                         (identity, HostOs::Windows),
                     )]),
                     own: Vec::new(),
+                    made_clones: core.made_clones.clone(),
                 })
             });
             hosts.place(&[HostOs::Windows]).map(drop)
@@ -6974,6 +6987,8 @@ mod tests {
         assert_eq!(fake.attachment_claim_id("TEM-1"), None);
         assert_eq!(linked(), [other.path.as_str()]);
         nothing_is_left_there();
+        //    The clone stays, and is Tempest's.
+        wait_for_made_clone(&paths, &clone.display().to_string(), cx);
 
         // 2. While the worktree is made, the same ticket is begun by hand:
         //    it stays claimed, for that worktree.
@@ -7798,6 +7813,7 @@ mod tests {
                 agent: AgentKind::Claude,
                 systems: std::collections::HashMap::new(),
                 own: Vec::new(),
+                made_clones: core.made_clones.clone(),
             })
         });
         let chosen = direct.place_or_here(&[]);

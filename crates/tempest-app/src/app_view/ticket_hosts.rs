@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::channel::mpsc::UnboundedSender;
 use parking_lot::Mutex;
 use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::{ReservationGuard, candidate_hosts, snapshot};
@@ -114,6 +115,8 @@ pub(super) struct TicketHostsParts {
     pub systems: HashMap<String, (Identity, HostOs)>,
     /// The worktrees of the repository on hosts.
     pub own: Vec<String>,
+    /// Takes each clone made on a host, to be saved.
+    pub made_clones: UnboundedSender<HostRepo>,
 }
 
 /// The hosts, as one repository's poll sees them.
@@ -135,6 +138,7 @@ pub(super) struct TicketHosts {
     launched: RefCell<HashMap<String, bool>>,
     /// Hosts where no worktree of the repository could be made in this poll.
     unfit: RefCell<HashSet<String>>,
+    made_clones: UnboundedSender<HostRepo>,
 }
 
 /// Where a ticket is to be worked on, holding its machine's room until a
@@ -262,8 +266,18 @@ impl<W> From<String> for NotMade<W> {
 
 impl TicketHosts {
     pub fn new(parts: TicketHostsParts) -> TicketHosts {
-        let TicketHostsParts { core, manager, paths, config, folders, repo, agent, systems, own } =
-            parts;
+        let TicketHostsParts {
+            core,
+            manager,
+            paths,
+            config,
+            folders,
+            repo,
+            agent,
+            systems,
+            own,
+            made_clones,
+        } = parts;
         TicketHosts {
             core,
             manager,
@@ -277,6 +291,7 @@ impl TicketHosts {
             own: RefCell::new(own),
             launched: RefCell::default(),
             unfit: RefCell::default(),
+            made_clones,
         }
     }
 
@@ -599,6 +614,22 @@ impl TicketHosts {
             }
             None => {
                 let (main, cloned) = host_worktrees::ensure_checkout(&*runner, origin.as_deref())?;
+                if cloned == Cloned::New {
+                    // Saved now, not with the worktree: the clone stays when
+                    // that cannot be made or is taken back, and would later be
+                    // found as one Tempest did not make.
+                    let _ = self.made_clones.unbounded_send(HostRepo {
+                        machine: machine.clone(),
+                        name: last_part(&main),
+                        path: main.clone(),
+                        local_repo: Some(self.repo.path.clone()),
+                        // What git there was given.
+                        origin: origin
+                            .as_deref()
+                            .map(|url| RemoteId::of_clone(&host_worktrees::without_sign_in(url))),
+                        managed: true,
+                    });
+                }
                 (main, Some(cloned))
             }
         };

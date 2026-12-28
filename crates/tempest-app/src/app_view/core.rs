@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Task, WeakEntity, WindowBounds,
     WindowOptions, point, px, size,
@@ -763,6 +764,8 @@ pub(crate) struct AppCore {
     pub(super) pending_windows_restore: Option<Vec<WindowSessionState>>,
     #[cfg(test)]
     pub(super) background_loops_started: u32,
+    /// Takes the clones pickup makes on hosts ([`Self::keep_made_clone`]).
+    pub(super) made_clones: UnboundedSender<tempest_core::hosts::HostRepo>,
     pub(super) _tasks: Vec<Task<()>>,
 }
 
@@ -799,6 +802,7 @@ impl AppCore {
             agent,
             systems: systems.collect(),
             own: self.worktrees_on_hosts(&repo.path),
+            made_clones: self.made_clones.clone(),
         })
     }
 
@@ -817,6 +821,20 @@ impl AppCore {
     pub(super) fn ticket_label_of(&self, machine: &str) -> Option<&'static str> {
         let os = self.host_helpers.get(machine).and_then(hosts::HostHelperUiState::os)?;
         (!runs_here(&[os])).then(|| os.label())
+    }
+
+    /// Save a clone pickup just made on a host as Tempest's own, whatever
+    /// becomes of the worktree it was made for.
+    fn keep_made_clone(
+        &mut self,
+        mut clone: tempest_core::hosts::HostRepo,
+        cx: &mut Context<Self>,
+    ) {
+        // The repository can have been removed here while git was cloning.
+        clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
+        self.host_folders.add_repo(clone);
+        self.save_host_folders(cx);
+        cx.notify();
     }
 
     /// List the worktree at `path`, made on a host, in the sidebar. The record
@@ -873,7 +891,15 @@ impl AppCore {
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
-        let mut extra_tasks = Vec::new();
+        let (made_clones, mut clones) = futures::channel::mpsc::unbounded();
+        let mut extra_tasks = vec![cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(clone) = clones.next().await {
+                if this.update(cx, |core: &mut Self, cx| core.keep_made_clone(clone, cx)).is_err() {
+                    return;
+                }
+            }
+        })];
         if live {
             let socket_path = paths.browser_socket();
             let server_task = cx.spawn(async move |this, cx| {
@@ -1197,6 +1223,7 @@ impl AppCore {
             pending_windows_restore: None,
             #[cfg(test)]
             background_loops_started: 0,
+            made_clones,
             _tasks: extra_tasks,
         }
     }

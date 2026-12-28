@@ -562,7 +562,18 @@ async fn agents_on_hosts_are_read_and_answered_too() {
     assert_eq!((status, reply["stopped"].as_bool()), (200, Some(true)), "{reply}");
     let (status, _) = rig.say(id, "seen", &json!({ "turn": 1 })).await;
     assert_eq!(status, 200);
-    typed(rig.send(id, "become-a-shell").await);
+    // A message that waits there while it becomes a shell cannot be taken
+    // back from here, and the phone is not told that it was.
+    typed(rig.send(id, "soon-a-shell").await);
+    let address = rig.scratch.address_of(id);
+    let draft = client.attach(&address, 80, 24, 0, Box::new(Nothing)).unwrap();
+    draft.write(b"half a thought");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, reply) = rig.send(id, "echo late").await;
+    assert_eq!((status, kind(&reply)), (409, "delivery_unknown"), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("may still be typed there"), "{message}");
+    drop(draft);
     rig.until(id, "a shell", |screen| screen["inputRefused"] == "shell_input_off").await;
     rig.nothing_can_be_typed(id, 403, "shell_input_off").await;
 

@@ -249,7 +249,9 @@ place that makes a prompt from an issue does three things:
   with no agent. The prompt on record says the images are missing until they are
   there, and `imagesOf` says whose they are. The next run reads the ticket again
   (the addresses can have expired), saves them in a new folder, since the host
-  can still be writing in the old one, and makes the prompt anew. If the ticket
+  can still be writing in the old one, and makes the prompt anew. Right before
+  it saves them it asks again whether the worktree is still the ticket's. If the
+  host cannot be asked, `imagesOf` stays for the next try. If the ticket
   cannot be read, or fewer of its comments than the prompt on record has
   (`comments`), the agent starts with that prompt and the user is told. What the
   user is to hear of the images is on record too (`imagesWarning`), for when

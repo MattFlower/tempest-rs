@@ -355,13 +355,17 @@ impl PendingLinearLaunch {
     /// Put it on record with its prompt, and only then save the ticket's
     /// images with `save`. On a host that can take minutes, and an agent has to
     /// be started even if Tempest ends meanwhile.
+    ///
+    /// `save` gives an error when it could not try. The agent does without them
+    /// if it is started now, but they stay on record as still to be got, for
+    /// when it has to wait.
     fn record_with_images(
         &mut self,
         paths: &Paths,
         issue: &IssueDetail,
         images: DownloadedImages,
         settings: &PromptSettings,
-        save: impl FnOnce(DownloadedImages) -> SavedImages,
+        save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
     ) {
         let unsaved = images.unsaved("Tempest ended before it was saved");
         self.prompt = settings.prompt(issue, &unsaved);
@@ -372,11 +376,14 @@ impl PendingLinearLaunch {
         if self.images_of.is_none() {
             return;
         }
-        let saved = save(images);
-        self.prompt = settings.prompt(issue, &saved);
-        self.images_of = None;
+        let result = save(images);
+        let (Ok(saved) | Err(saved)) = &result;
+        self.prompt = settings.prompt(issue, saved);
         self.images_warning = saved.warning(self.tracker.name(), &issue.label());
-        self.record(paths);
+        if result.is_ok() {
+            self.images_of = None;
+            self.record(paths);
+        }
     }
 
     /// Get the images that the run which made the worktree did not get to
@@ -387,7 +394,7 @@ impl PendingLinearLaunch {
         paths: &Paths,
         trackers: &Providers,
         settings: &PerTracker<PromptSettings>,
-        save: impl FnOnce(DownloadedImages) -> SavedImages,
+        save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
     ) {
         let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
             return;
@@ -1412,8 +1419,9 @@ impl AppCore {
                                     Ok(Some("its worktree is no longer there".to_owned()))
                                 };
                                 match refused {
-                                    Ok(None) => save_images(&path, agent, images),
-                                    Ok(Some(why)) | Err(why) => images.unsaved(&why),
+                                    Ok(None) => Ok(save_images(&path, agent, images)),
+                                    Ok(Some(why)) => Ok(images.unsaved(&why)),
+                                    Err(why) => Err(images.unsaved(&why)),
                                 }
                             })
                         };
@@ -2085,7 +2093,7 @@ impl AppCore {
                             &detail,
                             images,
                             &prompt_settings[tracker],
-                            |images| save_images(&worktree_path, agent_kind, images),
+                            |images| Ok(save_images(&worktree_path, agent_kind, images)),
                         );
                         let (prompt, images_warning) = (pending.prompt, pending.images_warning);
 
@@ -2571,19 +2579,32 @@ mod tests {
             let (name, url) = (name.to_owned(), url.to_owned());
             (url.clone(), tempest_core::issue::images::IssueImage { name, url })
         };
-        let images = super::DownloadedImages::fetch(
-            std::time::Instant::now(),
-            [image("shot", "/files/1"), image("lost", "/files/2")],
-            |address| if address == "/files/1" { Ok(PNG.to_vec()) } else { Err("gone".into()) },
+        let images = || {
+            super::DownloadedImages::fetch(
+                std::time::Instant::now(),
+                [image("shot", "/files/1"), image("lost", "/files/2")],
+                |address| if address == "/files/1" { Ok(PNG.to_vec()) } else { Err("gone".into()) },
+            )
+        };
+        // Its host could not be asked. An agent started now is told, and one
+        // that has to wait gets them after all.
+        launch.record_with_images(&paths, &issue, images(), &settings, |images| {
+            Err(images.unsaved("the host is away"))
+        });
+        assert!(launch.prompt.contains("/files/1: the host is away"), "{}", launch.prompt);
+        assert!(
+            launch.images_warning.as_ref().is_some_and(|told| told.contains("the host is away"))
         );
+        assert_eq!(on_record().images_of, Some(issue.to_linked()));
+
         // What the next run finds if this one ends while saving them.
-        launch.record_with_images(&paths, &issue, images, &settings, |images| {
+        launch.record_with_images(&paths, &issue, images(), &settings, |images| {
             let left = on_record();
             assert_eq!(left.images_of, Some(issue.to_linked()));
             let why = "- shot, shown as /files/1: Tempest ended before it was saved";
             assert!(left.prompt.contains(why), "{}", left.prompt);
             assert!(left.prompt.ends_with("Be brief"), "{}", left.prompt);
-            images.save(&worktree, None)
+            Ok(images.save(&worktree, None))
         });
         // And if it ends before the agent is started.
         let done = on_record();

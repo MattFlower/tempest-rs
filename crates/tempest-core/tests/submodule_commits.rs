@@ -100,6 +100,83 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
             "cd tagged; git checkout -q -b own; new own; git checkout -q v1; git branch -q -D own",
             false,
         ),
+        (
+            "one that was thrown away with a reset",
+            "cd tagged; new own; git reset -q --hard v1",
+            false,
+        ),
+        (
+            "left with a reset, and recorded",
+            "cd tagged; new own; cd ..; git add tagged; new own; git -C tagged reset -q --hard v1",
+            true,
+        ),
+        (
+            "left with a reset, and only in the index",
+            "cd tagged; new own; cd ..; git add tagged; git -C tagged reset -q --hard v1",
+            true,
+        ),
+        (
+            "recorded, and its branch is gone",
+            "cd tagged; git checkout -q -b own; new own; cd ..; git add tagged; new own
+             cd tagged; git checkout -q v1; git branch -q -D own",
+            true,
+        ),
+        (
+            "recorded, pushed and left with a reset",
+            "cd tagged; new pushed; git push -q origin HEAD:refs/heads/pushed; cd ..
+             git add tagged; new own; git -C tagged reset -q --hard v1
+             git -C ../lib branch -q -D pushed",
+            false,
+        ),
+        (
+            "left with a reset, recorded, and not checked out",
+            "cd tagged; new own; cd ..; git add tagged; new own; git -C tagged reset -q --hard v1
+             git submodule --quiet deinit -f tagged",
+            true,
+        ),
+        (
+            "left with a reset, recorded, and another is checked out there now",
+            "cd tagged; new own; cd ..; git add tagged; new own; git -C tagged reset -q --hard v1
+             rm -r tagged; git clone -q ../lib tagged; git add tagged",
+            true,
+        ),
+        (
+            "taken out of the index",
+            "git clone -q ../lib own; git add own 2> /dev/null; new own
+             echo y > own/x; git -C own add x; git -C own stash -q; git rm -q --cached own",
+            true,
+        ),
+        (
+            "taken out of the index, and nothing in it",
+            "git clone -q ../lib own; git add own 2> /dev/null; new own; git rm -q --cached own",
+            false,
+        ),
+        (
+            "taken out of the index, and ignored",
+            "mkdir in; git clone -q ../lib in/own; git add in/own 2> /dev/null; new own
+             git -C in/own commit -q --allow-empty -m own; git rm -q --cached in/own
+             echo in/ > .gitignore",
+            true,
+        ),
+        (
+            "taken out with a commit, in a folder that is untracked now",
+            "mkdir in; git clone -q ../lib 'in/o wn'; git add in 2> /dev/null; new own
+             git -C 'in/o wn' commit -q --allow-empty -m own; git rm -q --cached 'in/o wn'; new out",
+            true,
+        ),
+        ("a submodule whose folder was renamed", "mv tagged renamed", false),
+        (
+            "in a repository inside one that was renamed",
+            "git clone -q ../lib tagged/own; git -C tagged/own commit -q --allow-empty -m own
+             mv tagged renamed",
+            true,
+        ),
+        (
+            "an untracked worktree of a repository that stays",
+            "git init -q ../stays-$$; cd ../stays-$$; new own
+             git worktree add -q --detach $OLDPWD/beside",
+            false,
+        ),
         ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
         ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
         // From here on the remote has a branch with the tagged commit.

@@ -2443,7 +2443,14 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 /// submodules have, also of those not checked out just now, and after it the logs
 /// of `HEAD` in it and in each of its own worktrees: `L` and what is in the file,
 /// or `R` and what git makes of one that is in no file. Each ends in a NUL, as
-/// does the `.` that comes last. `!` stands for what could not be looked at.
+/// does the `.` that comes last. `!` stands for what could not be looked at, and
+/// `S` comes before the commits of submodules that a repository around them points
+/// to, a line for each, in its index and in its last commit.
+///
+/// A submodule that was taken out of the index can still have its repository in its
+/// own directory, so those of the last commit are looked at too, and any repository
+/// that is untracked: of directories, `ls-files --others` lists no others. One of
+/// those with its repository elsewhere can be a worktree of another, which stays.
 ///
 /// A submodule can be told of twice: git keeps most in the worktree's `modules`,
 /// but one can have its repository in its own directory. The folders are written
@@ -2479,16 +2486,27 @@ stored() (
   done
 )
 tab=$(printf '\t')
+# Said outright, as one whose directory was renamed names the old one.
+in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
 checked_out() (
-  { git -C "$1" -c core.quotePath=false ls-files --stage || echo '160000 '; } |
-    sed -n 's/^160000 //p' |
-    while IFS= read -r link; do
-      at=${link#*"$tab"}
-      case $at in "$link" | \"*) printf '!\0'; continue ;; esac
+  links=$({
+    in_it "$1" -c core.quotePath=false ls-files --stage || echo '160000 "'
+    if in_it "$1" rev-parse --quiet --verify HEAD > /dev/null; then
+      in_it "$1" -c core.quotePath=false ls-tree -r HEAD || echo '160000 "'
+    fi
+  } | LC_ALL=C sed -n 's/^160000 //p' | LC_ALL=C sed 's/^commit //')
+  printf 'S%s\0' "$links"
+  {
+    printf '%s\n' "$links" | LC_ALL=C sed "s/^[^$tab]*$tab//"
+    { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
+      LC_ALL=C sed -n '/\/"\{0,1\}$/p'
+  } | LC_ALL=C sort -u |
+    while IFS= read -r at; do
+      case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       [ -e "$1/$at/.git" ] || continue
-      dir=$(git -C "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
-      tell "$dir"
-      checked_out "$1/$at"
+      dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" ;; *) tell "$dir" ;; esac
+      checked_out "$1/${at%/}"
     done
 )
 own=$(git rev-parse --absolute-git-dir) || exit 2
@@ -2507,12 +2525,21 @@ pub fn has_commits_only_in_submodules(
     let unsure = || "The host could not say what the submodules in it have".to_owned();
     let out = runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT], Some(worktree), SLOW)?;
     // What a commit is called in a log need not be UTF-8, which does not matter.
-    // Of a folder that is not, git finds nothing, and says so.
+    // A folder that is not cannot be asked about: with what stands for its bytes
+    // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
     let mut repositories: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut recorded = BTreeSet::new();
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
         let logs = repositories.last_mut().map(|(_, logs)| logs);
         match (record.get(..1), logs) {
+            (Some("G" | "S"), _) if out.stdout_lossy && record.contains('\u{fffd}') => {
+                return Err(unsure());
+            }
+            (Some("S"), _) => {
+                let ids = record[1..].lines().filter_map(|link| link.split([' ', '\t']).next());
+                recorded.extend(ids.map(str::to_owned));
+            }
             (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
             (Some("L"), Some(logs)) => logs.push(record[1..].to_owned()),
             (Some("R"), Some(logs)) => {
@@ -2530,7 +2557,7 @@ pub fn has_commits_only_in_submodules(
             let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
             git_ok_allow_lossy(runner, worktree, &args, SLOW)
         };
-        if crate::vcs::has_own_commits(run, logs)? {
+        if crate::vcs::has_own_commits(run, logs, &recorded)? {
             return Ok(true);
         }
     }
@@ -4882,6 +4909,37 @@ mod tests {
         let removal = HostRemoval::WithChanges;
         assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
         assert!(Path::new(&at).join("draft.txt").exists());
+    }
+
+    /// Not every filesystem has such names, so what a host with one says is made up.
+    #[test]
+    fn a_submodule_whose_folder_is_not_utf8_cannot_be_looked_at() {
+        struct Says(&'static [u8]);
+        impl HostRunner for Says {
+            fn run(
+                &self,
+                argv: &[&str],
+                _cwd: Option<&str>,
+                _within: Duration,
+            ) -> Result<RunOutput, String> {
+                let stdout = if argv[0] == "/bin/sh" { self.0 } else { b"" };
+                Ok(RunOutput {
+                    code: Some(0),
+                    stdout: String::from_utf8_lossy(stdout).into_owned(),
+                    stdout_lossy: std::str::from_utf8(stdout).is_err(),
+                    ..RunOutput::default()
+                })
+            }
+        }
+        let look = |says| has_commits_only_in_submodules(&Says(says), "/wt");
+        // Beside one that is called what the first looks like once decoded.
+        let both = b"G/wt/a\xff/.git\0L\0G/wt/a\xef\xbf\xbd/.git\0L\0.\0";
+        assert!(look(both).is_err());
+        // Its repository can be called something else than where it is checked out.
+        assert!(look(b"S1 0\ta\xff\0G/repo/modules/a\0L\0.\0").is_err());
+        assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0L\0.\0"), Ok(false));
+        // What a commit is called does not matter.
+        assert_eq!(look(b"G/wt/a/.git\0L0 1 t\tcommit: \xff\n\0.\0"), Ok(false));
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub enum Spoilt {
     Lost,
     /// It has nothing in it.
     Unreadable,
+    /// It has this in it, as JSON, and not what the core said.
+    Replaced(&'static str),
 }
 
 /// Listen at `socket`, and pass on all that is said to and by the core at
@@ -82,10 +84,12 @@ fn pass_on(
             if let Ok(answer) = serde_json::from_slice::<Value>(&payload)
                 && let Some(how) = how(&answer)
             {
-                if matches!(how, Spoilt::Lost) {
-                    break;
-                }
-                payload = json!({ "id": answer["id"], "result": {} }).to_string().into_bytes();
+                let result = match how {
+                    Spoilt::Lost => break,
+                    Spoilt::Unreadable => json!({}),
+                    Spoilt::Replaced(result) => serde_json::from_str(result).unwrap(),
+                };
+                payload = json!({ "id": answer["id"], "result": result }).to_string().into_bytes();
                 header[5..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
             }
             if caller.write_all(&[&header[..], &payload].concat()).is_err() {

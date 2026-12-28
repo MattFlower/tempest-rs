@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempest_hc::{
-    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, Spoilt, find_hc,
-    skipped_for_old_hc,
+    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, find_hc, skipped_for_old_hc,
 };
 
 /// A core of its own, with its state in a scratch directory, stopped at the end.
@@ -403,20 +402,6 @@ fn a_program_runs_on_another_machine_and_is_seen_from_here() {
     assert!(client.machines().unwrap().is_empty());
     assert!(client.list(&labels(&[("tempest", "1")])).unwrap().is_empty());
     assert_eq!(there.list(&labels(&[("tempest", "1")])).unwrap().len(), 1);
-}
-
-/// That there are no machines is said with an empty list.
-#[test]
-fn an_answer_without_a_list_of_machines_is_not_taken_for_there_being_none() {
-    let Some(scratch) = Scratch::start("nolist") else {
-        return;
-    };
-    assert_eq!(scratch.client.machines(), Ok(Vec::new()));
-    let socket = scratch
-        .core
-        .spoiling_answers(|method| (method == "machine.list").then_some(Spoilt::Unreadable));
-    let error = HcClient::connect_socket(&socket).unwrap().machines().unwrap_err();
-    assert_eq!(error.kind(), Some("unreadable"), "{error}");
 }
 
 #[test]

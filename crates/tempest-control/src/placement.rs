@@ -16,7 +16,7 @@ use tempest_core::hosts::HostFolders;
 use tempest_core::placement::{
     self, Candidate, MachineLoad, Placed, Placement, PlacementConfig, Snapshot, Want,
 };
-use tempest_hc::{HcClient, HcError, HcTerminal, labels};
+use tempest_hc::{HcClient, HcError, HcTerminal, MachineList, labels};
 
 /// What an [`HcRunner`] is given to.
 pub use tempest_core::{host_worktrees, hosts};
@@ -101,13 +101,24 @@ pub fn candidate_hosts(
     allowed: &AutomaticHosts,
     eligible: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<String>, HcError> {
-    let machines = client.machines()?.into_iter();
-    Ok(machines
-        .filter(|machine| machine.is_connected())
-        .map(|machine| machine.name)
-        .filter(|machine| host_folders.takes_work(machine) && allowed.allows(machine))
-        .filter(|machine| eligible(machine))
-        .collect())
+    Ok(candidates_in(&client.machine_list()?, host_folders, allowed, eligible).0)
+}
+
+/// The [`candidate_hosts`] among those `listed`, and whether one that this
+/// version cannot read might be one too.
+pub fn candidates_in(
+    listed: &MachineList,
+    host_folders: &HostFolders,
+    allowed: &AutomaticHosts,
+    eligible: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, bool) {
+    let could_be = |machine: &str| {
+        host_folders.takes_work(machine) && allowed.allows(machine) && eligible(machine)
+    };
+    let connected = listed.machines.iter().filter(|machine| machine.is_connected());
+    let found = connected.map(|machine| machine.name.clone()).filter(|name| could_be(name));
+    let more = listed.unread.iter().any(|name| name.as_deref().is_none_or(could_be));
+    (found.collect(), more)
 }
 
 /// Measure this Mac and `hosts` (asked all at once) for a placement.

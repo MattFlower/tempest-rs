@@ -37,6 +37,7 @@ use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
 use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW};
 use crate::hosts::{self, HostListing, ListedHostWorktree};
+use crate::url_utils::percent_decode;
 use crate::worktree::is_valid_worktree_name;
 use crate::worktree_include::WORKTREE_INCLUDE_FILE;
 
@@ -402,6 +403,38 @@ pub fn normalize_remote_endpoint(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{host_key}/{path}"))
+}
+
+/// Whether two remotes' addresses lead to the same repository on the same
+/// server. Stricter than [`host_worktrees::same_remote`]: another port can be
+/// another server, and paths that differ in case, or start in the homes of
+/// different users, other repositories.
+pub fn same_endpoint(a: &str, b: &str) -> bool {
+    let leads_to = |url| Some((normalize_remote_endpoint(url)?, home_started_from(url)));
+    leads_to(a).is_some_and(|a| leads_to(b) == Some(a))
+}
+
+/// Whose home on the server the path of an ssh address starts from, if it does:
+/// `alice` for `alice@host:app.git`, and nobody's name where it gives none. None
+/// for `git` too: that is how forges are reached, where the path says it all.
+fn home_started_from(url: &str) -> Option<&str> {
+    let url = url.trim();
+    // `~` alone is the home of who asks, `~team` that of `team`.
+    let first_is_home = |path: &str| path.split('/').next() == Some("~");
+    let (authority, from_home) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            let from_home = first_is_home(&percent_decode(path));
+            (authority, from_home && host_worktrees::is_over_ssh(scheme))
+        }
+        None => {
+            let (authority, path) = url.split_once(':')?;
+            (authority, first_is_home(path) || !path.starts_with(['/', '~']))
+        }
+    };
+    let sign_in = authority.rsplit_once('@').map_or("", |(sign_in, _)| sign_in);
+    let user = sign_in.split_once(':').map_or(sign_in, |(user, _)| user);
+    (from_home && user != "git").then_some(user)
 }
 
 fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
@@ -1150,10 +1183,7 @@ pub fn inspect_host(
     local_worktree_name: &str,
     local: &LocalMoveInspect,
 ) -> Result<HostMoveInspect, String> {
-    let probe =
-        host_worktrees::probe_repo(runner, host_repo)?.filter(|p| p.main == host_repo).ok_or_else(
-            || format!("{host_repo} is not a Git repository's main checkout on the host"),
-        )?;
+    let probe = host_worktrees::probe_main_checkout(runner, host_repo)?;
     let h_remotes = host_remotes(runner, host_repo)?;
     let mut shared_remote =
         find_shared_remote(&local.remotes, local.branch_remote.as_deref(), &h_remotes);
@@ -3921,6 +3951,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_worktree_moves_to_a_clone_whose_path_goes_through_a_link() {
+        let mut fx = make_fixture("feat-linked");
+        // The clone was moved after it was saved, and a link left in its place.
+        let moved = fx.host_home.join("moved");
+        fs::rename(&fx.host_repo, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &fx.host_repo).unwrap();
+        let (local, host, _) = inspect_shared(&fx, "feat-linked");
+        assert_eq!(host.existing_worktree, None);
+        assert!(host.dest_path.ends_with("/repos-app/feat-linked"), "{}", host.dest_path);
+
+        // A link to one of its worktrees is not a clone to move to.
+        let task = fx.host_home.join("task");
+        run_sh(&moved, &format!("git worktree add -q -b task {}", task.display()), None);
+        fx.host_repo = fx.host_home.join("link");
+        std::os::unix::fs::symlink(&task, &fx.host_repo).unwrap();
+        let linked = fx.host_repo.to_str().unwrap();
+        let error =
+            inspect_host(&fx.runner, linked, &fx.local_wt, "feat-linked", &local).unwrap_err();
+        assert!(error.contains("not a Git repository's main checkout"), "{error}");
+    }
+
     fn inspect_shared(
         fx: &Fixture,
         name: &str,
@@ -3959,6 +4011,30 @@ mod tests {
             normalize_remote_endpoint("ssh://git@git.corp:2222/team/app.git"),
             Some("git.corp:2222/team/app".to_owned())
         );
+        assert!(same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/app"));
+        assert!(!same_endpoint("git@git.corp:team/app.git", "https://git.corp/team/App"));
+        assert!(!same_endpoint("/tmp/repo.git", "/tmp/repo.git"));
+        // A path that starts in someone's home is another one in another's.
+        for (a, b, same) in [
+            ("alice@git.corp:app.git", "bob@git.corp:app.git", false),
+            ("alice@git.corp:app.git", "git@git.corp:app.git", false),
+            ("alice@git.corp:app.git", "git.corp:app.git", false),
+            ("alice@git.corp:app.git", "https://git.corp/app", false),
+            ("ssh://alice@git.corp/~/app", "ssh://bob@git.corp/~/app", false),
+            ("ssh://alice@git.corp/%7E/app", "ssh://bob@git.corp/%7e/app", false),
+            ("ssh://alice@git.corp/%7E/app", "ssh://bob@git.corp/%7E/app", false),
+            ("ssh://alice:pw@git.corp/~/app", "ssh://alice@git.corp/~/app", true),
+            // One that is named is the same whoever asks.
+            ("ssh://alice@git.corp/~team/app", "ssh://bob@git.corp/~team/app", true),
+            ("alice@git.corp:~team/app", "ssh://bob@git.corp/~team/app", true),
+            ("alice@git.corp:app.git", "alice@GIT.corp:app", true),
+            ("alice@git.corp:/srv/app.git", "bob@git.corp:/srv/app.git", true),
+            ("ssh://alice@git.corp/srv/app", "ssh://bob@git.corp/srv/app", true),
+            ("git@git.corp:app.git", "ssh://git@git.corp/app.git", true),
+        ] {
+            assert_eq!(same_endpoint(a, b), same, "{a} {b}");
+            assert_eq!(same_endpoint(b, a), same, "{b} {a}");
+        }
         assert_eq!(normalize_remote_endpoint("/tmp/repo.git"), None);
         assert_eq!(normalize_remote_endpoint("file:///tmp/repo.git"), None);
     }

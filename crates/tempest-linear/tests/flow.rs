@@ -3,11 +3,12 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope};
 use tempest_core::issue::{IssueProvider, IssueSource};
-use tempest_linear::credentials::MemoryStore;
+use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
 use tempest_linear::fake::{FakeLinear, browser_get, comment_json, issue_json};
 use tempest_linear::oauth::{CLIENT_ID, SignIn};
 use tempest_linear::{
@@ -754,6 +755,128 @@ fn labels_past_the_first_page_are_read_when_listing_fetching_and_claiming() {
 }
 
 #[test]
+fn a_claim_stopped_while_the_issue_is_looked_up_changes_nothing() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    // More labels than come with an issue, so that there is a second lookup.
+    let labels: Vec<_> =
+        (1..=60).map(|n| serde_json::json!({ "name": format!("label-{n}") })).collect();
+    let mut issue = issue_json("TEM-76", "Many labels", "", "me/tem-76");
+    issue["labels"] = serde_json::json!({ "nodes": labels });
+    fake.add_issue(issue);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let claim = |target: Option<&str>, stopped: &AtomicBool| {
+        client
+            .claim_issue_for_worktree_unless(
+                "TEM-76",
+                "Todo",
+                target,
+                "mac",
+                "c-1",
+                Duration::ZERO,
+                || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap()
+    };
+
+    // Whichever lookup it happens in, also when claiming changes no status.
+    for (target, lookup) in [
+        (Some("In Progress"), "query IssueWithStates("),
+        (Some("In Progress"), "query IssueLabels("),
+        (None, "query IssueLabels("),
+        (None, "query IssueComments("),
+    ] {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        fake.before_answering(lookup, move || stop.store(true, Ordering::SeqCst));
+        assert_eq!(claim(target, &stopped), ClaimOutcome::Stopped, "{target:?}, {lookup}");
+        assert!(stopped.load(Ordering::SeqCst), "{lookup} was asked");
+    }
+    let changes = || fake.requests().iter().filter(|r| r.body.contains("mutation")).count();
+    assert_eq!(changes(), 0);
+    assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("Todo"));
+
+    // Stopped after the first change, the claim is carried through.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = stopped.clone();
+    fake.before_answering("attachmentCreate(", move || stop.store(true, Ordering::SeqCst));
+    assert!(matches!(claim(Some("In Progress"), &stopped), ClaimOutcome::Claimed { .. }));
+    assert!(stopped.load(Ordering::SeqCst));
+    assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("In Progress"));
+}
+
+#[test]
+fn everything_waiting_for_a_request_is_done_before_it_is_answered() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let done = Arc::new(AtomicUsize::new(0));
+    for text in ["query Viewer", "viewer {", "never sent"] {
+        let done = done.clone();
+        fake.before_answering(text, move || {
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    LinearClient::new(auth).viewer().unwrap();
+    assert_eq!(done.load(Ordering::SeqCst), 2);
+}
+
+/// The sign-in is renewed when it is about to run out, or when Linear refuses
+/// it, and that can be right before the first change to the issue.
+#[test]
+fn a_claim_stopped_while_the_sign_in_is_renewed_changes_nothing() {
+    for refused in [false, true] {
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-77", "Task", "", "me/tem-77"));
+        let (_, credentials) = signed_in(&fake);
+        let store = Arc::new(MemoryStore::default());
+        let auth = Auth::new(store.clone(), fake.endpoints.clone());
+        auth.save(credentials.clone(), None).unwrap();
+        let client = LinearClient::new(auth);
+
+        // Once the issue has been looked up, the sign-in is no longer good.
+        let mut stale = credentials;
+        let Credentials::OAuth { access_token, expires_at, .. } = &mut stale else {
+            panic!("expected OAuth credentials, got {stale:?}");
+        };
+        if refused {
+            *access_token = "revoked".into();
+        } else {
+            *expires_at = 0;
+        }
+        fake.before_answering("query IssueWithStates(", move || {
+            store.save(&Saved { credentials: stale, account: None }).unwrap();
+        });
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        fake.before_answering("grant_type=refresh_token", move || {
+            stop.store(true, Ordering::SeqCst);
+        });
+
+        let outcome = client
+            .claim_issue_for_worktree_unless(
+                "TEM-77",
+                "Todo",
+                Some("In Progress"),
+                "mac",
+                "c-1",
+                Duration::ZERO,
+                || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert_eq!(outcome, ClaimOutcome::Stopped, "refused: {refused}");
+        assert_eq!(fake.refreshes(), 1, "the sign-in was renewed");
+        let sent = fake.requests().iter().filter(|r| r.body.contains("mutation")).count();
+        assert_eq!(sent, usize::from(refused), "only what Linear refused was sent");
+        assert_eq!(fake.issue_state("TEM-77").as_deref(), Some("Todo"));
+        assert_eq!(fake.attachment_claim_id("TEM-77"), None);
+    }
+}
+
+#[test]
 fn labels_that_cannot_all_be_read_are_an_error_and_nothing_is_claimed() {
     let fake = FakeLinear::start();
     fake.accept_api_key("k");
@@ -818,4 +941,58 @@ fn labels_that_cannot_all_be_read_are_an_error_and_nothing_is_claimed() {
         assert_eq!(fake.issue_state("TEM-75").as_deref(), Some("Todo"));
         assert_eq!(fake.attachment_claim_id("TEM-75"), None);
     }
+}
+
+#[test]
+fn a_key_the_tracker_repeats_in_an_issue_is_not_shown() {
+    const KEY: &str = "lin_api_example12345";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let mut issue = issue_json("TEM-83", "Repeats the key", "", "me/tem-83");
+    issue["identifier"] = serde_json::json!(KEY);
+    issue["description"] = serde_json::json!(format!("Sent with \"{KEY}\"."));
+    issue["labels"] = serde_json::json!({ "nodes": [{ "name": "Bug" }, { "name": KEY }] });
+    fake.add_issue(issue);
+    let claim = |target: Option<&str>| {
+        client.claim_issue_for_worktree("id-TEM-83", "Todo", target, "mac", "c-1", Duration::ZERO)
+    };
+
+    // In what is read of the issue, however deep.
+    let read = client.issue("id-TEM-83").unwrap().unwrap();
+    assert_eq!(read.summary.identifier, "[REDACTED]");
+    assert_eq!(read.description.as_deref(), Some("Sent with \"[REDACTED]\"."));
+    let labels: Vec<_> = read.summary.labels.nodes.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(labels, ["Bug", "[REDACTED]"]);
+
+    // In a warning that names the issue.
+    fake.set_comments_error(Some("Comments timed out"));
+    let ClaimOutcome::Claimed { comments_warning: Some(warning), .. } = claim(None).unwrap() else {
+        panic!("expected a claim with a warning");
+    };
+    assert!(warning.contains("issue [REDACTED]: "), "{warning}");
+    assert!(!warning.contains(KEY), "{warning}");
+    fake.set_comments_error(None);
+
+    // In an error that lists what the team has.
+    let named = serde_json::json!({ "id": "s-1", "name": KEY, "type": "started" });
+    fake.set_team_states("TEM", vec![named]);
+    let error = claim(Some("In Progress")).unwrap_err().to_string();
+    assert!(error.contains("Available statuses: [REDACTED]."), "{error}");
+    assert!(!error.contains(KEY), "{error}");
+
+    // In an error that names the issue.
+    fake.set_labels_page_info(serde_json::json!({ "hasNextPage": true, "endCursor": null }));
+    let error = client.issue("id-TEM-83").unwrap_err().to_string();
+    assert_eq!(error, "Linear: Could not read all the labels of [REDACTED].");
+
+    // In why an answer could not be read, which quotes it.
+    let mut unreadable = issue_json("TEM-84", "Not a priority", "", "me/tem-84");
+    unreadable["priority"] = serde_json::json!(KEY);
+    fake.add_issue(unreadable);
+    let error = client.issue("TEM-84").unwrap_err().to_string();
+    assert!(error.contains("could not read") && error.contains("[REDACTED]"), "{error}");
+    assert!(!error.contains(KEY), "{error}");
 }

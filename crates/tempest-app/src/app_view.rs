@@ -214,6 +214,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "attention.next",
     "notifications.toggle-silence",
     "pr-auto-review.toggle",
+    "ticket-pickup.toggle",
     "new-claude",
     "new-claude-omlx",
     "new-pi",
@@ -413,7 +414,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         let _ = host.purge_finished(&|id| referenced.contains(id));
     }
     let layout = layout::Layout::load(&load_paths);
-    let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let host_folders = tempest_core::hosts::HostFolders::load_to_keep(&load_paths);
     let cloud_worktrees = tempest_core::cloud_worktrees::CloudWorktrees::load(&load_paths);
     let moved_worktrees = tempest_core::move_to_host::MovedWorktreesStore::load(&load_paths);
     let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
@@ -2309,6 +2310,10 @@ impl AppView {
             }
             "pr-auto-review.toggle" => {
                 self.toggle_pr_auto_review_global(window, cx);
+            }
+            "ticket-pickup.toggle" => {
+                let enable = self.core.read(cx).auto_pickup_disabled();
+                self.set_auto_pickup_enabled(enable, cx);
             }
             "new-shell" => {
                 if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
@@ -5252,7 +5257,7 @@ impl AppView {
                                 .get(&repo.path)
                                 .and_then(|s| s.last_error.as_ref())
                                 .is_some();
-                            let paused = core.linear_auto.paused[tracker];
+                            let paused = core.auto_pickup_paused(tracker);
                             (active, max, has_err, paused)
                         },
                     );
@@ -5747,7 +5752,7 @@ impl AppView {
             return tag.into_any_element();
         }
         let cmd = if cfg!(target_os = "macos") { "⌘-click" } else { "Ctrl-click" };
-        let title = tempest_core::issue::title_line(&issue.title);
+        let title = tempest_core::issue::one_line(&issue.title);
         let title = if title.is_empty() { title } else { format!(": {title}") };
         let tip = format!("{}{title} — Click to open, {cmd} for default browser", issue.label());
         let wt_path = worktree_path.to_owned();

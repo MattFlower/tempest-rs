@@ -85,12 +85,18 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   tell: a worktree can be deleted and another made in its place meanwhile.
   What is kept wrongly leaves with the next listing. Code that cannot close
   what is open in a worktree (`keep_on_host`, Move Worktree to Host) uses
-  `add_listed`, which forgets nothing.
+  `add_listed`, which forgets nothing. So does the New Worktree dialog when
+  `start_worktree` has a `list_error`, as it then lists the new worktree alone
+  (see "Making one").
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because
   `git worktree list` does: a home behind a link would otherwise give one
   folder two names. Bare repositories and submodules are plain folders.
+  A path kept in `hosts.json` can come to go through a link later (the clone
+  was moved, and a link left in its place), so do not compare it with git's
+  as text: `probe_main_checkout` and `leads_to` resolve it first. Such a
+  repository stays known by the path it was kept under.
 - **Linking to a repository here.** A host repository whose remote is a
   local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
   of the scp, `ssh://` and `https://` forms each side has, read from
@@ -103,15 +109,46 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   local repository's remote to `~/tempest/repos/<name>` with the host's
   own git and access (or this Mac's keys, when the ssh-agent is forwarded
   there: see "SSH agent" below) (a directory already there is used only if it is a
-  main checkout of the same remote). A sign-in in the remote's address (a token
-  in an `https://` one) is this Mac's: the host is given the address without it,
-  and no message shows it (`without_sign_in`); fetch `origin` (a failure is a
+  main checkout of the same remote; what its address may hold is under
+  "Tokens in a remote's address" below); fetch `origin` (a failure is a
   warning); `git worktree add` under `~/tempest/worktrees/<repo
   slug>/<name>`, a new branch from the remote's default branch, or an
   existing branch by name; then the linked local repository's prepare
   script through the login shell. Nothing of a repository is sent from
   this Mac, so unpushed commits are not there. herdr-core stops a program
   without a terminal after 600 s (`NETWORK`), which bounds a clone.
+  Once `git worktree add` has answered, `start_worktree` does not fail, even
+  if the machine is lost: a caller told of a failure would leave the worktree
+  behind, and automatic pickup would make another beside it. A prepare script
+  that could not be run is a `prepare_error`. A listing that failed is a
+  `list_error`, and `listed` then has only the new worktree, without a branch:
+  the prepare script may have checked out another, and Delete with Branch
+  would offer the wrong one. Ticket pickup, which lists again after its own
+  prepare script, leaves the branch out for the same reason. The command line
+  and the MCP tools pass a `list_error` on as a warning. The worktree's path is
+  resolved before it is made, as the machine may be lost afterwards.
+- **Tokens in a remote's address.** They can be this Mac's or the host's, and
+  neither is written down here or shown.
+  - *This Mac's sign-in* (`https://token@…`) is not given to a host
+    (`without_sign_in`). A token in the path is part of where the address
+    leads, so a host cannot clone without it. `may_hold_token` guesses from how
+    the parts of the path look; then New Worktree asks before it sends the
+    address, and a ticket, with nobody to ask, does not go to a host that would
+    have to clone (`TicketHosts::clone_on`). An address with a query is not
+    cloned at all (`clone_name`).
+  - *The host's* are in its Git's settings. `hosts.json` has no address:
+    `HostRepo::origin` is a `RemoteId`, a digest of the normalized one, equal
+    for two addresses exactly when `same_remote` is true of them. That of a path
+    on the machine itself is equal only to the same path's. It is saved as
+    `remoteId`. Up to 0.55 the address was, as `origin`; one that is read is
+    turned into an id, and `HostFolders::load_to_keep` takes it out of the file
+    when the app starts.
+    `probe_repo` returns the address without its sign-in, to be compared and
+    then dropped.
+  - *What a host's Git says of a failure* can name an address from its
+    settings. Show it with `RunOutput::reason()`, which leaves out sign-ins and
+    drops text that was cut off, never from `stderr` directly. An address
+    itself is shown with `shown_address`.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.
@@ -299,7 +336,8 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   (`spawn_failed`), *and* its `powershell.exe` runs `look_for_windows.ps1`, which
   prints the processor, the home folder and where Git for Windows is. Not by
   PowerShell alone: a WSL host has Windows' own. Nothing is asked of a host until
-  a script has failed to start on it, so other hosts pay nothing.
+  a script has failed to start on it, so other hosts pay nothing; only a
+  `posix_only` connection asks earlier (see "What is refused").
   `HcClient::known_windows` is what was found, per machine name and connection.
   It is dropped when `machines()` shows that the name leads to another core, or
   its shell cannot be started, and one without Git for Windows is asked again
@@ -337,12 +375,19 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   than one busy processor for each there is, so with next to none idle it adds
   one: a limit above 1 for each core is not reached by load alone there.
 - **What is refused**: `HostFs`, `RemoteGit`, language servers and moving a
-  worktree there use `HcClient::posix_only`, which says so instead of running
-  them in Git's shell. (Only what would run there: `python3` and `file.read` are
-  not stopped by it.) Some of their scripts delete and overwrite, and rely on
-  links, inodes and Python as POSIX has them; none has been tried on Windows. Use
-  it for anything new that has not been, too. Scripts in the Run menu and
-  terminal editors fail to start, and ssh-agent is not forwarded.
+  worktree there use `HcClient::posix_only`, which refuses every program,
+  terminal, `file.read` and `file.write` there (`NOT_ON_WINDOWS`), whether or not
+  it would work. Some of their scripts delete and overwrite, and rely on links,
+  inodes and Python as POSIX has them; none has been tried on Windows. Use it for
+  anything new that has not been, too. Scripts in the Run menu and terminal
+  editors fail to start, and ssh-agent is not forwarded.
+- **Asking first**: a `git`, a `python3` or a `file.read` can succeed on Windows,
+  so such a connection cannot wait for something to fail. It asks a host what it
+  runs before the first of them, and remembers the answer for all copies of the
+  connection, that it is a POSIX host included. That is one `/bin/sh -c :` for
+  each host and connection, and none before a `/bin/sh` script, which says as
+  much by starting. A host that has no `/bin/sh` and is not known to be Windows is
+  left alone too, and asked again the next time.
 
 Nothing on a Mac can stand in for such a host.
 `crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real

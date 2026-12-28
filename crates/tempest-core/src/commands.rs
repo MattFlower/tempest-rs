@@ -144,6 +144,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     command("notifications.toggle-silence", "Toggle Silence All Notifications", App, None, false),
     command("pr-auto-review.toggle", "Toggle PR Auto-Review Globally", App, None, false),
+    command("ticket-pickup.toggle", "Toggle Automatic Ticket Pickup Globally", App, None, false),
     // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
     command("dashboard-view", "Toggle PR Review View", View, Some("cmd+4"), false),
     // Not in tempest2: triage incoming PRs into straightforward vs needs human review.

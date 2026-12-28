@@ -640,6 +640,95 @@ fn claude_updates_states_claims_with_verification_and_moves_to_done_safely() {
     assert_eq!(avail[1].identifier, "TEM-50");
 }
 
+/// Asked to mark an issue as claimed, Claude can answer that its connector
+/// cannot. Nothing has been changed then, so the claim can still be stopped.
+#[test]
+fn a_claude_claim_can_be_stopped_until_something_was_changed() {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let supported = Arc::new(AtomicBool::new(false));
+    let (asked, moved) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let runner = {
+        let (stopped, supported) = (stopped.clone(), supported.clone());
+        let (asked, moved) = (asked.clone(), moved.clone());
+        Arc::new(ScriptedClaudeRunner::new(move |inv| {
+            let prompt = &inv.stdin;
+            let reply = if prompt.contains("Read-only lookup: fetch the Linear issue") {
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "issue": wire_issue_core("TEM-43", "Task", "Todo", "unstarted"),
+                    "teamStates": team_states_json(),
+                    "attachments": []
+                })
+            } else if prompt.contains("Create or replace a Linear attachment") {
+                asked.fetch_add(1, Ordering::SeqCst);
+                stopped.store(true, Ordering::SeqCst);
+                let supported = supported.load(Ordering::SeqCst);
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": supported,
+                    "attachmentId": supported.then_some("att-1")
+                })
+            } else if prompt.contains("Read-only lookup: list the attachments") {
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "found": true,
+                    "attachments": []
+                })
+            } else if prompt.contains("Update the Linear issue identified by `issueId`") {
+                moved.fetch_add(1, Ordering::SeqCst);
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "issue": wire_issue_core("TEM-43", "Task", "In Progress", "started")
+                })
+            } else if prompt.contains("Fetch the comments on the Linear issue") {
+                json!({ "ok": true, "error": null, "comments": [], "truncated": false })
+            } else {
+                panic!("unexpected prompt: {prompt}");
+            };
+            Ok(ScriptedClaudeRunner::structured_ok(reply))
+        }))
+    };
+    let (auth, client) = claude_client(None, Some(matt_account()), runner);
+    let claim_for = |target: &str| {
+        client
+            .claim_issue_for_worktree_unless(
+                "TEM-43",
+                "Todo",
+                Some(target),
+                "inst-1",
+                "claim-1",
+                Duration::ZERO,
+                || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap()
+    };
+
+    let claim = || claim_for("In Progress");
+
+    // Stopped while Claude finds out that it cannot add the attachment.
+    assert_eq!(claim(), ClaimOutcome::Stopped);
+    // From then on the status change comes first, and is not made either.
+    assert_eq!(claim(), ClaimOutcome::Stopped);
+    // The same if the issue has that status already: nothing is changed.
+    assert_eq!(claim_for("Todo"), ClaimOutcome::Stopped);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(moved.load(Ordering::SeqCst), 0);
+
+    // Stopped while Claude does add it: the claim is carried through.
+    auth.save(Credentials::Claude { mcp_server: None }, Some(matt_account())).unwrap();
+    supported.store(true, Ordering::SeqCst);
+    stopped.store(false, Ordering::SeqCst);
+    assert!(matches!(claim(), ClaimOutcome::Claimed { claim_attachment_id: Some(_), .. }));
+    assert!(stopped.load(Ordering::SeqCst));
+    assert_eq!(moved.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn claude_claims_without_attachments_when_connector_does_not_support_them() {
     let upsert_calls = Arc::new(AtomicUsize::new(0));

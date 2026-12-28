@@ -66,6 +66,7 @@ impl AppCore {
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         let notifications_was = self.config.notifications.clone();
         let pr_auto_review_was = self.config.pr_auto_review.clone();
+        let auto_pickup_was = self.config.auto_pickup_disabled;
         let omlx_path_was = self.config.omlx_path.clone();
         change(&mut self.config);
         if omlx_path_was != self.config.omlx_path {
@@ -83,6 +84,9 @@ impl AppCore {
             }
             self.pump_pr_auto_review_queue(cx);
             self.sync_pr_auto_review_to_views(cx);
+        }
+        if auto_pickup_was != self.config.auto_pickup_disabled {
+            self.sync_auto_pickup_pauses(cx);
         }
         if worktree_order_was != self.config.worktree_order.unwrap_or_default()
             && self.config.worktree_order.unwrap_or_default() != WorktreeOrder::Manual

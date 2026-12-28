@@ -7,9 +7,11 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, TitleBar};
 use gpui_kit::prelude::*;
-use gpui_kit::{Anchor, AnyElement, Context, Hsla, MouseButton, SharedString, Window, div, px};
+use gpui_kit::{
+    Anchor, AnyElement, App, Context, Hsla, MouseButton, SharedString, Window, div, px,
+};
 use tempest_core::attention::Activity;
-use tempest_core::config::ResolvedNotificationsConfig;
+use tempest_core::config::{IssueTracker, RepoSettings, ResolvedNotificationsConfig};
 use tempest_core::pane::{default_omlx_tab, default_worktree_tab};
 use tempest_core::types::PaneTabKind;
 
@@ -18,6 +20,24 @@ use crate::theme;
 
 /// The width of the activity bar.
 const ACTIVITY_BAR_WIDTH: f32 = 44.;
+
+/// Automatic ticket pickup in all repositories together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AutoPickupOverview {
+    /// Switched off for every repository.
+    Disabled,
+    /// No repository has it on.
+    Unused,
+    /// Paused in Settings for every tracker that tickets are taken from.
+    Paused,
+    /// On, but the last check of a repository failed.
+    Failing {
+        tracker: IssueTracker,
+        repo: String,
+        error: String,
+    },
+    On,
+}
 
 /// The icon that stands for a kind of tab.
 pub(super) fn tab_icon(kind: PaneTabKind) -> IconName {
@@ -269,9 +289,87 @@ impl AppView {
             .items_center()
             .justify_end()
             .gap_1()
+            .child(self.render_ticket_pickup_toggle(cx))
             .child(self.render_pr_auto_review_toggle(cx))
             .child(self.render_notifications_toggle(cx));
         TitleBar::new().child(left).child(title).child(right).into_any_element()
+    }
+
+    /// How automatic pickup is doing in all repositories together.
+    fn auto_pickup_overview(&self, cx: &App) -> AutoPickupOverview {
+        let core = self.core.read(cx);
+        if core.auto_pickup_disabled() {
+            return AutoPickupOverview::Disabled;
+        }
+        if core.auto_pickup_repos().next().is_none() {
+            return AutoPickupOverview::Unused;
+        }
+        let mut checked = core
+            .auto_pickup_repos()
+            .filter(|(_, tracker)| !core.auto_pickup_paused(*tracker))
+            .peekable();
+        if checked.peek().is_none() {
+            return AutoPickupOverview::Paused;
+        }
+        checked
+            .find_map(|(repo, tracker)| {
+                let error = core.linear_auto.status.get(&repo.path)?.last_error.clone()?;
+                Some(AutoPickupOverview::Failing { tracker, repo: repo.name.clone(), error })
+            })
+            .unwrap_or(AutoPickupOverview::On)
+    }
+
+    /// The tracker whose page in Settings has what the title bar shows: the
+    /// one that fails, or else ptrack if no repository uses Linear.
+    fn auto_pickup_settings_tracker(&self, cx: &App) -> IssueTracker {
+        if let AutoPickupOverview::Failing { tracker, .. } = self.auto_pickup_overview(cx) {
+            return tracker;
+        }
+        let core = self.core.read(cx);
+        let mut used: Vec<_> = core.auto_pickup_repos().map(|(_, tracker)| tracker).collect();
+        if used.is_empty() {
+            // Settings of a repository that was removed are kept until a restart.
+            let settings = core.repos.iter().filter_map(|repo| core.repo_settings.get(&repo.path));
+            used = settings.filter_map(RepoSettings::chosen_tracker).collect();
+        }
+        if !used.is_empty() && !used.contains(&IssueTracker::Linear) {
+            IssueTracker::Ptrack
+        } else {
+            IssueTracker::Linear
+        }
+    }
+
+    /// The automatic ticket pickup toggle in the upper-right of the title bar:
+    /// left-click switches pickup off or on for every repository, from Linear
+    /// and ptrack alike; right-click opens the tracker's page in Settings.
+    /// Agents already at work on a ticket are left to it.
+    fn render_ticket_pickup_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let overview = self.auto_pickup_overview(cx);
+        let (icon, color, tooltip) = ticket_pickup_toggle_presentation(&overview);
+        div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    let tracker = this.auto_pickup_settings_tracker(cx);
+                    this.open_settings_on_page(tracker.key(), window, cx);
+                }),
+            )
+            .child(
+                Button::new("title-ticket-pickup")
+                    .debug_selector(|| "title-ticket-pickup".to_owned())
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(icon).text_color(color))
+                    .tooltip(tooltip.clone())
+                    .accessibility_label(tooltip)
+                    .toggled(overview != AutoPickupOverview::Disabled)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run_command("ticket-pickup.toggle", window, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// The PR Auto-Review toggle in the upper-right of the title bar, next to
@@ -876,6 +974,36 @@ fn notifications_toggle_presentation(
     }
 }
 
+/// Icon, colour and tooltip for the title bar's automatic ticket pickup toggle.
+fn ticket_pickup_toggle_presentation(
+    overview: &AutoPickupOverview,
+) -> (IconName, Hsla, SharedString) {
+    let (icon, color, state) = match overview {
+        AutoPickupOverview::Disabled => {
+            (IconName::ZapOff, theme::overlay(), "disabled globally".to_owned())
+        }
+        AutoPickupOverview::Unused => {
+            (IconName::Zap, theme::subtext(), "not turned on for any repository".to_owned())
+        }
+        AutoPickupOverview::Paused => {
+            (IconName::Zap, theme::subtext(), "paused in settings".to_owned())
+        }
+        AutoPickupOverview::Failing { repo, error, .. } => (
+            IconName::Zap,
+            theme::red(),
+            format!("error in {repo}: {}", error.trim_end_matches('.')),
+        ),
+        AutoPickupOverview::On => (IconName::Zap, theme::blue(), "enabled".to_owned()),
+    };
+    let click = match overview {
+        AutoPickupOverview::Disabled => "enable",
+        _ => "disable globally",
+    };
+    let tooltip =
+        format!("Automatic ticket pickup {state} — click to {click} (right-click for settings)");
+    (icon, color, tooltip.into())
+}
+
 fn pr_auto_review_toggle_presentation(
     config: &tempest_core::config::PrAutoReviewConfig,
     in_progress: usize,
@@ -998,10 +1126,15 @@ fn activity_button(
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext, Modifiers, MouseButton, TestAppContext, px};
-    use tempest_core::config::{AppConfig, NotificationsConfig, ResolvedNotificationsConfig};
+    use gpui_kit::{AppContext, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
+    use tempest_core::config::{
+        AppConfig, IssueTracker, LinearRepoConfig, NotificationsConfig, RepoSettings,
+        ResolvedNotificationsConfig,
+    };
 
-    use super::notifications_toggle_presentation;
+    use super::{
+        AutoPickupOverview, notifications_toggle_presentation, ticket_pickup_toggle_presentation,
+    };
     use crate::app_view::settings::page_index_for;
     use crate::app_view::test_support::{app_on_repo, eventually};
     use crate::theme;
@@ -1048,6 +1181,142 @@ mod tests {
             assert_eq!(color, theme::overlay());
             assert!(tip.starts_with("Notifications silenced"));
         }
+    }
+
+    #[test]
+    fn ticket_pickup_toggle_presentation_matches_all_states() {
+        let shown = |overview: AutoPickupOverview| {
+            let (icon, color, tip) = ticket_pickup_toggle_presentation(&overview);
+            (icon.path().to_string(), color, tip.to_string())
+        };
+        let (icon, color, tip) = shown(AutoPickupOverview::On);
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::blue()));
+        assert!(tip.contains("enabled — click to disable globally"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Disabled);
+        assert_eq!((icon.as_str(), color), ("icons/zap-off.svg", theme::overlay()));
+        assert!(tip.contains("disabled globally — click to enable"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Unused);
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::subtext()));
+        assert!(tip.contains("not turned on for any repository"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Paused);
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::subtext()));
+        assert!(tip.contains("paused in settings"), "{tip}");
+
+        let (icon, color, tip) = shown(AutoPickupOverview::Failing {
+            tracker: IssueTracker::Ptrack,
+            repo: "web".into(),
+            error: "Not connected.".into(),
+        });
+        assert_eq!((icon.as_str(), color), ("icons/zap.svg", theme::red()));
+        assert!(tip.contains("error in web: Not connected — click to disable"), "{tip}");
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_ticket_pickup_toggle_clicks_and_opens_settings(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let config_file = core.read_with(cx, |core, _| core.paths.config_file());
+        let kept_off = || {
+            let text = std::fs::read_to_string(&config_file).unwrap_or_default();
+            text.contains("\"autoPickupDisabled\": true")
+        };
+
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("title-ticket-pickup").expect("the toggle is drawn");
+        let reviews = cx.debug_bounds("title-pr-auto-review").expect("the one beside it is drawn");
+        let bell = cx.debug_bounds("title-notifications").expect("the bell is drawn");
+        assert!(bounds.origin.y < px(34.), "it sits in the title bar: {bounds:?}");
+        assert!(bounds.right() <= reviews.left() && reviews.right() <= bell.left());
+        assert_eq!(bounds.size, bell.size, "there is room for all three");
+
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |core, _| core.auto_pickup_disabled()));
+        eventually(cx, "switched off in config.json", |_| kept_off());
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(!core.read_with(cx, |core, _| core.auto_pickup_disabled()));
+        eventually(cx, "switched on in config.json", |_| !kept_off());
+
+        // Right-click opens the page of the tracker in use, and switches nothing.
+        for (tracker, page) in [(IssueTracker::Linear, "linear"), (IssueTracker::Ptrack, "ptrack")]
+        {
+            core.update(cx, |core, _| {
+                let path = core.repos[0].path.clone();
+                core.repo_settings.entry(path).or_default().issue_tracker = Some(tracker);
+            });
+            cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
+            cx.run_until_parked();
+            let state = view.read_with(cx, |app, _| app.settings_state.clone().expect("settings"));
+            assert_eq!(
+                Some(state.read_with(cx, |state, _| state.selected_index().page_ix)),
+                page_index_for(page)
+            );
+            view.update_in(cx, |app, _, cx| app.close_settings(cx));
+            cx.run_until_parked();
+        }
+        assert!(!core.read_with(cx, |core, _| core.auto_pickup_disabled()));
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_shows_how_pickup_is_doing_in_all_repositories(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let path = core.read_with(cx, |core, _| core.repos[0].path.clone());
+        let name = core.read_with(cx, |core, _| core.repos[0].name.clone());
+        let seen = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                (app.auto_pickup_overview(cx), app.auto_pickup_settings_tracker(cx))
+            })
+        };
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Linear));
+
+        // Chosen, but not on: it is still that tracker's page to look at.
+        let settings = |on: bool| RepoSettings {
+            issue_tracker: Some(IssueTracker::Ptrack),
+            ptrack: Some(LinearRepoConfig { auto_pickup: Some(on), ..Default::default() }),
+            ..Default::default()
+        };
+        core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(false)));
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Ptrack));
+        // Settings from before there was a choice are Linear's, but count only
+        // while their repository is listed.
+        core.update(cx, |core, _| {
+            let linear = Some(LinearRepoConfig { auto_pickup: Some(false), ..Default::default() });
+            let older = RepoSettings { linear, ..Default::default() };
+            core.repo_settings.insert("/older".into(), older);
+        });
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Ptrack));
+        core.update(cx, |core, _| {
+            let mut older = core.repos[0].clone();
+            older.id = "older".into();
+            older.path = "/older".into();
+            core.repos.push(older);
+        });
+        assert_eq!(seen(cx), (AutoPickupOverview::Unused, IssueTracker::Linear));
+        core.update(cx, |core, _| core.repo_settings.insert(path.clone(), settings(true)));
+        assert_eq!(seen(cx), (AutoPickupOverview::On, IssueTracker::Ptrack));
+
+        core.update(cx, |core, _| {
+            core.linear_auto.status.entry(path.clone()).or_default().last_error =
+                Some("Not connected.".into());
+        });
+        let failing = AutoPickupOverview::Failing {
+            tracker: IssueTracker::Ptrack,
+            repo: name,
+            error: "Not connected.".into(),
+        };
+        assert_eq!(seen(cx), (failing, IssueTracker::Ptrack));
+
+        // An error from before a pause says nothing about now.
+        core.update(cx, |core, cx| core.set_auto_pickup_paused(IssueTracker::Ptrack, true, cx));
+        assert_eq!(seen(cx), (AutoPickupOverview::Paused, IssueTracker::Ptrack));
+        view.update(cx, |app, cx| app.set_auto_pickup_enabled(false, cx));
+        assert_eq!(seen(cx), (AutoPickupOverview::Disabled, IssueTracker::Ptrack));
     }
 
     #[gpui_kit::test]

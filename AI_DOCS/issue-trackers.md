@@ -30,6 +30,19 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   `choose_tracker` also turns the other's off, so switching back starts
   nothing by itself. A repository with `linear` settings and no `issueTracker`
   is on Linear, and nothing is written until something is chosen.
+- **Pickup can be stopped for all repositories** in two ways, which
+  `AppCore::auto_pickup_paused` combines; ask that, not either of them. The
+  switch in the title bar and in Settings is for both trackers and is kept
+  (`autoPickupDisabled` in `config.json`). Pause in Settings is for one tracker
+  and ends with the app. `sync_auto_pickup_pauses` runs whenever either changes:
+  it tells the polls under way, which look before they turn to a ticket, again
+  right before they claim it, and last in the claim itself
+  (`ClaimOutcome::Stopped`): right before each request that could be the first
+  to change the ticket is sent, so after its lookups, after a sign-in had to be
+  renewed, and after Claude's connector turned out unable to add the claim's
+  attachment. It also checks at once what may be picked up again. A ticket already claimed still gets its
+  worktree and agent, with the switch off also after a restart
+  (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working
   on, from either tracker: after a move from one to the other it is most
   likely a copy.
@@ -56,13 +69,23 @@ only: a worktree someone asks for is made where they asked.
   had is passed over for the rest of the poll and the next is tried; once making
   the worktree has begun, no other is. So whatever can be known to be wrong with
   a clone, such as a remembered one that is now a worktree of another checkout,
-  is looked for before that (`TicketHosts::checkout_on`). If the ticket gets no
-  worktree, the error has what went wrong on each host tried, not only the last:
-  the first one's is often what someone has to fix. Further lines of an error are
-  indented (`listed_errors`), as what a program said there could pass for another
-  host's. A clone that
-  is another local repository's (same remote) is not used: its worktrees count
-  against that repository's limit and follow its settings.
+  is looked for before that (`TicketHosts::checkout_on`). A remembered clone has
+  to have this repository's remote or the one on record in `hosts.json`
+  (`check_is_same_clone`), as another project can have been put at its path. The
+  second is for a clone linked on purpose that has another remote: with none on
+  record its link is taken at its word, and the first ticket records its remote.
+  Only making a worktree there changes that record, by New Worktree or for a
+  ticket: finding a worktree does not say that the clone is the same
+  (`HostFolders::add_repo`, `find_clone`). So one worktree made by hand in a
+  clone whose remote was changed is how the user says it is still the right one.
+  If the ticket gets no worktree, the error has what went wrong on each host
+  tried, not only the last: the first one's is often what someone has to fix.
+  Further lines of an error are indented (`listed_errors`), as what a program
+  said there could pass for another host's. A clone that is another local
+  repository's (same remote) is not used: its worktrees count against that
+  repository's limit and follow its settings. Nor is a host that would have to
+  clone from an address that looks like it has a token in it
+  (`TicketHosts::clone_on`; "Tokens in a remote's address" in `ssh-hosts.md`).
 - **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest
   or a later poll, the tickets after it are still taken, and
   `RepoPickupStatus::waiting` says why in Settings. The label is checked again on
@@ -84,8 +107,17 @@ only: a worktree someone asks for is made where they asked.
   A launch left over from an earlier run goes ahead only if the folder is still
   this repository's (`TicketHosts::find`): in a clone of its remote as it is now
   or as it was when the worktree was made (`hostRemote`, a fingerprint: an
-  address can hold a token). It is kept while the host, or its git, cannot say,
-  and the user is told when it is given up, unless the folder is simply gone.
+  address can hold a token). Elsewhere a clone the sidebar links to the
+  repository is its clone whatever its remote is, but another project can have
+  been put at that path since, so no agent is started there without one of those
+  remotes (`not_to_start_in`). Ports, case and whose home a path over ssh starts
+  in count there (`same_endpoint`), as they do not where a clone is linked
+  (`same_remote`). A clone with no remote it can be known by has to have the
+  commit the worktree was made at (`hostCommit`, its full name). All of it is asked again right before the agent is started
+  (`launch_in_host_worktree`), as preparing that takes a while. An agent that
+  already runs there is left alone, and its worktree listed. The launch is kept
+  while the host, or git there or here, cannot say, and the user is told when it
+  is given up, unless the folder is simply gone.
 - **The record of a launch on a host outlives the launch**: it goes
   once the worktree and its clone are in the saved `hosts.json`
   (`AppCore::keep_on_host`). A Tempest that ended before then lists them from the
@@ -144,6 +176,15 @@ done with a ticket can depend on any one of them.
 - An issue returned by a change of status (`StateTransition`) has the first page
   only. One from `claim_issue_for_worktree` has them all, as they are after it
   moved.
+
+## The key in answers
+
+A server can repeat the key it was asked with, in an error or in an issue.
+`LinearClient::ask` takes it out of the whole answer, data included
+(`Answer::without_secret`), before anything reads it, so a message may quote any
+field of an issue. Send a new kind of request through `ask` (or `query`) and
+that holds for it too. What Claude's connector returns is cleaned the same way
+in `call_claude`.
 
 ## Images
 

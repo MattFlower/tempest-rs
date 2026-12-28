@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -392,10 +392,24 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
 /// their agents are told.
 pub(super) fn auto_pickup_group(view: &WeakEntity<AppView>, tracker: IssueTracker) -> SettingGroup {
     let (auto_view, instructions_view) = (view.clone(), view.clone());
+    let (reader, writer) = (view.clone(), view.clone());
+    let everywhere = SettingField::switch(
+        move |cx| {
+            reader.upgrade().is_none_or(|app| !app.read(cx).core.read(cx).auto_pickup_disabled())
+        },
+        move |on, cx| {
+            let _ = writer.update(cx, |app, cx| app.set_auto_pickup_enabled(on, cx));
+        },
+    );
     SettingGroup::new()
         .title("Automatic ticket pickup")
         .description(
             "Choose a repository's tracker, and configure status names, concurrency limits, per-repository instructions, and automatic pickup in Repository Settings (right-click a repository in the sidebar). A ticket labelled macos, linux or windows is only taken where that system runs: on this Mac, or on a connected host that takes new worktrees (Settings → SSH Hosts).",
+        )
+        .item(
+            SettingItem::new("Enable automatic ticket pickup globally", everywhere).description(
+                "The same switch as the lightning icon in the title bar. When off, no repository picks up tickets, from Linear or ptrack, whatever its own settings say. Agents already working on a ticket carry on.",
+            ),
         )
         .item(
             SettingItem::render(move |_, _, cx| auto_pickup_field(&auto_view, tracker, cx))
@@ -600,6 +614,7 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, tracker: IssueTracker, cx: &App
     };
     let core_entity = app.read(cx).core.clone();
     let core = core_entity.read(cx);
+    let disabled = core.auto_pickup_disabled();
     let paused = core.linear_auto.paused[tracker];
 
     let enabled_repos: Vec<_> = core
@@ -635,28 +650,32 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, tracker: IssueTracker, cx: &App
             .items_center()
             .justify_between()
             .gap_2()
-            .child(note(if paused {
+            .child(note(if disabled {
+                "Automatic ticket pickup is turned off for every repository."
+            } else if paused {
                 "Automatic ticket pickup is paused."
             } else {
                 "Checking enabled repositories every minute and whenever a worktree is archived."
             }))
-            .child(
-                Button::new("auto-pause-toggle")
-                    .debug_selector(move || format!("{key}-auto-pause-toggle"))
-                    .outline()
-                    .xsmall()
-                    .label(if paused { "Resume" } else { "Pause" })
-                    .on_click(move |_, _, cx| {
-                        let _ = toggle_view.update(cx, |app, cx| {
-                            if paused {
-                                app.save_pickup_instructions(cx);
-                            }
-                            app.core.update(cx, |core, cx| {
-                                core.set_auto_pickup_paused(tracker, !paused, cx);
+            .when(!disabled, |row| {
+                row.child(
+                    Button::new("auto-pause-toggle")
+                        .debug_selector(move || format!("{key}-auto-pause-toggle"))
+                        .outline()
+                        .xsmall()
+                        .label(if paused { "Resume" } else { "Pause" })
+                        .on_click(move |_, _, cx| {
+                            let _ = toggle_view.update(cx, |app, cx| {
+                                if paused {
+                                    app.save_pickup_instructions(cx);
+                                }
+                                app.core.update(cx, |core, cx| {
+                                    core.set_auto_pickup_paused(tracker, !paused, cx);
+                                });
                             });
-                        });
-                    }),
-            ),
+                        }),
+                )
+            }),
     );
 
     for (idx, (repo, cfg, active, status, in_flight)) in enabled_repos.into_iter().enumerate() {
@@ -736,7 +755,7 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, tracker: IssueTracker, cx: &App
                             Button::new(SharedString::from(format!("auto-check-{idx}")))
                                 .outline()
                                 .xsmall()
-                                .disabled(paused || in_flight)
+                                .disabled(disabled || paused || in_flight)
                                 .label(if in_flight { "Checking…" } else { "Check Now" })
                                 .on_click(move |_, _, cx| {
                                     let path = repo_path.clone();
@@ -887,6 +906,16 @@ fn claude_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
 }
 
 impl AppView {
+    /// Switch automatic ticket pickup on or off for every repository.
+    pub(super) fn set_auto_pickup_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        // The first tickets go by what is typed in Settings. Once it is closed
+        // its inputs can be older than what another window kept.
+        if enabled && self.settings_open {
+            self.save_pickup_instructions(cx);
+        }
+        self.change_config(|config| config.auto_pickup_disabled = (!enabled).then_some(true), cx);
+    }
+
     /// Keep what is typed as each tracker's instructions for automatic pickup.
     pub(super) fn save_pickup_instructions(&mut self, cx: &mut Context<Self>) {
         for tracker in IssueTracker::ALL {

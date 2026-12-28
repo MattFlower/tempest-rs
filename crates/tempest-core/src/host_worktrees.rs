@@ -10,15 +10,20 @@
 //! machine. The app's runner speaks to herdr-core; the tests' runs the
 //! program on this machine, against real repositories in a scratch home.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
     HostListing, ListedHostWorktree, is_drive_path, is_full_path_there, join_remote_path,
     whole_drive,
 };
-use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
+use crate::url_utils::percent_decode;
+use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins};
 
 /// What a program run on a machine left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,10 +60,16 @@ impl RunOutput {
         Ok(())
     }
 
-    /// What it said went wrong, or failing that what it printed.
+    /// What it said went wrong, or failing that what it printed, to be shown:
+    /// git can name an address from the machine's own settings, whose sign-in
+    /// is left out. Nothing is repeated of what was cut off, as half an address
+    /// does not show where its sign-in is.
     pub fn reason(&self) -> String {
+        if self.truncated {
+            return "what it said was cut off".to_owned();
+        }
         let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
-        said.trim().to_owned()
+        without_sign_ins(said.trim())
     }
 }
 
@@ -133,46 +144,128 @@ pub fn without_sign_in(url: &str) -> String {
     let Some((sign_in, host)) = authority.rsplit_once('@') else {
         return url.to_owned();
     };
-    let over_ssh = ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh));
-    match sign_in.split(':').next().filter(|user| over_ssh && !user.is_empty()) {
+    match sign_in.split(':').next().filter(|user| is_over_ssh(scheme) && !user.is_empty()) {
         Some(user) => format!("{scheme}://{user}@{host}{path}"),
         None => format!("{scheme}://{host}{path}"),
     }
 }
 
-/// What git said, with `…` for all between the start of an address and the
-/// last `@` of its line. That can be more than a sign-in, but a password
-/// someone typed in unescaped can have anything in it, spaces too.
-fn without_sign_ins(said: &str) -> String {
-    let shown = |line: &str| match (line.find("://"), line.rfind('@')) {
-        (Some(scheme), Some(at)) if scheme < at => {
-            format!("{}://…{}", &line[..scheme], &line[at..])
-        }
-        _ => line.to_owned(),
+pub(crate) fn is_over_ssh(scheme: &str) -> bool {
+    ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh))
+}
+
+/// The runs of 8 or more letters and digits in `text` that have both.
+fn mixed_runs(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|run| {
+        run.len() >= 8
+            && run.contains(|c: char| c.is_ascii_digit())
+            && run.contains(|c: char| c.is_ascii_alphabetic())
+    })
+}
+
+/// The parts of an address's path that look like a token: 16 characters or
+/// more, with letters and digits mixed. This is a guess, as nothing tells a
+/// token from a name. The last part is the repository's name whatever it looks
+/// like, and over ssh it is a key that gives access.
+fn token_parts(url: &str) -> Vec<&str> {
+    let Some((_, rest)) = url.split_once("://").filter(|(scheme, _)| !is_over_ssh(scheme)) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<&str> = rest.trim_end_matches('/').split('/').skip(1).collect();
+    parts.pop();
+    parts.retain(|part| part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some());
+    parts
+}
+
+/// Whether a remote's address looks like it has a token in its path. A machine
+/// cannot clone without it, so the user is asked before one is given it.
+pub fn may_hold_token(url: &str) -> bool {
+    !token_parts(url).is_empty()
+}
+
+/// `said` with `…` for what looks like a token in the path of `url`, whichever
+/// of its characters are written as `%XX` there: for the part between slashes
+/// that it is, and for all of a line that names a piece of it in another way,
+/// such as the value of `token=…` alone. Where that ends cannot be told.
+fn without_tokens_of(url: &str, said: &str) -> String {
+    let parts: BTreeSet<&str> = token_parts(url).into_iter().collect();
+    if parts.is_empty() {
+        return said.to_owned();
+    }
+    let either_way = |c: char| {
+        let plain = c.to_string();
+        let escaped: String = plain.bytes().map(|byte| format!("%{byte:02x}")).collect();
+        format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
+    };
+    let way = |text: &str| text.chars().map(either_way).collect::<String>();
+    let read: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let runs: BTreeSet<&str> = read.iter().flat_map(|part| mixed_runs(part)).collect();
+    let as_written = parts.iter().map(|part| regex::escape(part));
+    let whole: Vec<String> = read.iter().map(|part| way(part)).chain(as_written).collect();
+    let pieces: Vec<String> = runs.into_iter().map(way).collect();
+    let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
+    let (Ok(whole), Ok(piece)) = (whole, Regex::new(&pieces.join("|"))) else {
+        return "…".to_owned();
+    };
+    let shown = |line: &str| match piece.is_match(line) {
+        true if line.ends_with('\n') => "…\n".to_owned(),
+        true => "…".to_owned(),
+        false => line.to_owned(),
+    };
+    // One can have a line break in it, escaped, and so go on in the next line.
+    if read.iter().any(|part| part.contains('\n')) {
+        return shown(said);
+    }
+    // One with a `/` of its own, escaped, can go on where another one ends.
+    let said = match read.iter().any(|part| part.contains('/')) {
+        true => Cow::Borrowed(said),
+        false => whole.replace_all(said, "/…/"),
     };
     said.split_inclusive('\n').map(shown).collect()
 }
 
-/// Runs git without repeating what it said of a failure when that was cut
-/// off: half an address does not show where its sign-in is.
-struct SaidInFull<'a>(&'a dyn HostRunner);
-
-impl HostRunner for SaidInFull<'_> {
-    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
-        let mut out = self.0.run(argv, cwd, within)?;
-        if out.truncated && !out.succeeded() {
-            out.stdout.clear();
-            out.stderr = "what git said was cut off".to_owned();
-        }
-        Ok(out)
-    }
+/// A remote's address as it is shown: without what in it is, or may be, secret.
+pub fn shown_address(url: &str) -> String {
+    let url = without_sign_in(url);
+    let tokens = token_parts(&url);
+    let is_token = |part: &str| {
+        !part.is_empty() && tokens.iter().any(|token| token.split('?').next() == Some(part))
+    };
+    let (address, asked) = match url.split_once('?') {
+        Some((address, _)) => (address, "?…"),
+        None => (url.as_str(), ""),
+    };
+    let parts = address.split('/').map(|part| if is_token(part) { "…" } else { part });
+    parts.collect::<Vec<_>>().join("/") + asked
 }
 
 /// Tells a remote's exact address from any other, port and all, without
 /// saying what it is: a token can be anywhere in one.
 pub fn remote_fingerprint(url: &str) -> String {
     let address = without_sign_in(url);
-    Sha256::digest(address.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(Sha256::digest(address.as_bytes()))
+}
+
+/// Names the repository a remote's address leads to without giving the address
+/// away, for `hosts.json`: a token can be anywhere in one. Two are equal when
+/// [`same_remote`] says their addresses are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteId(String);
+
+impl RemoteId {
+    /// None for an address that names nothing another machine can reach.
+    pub fn of(url: &str) -> Option<RemoteId> {
+        let name = normalize_remote_url(url)?.to_ascii_lowercase();
+        Some(RemoteId(hex::encode(Sha256::digest(name.as_bytes()))))
+    }
+
+    /// What is saved of the remote a clone on a machine has. One that names
+    /// nothing elsewhere is saved too, as an id [`Self::of`] never gives: it can
+    /// have taken the place of one that did. It is another one for each such
+    /// address, as each is another repository on that machine.
+    pub fn of_clone(url: &str) -> RemoteId {
+        Self::of(url).unwrap_or_else(|| RemoteId(format!("there:{}", remote_fingerprint(url))))
+    }
 }
 
 /// A remote's address in a form two machines agree on: `host/owner/repo`,
@@ -225,29 +318,23 @@ pub struct RepoProbe {
     /// The top of the working copy the folder is in: `main`, or one of
     /// its worktrees.
     pub toplevel: String,
-    /// The address of `origin`, or of the only remote. None as well for one
-    /// that is not a line of text: it could not be told from others.
+    /// The address of `origin`, or of the only remote, without the sign-in it
+    /// may carry, which is that machine's. None as well for one that is not a
+    /// line of text: it could not be told from others.
     pub origin: Option<String>,
 }
 
 /// The directory's own name for itself, links resolved, as git reports
-/// paths.
-const PHYSICAL_SCRIPT: &str = "cd -- \"$1\" && pwd -P";
+/// paths. `cd` alone would take `link/..` for the folder `link` is in, not the
+/// one above where it leads.
+const PHYSICAL_SCRIPT: &str = "cd -P -- \"$1\" && pwd -P";
 
 /// Ask whether a folder is in a git repository, and which. `Ok(None)`
 /// when it is not one (or is bare, or a submodule's): a plain folder. `Err`
 /// when git could not tell: it was too slow, or cannot read the repository.
 pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
-    read_repo(&SaidInFull(runner), dir).map_err(|said| without_sign_ins(&said))
-}
-
-/// Ask git about the repository whose main checkout `repo` should be. `Err`
-/// when it is not one, such as when a worktree of another checkout has taken
-/// its place.
-pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoProbe, String> {
-    probe_repo(runner, repo)?
-        .filter(|probe| probe.main == repo)
-        .ok_or_else(|| format!("{repo} is not a Git repository's main checkout"))
+    // What kept a command from being run at all can name an address too.
+    read_repo(runner, dir).map_err(|error| without_sign_ins(&error))
 }
 
 fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
@@ -289,7 +376,7 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
         // repository is known by, which another machine's will match.
         Some(remote) => {
             let key = format!("remote.{remote}.url");
-            let url = git(runner, dir, &["config", "--get", &key], QUICK)?;
+            let url = git(runner, dir, &["config", "--null", "--get-all", &key], QUICK)?;
             match url.code {
                 None => return Err("git config took too long".to_owned()),
                 // 1 is for one that is not set.
@@ -299,11 +386,30 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
             if url.truncated {
                 return Err("git config said too much".to_owned());
             }
-            printed_remote_url(&url.stdout).filter(|_| !url.stdout_lossy)
+            let printed = printed_remote_url(&url.stdout).filter(|_| !url.stdout_lossy);
+            printed.map(|url| without_sign_in(&url))
         }
         None => None,
     };
     Ok(Some(RepoProbe { main: main.to_owned(), toplevel: toplevel.to_owned(), origin }))
+}
+
+/// Ask git about the repository whose main checkout `repo` should be, itself
+/// or through a link. `Err` when it is not one, such as when a worktree of
+/// another checkout has taken its place.
+pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoProbe, String> {
+    if let Some(probe) = probe_repo(runner, repo)?
+        && leads_to(runner, repo, &probe.main)?
+    {
+        return Ok(probe);
+    }
+    Err(format!("{repo} is not a Git repository's main checkout"))
+}
+
+/// Whether `path` is the directory git calls `real`: git resolves the links
+/// in what it reports, and a path that was kept can go through one.
+pub fn leads_to(runner: &dyn HostRunner, path: &str, real: &str) -> Result<bool, String> {
+    Ok(path == real || physical(runner, path)? == real)
 }
 
 /// The remote a repository on a machine is known by: `origin`, or the
@@ -558,9 +664,14 @@ pub fn clone_dest(home: &str, name: &str) -> String {
     join_remote_path(&join_remote_path(home, "tempest/repos"), name)
 }
 
-/// The directory name for a clone of `url`: the last part of its path.
+/// The directory name for a clone of `url`: the last part of its path. None for
+/// one that asks for something (`?…`), which can hold a token: it is not cloned.
 pub fn clone_name(url: &str) -> Option<String> {
     let normalized = normalize_remote_url(url)?;
+    let is_web = url.split_once("://").is_some_and(|(scheme, _)| !is_over_ssh(scheme));
+    if is_web && without_sign_in(url).contains('?') {
+        return None;
+    }
     let name = normalized.rsplit('/').next()?.to_owned();
     is_valid_worktree_name(&name.replace('.', "-")).then_some(name)
 }
@@ -582,9 +693,10 @@ exit 1";
 
 /// Have a clone of `url` at `dest` on the machine, cloning with the
 /// machine's own git and access if there is none: a sign-in in the address
-/// is not passed on, nor shown in what is said about it. A directory already
-/// there is used only if it is the main checkout of a clone of the same
-/// remote; anything else is left alone and reported.
+/// is not passed on. A token in its path is, so ask first where there may be
+/// one ([`may_hold_token`]). Neither is shown in what is said about it. A
+/// directory already there is used only if it is the main checkout of a clone
+/// of the same remote; anything else is left alone and reported.
 pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cloned, String> {
     if url.starts_with('-') || !is_full_path_there(dest) {
         return Err("That is not a remote's address".to_owned());
@@ -592,17 +704,18 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
     let given = url;
     let url = without_sign_in(given);
     let url = url.as_str();
+    let shown = shown_address(url);
     let state = runner.run(&["/bin/sh", "-c", DEST_STATE_SCRIPT, "_", dest], None, QUICK)?;
     match state.code {
         Some(0) => {
             let same = probe_repo(runner, dest)?.is_some_and(|probe| {
                 probe.origin.as_deref().is_some_and(|origin| same_remote(origin, url))
-                    && physical(runner, dest).is_ok_and(|real| real == probe.main)
+                    && leads_to(runner, dest, &probe.main) == Ok(true)
             });
             if same {
                 Ok(Cloned::Found)
             } else {
-                Err(format!("{dest} is already there, and is not a clone of {url}"))
+                Err(format!("{dest} is already there, and is not a clone of {shown}"))
             }
         }
         Some(1) => {
@@ -616,7 +729,7 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
             if out.succeeded() {
                 Ok(Cloned::New)
             } else {
-                let reason = out.reason();
+                let reason = without_tokens_of(url, &out.reason());
                 let own_access = if url == given {
                     ""
                 } else {
@@ -624,12 +737,12 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
                 };
                 Err(if out.code.is_none() {
                     format!(
-                        "Cloning {url} took more than ten minutes and was stopped. Clone it on that machine by hand, then add its folder."
+                        "Cloning {shown} took more than ten minutes and was stopped. Clone it on that machine by hand, then add its folder."
                     )
                 } else if reason.is_empty() {
-                    format!("Cloning {url} did not finish{own_access}")
+                    format!("Cloning {shown} did not finish{own_access}")
                 } else {
-                    format!("Cloning {url} failed:\n{reason}{own_access}")
+                    format!("Cloning {shown} failed:\n{reason}{own_access}")
                 })
             }
         }
@@ -639,7 +752,17 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
 
 fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
-    if out.succeeded() { Ok(out.stdout.trim_end().to_owned()) } else { Err(out.reason()) }
+    match out.code {
+        Some(0) => {}
+        Some(_) => return Err(out.reason()),
+        None => {
+            let dir = without_sign_ins(dir);
+            return Err(format!("Finding out where {dir} leads took too long"));
+        }
+    }
+    out.require_complete_utf8("pwd -P")?;
+    // Only the end of the line: a folder's name can end in a space.
+    Ok(out.stdout.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn ref_exists(runner: &dyn HostRunner, repo: &str, name: &str) -> Result<bool, String> {
@@ -727,6 +850,9 @@ pub fn create_worktree(
     if !made.succeeded() {
         return Err(made.reason());
     }
+    // As git names it from now on, links resolved (a home behind a link).
+    // Asked first: once the worktree is there, the machine may be lost.
+    let dest = join_remote_path(&physical(runner, parent)?, new.name);
 
     let mut warnings = Vec::new();
     let has_remote = !git(runner, new.repo, &["remote"], QUICK)?.stdout.trim().is_empty();
@@ -755,9 +881,7 @@ pub fn create_worktree(
         )?;
         Some(base)
     };
-    // As git names it from now on, links resolved (a home behind a link).
-    let path = physical(runner, &dest).unwrap_or(dest);
-    Ok(CreatedHostWorktree { path, branch: branch.to_owned(), base, warnings })
+    Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
 }
 
 /// Whether the clone at `repo` has `commit`, fetching from its remote
@@ -782,6 +906,41 @@ pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Resul
     // A fetch that fails leaves the answer at what is there already.
     let _ = git(runner, repo, &["fetch", "--quiet", "--end-of-options", &remote], NETWORK)?;
     has(runner)
+}
+
+/// The commit a working copy on a machine has out, by its full name. What else
+/// is printed is not repeated: this is saved.
+pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
+    let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
+    Ok(printed_commit(&head)?.to_owned())
+}
+
+/// The one commit `git rev-parse` printed, by its full name.
+fn printed_commit(printed: &str) -> Result<&str, String> {
+    let commit = printed.trim();
+    let is_full = crate::vcs::is_commit_id(commit) && matches!(commit.len(), 40 | 64);
+    is_full.then_some(commit).ok_or_else(|| "git rev-parse gave no commit".to_owned())
+}
+
+/// Whether the repository at `repo` has `commit`, given by its full name, asking
+/// no remote for it. `Err` when git could not tell.
+pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
+    if !crate::vcs::is_commit_id(commit) {
+        return Ok(false);
+    }
+    let object = format!("{commit}^{{commit}}");
+    let ask = ["rev-parse", "--quiet", "--verify", "--end-of-options", &object];
+    let out = git(runner, repo, &ask, QUICK)?;
+    match out.code {
+        // Less than a full name can be a branch's, of any commit.
+        Some(0) => {
+            out.require_complete_utf8("git rev-parse")?;
+            Ok(printed_commit(&out.stdout)?.eq_ignore_ascii_case(commit))
+        }
+        Some(1) => Ok(false),
+        Some(_) => Err(out.reason()),
+        None => Err("git rev-parse took too long".to_owned()),
+    }
 }
 
 /// What a new worktree on a machine may not be called, or be on.
@@ -1227,8 +1386,13 @@ pub struct StartedHostWorktree {
     /// How the repository came to be there, when it was not known.
     pub cloned: Option<Cloned>,
     pub created: CreatedHostWorktree,
-    /// The repository's working copies, the new one among them.
+    /// The repository's working copies, the new one among them. Only the
+    /// new one if there is a `list_error`, so nothing is to be taken for gone
+    /// because it is not here ([`crate::hosts::HostFolders::add_listed`]), and
+    /// without its branch: the prepare script may have checked out another.
     pub listed: HostListing,
+    /// The machine could not list them. The worktree exists all the same.
+    pub list_error: Option<String>,
     /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
 }
@@ -1242,7 +1406,7 @@ pub fn ensure_checkout(
     let origin =
         origin.ok_or("This repository has no remote for the other machine to clone from")?;
     let name = clone_name(origin).ok_or_else(|| {
-        let origin = without_sign_in(origin);
+        let origin = shown_address(origin);
         format!("{origin} is not an address the other machine could clone from")
     })?;
     let dest = clone_dest(&home_dir(runner)?, &name);
@@ -1253,7 +1417,9 @@ pub fn ensure_checkout(
 
 /// Make a worktree on a machine, first cloning the repository there
 /// (under `~/tempest/repos`) if no checkout of it is known, then running
-/// the prepare script in it.
+/// the prepare script in it. Once the worktree is there this does not fail,
+/// even if the machine is lost: whoever asked would leave it behind, and
+/// might make another.
 pub fn start_worktree(
     runner: &dyn HostRunner,
     start: &StartHostWorktree,
@@ -1275,10 +1441,25 @@ pub fn start_worktree(
             use_existing_branch: start.use_existing_branch,
         },
     )?;
+    let made = Instant::now();
     let script = start.prepare_script.as_deref().unwrap_or_default();
     let prepare_error = prepare_worktree(runner, script, &created.path);
-    let listed = list_worktrees(runner, &repo)?;
-    Ok(StartedHostWorktree { repo, origin: probe.origin, cloned, created, listed, prepare_error })
+    let (listed, list_error) = match list_worktrees(runner, &repo) {
+        Ok(listed) => (listed, None),
+        Err(error) => {
+            let new = ListedHostWorktree { path: created.path.clone(), branch: None };
+            (HostListing { asked: made, answered: made, worktrees: vec![new] }, Some(error))
+        }
+    };
+    Ok(StartedHostWorktree {
+        repo,
+        origin: probe.origin,
+        cloned,
+        created,
+        listed,
+        list_error,
+        prepare_error,
+    })
 }
 
 #[cfg(test)]
@@ -1584,27 +1765,28 @@ mod tests {
         assert!(!error.contains("s3cret"), "{error}");
     }
 
+    /// Stops the commands with the argument it is given, or cuts off what it says.
+    struct Slow<'a>(&'a Scratch, &'static str, bool);
+    impl HostRunner for Slow<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let mut out = self.0.run(argv, cwd, within)?;
+            if argv.contains(&self.1) {
+                out = match self.2 {
+                    true => RunOutput { truncated: true, ..out },
+                    false => RunOutput { code: None, ..Default::default() },
+                };
+            }
+            Ok(out)
+        }
+    }
+
     #[test]
     fn a_folder_git_was_too_slow_about_is_not_called_a_plain_one() {
-        /// Stops the git command it is given, or cuts off what it says.
-        struct Slow<'a>(&'a Scratch, &'static str, bool);
-        impl HostRunner for Slow<'_> {
-            fn run(
-                &self,
-                argv: &[&str],
-                cwd: Option<&str>,
-                within: Duration,
-            ) -> Result<RunOutput, String> {
-                let mut out = self.0.run(argv, cwd, within)?;
-                if argv.contains(&self.1) {
-                    out = match self.2 {
-                        true => RunOutput { truncated: true, ..out },
-                        false => RunOutput { code: None, ..Default::default() },
-                    };
-                }
-                Ok(out)
-            }
-        }
         let (_dir, runner, remote) = fixture();
         let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
         ensure_clone(&runner, &remote, &repo).unwrap();
@@ -1660,6 +1842,19 @@ mod tests {
         std::fs::write(&config, spaced).unwrap();
         let origin = probe_repo(&runner, &worktree).unwrap().unwrap().origin;
         assert_eq!(origin.as_deref(), Some("/srv/a "));
+
+        // Of several, it is the one git fetches from: the first, or the first
+        // after an empty one.
+        let several = |urls: &[&str]| {
+            let urls: String = urls.iter().map(|url| format!("\turl = {url}\n")).collect();
+            let text =
+                format!("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n{urls}");
+            std::fs::write(&config, text).unwrap();
+            probe_repo(&runner, &worktree).unwrap().unwrap().origin
+        };
+        assert_eq!(several(&["/srv/a", "/srv/b"]).as_deref(), Some("/srv/a"));
+        assert_eq!(several(&["/srv/a", "\"\"", "/srv/b", "/srv/c"]).as_deref(), Some("/srv/b"));
+        assert_eq!(several(&["/srv/a", "\"\""]), None);
 
         // Nor is an address that is not a line of text taken for one that
         // reads alike.
@@ -1746,8 +1941,238 @@ mod tests {
             "s3cret@forge.test/team",
             "fatal: not a git repository",
         ] {
-            let said = "what git said was cut off".to_owned();
-            assert_eq!(probe_repo(&Says(cut, true), "/w/task"), Err(said), "{cut}");
+            let said = "what it said was cut off".to_owned();
+            assert_eq!(probe_repo(&Says(cut, true), "/w/task"), Err(said.clone()), "{cut}");
+            assert_eq!(list_worktrees(&Says(cut, true), "/w/task"), Err(said), "{cut}");
+        }
+        let error = list_worktrees(&Says("fatal: https://build:s3cret@a.test/x", false), "/w/task");
+        assert_eq!(error, Err("fatal: https://…@a.test/x".to_owned()));
+    }
+
+    #[test]
+    fn a_token_in_the_path_of_an_address_is_noticed_and_not_shown() {
+        let token = "a1b2c3d4e5f6a7b8c9d0";
+        for (url, shown) in [
+            (
+                format!("https://forge.test/{token}/team/app.git"),
+                "https://forge.test/…/team/app.git",
+            ),
+            (
+                format!("https://me:pw@forge.test/t/glpat-{token}/app/"),
+                "https://forge.test/t/…/app/",
+            ),
+        ] {
+            assert!(may_hold_token(&url), "{url}");
+            assert_eq!(shown_address(&url), shown);
+        }
+        for url in [
+            "https://forge.test/team/app.git",
+            "https://forge.test/acme-2024-platform-team/kubernetes/app.git",
+            "https://dev.azure.test/acme/My%20Project%20Name/_git/app",
+            // A repository can be called anything.
+            "https://gist.test/a1b2c3d4e5f6a7b8c9d0.git",
+            "https://forge.test/a1b2c3d4e5f6a7b8c9d0/",
+            // Over ssh it is a key that gives access.
+            "ssh://git@forge.test/a1b2c3d4e5f6a7b8c9d0/app.git",
+            "git@forge.test:a1b2c3d4e5f6a7b8c9d0/app.git",
+            "/srv/a1b2c3d4e5f6a7b8c9d0/app.git",
+        ] {
+            assert!(!may_hold_token(url), "{url}");
+            assert_eq!(shown_address(url), url);
+        }
+        // One that asks for something is never cloned, only named in an error.
+        let asks = "https://forge.test/app.git?token=s3cret";
+        assert_eq!(clone_name(asks), None);
+        for asks in ["token=s3cret/route", "token=s3cret&next=/app.git", "ref=refs/heads/main"] {
+            assert_eq!(clone_name(&format!("https://forge.test/team/app.git?{asks}")), None);
+            assert_eq!(clone_name(&format!("https://forge.test:443?{asks}")), None);
+        }
+        assert_eq!(clone_name("https://me:p?w@forge.test/app.git").as_deref(), Some("app"));
+        assert_eq!(clone_name("ssh://git@forge.test/what?/app.git").as_deref(), Some("app"));
+        // A line that names a token in another way is left out.
+        let value = "token=a1b2c3d4e5f6a7b8";
+        for (part, said, shown) in [
+            (value, "no /token=a1b2c3d4e5f6a7b8/app\nfatal: 403", "no /…/app\nfatal: 403"),
+            (value, "bad token 'a1b2c3d4e5f6a7b8'\nfatal: 403", "…\nfatal: 403"),
+            ("glpat-a1b2c3d4e5f6a7b8", "no a1b2c3d4%65%35f6a7b8", "…"),
+            ("token=a1b2c3d4=private", "no a1b2c3d4=private", "…"),
+            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no foo=a1b2c3d4-private", "…"),
+            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no /token=foo=a1b2c3d4-private/", "…"),
+            ("token=a1b2c3d4%2Fprivate", "no a1b2c3d4/private", "…"),
+            ("token=a1b2c3d4%2Fprivate", "no /token=a1b2c3d4/private/app", "…"),
+            ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key/app", "…"),
+            ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key", "…"),
+            ("a1b2c3d4e5f6%0Asecret%2Fx", "no /a1b2c3d4e5f6\nsecret/x/app\nfatal: 403", "…"),
+            ("a1b2c3d4e5f6%0Asecret%2Fx", "fatal: 403\n", "fatal: 403\n"),
+            ("token=my%20a1b2c3d4", "no 'my a1b2c3d4'", "…"),
+        ] {
+            let url = format!("https://forge.test/{part}/app.git");
+            assert_eq!(without_tokens_of(&url, said), shown);
+        }
+        // However long it is, what does not name it is shown.
+        let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
+        assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
+        assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
+        // Nothing hidden brings out what is beside it.
+        for (url, shown) in [
+            ("/project123456789%3F/project123456789?token=s3cret", "/…/project123456789?…"),
+            ("/%3Fabcdefgh12345678/app.git?abcdefgh12345678&token=s3cret", "/…/app.git?…"),
+            ("/%74enant1234567890/tenant1234567890-s3cr3t9876543210/app.git", "/…/…/app.git"),
+            ("/a1b2c3d4e5f6a7b8c9d0?token=s3cret/app.git", "/…?…"),
+        ] {
+            let url = format!("https://forge.test{url}");
+            assert_eq!(shown_address(&url), format!("https://forge.test{shown}"));
+            let said = without_tokens_of(&url, &format!("no '{}'", percent_decode(&url)));
+            assert!(!said.contains("s3cr3t"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_failed_clone_or_fetch_shows_no_sign_in_or_token() {
+        /// A machine whose own settings lead git elsewhere, with a sign-in.
+        struct Refused(Scratch);
+        impl HostRunner for Refused {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                let to = match argv {
+                    ["git", "clone", _, url, _] => url.replace("forge.test", "me:pw@mirror.test"),
+                    ["git", "fetch", ..] => "https://s3cret@mirror.test".to_owned(),
+                    _ => return self.0.run(argv, cwd, within),
+                };
+                // A server can name the path with other escapes, or none.
+                let stderr = format!(
+                    "remote: no /a1b2c3d4e5f6a7b8c9d0/ or /a%31b2c3%644e5f6a7b8c9d0/\nfatal: unable to access '{to}/': error: 403\n"
+                );
+                Ok(RunOutput { code: Some(128), stderr, ..Default::default() })
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "here");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let runner = Refused(runner);
+
+        let origin = "https://forge.test/%61%31b2c3d4e5f6a7b8c9d0/team/app.git";
+        assert_eq!(
+            ensure_checkout(&runner, Some(origin)),
+            Err("Cloning https://forge.test/…/team/app.git failed:\nremote: no /…/ or /…/\n\
+                 fatal: unable to access 'https://…@mirror.test/…/team/app.git/': error: 403"
+                .to_owned())
+        );
+        let new =
+            NewHostWorktree { repo: &repo, name: "fix", branch: None, use_existing_branch: false };
+        let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
+        assert!(warnings.contains("'https://…@mirror.test/': error: 403"), "{warnings}");
+        assert!(!warnings.contains("s3cret"), "{warnings}");
+    }
+
+    #[test]
+    fn a_host_s_sign_in_goes_no_further_than_the_probe() {
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        sh(
+            &runner,
+            &repo,
+            "git remote set-url origin https://build:s3cret@forge.test/team/app.git",
+        );
+        let probe = probe_repo(&runner, &repo).unwrap().unwrap();
+        assert_eq!(probe.origin.as_deref(), Some("https://forge.test/team/app.git"));
+
+        /// Does not get to run the commands with the argument it is given.
+        struct Unable(Scratch, &'static str);
+        impl HostRunner for Unable {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                match argv.contains(&self.1) {
+                    true => Err("no access to https://build:s3cret@forge.test/app".to_owned()),
+                    false => self.0.run(argv, cwd, within),
+                }
+            }
+        }
+        let mut unable = Unable(runner, "");
+        for argument in ["rev-parse", "remote", "--get-all"] {
+            unable.1 = argument;
+            let error = probe_repo(&unable, &repo).unwrap_err();
+            assert_eq!(error, "no access to https://…@forge.test/app", "{argument}");
+        }
+    }
+
+    #[test]
+    fn a_remote_s_id_is_the_same_for_the_same_repository() {
+        let of = |url: &str| RemoteId::of(url).expect("a remote");
+        let app = of("git@forge.test:team/app.git");
+        for url in [
+            "https://build:s3cret@forge.test/Team/App",
+            "ssh://git@FORGE.test:2222/team/app.git/",
+            "https://forge.test/team/app",
+        ] {
+            assert!(same_remote(url, "git@forge.test:team/app.git"));
+            assert_eq!(of(url), app, "{url}");
+        }
+        for url in
+            ["https://forge.test/team/app?token=s3cret", "https://forge.test/s3cret/team/app"]
+        {
+            assert_ne!(of(url), app);
+            assert!(!of(url).0.contains("s3cret"));
+        }
+        assert_eq!(RemoteId::of("/srv/git/app.git"), None);
+    }
+
+    #[test]
+    fn a_repository_is_told_from_another_by_a_commit() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let commit = head_commit(&runner, &repo).unwrap();
+        assert_eq!(has_commit(&runner, &repo, &commit), Ok(true));
+        let another = format!("{home}/another");
+        sh(&runner, &home, &format!("git init -q {another}"));
+        assert_eq!(has_commit(&runner, &another, &commit), Ok(false));
+        assert!(head_commit(&runner, &another).is_err(), "it has none yet");
+        std::fs::write(format!("{another}/.git/config"), "[remote").unwrap();
+        assert!(has_commit(&runner, &another, &commit).unwrap_err().contains("bad config"));
+        assert_eq!(has_commit(&runner, &repo, "--all"), Ok(false));
+        // A branch can be called what a commit's name could start with.
+        sh(&runner, &repo, "git branch deadbee");
+        assert_eq!(has_commit(&runner, &repo, "deadbee"), Ok(false));
+
+        /// A git that says more than the commit it is asked for.
+        struct Prints(String);
+        impl HostRunner for Prints {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Ok(RunOutput { code: Some(0), stdout: self.0.clone(), ..Default::default() })
+            }
+        }
+        assert_eq!(head_commit(&Prints(format!("{commit}\n")), "/r"), Ok(commit.clone()));
+        for said in [&format!("https://me:s3cret@a.test/x\n{commit}\n"), "", &commit[..12]] {
+            let git = Prints(said.to_owned());
+            for error in [head_commit(&git, "/r").err(), has_commit(&git, "/r", &commit).err()] {
+                assert_eq!(error.as_deref(), Some("git rev-parse gave no commit"), "{said}");
+            }
+        }
+
+        /// A git that names an address in what it says of a failure.
+        struct Says(&'static str, bool);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                let (code, stderr, truncated) = (Some(128), self.0.into(), self.1);
+                Ok(RunOutput { code, stderr, truncated, ..Default::default() })
+            }
+        }
+        for (said, cut) in
+            [("https://me:s3cret@a.test/x", false), ("fatal: https://me:s3cret", true)]
+        {
+            let error = has_commit(&Says(said, cut), "/r", &commit).unwrap_err();
+            assert!(!error.contains("s3cret"), "{error}");
         }
     }
 
@@ -1861,6 +2286,24 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_goes_where_it_was_looked_for_whatever_the_repository_is_called() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app ");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        // Another repository's, called the same but for the space.
+        let others = worktree_dest(&home, &clone_dest(&home, "app"), "task");
+        let beside = Path::new(&others).parent().unwrap();
+        std::fs::create_dir_all(beside).unwrap();
+        let new =
+            NewHostWorktree { repo: &repo, name: "task", branch: None, use_existing_branch: false };
+        let made = create_worktree(&runner, &new).unwrap();
+        assert_eq!(made.path, worktree_dest(&home, &repo, "task"));
+        assert!(Path::new(&made.path).join("a.txt").exists() && !Path::new(&others).exists());
+        assert!(beside.is_dir());
+    }
+
+    #[test]
     fn a_remote_that_cannot_be_fetched_is_a_warning() {
         let (_dir, runner, remote) = fixture();
         let home = home_dir(&runner).unwrap();
@@ -1931,6 +2374,7 @@ mod tests {
         assert_eq!(started.prepare_error, None);
         assert!(Path::new(&started.created.path).join("ready.txt").exists());
         assert_eq!(started.listed.worktrees.len(), 2);
+        assert_eq!(started.list_error, None);
 
         // A failing script leaves the worktree and says what happened.
         let failed = start_worktree(
@@ -1999,6 +2443,135 @@ mod tests {
         .unwrap();
         assert_eq!(again.cloned, Some(Cloned::Found));
         drop(dir);
+    }
+
+    /// The line to the machine is lost as soon as a worktree is made there.
+    struct LostOnceMade(Scratch, std::cell::Cell<bool>);
+
+    impl HostRunner for LostOnceMade {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            if self.1.get() {
+                return Err("connection lost".to_owned());
+            }
+            let out = self.0.run(argv, cwd, within);
+            self.1.set(argv.windows(2).any(|two| two == ["worktree", "add"]));
+            out
+        }
+    }
+
+    #[test]
+    fn a_worktree_is_kept_though_the_machine_is_lost_once_it_is_made() {
+        let (_dir, runner, remote) = fixture();
+        let real = home_dir(&runner).unwrap();
+        let repo = clone_dest(&real, "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        // It cannot be asked any more what git calls a folder behind a link.
+        sh(&runner, &real, "ln -s . linked");
+        let lost = LostOnceMade(Scratch { home: format!("{real}/linked") }, false.into());
+        let before = Instant::now();
+        let started = start_worktree(
+            &lost,
+            &StartHostWorktree {
+                repo: Some(repo.clone()),
+                name: "one".into(),
+                branch: Some("me/one".into()),
+                prepare_script: Some("true".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(started.list_error.as_deref(), Some("connection lost"));
+        let unprepared = started.prepare_error.unwrap();
+        assert!(unprepared.contains("could not be run: connection lost"), "{unprepared}");
+        // Nobody could look which branch the prepare script left it on.
+        let mut new = ListedHostWorktree { path: started.created.path.clone(), branch: None };
+        assert_eq!(started.listed.worktrees, std::slice::from_ref(&new));
+        // An answer from before it was made does not count against it.
+        assert!(started.listed.answered > before);
+
+        let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
+        assert_eq!(listed.len(), 2);
+        new.branch = Some("me/one".to_owned());
+        assert!(listed.contains(&new), "git calls it the same: {listed:?}");
+    }
+
+    #[test]
+    fn a_clone_whose_path_goes_through_a_link_is_a_main_checkout() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        sh(&runner, &home, "mkdir srv data");
+        let (saved, moved) = (format!("{home}/srv/app"), format!("{home}/data/app"));
+        ensure_clone(&runner, &remote, &saved).unwrap();
+        // It is moved after it was saved, and a link is left in its place.
+        sh(&runner, &home, "mv srv/app data/app && ln -s ../data/app srv/app");
+        assert_eq!(probe_main_checkout(&runner, &saved).map(|probe| probe.main), Ok(moved.clone()));
+        assert!(probe_main_checkout(&runner, &moved).is_ok());
+        let started = start_worktree(
+            &runner,
+            &StartHostWorktree {
+                repo: Some(saved.clone()),
+                name: "one".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // It is still known by the path it was saved under.
+        assert_eq!(started.repo, saved);
+        assert_eq!(started.listed.worktrees[0].path, moved);
+
+        // A link to a worktree, or into the checkout, is not one to it.
+        sh(
+            &runner,
+            &home,
+            &format!(
+                "mkdir -p data/app/sub/deeper && ln -s {} task && ln -s data/app/sub sub \
+                 && ln -s sub/deeper data/app/link",
+                started.created.path
+            ),
+        );
+        for other in ["task", "sub", "data/app/link/.."] {
+            let other = format!("{home}/{other}");
+            let refused = format!("{other} is not a Git repository's main checkout");
+            assert_eq!(probe_main_checkout(&runner, &other), Err(refused));
+        }
+
+        // Not being told where it leads is not the same as it being another.
+        let error =
+            probe_main_checkout(&Slow(&runner, PHYSICAL_SCRIPT, false), &saved).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
+        // What is said instead shows no sign-in, as with what git says.
+        struct Refuses<'a>(&'a Scratch, RunOutput);
+        impl HostRunner for Refuses<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if !argv.contains(&PHYSICAL_SCRIPT) {
+                    return self.0.run(argv, cwd, within);
+                }
+                Ok(self.1.clone())
+            }
+        }
+        let said = |code, stderr: &str, truncated| {
+            let out = RunOutput { code, stderr: stderr.into(), truncated, ..Default::default() };
+            Refuses(&runner, out)
+        };
+        let whole = said(Some(1), "no mount: https://me:s3cret@example.test/team/app", false);
+        let error = probe_main_checkout(&whole, &saved).unwrap_err();
+        assert!(error.starts_with("no mount: ") && !error.contains("s3cret"), "{error}");
+        let cut = said(Some(1), "no mount: https://me:s3cret", true);
+        let error = probe_main_checkout(&cut, &saved).unwrap_err();
+        assert!(error.contains("cut off") && !error.contains("s3cret"), "{error}");
+        let error = physical(&said(None, "", false), "/mnt/https://me:s3cret@example.test/app");
+        let error = error.unwrap_err();
+        assert!(error.contains("too long") && !error.contains("s3cret"), "{error}");
     }
 
     #[test]

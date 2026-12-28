@@ -545,7 +545,10 @@ fn escape_len(text: &str, ends: &[&str]) -> usize {
     let texts = ["\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_"];
     let c1_texts = ["\u{90}", "\u{98}", "\u{9d}", "\u{9e}", "\u{9f}"];
     if let Some(rest) = after(&texts).or_else(|| after(&c1_texts)) {
-        let end = ends.iter().filter_map(|end| Some(rest.find(end)? + end.len())).min();
+        // One that starts with a C1 character ends with one whichever way it is read.
+        let c1_end = (!text.starts_with('\x1b')).then_some("\u{9c}");
+        let ends = ends.iter().copied().chain(c1_end);
+        let end = ends.filter_map(|end| Some(rest.find(end)? + end.len())).min();
         // One that does not end is only what it starts with.
         return text.len() - rest.len() + end.unwrap_or(0);
     }
@@ -685,6 +688,10 @@ mod tests {
             ("Bearer\x1b]a\x18b\x07 demo-token no", "Bearer\x1b]a\x18b\x07 [REDACTED] no"),
             ("Bearer\x1b]a\u{9c}b\x18 demo-token no", "Bearer\x1b]a\u{9c}b\x18 [REDACTED] no"),
             ("Bearer abc\x1b]x\u{9c} y\x18def no", "Bearer [REDACTED] no"),
+            (
+                "Bearer abc\u{9d}0;title\u{9c} failed: no file.\x07Retry",
+                "Bearer [REDACTED]\u{9d}0;title\u{9c} failed: no file.\x07Retry",
+            ),
             // Taken for the end of a code, the first letter is still the token's.
             ("Bearer \x1b[abcdef no", "Bearer [REDACTED] no"),
             // One of more than one line.

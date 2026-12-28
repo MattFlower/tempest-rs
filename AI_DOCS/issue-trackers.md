@@ -178,7 +178,10 @@ only: a worktree someone asks for is made where they asked.
   (`AppCore::keep_made_clone`), not with the worktree. It stays on the host when
   the worktree cannot be made or is taken back, and no launch is on record then:
   the next pickup would find it there and take it for the user's.
-  One that Tempest made and the user has deleted there is cloned again.
+  One that Tempest made and the user has deleted there is cloned again, by New
+  Worktree too (`usable_clone`), unless another on record can be used. It is not
+  while a worktree of the deleted one is still there: the new clone's git would
+  not list it, and `sync_host_repos` would let go of it as gone.
 - **A worktree on record counts before it is listed**, in the first poll after
   a restart and for as long as its host is out of reach: against its
   repository's limit, and its ticket as taken for every repository

@@ -45,7 +45,14 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
              GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=t@e.test \
              GIT_CONFIG_KEY_2=protocol.file.allow GIT_CONFIG_VALUE_2=always \
              GIT_CONFIG_KEY_3=commit.gpgsign GIT_CONFIG_VALUE_3=false\n\
-             new() {{ git commit -q --allow-empty -m \"$1\"; }}\n{script}"
+             new() {{ git commit -q --allow-empty -m \"$1\"; }}
+             ago() {{ export GIT_COMMITTER_DATE=\"$(($(date +%s) - $1 * 86400)) +0000\"; }}
+             drop_kept() {{
+               git reflog expire --expire=90.days --expire-unreachable=${{1:-30.days}} --all
+               git reflog HEAD | grep -q clone:
+               if git reflog HEAD | grep -q ': kept'; then exit 1; fi
+             }}
+             {script}"
         );
         let mut shell = std::process::Command::new("sh");
         let out = shell.args(["-c", &script]).current_dir(dir).output().unwrap();
@@ -102,6 +109,12 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         ),
         ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
         ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
+        (
+            "in a worktree of the submodule that is damaged",
+            "cd tagged; git worktree add -q --detach ../../damaged; cd ../../damaged; new damaged
+             git checkout -q v1; cd $(git rev-parse --absolute-git-dir); rm HEAD gitdir",
+            true,
+        ),
         // From here on the remote has a branch with the tagged commit.
         (
             "the log is gone, and nothing with it",
@@ -112,6 +125,13 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
             "tagged, and the log is gone",
             "cd tagged; git checkout -q -b own; new kept; git tag own; git checkout -q v1
              git branch -q -D own; rm $(git rev-parse --absolute-git-dir)/logs/HEAD",
+            true,
+        ),
+        (
+            "tagged, and dropped from the middle of the log",
+            "rm -rf tagged; git clone -q ../lib tagged; cd tagged; git checkout -q --detach v1
+             ago 40; new draft; git commit -q --amend --allow-empty -m kept; git tag kept
+             git checkout -q v1; drop_kept",
             true,
         ),
         (
@@ -185,6 +205,23 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     }
     sh(&path, "cd ../../beside; git push -q origin HEAD:refs/heads/beside");
     assert_eq!(has_own(), Ok(false));
+    // The entries of a tagged one are dropped, but not the first. Only a checkout
+    // tells where it was before, so any log that is old enough counts as such.
+    for (name, days, leave) in [
+        ("left", 0, "git checkout -q main; drop_kept now"),
+        ("reset", 40, "git reset -q --hard origin/main; drop_kept"),
+    ] {
+        let script = format!(
+            "git init -q -b main app-{name}; cd app-{name}; new first; ago {days}
+             git clone -q --no-tags --ref-format=reftable ../lib sub; cd sub
+             git checkout -q --detach; new draft; git commit -q --amend --allow-empty -m kept
+             git tag kept; {leave}; cd ..; git add sub 2> /dev/null; new sub"
+        );
+        sh(&root, &script);
+        let app = root.join(format!("app-{name}"));
+        assert_eq!(provider.has_commits_only_in_submodules(&app), Ok(true), "{name}");
+        assert_eq!(on_host(&app), Ok(true), "on a host: {name}");
+    }
     // Its first entries are dropped, so where the tagged ones came from is not known.
     sh(&path, "cd ../../lib; git checkout -q --detach v1; new unpushed; git tag v3");
     sh(&path, "git fetch -q --tags; git reflog expire --expire=all --all");

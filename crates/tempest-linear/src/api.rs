@@ -812,7 +812,8 @@ impl LinearClient {
     /// `text` without the key kept for this tracker. Answers are cleaned as
     /// they come; this is for what Tempest saved itself before they were,
     /// such as the identifier of an issue a worktree was linked to then.
-    /// Reads the sign-in as kept, never refreshing it. When it cannot be
+    /// Also where it was put in small letters, as the workspace of an address
+    /// is. Reads the sign-in as kept, never refreshing it. When it cannot be
     /// read, nothing of `text` is left but an identifier alone (`TEM-9`), as
     /// the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
@@ -821,7 +822,7 @@ impl LinearClient {
         };
         let authorization = kept.map(|credentials| credentials.authorization());
         match authorization.as_deref().and_then(secret_of) {
-            Some(secret) => redact(text, [secret]),
+            Some(secret) => redact(text, [secret, &secret.to_lowercase()]),
             None => text.to_owned(),
         }
     }
@@ -1600,6 +1601,8 @@ impl LinearClient {
                     IssueTracker::Linear => "Linear workspace",
                     IssueTracker::Ptrack => "ptrack server",
                 };
+                // From the address in the same link.
+                let expected = client.without_secret(expected);
                 return Err(client.api_error(format!(
                     "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {shown} is a different issue.",
                     actual.unwrap_or_default()

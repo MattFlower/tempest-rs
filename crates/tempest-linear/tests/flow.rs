@@ -1120,3 +1120,22 @@ fn an_archive_warning_does_not_show_a_key_that_cannot_be_read() {
         format!("Archived tem-83, but could not move Linear issue TEM-83 {failed}")
     );
 }
+
+#[test]
+fn an_archive_warning_does_not_show_the_key_in_the_link() {
+    const KEY: &str = "lin_api_Example_1234567890_abcdefghijklmnopqrstu";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    fake.add_issue(issue_json("TEM-83", "Fix it", "", "me/tem-83"));
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+
+    // In the address, whose workspace is read in small letters.
+    let url = format!("https://linear.app/{KEY}/issue/TEM-83/fix-it");
+    assert_eq!(
+        archive_warning(&auth, "TEM-83", &url, "tem-83"),
+        "Archived tem-83, but could not move Linear issue TEM-83 to \"Done\": Linear: This \
+         worktree belongs to Linear workspace \"[REDACTED]\", but Tempest is connected to \
+         \"acme\", where TEM-83 is a different issue."
+    );
+}

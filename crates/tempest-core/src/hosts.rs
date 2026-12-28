@@ -1461,14 +1461,26 @@ impl HostFolders {
         local_repo: &str,
         origin: Option<&str>,
     ) -> Option<&HostRepo> {
-        let linked = self
-            .repos
-            .iter()
-            .find(|repo| repo.machine == machine && repo.local_repo.as_deref() == Some(local_repo));
-        linked.or_else(|| {
-            let origin = Some(RemoteId::of(origin?)?);
-            self.repos.iter().find(|repo| repo.machine == machine && repo.origin == origin)
-        })
+        self.repos_for(machine, local_repo, origin).first().copied()
+    }
+
+    /// Every repository kept on `machine` for the one at `local_repo` here,
+    /// in the order [`Self::repo_for`] prefers them: those linked to it, then
+    /// the others whose remote is `origin`. A host can keep more than one
+    /// clone of a repository.
+    pub fn repos_for(
+        &self,
+        machine: &str,
+        local_repo: &str,
+        origin: Option<&str>,
+    ) -> Vec<&HostRepo> {
+        let is_linked = |repo: &HostRepo| repo.local_repo.as_deref() == Some(local_repo);
+        let origin = origin.and_then(RemoteId::of);
+        let on_machine = || self.repos.iter().filter(|repo| repo.machine == machine);
+        let linked = on_machine().filter(|repo| is_linked(repo));
+        let by_origin = on_machine()
+            .filter(|repo| !is_linked(repo) && origin.is_some() && repo.origin == origin);
+        linked.chain(by_origin).collect()
     }
 
     /// Whether coding agents running in worktrees on `machine` may start TCP
@@ -4195,6 +4207,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(HostFolders::load(&paths).folders[0].repo, None);
+    }
+
+    #[test]
+    fn every_clone_of_a_repository_on_a_host_is_offered_the_linked_first() {
+        let mut kept = HostFolders::default();
+        let clone = |machine: &str, path: &str, local_repo: Option<&str>, origin: &str| HostRepo {
+            machine: machine.into(),
+            path: path.into(),
+            name: "app".into(),
+            local_repo: local_repo.map(str::to_owned),
+            origin: RemoteId::of(origin),
+            managed: false,
+        };
+        let (app, other) = ("git@example.com:team/app.git", "git@example.com:team/other.git");
+        kept.add_repo(clone("box", "/srv/first", None, app));
+        kept.add_repo(clone("box", "/srv/other", None, other));
+        kept.add_repo(clone("box", "/srv/second", Some("/Users/me/code/app"), other));
+        kept.add_repo(clone("box", "/srv/third", None, app));
+        kept.add_repo(clone("vps", "/srv/app", Some("/Users/me/code/app"), app));
+        let paths = |local_repo: &str, origin: Option<&str>| {
+            kept.repos_for("box", local_repo, origin)
+                .into_iter()
+                .map(|repo| repo.path.as_str())
+                .collect::<Vec<_>>()
+        };
+        let here = "/Users/me/code/app";
+        assert_eq!(paths(here, Some(app)), ["/srv/second", "/srv/first", "/srv/third"]);
+        assert_eq!(paths(here, None), ["/srv/second"]);
+        assert_eq!(paths("/elsewhere", Some(app)), ["/srv/first", "/srv/third"]);
+        assert_eq!(paths("/elsewhere", Some("https://example.com/team/app")).len(), 2);
+        assert!(paths("/elsewhere", None).is_empty());
+        // The one preferred is the first of them.
+        assert_eq!(kept.repo_for("box", here, Some(app)).unwrap().path, "/srv/second");
+        assert_eq!(kept.repo_for("box", "/elsewhere", Some(app)).unwrap().path, "/srv/first");
     }
 
     #[test]

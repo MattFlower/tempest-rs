@@ -6,8 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use tempest_core::browser::snapshot::strip_terminal_escapes;
 use tempest_core::config::{IssueTracker, LinearRepoConfig, PerTracker, RepoSettings};
-use tempest_core::issue::{IssueProvider, IssueSource, parse_any_issue_target};
+use tempest_core::issue::{
+    IssueProvider, IssueSource, SavedImages, issue_agent_prompt, parse_any_issue_target,
+};
 use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
 use tempest_linear::fake::{FakeLinear, comment_json, issue_json, ptrack_issue_json};
 use tempest_linear::provider::{default_tracker, tracker_of};
@@ -504,4 +507,37 @@ fn images_in_a_linear_issue_are_downloaded_with_each_kind_of_sign_in() {
         Some("The agent did not get 1 image of Linear issue TEM-9: Linear: HTTP 401")
     );
     assert_eq!(fake.requests().last().unwrap().authorization, None);
+}
+
+#[test]
+fn a_key_the_server_sends_back_broken_up_is_not_shown() {
+    let fake = FakeLinear::start_ptrack();
+    fake.accept_ptrack_key("ptk_demo1234", FULL);
+    let client = unconnected();
+    client.connect_ptrack(&fake.address(), "ptk_demo1234").unwrap();
+    let update_error = |message: &str| {
+        fake.set_update_error(Some(message));
+        client.update_issue_state("id-TEM-1", "s-1").unwrap_err().to_string()
+    };
+
+    let broken_up =
+        ["ptk_\x1b[0mdemo1234", "ptk_\x1b(Bdemo1234", "ptk_\rdemo1234", "ptk_\n  demo1234"];
+    for (number, key) in (1..).zip(broken_up) {
+        // As `tempest worktree create --from-issue` prints it.
+        let error = strip_terminal_escapes(&update_error(&format!("{key} may not do that")));
+        assert_eq!(error, "ptrack: [REDACTED] may not do that", "{key:?}");
+
+        // As an agent is given it.
+        let identifier = format!("TEM-{number}");
+        fake.add_issue(ptrack_issue_json(&identifier, &format!("Sent {key}"), key, ""));
+        let issue = client.issue(&identifier).unwrap().unwrap();
+        let detail = tempest_linear::provider::detail(IssueTracker::Ptrack, &issue);
+        let prompt = issue_agent_prompt(&detail, &SavedImages::default());
+        assert!(prompt.contains("Sent [REDACTED]"), "{prompt}");
+        assert!(!prompt.contains("demo1234"), "{prompt}");
+    }
+
+    // The rest of a message stays, as it is read for what went wrong.
+    let error = update_error("Issue not found for ptk_\x1b[0mdemo1234");
+    assert_eq!(error, "ptrack: Issue not found for [REDACTED]");
 }

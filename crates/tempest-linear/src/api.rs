@@ -29,6 +29,7 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
+use crate::redact::redact;
 use crate::{Error, Result};
 use crate::{http, ptrack};
 
@@ -657,7 +658,7 @@ impl Answer {
         if secret.len() < 8 {
             return self;
         }
-        let clean = |text: &str| text.replace(secret, "[REDACTED]");
+        let clean = |text: &str| redact(text, [secret]);
         match self {
             Answer::Data(mut data) => {
                 claude::redact_json_strings(&mut data, &clean);

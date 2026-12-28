@@ -1590,3 +1590,36 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":""
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_secret_claude_prints_broken_up_is_not_shown() {
+    let said = |stderr: &str| {
+        let stderr = stderr.to_owned();
+        let runner = ScriptedClaudeRunner::new(move |_| {
+            Ok(ClaudeOutput {
+                stdout: String::new(),
+                stderr: stderr.clone(),
+                exit_code: Some(1),
+                timed_out: false,
+            })
+        })
+        .with_env([("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-ant-oat-example".into())].into())
+        .with_secrets(vec!["-----BEGIN KEY-----\nabcd\nefgh\n-----END KEY-----".into()]);
+        let (_auth, client) = claude_client(None, None, Arc::new(runner));
+        let error = client.viewer().unwrap_err().to_string();
+        error.strip_prefix("Linear: Claude Code exited with code 1: ").unwrap().to_owned()
+    };
+
+    // A color code in a token from the environment.
+    assert_eq!(said("401 for sk-ant-\x1b[0moat-example"), "401 for [REDACTED]");
+    // A header on two lines, with a token Tempest does not know.
+    assert_eq!(
+        said("Authorization: Bearer\n  other-token-123\nrejected"),
+        "Authorization: Bearer\n  [REDACTED]\nrejected"
+    );
+    // A Keychain secret of several lines, with other line endings.
+    assert_eq!(
+        said("bad key: -----BEGIN KEY-----\r\nabcd\r\nefgh\r\n-----END KEY-----\r\nnot found"),
+        "bad key: [REDACTED]\r\nnot found"
+    );
+}

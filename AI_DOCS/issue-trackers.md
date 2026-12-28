@@ -208,7 +208,21 @@ A server can repeat the key it was asked with, in an error or in an issue.
 (`Answer::without_secret`), before anything reads it, so a message may quote any
 field of an issue. Send a new kind of request through `ask` (or `query`) and
 that holds for it too. What Claude's connector returns is cleaned the same way
-in `call_claude`.
+in `call_claude`, and what the token endpoint says about a sign-in it refused in
+`oauth::read_tokens`, which is told what was sent.
+
+A secret can come back broken up: with a color code in it, over two lines, or
+with other line endings. `redact.rs` looks for it with any of that in the middle.
+
+- **Never clean the text first.** Escape sequences are stripped in more than one
+  way (`strip_terminal_escapes`, `sanitize_terminal_text`), and each can join a
+  secret that was split, or take a piece of one so that the rest is not found.
+  Something new that strips text can join one too: add it to the test in
+  `redact.rs` that goes through them.
+- **Leave the rest of the message alone.** It is read for what went wrong: an
+  issue is missing if the error says `not found`. So a secret under eight
+  characters is not looked for over two lines, and what comes on the line after
+  `Bearer` is only taken out if it looks like a token.
 
 ## Images
 

@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod arch;
+pub mod archive_request;
 pub mod attention;
 pub mod bookmarks;
 pub mod browser;

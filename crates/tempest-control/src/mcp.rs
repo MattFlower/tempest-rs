@@ -188,6 +188,16 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             &["title"],
         ),
         tool(
+            "archive_worktree",
+            "Archive the worktree you are working in, as Archive in Tempest's sidebar does: its archive script runs, its directory is deleted and every tab in it ends, this conversation included. Its branch is kept, and a ticket linked to it may be moved to Done. Call it only when the user has asked for this worktree to be archived, and as the very last thing you do: say what you have to say first. Nothing is archived while other tabs in the worktree are busy (an agent working or waiting for an answer, a command or script running, an editor with unsaved changes) or it has uncommitted changes: the answer has archiving=false, lists them, and names the argument that confirms each. The repository's own folder cannot be archived.",
+            false,
+            json!({
+                "confirm_busy": flag("Archive even though other tabs in the worktree are busy, ending what they are doing. Only after a call without it listed the busy tabs, and the user agrees to end them."),
+                "discard_changes": flag("Archive even though the worktree has uncommitted changes, which are deleted. Only after a call without it said so, and the user agrees to lose them."),
+            }),
+            &[],
+        ),
+        tool(
             "launch_agent",
             "Launch a coding agent (claude, codex, pi, antigravity, or vibe) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent.",
             false,
@@ -928,6 +938,11 @@ fn call_tool(
             let set = control.set_worktree_title(worktree.as_deref(), Some(&title))?;
             done(serde_json::to_value(set).unwrap_or_default())
         }
+        "archive_worktree" => {
+            let (busy, changes) = (args.flag("confirm_busy")?, args.flag("discard_changes")?);
+            let asked = connect()?.archive_worktree(busy, changes)?;
+            done(serde_json::to_value(asked).unwrap_or_default())
+        }
         "launch_agent" => {
             let params = LaunchAgentParams {
                 agent: args.agent("agent")?,
@@ -1277,7 +1292,7 @@ impl Server<'_> {
                     self.config.as_ref().and_then(|config| config.agent_control) != Some(false);
                 let instructions = match &self.host_machine {
                     Some(machine) => format!(
-                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, pages shown with show_* open in a pane on the Mac, and browser_* tools drive browser panes on the Mac (loopback URLs like http://localhost:<port> automatically forward from this host's 127.0.0.1 for unprivileged ports 1024-65535; use browser_forward / browser_forwards / browser_unforward to manage forwards). list_repos, list_worktrees, create_worktree, and set_worktree_title are not available on SSH hosts."
+                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, pages shown with show_* open in a pane on the Mac, and browser_* tools drive browser panes on the Mac (loopback URLs like http://localhost:<port> automatically forward from this host's 127.0.0.1 for unprivileged ports 1024-65535; use browser_forward / browser_forwards / browser_unforward to manage forwards). list_repos, list_worktrees, create_worktree, set_worktree_title, and archive_worktree are not available on SSH hosts."
                     ),
                     // Only where the tool is: with agent control switched
                     // off there is nothing to call.
@@ -1473,6 +1488,7 @@ mod tests {
                 "list_worktrees",
                 "create_worktree",
                 "set_worktree_title",
+                "archive_worktree",
                 "launch_agent",
                 "list_agents",
                 "send_agent_message",
@@ -1507,7 +1523,7 @@ mod tests {
             assert!(tool["description"].as_str().unwrap().len() > 20);
         }
         assert_eq!(listed[3]["annotations"]["readOnlyHint"], true);
-        assert_eq!(listed[7]["inputSchema"]["required"], json!(["agent"]));
+        assert_eq!(listed[8]["inputSchema"]["required"], json!(["agent"]));
         // Agents are told to give their worktree a title, where they can.
         let instructions = answers[0]["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("call set_worktree_title once"), "{instructions}");
@@ -1537,7 +1553,7 @@ mod tests {
         );
         let no_browser = McpToolConfig { browser_control: Some(false), ..Default::default() };
         assert!(!names(&tools(Some(&no_browser))).iter().any(|n| n.starts_with("browser_")));
-        assert_eq!(tools(Some(&no_browser)).len(), 18);
+        assert_eq!(tools(Some(&no_browser)).len(), 19);
 
         let no_eval = McpToolConfig { browser_eval: Some(false), ..Default::default() };
         assert!(names(&tools(Some(&no_eval))).contains(&"browser_click"));

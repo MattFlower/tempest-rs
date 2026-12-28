@@ -3,7 +3,7 @@
 //! diff / PR, keeping one contestant safely, and marking run worktrees lightly
 //! in the sidebar.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
@@ -223,30 +223,40 @@ impl AppCore {
         })
     }
 
-    /// True if any built-in editor buffer belonging to `worktree_path` (in its
-    /// primary tree, any detached window, or any open editor under that root)
-    /// has unsaved edits in memory.
-    pub(super) fn has_unsaved_editors_in_worktree(&self, worktree_path: &str, cx: &App) -> bool {
-        for (_, tree) in self.all_trees().into_iter().filter(|(wt, _)| *wt == worktree_path) {
-            for pane in tree.all_panes() {
-                for tab in &pane.tabs {
-                    if self.editors.get(&tab.id).is_some_and(|ed| ed.read(cx).is_dirty()) {
-                        return true;
-                    }
-                }
-            }
-        }
+    /// The files with unsaved edits in memory in built-in editors belonging to
+    /// `worktree_path` (in its primary tree, any detached window, or any open
+    /// editor under that root).
+    pub(super) fn unsaved_editors_in_worktree(&self, worktree_path: &str, cx: &App) -> Vec<String> {
+        let in_tabs: HashSet<&str> = self
+            .all_trees()
+            .into_iter()
+            .filter(|(wt, _)| *wt == worktree_path)
+            .flat_map(|(_, tree)| tree.all_panes())
+            .flat_map(|pane| pane.tabs.iter().map(|tab| tab.id.as_str()))
+            .collect();
         let wt_root = Path::new(worktree_path);
         let canon_wt = self.worktree_canon_cache.get(worktree_path);
-        self.editors.values().any(|ed| {
-            let editor = ed.read(cx);
-            editor.is_dirty()
-                && (editor.path().starts_with(wt_root)
+        let mut unsaved: Vec<String> = self
+            .editors
+            .iter()
+            .filter_map(|(tab_id, ed)| {
+                let editor = ed.read(cx);
+                let belongs = in_tabs.contains(tab_id.as_str())
+                    || editor.path().starts_with(wt_root)
                     || canon_wt.is_some_and(|cw| {
                         editor.path().starts_with(cw)
                             || editor.canonical_path().is_some_and(|cf| cf.starts_with(cw))
-                    }))
-        })
+                    });
+                (editor.is_dirty() && belongs).then(|| editor.file_name())
+            })
+            .collect();
+        unsaved.sort();
+        unsaved
+    }
+
+    /// True if any editor of [`Self::unsaved_editors_in_worktree`] is open.
+    pub(super) fn has_unsaved_editors_in_worktree(&self, worktree_path: &str, cx: &App) -> bool {
+        !self.unsaved_editors_in_worktree(worktree_path, cx).is_empty()
     }
 
     /// Build the live status snapshot for every contestant across all stored runs.

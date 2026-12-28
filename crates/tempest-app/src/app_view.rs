@@ -11,6 +11,7 @@
 mod agent_forwards;
 mod agents;
 mod architecture;
+mod archive_request;
 mod browser;
 mod change_review;
 mod chrome;

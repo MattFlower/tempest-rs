@@ -515,6 +515,7 @@ impl AppCore {
                     self.on_pending_move_handover_exited(&h.worktree, &id, exit_code, cx);
                 }
                 self.titles_read.remove(&id);
+                self.archives_asked.remove(&id);
             }
             "status" => {
                 let mut finished_turn = false;
@@ -618,6 +619,10 @@ impl AppCore {
                     .then(|| event.data["labels"][labels::TITLED].as_str())
                     .flatten()
                     .map(str::to_owned);
+                let archive = (!remote)
+                    .then(|| event.data["labels"][labels::ARCHIVE].as_str())
+                    .flatten()
+                    .map(str::to_owned);
                 if let Some(value) = omlx_label {
                     if value == "1" {
                         self.hosted_omlx.insert(id.clone());
@@ -642,6 +647,9 @@ impl AppCore {
                     && self.titles_read.insert(id.clone(), titled.clone()) != Some(titled)
                 {
                     self.refresh_worktrees(cx);
+                }
+                if let Some(archive) = archive {
+                    self.archive_asked(&id, &archive, cx);
                 }
                 if let Some(page) = local_page {
                     self.pages_to_show.push(page);

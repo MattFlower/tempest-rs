@@ -10,7 +10,9 @@ use std::time::Duration;
 use serde_json::json;
 use tempest_core::config::{AppConfig, LinearRepoConfig, PathResolver, Paths};
 use tempest_core::issue::{IssueProvider, IssueSource};
-use tempest_linear::claude::{ClaudeOutput, ProcessClaudeRunner, ScriptedClaudeRunner};
+use tempest_linear::claude::{
+    ClaudeInvocation, ClaudeOutput, ClaudeRunner, ProcessClaudeRunner, ScriptedClaudeRunner,
+};
 use tempest_linear::credentials::{MemoryStore, Saved};
 use tempest_linear::{
     Account, Auth, CLAIM_ATTACHMENT_URL, ClaimOutcome, Connection, Credentials, DoneTransition,
@@ -745,6 +747,158 @@ fn a_claude_claim_can_be_stopped_until_something_was_changed() {
     assert!(matches!(claim(), ClaimOutcome::Claimed { claim_attachment_id: Some(_), .. }));
     assert!(stopped.load(Ordering::SeqCst));
     assert_eq!(moved.load(Ordering::SeqCst), 1);
+}
+
+/// When pickup is switched off, counted in requests to Claude: the issue is
+/// looked up in the first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopDuring {
+    /// Tempest gets ready to start Claude for this request.
+    Preparing(usize),
+    /// Claude, here too old for one of the flags, refuses it for this request
+    /// and is to be started without it.
+    FlagRefused(usize),
+}
+
+/// A `claude` during one of whose requests pickup is switched off.
+#[derive(Debug)]
+struct StoppingClaude {
+    scripted: ScriptedClaudeRunner,
+    stop: StopDuring,
+    requests: AtomicUsize,
+    stopped: AtomicBool,
+}
+
+impl StoppingClaude {
+    fn stop_if(&self, now: StopDuring) {
+        if self.stop == now {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// How many of the requests Claude carried out have `text` in the prompt.
+    fn carried_out(&self, text: &str) -> usize {
+        self.scripted.invocations().iter().filter(|inv| inv.stdin.contains(text)).count()
+    }
+}
+
+impl ClaudeRunner for StoppingClaude {
+    fn resolve_binary(&self) -> tempest_linear::Result<String> {
+        let request = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stop_if(StopDuring::Preparing(request));
+        self.scripted.resolve_binary()
+    }
+
+    fn build_env(&self) -> BTreeMap<String, String> {
+        self.scripted.build_env()
+    }
+
+    fn working_dir(&self) -> Option<std::path::PathBuf> {
+        self.scripted.working_dir()
+    }
+
+    fn run(
+        &self,
+        invocation: &ClaudeInvocation,
+        timeout: Duration,
+    ) -> tempest_linear::Result<ClaudeOutput> {
+        let too_old = matches!(self.stop, StopDuring::FlagRefused(_));
+        if too_old && invocation.command.iter().any(|arg| arg == "--json-schema") {
+            self.stop_if(StopDuring::FlagRefused(self.requests.load(Ordering::SeqCst)));
+            return Ok(ClaudeOutput {
+                stderr: "error: unknown option '--json-schema'".into(),
+                exit_code: Some(1),
+                ..Default::default()
+            });
+        }
+        self.scripted.run(invocation, timeout)
+    }
+}
+
+/// Getting ready to start Claude can take a while, and so can starting it
+/// again without a flag it refused. Pickup switched off meanwhile still counts.
+#[test]
+fn a_claude_claim_stopped_before_claude_has_the_first_change_changes_nothing() {
+    const ATTACH: &str = "Create or replace a Linear attachment";
+    const MOVE: &str = "Update the Linear issue identified by `issueId`";
+    let claim = |attachments: bool, stop: StopDuring| {
+        let scripted = ScriptedClaudeRunner::new(move |inv| {
+            let prompt = &inv.stdin;
+            let reply = if prompt.contains("Read-only lookup: fetch the Linear issue") {
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "issue": wire_issue_core("TEM-43", "Task", "Todo", "unstarted"),
+                    "teamStates": team_states_json(),
+                    "attachments": []
+                })
+            } else if prompt.contains(ATTACH) {
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": attachments,
+                    "attachmentId": attachments.then_some("att-1")
+                })
+            } else if prompt.contains("Read-only lookup: list the attachments") {
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "found": true,
+                    "attachments": []
+                })
+            } else if prompt.contains(MOVE) {
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "issue": wire_issue_core("TEM-43", "Task", "In Progress", "started")
+                })
+            } else if prompt.contains("Fetch the comments on the Linear issue") {
+                json!({ "ok": true, "error": null, "comments": [], "truncated": false })
+            } else {
+                panic!("unexpected prompt: {prompt}");
+            };
+            Ok(ScriptedClaudeRunner::structured_ok(reply))
+        });
+        let runner = Arc::new(StoppingClaude {
+            scripted,
+            stop,
+            requests: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+        });
+        let store = MemoryStore::with(Saved {
+            credentials: Credentials::Claude { mcp_server: None },
+            account: Some(matt_account()),
+        });
+        let auth = Auth::new(Arc::new(store), Endpoints::at("http://127.0.0.1:9"));
+        let outcome = LinearClient::with_claude_runner(auth, runner.clone())
+            .claim_issue_for_worktree_unless(
+                "TEM-43",
+                "Todo",
+                Some("In Progress"),
+                "inst-1",
+                "claim-1",
+                Duration::ZERO,
+                || runner.stopped.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert!(runner.stopped.load(Ordering::SeqCst), "{stop:?} came");
+        (outcome, runner.carried_out(ATTACH), runner.carried_out(MOVE))
+    };
+
+    // The attachment is the first change.
+    for stop in [StopDuring::Preparing(2), StopDuring::FlagRefused(2)] {
+        assert_eq!(claim(true, stop), (ClaimOutcome::Stopped, 0, 0), "{stop:?}");
+    }
+    for stop in [StopDuring::Preparing(3), StopDuring::FlagRefused(3)] {
+        // Claude answered that it cannot add one, so the new status is.
+        assert_eq!(claim(false, stop), (ClaimOutcome::Stopped, 1, 0), "{stop:?}");
+        // With its attachment the issue is claimed, and that is carried through.
+        let (outcome, attached, moved) = claim(true, stop);
+        assert!(matches!(outcome, ClaimOutcome::Claimed { .. }), "{stop:?}: {outcome:?}");
+        assert_eq!((attached, moved), (1, 1), "{stop:?}");
+    }
 }
 
 #[test]

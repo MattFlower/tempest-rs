@@ -40,8 +40,11 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   (`ClaimOutcome::Stopped`): right before each request that could be the first
   to change the ticket is sent, so after its lookups, after a sign-in had to be
   renewed, and after Claude's connector turned out unable to add the claim's
-  attachment. It also checks at once what may be picked up again. A ticket already claimed still gets its
-  worktree and agent, with the switch off also after a restart
+  attachment. Through Claude, that is right before `claude` is started, and
+  again before it is started without a flag it refused; what Claude has been
+  asked cannot be taken back. It also checks at once what may be picked up
+  again. A ticket already claimed still gets its worktree and agent, with the
+  switch off also after a restart
   (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working
   on, from either tracker: after a move from one to the other it is most

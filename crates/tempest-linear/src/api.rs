@@ -1370,17 +1370,14 @@ impl LinearClient {
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<Issue>> {
         if let Some(mcp_server) = self.claude_mode()? {
-            if stopped() {
-                return Ok(None);
-            }
-            return claude::update_issue_state(
+            return claude::update_issue_state_unless(
                 &*self.claude,
                 mcp_server.as_deref(),
                 issue_id,
                 state_id,
                 expected_state_name,
-            )
-            .map(Some);
+                stopped,
+            );
         }
         let Some(data) = self.query_unless::<IssueUpdateData>(
             &update_issue_state_mutation(),
@@ -1416,17 +1413,16 @@ impl LinearClient {
             if self.is_claude_claim_attachments_unsupported(&snapshot) {
                 return Ok(ClaimAttachmentWrite::Unsupported);
             }
-            if stopped() {
-                return Ok(ClaimAttachmentWrite::Stopped);
-            }
             return match claude::upsert_claim_attachment(
                 &*self.claude,
                 snapshot.mcp_server.as_deref(),
                 issue_id,
                 instance_id,
                 claim_id,
+                stopped,
             )? {
                 ClaimAttachmentUpsert::Created(id) => Ok(ClaimAttachmentWrite::Written(id)),
+                ClaimAttachmentUpsert::Stopped => Ok(ClaimAttachmentWrite::Stopped),
                 ClaimAttachmentUpsert::Unsupported => {
                     if !self.mark_claude_claim_attachments_unsupported(snapshot) {
                         return Err(self.api_error(

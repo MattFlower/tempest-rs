@@ -719,6 +719,21 @@ fn call_claude<T: DeserializeOwned>(
     params: &Value,
     schema: &Value,
 ) -> Result<(T, Vec<String>)> {
+    let answer = call_claude_unless(runner, mcp_server, task, params, schema, &|| false)?;
+    Ok(answer.expect("nothing stops this request"))
+}
+
+/// [`call_claude`], or `None` if `stopped` says so before Claude has done
+/// anything. Getting ready can take a while, and so can finding out that Claude
+/// has to be started again without a flag, so it is asked right before each start.
+fn call_claude_unless<T: DeserializeOwned>(
+    runner: &dyn ClaudeRunner,
+    mcp_server: Option<&str>,
+    task: &str,
+    params: &Value,
+    schema: &Value,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<(T, Vec<String>)>> {
     let validated_server = validate_stored_mcp_server(mcp_server)?;
     let binary = runner.resolve_binary()?;
     let env = runner.build_env();
@@ -735,6 +750,9 @@ fn call_claude<T: DeserializeOwned>(
         cwd.clone(),
         false,
     )?;
+    if stopped() {
+        return Ok(None);
+    }
     let ran = runner.run(&primary, CLAUDE_TIMEOUT)?;
 
     // Only retry in compatibility mode when the CLI failed during argument
@@ -754,6 +772,9 @@ fn call_claude<T: DeserializeOwned>(
             cwd,
             true,
         )?;
+        if stopped() {
+            return Ok(None);
+        }
         runner.run(&fallback, CLAUDE_TIMEOUT)?
     } else {
         ran
@@ -823,7 +844,7 @@ fn call_claude<T: DeserializeOwned>(
             )),
         )
     })?;
-    Ok((parsed, denied))
+    Ok(Some((parsed, denied)))
 }
 
 // --- JSON Schemas ---
@@ -1796,18 +1817,21 @@ If the Linear tools do not expose a state's position, set `position` to null and
     Ok(teams)
 }
 
-pub(crate) fn update_issue_state(
+/// Move an issue, or answer `None` if `stopped` says so right before Claude is
+/// started for it.
+pub(crate) fn update_issue_state_unless(
     runner: &dyn ClaudeRunner,
     mcp_server: Option<&str>,
     issue_id: &str,
     state_id: &str,
     expected_state_name: Option<&str>,
-) -> Result<Issue> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<Issue>> {
     let schema = update_state_schema();
     let task = "\
 Update the Linear issue identified by `issueId` so its workflow state becomes `stateId` (and `expectedStateName` if provided).
 Return the updated issue in `issue`. If the update fails, set `ok` to false and explain why in `error`.";
-    let (reply, _): (UpdateStateReply, _) = call_claude(
+    let Some((reply, _)) = call_claude_unless::<UpdateStateReply>(
         runner,
         mcp_server,
         task,
@@ -1817,7 +1841,11 @@ Return the updated issue in `issue`. If the update fails, set `ok` to false and 
             "expectedStateName": expected_state_name,
         }),
         &schema,
-    )?;
+        stopped,
+    )?
+    else {
+        return Ok(None);
+    };
     let updated = reply
         .issue
         .ok_or_else(|| {
@@ -1843,7 +1871,7 @@ Return the updated issue in `issue`. If the update fails, set `ok` to false and 
             ),
         ));
     }
-    Ok(updated)
+    Ok(Some(updated))
 }
 
 /// Result of reading Tempest's claim attachment through a Linear connector.
@@ -1897,14 +1925,19 @@ pub(crate) enum ClaimAttachmentUpsert {
     /// Contradictory reply: connector reported `supported: false` yet still
     /// returned an attachment ID that callers must clean up rather than ignore.
     UnsupportedWithId(String),
+    /// The caller no longer wanted it, and Claude was not started for it.
+    Stopped,
 }
 
+/// Create or replace Tempest's claim attachment, unless `stopped` says so right
+/// before Claude is started for it.
 pub(crate) fn upsert_claim_attachment(
     runner: &dyn ClaudeRunner,
     mcp_server: Option<&str>,
     issue_id: &str,
     instance_id: &str,
     claim_id: &str,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<ClaimAttachmentUpsert> {
     let short_instance: String = instance_id.chars().take(8).collect();
     let schema = upsert_attachment_schema();
@@ -1912,7 +1945,7 @@ pub(crate) fn upsert_claim_attachment(
 Create or replace a Linear attachment on `issueId` with the given `url`, `title`, `subtitle`, and `metadata`, returning its ID in `attachmentId` and setting `supported` to true.
 If your Linear connector does not expose a tool that creates or updates an issue attachment with a custom `url` and `metadata` (for example, if it only supports file uploads, only supports plain links without `metadata`, or has no attachment-creation tool), do NOT treat that as an error: do NOT call an unrelated tool, and return `ok`: true, `supported`: false, `attachmentId`: null, `error`: null.
 Only set `ok` to false if a Linear tool call actually fails (for example authentication, permission, or network errors).";
-    let (reply, _): (UpsertAttachmentReply, _) = call_claude(
+    let Some((reply, _)) = call_claude_unless::<UpsertAttachmentReply>(
         runner,
         mcp_server,
         task,
@@ -1927,7 +1960,11 @@ Only set `ok` to false if a Linear tool call actually fails (for example authent
             }
         }),
         &schema,
-    )?;
+        stopped,
+    )?
+    else {
+        return Ok(ClaimAttachmentUpsert::Stopped);
+    };
     let attachment_id = reply.attachment_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     if !reply.supported {
         return Ok(match attachment_id {

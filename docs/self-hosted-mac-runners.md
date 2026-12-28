@@ -40,10 +40,12 @@ macOS equivalent of build containers:
   copy-on-write (~1 second, minimal extra disk), runs exactly one job
   (`--ephemeral`), and deletes the VM immediately afterward. CI jobs never
   touch your host keychain, home directory, or personal files.
-- **Persistent SSD build cache**: only a dedicated host cache folder
-  (`~/.cache/tempest-ci-runner` containing `sccache/` and `cargo/` crate
-  downloads) is mounted into the VM — so builds stay warm across ephemeral VMs
-  without downloading/uploading gigabyte tarballs over GitHub's network cache.
+- **Persistent SSD build cache**: each runner slot has a disk image on the host
+  (`~/.cache/tempest-ci-runner/slot-1.img`, `slot-2.img`, …) holding `sccache/`
+  and `cargo/` crate downloads, and it is the only thing of the host's attached
+  to the VM — so builds stay warm across ephemeral VMs without
+  downloading/uploading gigabyte tarballs over GitHub's network cache. See
+  [The cache disks](#the-cache-disks).
 - **Apple EULA**: Apple allows up to **2 concurrent macOS VMs** per physical
   Apple Silicon Mac.
 
@@ -132,6 +134,31 @@ first, and each job refuses to register if `git` is older than 2.54
   ```sh
   scripts/tart-runner.sh cleanup
   ```
+
+### The cache disks
+
+The script creates a slot's disk image the first time the slot runs, so the
+first jobs on a new slot build without a cache. An image can grow to 40 GB
+(`TEMPEST_TART_CACHE_DISK_GB`, read only when it is created) and takes only the
+space it has used. `TEMPEST_TART_CACHE_DIR` puts the images in another folder;
+an external APFS drive is fine. To start over, delete the slot's `.img` while
+its runner is stopped.
+
+**Do not go back to sharing a folder (`tart run --dir`).** The caches used to be
+in one, and the parallel reads and writes of a build in it crashed the guest's
+kernel (macOS 26.6.2, in `com.apple.driver.AppleVirtIO`) in about one job in
+eleven (TEM-121). The signs of it:
+
+- GitHub fails the job about 10 minutes after it started with "The self-hosted
+  runner lost communication with the server", and has no log for it.
+- The VM has restarted: `sysctl kern.boottime` in it is later than the start of
+  the job, and `/Library/Logs/DiagnosticReports/.contents.panic` says why.
+
+The runner script notices a restarted VM within seconds, says it lost contact
+with it, and moves on to a fresh one. The job it was running has to be run again.
+
+Before the disks, the folder held `sccache/` and `cargo-slot-*/`. Nothing reads
+those now; delete them to get the space back.
 
 ### Updating the base image
 

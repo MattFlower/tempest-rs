@@ -119,6 +119,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   path the host cannot tell about (`unsure`) is not closed either; it stays in
   `host_worktrees_in_doubt` until the answer is used, or it would be asked about
   again at once, without end.
+- **Git lists worktrees that are another repository's by now.** One whose folder
+  was deleted by hand is `prunable` only while nothing has a `.git` at its path,
+  and never when it is locked. With a worktree of `/c` there, `/b` lists it too,
+  with the old branch, and whichever was asked last would have it. So
+  `list_worktrees` asks whose working copy is at each path
+  (`leave_out_others`) and leaves out those of other repositories and clones. A
+  locked one whose folder is just gone stays listed, as its disk may only not be
+  connected. If the host does not answer that, the listing fails.
 - **Where nothing can be closed.** Code that cannot close what is open in a
   worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
   forgets nothing. So does the New Worktree dialog when `start_worktree` has a

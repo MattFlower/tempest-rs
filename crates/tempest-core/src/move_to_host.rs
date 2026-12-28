@@ -5627,7 +5627,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            spoof_err.contains("different Git repository"),
+            spoof_err.contains("no longer a registered checkout"),
             "separate clone at former worktree path must be refused, got: {spoof_err}"
         );
 

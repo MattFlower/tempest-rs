@@ -118,6 +118,9 @@ pub(super) struct TicketHosts {
     systems: RefCell<HashMap<String, (Identity, HostOs)>>,
     /// The worktrees of the repository on hosts, with those this poll made.
     own: RefCell<Vec<String>>,
+    /// The worktrees that a launch on record is for, and whether each is the
+    /// repository's ([`Self::count_launches`]).
+    launched: RefCell<HashMap<String, bool>>,
     /// Hosts where no worktree of the repository could be made in this poll.
     unfit: RefCell<HashSet<String>>,
 }
@@ -229,6 +232,7 @@ impl TicketHosts {
             has_agent: RefCell::default(),
             systems: RefCell::new(systems),
             own: RefCell::new(own),
+            launched: RefCell::default(),
             unfit: RefCell::default(),
         }
     }
@@ -247,14 +251,34 @@ impl TicketHosts {
         machines.into_iter().find(|machine| machine.name == name).map(|m| (m.target, m.id))
     }
 
-    /// The repository's worktrees on hosts, as `ssh://` paths.
+    /// Count worktrees with a launch on record as kept, each given with whether
+    /// it is the repository's. An earlier run can have ended before it listed
+    /// them, and agents may be at work there.
+    pub fn count_launches(&self, launches: impl IntoIterator<Item = (String, bool)>) {
+        self.launched.borrow_mut().extend(launches);
+    }
+
+    /// Stop counting a worktree for its launch, which is given up.
+    pub fn forget_launch(&self, path: &str) {
+        self.launched.borrow_mut().remove(path);
+    }
+
+    /// The repository's worktrees on hosts, as `ssh://` paths, each once.
     pub fn own_worktrees(&self) -> Vec<String> {
-        self.own.borrow().clone()
+        let mut own = self.own.borrow().clone();
+        for (path, is_own) in self.launched.borrow().iter() {
+            if *is_own && !own.contains(path) {
+                own.push(path.clone());
+            }
+        }
+        own
     }
 
     /// Whether a worktree on a host is one Tempest still keeps.
     pub fn keeps(&self, path: &str) -> bool {
-        self.folders.find(path).is_some() || self.own.borrow().iter().any(|own| own == path)
+        self.folders.find(path).is_some()
+            || self.own.borrow().iter().any(|own| own == path)
+            || self.launched.borrow().contains_key(path)
     }
 
     /// The repository's clone on `machine`, if it has one there; `Err` says why

@@ -125,11 +125,33 @@ only: a worktree someone asks for is made where they asked.
   no second agent. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
   written again.
+- **A worktree on record counts before it is listed**, in the first poll after
+  a restart and for as long as its host is out of reach: against its
+  repository's limit, and its ticket as taken for every repository
+  (`TicketHosts::count_launches`). It stops when the launch is given up, or when
+  nothing would find out that the worktree is gone: its repository was removed,
+  or its agent has yet to start and pickup is off there. A poll
+  reads the records before it looks at which worktrees are listed, as a record
+  goes once its worktree is; the other way round one could be missed.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared
   with Archive). A merged pull request does not delete it, as it does a local one
   with that option on.
+
+## What went wrong in a check
+
+`RepoPickupStatus::last_errors` has the check's own error first, if it has one,
+and then one for each ticket that failed. If two things go wrong with a ticket,
+as when something is left on a host and the tracker does not take the ticket
+back, they are one error (`errors_in_giving_way`). Settings and the title bar's
+tooltip have them all, until the next check.
+
+The notice has the first three and names the other tickets that failed: every one
+is named, since a launch that is given up is not heard of again. It stays until
+it is dismissed or another takes its place, so it is only shown when an error is
+new or something was picked up. A launch that cannot be resumed is tried in every
+check, and would otherwise put a notice about itself alone over one that has more.
 
 ## What differs in ptrack
 

@@ -701,7 +701,7 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, tracker: IssueTracker, cx: &App
         if has_repo_instructions {
             summary.push_str(" · Custom instructions");
         }
-        let error = status.as_ref().and_then(|s| s.last_error.clone());
+        let error = status.as_ref().and_then(|s| s.error_text());
         let waiting = status.as_ref().and_then(|s| s.waiting.clone());
         let repo_for_settings = repo.clone();
         let settings_view = view.clone();

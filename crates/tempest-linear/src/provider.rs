@@ -142,15 +142,16 @@ impl LinearIssueProvider {
                 // A link names its workspace; the same identifier in the
                 // connected workspace would be another issue.
                 let found = tempest_core::issue::url_workspace(tracker, &issue.summary.url);
-                if let Some(wanted) = &reference.workspace
-                    && found.as_ref().is_some_and(|found| found != wanted)
-                {
-                    return Err(format!(
-                        "That link is to an issue in the {wanted} workspace, but Tempest is connected to {}, where {identifier} is another issue.",
-                        found.unwrap_or_default()
-                    ));
+                match (&reference.workspace, found) {
+                    (Some(wanted), Some(found)) if found != *wanted => Err(format!(
+                        "That link is to an issue in the {wanted} workspace, but Tempest is connected to {found}, where {identifier} is another issue."
+                    )),
+                    // Claude can leave out an issue's address.
+                    (Some(wanted), None) => Err(format!(
+                        "That link is to an issue in the {wanted} workspace, but {tracker} did not say which workspace the {identifier} it found is in."
+                    )),
+                    _ => Ok((detail(tracker, &issue), warning)),
                 }
-                Ok((detail(tracker, &issue), warning))
             }
             Ok(None) => Err(format!("No {tracker} issue {identifier} found.")),
             Err(error) => Err(error.to_string()),

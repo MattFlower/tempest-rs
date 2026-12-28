@@ -161,6 +161,15 @@ fn claude_fetches_viewer_issues_comments_teams_and_handles_paging_and_comment_er
                     "found": true,
                     "issue": wire_issue_core("TEM-93", "Wrong Ticket", "Todo", "unstarted")
                 })))
+            } else if prompt.contains("TEM-40") {
+                let mut issue = wire_issue_core("TEM-40", "No Address", "Todo", "unstarted");
+                issue["summary"]["url"] = json!("");
+                Ok(ScriptedClaudeRunner::structured_ok(json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "issue": issue
+                })))
             } else {
                 Ok(ScriptedClaudeRunner::structured_ok(json!({
                     "ok": true,
@@ -314,6 +323,15 @@ fn claude_fetches_viewer_issues_comments_teams_and_handles_paging_and_comment_er
     assert!(
         provider.fetch_issue(Path::new("/"), &wrong_ws).unwrap_err().contains("other workspace")
     );
+
+    // So is an issue that comes without its address, as it could be another
+    // workspace's. Without a link there is no workspace to go by.
+    let link = "https://linear.app/acme/issue/TEM-40/slug";
+    let linked = tempest_core::issue::linear::parse_linear_target(link).unwrap();
+    let error = provider.fetch_issue(Path::new("/"), &linked).unwrap_err();
+    assert!(error.contains("did not say which workspace the TEM-40"), "{error}");
+    let typed = tempest_core::issue::linear::parse_linear_target("TEM-40").unwrap();
+    assert_eq!(provider.fetch_issue(Path::new("/"), &typed).unwrap().title, "No Address");
 
     // Picker search: page 1 is completely filtered out, yet paging continues to page 2 and finds TEM-39!
     let listed = provider.list_open_issues(Path::new("/")).unwrap();

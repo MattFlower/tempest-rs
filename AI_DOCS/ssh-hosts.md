@@ -227,7 +227,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     as well. An address itself is shown with `shown_address`.
   - What a prepare script says is shown to people and given to agents, so
     `run_prepare_script` passes it through `without_secrets` too, after leaving
-    out the last line of what was cut off, which may end inside an address. Of
+    out the last line of what was cut off, which may end inside an address. It
+    has the script write to one stream, as an address can be split over two, and
+    reads `https:\/\/`, as JSON may have it, as an address
+    (`with_plain_addresses`). Of
     the scripts run on this Mac, `script_failure` hides the sign-ins only
     (`without_sign_ins`): `worktree.rs` may not depend on this module.
 - **Removing.** A worktree's × deletes it on the host

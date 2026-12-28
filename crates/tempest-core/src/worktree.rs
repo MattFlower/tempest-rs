@@ -7,16 +7,18 @@
 //! [`WorktreeManager::sidebar_targets`], then call
 //! [`SidebarTarget::info`] on each.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -495,7 +497,7 @@ pub struct RenamedWorktree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptResult {
     pub exit_code: i32,
-    /// stdout followed by stderr, trimmed.
+    /// What it wrote to stdout and stderr, in the order it did, trimmed.
     pub output: String,
 }
 
@@ -549,28 +551,48 @@ pub fn parse_remote_slugs(remote_output: &str) -> Vec<String> {
 
 /// Run a script with the user's login shell and collect what it printed.
 pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
-    let output = Command::new(crate::shell::login_shell())
-        .args(["-l", "-c", script])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output();
-    match output {
-        Ok(output) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-            ScriptResult {
-                exit_code: output.status.code().unwrap_or(-1),
-                output: text.trim().to_owned(),
-            }
-        }
+    let run = || {
+        // One pipe for both: an address can be written partly to each, and its
+        // sign-in is only found in the whole.
+        let (mut said, to_us) = io::pipe()?;
+        let mut child = Command::new(crate::shell::login_shell())
+            .args(["-l", "-c", script])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(to_us.try_clone()?)
+            .stderr(to_us)
+            .spawn()?;
+        let mut output = Vec::new();
+        let read = said.read_to_end(&mut output);
+        let status = child.wait()?;
+        read.map(|_| (status, output))
+    };
+    match run() {
+        Ok((status, output)) => ScriptResult {
+            exit_code: status.code().unwrap_or(-1),
+            output: String::from_utf8_lossy(&output).trim().to_owned(),
+        },
         Err(error) => ScriptResult { exit_code: 1, output: error.to_string() },
     }
 }
 
 /// That a script failed and what it said, to be shown ([`without_sign_ins`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    let said = without_sign_ins(&result.output);
+    let said = without_sign_ins(&with_plain_addresses(&result.output));
     format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
+}
+
+/// `said` with the slashes of its addresses as they are read. JSON may have
+/// `https:\/\/`, in which nothing that looks for an address finds one.
+pub(crate) fn with_plain_addresses(said: &str) -> String {
+    static ESCAPED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
+    let addresses = |line: &str| line.matches("://").count();
+    let plain = |line| match ESCAPED.replace_all(line, "/") {
+        plain if addresses(&plain) > addresses(line) => plain,
+        _ => Cow::Borrowed(line),
+    };
+    said.split_inclusive('\n').map(plain).collect()
 }
 
 struct RepoEntry {
@@ -2213,6 +2235,18 @@ mod tests {
             Some("Prepare script failed (exit 7):\nbroken: https://…@forge.test/app.git")
         );
         assert!(Path::new(&created.worktree.path).exists());
+
+        // One it wrote partly to stderr and partly to stdout, or as JSON has it.
+        let script = r#"printf 'no https://build:' >&2; echo s3cret@forge.test/app.git
+            printf '%s\n' '{"a\/b":1}' '{"url":"https:\/\/build:s3cret@forge.test\/app.git"}' >&2
+            exit 7"#;
+        let failed = script_failure("Archive", &run_script(script, &fixture.root));
+        assert_eq!(
+            failed,
+            "Archive script failed (exit 7):\nno https://…@forge.test/app.git\n\
+             {\"a\\/b\":1}\n{\"url\":\"https://…@forge.test/app.git\"}"
+        );
+        assert_eq!(with_plain_addresses(r"https:\\/\\/a.test\\/b"), "https://a.test/b");
     }
 
     #[test]

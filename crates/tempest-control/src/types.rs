@@ -400,7 +400,8 @@ impl CreateWorktreeResult {
                 "Do not create it again: launch an agent in that worktree instead",
             )
         };
-        let path = &self.worktree.path;
+        // Printed, an escape sequence in it would take the rest with it.
+        let path = self.worktree.path.replace('\x1b', "\\u{1b}");
         let message = format!(
             "The worktree was created at {path}, but {what}. {next}. The agent's error: {error}"
         );

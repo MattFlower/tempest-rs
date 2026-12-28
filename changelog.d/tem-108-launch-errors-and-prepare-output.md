@@ -14,7 +14,9 @@
   `https://user:password@example.com/app.git`, the password was in it, for
   worktrees on this Mac and on SSH hosts. The sign-in is now left out. On SSH
   hosts, so are the address's query and any part of it that looks like a token.
-  The output of a failed archive script no longer shows sign-ins either.
+  The output of a failed archive script no longer shows sign-ins either. What
+  a script printed is also shown in the order it was printed, rather than with
+  everything from standard error last.
 - **The error of `tempest worktree create --agent` goes to standard error.**
   If the worktree was made but its agent could not be started, the worktree is
   printed to standard output and the error to standard error. With `--json`,

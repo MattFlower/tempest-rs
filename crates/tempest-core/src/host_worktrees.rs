@@ -23,7 +23,9 @@ use crate::hosts::{
     join_remote_path, whole_drive,
 };
 use crate::url_utils::percent_decode;
-use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins};
+use crate::worktree::{
+    is_valid_worktree_name, printed_remote_url, repo_slug, with_plain_addresses, without_sign_ins,
+};
 
 /// What a program run on a machine left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1636,6 +1638,9 @@ pub fn run_prepare_script(
     worktree: &str,
 ) -> Result<Option<String>, String> {
     let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
+    // As one, in the order it was written: an address can be written partly to
+    // each, and its sign-in is only found in the whole.
+    let line = format!("exec 2>&1; {line}");
     let out = runner.run(&["/bin/sh", "-c", &line], Some(worktree), NETWORK)?;
     if out.succeeded() {
         return Ok(None);
@@ -1647,7 +1652,8 @@ pub fn run_prepare_script(
         Some(end) => said[..=end].to_owned(),
         None => String::new(),
     };
-    let said = without_secrets(&format!("{}{}", whole(&out.stdout), whole(&out.stderr)));
+    let said = format!("{}{}", whole(&out.stdout), whole(&out.stderr));
+    let said = without_secrets(&with_plain_addresses(&said));
     Ok(Some(match out.code {
         Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
         None => "Prepare script did not finish in time".to_owned(),
@@ -2943,6 +2949,14 @@ mod tests {
             run_prepare_script(&runner, script, &home).unwrap().unwrap(),
             "Prepare script failed (exit 1):\ninstalling\n\
              no access to 'https://…@forge.test/app.git/'"
+        );
+        // One it wrote partly to stderr and partly to stdout, or as JSON has it.
+        let script = r#"printf 'no https://build:' >&2; echo s3cret@forge.test/app.git
+            printf '%s\n' '{"url":"https:\/\/build:s3cret@forge.test\/app.git"}' >&2; exit 1"#;
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\nno https://…@forge.test/app.git\n\
+             {\"url\":\"https://…@forge.test/app.git\"}"
         );
 
         /// A machine that kept only the start of what the script wrote.

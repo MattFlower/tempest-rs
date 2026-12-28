@@ -902,6 +902,10 @@ mod tests {
              not create it again: launch an agent in that worktree instead. The agent's error: \
              box is out of reach."
         );
+        let mut hostile = alone.clone();
+        hostile.worktree.path = "/ws\x1b]0;x/fix".into();
+        let message = hostile.launch_failure().unwrap().message;
+        assert!(message.starts_with("The worktree was created at /ws\\u{1b}]0;x/fix, but"));
         // It may be running: nobody is told to start another.
         let unsure = CreateWorktreeResult { agent_may_be_running: true, ..alone };
         let answer = unsure.to_json();

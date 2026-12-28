@@ -4168,14 +4168,14 @@ fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
             from_core.read_line(&mut hello).unwrap();
             caller.write_all(hello.as_bytes()).unwrap();
 
-            let launch = Arc::new(Mutex::new(None));
-            let asked = launch.clone();
+            let launches = Arc::new(Mutex::new(Vec::new()));
+            let asked = launches.clone();
             std::thread::spawn(move || {
                 while let Some((header, payload)) = frame(&mut from_caller) {
                     if let Ok(call) = serde_json::from_slice::<serde_json::Value>(&payload)
                         && call["method"] == "terminal.run"
                     {
-                        *asked.lock().unwrap() = Some(call["id"].clone());
+                        asked.lock().unwrap().push(call["id"].clone());
                     }
                     if core.write_all(&[&header[..], &payload].concat()).is_err() {
                         break;
@@ -4185,15 +4185,13 @@ fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
             });
             std::thread::spawn(move || {
                 while let Some((mut header, mut payload)) = frame(&mut from_core) {
-                    let id = launch.lock().unwrap().clone();
-                    if let Some(id) = id
-                        && serde_json::from_slice::<serde_json::Value>(&payload)
-                            .is_ok_and(|answer| answer["id"] == id)
+                    if let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&payload)
+                        && launches.lock().unwrap().contains(&answer["id"])
                     {
                         if matches!(how, Spoilt::Lost) {
                             break;
                         }
-                        let answer = serde_json::json!({ "id": id, "result": {} });
+                        let answer = serde_json::json!({ "id": answer["id"], "result": {} });
                         payload = answer.to_string().into_bytes();
                         header[5..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
                     }

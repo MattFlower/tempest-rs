@@ -918,13 +918,6 @@ pub fn describe_busy(agents: usize, commands: usize) -> String {
     parts.join(" and ")
 }
 
-/// Whether a terminal's foreground program is just its shell waiting at a
-/// prompt, going by the program's name.
-pub fn is_shell_name(name: &str) -> bool {
-    let name = name.rsplit('/').next().unwrap_or(name).trim_start_matches('-');
-    matches!(name, "zsh" | "bash" | "fish" | "sh" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh")
-}
-
 /// How long ago, in the fewest words: `42s`, `5m`, `3h`, `2d`.
 pub fn elapsed(since: u64, now: u64) -> String {
     let seconds = now.saturating_sub(since) / 1000;
@@ -1604,12 +1597,6 @@ mod tests {
         assert_eq!(describe_busy(1, 0), "1 agent is working");
         assert_eq!(describe_busy(0, 2), "2 terminals are running a command");
         assert_eq!(describe_busy(3, 1), "3 agents are working and 1 terminal is running a command");
-        for shell in ["zsh", "-zsh", "/bin/bash", "fish"] {
-            assert!(is_shell_name(shell), "{shell}");
-        }
-        for program in ["vim", "cargo", "zshy", ""] {
-            assert!(!is_shell_name(program), "{program}");
-        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ use crate::api::{
     IssueWithTeamStates, Labels, MAX_ISSUE_COMMENTS, Mine, Named, OptionalName, Organization, Page,
     Team, TeamWithStates, Viewer, WorkflowState, WorkflowStates,
 };
+use crate::redact::{redact, redact_bearer_tokens};
 use crate::{Error, Result};
 
 /// How long one Claude Linear call may take before it is killed.
@@ -452,22 +453,12 @@ pub(crate) fn redact_secrets(
     env: &BTreeMap<String, String>,
     extra_secrets: &[String],
 ) -> String {
-    let mut secrets: Vec<&str> = env
+    let env_secrets = env
         .iter()
         .filter(|(k, v)| env_name_looks_sensitive(k) && v.trim().len() >= 2)
-        .map(|(_, v)| v.trim())
-        .chain(extra_secrets.iter().map(|v| v.trim()).filter(|v| !v.is_empty()))
-        .collect();
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    secrets.dedup();
-
-    let mut out = text.to_owned();
-    for secret in secrets {
-        if out.contains(secret) {
-            out = out.replace(secret, "[REDACTED]");
-        }
-    }
-    redact_bearer_tokens(&out)
+        .map(|(_, v)| v.as_str());
+    let text = redact(text, env_secrets.chain(extra_secrets.iter().map(String::as_str)));
+    redact_bearer_tokens(&text)
 }
 
 /// Put every string in `value`, however deep, through `redact`.
@@ -486,43 +477,6 @@ pub(crate) fn redact_json_strings(value: &mut Value, redact: &dyn Fn(&str) -> St
         }
         _ => {}
     }
-}
-
-fn redact_bearer_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = find_ascii_case_insensitive(rest, "bearer ") {
-        let after_prefix = pos + "bearer ".len();
-        out.push_str(&rest[..after_prefix]);
-        let tail = &rest[after_prefix..];
-        let ws_len = tail.len() - tail.trim_start_matches([' ', '\t']).len();
-        out.push_str(&tail[..ws_len]);
-        let after_ws = &tail[ws_len..];
-        let token_len = after_ws
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';'))
-            .unwrap_or(after_ws.len());
-        if token_len > 0 {
-            out.push_str("[REDACTED]");
-            rest = &after_ws[token_len..];
-        } else {
-            rest = after_ws;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let n = needle_lower.len();
-    if n == 0 || haystack.len() < n {
-        return None;
-    }
-    haystack.char_indices().find_map(|(idx, _)| {
-        haystack
-            .get(idx..idx + n)
-            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle_lower))
-            .then_some(idx)
-    })
 }
 
 /// Extract MCP server names from Claude's `permission_denials` envelope field.

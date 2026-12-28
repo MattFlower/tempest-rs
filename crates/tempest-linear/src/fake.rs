@@ -1025,10 +1025,9 @@ fn token(state: &mut State, body: &str) -> (u16, Value) {
         _ => false,
     };
     if !granted {
-        return (
-            400,
-            json!({ "error": "invalid_grant", "error_description": "grant is not valid" }),
-        );
+        // With everything that was sent, as a server might.
+        let description = format!("grant is not valid: {body}");
+        return (400, json!({ "error": "invalid_grant", "error_description": description }));
     }
     state.refreshes += u32::from(field("grant_type") == "refresh_token");
     let n = state.refreshes + 1;

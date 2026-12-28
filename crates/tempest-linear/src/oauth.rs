@@ -23,6 +23,7 @@ use tempest_core::config::IssueTracker::Linear;
 
 use crate::credentials::{Credentials, now_secs};
 use crate::http::{self, Endpoints};
+use crate::redact::redact;
 use crate::{Error, Result};
 
 /// Tempest's OAuth application in Linear (public: any workspace can connect).
@@ -323,15 +324,15 @@ fn respond(stream: &mut TcpStream, status: &str, message: &str) {
     let _ = stream.flush();
 }
 
-/// Read a token endpoint answer into credentials.
-fn read_tokens(reply: http::Reply) -> Result<Credentials> {
+/// Read a token endpoint answer into credentials. `sent` is what must not be
+/// shown should the answer repeat it.
+fn read_tokens(reply: http::Reply, sent: &[&str]) -> Result<Credentials> {
     let json = reply.json();
     if reply.status != 200 {
         let detail = json
             .as_ref()
-            .and_then(|j| {
-                j["error_description"].as_str().or_else(|| j["error"].as_str()).map(str::to_owned)
-            })
+            .and_then(|j| j["error_description"].as_str().or_else(|| j["error"].as_str()))
+            .map(|detail| redact(detail, sent.iter().copied()))
             .unwrap_or_else(|| format!("HTTP {}", reply.status));
         let invalid_grant =
             json.as_ref().and_then(|j| j["error"].as_str()) == Some("invalid_grant");
@@ -374,7 +375,7 @@ pub fn exchange_code(
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<Credentials> {
-    read_tokens(http::post_form(
+    let reply = http::post_form(
         &endpoints.token,
         &[
             ("grant_type", "authorization_code"),
@@ -383,20 +384,22 @@ pub fn exchange_code(
             ("client_id", client_id),
             ("code_verifier", verifier),
         ],
-    )?)
+    )?;
+    read_tokens(reply, &[code, verifier])
 }
 
 /// Exchange a refresh token for a new pair. The old refresh token stops
 /// working once the new one is used.
 pub fn refresh(endpoints: &Endpoints, client_id: &str, refresh_token: &str) -> Result<Credentials> {
-    read_tokens(http::post_form(
+    let reply = http::post_form(
         &endpoints.token,
         &[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", client_id),
         ],
-    )?)
+    )?;
+    read_tokens(reply, &[refresh_token])
 }
 
 /// Revoke a token (and with a refresh token, its pair). Already revoked

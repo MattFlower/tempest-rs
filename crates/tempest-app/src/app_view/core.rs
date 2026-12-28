@@ -458,6 +458,8 @@ pub(crate) struct AppCore {
     /// Generation of the newest sidebar info scan applied so far; older scans are dropped.
     pub(super) sidebar_info_applied_gen: u64,
     pub(super) titles_read: HashMap<String, String>,
+    /// The last request to archive its worktree seen from each terminal.
+    pub(super) archives_asked: HashMap<String, u64>,
     /// Primary pane tree per worktree path.
     pub(super) trees: HashMap<String, PaneNode>,
     /// Terminals by `(worktree_path, terminal_id)`.
@@ -992,6 +994,7 @@ impl AppCore {
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
             titles_read: HashMap::new(),
+            archives_asked: HashMap::new(),
             trees: HashMap::new(),
             terminals: HashMap::new(),
             save_scheduled: false,

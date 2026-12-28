@@ -107,6 +107,9 @@ them they survive the app. The ones to know:
 - `tempest.show`: a page an agent asked to be shown (a counter, a colon, a file).
 - `tempest.titled`: when the terminal's agent last gave a worktree a title. A
   nudge only: see "Worktree titles" below.
+- `tempest.archive`, `tempest.archive-answer`: the terminal's agent asks for its
+  worktree to be archived, and what the app said: see "An agent archiving its
+  worktree" below.
 - `tempest.status`, `tempest.status-at`: see "Status" below.
 
 ## Worktree titles
@@ -149,6 +152,50 @@ user (the row's menu, Rename…) or from an agent (`set_worktree_title`, the
   it reaches the app only while the terminal is on screen (a hidden hosted
   terminal has no emulator), it belongs to a tab rather than a worktree, and
   the other agents do not set one.
+
+## An agent archiving its worktree
+
+`archive_worktree` (MCP only) archives the worktree its caller works in, and no
+other. Unlike `create_worktree` it needs the app open, because only the app knows
+of scripts in the Run pane (local ones are not in herdr-core) and of editors with
+unsaved changes, and because archiving takes what it shows with it.
+
+- The tool sets `tempest.archive` on its own terminal to an `ArchiveRequest`
+  (`tempest_core::archive_request`), waits up to 20 seconds for a
+  `tempest.archive-answer` naming the same request, and then clears both, unless
+  another call has written its own there since. A terminal that ends while waiting
+  counts as "archiving".
+- The app (`app_view/fan_out.rs`, `archive_asked`) looks in the background, then
+  decides and starts archiving in one update on the main thread, and answers after.
+  **Do not put a wait between the deciding and the archiving**: a tab that got busy
+  meanwhile would be ended without a word.
+- **Nothing is archived until what is in the way is confirmed.** Busy tabs need
+  `confirm_busy`: an agent working, waiting for an answer or reporting nothing
+  (`service::busy_doing`), a program or a script in a shell, a running script, an
+  editor with unsaved changes. Uncommitted changes need `discard_changes`. One
+  answer names both, and confirming one says nothing of the other. The asking
+  terminal is never counted.
+- **A label outlives an app that never saw it.** A request therefore lapses after 15
+  seconds, less than its asker waits: once the agent has been told that nothing was
+  archived, nothing will be. It is also ignored when the label no longer holds it by
+  the time the app has looked at the tabs, and when its answer is already there: an
+  app started again has forgotten that it said no.
+- A request is found in `labels` events and in every listing of the terminals, which
+  is how one made while the app was starting or cut off is heard.
+- The caller's terminal is found by `HC_TERMINAL_ID`, then by `TEMPEST_AGENT_ID`,
+  then by process ancestry, which is what finds a Codex agent's (its MCP servers
+  get neither variable).
+- **Which worktree a terminal is in is what its tab says**, in an open tree or in the
+  saved session, and only without a tab what its label says. A renamed worktree's
+  terminals keep the label with the old path, which a new worktree may have by now.
+  A tab in a host's folder says nothing of a terminal here that has its id.
+- Afterwards the app ends every terminal of the worktree by its address.
+  `forget_worktree` ends only those with a tab, and looks for them by the
+  worktree's path now, so it misses those of a worktree not shown since the app
+  started and of a renamed one. Ending by terminal id would also end another
+  worktree's terminal with the same id.
+- The branch is always kept. The repository's own folder, a worktree that holds
+  others and folders on SSH hosts are refused, whatever is confirmed.
 
 ## From output to paint
 

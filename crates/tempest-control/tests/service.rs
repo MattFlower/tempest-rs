@@ -2,14 +2,18 @@
 //! shell script that reports its status the way an agent's hooks would.
 //! Skipped when `hc` is not installed.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{
-    ActivityLabel, AgentKind, ControlError, CreateWorktreeParams, Delivery, ExitCode,
+    ActivityLabel, AgentKind, BusyTab, ControlError, CreateWorktreeParams, Delivery, ExitCode,
     LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
+};
+use tempest_core::archive_request::{
+    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
 };
 use tempest_core::config::Paths;
 use tempest_hc::{HcClient, ScratchCore, find_hc};
@@ -4029,4 +4033,154 @@ fn create_worktree_omlx_prevalidates_before_creating_checkout() {
         wt_before.len(),
         "invalid oMLX model must not leave a worktree checkout behind"
     );
+}
+
+/// Answers requests to archive a worktree in the app's place, one with each
+/// of `verdicts`, and says what was asked.
+fn stand_in_app(
+    scratch: &Scratch,
+    address: &str,
+    verdicts: Vec<ArchiveVerdict>,
+) -> std::thread::JoinHandle<Vec<ArchiveRequest>> {
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let address = address.to_owned();
+    std::thread::spawn(move || {
+        let mut seen: Vec<ArchiveRequest> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for verdict in verdicts {
+            let request = loop {
+                assert!(Instant::now() < deadline, "no request came");
+                let labels = client.get(&address).unwrap().labels;
+                let request = labels.get(tempest_hc::labels::ARCHIVE);
+                let request = request.and_then(|label| from_label::<ArchiveRequest>(label));
+                if let Some(request) =
+                    request.filter(|request| seen.iter().all(|old| old.id != request.id))
+                {
+                    break request;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            seen.push(request);
+            let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
+            let answer = BTreeMap::from([(tempest_hc::labels::ARCHIVE_ANSWER.to_owned(), answer)]);
+            client.label(&address, &answer).unwrap();
+        }
+        seen
+    })
+}
+
+#[test]
+fn an_agent_asks_the_app_to_archive_its_worktree() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut shell = scratch.control(None);
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let labels = || scratch.client.get(&address).unwrap().labels;
+    let asked_nothing = || {
+        let labels = labels();
+        !labels.contains_key(tempest_hc::labels::ARCHIVE)
+            && !labels.contains_key(tempest_hc::labels::ARCHIVE_ANSWER)
+    };
+
+    // Not from a terminal that is none of Tempest's.
+    assert_eq!(code(shell.archive_worktree(false, false).unwrap_err()), "not_in_a_tab");
+    assert!(asked_nothing());
+
+    // With the app closed nobody answers. The request is taken back, so that
+    // the app does not find it when it is opened.
+    let mut inside = scratch.control(Some(&agent));
+    inside.app_wait = Duration::from_millis(50);
+    assert_eq!(code(inside.archive_worktree(true, true).unwrap_err()), "app_not_answering");
+    assert!(asked_nothing());
+
+    inside.app_wait = Duration::from_secs(30);
+    let busy = BusyTab::new("Codex", Some("agent-2".into()), "working");
+    let app = stand_in_app(
+        &scratch,
+        &address,
+        vec![
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![busy.clone()],
+                more_busy_tabs: 2,
+                uncommitted_changes: true,
+            },
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![busy.clone()],
+                more_busy_tabs: 0,
+                uncommitted_changes: false,
+            },
+            ArchiveVerdict::Refused { reason: "it is the repository's own folder.".into() },
+            ArchiveVerdict::Archiving,
+        ],
+    );
+    let both = inside.archive_worktree(false, false).unwrap();
+    assert!(!both.archiving && both.uncommitted_changes);
+    assert_eq!(both.busy_tabs, [busy]);
+    assert!(both.note.contains("2 more are not listed"), "{}", both.note);
+    assert!(both.note.contains("confirm_busy=true and discard_changes=true"), "{}", both.note);
+    assert!(asked_nothing());
+    // Only what is still in the way is asked about, but what was confirmed
+    // has to be given again.
+    let one = inside.archive_worktree(false, true).unwrap();
+    assert!(!one.archiving && !one.uncommitted_changes);
+    assert!(!one.note.contains("not committed"), "{}", one.note);
+    assert!(one.note.contains("confirm_busy=true and discard_changes=true"), "{}", one.note);
+
+    let refused = inside.archive_worktree(true, false).unwrap_err();
+    assert_eq!(refused.code, "cannot_archive");
+    assert_eq!(refused.message, "Nothing was archived: it is the repository's own folder.");
+
+    assert!(inside.archive_worktree(true, true).unwrap().archiving);
+    let flags: Vec<_> = app
+        .join()
+        .unwrap()
+        .into_iter()
+        .map(|request| (request.confirm_busy, request.discard_changes))
+        .collect();
+    assert_eq!(flags, [(false, false), (false, true), (true, false), (true, true)]);
+
+    // Its own terminal ending is an answer too: that is how archiving ends.
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let ending = address.clone();
+    let killer = std::thread::spawn(move || {
+        while !client.get(&ending).unwrap().labels.contains_key(tempest_hc::labels::ARCHIVE) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.kill(&ending).unwrap();
+    });
+    assert!(inside.archive_worktree(true, true).unwrap().archiving);
+    killer.join().unwrap();
+
+    // One that gives up leaves alone what another call has asked since.
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let mut inside = scratch.control(Some(&agent));
+    inside.app_wait = Duration::from_millis(500);
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let theirs = to_label(&ArchiveRequest::new(true, true, 1));
+    let (theirs_too, there) = (theirs.clone(), address.clone());
+    let other = std::thread::spawn(move || {
+        while !client.get(&there).unwrap().labels.contains_key(tempest_hc::labels::ARCHIVE) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let label = BTreeMap::from([(tempest_hc::labels::ARCHIVE.to_owned(), theirs_too)]);
+        client.label(&there, &label).unwrap();
+    });
+    assert_eq!(code(inside.archive_worktree(false, false).unwrap_err()), "app_not_answering");
+    other.join().unwrap();
+    let left = scratch.client.get(&address).unwrap().labels;
+    assert_eq!(left.get(tempest_hc::labels::ARCHIVE), Some(&theirs));
+
+    // Folders on a host are not worktrees of this Mac's.
+    let caller = Caller {
+        worktree_path: Some("ssh://box/home/me/app".into()),
+        hc_terminal: Some(address),
+        ..Default::default()
+    };
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let mut far = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
+    assert_eq!(code(far.archive_worktree(true, true).unwrap_err()), "unsupported_on_host");
 }

@@ -8,6 +8,7 @@
 //! thread; writing to an attached terminal does not wait for anything.
 
 pub mod labels;
+mod process;
 pub mod windows;
 mod wire;
 
@@ -25,6 +26,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub use process::{ancestry, is_shell_name};
 pub use windows::WindowsMachine;
 use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
@@ -85,6 +87,38 @@ pub struct Foreground {
     pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: String,
+}
+
+impl Foreground {
+    /// Whether this is a shell waiting at its prompt. One that was given a
+    /// script or a command (`bash build.sh`, `sh -c make`) is running it,
+    /// under the shell's own name.
+    pub fn is_shell_at_prompt(&self) -> bool {
+        if !is_shell_name(&self.name) {
+            return false;
+        }
+        let mut args = self.argv.iter().skip(1).map(String::as_str);
+        while let Some(arg) = args.next() {
+            // An option not known to take the next one leaves it to be looked
+            // at: better to call a prompt busy than a command a prompt.
+            let takes_the_next = matches!(
+                arg,
+                "-o" | "-O" | "--rcfile" | "--init-file" | "--config" | "--env-config"
+            );
+            let runs_something = match arg.strip_prefix('-') {
+                None => true,
+                Some(long) if long.starts_with('-') => long.starts_with("-command"),
+                Some(letters) => letters.contains(['c', 'C']),
+            };
+            if runs_something {
+                return false;
+            }
+            if takes_the_next {
+                args.next();
+            }
+        }
+        true
+    }
 }
 
 /// A terminal as the core describes it.
@@ -2014,6 +2048,31 @@ mod tests {
                 assert_eq!(core.reached(), ["/bin/sh", "powershell.exe"]);
             }
         }
+    }
+
+    #[test]
+    fn a_shell_at_its_prompt_is_told_from_one_running_something() {
+        let at_prompt = |name: &str, argv: &[&str]| {
+            let argv = argv.iter().map(|arg| arg.to_string()).collect();
+            Foreground { name: name.to_owned(), argv, ..Default::default() }.is_shell_at_prompt()
+        };
+        assert!(at_prompt("zsh", &[]));
+        assert!(at_prompt("zsh", &["-zsh"]));
+        assert!(at_prompt("zsh", &["/bin/zsh", "-l"]));
+        assert!(at_prompt("bash", &["bash", "--login", "-i"]));
+        // What an option takes is not a script.
+        assert!(at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "-i"]));
+        assert!(at_prompt("zsh", &["zsh", "-o", "vi"]));
+        assert!(!at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "build.sh"]));
+        assert!(!at_prompt("fish", &["fish", "--command=make"]));
+        assert!(at_prompt("pwsh", &["pwsh", "-NoLogo"]));
+        assert!(!at_prompt("pwsh", &["pwsh", "-NoLogo", "-c", "-1; Start-Sleep 600"]));
+        assert!(!at_prompt("bash", &["bash", "-eo", "pipefail", "build.sh"]));
+        assert!(!at_prompt("bash", &["/bin/bash", "build.sh"]));
+        assert!(!at_prompt("bash", &["bash", "-e", "./build.sh"]));
+        assert!(!at_prompt("sh", &["sh", "-c", "make"]));
+        assert!(!at_prompt("zsh", &["/bin/zsh", "-lc", "make"]));
+        assert!(!at_prompt("cargo", &["cargo"]));
     }
 
     #[test]

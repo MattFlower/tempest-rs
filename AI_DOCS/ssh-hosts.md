@@ -123,9 +123,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `start_worktree` return paths with links resolved (`pwd -P`), because
   `git worktree list` does: a home behind a link would otherwise give one
   folder two names. Bare repositories and submodules are plain folders.
-  A name can end in a space or a `\r`, so take only the `\n` off what was
-  printed (`printed_lines`), not `trim` or `str::lines`; Git for Windows ends
-  its lines with `\n` alone too.
+  A name can have a line break in it, and end in one, in a space or in a `\r`.
+  So ask `git rev-parse` for one path at a time and take only the last `\n` off
+  what was printed (`printed_path`), not `trim` or `str::lines`; Git for Windows
+  ends its lines with `\n` alone too. The list of worktrees is asked for with
+  `-z`. A git before 2.36 does not have that (it exits with 129, its usage) and
+  is asked again without: there, a path with a line break in it is still
+  misread (`printed_worktrees`).
   A path kept in `hosts.json` can come to go through a link later (the clone
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a

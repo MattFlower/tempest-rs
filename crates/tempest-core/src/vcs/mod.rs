@@ -12,7 +12,7 @@ pub mod git_patch;
 mod jj;
 pub mod jj_changes;
 
-pub use git::{GitProvider, parse_worktree_list};
+pub use git::GitProvider;
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::path::{Path, PathBuf};

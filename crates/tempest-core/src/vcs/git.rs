@@ -822,8 +822,22 @@ impl VcsProvider for GitProvider {
     }
 
     fn list_worktrees(&self, _worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
-        self.run(&["worktree", "list", "--porcelain"], &self.repo_path)
-            .map(|out| parse_worktree_list(&out))
+        let list = ["worktree", "list", "--porcelain", "-z"];
+        let (code, stdout, stderr) = self.run_raw(&list, &self.repo_path)?;
+        match code {
+            0 => Ok(parse_worktree_list(&String::from_utf8_lossy(&stdout), '\0')),
+            // An option it does not know: a Git before 2.36 has no `-z`, and a
+            // path with a line break in it is then not told from other lines.
+            129 => {
+                let out = self.run(&list[..3], &self.repo_path)?;
+                Ok(parse_worktree_list(&out, '\n'))
+            }
+            _ => Err(VcsError::new(format!(
+                "git {} failed (exit {code}): {}",
+                list.join(" "),
+                stderr.trim()
+            ))),
+        }
     }
 
     fn is_worktree_at(&self, path: &Path) -> bool {
@@ -1066,16 +1080,17 @@ fn latest_dirty_mtime_ms(worktree_path: &Path, raw: &[u8]) -> Option<i64> {
     latest
 }
 
-/// Parse `git worktree list --porcelain`. The first block is the main
-/// worktree, named "default". The rest are named after their directory, so
-/// worktree names do not depend on branch names.
-pub fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
+/// Parse `git worktree list --porcelain`, whose lines end in `end`. The first
+/// block is the main worktree, named "default". The rest are named after their
+/// directory, so worktree names do not depend on branch names.
+fn parse_worktree_list(output: &str, end: char) -> Vec<WorktreeEntry> {
     output
-        .split("\n\n")
+        .split(&format!("{end}{end}"))
         .filter(|block| !block.trim().is_empty())
         .enumerate()
         .filter_map(|(index, block)| {
-            let path = block.lines().find_map(|line| line.strip_prefix("worktree ")).unwrap_or("");
+            let path = block.split(end).find_map(|line| line.strip_prefix("worktree "));
+            let path = path.unwrap_or("");
             if index == 0 {
                 return Some(WorktreeEntry {
                     name: "default".to_owned(),
@@ -1098,18 +1113,54 @@ mod tests {
     #[test]
     fn parses_the_worktree_list() {
         let output = "worktree /code/app\nHEAD abc\nbranch refs/heads/main\n\nworktree /ws/code-app/feature-x\nHEAD def\nbranch refs/heads/some/other-branch\n\nworktree /ws/code-app/detached\nHEAD 123\ndetached\n\n";
-        let entries = parse_worktree_list(output);
-        let summary: Vec<(&str, &str)> =
-            entries.iter().map(|e| (e.name.as_str(), e.path.to_str().unwrap())).collect();
-        assert_eq!(
-            summary,
-            [
-                ("default", "/code/app"),
-                ("feature-x", "/ws/code-app/feature-x"),
-                ("detached", "/ws/code-app/detached")
-            ]
-        );
-        assert!(parse_worktree_list("").is_empty());
+        for end in ['\n', '\0'] {
+            let entries = parse_worktree_list(&output.replace('\n', &end.to_string()), end);
+            let summary: Vec<(&str, &str)> =
+                entries.iter().map(|e| (e.name.as_str(), e.path.to_str().unwrap())).collect();
+            assert_eq!(
+                summary,
+                [
+                    ("default", "/code/app"),
+                    ("feature-x", "/ws/code-app/feature-x"),
+                    ("detached", "/ws/code-app/detached")
+                ]
+            );
+            assert!(parse_worktree_list("", end).is_empty());
+        }
+    }
+
+    #[test]
+    fn worktrees_are_listed_whatever_their_folders_are_called() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app\nold");
+        let mut made = vec![("default".to_owned(), repo.clone())];
+        for (index, name) in ["wt\nbare", "wt\n\nworktree ", "wt\r", "plain"].iter().enumerate() {
+            let path = root.join(name);
+            let git = GitProvider::new(&repo, tool("git"));
+            git.create_worktree(name, &path, Some(&format!("b{index}")), false).unwrap();
+            made.push(((*name).to_owned(), path));
+        }
+        let listed = |git: Tool| {
+            let listed = GitProvider::new(&repo, git).list_worktrees(&root).unwrap();
+            let mut listed: Vec<_> = listed.into_iter().map(|e| (e.name, e.path)).collect();
+            listed[1..].sort();
+            listed
+        };
+        made[1..].sort();
+        assert_eq!(listed(tool("git")), made);
+
+        // A Git before 2.36 has no `-z`, and is asked without it.
+        use std::os::unix::fs::PermissionsExt;
+        let old = root.join("old-git");
+        let script =
+            "#!/bin/sh\nfor arg; do [ \"$arg\" != -z ] || exit 129; done\nexec git \"$@\"\n";
+        std::fs::write(&old, script).unwrap();
+        std::fs::set_permissions(&old, PermissionsExt::from_mode(0o755)).unwrap();
+        let old = Tool::new("git", Some(old.to_string_lossy().into_owned()), resolver());
+        assert!(listed(old).contains(&("plain".to_owned(), root.join("plain"))));
+
+        let nowhere = GitProvider::new(&root, tool("git")).list_worktrees(&root).unwrap_err();
+        assert!(nowhere.0.contains("not a git repository"), "{nowhere}");
     }
 
     #[test]

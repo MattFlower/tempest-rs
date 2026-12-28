@@ -31,13 +31,14 @@ use tempest_core::config::{
 };
 use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::host_os::HostOs;
+use tempest_core::host_worktrees::prompt_on_host;
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages,
     auto_pickup_agent_prompt, one_line, one_line_error, unique_issue_names, url_workspace,
 };
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::time::now_ms;
-use tempest_core::types::{AgentKind, PaneTabKind};
+use tempest_core::types::{AgentKind, PaneTabKind, VcsType};
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_linear::{ClaimOutcome, Error as LinearError, Providers, TeamWithStates};
 
@@ -350,17 +351,24 @@ struct PromptSettings {
     /// Instructions for every repository, and for this one.
     everywhere: Option<String>,
     here: Option<String>,
+    /// What the repository is kept with here. On a host it is Git.
+    vcs: Option<VcsType>,
 }
 
 impl PromptSettings {
-    fn prompt(&self, issue: &IssueDetail, images: &SavedImages) -> String {
-        auto_pickup_agent_prompt(
+    /// The prompt of the agent that starts in `worktree_path`.
+    fn prompt(&self, issue: &IssueDetail, images: &SavedImages, worktree_path: &str) -> String {
+        let prompt = auto_pickup_agent_prompt(
             issue,
             images,
             self.request_pr,
             self.everywhere.as_deref(),
             self.here.as_deref(),
-        )
+        );
+        match self.vcs {
+            Some(vcs) if is_on_host(worktree_path) => prompt_on_host(vcs, prompt),
+            _ => prompt,
+        }
     }
 }
 
@@ -504,7 +512,7 @@ impl PendingLinearLaunch {
         settings: &PromptSettings,
     ) {
         let unsaved = images.unsaved("Tempest ended before it was saved");
-        self.prompt = settings.prompt(issue, &unsaved);
+        self.prompt = settings.prompt(issue, &unsaved, &self.worktree_path);
         self.comments = issue.comments.len();
         self.images_of = (!images.is_empty()).then(|| issue.to_linked());
         self.images_warning = None;
@@ -567,7 +575,7 @@ impl PendingLinearLaunch {
         }
         let result = save(images);
         let (Ok(saved) | Err(saved)) = &result;
-        self.prompt = settings.prompt(issue, saved);
+        self.prompt = settings.prompt(issue, saved, &self.worktree_path);
         self.images_warning = saved.warning(self.tracker.name(), &issue.label());
         if result.is_ok() {
             self.images_of = None;
@@ -1339,6 +1347,7 @@ impl AppCore {
             request_pr: config.should_request_pr(),
             everywhere: self.config.auto_pickup_instructions(tracker).map(str::to_owned),
             here: config.extra_prompt,
+            vcs: self.repos.iter().find(|repo| repo.path == repo_path).map(|repo| repo.vcs_type),
         }
     }
 
@@ -2862,7 +2871,7 @@ mod tests {
     use tempest_core::host_os::HostOs;
     use tempest_core::issue::IssueLinkStore;
     use tempest_core::placement::PlacementConfig;
-    use tempest_core::types::AgentKind;
+    use tempest_core::types::{AgentKind, VcsType};
     use tempest_core::worktree::SourceRepo;
     use tempest_linear::credentials::{MemoryStore, Saved};
     use tempest_linear::fake::{FakeLinear, comment_json, issue_json};
@@ -2872,7 +2881,7 @@ mod tests {
     use crate::app_view::AppView;
     use crate::app_view::dialogs::{Dialog, DialogState};
     use crate::app_view::test_support::{
-        app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
+        app_on_jj_repo, app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
     use tempest_core::hosts::HostRepo;
 
@@ -6088,6 +6097,52 @@ mod tests {
             assert_eq!(active.into_iter().collect::<Vec<_>>(), ["TEM-2"]);
         });
         assert_eq!(state(&fake, "TEM-3"), "Todo");
+    }
+
+    /// A Jujutsu repository with a `.git` folder is cloned with git for a
+    /// ticket this Mac cannot run, and the agent is told so.
+    #[gpui_kit::test]
+    fn a_ticket_of_a_colocated_jujutsu_repository_is_worked_on_on_a_host(cx: &mut TestAppContext) {
+        let Some((scratch, view, cx)) = app_on_jj_repo(cx, true) else {
+            return;
+        };
+        let Some((_host, home)) = linux_host("tj", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        assert_eq!(repo.vcs_type, VcsType::Jj);
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        add_issue(&fake, "TEM-2", "Fix it", &["linux"]);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
+        });
+
+        // Without a `.git` folder it waits.
+        let set_colocated = |is_colocated: bool, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| core.repos[0].is_colocated = is_colocated);
+            });
+        };
+        set_colocated(false, cx);
+        let waiting = poll(&view, &repo, 1, cx).expect("tickets wait");
+        assert!(waiting.contains("needs a .git folder beside .jj"), "{waiting}");
+        assert_eq!(state(&fake, "TEM-1"), "Todo");
+
+        set_colocated(true, cx);
+        poll(&view, &repo, 1, cx);
+        assert_eq!(["TEM-1", "TEM-2"].map(|id| state(&fake, id)), ["In Progress", "Todo"]);
+        let path = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let active = core.active_ticket_identifiers(&repo.id);
+            assert_eq!(active.into_iter().collect::<Vec<_>>(), ["TEM-1"], "it counts");
+            core.issue_links.keys().next().expect("the ticket's worktree").clone()
+        });
+        let folder = path.strip_prefix("ssh://box").expect("a worktree on a host");
+        assert!(folder.starts_with(&home) && Path::new(folder).join(".git").is_file());
+        let args = Path::new(folder).join(".args");
+        eventually(cx, "the agent starts there", |_| args.exists());
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(args.contains("TEM-1") && args.contains("not a Jujutsu one"), "{args}");
     }
 
     #[gpui_kit::test]

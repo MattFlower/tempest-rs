@@ -1608,6 +1608,21 @@ impl HostFolders {
         self.repos.get(at)
     }
 
+    /// Link a repository kept on a machine, that is linked to none, to the one
+    /// at `local_repo` here. It comes after those that are linked already
+    /// ([`Self::repos_for`]). Returns whether it was.
+    pub fn link_repo(&mut self, machine: &str, path: &str, local_repo: &str) -> bool {
+        let at = self.repos.iter().position(|kept| {
+            kept.machine == machine && kept.path == path && kept.local_repo.is_none()
+        });
+        let Some(at) = at else {
+            return false;
+        };
+        let kept = self.repos.remove(at);
+        self.repos.push(HostRepo { local_repo: Some(local_repo.to_owned()), ..kept });
+        true
+    }
+
     /// Have a repository's clone at `path` come before the others on its machine
     /// ([`Self::repos_for`]): it was made as none of them could be used.
     pub fn prefer_repo(&mut self, machine: &str, path: &str) {
@@ -2795,6 +2810,27 @@ pub fn ssh_config_hosts(config: &Path, home: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clone_linked_later_comes_after_those_already_linked() {
+        let mut kept = HostFolders::default();
+        for (path, local) in [("/srv/old", None), ("/srv/app", Some("/here"))] {
+            kept.add_repo(HostRepo {
+                machine: "box".into(),
+                path: path.into(),
+                name: "app".into(),
+                local_repo: local.map(str::to_owned),
+                origin: None,
+                managed: false,
+            });
+        }
+        assert!(kept.link_repo("box", "/srv/old", "/here"));
+        assert!(!kept.link_repo("box", "/srv/old", "/elsewhere"), "it is linked");
+        assert!(!kept.link_repo("box", "/srv/none", "/here"));
+        let linked: Vec<&str> =
+            kept.repos_linked_to("/here").map(|repo| repo.path.as_str()).collect();
+        assert_eq!(linked, ["/srv/app", "/srv/old"]);
+    }
 
     #[test]
     fn a_host_path_round_trips_a_machine_and_an_absolute_path() {

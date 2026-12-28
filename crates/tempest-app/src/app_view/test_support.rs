@@ -151,7 +151,31 @@ pub(crate) struct Scratch {
 pub(super) fn app_on_repo(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
-    app_on_repo_with_root(cx, false)
+    app_on_repo_with_root(cx, false, |_| {})
+}
+
+/// Same as [`app_on_repo`], on a Jujutsu repository: one with a `.git` folder
+/// beside `.jj` if `colocated`. None without `jj`.
+pub(super) fn app_on_jj_repo(
+    cx: &mut TestAppContext,
+    colocated: bool,
+) -> Option<(Scratch, Entity<AppView>, &mut VisualTestContext)> {
+    if tempest_core::config::PathResolver::default().resolve("jj", None).is_err() {
+        eprintln!("skipped: jj is not installed");
+        return None;
+    }
+    Some(app_on_repo_with_root(cx, false, |repo| {
+        if !colocated {
+            std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        }
+        let how = if colocated { "--colocate" } else { "--no-colocate" };
+        let done = std::process::Command::new("jj")
+            .args(["--quiet", "git", "init", how, "."])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    }))
 }
 
 /// Same as [`app_on_repo`], wrapped in GPUI Kit's production `Root` so
@@ -159,12 +183,13 @@ pub(super) fn app_on_repo(
 pub(crate) fn app_on_repo_in_root(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
-    app_on_repo_with_root(cx, true)
+    app_on_repo_with_root(cx, true, |_| {})
 }
 
 fn app_on_repo_with_root(
     cx: &mut TestAppContext,
     in_root: bool,
+    set_up: impl FnOnce(&Path),
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.bind_keys(crate::browser_view::key_bindings()));
@@ -177,6 +202,7 @@ fn app_on_repo_with_root(
     let (config, repo) = (root.join("config"), root.join("repo"));
     std::fs::create_dir_all(&config).unwrap();
     copy_dir_all(template_repo(), &repo);
+    set_up(&repo);
     std::fs::write(
         config.join("config.json"),
         r#"{"worktreeRoot":"/tmp","defaultPaneKind":"shell","editor":"monaco"}"#,

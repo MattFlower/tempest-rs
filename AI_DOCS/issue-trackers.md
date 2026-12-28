@@ -66,7 +66,10 @@ only: a worktree someone asks for is made where they asked.
   such a label, and any that name this Mac's system, stay here while this Mac
   is under its `placement` limits (`placement::place_here_if_free`, which
   measures no host and holds a reservation on this Mac so several tickets in
-  one poll count each other; Jujutsu repositories always stay here). Once this
+  one poll count each other). A Jujutsu repository without a `.git` folder always
+  stays here; one with it is placed as a Git one
+  (`SourceRepo::can_have_host_worktrees`), and its agent on a host is told to use
+  git (`PromptSettings::prompt`; "Jujutsu repositories" in `ssh-hosts.md`). Once this
   Mac is over its limits—and always for tickets whose labels exclude this Mac's
   system—pickup looks for a host that is connected, takes new worktrees
   (`takesWork`, the user's consent to clone and work there), runs an allowed

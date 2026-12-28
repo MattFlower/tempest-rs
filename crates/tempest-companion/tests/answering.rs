@@ -452,6 +452,8 @@ async fn a_waiting_message_is_not_typed_into_what_became_a_shell() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (status, reply) = rig.send(&id, "touch pwned").await;
     assert_eq!((status, kind(&reply)), (409, "delivery_unknown"), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("withdrawn. It may or may not have been typed"), "{message}");
     // With the draft out of the way, nothing is left to be typed.
     draft.write(b"\x15\r");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -646,7 +648,7 @@ async fn a_message_waiting_on_a_host_is_not_typed_into_what_became_a_shell() {
     let (status, reply) = rig.send(id, &format!("touch {}", pwned.display())).await;
     assert_eq!((status, kind(&reply)), (409, "delivery_unknown"), "{reply}");
     let message = reply["error"]["message"].as_str().unwrap();
-    assert!(message.contains("so it was withdrawn"), "{message}");
+    assert!(message.contains("withdrawn. It may or may not have been typed"), "{message}");
     // With the draft out of the way, nothing is left to be typed.
     draft.write(b"\x15\r");
     tokio::time::sleep(Duration::from_secs(2)).await;

@@ -24,7 +24,7 @@ use crate::hosts::{
 };
 use crate::url_utils::percent_decode;
 use crate::worktree::{
-    is_valid_worktree_name, printed_remote_url, repo_slug, with_plain_addresses, without_sign_ins,
+    hiding_in_escaped_too, is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins,
 };
 
 /// What a program run on a machine left.
@@ -149,12 +149,14 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
         return Cow::Borrowed(line);
     };
     let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
-    let Some((scheme, address)) = word.split_once("://") else {
+    // Of several with no space between, one that is only a path says nothing
+    // of the others.
+    let mut schemes = word.match_indices("://").map(|(at, found)| (at, at + found.len()));
+    let Some((_, start)) = schemes.find(|(at, _)| !has_only_a_path(scheme_at_end(&word[..*at])))
+    else {
         return Cow::Borrowed(line);
     };
-    if has_only_a_path(scheme_at_end(scheme)) {
-        return Cow::Borrowed(line);
-    }
+    let address = &word[start..];
     let mut end = address_end(after);
     if !address.contains(['?', '#']) {
         end = after[..end].find(['/', '?', '#']).unwrap_or(end);
@@ -1653,7 +1655,7 @@ pub fn run_prepare_script(
         None => String::new(),
     };
     let said = format!("{}{}", whole(&out.stdout), whole(&out.stderr));
-    let said = without_secrets(&with_plain_addresses(&said));
+    let said = hiding_in_escaped_too(&said, without_secrets);
     Ok(Some(match out.code {
         Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
         None => "Prepare script did not finish in time".to_owned(),
@@ -2958,6 +2960,11 @@ mod tests {
             "Prepare script failed (exit 1):\nno https://…@forge.test/app.git\n\
              {\"url\":\"https://…@forge.test/app.git\"}"
         );
+
+        // An address over ssh beside it does not keep a query from being hidden.
+        let said = r#"{"a":"ssh:\/\/host","b":"https://api/path?token=part@private"}"#;
+        let shown = hiding_in_escaped_too(said, without_secrets);
+        assert!(!shown.contains("part") && !shown.contains("private"), "{shown}");
 
         /// A machine that kept only the start of what the script wrote.
         struct CutOff;

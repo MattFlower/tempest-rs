@@ -230,7 +230,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     out the last line of what was cut off, which may end inside an address. It
     has the script write to one stream, as an address can be split over two, and
     reads `https:\/\/`, as JSON may have it, as an address
-    (`with_plain_addresses`). Of
+    (`hiding_in_escaped_too`). Of
     the scripts run on this Mac, `script_failure` hides the sign-ins only
     (`without_sign_ins`): `worktree.rs` may not depend on this module.
 - **Removing.** A worktree's × deletes it on the host

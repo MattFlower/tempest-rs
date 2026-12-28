@@ -7,7 +7,6 @@
 //! [`WorktreeManager::sidebar_targets`], then call
 //! [`SidebarTarget::info`] on each.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -18,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -578,21 +577,24 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
 
 /// That a script failed and what it said, to be shown ([`without_sign_ins`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    let said = without_sign_ins(&with_plain_addresses(&result.output));
+    let said = hiding_in_escaped_too(&result.output, without_sign_ins);
     format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
 }
 
-/// `said` with the slashes of its addresses as they are read. JSON may have
-/// `https:\/\/`, in which nothing that looks for an address finds one.
-pub(crate) fn with_plain_addresses(said: &str) -> String {
-    static ESCAPED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
-    let addresses = |line: &str| line.matches("://").count();
-    let plain = |line| match ESCAPED.replace_all(line, "/") {
-        plain if addresses(&plain) > addresses(line) => plain,
-        _ => Cow::Borrowed(line),
+/// `said` with what `hide` leaves out of its addresses, also of one written with
+/// `https:\/\/`, as JSON may have it: `hide` would not know that for an address.
+/// One with nothing to hide stays as it was written.
+pub(crate) fn hiding_in_escaped_too(said: &str, hide: impl Fn(&str) -> String) -> String {
+    static ADDRESS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#":\\*/\\*/[^\s"<>`]*"#).expect("a valid pattern"));
+    static SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
+    let shown = |line: &str| {
+        let read = |address: &Captures<'_>| SLASH.replace_all(&address[0], "/").into_owned();
+        let plain = ADDRESS.replace_all(line, read);
+        let hidden = hide(&plain);
+        if hidden == plain { hide(line) } else { hidden }
     };
-    said.split_inclusive('\n').map(plain).collect()
+    said.split_inclusive('\n').map(shown).collect()
 }
 
 struct RepoEntry {
@@ -2246,7 +2248,14 @@ mod tests {
             "Archive script failed (exit 7):\nno https://…@forge.test/app.git\n\
              {\"a\\/b\":1}\n{\"url\":\"https://…@forge.test/app.git\"}"
         );
-        assert_eq!(with_plain_addresses(r"https:\\/\\/a.test\\/b"), "https://a.test/b");
+        // What is not an address stays as it is, and so does one with nothing to hide.
+        for (said, shown) in [
+            (r"'s/a\/b/c/' for https:\/\/me:x@a.test\/b", r"'s/a\/b/c/' for https://…@a.test/b"),
+            (r"'s/a\/b/c/' for https:\/\/a.test\/b", r"'s/a\/b/c/' for https:\/\/a.test\/b"),
+            (r"https:\\/\\/me:x@a.test", "https://…@a.test"),
+        ] {
+            assert_eq!(hiding_in_escaped_too(said, without_sign_ins), shown);
+        }
     }
 
     #[test]

@@ -1503,13 +1503,32 @@ mod tests {
         });
         assert_eq!(kept_now(cx).0, expected.0);
 
+        // Another machine that has taken the name is not sent the kept paths.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.remove(&on_host(&moved));
+                core.machines[0].id = "another".into();
+            });
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
+        });
+        eventually(cx, "the folder is not added", |cx| {
+            view.read_with(cx, |app, _| {
+                let error = app.dialog.as_ref().and_then(|state| state.error.clone());
+                error.is_some_and(|error| error.contains("another machine"))
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, _| core.machines = host.client.machines().unwrap());
+        });
+
         // Where the link leads now counts, not where it led when last asked.
         let other = at("data/other");
         git(&scratch.repo, &["clone", "-q", ".", &other]);
         std::fs::remove_file(&kept).unwrap();
         std::os::unix::fs::symlink(&other, &kept).unwrap();
         view.update_in(cx, |app, window, cx| {
-            app.core.update(cx, |core, _| core.host_folders.remove(&on_host(&moved)));
             app.open_add_host_folder("box", window, cx);
             app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
         });

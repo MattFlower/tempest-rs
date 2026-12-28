@@ -738,7 +738,14 @@ mod tests {
 
         // The one from Linear is done there. That frees ptrack's own TEM-9.
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, cx| core.archive_worktree_now(from_linear, None, None, cx));
+            app.core.update(cx, |core, cx| {
+                core.archive_worktree_now(
+                    from_linear,
+                    None,
+                    tempest_core::worktree::UnsavedWork::Keep,
+                    cx,
+                )
+            });
         });
         eventually(cx, "ptrack's TEM-9 picked up", |cx| {
             view.read_with(cx, |app, cx| {
@@ -767,7 +774,14 @@ mod tests {
         assert_eq!(on_disk()["linear"]["teamKey"], "TEM");
 
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, cx| core.archive_worktree_now(from_ptrack, None, None, cx));
+            app.core.update(cx, |core, cx| {
+                core.archive_worktree_now(
+                    from_ptrack,
+                    None,
+                    tempest_core::worktree::UnsavedWork::Keep,
+                    cx,
+                )
+            });
         });
         eventually(cx, "ptrack's TEM-9 is done", |_| {
             ptrack.issue_state("TEM-9").as_deref() == Some("Done")

@@ -127,6 +127,12 @@ impl ArchiveReport {
             .checked_sub(self.at)
             .is_some_and(|age| u128::from(age) <= REPORT_LIFETIME.as_millis())
     }
+
+    /// Whether `request` confirms losing changes that it told of, which goes
+    /// for more of them as well.
+    pub fn confirms_loss(&self, request: &ArchiveRequest, now_ms: u64) -> bool {
+        self.stands(now_ms) && request.discard_changes && self.uncommitted_changes
+    }
 }
 
 impl ArchiveVerdict {
@@ -158,8 +164,7 @@ impl ArchiveVerdict {
             busy_tabs: confirmed.iter().chain(&unconfirmed).map(|(id, _)| id.clone()).collect(),
             uncommitted_changes: may_lose,
         };
-        let loss_confirmed = stands && request.discard_changes && told.uncommitted_changes;
-        let loses = may_lose && !loss_confirmed;
+        let loses = may_lose && !told.confirms_loss(request, now_ms);
         if unconfirmed.is_empty() && !loses {
             return (ArchiveVerdict::Archiving, report);
         }

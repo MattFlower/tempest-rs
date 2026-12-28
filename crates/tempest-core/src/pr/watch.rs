@@ -935,14 +935,14 @@ pub fn archive_blocker(
     head_oid: &str,
 ) -> Option<&'static str> {
     const UNSURE: &str = "it could not be told whether it has unsaved work";
-    const DIRTY: &str = "it has uncommitted changes";
+    const DIRTY: &str = crate::worktree::UNCOMMITTED_CHANGES;
     const AHEAD: &str = "it has commits that are not in the pull request";
     if !review::is_commit_oid(head_oid) {
         return Some(UNSURE);
     }
     match vcs {
         VcsType::Git => {
-            let Ok(status) = tools.git.output(&["status", "--porcelain"], worktree) else {
+            let Ok(status) = tools.git.output(&crate::vcs::UNCOMMITTED_STATUS, worktree) else {
                 return Some(UNSURE);
             };
             if status.code != 0 {

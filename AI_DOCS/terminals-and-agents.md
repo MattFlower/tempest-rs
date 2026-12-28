@@ -196,6 +196,10 @@ unsaved changes, and because archiving takes what it shows with it.
   archived, nothing will be. It is also ignored when the label no longer holds it by
   the time the app has looked at the tabs, and when its answer is already there: an
   app started again has forgotten that it said no.
+- **Changes that turn up after the answer stop the archive** unless losing changes
+  was confirmed (`ArchiveReport::confirms_loss`): `discard_changes` where the agent
+  was told of none counts for nothing here either. The agent is gone by then, so a notice tells the user:
+  see "What archiving may delete" below.
 - A request is found in `labels` events and in every listing of the terminals, which
   is how one made while the app was starting or cut off is heard.
 - The caller's terminal is found by `HC_TERMINAL_ID`, then by `TEMPEST_AGENT_ID`,
@@ -212,6 +216,31 @@ unsaved changes, and because archiving takes what it shows with it.
   worktree's terminal with the same id.
 - The branch is always kept. The repository's own folder, a worktree that holds
   others and folders on SSH hosts are refused, whatever is confirmed.
+
+## What archiving may delete
+
+The repository's archive script runs after the look for uncommitted changes, and it
+or a program that is still ending can write files. So every way in (the dialogs,
+`archive_worktree`, automatic archiving) says what may be lost with an `UnsavedWork`
+(`tempest_core::worktree`), and `archive_worktree_deleting_branch` goes by it **after
+the script, right before the removal**. `Discard` is only for changes somebody was
+told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
+
+- **The tabs are ended before the script runs**, so that nothing is at work in the
+  folder during the last look. A worktree that is then kept gets them back from the
+  saved session (`set_worktree_aside`, `put_worktree_back`), in the windows that show
+  it, as after a restart of the app. While a dialog asks, they wait for the answer.
+- With a dialog open, the changes are looked for once more before the tabs are ended:
+  the user may have had it open for long.
+- **"Uncommitted" is not the test for a pull request that is done.** In Jujutsu its
+  changes can be the working-copy commit itself. Automatic archiving passes
+  `UnsavedWork::KeepIf` with `watch::archive_blocker`, which also finds commits that
+  are not in the pull request. Files that no commit has, such as ones too large for
+  Jujutsu to take in, are looked for besides.
+- Git removes no worktree with submodules in it unless forced. `GitProvider` forces
+  it only after that has failed and a second look has found nothing changed.
+- `git status` is asked with `UNCOMMITTED_STATUS`, which overrides settings that hide
+  untracked files or changes in submodules.
 
 ## From output to paint
 

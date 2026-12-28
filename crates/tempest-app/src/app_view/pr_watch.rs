@@ -29,6 +29,7 @@ use tempest_core::pr::{self, host as pr_host};
 use tempest_core::session_state::OpenPrState;
 use tempest_core::time::{iso8601, now_ms};
 use tempest_core::types::{AgentKind, PaneTabKind, VcsType};
+use tempest_core::worktree::UnsavedWork;
 use tempest_history::insights::service::{
     AgentKind as InsightsAgentKind, Request as InsightsRequest,
 };
@@ -3016,14 +3017,19 @@ impl AppCore {
         let head_oid = detail.head_ref_oid.clone();
         let head_branch = detail.head_ref_name.clone();
         cx.spawn(async move |this, cx| {
-            let (blocker, current, deletable) = {
+            let (blocker, work, current, deletable) = {
                 let folder = PathBuf::from(&path);
                 cx.background_executor()
                     .spawn(async move {
-                        let blocker = watch::archive_blocker(&tools, &folder, vcs, &head_oid);
+                        let blocker = move |folder: &std::path::Path| {
+                            watch::archive_blocker(&tools, folder, vcs, &head_oid)
+                        };
+                        let found = blocker(&folder);
                         let manager = manager.lock();
                         let current = manager.worktree_vcs_info(&path).map(|(_, branch)| branch);
-                        (blocker, current, manager.deletable_branch(&path))
+                        // Looked at again after the archive script.
+                        let work = UnsavedWork::KeepIf(Box::new(blocker));
+                        (found, work, current, manager.deletable_branch(&path))
                     })
                     .await
             };
@@ -3045,7 +3051,7 @@ impl AppCore {
                 this.pr_work.archiving.remove(&url);
                 this.finish_pr(&url, cx);
                 this.notice.set(format!("#{number} is done: archiving {}.", worktree.name));
-                this.archive_worktree_now(worktree, branch, None, cx);
+                this.archive_worktree_now(worktree, branch, work, cx);
             });
         })
         .detach();
@@ -3225,7 +3231,9 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::PrWork;
-    use crate::app_view::test_support::{app_on_repo, eventually};
+    use crate::app_view::test_support::{
+        add_second_worktree, app_on_repo, eventually, git, set_archive_script,
+    };
     use gpui_kit::TestAppContext;
     use tempest_core::config::PrDefaultsConfig;
     use tempest_core::pr::review;
@@ -3236,6 +3244,61 @@ mod tests {
             "createdAt": created_at, "url": format!("https://github.com/o/r/pull/{number}"),
         });
         review::parse_detail(&json.to_string(), "o", "r").unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn auto_archive_keeps_what_turns_up_after_it_looked(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let head = |folder: &str| {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(folder)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let commit = "git -c user.name=T -c user.email=t@e.test commit -q --no-gpg-sign";
+        let scripts = [
+            ("clean", "true".to_owned(), None),
+            ("wrote", "echo hello > handoff.txt".to_owned(), Some("may have written them")),
+            // Deleting the branch would lose it.
+            (
+                "committed",
+                format!("{commit} --allow-empty -m late"),
+                Some("commits that are not in the pull request"),
+            ),
+        ];
+        for (number, (branch, script, told)) in (1..).zip(scripts) {
+            let folder = add_second_worktree(&scratch, branch, &view, cx);
+            set_archive_script(&scratch, &script, &view, cx);
+            let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
+            detail.head_ref_name = branch.to_owned();
+            detail.head_ref_oid = head(&folder);
+            let watch = super::Watch { worktree_path: Some(folder.clone()), ..Default::default() };
+            let url = detail.url.clone();
+            core.update(cx, |core, cx| core.auto_archive(&url, &watch, &detail, true, cx));
+
+            let branch_ref = format!("refs/heads/{branch}");
+            let Some(told) = told else {
+                eventually(cx, "the worktree is archived", |cx| {
+                    core.read_with(cx, |core, _| {
+                        !core.worktrees.values().flatten().any(|it| it.path == folder)
+                    })
+                });
+                assert!(!std::path::Path::new(&folder).exists());
+                continue;
+            };
+            let mut notice = String::new();
+            eventually(cx, "the user is told", |cx| {
+                let text = core.read_with(cx, |core, _| core.notice.clone_text());
+                notice = text.unwrap_or_default();
+                notice.contains(&format!("{branch} was not archived after all"))
+            });
+            assert!(notice.contains(told), "{notice}");
+            assert!(std::path::Path::new(&folder).join("notes.txt").exists());
+            git(&scratch.repo, &["rev-parse", "--verify", "--quiet", &branch_ref]);
+        }
     }
 
     #[gpui_kit::test]

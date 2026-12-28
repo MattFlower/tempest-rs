@@ -9,8 +9,8 @@ use super::diff_filter::{
 };
 use super::{
     BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
-    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms,
-    symlink_modified_ms,
+    UNCOMMITTED_STATUS, VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp,
+    path_modified_ms, symlink_modified_ms,
 };
 use crate::types::VcsType;
 
@@ -713,7 +713,7 @@ impl VcsProvider for GitProvider {
     }
 
     fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError> {
-        let out = self.run(&["status", "--porcelain", "--untracked-files=all"], worktree_path)?;
+        let out = self.run(&UNCOMMITTED_STATUS, worktree_path)?;
         Ok(!out.trim().is_empty())
     }
 
@@ -860,23 +860,28 @@ impl VcsProvider for GitProvider {
 
     fn archive_worktree_checked(
         &self,
-        _name: &str,
+        name: &str,
         path: &Path,
         allow_dirty: bool,
     ) -> Result<(), VcsError> {
-        if path == self.repo_path {
-            return Err(VcsError::new("Cannot archive main worktree"));
-        }
-        if allow_dirty {
-            return self
-                .run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path)
-                .map(drop);
+        if allow_dirty || path == self.repo_path {
+            return self.archive_worktree(name, path);
         }
         if self.has_uncommitted_changes(path)? {
             return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
         }
         // Clean-only approval: omit `--force` so Git itself refuses if the tree became dirty.
-        self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path).map(drop)
+        let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
+        let Err(refused) = removed else {
+            return Ok(());
+        };
+        match self.has_uncommitted_changes(path) {
+            Ok(true) => Err(VcsError::new(DIRTY_WORKTREE_ERROR)),
+            // Git never removes a worktree with submodules in it unforced.
+            // All that `--force` skips besides is the check just made again.
+            Ok(false) => self.archive_worktree(name, path),
+            Err(_) => Err(refused),
+        }
     }
 
     fn rename_worktree(

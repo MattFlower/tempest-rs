@@ -569,6 +569,10 @@ impl VcsProvider for JjProvider {
         if !out.trim().is_empty() {
             return Ok(true);
         }
+        self.has_changes_in_no_commit(workspace_path)
+    }
+
+    fn has_changes_in_no_commit(&self, workspace_path: &Path) -> Result<bool, VcsError> {
         // Files outside `snapshot.auto-track` or above `snapshot.max-new-file-size`
         // do not appear in `@`'s diff. Compare non-ignored on-disk entries against
         // `@`'s tracked file list and fail closed on any unknown/unreadable entry.

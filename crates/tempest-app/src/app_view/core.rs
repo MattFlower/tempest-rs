@@ -467,6 +467,8 @@ pub(crate) struct AppCore {
     /// What each of those terminals was last told is in the way of that,
     /// which is all that its next request can confirm.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
+    /// Worktrees being archived, and what each gets back if it is kept.
+    pub(super) set_aside: HashMap<String, super::dialogs::SetAside>,
     /// Primary pane tree per worktree path.
     pub(super) trees: HashMap<String, PaneNode>,
     /// Terminals by `(worktree_path, terminal_id)`.
@@ -1058,6 +1060,7 @@ impl AppCore {
             titles_read: HashMap::new(),
             archives_asked: HashMap::new(),
             archives_told: HashMap::new(),
+            set_aside: HashMap::new(),
             trees: HashMap::new(),
             terminals: HashMap::new(),
             save_scheduled: false,

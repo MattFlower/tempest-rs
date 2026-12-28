@@ -27,7 +27,7 @@ use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
 use tempest_core::vcs::BaseSpec;
-use tempest_core::worktree::{Worktree, holds};
+use tempest_core::worktree::{UnsavedWork, Worktree, holds};
 use tempest_hc::{HcTerminal, labels};
 
 use super::AppView;
@@ -497,8 +497,8 @@ impl AppCore {
                 let busy = this.busy_tabs(&worktree.path, &terminal_id, &terminals, cx);
                 let told = this.archives_told.get(&terminal_id).cloned().unwrap_or_default();
                 let changes = changes.map_err(|error| error.0);
-                let (verdict, report) =
-                    ArchiveVerdict::on(&request, &told, busy, changes, now_ms());
+                let now = now_ms();
+                let (verdict, report) = ArchiveVerdict::on(&request, &told, busy, changes, now);
                 if verdict != ArchiveVerdict::Archiving {
                     return Some((verdict, Some(report), Vec::new()));
                 }
@@ -508,7 +508,13 @@ impl AppCore {
                     format!("Archiving {}, as an agent in it asked.", worktree.label()),
                     cx,
                 );
-                this.archive_worktree_now(worktree, None, None, cx);
+                // It is gone by the time its archive script writes something,
+                // so the user is told of that (`kept_notice`).
+                let work = match told.confirms_loss(&request, now) {
+                    true => UnsavedWork::Discard,
+                    false => UnsavedWork::Keep,
+                };
+                this.archive_worktree_now(worktree, None, work, cx);
                 Some((verdict, None, there))
             });
             let Ok(Some((verdict, report, there))) = decided else {
@@ -3235,7 +3241,7 @@ mod tests {
         // Archive sibling and immediately create a brand-new unrelated worktree at the same path!
         {
             let mut mgr = manager.lock();
-            mgr.archive_worktree_deleting_branch(&sibling_id, None).unwrap();
+            mgr.archive_worktree(&sibling_id, false).unwrap();
             let replacement = mgr
                 .create_worktree(&repo_id, &sibling_name, Some("unrelated-work"), false)
                 .unwrap();
@@ -3877,7 +3883,7 @@ mod tests {
         became_busy.store(false, Ordering::SeqCst);
         {
             let mut mgr = manager.lock();
-            mgr.archive_worktree_deleting_branch(&winner_id, None).unwrap();
+            mgr.archive_worktree(&winner_id, false).unwrap();
         }
         assert!(!Path::new(&winner).exists());
         view.update_in(cx, |app, window, cx| {
@@ -4769,7 +4775,7 @@ mod tests {
             c.worktrees.values().flatten().find(|w| w.path == wt1).cloned().unwrap()
         });
         core.update(cx, |c, cx| {
-            c.archive_worktree_now(wt1_obj, None, None, cx);
+            c.archive_worktree_now(wt1_obj, None, tempest_core::worktree::UnsavedWork::Keep, cx);
         });
         eventually(cx, "wt1 archived and win3 unassigned", |cx| {
             !Path::new(&wt1).exists()
@@ -5081,7 +5087,9 @@ mod archive_tests {
     use tempest_term::hosted::SessionHost;
 
     use super::super::AppView;
-    use super::super::test_support::{Scratch, add_second_worktree, app_on_repo, eventually, git};
+    use super::super::test_support::{
+        Scratch, add_second_worktree, app_on_repo, eventually, git, set_archive_script,
+    };
     use super::*;
     use crate::host_fs::test_support::ScratchHost;
     use crate::palette::ScriptChoice;
@@ -5298,6 +5306,51 @@ mod archive_tests {
         });
         assert!(live(&host, &elsewhere), "another worktree's go on");
         assert!(branch_exists(&scratch, "done-with"), "its branch is kept");
+    }
+
+    #[gpui_kit::test]
+    fn what_turns_up_after_an_agent_was_answered_is_kept_and_the_user_told(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start("archive-late") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let kept = add_second_worktree(&scratch, "kept", &view, cx);
+        let agreed = add_second_worktree(&scratch, "agreed", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        connect(&host, &view, cx);
+        let start = |id: &str, folder: &str| {
+            terminal(&host.client, id, "claude", folder, agent_that_is("working"))
+        };
+        let (asking, other) = (start("asking", &kept), start("other", &agreed));
+        list(&host, &view, cx);
+
+        // It was told of no changes, so agreeing to lose them counts for nothing.
+        ask(&host, &asking, ArchiveRequest::new(false, true, now_ms()), &view, cx);
+        let mut notice = String::new();
+        eventually(cx, "the user is told", |cx| {
+            let told = view.read_with(cx, |app, cx| app.core.read(cx).notice.clone_text());
+            notice = told.unwrap_or_default();
+            notice.contains("not archived")
+        });
+        assert!(notice.contains("kept was not archived after all"), "{notice}");
+        assert!(notice.contains("it has uncommitted changes"), "{notice}");
+        assert!(notice.contains("Its archive script may have written them"), "{notice}");
+        assert!(Path::new(&kept).join("handoff.txt").exists() && listed(&view, &kept, cx));
+        eventually(cx, "the agent that asked ends", |_| !live(&host, &asking));
+
+        // Where it was told of some and that was confirmed, the script's go as well.
+        std::fs::write(Path::new(&agreed).join("notes.txt"), "not committed\n").unwrap();
+        let first = ArchiveRequest::new(false, false, now_ms());
+        ask(&host, &other, first, &view, cx);
+        let told = answer(&host, &other, first, cx);
+        assert!(matches!(told, ArchiveVerdict::Unconfirmed { uncommitted_changes: true, .. }));
+        ask(&host, &other, ArchiveRequest::new(false, true, now_ms()), &view, cx);
+        eventually(cx, "the worktree is archived", |cx| {
+            !Path::new(&agreed).exists() && !listed(&view, &agreed, cx)
+        });
     }
 
     #[gpui_kit::test]

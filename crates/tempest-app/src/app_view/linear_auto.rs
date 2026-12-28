@@ -3976,7 +3976,12 @@ mod tests {
         // Archiving TEM-2 moves it to "Shipped" and frees a slot so TEM-3 is picked up!
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.archive_worktree_now(tem2_wt.clone(), None, None, cx);
+                core.archive_worktree_now(
+                    tem2_wt.clone(),
+                    None,
+                    tempest_core::worktree::UnsavedWork::Keep,
+                    cx,
+                );
             });
         });
         eventually(cx, "TEM-2 moved to Shipped and TEM-3 picked up into Working", |cx| {
@@ -4058,7 +4063,14 @@ mod tests {
                 .unwrap()
         });
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, cx| core.archive_worktree_now(wt.clone(), None, None, cx));
+            app.core.update(cx, |core, cx| {
+                core.archive_worktree_now(
+                    wt.clone(),
+                    None,
+                    tempest_core::worktree::UnsavedWork::Keep,
+                    cx,
+                )
+            });
         });
         eventually(cx, "TEM-20 archived", |cx| {
             view.read_with(cx, |app, cx| {
@@ -4288,7 +4300,12 @@ mod tests {
         });
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.archive_worktree_now(wt_51.clone(), None, None, cx);
+                core.archive_worktree_now(
+                    wt_51.clone(),
+                    None,
+                    tempest_core::worktree::UnsavedWork::Keep,
+                    cx,
+                );
             });
         });
         eventually(cx, "TEM-51 archived", |cx| {
@@ -4341,7 +4358,12 @@ mod tests {
         // whose previous archive kept its branch picks up on a suffixed branch.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
-                core.archive_worktree_now(wt_52.clone(), None, None, cx);
+                core.archive_worktree_now(
+                    wt_52.clone(),
+                    None,
+                    tempest_core::worktree::UnsavedWork::Keep,
+                    cx,
+                );
             });
         });
         eventually(cx, "TEM-52 moved to Done on archive", |cx| {

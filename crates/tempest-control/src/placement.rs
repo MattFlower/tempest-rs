@@ -295,13 +295,16 @@ impl<'a> ContestantPlacer<'a> {
         if let Some(known) = self.asked.borrow().get(machine) {
             return Ok(known.clone());
         }
-        let found = match self
-            .host_folders
-            .repo_for(machine, &self.repo_path, self.origin.as_deref())
-            .cloned()
-        {
+        let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
+        let known = tempest_core::host_worktrees::clone_to_use(
+            &runner,
+            &self.host_folders,
+            machine,
+            &self.repo_path,
+            self.origin.as_deref(),
+        )?;
+        let found = match known.cloned() {
             Some(repo) => {
-                let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
                 tempest_core::host_worktrees::ensure_commit(&runner, &repo.path, &self.base_commit)?
                     .then_some(repo)
             }

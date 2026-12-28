@@ -1608,8 +1608,9 @@ impl HostFolders {
 
     /// Every repository kept on `machine` for the one at `local_repo` here,
     /// in the order [`Self::repo_for`] prefers them: those linked to it, then
-    /// the others whose remote is `origin`. A host can keep more than one
-    /// clone of a repository.
+    /// the others whose remote is `origin`, those for which that is certain
+    /// first ([`RemoteId::may_be`]; `host_worktrees::clone_to_use` asks the rest).
+    /// A host can keep more than one clone of a repository.
     pub fn repos_for(
         &self,
         machine: &str,
@@ -1620,8 +1621,14 @@ impl HostFolders {
         let origin = origin.and_then(RemoteId::of);
         let on_machine = || self.repos.iter().filter(|repo| repo.machine == machine);
         let linked = on_machine().filter(|repo| is_linked(repo));
-        let by_origin = on_machine()
-            .filter(|repo| !is_linked(repo) && origin.is_some() && repo.origin == origin);
+        let has_origin = |repo: &HostRepo, is_certain: bool| {
+            repo.origin.as_ref().zip(origin.as_ref()).is_some_and(|(on_record, origin)| {
+                on_record.may_be(origin) && (on_record == origin) == is_certain
+            })
+        };
+        let by_origin = [true, false].into_iter().flat_map(|is_certain| {
+            on_machine().filter(move |repo| !is_linked(repo) && has_origin(repo, is_certain))
+        });
         linked.chain(by_origin).collect()
     }
 
@@ -1717,8 +1724,8 @@ impl HostFolders {
     pub fn saw_remote(&mut self, machine: &str, path: &str, now: Option<&RemoteId>) {
         let kept = self.repos.iter_mut().find(|kept| kept.machine == machine && kept.path == path);
         if let Some(kept) = kept
-            && kept.origin.is_some()
-            && kept.origin.as_ref() != now
+            && let Some(on_record) = &kept.origin
+            && !now.is_some_and(|now| on_record.may_be(now))
         {
             kept.managed = false;
         }

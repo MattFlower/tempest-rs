@@ -1771,7 +1771,7 @@ impl Control {
             start_from = Some(start.branch);
         }
         let allowed = self.manager().repo_settings(&repo.path).automatic_hosts.unwrap_or_default();
-        let (placed, host_repo) = self.place_worktree(&repo, &want, &allowed)?;
+        let (placed, host_repo, unsure) = self.place_worktree(&repo, &want, &allowed)?;
         let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
         if let Placement::Host { machine, because } = placed.placement {
             let host_repo = host_repo.ok_or_else(|| {
@@ -1814,6 +1814,13 @@ impl Control {
             }
             _ => None,
         };
+        let busy_note = busy_note.map(|note| match unsure.is_empty() {
+            true => note,
+            false => format!(
+                "{note} Whether a clone is kept could not be told of {}, which may have room.",
+                unsure.join(", ")
+            ),
+        });
 
         let mut linked_issue = None;
         let mut pr_url = None;
@@ -1998,23 +2005,42 @@ impl Control {
     /// Decide which machine a new worktree of `repo` is made on, and
     /// reserve its room there. With a host, also the clone kept there that
     /// it is to be a worktree of. Only the hosts `allowed` are chosen; one
-    /// asked for by name need not be.
+    /// asked for by name need not be. Last come the hosts that were not chosen as
+    /// they could not say whether they keep one.
     fn place_worktree(
         &mut self,
         repo: &SourceRepo,
         want: &Want,
         allowed: &AutomaticHosts,
-    ) -> Result<(Placed, Option<hosts::HostRepo>), ControlError> {
+    ) -> Result<(Placed, Option<hosts::HostRepo>, Vec<String>), ControlError> {
         let host_folders = hosts::HostFolders::load(&self.paths);
         let config = self.manager().config().placement.clone().unwrap_or_default();
         let origin = match want {
             Want::Here => None,
             _ => self.manager().origin_url(&repo.path),
         };
-        let kept = |machine: &str| host_folders.repo_for(machine, &repo.path, origin.as_deref());
+        let ask = |machine: &str| {
+            let runner =
+                crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
+            tempest_core::host_worktrees::clone_to_use(
+                &runner,
+                &host_folders,
+                machine,
+                &repo.path,
+                origin.as_deref(),
+            )
+        };
+        let mut named = None;
         if let Want::Host(machine) = want {
             self.check_host_reachable(machine)?;
-            if kept(machine).is_none() {
+            named = ask(machine).map_err(|error| {
+                ControlError::new(
+                    503,
+                    "host_unreachable",
+                    format!("{machine} could not be asked about its clone: {error}"),
+                )
+            })?;
+            if named.is_none() {
                 return Err(ControlError::new(
                     400,
                     "host_repo_missing",
@@ -2025,6 +2051,10 @@ impl Control {
                 ));
             }
         }
+        // The clone each host was chosen for. One that cannot be told about is no
+        // reason to choose its host.
+        let found = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let unsure = std::cell::RefCell::new(Vec::new());
         let placed = crate::placement::place_new_worktree(
             &self.hc,
             &self.paths,
@@ -2032,10 +2062,18 @@ impl Control {
             &host_folders,
             allowed,
             want,
-            &|machine| kept(machine).is_some(),
+            &|machine| {
+                let clone = ask(machine).unwrap_or_else(|_| {
+                    unsure.borrow_mut().push(one_line(machine));
+                    None
+                });
+                found.borrow_mut().insert(machine.to_owned(), clone);
+                clone.is_some()
+            },
         );
-        let host_repo = placed.placement.machine().and_then(kept).cloned();
-        Ok((placed, host_repo))
+        let chosen = |machine: &str| found.borrow().get(machine).copied().flatten();
+        let host_repo = named.or_else(|| placed.placement.machine().and_then(chosen)).cloned();
+        Ok((placed, host_repo, unsure.take()))
     }
 
     /// Refuse a host asked for by name that herdr-core does not know or

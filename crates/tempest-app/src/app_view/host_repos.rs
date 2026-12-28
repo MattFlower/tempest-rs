@@ -1047,9 +1047,16 @@ impl AppView {
                     if let Some(None) = on_record {
                         return Ok((runner, chosen, None, origin, prepare));
                     }
-                    let known = on_record
-                        .flatten()
-                        .or_else(|| folders.repo_for(&machine, local, origin.as_deref()));
+                    let known = match on_record.flatten() {
+                        Some(clone) => Some(clone),
+                        None => host_worktrees::clone_to_use(
+                            &runner,
+                            &folders,
+                            &machine,
+                            local,
+                            origin.as_deref(),
+                        )?,
+                    };
                     let used = match known {
                         Some(clone) => usable_clone(&runner, clone)?.cloned(),
                         None => None,
@@ -2135,6 +2142,18 @@ mod tests {
         let unasked = || panic!("the machine was asked");
         assert_eq!(repo_to_link(&id, &named[..1], unasked), None);
 
+        // On a server that may tell capitals apart, both can be here. This id is
+        // from before they counted, so the clone's own remote says which it is.
+        let old =
+            serde_json::json!("5b759bcc0f14e50f9378370200732dfccaaf293a0053cc276b9d426bce263743");
+        let old: RemoteId = serde_json::from_value(old).unwrap();
+        let both = [here("/small", "git@a.test:team/app"), here("/big", "git@a.test:team/App")];
+        assert_eq!(repo_to_link(&old, &both, || has("https://a.test/team/App")), Some("/big"));
+        assert_eq!(repo_to_link(&old, &both, || has("https://a.test/team/app")), Some("/small"));
+        assert_eq!(repo_to_link(&old, &both, || has("https://a.test/Team/app")), None);
+        // One saved since is of one of them alone.
+        assert_eq!(repo_to_link(&id, &both, || has("https://a.test/team/App")), None);
+
         // As saved before TEM-148: the digest of `[2001/team/app`, whichever
         // server it was.
         let old = "fc1ad158f1bfcea3152d64c0e692166f77ece3ea838e3bb1d779da082c939cf5";
@@ -2151,6 +2170,24 @@ mod tests {
         let mixed = [named[1].clone(), on_ipv6[0].clone()];
         let other = RemoteId::of("git@a.test:team/old").unwrap();
         assert_eq!(repo_to_link(&other, &mixed, || has("git@a.test:team/app")), None);
+    }
+
+    #[test]
+    fn a_found_clone_is_linked_to_the_repository_whose_capitals_it_has() {
+        let here = |path: &str, url: &str| (path.to_owned(), url.to_owned());
+        let both = [here("/small", "git@a.test:team/app"), here("/big", "git@a.test:team/App")];
+        let linked = |url: &str, origins: &[(String, String)]| {
+            let there = RepoProbe {
+                main: "/srv/app".into(),
+                toplevel: "/srv/app".into(),
+                origin: Some(url.into()),
+            };
+            found_repo("box", &there, origins).local_repo
+        };
+        assert_eq!(linked("https://a.test/team/App.git", &both).as_deref(), Some("/big"));
+        assert_eq!(linked("https://a.test/team/App.git", &both[..1]), None);
+        let github = [here("/app", "git@github.com:owner/app")];
+        assert_eq!(linked("https://github.com/Owner/App", &github).as_deref(), Some("/app"));
     }
 
     #[test]

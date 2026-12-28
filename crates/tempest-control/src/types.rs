@@ -139,8 +139,8 @@ pub struct ControlError {
     pub code: String,
     pub message: String,
     pub exit_code: ExitCode,
-    /// The agent that was to be started may be running all the same. The
-    /// message says so too, and which to look for.
+    /// The agent that was to be started, or one of a fan-out run's, may be
+    /// running all the same. The message says so too, and which to look for.
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent_may_be_running: bool,
 }

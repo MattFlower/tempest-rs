@@ -15,9 +15,8 @@ use std::io::{self, Read};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -26,6 +25,7 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
+use crate::redact::{without_secrets_in_output, without_sign_ins};
 use crate::types::VcsType;
 use crate::vcs::{
     BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
@@ -646,34 +646,10 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
     }
 }
 
-/// That a script failed and what it said, to be shown ([`without_sign_ins`]).
+/// That a script failed and what it said, to be shown ([`without_secrets_in_output`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    let said = hiding_in_escaped_too(&result.output, without_sign_ins);
+    let said = without_secrets_in_output(&result.output);
     format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
-}
-
-/// `said` with what `hide` leaves out of its addresses, also of one written with
-/// `https:\/\/`, as JSON may have it: `hide` would not know that for an address.
-/// One with nothing to hide stays as it was written.
-pub(crate) fn hiding_in_escaped_too(said: &str, hide: impl Fn(&str) -> String) -> String {
-    static ADDRESS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#":\\*/\\*/[^\s"<>`]*"#).expect("a valid pattern"));
-    static SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
-    let read = |line: &str| {
-        let plain = |address: &Captures<'_>| SLASH.replace_all(&address[0], "/").into_owned();
-        ADDRESS.replace_all(line, plain).into_owned()
-    };
-    // What `hide` finds depends on which address is the first of the line, and
-    // read, that can be another. So both are tried, and what hides more is shown.
-    let shown = |line: &str| {
-        let written = hide(line);
-        let plain = read(&written);
-        let (hidden, read_first) = (hide(&plain), hide(&read(line)));
-        let left = |text: &str| (text.chars().filter(|c| *c != '…').count(), text.chars().count());
-        let hidden = if left(&read_first) < left(&hidden) { read_first } else { hidden };
-        if hidden == plain { written } else { hidden }
-    };
-    said.split_inclusive('\n').map(shown).collect()
 }
 
 struct RepoEntry {
@@ -701,19 +677,6 @@ pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
     let values: Vec<&str> = printed.split_terminator('\0').collect();
     let url = values.rsplit(|value| value.is_empty()).next()?.first()?;
     (!url.contains('\n')).then(|| (*url).to_owned())
-}
-
-/// What git said, with `…` for all between the start of an address and the
-/// last `@` of its line. That can be more than a sign-in, but a password
-/// someone typed in unescaped can have anything in it, spaces too.
-pub fn without_sign_ins(said: &str) -> String {
-    let shown = |line: &str| match (line.find("://"), line.rfind('@')) {
-        (Some(scheme), Some(at)) if scheme < at => {
-            format!("{}://…{}", &line[..scheme], &line[at..])
-        }
-        _ => line.to_owned(),
-    };
-    said.split_inclusive('\n').map(shown).collect()
 }
 
 /// Whether a worktree may be called this: one plain directory name.
@@ -2298,8 +2261,12 @@ mod tests {
             (r"'s/a\/b/c/' for https:\/\/me:x@a.test\/b", r"'s/a\/b/c/' for https://…@a.test/b"),
             (r"'s/a\/b/c/' for https:\/\/a.test\/b", r"'s/a\/b/c/' for https:\/\/a.test\/b"),
             (r"https:\\/\\/me:x@a.test", "https://…@a.test"),
+            // As on a host, nor is its query shown, or what looks like a token in it.
+            ("no https://a.test/b?access_token=s3cret", "no https://a.test/b?…"),
+            (r"no https:\/\/a.test\/b?access_token=s3cret", "no https://a.test/b?…"),
+            ("no https://a.test/a1b2c3d4e5f6a7b8c9d0/b", "no https://a.test/…/b"),
         ] {
-            assert_eq!(hiding_in_escaped_too(said, without_sign_ins), shown);
+            assert_eq!(without_secrets_in_output(said), shown);
         }
     }
 

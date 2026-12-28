@@ -817,6 +817,15 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
     ControlError { agent_may_be_running: true, ..failed(message) }
 }
 
+/// Why a fan-out run ended early. Whoever asked gets no run to look in, so this
+/// has to say of which contestants `unsure` told that they may be running.
+fn cut_short(status: u16, code: &str, message: String, unsure: &[String]) -> ControlError {
+    let message = std::iter::once(&message).chain(unsure).map(String::as_str);
+    let message = message.collect::<Vec<_>>().join("\n");
+    let agent_may_be_running = !unsure.is_empty();
+    ControlError { agent_may_be_running, ..ControlError::new(status, code, message) }
+}
+
 fn worktree_name_from_path(path: &str) -> Option<String> {
     path.rsplit('/').find(|part| !part.is_empty()).map(str::to_owned)
 }
@@ -2407,6 +2416,8 @@ impl Control {
             contestants: Vec::with_capacity(plan.contestants.len()),
         };
 
+        // What was said of each contestant that may be running although its launch failed.
+        let mut unsure: Vec<String> = Vec::new();
         for planned in plan.contestants {
             reservation.touch();
             let created = match placer.create(
@@ -2442,10 +2453,11 @@ impl Control {
                     } else {
                         String::new()
                     };
-                    return Err(ControlError::new(
+                    return Err(cut_short(
                         400,
                         "workspace_create_failed",
                         format!("{error}{note}"),
+                        &unsure,
                     ));
                 }
             };
@@ -2469,7 +2481,12 @@ impl Control {
 
             let (agent_id, launch_error) = match launched {
                 Ok(result) => (Some(result.id), None),
-                Err(error) => (None, Some(error.message)),
+                Err(error) => {
+                    if error.agent_may_be_running {
+                        unsure.push(format!("{}: {}", created.worktree_name, error.message));
+                    }
+                    (None, Some(error.message))
+                }
             };
 
             let is_initial = run.contestants.is_empty();
@@ -2490,7 +2507,7 @@ impl Control {
             });
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {
-                return Err(ControlError::new(
+                return Err(cut_short(
                     500,
                     "run_persist_failed",
                     format!(
@@ -2498,6 +2515,7 @@ impl Control {
                         run.contestants.len(),
                         run.id
                     ),
+                    &unsure,
                 ));
             }
         }

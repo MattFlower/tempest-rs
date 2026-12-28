@@ -425,7 +425,7 @@ fn home_started_from(url: &str) -> Option<&str> {
         Some((scheme, rest)) => {
             let (authority, path) = rest.split_once('/')?;
             let from_home = first_is_home(&percent_decode(path));
-            (authority, from_home && host_worktrees::is_over_ssh(scheme))
+            (authority, from_home && crate::redact::is_over_ssh(scheme))
         }
         None => {
             let (authority, path) = url.split_once(':')?;

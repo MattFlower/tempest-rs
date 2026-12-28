@@ -390,10 +390,13 @@ fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
-    let read = |texts: &[&str]| -> BTreeSet<String> {
-        texts.iter().map(|text| percent_decode(text)).collect()
-    };
-    let (read_parts, read_values) = (read(parts), read(values));
+    let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    // A server reads a `+` in a query as a space.
+    let read_values: BTreeSet<String> = values
+        .iter()
+        .flat_map(|value| [percent_decode(value), percent_decode(&value.replace('+', " "))])
+        .filter(|value| !value.trim().is_empty())
+        .collect();
     // A short value can be in a word that has nothing to do with it.
     let alone = |value: &str, pattern: String| {
         let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
@@ -2319,6 +2322,8 @@ mod tests {
             ("token=s3cret", "no s3crets here", "no s3crets here"),
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
+            ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
+            ("token=+", "no token here", "no token here"),
             ("token=", "no token", "no token"),
         ] {
             let url = format!("https://forge.test/app.git?{asks}");

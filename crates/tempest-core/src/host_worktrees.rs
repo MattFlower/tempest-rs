@@ -332,6 +332,11 @@ const PHYSICAL_SCRIPT: &str = "cd -P -- \"$1\" && pwd -P";
 /// when it is not one (or is bare, or a submodule's): a plain folder. `Err`
 /// when git could not tell: it was too slow, or cannot read the repository.
 pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
+    // What kept a command from being run at all can name an address too.
+    read_repo(runner, dir).map_err(|error| without_sign_ins(&error))
+}
+
+fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
     // In English, to be told apart below.
     let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute"];
     let ask = [&ask[..], &["--show-toplevel", "--git-common-dir"]].concat();
@@ -2065,6 +2070,28 @@ mod tests {
         );
         let probe = probe_repo(&runner, &repo).unwrap().unwrap();
         assert_eq!(probe.origin.as_deref(), Some("https://forge.test/team/app.git"));
+
+        /// Does not get to run the commands with the argument it is given.
+        struct Unable(Scratch, &'static str);
+        impl HostRunner for Unable {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                match argv.contains(&self.1) {
+                    true => Err("no access to https://build:s3cret@forge.test/app".to_owned()),
+                    false => self.0.run(argv, cwd, within),
+                }
+            }
+        }
+        let mut unable = Unable(runner, "");
+        for argument in ["rev-parse", "remote", "--get-all"] {
+            unable.1 = argument;
+            let error = probe_repo(&unable, &repo).unwrap_err();
+            assert_eq!(error, "no access to https://…@forge.test/app", "{argument}");
+        }
     }
 
     #[test]

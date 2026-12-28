@@ -451,13 +451,13 @@ impl AppCore {
             .flat_map(|pane| pane.tabs.iter().map(|tab| tab.terminal_id.as_str()))
     }
 
-    /// The names of the scripts a worktree's Run pane is running.
-    pub(super) fn running_scripts(&self, worktree: &str, cx: &App) -> Vec<String> {
+    /// The scripts a worktree's Run pane is running: `(terminal_id, label)`.
+    pub(super) fn running_scripts(&self, worktree: &str, cx: &App) -> Vec<(String, String)> {
         let tabs = self.run_panes.get(worktree).map(|pane| pane.tabs.as_slice());
         tabs.unwrap_or_default()
             .iter()
             .filter(|tab| !tab.spawn_failed && tab.view.read(cx).exit_code().is_none())
-            .map(|tab| tab.label.clone())
+            .map(|tab| (tab.terminal_id.clone(), tab.label.clone()))
             .collect()
     }
 

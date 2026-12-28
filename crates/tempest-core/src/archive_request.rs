@@ -6,7 +6,12 @@
 //! because what it shows for the worktree goes with it. The two meet in
 //! labels on the asking terminal (`tempest_hc::labels::ARCHIVE` and
 //! `ARCHIVE_ANSWER`), which carry these as JSON.
+//!
+//! A confirmation counts only for what an earlier answer told the same
+//! terminal ([`ArchiveReport`]), so that nothing is ended or deleted that
+//! neither the agent nor the user knew of.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -21,9 +26,15 @@ pub const REQUEST_LIFETIME: Duration = Duration::from_secs(15);
 pub const ANSWER_WAIT: Duration = Duration::from_secs(20);
 const _: () = assert!(ANSWER_WAIT.as_secs() >= REQUEST_LIFETIME.as_secs() + 5);
 
-/// How much of a tab's name an answer carries, and how many tabs.
+/// How long what an answer told can be confirmed: a few minutes, for the
+/// agent to ask the user.
+pub const REPORT_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+/// How much of a tab's name an answer carries, how many tabs, and how much
+/// of an error.
 const NAME_CHARS: usize = 80;
 const MOST_TABS: usize = 20;
+const ERROR_CHARS: usize = 300;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,10 +43,11 @@ pub struct ArchiveRequest {
     pub id: u64,
     /// When it was made, in milliseconds since the epoch.
     pub at: u64,
-    /// Archive even though other tabs are busy.
+    /// Archive even though other tabs are busy, those it has been told of.
     #[serde(default)]
     pub confirm_busy: bool,
-    /// Archive even though changes that are not committed are lost.
+    /// Archive even though changes that are not committed are lost, if it
+    /// has been told of them.
     #[serde(default)]
     pub discard_changes: bool,
 }
@@ -78,35 +90,90 @@ pub enum ArchiveVerdict {
     Archiving,
     /// Nothing was done. Asked again with these confirmed, it will be.
     Unconfirmed {
-        /// The busy tabs, unless they were confirmed.
+        /// The busy tabs, but for those whose confirmation counted.
         busy_tabs: Vec<BusyTab>,
         /// How many more there are than are listed.
         #[serde(default)]
         more_busy_tabs: usize,
-        /// Changes not committed, unless they were confirmed.
+        /// Changes not committed, unless their confirmation counted.
         uncommitted_changes: bool,
+        /// Why it could not be told whether there are any. There may be, so
+        /// `uncommitted_changes` is set too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_unknown: Option<String>,
     },
     /// Nothing was done, and confirming would not change that.
     Refused { reason: String },
 }
 
+/// What a terminal has been told is in the way of archiving its worktree,
+/// which is all it can confirm. The app keeps the last one of each terminal.
+/// Started again it has none, and so tells once more.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveReport {
+    /// When it was told, in milliseconds since the epoch.
+    at: u64,
+    /// The IDs of the busy tabs. What each was doing is left out: it changes
+    /// all the time, and asking again for that might never end.
+    busy_tabs: HashSet<String>,
+    uncommitted_changes: bool,
+}
+
+impl ArchiveReport {
+    /// Whether it is recent enough to be confirmed. One from the future is
+    /// not: the clock was set back, and its age cannot be told.
+    fn stands(&self, now_ms: u64) -> bool {
+        now_ms
+            .checked_sub(self.at)
+            .is_some_and(|age| u128::from(age) <= REPORT_LIFETIME.as_millis())
+    }
+}
+
 impl ArchiveVerdict {
-    /// What to do about a request, given what archiving would interrupt or lose.
+    /// What to do about a request, given what archiving would interrupt or
+    /// lose and what the asking terminal was `told` before. Also what it has
+    /// been told once it has this answer.
+    ///
+    /// Each busy tab comes with an ID that stays its own while it is open.
+    /// `uncommitted_changes` is an error where that could not be told.
     pub fn on(
         request: &ArchiveRequest,
-        mut busy_tabs: Vec<BusyTab>,
-        uncommitted_changes: bool,
-    ) -> ArchiveVerdict {
-        if request.confirm_busy {
-            busy_tabs.clear();
+        told: &ArchiveReport,
+        busy_tabs: Vec<(String, BusyTab)>,
+        uncommitted_changes: Result<bool, String>,
+        now_ms: u64,
+    ) -> (ArchiveVerdict, ArchiveReport) {
+        let stands = told.stands(now_ms);
+        let (confirmed, mut unconfirmed): (Vec<_>, Vec<_>) = busy_tabs
+            .into_iter()
+            .partition(|(id, _)| stands && request.confirm_busy && told.busy_tabs.contains(id));
+        let more_busy_tabs = unconfirmed.len().saturating_sub(MOST_TABS);
+        unconfirmed.truncate(MOST_TABS);
+        let may_lose = uncommitted_changes != Ok(false);
+        // What was confirmed stays so for the next request, which has to
+        // confirm it along with the rest. Were it to age on its own, a user
+        // slow to answer could be asked about one thing after another for ever.
+        let report = ArchiveReport {
+            at: now_ms,
+            busy_tabs: confirmed.iter().chain(&unconfirmed).map(|(id, _)| id.clone()).collect(),
+            uncommitted_changes: may_lose,
+        };
+        let loss_confirmed = stands && request.discard_changes && told.uncommitted_changes;
+        let loses = may_lose && !loss_confirmed;
+        if unconfirmed.is_empty() && !loses {
+            return (ArchiveVerdict::Archiving, report);
         }
-        let uncommitted_changes = uncommitted_changes && !request.discard_changes;
-        if busy_tabs.is_empty() && !uncommitted_changes {
-            return ArchiveVerdict::Archiving;
-        }
-        let more_busy_tabs = busy_tabs.len().saturating_sub(MOST_TABS);
-        busy_tabs.truncate(MOST_TABS);
-        ArchiveVerdict::Unconfirmed { busy_tabs, more_busy_tabs, uncommitted_changes }
+        let changes_unknown = uncommitted_changes
+            .err()
+            .filter(|_| loses)
+            .map(|error| error.trim().chars().take(ERROR_CHARS).collect());
+        let verdict = ArchiveVerdict::Unconfirmed {
+            busy_tabs: unconfirmed.into_iter().map(|(_, tab)| tab).collect(),
+            more_busy_tabs,
+            uncommitted_changes: loses,
+            changes_unknown,
+        };
+        (verdict, report)
     }
 }
 
@@ -132,52 +199,133 @@ pub fn from_label<T: DeserializeOwned>(label: &str) -> Option<T> {
 mod tests {
     use super::*;
 
-    fn busy(count: usize) -> Vec<BusyTab> {
-        (0..count).map(|n| BusyTab::new(&format!("tab {n}"), None, "running make")).collect()
+    const NOW: u64 = 1_000_000;
+    const LIFETIME: u64 = REPORT_LIFETIME.as_millis() as u64;
+
+    fn ask(confirm_busy: bool, discard_changes: bool) -> ArchiveRequest {
+        ArchiveRequest::new(confirm_busy, discard_changes, NOW)
+    }
+
+    /// Busy tabs with these IDs, each named after its own.
+    fn busy(ids: &[&str]) -> Vec<(String, BusyTab)> {
+        ids.iter().map(|id| ((*id).to_owned(), BusyTab::new(id, None, "running make"))).collect()
+    }
+
+    /// An answer that names these.
+    fn unconfirmed(ids: &[&str], uncommitted_changes: bool) -> ArchiveVerdict {
+        ArchiveVerdict::Unconfirmed {
+            busy_tabs: busy(ids).into_iter().map(|(_, tab)| tab).collect(),
+            more_busy_tabs: 0,
+            uncommitted_changes,
+            changes_unknown: None,
+        }
     }
 
     #[test]
-    fn each_thing_in_the_way_is_confirmed_on_its_own() {
-        let ask = |confirm_busy, discard_changes| {
-            ArchiveRequest::new(confirm_busy, discard_changes, 1_000)
-        };
-        let on = |request, tabs, changes| ArchiveVerdict::on(&request, busy(tabs), changes);
+    fn a_confirmation_counts_only_for_what_was_told() {
+        let nothing = ArchiveReport::default();
+        for (confirm_busy, discard_changes) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let request = ask(confirm_busy, discard_changes);
+            let first = |ids: &[&str], changes| {
+                ArchiveVerdict::on(&request, &nothing, busy(ids), Ok(changes), NOW).0
+            };
+            // With nothing in the way there is nothing to confirm.
+            assert_eq!(first(&[], false), ArchiveVerdict::Archiving);
+            // Both are said at once, so that asking again once is enough.
+            assert_eq!(first(&["a"], true), unconfirmed(&["a"], true));
+            assert_eq!(first(&["a"], false), unconfirmed(&["a"], false));
+            assert_eq!(first(&[], true), unconfirmed(&[], true));
+        }
 
-        assert_eq!(on(ask(false, false), 0, false), ArchiveVerdict::Archiving);
-        // Both are said at once, so that asking again once is enough.
-        assert_eq!(
-            on(ask(false, false), 1, true),
-            ArchiveVerdict::Unconfirmed {
-                busy_tabs: busy(1),
-                more_busy_tabs: 0,
-                uncommitted_changes: true
-            }
-        );
+        let (_, told) = ArchiveVerdict::on(&ask(true, true), &nothing, busy(&["a"]), Ok(true), NOW);
+        let second = |request| ArchiveVerdict::on(&request, &told, busy(&["a"]), Ok(true), NOW + 1);
+        assert_eq!(second(ask(true, true)).0, ArchiveVerdict::Archiving);
         // Confirming one says nothing of the other.
-        assert_eq!(
-            on(ask(true, false), 1, true),
-            ArchiveVerdict::Unconfirmed {
-                busy_tabs: vec![],
-                more_busy_tabs: 0,
-                uncommitted_changes: true
-            }
-        );
-        assert_eq!(
-            on(ask(false, true), 1, true),
-            ArchiveVerdict::Unconfirmed {
-                busy_tabs: busy(1),
-                more_busy_tabs: 0,
-                uncommitted_changes: false
-            }
-        );
-        assert_eq!(on(ask(true, true), 1, true), ArchiveVerdict::Archiving);
+        assert_eq!(second(ask(false, false)).0, unconfirmed(&["a"], true));
+        assert_eq!(second(ask(false, true)).0, unconfirmed(&["a"], false));
+        let (verdict, told) = second(ask(true, false));
+        assert_eq!(verdict, unconfirmed(&[], true));
+        // That answer did not name the tab, but the next request confirms it again.
+        let third = ArchiveVerdict::on(&ask(true, true), &told, busy(&["a"]), Ok(true), NOW + 2);
+        assert_eq!(third.0, ArchiveVerdict::Archiving);
+
+        // Changes made since the worktree was told to have none.
+        let (_, told) =
+            ArchiveVerdict::on(&ask(true, true), &nothing, busy(&["a"]), Ok(false), NOW);
+        let second = ArchiveVerdict::on(&ask(true, true), &told, busy(&["a"]), Ok(true), NOW);
+        assert_eq!(second.0, unconfirmed(&[], true));
+    }
+
+    #[test]
+    fn only_tabs_that_got_busy_since_are_asked_about_again() {
+        let sure = ask(true, false);
+        let on = |told: &ArchiveReport, tabs| ArchiveVerdict::on(&sure, told, tabs, Ok(false), NOW);
+        let (_, told) = on(&ArchiveReport::default(), busy(&["a", "b"]));
+
+        // The same tab at something else, and one that is done.
+        let other = vec![("a".to_owned(), BusyTab::new("a", None, "running cargo"))];
+        assert_eq!(on(&told, other).0, ArchiveVerdict::Archiving);
+
+        let (verdict, told) = on(&told, busy(&["a", "b", "c"]));
+        assert_eq!(verdict, unconfirmed(&["c"], false));
+        assert_eq!(on(&told, busy(&["a", "b", "c"])).0, ArchiveVerdict::Archiving);
+    }
+
+    #[test]
+    fn what_was_told_can_be_confirmed_for_a_few_minutes() {
+        let sure = ask(true, true);
+        let on = |told: &ArchiveReport, now| {
+            ArchiveVerdict::on(&sure, told, busy(&["a"]), Ok(true), now)
+        };
+        let (_, told) = on(&ArchiveReport::default(), NOW);
+        assert_eq!(on(&told, NOW + LIFETIME).0, ArchiveVerdict::Archiving);
+        let (verdict, again) = on(&told, NOW + LIFETIME + 1);
+        assert_eq!(verdict, unconfirmed(&["a"], true));
+        assert_eq!(on(&again, NOW + LIFETIME + 2).0, ArchiveVerdict::Archiving);
+        // How old it is cannot be told after the clock was set back.
+        assert_eq!(on(&told, NOW - 1).0, unconfirmed(&["a"], true));
+
+        // A tab confirmed in time is not asked about again for having been
+        // told of before the others.
+        let late = NOW + LIFETIME - 1;
+        let (verdict, told) = ArchiveVerdict::on(&sure, &told, busy(&["a", "b"]), Ok(true), late);
+        assert_eq!(verdict, unconfirmed(&["b"], false));
+        let third = ArchiveVerdict::on(&sure, &told, busy(&["a", "b"]), Ok(true), late + LIFETIME);
+        assert_eq!(third.0, ArchiveVerdict::Archiving);
+    }
+
+    #[test]
+    fn changes_that_cannot_be_told_of_may_be_there() {
+        let unknown = || Err(format!("fatal: {}\n", "é".repeat(500)));
+        let on = |request, told: &ArchiveReport, changes| {
+            ArchiveVerdict::on(&request, told, vec![], changes, NOW)
+        };
+        let (verdict, told) = on(ask(false, true), &ArchiveReport::default(), unknown());
+        let ArchiveVerdict::Unconfirmed { uncommitted_changes: true, changes_unknown, .. } =
+            verdict
+        else {
+            panic!("there may be changes, not {verdict:?}");
+        };
+        let error = changes_unknown.unwrap();
+        assert!(error.starts_with("fatal: é") && error.chars().count() == ERROR_CHARS, "{error}");
+        // Losing whatever is there was agreed to.
+        assert_eq!(on(ask(false, true), &told, unknown()).0, ArchiveVerdict::Archiving);
+        assert_eq!(on(ask(false, true), &told, Ok(true)).0, ArchiveVerdict::Archiving);
+        assert_ne!(on(ask(true, false), &told, unknown()).0, ArchiveVerdict::Archiving);
     }
 
     #[test]
     fn an_answer_stays_small_enough_for_a_label() {
-        let mut tabs = busy(MOST_TABS + 3);
-        tabs[0] = BusyTab::new(&"é".repeat(500), Some("a-1".into()), "working");
-        let verdict = ArchiveVerdict::on(&ArchiveRequest::default(), tabs, false);
+        let ids: Vec<String> = (0..MOST_TABS + 3).map(|n| format!("tab {n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut tabs = busy(&ids);
+        tabs[0].1 = BusyTab::new(&"é".repeat(500), Some("a-1".into()), "working");
+        let sure = ask(true, false);
+        let on =
+            |told: &ArchiveReport| ArchiveVerdict::on(&sure, told, tabs.clone(), Ok(false), NOW);
+        let (verdict, told) = on(&ArchiveReport::default());
         let ArchiveVerdict::Unconfirmed { busy_tabs, more_busy_tabs, .. } = &verdict else {
             panic!("busy tabs are in the way");
         };
@@ -187,6 +335,11 @@ mod tests {
         let answer = ArchiveAnswer { id: 7, verdict };
         assert_eq!(from_label::<ArchiveAnswer>(&to_label(&answer)), Some(answer));
         assert_eq!(from_label::<ArchiveAnswer>(""), None);
+
+        // Those it left out were not told of. They are next.
+        let (verdict, told) = on(&told);
+        assert_eq!(verdict, unconfirmed(&ids[MOST_TABS..], false));
+        assert_eq!(on(&told).0, ArchiveVerdict::Archiving);
     }
 
     #[test]

@@ -230,8 +230,12 @@ impl AppCore {
 
     /// The files with unsaved edits in memory in built-in editors belonging to
     /// `worktree_path` (in its primary tree, any detached window, or any open
-    /// editor under that root).
-    pub(super) fn unsaved_editors_in_worktree(&self, worktree_path: &str, cx: &App) -> Vec<String> {
+    /// editor under that root): `(tab_id, file name)`.
+    pub(super) fn unsaved_editors_in_worktree(
+        &self,
+        worktree_path: &str,
+        cx: &App,
+    ) -> Vec<(String, String)> {
         let in_tabs: HashSet<&str> = self
             .all_trees()
             .into_iter()
@@ -241,7 +245,7 @@ impl AppCore {
             .collect();
         let wt_root = Path::new(worktree_path);
         let canon_wt = self.worktree_canon_cache.get(worktree_path);
-        let mut unsaved: Vec<String> = self
+        let mut unsaved: Vec<(String, String)> = self
             .editors
             .iter()
             .filter_map(|(tab_id, ed)| {
@@ -252,10 +256,10 @@ impl AppCore {
                         editor.path().starts_with(cw)
                             || editor.canonical_path().is_some_and(|cf| cf.starts_with(cw))
                     });
-                (editor.is_dirty() && belongs).then(|| editor.file_name())
+                (editor.is_dirty() && belongs).then(|| (tab_id.clone(), editor.file_name()))
             })
             .collect();
-        unsaved.sort();
+        unsaved.sort_by(|(a_tab, a), (b_tab, b)| (a, a_tab).cmp(&(b, b_tab)));
         unsaved
     }
 
@@ -421,7 +425,8 @@ impl AppCore {
 /// An agent asking for the worktree it works in to be archived
 /// (`archive_worktree`, `tempest_core::archive_request`). It asks and is
 /// answered through labels on its own terminal; nothing is archived while
-/// that would interrupt another tab or lose changes, until it says so.
+/// that would interrupt another tab or lose changes, until it has been told
+/// of that and then says so.
 impl AppCore {
     /// The agent in `terminal_id` asks for its worktree to be archived.
     /// `label` is the request as its terminal carries it.
@@ -466,7 +471,7 @@ impl AppCore {
             // would be ended unasked. The answer follows. The asking terminal
             // may end before it is there, which says the same.
             let decided = this.update(cx, |this, cx| {
-                let refused = |reason| Some((ArchiveVerdict::Refused { reason }, Vec::new()));
+                let refused = |reason| Some((ArchiveVerdict::Refused { reason }, None, Vec::new()));
                 let (terminals, changes) = match looked {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
@@ -489,21 +494,13 @@ impl AppCore {
                     Ok(worktree) => worktree,
                     Err(reason) => return refused(reason),
                 };
-                let changes = match changes {
-                    Ok(changes) => changes,
-                    // Losing whatever is there was agreed to.
-                    Err(_) if request.discard_changes => false,
-                    Err(error) => {
-                        return refused(format!(
-                            "whether it has uncommitted changes could not be told ({}).",
-                            error.0.trim()
-                        ));
-                    }
-                };
                 let busy = this.busy_tabs(&worktree.path, &terminal_id, &terminals, cx);
-                let verdict = ArchiveVerdict::on(&request, busy, changes);
+                let told = this.archives_told.get(&terminal_id).cloned().unwrap_or_default();
+                let changes = changes.map_err(|error| error.0);
+                let (verdict, report) =
+                    ArchiveVerdict::on(&request, &told, busy, changes, now_ms());
                 if verdict != ArchiveVerdict::Archiving {
-                    return Some((verdict, Vec::new()));
+                    return Some((verdict, Some(report), Vec::new()));
                 }
                 let there = this.terminals_in(&worktree.path, &terminals);
                 let there = there.into_iter().map(|(_, _, terminal)| terminal.clone()).collect();
@@ -512,16 +509,17 @@ impl AppCore {
                     cx,
                 );
                 this.archive_worktree_now(worktree, None, None, cx);
-                Some((verdict, there))
+                Some((verdict, None, there))
             });
-            let Ok(Some((verdict, there))) = decided else {
+            let Ok(Some((verdict, report, there))) = decided else {
                 return;
             };
-            cx.background_executor()
+            let answered = cx
+                .background_executor()
                 .spawn(async move {
                     let answer = to_label(&ArchiveAnswer { id: request.id, verdict });
                     let answer = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), answer)]);
-                    let _ = host.client().label(&address, &answer);
+                    let answered = host.client().label(&address, &answer).is_ok();
                     // Archiving ends the terminals of open tabs. One whose
                     // worktree has not been shown since the app started has no
                     // tab yet, and one from before a rename is not found by the
@@ -529,8 +527,19 @@ impl AppCore {
                     for terminal in there {
                         let _ = host.end(&terminal);
                     }
+                    // Later than this the agent may have stopped waiting.
+                    answered && !request.has_lapsed(now_ms())
                 })
                 .await;
+            // Only what the agent got to read can be confirmed. One that has
+            // ended asks nothing more.
+            if let Some(report) = report.filter(|_| answered) {
+                let _ = this.update(cx, |this, _| {
+                    if this.archives_asked.contains_key(&terminal_id) {
+                        this.archives_told.insert(terminal_id, report);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -618,28 +627,31 @@ impl AppCore {
 
     /// What archiving `path` would interrupt, other than in the terminal
     /// `asking` for it: agents and commands in its tabs, scripts in its Run
-    /// pane, and editors with unsaved changes.
+    /// pane, and editors with unsaved changes. Each comes with the ID of its
+    /// terminal, or for an editor that of its tab.
     fn busy_tabs(
         &self,
         path: &str,
         asking: &str,
         terminals: &BTreeMap<String, HcTerminal>,
         cx: &App,
-    ) -> Vec<BusyTab> {
-        let mut busy: Vec<BusyTab> = self
+    ) -> Vec<(String, BusyTab)> {
+        let mut busy: Vec<(String, BusyTab)> = self
             .terminals_in(path, terminals)
             .into_iter()
             .filter(|(id, _, _)| *id != asking)
             .filter_map(|(id, name, terminal)| {
                 let kind = terminal.labels.get(labels::KIND).map(String::as_str);
                 let agent = kind.and_then(AgentKind::parse).map(|_| id.to_owned());
-                Some(BusyTab::new(&name, agent, busy_doing(terminal)?))
+                Some((id.to_owned(), BusyTab::new(&name, agent, busy_doing(terminal)?)))
             })
             .collect();
-        let scripts = self.running_scripts(path, cx);
-        busy.extend(scripts.iter().map(|name| BusyTab::new(name, None, "running a script")));
+        let named = |doing: &'static str| {
+            move |(id, name): (String, String)| (id, BusyTab::new(&name, None, doing))
+        };
+        busy.extend(self.running_scripts(path, cx).into_iter().map(named("running a script")));
         let unsaved = self.unsaved_editors_in_worktree(path, cx);
-        busy.extend(unsaved.iter().map(|name| BusyTab::new(name, None, "holding unsaved changes")));
+        busy.extend(unsaved.into_iter().map(named("holding unsaved changes")));
         busy
     }
 }
@@ -5223,8 +5235,9 @@ mod archive_tests {
         list(&host, &view, cx);
         std::fs::write(Path::new(&worktree).join("notes.txt"), "not committed\n").unwrap();
 
-        // Both are said at once, and nothing has happened.
-        let first = ArchiveRequest::new(false, false, now_ms());
+        // Both are said at once, and nothing has happened: it had not been
+        // told of either, so confirming them counted for nothing.
+        let first = ArchiveRequest::new(true, true, now_ms());
         ask(&host, &asking, first, &view, cx);
         let ArchiveVerdict::Unconfirmed { busy_tabs, uncommitted_changes, .. } =
             answer(&host, &asking, first, cx)
@@ -5249,19 +5262,39 @@ mod archive_tests {
             ArchiveVerdict::Unconfirmed {
                 busy_tabs: Vec::new(),
                 more_busy_tabs: 0,
-                uncommitted_changes: true
+                uncommitted_changes: true,
+                changes_unknown: None
             }
         );
         assert!(Path::new(&worktree).exists());
 
+        // A tab that got busy since is asked about, and no other.
+        let late = terminal(client, "late", "claude", &worktree, agent_that_is("blocked"));
+        eventually(cx, "the late one has said it waits", |_| {
+            client.get(&late).unwrap().status.is_some()
+        });
         let third = ArchiveRequest::new(true, true, now_ms());
         ask(&host, &asking, third, &view, cx);
+        let waits = "waiting for the user's answer";
+        assert_eq!(
+            answer(&host, &asking, third, cx),
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![BusyTab::new("The late", Some("late".to_owned()), waits)],
+                more_busy_tabs: 0,
+                uncommitted_changes: false,
+                changes_unknown: None
+            }
+        );
+        assert!(Path::new(&worktree).exists() && live(&host, &late));
+
+        let fourth = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &asking, fourth, &view, cx);
         eventually(cx, "the worktree is archived", |cx| {
             !Path::new(&worktree).exists() && !listed(&view, &worktree, cx)
         });
         // Its terminals end, though none of them had a tab yet.
         eventually(cx, "its terminals end", |_| {
-            [&asking, &other, &idle, &shell].iter().all(|address| !live(&host, address))
+            [&asking, &other, &idle, &shell, &late].iter().all(|address| !live(&host, address))
         });
         assert!(live(&host, &elsewhere), "another worktree's go on");
         assert!(branch_exists(&scratch, "done-with"), "its branch is kept");
@@ -5297,7 +5330,7 @@ mod archive_tests {
             let started = view.read_with(cx, |app, cx| {
                 app.core.read(cx).run_terminals().filter(|(path, _, _)| *path == worktree).count()
             });
-            started == 2 && running(cx) == ["Server"]
+            started == 2 && running(cx).iter().map(|(_, name)| name).eq(["Server"])
         });
 
         let file = Path::new(&worktree).join("notes.txt").to_string_lossy().into_owned();
@@ -5353,6 +5386,11 @@ mod archive_tests {
             ]
         );
         assert!(Path::new(&worktree).exists());
+
+        // Told of all three, it can confirm all three.
+        let confirmed = ArchiveRequest::new(true, false, now_ms());
+        ask(&host, &asking, confirmed, &view, cx);
+        eventually(cx, "the worktree is archived", |_| !Path::new(&worktree).exists());
     }
 
     #[gpui_kit::test]
@@ -5378,6 +5416,23 @@ mod archive_tests {
         ask(&host, &own, confirmed, &view, cx);
         let reason = why(answer(&host, &own, confirmed, cx));
         assert!(reason.contains("repository's own folder"), "{reason}");
+
+        // Whether anything would be lost cannot be told, which it is told of
+        // before it can agree to that.
+        let broken = add_second_worktree(&scratch, "broken", &view, cx);
+        let in_broken = start("in-broken", &broken);
+        list(&host, &view, cx);
+        std::fs::write(Path::new(&broken).join(".git"), "not a git file\n").unwrap();
+        let first = ArchiveRequest::new(true, true, now_ms());
+        ask(&host, &in_broken, first, &view, cx);
+        let verdict = answer(&host, &in_broken, first, cx);
+        let ArchiveVerdict::Unconfirmed { uncommitted_changes: true, changes_unknown, .. } =
+            verdict
+        else {
+            panic!("there may be changes, not {verdict:?}");
+        };
+        assert!(changes_unknown.is_some());
+        assert!(Path::new(&broken).exists() && live(&host, &in_broken));
 
         // Too old: left in the label from before the app was opened.
         let old = ArchiveRequest::new(true, true, now_ms() - 60_000);

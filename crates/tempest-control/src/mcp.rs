@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tempest_core::archive_request::REPORT_LIFETIME;
 use tempest_core::browser::console::ConsoleFilter;
 use tempest_core::browser::protocol::{
     ActionResponse, CaptureRect, NavigateResponse, NavigateTarget, OpenResponse,
@@ -101,6 +102,7 @@ fn agent_choice(description: &str) -> Value {
 pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
     let enabled =
         |setting: fn(&McpToolConfig) -> Option<bool>| config.and_then(setting) != Some(false);
+    let confirmable = REPORT_LIFETIME.as_secs() / 60;
     let mut tools = Vec::new();
     if enabled(|config| config.show_webpage) {
         tools.push(tool(
@@ -189,11 +191,11 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "archive_worktree",
-            "Archive the worktree you are working in, as Archive in Tempest's sidebar does: its archive script runs, its directory is deleted and every tab in it ends, this conversation included. Its branch is kept, and a ticket linked to it may be moved to Done. Call it only when the user has asked for this worktree to be archived, and as the very last thing you do: say what you have to say first. Nothing is archived while other tabs in the worktree are busy (an agent working or waiting for an answer, a command or script running, an editor with unsaved changes) or it has uncommitted changes: the answer has archiving=false, lists them, and names the argument that confirms each. The repository's own folder cannot be archived.",
+            "Archive the worktree you are working in, as Archive in Tempest's sidebar does: its archive script runs, its directory is deleted and every tab in it ends, this conversation included. Its branch is kept, and a ticket linked to it may be moved to Done. Call it only when the user has asked for this worktree to be archived, and as the very last thing you do: say what you have to say first. Nothing is archived while other tabs in the worktree are busy (an agent working or waiting for an answer, a command or script running, an editor with unsaved changes) or it has uncommitted changes: the answer has archiving=false, lists them, and names the argument that confirms each. They confirm only what such an answer told you in the last few minutes, so call it without them first. The repository's own folder cannot be archived.",
             false,
             json!({
-                "confirm_busy": flag("Archive even though other tabs in the worktree are busy, ending what they are doing. Only after a call without it listed the busy tabs, and the user agrees to end them."),
-                "discard_changes": flag("Archive even though the worktree has uncommitted changes, which are deleted. Only after a call without it said so, and the user agrees to lose them."),
+                "confirm_busy": flag(&format!("Archive even though other tabs in the worktree are busy, ending what they are doing. Only when the user agrees to end them. It counts only for tabs that an answer listed in the last {confirmable} minutes: while any other is busy, nothing is archived and the answer lists it.")),
+                "discard_changes": flag(&format!("Archive even though the worktree has uncommitted changes, which are deleted. Only when the user agrees to lose them. It counts only if an answer said in the last {confirmable} minutes that there are some: if none did and there are, nothing is archived and the answer says so.")),
             }),
             &[],
         ),

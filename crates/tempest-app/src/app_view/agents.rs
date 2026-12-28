@@ -524,6 +524,7 @@ impl AppCore {
                 }
                 self.titles_read.remove(&id);
                 self.archives_asked.remove(&id);
+                self.archives_told.remove(&id);
             }
             "status" => {
                 let mut finished_turn = false;

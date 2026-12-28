@@ -130,9 +130,11 @@ only: a worktree someone asks for is made where they asked.
   remotes (`not_to_start_in`). Ports, case and whose home a path over ssh starts
   in count there (`same_endpoint`), as they do not where a clone is linked
   (`same_remote`). A clone with no remote it can be known by has to have the
-  commit the worktree was made at (`hostCommit`, its full name). All of it is asked again right before the agent is started
-  (`launch_in_host_worktree`), as preparing that takes a while. An agent that
-  already runs there is left alone, and its worktree listed. The launch is kept
+  commit the worktree was made at (`hostCommit`, its full name). All of it is
+  asked again right before the agent is started (`launch_in_host_worktree`), as
+  preparing that takes a while, and before a prompt too long for a Windows
+  command line is saved in a file there. An agent that already runs there is
+  left alone, and its worktree listed. The launch is kept
   while the host, or git there or here, cannot say, and the user is told when it
   is given up, unless the folder is simply gone.
 - **The record of a launch on a host outlives the launch**: it goes

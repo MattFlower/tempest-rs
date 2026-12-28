@@ -3023,7 +3023,8 @@ impl Control {
             secrets: keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
             known_helpers: None,
         };
-        let prepared = crate::host_launch::prepare_host_agent_launch_with(
+        let failed = |error| ControlError::new(500, "host_launch_failed", error);
+        let (prepared, prompt_to_save) = crate::host_launch::prepare_host_agent_launch_unsaved(
             &self.hc,
             &request,
             &crate::host_launch::HostAgentOptions {
@@ -3034,7 +3035,7 @@ impl Control {
                 approved_target: Some(&live.target),
             },
         )
-        .map_err(|error| ControlError::new(500, "host_launch_failed", error))?;
+        .map_err(failed)?;
         let command = prepared.command;
         let hooks_active = agent != AgentKind::Pi && command.hooks_active;
         let label = params
@@ -3073,7 +3074,18 @@ impl Control {
                 terminal_labels.insert(name.to_owned(), value);
             }
         }
-        may_start(&worktree_path)?;
+        let mut saved_prompt = None;
+        if let Some(prompt) = prompt_to_save {
+            // Asked before too, so that it is not written into another project.
+            may_start(&worktree_path)?;
+            saved_prompt = Some(prompt.save().map_err(failed)?);
+        }
+        if let Err(refused) = may_start(&worktree_path) {
+            if let Some(prompt) = saved_prompt {
+                prompt.remove();
+            }
+            return Err(refused);
+        }
         let terminal = self
             .hc
             .run(RunParams {
@@ -3114,7 +3126,9 @@ impl Control {
     ///
     /// Preparing a launch takes a while, in which something else can be put
     /// there. So `may_start` is asked about that path once all else is done, and
-    /// its error keeps the agent from being started.
+    /// its error keeps the agent from being started. If the prompt has to be
+    /// saved in a file there, it is asked before that as well, and the file is
+    /// taken away if the answer has changed by the time it is written.
     pub fn launch_in_host_worktree(
         &mut self,
         worktree_path: &str,

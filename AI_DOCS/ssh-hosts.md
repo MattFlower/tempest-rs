@@ -66,7 +66,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 | `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
 | `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
 | `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
-| `tempest-control::host_launch` | `prepare_host_agent_launch(_with)`, `probe_host_helpers` | Preparing an agent's command on a host (helpers, hooks, MCP, Keychain only where allowed). The app re-exports it from `host_fs`; `Control::launch_on_machine` uses it for agents the command line starts in host worktrees from this Mac. |
+| `tempest-control::host_launch` | `prepare_host_agent_launch(_with, _unsaved)`, `probe_host_helpers` | Preparing an agent's command on a host (helpers, hooks, MCP, Keychain only where allowed). The app re-exports it from `host_fs`; `Control::launch_on_machine` uses it for agents the command line starts in host worktrees from this Mac. |
 | `tempest-app/src/app_view/host_repos.rs` | `HcRunner`, `PlaceState`, `host_worktree_request`, `start_host_worktree`, `sync_host_repos`, `remove_host_worktree`, `remove_host_repo`, `render_host_repo`, `render_place` | The app's side. |
 
 - **Finding them.** `sync_host_repos(machine, probe)` asks each kept
@@ -437,6 +437,10 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   prompt that does not fit on a command line is saved in the worktree, in a new
   folder under `.tempest/prompts/` that git ignores, and the agent is told to
   read it. The images attached to it are attached to what the agent is told.
+  `prepare_host_agent_launch_unsaved` leaves the saving to its caller
+  (`PromptToSave`): `launch_on_machine` first asks whether the folder is still
+  the one that was meant (`may_start`), asks again once the prompt is saved, and
+  takes it away if the agent is not to be started there after all.
 - **Load**: over ssh an account that is not an administrator's may not ask WMI;
   `LOAD_SCRIPT` measures Git's `/proc/stat` over one second. That never says more
   than one busy processor for each there is, so with next to none idle it adds

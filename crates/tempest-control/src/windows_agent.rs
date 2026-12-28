@@ -37,6 +37,9 @@ umask 077
 mkdir -- \"$folder/$2\"
 printf '*\\n' > \"$folder/$2/.gitignore\"";
 
+/// Takes away what [`MAKE_PROMPT_FOLDER_SCRIPT`] made, with the prompt in it.
+pub(crate) const REMOVE_PROMPT_FOLDER_SCRIPT: &str = "rm -rf -- \"$1/.tempest/prompts/$2\"";
+
 /// Argv that asks a host that runs Windows how `program` is started there;
 /// [`read_found`] reads the answer.
 pub fn find_argv(program: &str) -> Vec<String> {
@@ -151,20 +154,28 @@ mod tests {
     #[test]
     fn a_prompts_folder_is_new_and_hidden_from_git() {
         let folder = tempfile::tempdir().unwrap();
-        let make = |folder: &std::path::Path, name: &str| {
-            let made = std::process::Command::new("/bin/sh")
-                .args(["-c", MAKE_PROMPT_FOLDER_SCRIPT, "_"])
+        let run = |script: &str, folder: &std::path::Path, name: &str| {
+            let ran = std::process::Command::new("/bin/sh")
+                .args(["-c", script, "_"])
                 .arg(folder)
                 .arg(name)
                 .output()
                 .unwrap();
-            made.status.success()
+            ran.status.success()
         };
+        let make =
+            |folder: &std::path::Path, name: &str| run(MAKE_PROMPT_FOLDER_SCRIPT, folder, name);
         assert!(make(folder.path(), "one") && make(folder.path(), "two"));
         assert!(!make(folder.path(), "two"), "there already");
         let prompts = folder.path().join(".tempest/prompts");
         assert_eq!(std::fs::read_to_string(prompts.join("two/.gitignore")).unwrap(), "*\n");
         assert_eq!(folder.path().join(saved_prompt_path("two")), prompts.join("two/prompt.md"));
+        // One is taken away with what is in it, and no other.
+        std::fs::write(prompts.join("two/prompt.md"), "Fix it").unwrap();
+        for _ in 0..2 {
+            assert!(run(REMOVE_PROMPT_FOLDER_SCRIPT, folder.path(), "two"));
+            assert!(!prompts.join("two").exists() && prompts.join("one/.gitignore").exists());
+        }
         // A link that is part of the repository could lead anywhere.
         let linked = tempfile::tempdir().unwrap();
         std::fs::create_dir(linked.path().join(".tempest")).unwrap();

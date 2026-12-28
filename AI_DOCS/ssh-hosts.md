@@ -499,11 +499,13 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
     `file.write` to a machine with no network in between), so it is not cached.
     What remains is a name given away between that call and the operation.
   - **Asking is on the caller's time.** All of it comes out of the timeout given
-    to `exec_argv` or `call_within` (20 s for the rest), and a program is given
-    what is left. With nothing left the operation is not sent: it would be
-    carried out after its caller was told that it was not. A plain connection
-    waits for the answer beyond its timeout, since there it is needed to run a
-    script at all, not only to refuse it.
+    to `exec_argv` or `call_within` (20 s for the rest). `exec_argv` gives its
+    program what is left. A `machine.exec` by `call_within` only waits that long:
+    the `timeout` in its parameters is sent as given, so the program can outlive
+    the wait. With nothing left the operation is not sent: it would be carried
+    out after its caller was told that it was not. A plain connection waits for
+    the answer beyond its timeout, since there it is needed to run a script at
+    all, not only to refuse it.
 
 Nothing on a Mac can stand in for such a host.
 `crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real

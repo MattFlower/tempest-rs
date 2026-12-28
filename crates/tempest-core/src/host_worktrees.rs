@@ -598,18 +598,20 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
 }
 
 fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
-    match read_top(runner, dir)? {
-        Some(top) => read_repo_of(runner, dir, top),
-        None => Ok(None),
-    }
+    let Some(Top { toplevel, main: Some(main) }) = read_top(runner, dir)? else {
+        return Ok(None);
+    };
+    let origin = read_remote(runner, dir)?;
+    Ok(Some(RepoProbe { main, toplevel, origin }))
 }
 
 /// The working copy a folder is in, as git names it.
 struct Top {
     /// The folder at its top.
     toplevel: String,
-    /// The directory git keeps its repository in.
-    common: String,
+    /// The main checkout of its repository. `None` when that has none: it is
+    /// bare, or a submodule's.
+    main: Option<String>,
 }
 
 /// The working copy a folder is in, whatever its repository is. `Ok(None)` and
@@ -623,23 +625,10 @@ fn read_top(runner: &dyn HostRunner, dir: &str) -> Result<Option<Top>, String> {
     let Some(common) = ask_for_path(runner, dir, "--git-common-dir")? else {
         return Ok(None);
     };
-    Ok(Some(Top { toplevel, common }))
-}
-
-/// The repository of the working copy that `dir` is in. `Ok(None)` when it has
-/// no main checkout: it is bare, or a submodule's.
-fn read_repo_of(
-    runner: &dyn HostRunner,
-    dir: &str,
-    Top { toplevel, common }: Top,
-) -> Result<Option<RepoProbe>, String> {
     // The main checkout holds the repository's `.git` directory.
     let main = common.strip_suffix("/.git").map(whole_drive);
-    let Some(main) = main.filter(|main| is_full_path_there(main)) else {
-        return Ok(None);
-    };
-    let origin = read_remote(runner, dir)?;
-    Ok(Some(RepoProbe { main: main.to_owned(), toplevel, origin }))
+    let main = main.filter(|main| is_full_path_there(main)).map(|main| main.to_owned());
+    Ok(Some(Top { toplevel, main }))
 }
 
 /// The address of the remote of the clone at `main`, as [`RepoProbe::origin`]
@@ -926,14 +915,15 @@ enum NowThere {
 /// which names a folder of the repository that in turn names the worktree. 1 for
 /// a copy of its folder, whose file is the same. A main checkout, whose `.git`
 /// is the repository's own, has no such record. As git does, this leaves out
-/// spaces and line ends after the path.
+/// spaces and line ends after the path. The `.` keeps the line breaks that a
+/// folder's name ends in.
 const IS_OWN_SCRIPT: &str = "\
-here=$(pwd -P) && kept=$(git rev-parse --path-format=absolute --git-dir) || exit 2
+here=$(pwd -P && echo .) && kept=$(git rev-parse --path-format=absolute --git-dir) || exit 2
 common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 2
 [ \"$kept\" != \"$common\" ] && [ -e \"$kept/gitdir\" ] || exit 0
 own=$(cat -- \"$kept/gitdir\") && cd -- \"$kept\" || exit 2
 own=${own%\"${own##*[![:space:]]}\"}
-cd -P -- \"${own%/.git}\" 2>/dev/null && [ \"$(pwd -P)\" = \"$here\" ] || exit 1";
+cd -P -- \"${own%/.git}\" 2>/dev/null && [ \"$(pwd -P && echo .)\" = \"$here\" ] || exit 1";
 
 /// Ask git once more for the worktrees of `repo`, some of which, at `paths`,
 /// were not in a listing. Another can have been made at such a path from
@@ -988,11 +978,11 @@ fn now_there(
     if !is_there(runner, path)?.ok_or("The host could not say whether it is there")? {
         return Ok(NowThere::NoOther);
     }
-    let Some(top) = read_top(runner, path)? else {
+    let Some(Top { toplevel, main }) = read_top(runner, path)? else {
         return Ok(NowThere::NoOther);
     };
     // A folder inside another working copy is not one itself.
-    if !leads_to(runner, path, &top.toplevel)? {
+    if !leads_to(runner, path, &toplevel)? {
         return Ok(NowThere::NoOther);
     }
     match runner.run(&["/bin/sh", "-c", IS_OWN_SCRIPT], Some(path), QUICK)?.code {
@@ -1000,19 +990,21 @@ fn now_there(
         Some(1) => return Ok(NowThere::NoOther),
         _ => return Err("The host could not say whose worktree it is".to_owned()),
     }
-    let toplevel = top.toplevel.clone();
-    let mut probe = read_repo_of(runner, path, top)?;
-    if let Some(probe) = &mut probe {
-        probe.main = kept_main(runner, kept, &probe.main)?;
-        if probe.main == repo {
-            return Ok(NowThere::NoOther);
-        }
+    let main = main.map(|main| kept_main(runner, kept, &main)).transpose()?;
+    if main.as_deref() == Some(repo) {
+        return Ok(NowThere::NoOther);
     }
     // One without a main checkout is asked from here.
-    let listing = list_worktrees(runner, probe.as_ref().map_or(path, |probe| &probe.main))?;
-    Ok(match probe {
-        _ if !lists(&listing, &toplevel) => NowThere::NoOther,
-        Some(probe) if toplevel == path => NowThere::Of(probe, listing),
+    let listing = list_worktrees(runner, main.as_deref().unwrap_or(path))?;
+    if !lists(&listing, &toplevel) {
+        return Ok(NowThere::NoOther);
+    }
+    Ok(match main {
+        Some(main) if toplevel == path => {
+            // Not asked at the path: a worktree can have a remote of its own.
+            let origin = remote_of_clone(runner, &main)?;
+            NowThere::Of(RepoProbe { main, toplevel, origin }, listing)
+        }
         _ => NowThere::Plain,
     })
 }
@@ -2470,11 +2462,16 @@ mod tests {
         let same = again(&[&a]);
         assert!(is_nowhere(&same) && lists(&same.listed, &task), "{same:?}");
 
-        // From another one, whether or not that one is kept.
+        // From another one, whether or not that one is kept. The remote is that
+        // one's, though this worktree has one of its own.
         sh(
             &runner,
             &home,
-            "git -C a worktree remove ../w/task && git -C b worktree add -q -b task ../w/task",
+            "git -C a worktree remove ../w/task && git -C b worktree add -q -b task ../w/task \
+             && git -C b config extensions.worktreeConfig true \
+             && git -C b config --unset remote.origin.url \
+             && git -C b config --worktree remote.origin.url git@example.test:team/b.git \
+             && git -C w/task config --worktree remote.origin.url git@example.test:me/fork.git",
         );
         for kept in [&[a.as_str()][..], &[&a, &b]] {
             let other = again(kept);
@@ -2512,7 +2509,11 @@ mod tests {
         assert!(!shown_by_b(&two(&task, &side)));
         sh(&runner, &home, "cp -R w/task w/side");
         assert!(!shown_by_b(&two(&task, &side)), "a copy of another of its worktrees");
-        sh(&runner, &home, "rm -rf w/side");
+        let line = "git -C b worktree add -q -b line '../w/side\n' && rm -rf w/side \
+                    && cp -R 'w/side\n' w/side";
+        sh(&runner, &home, line);
+        assert!(!shown_by_b(&two(&task, &side)), "a copy of one whose name ends in a line break");
+        sh(&runner, &home, "rm -rf w/side && git -C b worktree remove '../w/side\n'");
         sh(
             &runner,
             &home,

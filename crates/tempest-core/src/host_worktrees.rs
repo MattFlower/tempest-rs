@@ -604,11 +604,13 @@ pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing
         Some(main) => {
             // Git has answered: not knowing where it leads takes nothing from
             // that. It is then taken for the main checkout, as it was kept.
+            // Git's list has a path only up to a line break in it.
             let leads_to = physical(runner, repo).ok();
             Some(MovedMain {
                 kept: repo.to_owned(),
                 path: main.to_owned(),
-                leads_elsewhere: leads_to.is_some_and(|real| real != main),
+                leads_elsewhere: leads_to
+                    .is_some_and(|real| printed_lines(&real).next() != Some(main)),
             })
         }
         None => None,
@@ -2882,6 +2884,15 @@ mod tests {
         let refused = remove_worktree(&runner, &task, &moved, false, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
         assert_eq!(remove_worktree(&runner, &task, &started.created.path, false, None), Ok(None));
+        // One whose name goes on in another line is told by its first.
+        let broken = format!("{moved}\nblue");
+        std::fs::rename(&moved, &broken).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        std::os::unix::fs::symlink(&broken, &saved).unwrap();
+        assert_eq!(list_worktrees(&runner, &saved).unwrap().moved, main(&saved, false));
+        std::fs::rename(&broken, &moved).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        std::os::unix::fs::symlink(&moved, &saved).unwrap();
 
         // Not being told where it leads is not the same as it being another.
         let error =

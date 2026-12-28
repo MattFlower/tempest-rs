@@ -36,9 +36,11 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   (`autoPickupDisabled` in `config.json`). Pause in Settings is for one tracker
   and ends with the app. `sync_auto_pickup_pauses` runs whenever either changes:
   it tells the polls under way, which look before they turn to a ticket, again
-  right before they claim it, and last in the claim itself, between looking the
-  ticket up and the first change to it (`ClaimOutcome::Stopped`). It also checks
-  at once what may be picked up again. A ticket already claimed still gets its
+  right before they claim it, and last in the claim itself
+  (`ClaimOutcome::Stopped`): right before each request that could be the first
+  to change the ticket is sent, so after its lookups, after a sign-in had to be
+  renewed, and after Claude's connector turned out unable to add the claim's
+  attachment. It also checks at once what may be picked up again. A ticket already claimed still gets its
   worktree and agent, with the switch off also after a restart
   (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working

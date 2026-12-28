@@ -82,7 +82,7 @@ struct State {
     /// their address signed (`?signature=ok`).
     files: HashMap<String, Vec<u8>>,
     /// What to do before the next request whose body has this text is answered.
-    before_answer: Option<(String, Box<dyn FnOnce() + Send>)>,
+    before_answer: Vec<(String, Box<dyn FnOnce() + Send>)>,
     requests: Vec<Recorded>,
 }
 
@@ -210,7 +210,7 @@ impl FakeLinear {
     /// answered: for something that happens while a client waits. It must not
     /// call this fake.
     pub fn before_answering(&self, text: &str, action: impl FnOnce() + Send + 'static) {
-        self.state.lock().unwrap().before_answer = Some((text.to_owned(), Box::new(action)));
+        self.state.lock().unwrap().before_answer.push((text.to_owned(), Box::new(action)));
     }
 
     /// Answer `issue` and list it in searches.
@@ -492,8 +492,9 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
         authorization: authorization.clone(),
         body: body.clone(),
     });
-    if let Some((_, action)) = state.before_answer.take_if(|(text, _)| body.contains(text.as_str()))
+    if let Some(at) = state.before_answer.iter().position(|(text, _)| body.contains(text.as_str()))
     {
+        let (_, action) = state.before_answer.remove(at);
         action();
     }
     let (file, query) = path.split_once('?').unwrap_or((&path, ""));

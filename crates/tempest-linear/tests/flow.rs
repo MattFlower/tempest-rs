@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope};
 use tempest_core::issue::{IssueProvider, IssueSource};
-use tempest_linear::credentials::MemoryStore;
+use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
 use tempest_linear::fake::{FakeLinear, browser_get, comment_json, issue_json};
 use tempest_linear::oauth::{CLIENT_ID, SignIn};
 use tempest_linear::{
@@ -805,6 +805,58 @@ fn a_claim_stopped_while_the_issue_is_looked_up_changes_nothing() {
     assert!(matches!(claim(Some("In Progress"), &stopped), ClaimOutcome::Claimed { .. }));
     assert!(stopped.load(Ordering::SeqCst));
     assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("In Progress"));
+}
+
+/// The sign-in is renewed when it is about to run out, or when Linear refuses
+/// it, and that can be right before the first change to the issue.
+#[test]
+fn a_claim_stopped_while_the_sign_in_is_renewed_changes_nothing() {
+    for refused in [false, true] {
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-77", "Task", "", "me/tem-77"));
+        let (_, credentials) = signed_in(&fake);
+        let store = Arc::new(MemoryStore::default());
+        let auth = Auth::new(store.clone(), fake.endpoints.clone());
+        auth.save(credentials.clone(), None).unwrap();
+        let client = LinearClient::new(auth);
+
+        // Once the issue has been looked up, the sign-in is no longer good.
+        let mut stale = credentials;
+        let Credentials::OAuth { access_token, expires_at, .. } = &mut stale else {
+            panic!("expected OAuth credentials, got {stale:?}");
+        };
+        if refused {
+            *access_token = "revoked".into();
+        } else {
+            *expires_at = 0;
+        }
+        fake.before_answering("query IssueWithStates(", move || {
+            store.save(&Saved { credentials: stale, account: None }).unwrap();
+        });
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        fake.before_answering("grant_type=refresh_token", move || {
+            stop.store(true, Ordering::SeqCst);
+        });
+
+        let outcome = client
+            .claim_issue_for_worktree_unless(
+                "TEM-77",
+                "Todo",
+                Some("In Progress"),
+                "mac",
+                "c-1",
+                Duration::ZERO,
+                || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert_eq!(outcome, ClaimOutcome::Stopped, "refused: {refused}");
+        assert_eq!(fake.refreshes(), 1, "the sign-in was renewed");
+        let sent = fake.requests().iter().filter(|r| r.body.contains("mutation")).count();
+        assert_eq!(sent, usize::from(refused), "only what Linear refused was sent");
+        assert_eq!(fake.issue_state("TEM-77").as_deref(), Some("Todo"));
+        assert_eq!(fake.attachment_claim_id("TEM-77"), None);
+    }
 }
 
 #[test]

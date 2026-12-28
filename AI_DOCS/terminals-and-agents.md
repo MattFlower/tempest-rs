@@ -256,6 +256,14 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   they are into the working-copy commit, so the last one has to be the one checked.
 - Git removes no worktree with submodules in it unless forced. `GitProvider` forces
   it only after that has failed and a second look has found nothing changed.
+- **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):
+  a commit made after the look is on the branch and nowhere else. From a dialog that is
+  where it was when the dialog opened. With `UnsavedWork::KeepIf` it is read again
+  right **before** the check, never after: a commit made between the two then counts
+  as one the check did not see. Git compares and deletes in one step
+  (`git update-ref -d`), so what `git branch -D` does besides is done by hand. Jujutsu
+  compares the change, as the commit is made anew with every edit, and in two steps:
+  the commits of a forgotten bookmark stay in the repository.
 - `git status` is asked with `UNCOMMITTED_STATUS`, which overrides settings that hide
   untracked files or changes in submodules.
 

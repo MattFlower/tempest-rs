@@ -2652,7 +2652,7 @@ mod tests {
         let dirty_err = manager
             .archive_worktree_checked(
                 &wt1.worktree.id,
-                Some("try-claude"),
+                manager.deletable_branch(&wt1.worktree.path).as_ref(),
                 false,
                 Some(&wt1_identity),
             )
@@ -2664,7 +2664,7 @@ mod tests {
         let mismatch_err = manager
             .archive_worktree_checked(
                 &wt2.worktree.id,
-                Some("try-codex"),
+                manager.deletable_branch(&wt2.worktree.path).as_ref(),
                 false,
                 Some(&wt1_identity),
             )
@@ -2676,7 +2676,7 @@ mod tests {
         manager
             .archive_worktree_checked(
                 &wt2.worktree.id,
-                Some("try-codex"),
+                manager.deletable_branch(&wt2.worktree.path).as_ref(),
                 false,
                 Some(&wt2_identity),
             )

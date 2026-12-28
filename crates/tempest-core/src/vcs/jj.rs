@@ -8,8 +8,9 @@ use super::diff_filter::{
     should_include_in_diff_stats,
 };
 use super::{
-    BaseSpec, BranchHealth, BranchOption, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
-    WorktreeEntry, is_commit_id, max_timestamp, parse_diff_stat_summary, path_modified_ms,
+    BRANCH_MOVED_ERROR, BaseSpec, BranchAt, BranchHealth, BranchOption, DiffStats, ResolvedBase,
+    Tool, VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp,
+    parse_diff_stat_summary, path_modified_ms,
 };
 use crate::types::VcsType;
 
@@ -787,11 +788,27 @@ impl VcsProvider for JjProvider {
         (eligible.len() == 1).then(|| eligible.into_iter().next().unwrap())
     }
 
-    fn delete_branch(&self, branch: &str) -> Result<(), VcsError> {
-        if self.is_protected_bookmark(branch)? {
-            return Err(VcsError::new(format!("Cannot delete protected bookmark '{branch}'")));
+    fn branch_target(&self, branch: &str) -> Result<Option<String>, VcsError> {
+        let name = branch.replace('\\', r"\\").replace('"', r#"\""#);
+        let revset = format!(r#"bookmarks(exact:"{name}")"#);
+        let template = r#"change_id ++ "\n""#;
+        let args = ["log", "-r", &revset, "--no-graph", "-T", template, "--ignore-working-copy"];
+        // Several when the bookmark is conflicted.
+        let changes = self.jj.run(&args, &self.repo_path)?;
+        Ok(Some(changes.trim().to_owned()).filter(|changes| !changes.is_empty()))
+    }
+
+    fn delete_branch(&self, branch: &BranchAt) -> Result<(), VcsError> {
+        let BranchAt { name, at } = branch;
+        if self.is_protected_bookmark(name)? {
+            return Err(VcsError::new(format!("Cannot delete protected bookmark '{name}'")));
         }
-        let target = format!("exact:{branch}");
+        // Jujutsu cannot do both in one step. It need not: the commits of a
+        // forgotten bookmark stay in the repository, and in its log.
+        if self.branch_target(name)?.is_some_and(|now| now != *at) {
+            return Err(VcsError::new(BRANCH_MOVED_ERROR));
+        }
+        let target = format!("exact:{name}");
         self.jj.run(&["bookmark", "forget", "--", &target], &self.repo_path).map(drop)
     }
 
@@ -1126,7 +1143,7 @@ mod tests {
         sh(&feature, "echo two >> file.txt && jj --quiet bookmark create topic -r @");
         assert_eq!(jj.bookmark_name(&feature).unwrap().as_deref(), Some("topic"));
         assert_eq!(jj.deletable_branch(&feature).as_deref(), Some("topic"));
-        assert!(jj.delete_branch("main").is_err());
+        assert!(delete(&jj, "main").is_err());
         assert!(!jj.is_branch_pushed("topic"));
 
         let renamed = workspaces.join("renamed");
@@ -1139,8 +1156,21 @@ mod tests {
         jj.archive_worktree("renamed", &renamed).unwrap();
         assert!(!renamed.exists());
         assert_eq!(jj.list_worktrees(&workspaces).unwrap().len(), 1);
-        jj.delete_branch("topic").unwrap();
+        // Edits make its commit anew, which is no other place for it to be.
+        let seen =
+            BranchAt { name: "topic".into(), at: jj.branch_target("topic").unwrap().unwrap() };
+        sh(&repo, "jj --quiet bookmark set topic -r main --allow-backwards");
+        assert_eq!(jj.delete_branch(&seen), Err(VcsError::new(BRANCH_MOVED_ERROR)));
+        assert!(jj.list_branches().unwrap().contains(&"topic".to_owned()));
+        delete(&jj, "topic").unwrap();
+        assert_eq!(jj.branch_target("topic").unwrap(), None);
         assert_eq!(jj.list_branches().unwrap(), ["main"]);
+    }
+
+    /// Forget a bookmark where it is now.
+    fn delete(jj: &JjProvider, name: &str) -> Result<(), VcsError> {
+        let at = jj.branch_target(name)?.expect("the bookmark exists");
+        jj.delete_branch(&BranchAt { name: name.to_owned(), at })
     }
 
     #[test]
@@ -1195,7 +1225,7 @@ mod tests {
             None,
             "custom trunk bookmark stays protected even after local moves ahead of remote"
         );
-        assert!(jj.delete_branch("release").is_err());
+        assert!(delete(&jj, "release").is_err());
 
         // Adding a single eligible bookmark beside the protected `release` bookmark
         // offers that eligible bookmark (filtering out the protected one).

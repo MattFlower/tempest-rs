@@ -9,6 +9,12 @@
 //! text stays as it is, and a secret is looked for with anything in it that one
 //! of them, or a reader, would skip. What is around it is not touched: messages
 //! are also read for what went wrong.
+//!
+//! A secret can come back encoded as well: as JSON, or as it was sent in a
+//! form. That is looked for in a [`View`] of the text, which knows where in the
+//! text each of its characters is from. Everything is found first, in the text
+//! as it came, and then taken out together: taking out one thing can hide the
+//! next.
 
 use std::ops::Range;
 
@@ -19,9 +25,44 @@ pub(crate) const REDACTED: &str = "[REDACTED]";
 /// found in text that has nothing to do with it.
 const LONG: usize = 8;
 
-/// `text` without `secrets`, whole or broken up.
+/// How many times over a secret can be encoded and still be found: JSON can be
+/// quoted in JSON.
+const LEVELS: usize = 3;
+
+/// `text` without `secrets`, whole, broken up or written as JSON.
 pub(crate) fn redact<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
-    let mut found: Vec<_> = secrets.into_iter().flat_map(|secret| find(text, secret)).collect();
+    without(text, find_all(&views(text, &[json_escape]), secrets))
+}
+
+/// As [`redact`], for `secrets` that were sent in a form: also as they are
+/// encoded there.
+pub(crate) fn redact_sent_in_form(text: &str, secrets: &[&str]) -> String {
+    let views = views(text, &[json_escape, percent_escape]);
+    let mut found = find_all(&views, secrets.iter().copied());
+    // A form has `+` for a space. A `+` of the secret's own can be left as it
+    // is by others, so the views do not take it for a space.
+    for secret in secrets.iter().filter(|secret| secret.contains(' ')) {
+        found.extend(find_all(&views, [secret.replace(' ', "+").as_str()]));
+    }
+    without(text, found)
+}
+
+/// As [`redact`], and without the tokens of `Bearer` headers, which need not be
+/// secrets Tempest knows of.
+pub(crate) fn redact_with_bearer_tokens<'a>(
+    text: &str,
+    secrets: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let views = views(text, &[json_escape]);
+    let mut found = find_all(&views, secrets);
+    for view in &views {
+        found.extend(find_bearer_tokens(&view.text).into_iter().map(|range| view.origin(range)));
+    }
+    without(text, found)
+}
+
+/// `text` with everything in `found` taken out. Ranges that overlap are one.
+fn without(text: &str, mut found: Vec<Range<usize>>) -> String {
     found.sort_by_key(|range| range.start);
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -34,6 +75,114 @@ pub(crate) fn redact<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>)
     }
     out.push_str(&text[at..]);
     out
+}
+
+/// Where `secrets` are in the text `views` are of.
+fn find_all<'a>(views: &[View], secrets: impl IntoIterator<Item = &'a str>) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    for secret in secrets {
+        for view in views {
+            found.extend(find(&view.text, secret).into_iter().map(|range| view.origin(range)));
+        }
+    }
+    found
+}
+
+/// A text as it reads once decoded.
+struct View {
+    text: String,
+    /// Where each byte of it is from, and at the end the length of the
+    /// original. For all bytes of a character that is where the character, or
+    /// what stood for it, starts.
+    origins: Vec<usize>,
+}
+
+/// The character an escape at the start of a text stands for, and the length
+/// of the escape. `None` if there is none.
+type Decode = fn(&str) -> Option<(char, usize)>;
+
+impl View {
+    fn origin(&self, range: Range<usize>) -> Range<usize> {
+        self.origins[range.start]..self.origins[range.end]
+    }
+
+    /// This decoded (once more). `None` if there is nothing to decode.
+    fn decoded(&self, decode: Decode) -> Option<Self> {
+        let mut view = Self { text: String::new(), origins: Vec::new() };
+        let mut at = 0;
+        let mut changed = false;
+        while let Some(c) = self.text[at..].chars().next() {
+            let escape = decode(&self.text[at..]);
+            changed |= escape.is_some();
+            let (c, len) = escape.unwrap_or((c, c.len_utf8()));
+            view.text.push(c);
+            view.origins.resize(view.text.len(), self.origins[at]);
+            at += len;
+        }
+        view.origins.push(self.origins[at]);
+        changed.then_some(view)
+    }
+}
+
+/// `text` as it is, and as it reads decoded: up to [`LEVELS`] times with each of
+/// `decoders`, one kind after the other.
+fn views(text: &str, decoders: &[Decode]) -> Vec<View> {
+    let mut views = vec![View { text: text.to_owned(), origins: (0..=text.len()).collect() }];
+    for decode in decoders {
+        for encoded in 0..views.len() {
+            let mut last = encoded;
+            for _ in 0..LEVELS {
+                let Some(view) = views[last].decoded(*decode) else { break };
+                views.push(view);
+                last = views.len() - 1;
+            }
+        }
+    }
+    views
+}
+
+/// `\n`, `\"`, `\u001b` and others, as in a JSON string.
+fn json_escape(text: &str) -> Option<(char, usize)> {
+    let rest = text.strip_prefix('\\')?;
+    let c = match rest.chars().next()? {
+        c @ ('"' | '\\' | '/') => c,
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => {
+            let unit = |text: &str| {
+                let digits = text.strip_prefix("\\u")?.get(..4)?;
+                let is_hex = digits.bytes().all(|b| b.is_ascii_hexdigit());
+                is_hex.then(|| u16::from_str_radix(digits, 16).ok())?
+            };
+            let first = unit(text)?;
+            // One outside the basic plane is written as two.
+            let units = [first, unit(&text[6..]).unwrap_or(0)];
+            let c = char::decode_utf16(units).next()?.ok()?;
+            return Some((c, 6 * c.len_utf16()));
+        }
+        _ => return None,
+    };
+    Some((c, 2))
+}
+
+/// `%2B` and others, as in a form or an address.
+fn percent_escape(text: &str) -> Option<(char, usize)> {
+    let mut bytes = Vec::new();
+    // A character outside ASCII is written as up to four.
+    while bytes.len() < 4 {
+        let digits = text.get(3 * bytes.len()..)?.strip_prefix('%')?.get(..2)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+        if let Ok(decoded) = std::str::from_utf8(&bytes) {
+            return Some((decoded.chars().next()?, 3 * bytes.len()));
+        }
+    }
+    None
 }
 
 /// Where in an escape sequence the text is.
@@ -123,8 +272,17 @@ fn find(text: &str, secret: &str) -> Vec<Range<usize>> {
     if wanted.is_empty() {
         return Vec::new();
     }
-    let long = wanted.len() >= LONG;
+    find_chars(text, &wanted, wanted.len() >= LONG, |a, b| a == b)
+}
 
+/// Where `wanted` is in `text`, going by `same` for what is the same character.
+/// See [`LONG`] for `long`.
+fn find_chars(
+    text: &str,
+    wanted: &[char],
+    long: bool,
+    same: fn(&char, &char) -> bool,
+) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut partials: Vec<Partial> = Vec::new();
     let mut next: Vec<Partial> = Vec::new();
@@ -138,8 +296,9 @@ fn find(text: &str, secret: &str) -> Vec<Range<usize>> {
         });
         for partial in partials.drain(..) {
             let mut go = |matched: usize, escape: Escape, space: Space| {
-                let same = |p: &Partial| (p.matched, p.escape, p.space) == (matched, escape, space);
-                if !next.iter().any(same) {
+                let known =
+                    |p: &Partial| (p.matched, p.escape, p.space) == (matched, escape, space);
+                if !next.iter().any(known) {
                     next.push(Partial { start: partial.start, matched, escape, space });
                 }
             };
@@ -156,7 +315,7 @@ fn find(text: &str, secret: &str) -> Vec<Range<usize>> {
                 Escape::Osc | Escape::Dcs => false,
             };
             let blank = c.is_whitespace() && readable || next_line;
-            if (want == c && readable || want == ' ' && blank) && space != Space::Blank {
+            if (same(&want, &c) && readable || want == ' ' && blank) && space != Space::Blank {
                 if matched + 1 == wanted.len() {
                     found.push(partial.start..end);
                 } else {
@@ -196,35 +355,53 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// `text` without the tokens of `Bearer` headers, which need not be secrets
-/// Tempest knows of.
-pub(crate) fn redact_bearer_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = find_ascii_case_insensitive(rest, "bearer") {
-        let (before, after) = rest.split_at(at + "bearer".len());
-        out.push_str(before);
-        rest = after;
-        let gap = Gap::before(rest);
-        let mut token = Token::at(&rest[gap.len..]);
+/// Where the tokens of `Bearer` headers are in `text`.
+fn find_bearer_tokens(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    // Broken up, the word is hardly anything else, however short it is.
+    let word = ['b', 'e', 'a', 'r', 'e', 'r'];
+    for header in find_chars(text, &word, true, char::eq_ignore_ascii_case) {
+        let gap = Gap::before(&text[header.end..]);
+        let mut at = header.end + gap.len;
+        at += opening_quotes_len(&text[at..]);
+        let mut token = Token::at(&text[at..]);
         if gap.len == 0 || token.len == 0 || gap.has_break && !token.looks_like_one() {
             continue;
         }
-        out.push_str(&rest[..gap.len]);
-        out.push_str(REDACTED);
-        rest = &rest[gap.len + token.len..];
+        let start = at;
+        at += token.len;
         // One too long for its line goes on in the next.
         while token.looks_like_one() {
-            let gap = Gap::before(rest);
-            token = Token::at(&rest[gap.len..]);
+            let gap = Gap::before(&text[at..]);
+            token = Token::at(&text[at + gap.len..]);
             if !gap.has_break || !token.looks_like_one() {
                 break;
             }
-            rest = &rest[gap.len + token.len..];
+            at += gap.len + token.len;
+        }
+        found.push(start..at);
+    }
+    found
+}
+
+/// How long the quotes are that `text` starts with, with any escape sequences
+/// before them. 0 if there are none: an escape sequence right before the token
+/// can have a piece of it.
+fn opening_quotes_len(text: &str) -> usize {
+    let mut len = 0;
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        if matches!(c, '"' | '\'') {
+            at += 1;
+            len = at;
+        } else {
+            match escape_len(&text[at..]) {
+                0 => break,
+                escape => at += escape,
+            }
         }
     }
-    out.push_str(rest);
-    out
+    len
 }
 
 /// What is before a token, up to the last white space. An escape sequence right
@@ -273,7 +450,9 @@ impl Token {
                 at += escape;
                 continue;
             }
-            if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';') {
+            // A quote in JSON is one with backslashes before it.
+            let quoted = text[at..].trim_start_matches('\\').starts_with(['"', '\'']);
+            if c.is_whitespace() || quoted || matches!(c, ',' | ')' | '}' | ';') {
                 break;
             }
             at += c.len_utf8();
@@ -314,19 +493,6 @@ fn escape_len(text: &str) -> usize {
         return text.len() - end.strip_prefix(|c: char| c.is_ascii_graphic()).unwrap_or(end).len();
     }
     text.chars().next().filter(|c| c.is_control() && !c.is_whitespace()).map_or(0, char::len_utf8)
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let n = needle_lower.len();
-    if n == 0 || haystack.len() < n {
-        return None;
-    }
-    haystack.char_indices().find_map(|(idx, _)| {
-        haystack
-            .get(idx..idx + n)
-            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle_lower))
-            .then_some(idx)
-    })
 }
 
 #[cfg(test)]
@@ -456,8 +622,75 @@ mod tests {
             ("Bearer abc123def\nnot found", "Bearer [REDACTED]\nnot found"),
             ("The bearer\x1b[0m.", "The bearer\x1b[0m."),
             ("bearer", "bearer"),
+            // The word itself broken up.
+            ("Bea\x1b[0mrer demo-token-12345 no", "Bea\x1b[0mrer [REDACTED] no"),
+            ("BEA\x1b]0;title\x07RER abc no", "BEA\x1b]0;title\x07RER [REDACTED] no"),
+            ("Bea\nrer abc no", "Bea\nrer [REDACTED] no"),
+            // In quotes.
+            ("Bearer \"demo-token-12345\" no", "Bearer \"[REDACTED]\" no"),
+            ("Bearer 'abc', no", "Bearer '[REDACTED]', no"),
+            ("Bearer \x1b[1m\"\x1b[2mabc\x1b[0m\" no", "Bearer \x1b[1m\"[REDACTED]\x1b[0m\" no"),
+            ("Bearer\n\"other-token-123\" no", "Bearer\n\"[REDACTED]\" no"),
+            ("Bearer\n\"Issue\" not found", "Bearer\n\"Issue\" not found"),
+            (r#"{"a":"Bearer ","b":"not found"}"#, r#"{"a":"Bearer ","b":"not found"}"#),
+            // In JSON, and in JSON in that.
+            (r#"{"a":"Bearer \"abc\"","b":1}"#, r#"{"a":"Bearer \"[REDACTED]\"","b":1}"#),
+            (r#""{\"a\":\"Bearer \\\"abc\\\"\"}""#, r#""{\"a\":\"Bearer \\\"[REDACTED]\\\"\"}""#),
+            (r"Bea\u001b[0mrer\u001b[0m abc no", r"Bea\u001b[0mrer\u001b[0m [REDACTED] no"),
+            (r"Bearer\nIssue not found", r"Bearer\nIssue not found"),
         ] {
-            assert_eq!(redact_bearer_tokens(text), shown, "{text:?}");
+            assert_eq!(redact_with_bearer_tokens(text, []), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn known_secrets_and_bearer_tokens_do_not_hide_each_other() {
+        for (text, secrets, shown) in [
+            ("Bearer demo-token-12345 no", &["ear"][..], "B[REDACTED]er [REDACTED] no"),
+            // The token ends within the secret, or the secret within the token.
+            ("Bearer abc,def no", &["abc,def"], "Bearer [REDACTED] no"),
+            ("Bearer abcdef no", &["abc"], "Bearer [REDACTED] no"),
+            ("Bearer abc def no", &["Bearer abc def"], "[REDACTED] no"),
+        ] {
+            assert_eq!(redact_with_bearer_tokens(text, secrets.iter().copied()), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_secret_written_as_json_is_found() {
+        let secret = "-----BEGIN KEY-----\nab\"c/d\\e\té😀\n-----END KEY-----\n";
+        let json = |text: &str| serde_json::to_string(text).unwrap();
+        let once = json(&format!("no {secret}"));
+        let other_endings = json(&format!("no {}", secret.replace('\n', "\r\n")));
+        let escaped =
+            once.replace('/', "\\/").replace('é', "\\u00e9").replace('😀', "\\uD83D\\ude00");
+        assert_eq!(redact(&once, [secret]), r#""no [REDACTED]\n""#);
+        assert_eq!(redact(&other_endings, [secret]), r#""no [REDACTED]\r\n""#);
+        assert_eq!(redact(&escaped, [secret]), r#""no [REDACTED]\n""#);
+        assert_eq!(redact(&json(&once), [secret]), r#""\"no [REDACTED]\\n\"""#);
+        assert_eq!(redact(r"no ptk_\u001b[0mdemo1234.", ["ptk_demo1234"]), "no [REDACTED].");
+        // One that has a backslash itself, as it is.
+        assert_eq!(redact(r"no C:\new\u00.", [r"C:\new\u00"]), "no [REDACTED].");
+        // Nothing else changes, whether or not it is JSON.
+        for text in [r"no\n\u00e9 \ud83d \u12", r"\u+123\x\", "\\é"] {
+            assert_eq!(redact(text, [secret]), text);
+        }
+    }
+
+    #[test]
+    fn a_secret_sent_in_a_form_is_found() {
+        let secret = "demo+token/42= é";
+        for text in [
+            "a=demo%2Btoken%2F42%3D+%C3%A9&b=%zz%",
+            "a=demo%2btoken%2f42%3d%20%c3%a9&b=%zz%",
+            "a=demo+token/42= é&b=%zz%",
+            r"a=demo+token\/42=%20é&b=%zz%",
+            "a=demo%252Btoken%252F42%253D%2B%25C3%25A9&b=%zz%",
+        ] {
+            assert_eq!(redact_sent_in_form(text, &[secret]), "a=[REDACTED]&b=%zz%", "{text}");
+        }
+        for text in ["%C3%", "%C3%28 %+1", "%é", "100%"] {
+            assert_eq!(redact_sent_in_form(text, &[secret]), text);
         }
     }
 

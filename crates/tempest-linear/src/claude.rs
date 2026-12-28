@@ -36,7 +36,7 @@ use crate::api::{
     IssueWithTeamStates, Labels, MAX_ISSUE_COMMENTS, Mine, Named, OptionalName, Organization, Page,
     Team, TeamWithStates, Viewer, WorkflowState, WorkflowStates,
 };
-use crate::redact::{redact, redact_bearer_tokens};
+use crate::redact::redact_with_bearer_tokens;
 use crate::{Error, Result};
 
 /// How long one Claude Linear call may take before it is killed.
@@ -457,8 +457,7 @@ pub(crate) fn redact_secrets(
         .iter()
         .filter(|(k, v)| env_name_looks_sensitive(k) && v.trim().len() >= 2)
         .map(|(_, v)| v.as_str());
-    let text = redact(text, env_secrets.chain(extra_secrets.iter().map(String::as_str)));
-    redact_bearer_tokens(&text)
+    redact_with_bearer_tokens(text, env_secrets.chain(extra_secrets.iter().map(String::as_str)))
 }
 
 /// Put every string in `value`, however deep, through `redact`.

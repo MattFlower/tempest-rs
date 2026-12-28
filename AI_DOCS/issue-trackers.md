@@ -281,12 +281,17 @@ if a piece of the key is in it (`is_secret_in_name`), or if that cannot be told.
 
 A secret can come back broken up: with a color code in it, over two lines, or
 with other line endings. `redact.rs` looks for it with any of that in the middle.
+It can also come back encoded: as JSON (`\n` for a line break), or as the
+sign-in's form had it (`%2B`), which `redact_sent_in_form` looks for too. Those
+are found in a decoded `View` that knows where in the text it is from.
 
 - **Never clean the text first.** Escape sequences are stripped in more than one
   way (`strip_terminal_escapes`, `sanitize_terminal_text`), and each can join a
   secret that was split, or take a piece of one so that the rest is not found.
   Something new that strips text can join one too: add it to the test in
   `redact.rs` that goes through them.
+- **Find everything, then take it out together.** Taking out one secret first
+  can hide the next: a password `ear` is part of the word `Bearer`.
 - **Leave the rest of the message alone.** It is read for what went wrong: an
   issue is missing if the error says `not found`. So a secret under eight
   characters is not looked for over two lines, and what comes on the line after

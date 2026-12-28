@@ -1549,10 +1549,11 @@ impl HcClient {
         };
         let until = Instant::now().checked_add(timeout);
         // Any connection can give the name to another machine, and herdr-core
-        // tells nobody. It answers this from memory, without the machine.
+        // tells nobody. It answers this from memory, without the machine. An id
+        // that is not known says nothing of whose answer is remembered.
         let id = self.machine_id(machine, until)?;
         let known = match self.inner.systems.lock().get(machine) {
-            Some((of, system)) if *of == id => Some(system.clone()),
+            Some((of, system)) if *of == id && !id.is_empty() => Some(system.clone()),
             _ => None,
         };
         match known.map_or_else(|| self.ask_system(machine, until), Ok)? {
@@ -1943,10 +1944,12 @@ mod tests {
         machine: Arc<Mutex<(&'static str, Kind)>>,
         /// What takes [`SLOW`] to answer: programs, or methods without one.
         slow: Arc<Mutex<Vec<&'static str>>>,
-        /// Programs, or methods without one, with the seconds a program was given.
-        reached: Arc<Mutex<Vec<(String, Option<f64>)>>>,
+        reached: Arc<Mutex<Vec<Reached>>>,
         _dir: tempfile::TempDir,
     }
+
+    /// A program and the seconds it was given, or a method without one.
+    type Reached = (String, Option<f64>);
 
     const SLOW: Duration = Duration::from_millis(300);
 
@@ -1986,12 +1989,7 @@ mod tests {
             program.or(call["method"].as_str()).unwrap()
         }
 
-        fn answer(
-            id: &str,
-            kind: Kind,
-            call: &Value,
-            reached: &mut Vec<(String, Option<f64>)>,
-        ) -> Value {
+        fn answer(id: &str, kind: Kind, call: &Value, reached: &mut Vec<Reached>) -> Value {
             use base64::Engine;
             let (method, params) = (call["method"].as_str().unwrap(), &call["params"]);
             if method == "machine.list" {
@@ -2139,13 +2137,18 @@ mod tests {
 
     #[test]
     fn a_name_given_to_another_machine_is_not_taken_for_the_one_before() {
-        // Nothing tells this connection that another one gave it away.
-        for (name, attempt) in ATTEMPTS {
+        // Nothing tells this connection that another one gave it away, and a
+        // core that gives no ids does not show it either.
+        let ids = [["one", "two", "three"], [""; 3]];
+        for ([one, two, three], (name, attempt)) in
+            ids.iter().flat_map(|ids| ATTEMPTS.map(|attempt| (*ids, attempt)))
+        {
             let core = StandIn::new(Kind::Posix);
+            *core.machine.lock() = (one, Kind::Posix);
             let client = core.client.posix_only();
             self::attempt(&client, "git").unwrap();
             core.reached();
-            *core.machine.lock() = ("two", Kind::Windows);
+            *core.machine.lock() = (two, Kind::Windows);
             let refused = attempt(&client).unwrap_err();
             assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{name}: {refused}");
             let asked = core.reached();
@@ -2154,7 +2157,7 @@ mod tests {
                 "{name}: {asked:?}"
             );
             // Nor is a POSIX machine refused for a Windows one before it.
-            *core.machine.lock() = ("three", Kind::Posix);
+            *core.machine.lock() = (three, Kind::Posix);
             attempt(&client).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(core.reached(), ["/bin/sh", name]);
         }

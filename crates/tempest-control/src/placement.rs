@@ -174,9 +174,12 @@ pub fn place_new_worktree(
     if !matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) }) {
         return placement::place(paths, &here, want);
     }
-    let listed = candidate_hosts(client, host_folders, allowed, eligible);
-    let unlisted = listed.is_err();
-    let measured = snapshot(client, config, host_folders, &listed.unwrap_or_default());
+    let (measured, unlisted) = match candidate_hosts(client, host_folders, allowed, eligible) {
+        Ok(hosts) => (snapshot(client, config, host_folders, &hosts), false),
+        // Not measured again: herdr-core may not tell of the agents either now,
+        // and this Mac would seem to have room.
+        Err(_) => (here, true),
+    };
     let mut placed = placement::place(paths, &measured, want);
     if let Placement::Here { busy: Some(busy) } = &mut placed.placement {
         busy.unlisted = unlisted;

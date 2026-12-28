@@ -325,6 +325,41 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
     assert_eq!(make("two", &scratch.socket).0.as_deref(), Some("box"));
 }
 
+/// Nor is it kept back that this Mac is busy when herdr-core, having told of the
+/// agents that make it so, says nothing more.
+#[test]
+fn a_busy_mac_is_still_said_to_be_when_herdr_core_stops_answering() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let worktree = |name: &str| CreateWorktreeParams { name: name.into(), ..Default::default() };
+    let agent = CreateWorktreeParams {
+        agent: Some(AgentKind::Claude),
+        prompt: Some("go".into()),
+        ..worktree("one")
+    };
+    assert_eq!(scratch.control().create_worktree(agent).unwrap().machine, None);
+    // Only the agent itself counts from here on.
+    std::fs::remove_file(scratch.dir.path().join("data/placement-reservations.json")).unwrap();
+
+    let stopped = AtomicBool::new(false);
+    let socket = scratch.core.spoiling_answers(move |method| {
+        let asks_for_hosts = method == "machine.list";
+        let lost = stopped.fetch_or(asks_for_hosts, Ordering::Relaxed) || asks_for_hosts;
+        (lost && matches!(method, "machine.list" | "terminal.list"))
+            .then_some(tempest_hc::Spoilt::Lost)
+    });
+    let mut control = scratch.control_through(HcClient::connect_socket(&socket).unwrap());
+    let made = control.create_worktree(worktree("two")).unwrap();
+    assert_eq!(made.machine, None);
+    let why = made.placement.expect("it is said that this Mac is busy");
+    assert!(why.starts_with("This Mac is busy (1 agent working)"), "{why}");
+    assert!(why.contains("the hosts could not be listed"), "{why}");
+}
+
 fn jj(dir: &Path, args: &[&str]) {
     let done = std::process::Command::new("jj").args(args).current_dir(dir).output().unwrap();
     assert!(done.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&done.stderr));

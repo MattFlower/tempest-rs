@@ -2100,7 +2100,6 @@ mod tests {
         use super::super::test_support::{app_on_repo, eventually, git};
         use crate::host_fs::test_support::ScratchHost;
         use std::os::unix::fs::PermissionsExt as _;
-        use tempest_core::issue::IssueLinkStore;
 
         let Some(host) = ScratchHost::start_with_isolated_home("ot") else {
             eprintln!("skipped: hc is not installed");
@@ -2188,24 +2187,17 @@ mod tests {
         });
         let pull = "https://github.com/o/r/pull/51";
         let is_for = |cx: &mut gpui_kit::VisualTestContext| {
-            let issue = tempest_core::issue::LinkedIssue {
-                source: tempest_core::issue::IssueSource::Linear,
-                number: 17,
-                title: "A bug".into(),
-                url: "https://linear.app/tempest-rs/issue/TEM-17".into(),
-                repo_slug: None,
-                identifier: Some("TEM-17".into()),
-            };
-            IssueLinkStore::update(&paths, |links| links.set(&task, issue.clone())).unwrap();
+            let links = serde_json::json!({ &task: {
+                "source": "linear",
+                "number": 17,
+                "title": "A bug",
+                "url": "https://linear.app/tempest-rs/issue/TEM-17",
+                "identifier": "TEM-17",
+            } });
+            std::fs::write(paths.issue_links_file(), links.to_string()).unwrap();
             core.update(cx, |core, _| {
-                core.issue_links.insert(task.clone(), issue);
-                let found = super::super::pr_watch::DiscoveredBranchPrs {
-                    head: Some("task".into()),
-                    scanned_at: std::time::Instant::now(),
-                    prs: Vec::new(),
-                    is_review_checkout: false,
-                };
-                core.discovered_branch_prs.insert(task.clone(), found);
+                core.issue_links = serde_json::from_value(links).unwrap();
+                core.discovered_branch_heads.insert(task.clone(), Some("task".into()));
                 let watch = core.pr_watch.entry(pull);
                 watch.auto_archive = true;
                 watch.worktree_path = Some(task.clone());
@@ -2216,13 +2208,14 @@ mod tests {
             let (issue, found, watch) = core.read_with(cx, |core, _| {
                 (
                     core.issue_links.contains_key(&task),
-                    core.discovered_branch_prs.contains_key(&task),
+                    core.discovered_branch_heads.contains_key(&task),
                     core.pr_watch.get(pull),
                 )
             });
             assert_eq!([found, watch.auto_archive, watch.worktree_path.is_some()], [issue; 3]);
             eventually(cx, "the same is saved", |_| {
-                IssueLinkStore::load(&paths).get(&task).is_some() == issue
+                let saved = std::fs::read_to_string(paths.issue_links_file()).unwrap();
+                saved.contains(&format!("{task:?}")) == issue
             });
             issue
         };

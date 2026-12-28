@@ -901,8 +901,9 @@ pub struct ListedAgain {
     /// git lists for them, without those of the paths that are not theirs. `main`
     /// is the path that one is kept under, if it is.
     pub others: Vec<(RepoProbe, HostListing)>,
-    /// The paths where there is a worktree now of a repository without a main
-    /// checkout, which is not kept as one: a bare one.
+    /// The paths where there is a worktree now that cannot be shown with its
+    /// repository: that one is bare, and is not kept, or the path leads to the
+    /// worktree through a link, and git lists it by another.
     pub plain: Vec<String>,
     /// The paths of which the machine could not tell what is there.
     pub unsure: Vec<String>,
@@ -914,12 +915,21 @@ pub struct ListedAgain {
 enum NowThere {
     /// A worktree of another one.
     Of(RepoProbe, HostListing),
-    /// A worktree of one that has no main checkout.
+    /// A worktree that cannot be shown with its repository.
     Plain,
     /// None of those. Whether there is one of the same repository, its own
     /// listing says.
     NoOther,
 }
+
+/// Run in a worktree: whether it is the one that git keeps for its `.git` file,
+/// which names a folder of the repository that in turn names the worktree. 1 for
+/// a copy of its folder, whose file is the same. A main checkout has none.
+const IS_OWN_SCRIPT: &str = "\
+here=$(pwd -P) && kept=$(git rev-parse --absolute-git-dir) || exit 2
+[ -e \"$kept/gitdir\" ] || exit 0
+own=$(cat -- \"$kept/gitdir\") && cd -- \"$kept\" || exit 2
+cd -P -- \"${own%/.git}\" 2>/dev/null && [ \"$(pwd -P)\" = \"$here\" ] || exit 1";
 
 /// Ask git once more for the worktrees of `repo`, some of which, at `paths`,
 /// were not in a listing. Another can have been made at such a path from
@@ -974,10 +984,19 @@ fn now_there(
     if !is_there(runner, path)?.ok_or("The host could not say whether it is there")? {
         return Ok(NowThere::NoOther);
     }
-    // A folder inside another working copy is not one itself.
-    let Some(top) = read_top(runner, path)?.filter(|top| top.toplevel == path) else {
+    let Some(top) = read_top(runner, path)? else {
         return Ok(NowThere::NoOther);
     };
+    // A folder inside another working copy is not one itself.
+    if !leads_to(runner, path, &top.toplevel)? {
+        return Ok(NowThere::NoOther);
+    }
+    match runner.run(&["/bin/sh", "-c", IS_OWN_SCRIPT], Some(path), QUICK)?.code {
+        Some(0) => {}
+        Some(1) => return Ok(NowThere::NoOther),
+        _ => return Err("The host could not say whose worktree it is".to_owned()),
+    }
+    let toplevel = top.toplevel.clone();
     let mut probe = read_repo_of(runner, path, top)?;
     if let Some(probe) = &mut probe {
         probe.main = kept_main(runner, kept, &probe.main)?;
@@ -985,13 +1004,12 @@ fn now_there(
             return Ok(NowThere::NoOther);
         }
     }
-    // A copy of a worktree's folder names that one's repository, but is none of
-    // its worktrees. One without a main checkout is asked from here.
+    // One without a main checkout is asked from here.
     let listing = list_worktrees(runner, probe.as_ref().map_or(path, |probe| &probe.main))?;
     Ok(match probe {
-        _ if !lists(&listing, path) => NowThere::NoOther,
-        Some(probe) => NowThere::Of(probe, listing),
-        None => NowThere::Plain,
+        _ if !lists(&listing, &toplevel) => NowThere::NoOther,
+        Some(probe) if toplevel == path => NowThere::Of(probe, listing),
+        _ => NowThere::Plain,
     })
 }
 
@@ -2481,6 +2499,9 @@ mod tests {
         sh(&runner, &home, "git -C b worktree lock ../w/side && rm -rf w/side");
         assert!(lists(&list_worktrees(&runner, &b).unwrap(), &side));
         assert!(!shown_by_b(&two(&task, &side)));
+        sh(&runner, &home, "cp -R w/task w/side");
+        assert!(!shown_by_b(&two(&task, &side)), "a copy of another of its worktrees");
+        sh(&runner, &home, "rm -rf w/side");
         sh(
             &runner,
             &home,
@@ -2503,13 +2524,31 @@ mod tests {
         assert_eq!(others(&again(&[&a])), [format!("{home}/data/b")]);
 
         // Not being told what is there is not the same as it being gone.
-        for command in [IS_THERE_SCRIPT, "rev-parse", "remote"] {
+        for command in [IS_THERE_SCRIPT, "rev-parse", IS_OWN_SCRIPT, "remote"] {
             let slow = Slow(&runner, command, false);
             let kept = std::slice::from_ref(&a);
             let unsure = list_again(&slow, &a, std::slice::from_ref(&task), kept).unwrap();
             assert_eq!(unsure.unsure, [task.as_str()], "{command}");
             assert!(unsure.others.is_empty() && unsure.plain.is_empty(), "{command}");
         }
+
+        // The path leads to one through a link: git lists it by another.
+        sh(
+            &runner,
+            &home,
+            "git -C data/b worktree move w/task ../../w/moved && ln -s moved w/task",
+        );
+        let linked = again(&[&a, &b]);
+        assert_eq!((linked.plain.as_slice(), linked.others.len()), (&[task.clone()][..], 0));
+        // Not to a folder inside one, nor to one of the same repository.
+        sh(&runner, &home, "mkdir w/moved/sub && rm w/task && ln -s moved/sub w/task");
+        assert!(is_nowhere(&again(&[&a, &b])));
+        sh(
+            &runner,
+            &home,
+            "git -C a worktree add -q -b ours ../w/ours && rm w/task && ln -s ours w/task",
+        );
+        assert!(is_nowhere(&again(&[&a, &b])));
 
         // A clone of its own at that path, and a worktree of a bare one, which
         // is not kept as a repository.

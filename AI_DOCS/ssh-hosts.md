@@ -109,14 +109,16 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   out to be one, and linked to the one here with its remote. One that is kept by
   another path is still that one (`kept_main`). A worktree of a bare repository
   stays as a plain folder (`HostFolders::make_plain`), as such a one does when
-  it is added. The other repository has to list the path: the folder of a
-  worktree that was copied there names a repository too. That alone is not
-  enough, as git goes on listing a locked worktree whose folder is gone, so what
-  is at each path is always asked. The issue and pull requests of the old
-  worktree are not the new one's, and are forgotten although nothing is closed
-  (`forget_replaced_worktrees`). A path the host cannot tell about (`unsure`) is
-  not closed either; it stays in `host_worktrees_in_doubt` until the answer is
-  used, or it would be asked about again at once, without end.
+  it is added, and so does one that the path leads to through a link, which git
+  lists by another path. Neither side alone tells whose worktree a folder is.
+  The folder of a worktree that was copied names a repository too, so git's
+  record of it has to name the folder (`IS_OWN_SCRIPT`). And git goes on listing
+  a locked worktree whose folder is gone, so what is at each path is always
+  asked. The issue and pull requests of the old worktree are not the new one's,
+  and are forgotten although nothing is closed (`forget_replaced_worktrees`). A
+  path the host cannot tell about (`unsure`) is not closed either; it stays in
+  `host_worktrees_in_doubt` until the answer is used, or it would be asked about
+  again at once, without end.
 - **Where nothing can be closed.** Code that cannot close what is open in a
   worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
   forgets nothing. So does the New Worktree dialog when `start_worktree` has a

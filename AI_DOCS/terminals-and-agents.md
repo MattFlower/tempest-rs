@@ -174,7 +174,7 @@ unsaved changes, and because archiving takes what it shows with it.
   (`service::busy_doing`), a program or a script in a shell, a running script, an
   editor with unsaved changes. Uncommitted changes need `discard_changes`, and so
   does a worktree whose changes could not be looked up (`changes_unknown` in the
-  answer says why). One answer names both, and confirming one says nothing of the
+  answer says why) and one with a submodule's commits (`submodule_commits`). One answer names them all, and confirming one says nothing of the
   other. The asking terminal is never counted.
 - **A confirmation counts only for what an answer told the same terminal**
   (`ArchiveReport`, kept in `AppCore::archives_told`). Given on a first call it
@@ -230,8 +230,10 @@ The repository's archive script runs after the look for uncommitted changes, and
 or a program that is still ending can write files. So every way in (the dialogs,
 `archive_worktree`, automatic archiving) says what may be lost with an `UnsavedWork`
 (`tempest_core::worktree`), and `archive_worktree_deleting_branch` goes by it **after
-the script, right before the removal**. `Discard` is only for changes somebody was
-told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
+the script, right before the removal**. `Discard` is only for what somebody was told
+of (the dialog's warning, its checkbox, a confirmed `discard_changes`), and says
+separately whether that was uncommitted changes and a submodule's commits. All of them
+look for both before anything is ended.
 
 - **The tabs are ended before the script runs**, so that nothing is at work in the
   folder during the last look. A worktree that is then kept gets them back from the
@@ -272,7 +274,7 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   they are into the working-copy commit, so the last one has to be the one checked.
 - Git removes no worktree with submodules in it unless forced. `GitProvider` forces
   it only after that has failed and a second look has found nothing changed, and no
-  submodule with commits or stashes of its own (`has_commits_only_in_submodules`): its
+  submodule with commits or stashes of its own (`has_commits_only_in_submodules`; a tag is no copy, since it may be the user's own): its
   repository is deleted with the worktree, and `git status` says nothing of them.
 - `git status` is asked with `UNCOMMITTED_STATUS`, which overrides settings that hide
   untracked files or changes in submodules.

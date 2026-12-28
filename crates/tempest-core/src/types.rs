@@ -158,7 +158,7 @@ pub const UNCOMMITTED_CHANGES: &str = "it has uncommitted changes";
 /// Why a worktree is not archived that has the only copy of commits in a
 /// submodule: the submodule's repository is removed with it.
 pub const SUBMODULE_COMMITS: &str =
-    "a submodule in it has commits or stashes that are nowhere else";
+    "a submodule in it has commits or stashes that are on no remote branch";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

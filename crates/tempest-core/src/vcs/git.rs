@@ -524,6 +524,78 @@ impl GitProvider {
     }
 }
 
+impl GitProvider {
+    /// The repositories of the submodules checked out in `dir`, and in those.
+    /// `.gitmodules` need not list them: one can be committed without it, and
+    /// has its repository in its own directory then.
+    fn checked_out_submodules(&self, dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), VcsError> {
+        let files = self.run(&["ls-files", "--stage", "-z"], dir)?;
+        for entry in files.split('\0').filter(|entry| entry.starts_with("160000 ")) {
+            let Some((_, path)) = entry.split_once('\t') else { continue };
+            let submodule = dir.join(path);
+            let dot_git = submodule.join(".git");
+            let git_dir = match std::fs::read_to_string(&dot_git) {
+                Ok(link) => submodule.join(link.trim_start_matches("gitdir:").trim()),
+                Err(_) => dot_git,
+            };
+            let Ok(git_dir) = git_dir.canonicalize() else { continue };
+            if !found.contains(&git_dir) {
+                found.push(git_dir);
+                self.checked_out_submodules(&submodule, found)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a submodule's repository has commits or a stash that, as far as
+    /// it knows, are on no branch of a remote.
+    fn has_commits_on_no_remote(&self, git_dir: &Path) -> Result<bool, VcsError> {
+        // Its own work tree can be gone, which is an error. Any other will do.
+        let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
+        let run = |args: &[&str]| self.run(&[&in_it[..], args].concat(), &self.repo_path);
+        let read = |name: &str| std::fs::read(git_dir.join(name)).unwrap_or_default();
+
+        // A tag may be the user's own or have come from the remote, which is
+        // not to be told. So none counts as a copy, and one is looked at only
+        // if it is on a commit that was made here.
+        let log = read("logs/HEAD");
+        let log = String::from_utf8_lossy(&log);
+        let made_here: Vec<&str> = log
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, action)| action.starts_with("commit"))
+            .filter_map(|(ids, _)| ids.split(' ').nth(1))
+            .collect();
+        let tags = match made_here.is_empty() {
+            true => String::new(),
+            false => run(&["for-each-ref", "--format=%(objectname) %(*objectname)", "refs/tags"])?,
+        };
+        let tagged = tags.split_whitespace().filter(|commit| made_here.contains(commit));
+
+        // A commit fetched by its name, as for a shallow submodule, is on no
+        // branch. What was fetched from the repository itself is no copy, and
+        // what was fetched can be gone by now.
+        let fetched = read("FETCH_HEAD");
+        let fetched = String::from_utf8_lossy(&fetched);
+        let fetched = fetched.lines().filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (commit, from) = (parts.next()?, parts.nth(1)?);
+            let from = from.rsplit(" of ").next()?;
+            let is_remote = from.contains(':') && !from.starts_with(['.', '/']);
+            (is_remote && is_commit_id(commit)).then_some(commit)
+        });
+        let fetched = fetched.filter(|commit| run(&["cat-file", "-e", commit]).is_ok());
+
+        // Its branches, its stash and `HEAD`.
+        let mut args = vec!["rev-list", "--max-count=1"];
+        args.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--all"]);
+        args.extend(tagged);
+        args.extend(["--not", "--remotes"]);
+        args.extend(fetched);
+        Ok(!run(&args)?.trim().is_empty())
+    }
+}
+
 /// The repositories of submodules below `dir`, a `modules` directory of git's.
 /// A submodule's name can have slashes, and it can have submodules itself.
 fn submodule_git_dirs(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -534,7 +606,7 @@ fn submodule_git_dirs(dir: &Path, found: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.join("HEAD").is_file() && path.join("objects").is_dir() {
             submodule_git_dirs(&path.join("modules"), found);
-            found.push(path);
+            found.push(path.canonicalize().unwrap_or(path));
         } else {
             submodule_git_dirs(&path, found);
         }
@@ -874,26 +946,9 @@ impl VcsProvider for GitProvider {
         let mut git_dirs = Vec::new();
         // Also those of submodules that are not checked out just now.
         submodule_git_dirs(&Path::new(strip_trailing_newline(&own)).join("modules"), &mut git_dirs);
-        if worktree_path.join(".gitmodules").exists() {
-            // One can have its repository in its own directory.
-            let ask = ["submodule", "--quiet", "foreach", "--recursive"];
-            let ask = [&ask[..], &["git rev-parse --absolute-git-dir"]].concat();
-            let inside = self.run(&ask, worktree_path)?;
-            git_dirs.extend(inside.lines().map(PathBuf::from));
-        }
-        git_dirs.sort();
-        git_dirs.dedup();
+        self.checked_out_submodules(worktree_path, &mut git_dirs)?;
         for git_dir in git_dirs {
-            // Its branches, stash and `HEAD`, without what came from a remote. A
-            // commit that was fetched by its name, as for a shallow submodule,
-            // is on no branch.
-            let mut args = vec!["--git-dir", path_str(&git_dir), "rev-list", "--max-count=1"];
-            args.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--all"]);
-            args.extend(["--not", "--remotes", "--tags"]);
-            let fetched = std::fs::read_to_string(git_dir.join("FETCH_HEAD")).unwrap_or_default();
-            let fetched = fetched.lines().filter_map(|line| line.split_whitespace().next());
-            args.extend(fetched.filter(|commit| is_commit_id(commit)));
-            if !self.run(&args, &self.repo_path)?.trim().is_empty() {
+            if self.has_commits_on_no_remote(&git_dir)? {
                 return Ok(true);
             }
         }

@@ -448,6 +448,9 @@ pub struct ArchiveWorktreeResult {
     /// Whether changes that are not committed are in the way.
     #[serde(default, skip_serializing_if = "is_false")]
     pub uncommitted_changes: bool,
+    /// Whether commits or stashes that only a submodule in it has are in the way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub submodule_commits: bool,
     pub note: String,
 }
 

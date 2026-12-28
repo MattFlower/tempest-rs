@@ -517,6 +517,21 @@ impl SidebarTarget {
     pub fn has_uncommitted_changes(&self) -> Result<bool, VcsError> {
         self.provider.has_uncommitted_changes(Path::new(&self.worktree_path))
     }
+
+    /// Whether a submodule in it has commits or stashes that would be lost with it.
+    pub fn has_commits_only_in_submodules(&self) -> Result<bool, VcsError> {
+        self.provider.has_commits_only_in_submodules(Path::new(&self.worktree_path))
+    }
+
+    /// What would be lost with the worktree, but for what it was agreed to lose.
+    pub fn work_not_agreed_to(
+        &self,
+        changes: bool,
+        submodules: bool,
+    ) -> Result<Option<VcsError>, VcsError> {
+        let path = Path::new(&self.worktree_path);
+        work_not_agreed_to(self.provider.as_ref(), path, changes, submodules)
+    }
 }
 
 /// Policy controlling whether and how a repository's prepare script runs
@@ -599,8 +614,14 @@ pub struct ArchivedWorktree {
 /// What archiving does about work in the worktree that would be lost.
 #[derive(Default)]
 pub enum UnsavedWork {
-    /// It was agreed to lose it.
-    Discard,
+    /// It was agreed to lose what is true here, by somebody who was told of
+    /// it. Anything else stops the archive as with `Keep`.
+    Discard {
+        /// Uncommitted changes.
+        changes: bool,
+        /// Commits and stashes of a submodule ([`SUBMODULE_COMMITS`]).
+        submodules: bool,
+    },
     /// Nobody agreed to lose it: uncommitted changes stop the archive, also
     /// ones that turn up while the archive script runs.
     #[default]
@@ -609,6 +630,16 @@ pub enum UnsavedWork {
     /// uncommitted changes can be the pull request that is done
     /// ([`crate::pr::watch::archive_blocker`]).
     KeepIf(WouldLose),
+}
+
+impl UnsavedWork {
+    /// Whether it was agreed to lose uncommitted changes, and a submodule's commits.
+    pub fn agreed(&self) -> (bool, bool) {
+        match self {
+            UnsavedWork::Discard { changes, submodules } => (*changes, *submodules),
+            UnsavedWork::Keep | UnsavedWork::KeepIf(_) => (false, false),
+        }
+    }
 }
 
 /// Why removing the worktree at a path would lose work, if it would.
@@ -789,6 +820,26 @@ fn work_to_lose(
     // Last, as every look at a Jujutsu worktree takes the files as they are
     // into its commit: this is the one that is checked.
     Ok(would_lose(path))
+}
+
+/// What is in a worktree that would be lost with it, except for what it was
+/// agreed to lose.
+fn work_not_agreed_to(
+    provider: &dyn VcsProvider,
+    path: &Path,
+    changes: bool,
+    submodules: bool,
+) -> Result<Option<VcsError>, VcsError> {
+    if is_gone(path) {
+        return Ok(None);
+    }
+    if !changes && provider.has_uncommitted_changes(path)? {
+        return Ok(Some(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR)));
+    }
+    if !submodules && provider.has_commits_only_in_submodules(path)? {
+        return Ok(Some(VcsError::new(crate::vcs::SUBMODULE_COMMITS_ERROR)));
+    }
+    Ok(None)
 }
 
 /// Whether nothing is at `path` any more, as after a script that removed it.
@@ -1745,7 +1796,15 @@ impl WorktreeManager {
         let worktree = &entry.worktrees[index];
         let script_ran = self.run_archive_script(worktree, script)?;
         let allow_dirty = match work {
-            UnsavedWork::Discard => true,
+            UnsavedWork::Discard { changes, submodules } => {
+                let path = Path::new(&worktree.path);
+                if let Some(error) =
+                    work_not_agreed_to(entry.provider.as_ref(), path, *changes, *submodules)?
+                {
+                    return Err(NotArchived::new(error, script_ran));
+                }
+                *changes || *submodules
+            }
             UnsavedWork::Keep => false,
             UnsavedWork::KeepIf(would_lose) => {
                 let provider = entry.provider.as_ref();
@@ -1789,6 +1848,18 @@ impl WorktreeManager {
         let entry = &self.repos[repo_index];
         let path = Path::new(&entry.worktrees[index].path);
         entry.provider.has_uncommitted_changes(path)
+    }
+
+    /// Whether a submodule in `worktree_id` has commits or stashes that would be
+    /// lost with it.
+    pub fn worktree_has_commits_only_in_submodules(
+        &self,
+        worktree_id: &str,
+    ) -> Result<bool, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        entry.provider.has_commits_only_in_submodules(Path::new(&entry.worktrees[index].path))
     }
 
     /// Phase 1 of checked Keep deletion: verifies `expected_identity`, runs the
@@ -2552,6 +2623,11 @@ mod tests {
 
     #[test]
     fn a_worktree_with_submodules_is_archived_unless_one_has_changes() {
+        fn sh_output(dir: &Path, command: &str) -> String {
+            let mut shell = std::process::Command::new("sh");
+            let out = shell.args(["-c", command]).current_dir(dir).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
         let fixture = Fixture::new();
         let library = git_repo(&fixture.root, "library");
         let repo_path = git_repo(&fixture.root, "app");
@@ -2592,6 +2668,16 @@ mod tests {
                 "git branch -q -D own",
             ),
             ("echo more >> file.txt && git stash -q", "git stash drop -q"),
+            // A tag of the user's own is no copy, nor is what was fetched from here.
+            (
+                "git commit -q --allow-empty -m own && git tag own && git checkout -q HEAD~1",
+                "git tag -d own > /dev/null",
+            ),
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own \
+                 && git fetch -q . own:other && git checkout -q --detach HEAD~1",
+                "git branch -q -D own other",
+            ),
         ] {
             sh(&lib, make);
             sh(path, "test -z \"$(git status --porcelain --ignore-submodules=none)\"");
@@ -2600,7 +2686,52 @@ mod tests {
             sh(&lib, drop);
         }
 
+        // Agreeing to lose uncommitted changes is not agreeing to lose commits.
+        sh(&lib, "git tag own && git commit -q --allow-empty -m own && git tag -f own > /dev/null");
+        std::fs::write(path.join("lib/new.txt"), "new").unwrap();
+        let mut discard = |changes, submodules| {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Discard { changes, submodules },
+                ArchiveScript::Run,
+            )
+        };
+        assert_eq!(discard(true, false), Err(kept.clone()));
+        let changed = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        assert_eq!(discard(false, true), Err(changed));
+        std::fs::remove_file(path.join("lib/new.txt")).unwrap();
+        sh(&lib, "git tag -d own > /dev/null && git checkout -q --detach HEAD~1");
+
+        // What was fetched once can be gone, and a repository can be committed
+        // without `.gitmodules` listing it.
+        let git_dir = path.join(sh_output(&lib, "git rev-parse --absolute-git-dir"));
+        let gone = format!("{}\t\thttps://forge.test/lib\n", "1".repeat(40));
+        std::fs::write(git_dir.join("FETCH_HEAD"), gone).unwrap();
+        sh(path, "git clone -q lib unlisted && git add unlisted 2> /dev/null");
+        sh(path, "git commit -q -m unlisted");
+
+        // It is still found when the submodule's directory is gone.
+        sh(&lib, "git checkout -q -b own && git commit -q --allow-empty -m own");
+        std::fs::rename(&lib, path.join("moved")).unwrap();
+        let only_there = |provider: &dyn VcsProvider| provider.has_commits_only_in_submodules(path);
+        let provider = manager.provider_for_worktree(&worktree.path).unwrap().1.provider.clone();
+        assert_eq!(only_there(provider.as_ref()), Ok(true));
+        std::fs::rename(path.join("moved"), &lib).unwrap();
+        sh(&lib, "git checkout -q - && git branch -q -D own");
+        std::fs::rename(&lib, path.join("moved")).unwrap();
+        assert_eq!(only_there(provider.as_ref()), Ok(false));
+        std::fs::rename(path.join("moved"), &lib).unwrap();
+
         // Git removes no worktree with a submodule in it unless forced.
+        let mut archive = || {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+        };
         archive().unwrap();
         assert!(!path.exists());
     }

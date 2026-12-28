@@ -2254,6 +2254,7 @@ impl Control {
                 archiving: true,
                 busy_tabs: Vec::new(),
                 uncommitted_changes: false,
+                submodule_commits: false,
                 note: "Tempest is archiving this worktree. Its tabs, this one included, end now."
                     .to_owned(),
             }),
@@ -2262,6 +2263,7 @@ impl Control {
                 more_busy_tabs,
                 uncommitted_changes,
                 changes_unknown,
+                submodule_commits,
             }) => {
                 let minutes = REPORT_LIFETIME.as_secs() / 60;
                 let mut needed = Vec::new();
@@ -2286,16 +2288,20 @@ impl Control {
                             "Whether this worktree has changes that are not committed could not be told ({error}). Archiving deletes any it has."
                         ),
                     });
-                    if discard_changes {
-                        needed.push(format!(
-                            "discard_changes did not count: it counts only once Tempest has told you so and not found otherwise since, until {minutes} minutes after its last answer or until it is started again."
-                        ));
-                    }
+                }
+                if submodule_commits {
+                    needed.push("A submodule in this worktree has, or may have, commits or stashes that are on no remote branch, which archiving deletes. Pushing them keeps them.".to_owned());
+                }
+                let loses = uncommitted_changes || submodule_commits;
+                if loses && discard_changes {
+                    needed.push(format!(
+                        "discard_changes did not count: it counts only once Tempest has told you so and not found otherwise since, until {minutes} minutes after its last answer or until it is started again."
+                    ));
                 }
                 // Those given already are needed again.
                 let flags: Vec<&str> = [
                     (confirm_busy || !busy_tabs.is_empty(), "confirm_busy=true"),
-                    (discard_changes || uncommitted_changes, "discard_changes=true"),
+                    (discard_changes || loses, "discard_changes=true"),
                 ]
                 .into_iter()
                 .filter_map(|(needed, flag)| needed.then_some(flag))
@@ -2305,7 +2311,13 @@ impl Control {
                     needed.join(" "),
                     flags.join(" and "),
                 );
-                Ok(ArchiveWorktreeResult { archiving: false, busy_tabs, uncommitted_changes, note })
+                Ok(ArchiveWorktreeResult {
+                    archiving: false,
+                    busy_tabs,
+                    uncommitted_changes,
+                    submodule_commits,
+                    note,
+                })
             }
             Some(ArchiveVerdict::Refused { reason }) => Err(ControlError::new(
                 409,

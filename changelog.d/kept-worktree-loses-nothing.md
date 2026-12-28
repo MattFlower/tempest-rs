@@ -4,8 +4,8 @@
   file has unsaved changes in the built-in editor, the Archive and Delete dialogs ask
   you to save or close it first, and automatic archiving waits. Before, the changes
   were lost even if the worktree was kept in the end. When a submodule has commits or
-  stashes that are nowhere else, Tempest now asks before it deletes them with the
-  worktree.
+  stashes that are on no remote branch, the dialogs now say so before anything is
+  ended, an agent that asks for the archive is told, and automatic archiving waits.
 - A worktree whose folder could only be deleted in part is archived, with a notice
   that says where the rest is. Its tabs were started again in what was left.
 - Quitting Tempest while a worktree is being archived, or while the dialog asks about

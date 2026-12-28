@@ -4278,6 +4278,7 @@ fn an_answer_to_an_archive_request_stays_until_it_is_read() {
         more_busy_tabs: 0,
         uncommitted_changes: true,
         changes_unknown: None,
+        submodule_commits: false,
     };
     let answered = || {
         let labels = scratch.client.get(&address).unwrap().labels;
@@ -4366,18 +4367,21 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
                 more_busy_tabs: 2,
                 uncommitted_changes: true,
                 changes_unknown: None,
+                submodule_commits: false,
             },
             ArchiveVerdict::Unconfirmed {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 0,
                 uncommitted_changes: false,
                 changes_unknown: None,
+                submodule_commits: false,
             },
             ArchiveVerdict::Unconfirmed {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 0,
                 uncommitted_changes: true,
                 changes_unknown: Some("fatal: bad index".into()),
+                submodule_commits: false,
             },
             ArchiveVerdict::Refused { reason: "it is the repository's own folder.".into() },
             ArchiveVerdict::Archiving,

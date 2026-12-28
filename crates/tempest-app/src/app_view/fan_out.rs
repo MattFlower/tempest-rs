@@ -455,13 +455,19 @@ impl AppCore {
                     let host = host.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            let changes =
-                                manager.lock().worktree_has_uncommitted_changes(&worktree.id);
+                            let (changes, commits) = {
+                                let manager = manager.lock();
+                                let commits =
+                                    manager.worktree_has_commits_only_in_submodules(&worktree.id);
+                                (manager.worktree_has_uncommitted_changes(&worktree.id), commits)
+                            };
+                            // There may be some where that could not be told.
+                            let commits = commits != Ok(false);
                             // Last, so that it is as fresh as can be.
                             let terminals = host.hosted().map_err(|error| {
                                 format!("what its tabs are doing could not be told ({error}).")
                             })?;
-                            Ok((terminals, changes))
+                            Ok((terminals, changes, commits))
                         })
                         .await
                 }
@@ -472,7 +478,7 @@ impl AppCore {
             // may end before it is there, which says the same.
             let decided = this.update(cx, |this, cx| {
                 let refused = |reason| Some((ArchiveVerdict::Refused { reason }, None, Vec::new()));
-                let (terminals, changes) = match looked {
+                let (terminals, changes, commits) = match looked {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
                 };
@@ -503,7 +509,8 @@ impl AppCore {
                 };
                 let changes = changes.map_err(|error| error.0);
                 let now = now_ms();
-                let (verdict, report) = ArchiveVerdict::on(&request, &told, busy, changes, now);
+                let (verdict, report) =
+                    ArchiveVerdict::on(&request, &told, busy, changes, commits, now);
                 if verdict != ArchiveVerdict::Archiving {
                     return Some((verdict, Some(report), Vec::new()));
                 }
@@ -515,9 +522,9 @@ impl AppCore {
                 );
                 // It is gone by the time its archive script writes something,
                 // so the user is told of that (`kept_notice`).
-                let work = match told.confirms_loss(&request, now) {
-                    true => UnsavedWork::Discard,
-                    false => UnsavedWork::Keep,
+                let work = UnsavedWork::Discard {
+                    changes: told.confirms_loss(&request, now),
+                    submodules: told.confirms_submodules(&request, now),
                 };
                 this.archive_worktree_now(worktree, None, work, cx);
                 Some((verdict, None, there))
@@ -5431,7 +5438,8 @@ mod archive_tests {
                 busy_tabs: Vec::new(),
                 more_busy_tabs: 0,
                 uncommitted_changes: true,
-                changes_unknown: None
+                changes_unknown: None,
+                submodule_commits: false,
             }
         );
         assert!(Path::new(&worktree).exists());
@@ -5450,7 +5458,8 @@ mod archive_tests {
                 busy_tabs: vec![BusyTab::new("The late", Some("late".to_owned()), waits)],
                 more_busy_tabs: 0,
                 uncommitted_changes: false,
-                changes_unknown: None
+                changes_unknown: None,
+                submodule_commits: false,
             }
         );
         assert!(Path::new(&worktree).exists() && live(&host, &late));
@@ -5531,6 +5540,7 @@ mod archive_tests {
             more_busy_tabs: 0,
             uncommitted_changes: true,
             changes_unknown: None,
+            submodule_commits: false,
         };
         let ask = |sure, cx: &mut VisualTestContext| {
             let request = ArchiveRequest::new(sure, sure, now_ms());

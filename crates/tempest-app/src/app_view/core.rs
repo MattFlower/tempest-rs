@@ -4115,6 +4115,9 @@ impl AppCore {
         }
         self.reconnecting = true;
         self.terminals.clear();
+        // Automatic chooses no host until a herdr-core has said again which are
+        // connected.
+        self.forget_machines_answer(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             loop {

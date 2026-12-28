@@ -462,9 +462,10 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
 
 /// Connect to herdr-core, which hosts terminals so they outlive the app.
 /// `None` (terminals then live in this process and end with it) when `hc`
-/// is not installed, cannot be reached, or `TEMPEST_NO_DAEMON=1`.
+/// is not installed, cannot be reached, or `TEMPEST_NO_DAEMON=1`. Tests never
+/// get one here: it would be the user's own.
 fn connect_session_host() -> Option<SessionHost> {
-    if std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1") {
+    if cfg!(test) || std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1") {
         return None;
     }
     let hc = PathResolver::default().resolve("hc", None).ok()?;

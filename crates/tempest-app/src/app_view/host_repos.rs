@@ -25,7 +25,7 @@ use tempest_core::host_worktrees::{
 use tempest_core::hosts::{self, HostListing, HostRepo};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
-use tempest_core::worktree::SourceRepo;
+use tempest_core::worktree::{SourceRepo, without_sign_ins};
 use tempest_term::hosted::SessionHost;
 
 use super::AppView;
@@ -53,7 +53,8 @@ impl HostRunner for HcRunner {
                 None,
                 within,
             )
-            .map_err(|error| host_fs::hc_error(&self.machine, error))?;
+            // It can name the folder, whose path can have an address in it.
+            .map_err(|error| without_sign_ins(&host_fs::hc_error(&self.machine, error)))?;
         let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
             code: if out.timed_out { None } else { out.code },
@@ -1195,6 +1196,19 @@ mod tests {
     use super::*;
 
     use tempest_core::placement::{Candidate, PlacementConfig};
+
+    #[test]
+    fn a_host_that_cannot_run_a_program_does_not_show_a_sign_in() {
+        let Some(far) = host_fs::test_support::ScratchHost::start("tu") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = SessionHost::from_client(far.client.clone());
+        let runner = HcRunner { host, machine: "box".into() };
+        let folder = Some("/srv/https://me:s3cret@a.test/x");
+        let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
+        assert!(error.contains("a.test/x") && !error.contains("s3cret"), "{error}");
+    }
 
     #[test]
     fn a_refused_key_points_at_forwarding_the_agent() {

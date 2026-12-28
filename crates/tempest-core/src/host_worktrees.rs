@@ -150,7 +150,7 @@ pub fn without_sign_in(url: &str) -> String {
     }
 }
 
-fn is_over_ssh(scheme: &str) -> bool {
+pub(crate) fn is_over_ssh(scheme: &str) -> bool {
     ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh))
 }
 
@@ -907,14 +907,22 @@ pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Resul
     has(runner)
 }
 
-/// The commit a working copy on a machine has out.
+/// The commit a working copy on a machine has out, by its full name. What else
+/// is printed is not repeated: this is saved.
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
-    Ok(head.trim().to_owned())
+    Ok(printed_commit(&head)?.to_owned())
 }
 
-/// Whether the repository at `repo` has `commit`, asking no remote for it.
-/// `Err` when git could not tell.
+/// The one commit `git rev-parse` printed, by its full name.
+fn printed_commit(printed: &str) -> Result<&str, String> {
+    let commit = printed.trim();
+    let is_full = crate::vcs::is_commit_id(commit) && matches!(commit.len(), 40 | 64);
+    is_full.then_some(commit).ok_or_else(|| "git rev-parse gave no commit".to_owned())
+}
+
+/// Whether the repository at `repo` has `commit`, given by its full name, asking
+/// no remote for it. `Err` when git could not tell.
 pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
     if !crate::vcs::is_commit_id(commit) {
         return Ok(false);
@@ -923,7 +931,11 @@ pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<b
     let ask = ["rev-parse", "--quiet", "--verify", "--end-of-options", &object];
     let out = git(runner, repo, &ask, QUICK)?;
     match out.code {
-        Some(0) => Ok(true),
+        // Less than a full name can be a branch's, of any commit.
+        Some(0) => {
+            out.require_complete_utf8("git rev-parse")?;
+            Ok(printed_commit(&out.stdout)?.eq_ignore_ascii_case(commit))
+        }
         Some(1) => Ok(false),
         Some(_) => Err(out.reason()),
         None => Err("git rev-parse took too long".to_owned()),
@@ -2128,6 +2140,24 @@ mod tests {
         std::fs::write(format!("{another}/.git/config"), "[remote").unwrap();
         assert!(has_commit(&runner, &another, &commit).unwrap_err().contains("bad config"));
         assert_eq!(has_commit(&runner, &repo, "--all"), Ok(false));
+        // A branch can be called what a commit's name could start with.
+        sh(&runner, &repo, "git branch deadbee");
+        assert_eq!(has_commit(&runner, &repo, "deadbee"), Ok(false));
+
+        /// A git that says more than the commit it is asked for.
+        struct Prints(String);
+        impl HostRunner for Prints {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Ok(RunOutput { code: Some(0), stdout: self.0.clone(), ..Default::default() })
+            }
+        }
+        assert_eq!(head_commit(&Prints(format!("{commit}\n")), "/r"), Ok(commit.clone()));
+        for said in [&format!("https://me:s3cret@a.test/x\n{commit}\n"), "", &commit[..12]] {
+            let git = Prints(said.to_owned());
+            for error in [head_commit(&git, "/r").err(), has_commit(&git, "/r", &commit).err()] {
+                assert_eq!(error.as_deref(), Some("git rev-parse gave no commit"), "{said}");
+            }
+        }
 
         /// A git that names an address in what it says of a failure.
         struct Says(&'static str, bool);

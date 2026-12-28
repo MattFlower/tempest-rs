@@ -102,10 +102,10 @@ only: a worktree someone asks for is made where they asked.
   address can hold a token). Elsewhere a clone the sidebar links to the
   repository is its clone whatever its remote is, but another project can have
   been put at that path since, so no agent is started there without one of those
-  remotes (`not_to_start_in`). Ports and case count there (`same_endpoint`), as
-  they do not where a clone is linked (`same_remote`). A clone with no remote it
-  can be known by has to have the commit the worktree was made at
-  (`hostCommit`). All of it is asked again right before the agent is started
+  remotes (`not_to_start_in`). Ports, case and whose home a path over ssh starts
+  in count there (`same_endpoint`), as they do not where a clone is linked
+  (`same_remote`). A clone with no remote it can be known by has to have the
+  commit the worktree was made at (`hostCommit`, its full name). All of it is asked again right before the agent is started
   (`launch_in_host_worktree`), as preparing that takes a while. An agent that
   already runs there is left alone, and its worktree listed. The launch is kept
   while the host, or git there or here, cannot say, and the user is told when it

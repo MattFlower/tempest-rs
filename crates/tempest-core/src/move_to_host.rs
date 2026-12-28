@@ -35,7 +35,9 @@ use sha2::{Digest, Sha256};
 use crate::agents::claude_project_dir_name;
 use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
-use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW, Source};
+use crate::host_worktrees::{
+    self, HostRemoval, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW, Source,
+};
 use crate::hosts::{self, HostListing, ListedHostWorktree};
 use crate::url_utils::percent_decode;
 use crate::worktree::is_valid_worktree_name;
@@ -2469,8 +2471,14 @@ pub fn abandon_host_worktree(
         ));
     }
     // Non-force removal only!
-    host_worktrees::remove_worktree(runner, &created.host_repo, &created.path, false, None)
-        .map(|_| ())
+    host_worktrees::remove_worktree(
+        runner,
+        &created.host_repo,
+        &created.path,
+        HostRemoval::Unforced,
+        None,
+    )
+    .map(|_| ())
 }
 
 // --- Transcript discovery, rewriting, and secure 0600 stdin upload (Claude and Pi) ---

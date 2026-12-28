@@ -170,9 +170,11 @@ pub fn place_new_worktree(
     if *want != Want::Auto {
         return placement::place(paths, &Snapshot::default(), want);
     }
+    // Looked at and reserved in one step: another worktree made at the same
+    // time may take the last room here, and the hosts must be measured then too.
     let here = snapshot(client, config, host_folders, &[]);
-    if !matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) }) {
-        return placement::place(paths, &here, want);
+    if let Some(placed) = placement::place_here_if_free(paths, &here) {
+        return placed;
     }
     let (measured, unlisted) = match candidate_hosts(client, host_folders, allowed, eligible) {
         Ok(hosts) => (snapshot(client, config, host_folders, &hosts), false),
@@ -200,6 +202,8 @@ pub struct ContestantWorktree {
     pub include_report: Option<tempest_core::worktree_include::WorktreeIncludeReport>,
     /// The host it is on; none for this Mac.
     pub machine: Option<String>,
+    /// The clone there that it was made from.
+    pub host_repo: Option<String>,
 }
 
 impl ContestantWorktree {
@@ -224,6 +228,7 @@ impl ContestantWorktree {
             prepare_error: created.prepare_error,
             include_report: created.include_report.filter(|report| !report.is_empty()),
             machine: None,
+            host_repo: None,
         }
     }
 }
@@ -301,13 +306,16 @@ impl<'a> ContestantPlacer<'a> {
         if let Some(known) = self.asked.borrow().get(machine) {
             return Ok(known.clone());
         }
-        let found = match self
-            .host_folders
-            .repo_for(machine, &self.repo_path, self.origin.as_deref())
-            .cloned()
-        {
+        let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
+        let known = tempest_core::host_worktrees::clone_to_use(
+            &runner,
+            &self.host_folders,
+            machine,
+            &self.repo_path,
+            self.origin.as_deref(),
+        )?;
+        let found = match known.cloned() {
             Some(repo) => {
-                let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
                 tempest_core::host_worktrees::ensure_commit(&runner, &repo.path, &self.base_commit)?
                     .then_some(repo)
             }
@@ -400,7 +408,10 @@ impl<'a> ContestantPlacer<'a> {
             branch_name,
             &self.base_commit,
         )
-        .map_err(|error| format!("{machine}: {error}"))?;
+        .map_err(|error| {
+            let error = tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &error);
+            format!("{machine}: {error}")
+        })?;
         let path = hosts::host_path(&machine, &made.path).ok_or_else(|| {
             format!("{machine} made the worktree at {}, which Tempest cannot use", made.path)
         })?;
@@ -410,6 +421,9 @@ impl<'a> ContestantPlacer<'a> {
         } else {
             tempest_core::host_worktrees::run_prepare_script(&runner, prepare_script, &made.path)
                 .unwrap_or_else(Some)
+                .map(|said| {
+                    tempest_core::host_worktrees::without_sign_ins_of_path(&repo.path, &said)
+                })
         };
         Ok(ContestantWorktree {
             worktree_id: path.clone(),
@@ -419,6 +433,7 @@ impl<'a> ContestantPlacer<'a> {
             prepare_error,
             include_report: None,
             machine: Some(machine),
+            host_repo: Some(repo.path.clone()),
         })
     }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::HcRunner;
-use tempest_control::placement::host_worktrees::{self, HostRunner};
+use tempest_control::placement::host_worktrees::{self, HostRemoval, HostRunner};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams};
 use tempest_core::config::Paths;
@@ -685,6 +685,33 @@ fn a_host_that_cannot_run_a_program_does_not_show_a_sign_in() {
     assert!(!error.contains("s3cret"), "{error}");
 }
 
+#[test]
+fn a_submodules_stash_is_found_on_a_host_and_keeps_its_worktree() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let runner = HcRunner { client: scratch.client.clone(), machine: "box".to_owned() };
+    let repo = scratch.far_home.join("repos/app");
+    let (repo, at) = (repo.display().to_string(), scratch.far_home.join("task"));
+    git(Path::new(&repo), &["worktree", "add", "-q", &at.display().to_string()]);
+    let remote = scratch.dir.path().join("remote.git").display().to_string();
+    let add = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &remote, "lib"];
+    git(&at, &add);
+    let there = at.display().to_string();
+    let found = || host_worktrees::has_commits_only_in_submodules(&runner, &there);
+    assert_eq!(found(), Ok(false));
+
+    std::fs::write(at.join("lib/notes.txt"), "stashed\n").unwrap();
+    git(&at.join("lib"), &["stash", "-q"]);
+    assert_eq!(found(), Ok(true));
+    let remove = |removal| host_worktrees::remove_worktree(&runner, &repo, &there, removal, None);
+    let kept = remove(HostRemoval::WithChanges).unwrap_err();
+    assert!(kept.contains("has commits or stashes") && at.join("lib/.git").exists(), "{kept}");
+    assert_eq!(remove(HostRemoval::Forced), Ok(None));
+    assert!(!at.exists());
+}
+
 /// The host is lost once the worktree is there, before the agent is started:
 /// the worktree is told of, with what went wrong beside it.
 #[test]
@@ -858,6 +885,38 @@ fn back_to_back_worktrees_see_each_other_before_any_agent_reports() {
     assert_eq!(second.machine, None, "{:?}", second.placement);
 }
 
+/// Both look at this Mac while it has room for one. The one that does not get
+/// it goes to the host, as it would have if it had come later.
+#[test]
+fn two_worktrees_made_at_once_do_not_both_take_the_last_room_here() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // No reservation can be made until both have measured this Mac. (They wait
+    // two seconds for the lock at most.)
+    let lock = scratch.dir.path().join("data/.placement-reservations.lock");
+    let lock = std::fs::File::create(lock).unwrap();
+    lock.lock().unwrap();
+    let made = std::thread::scope(|scope| {
+        let making = ["a", "b"].map(|name| {
+            let scratch = &scratch;
+            let params = CreateWorktreeParams { name: name.to_owned(), ..Default::default() };
+            scope.spawn(move || scratch.control().create_worktree(params).unwrap())
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        lock.unlock().unwrap();
+        making.map(|made| made.join().unwrap())
+    });
+    let (there, here): (Vec<_>, Vec<_>) = made.iter().partition(|made| made.machine.is_some());
+    let notes = made.each_ref().map(|made| &made.placement);
+    assert_eq!((here.len(), there.len()), (1, 1), "{notes:?}");
+    assert_eq!(here[0].placement, None);
+    assert_eq!(there[0].machine.as_deref(), Some("box"));
+    let why = there[0].placement.as_deref().unwrap();
+    assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
+}
+
 #[test]
 fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit() {
     let Some(scratch) = Scratch::start() else {
@@ -982,4 +1041,64 @@ fn a_fan_out_run_goes_where_it_is_asked_whatever_the_load() {
     let refused = scratch.control().fan_out(fan_out("lost", "nowhere")).unwrap_err();
     assert_eq!(refused.code, "host_not_found");
     assert_eq!(scratch.control().fan_out_runs(None).unwrap().len(), 3);
+}
+
+/// An id saved before capitals counted can be of `team/App` or of `team/app`. The
+/// clones are asked, whether the host is chosen or named, and one of the other
+/// repository does not keep the right one from being used.
+#[test]
+fn a_clone_of_a_repository_with_other_capitals_is_passed_over() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let origin = |dir: &Path, url: &str| git(dir, &["remote", "set-url", "origin", url]);
+    let repos = scratch.far_home.join("repos");
+    git(&repos, &["clone", "-q", "app", "small"]);
+    origin(&repos.join("small"), "git@forge.test:team/app.git");
+    origin(&repos.join("app"), "git@forge.test:team/App.git");
+    origin(Path::new(&scratch.repo()), "git@forge.test:team/App.git");
+
+    let hosts = scratch.dir.path().join("data/hosts.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts).unwrap()).unwrap();
+    // The digest of `forge.test/team/app`.
+    let old = "97c5d42e59b2b7ad9877f24e857ad5577bea339651a0a008892525e7d6078b40";
+    let kept = |name: &str| {
+        serde_json::json!({
+            "machine": "box", "path": repos.join(name), "name": name, "remoteId": old,
+        })
+    };
+    let mut keep = |names: &[&str]| {
+        saved["repos"] = names.iter().map(|name| kept(name)).collect();
+        saved["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 9.into();
+        std::fs::write(&hosts, saved.to_string()).unwrap();
+        scratch.busy_here();
+    };
+    let make = |name: &str, place: Option<&str>| {
+        scratch.control().create_worktree(CreateWorktreeParams {
+            name: name.to_owned(),
+            place: place.map(str::to_owned),
+            ..Default::default()
+        })
+    };
+    keep(&["small", "app"]);
+    for (name, place) in [("chosen", None), ("named", Some("box"))] {
+        let made = make(name, place).unwrap();
+        assert_eq!(made.machine.as_deref(), Some("box"), "{name}");
+        assert!(made.worktree.path.contains("/repos-app/"), "{}", made.worktree.path);
+    }
+    // With the other repository's alone, the host is not chosen, and is refused.
+    keep(&["small"]);
+    let here = make("here", None).unwrap();
+    assert_eq!(here.machine, None);
+    assert!(!here.placement.unwrap().contains("could not be told"));
+    assert_eq!(make("there", Some("box")).unwrap_err().code, "host_repo_missing");
+    // One whose clone cannot be told about is not said to be full.
+    std::fs::create_dir(repos.join("broken")).unwrap();
+    keep(&["broken"]);
+    let unsure = make("unsure", None).unwrap();
+    assert_eq!(unsure.machine, None);
+    let why = unsure.placement.unwrap();
+    assert!(why.contains("could not be told of box, which may have room"), "{why}");
 }

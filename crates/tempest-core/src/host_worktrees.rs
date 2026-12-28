@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    HostFolder, HostListing, HostRepo, LinkedFolder, ListedHostWorktree, MovedMain, fits_host_path,
-    is_drive_path, is_full_path_there, join_remote_path, whole_drive,
+    HostFolder, HostFolders, HostListing, HostRepo, LinkedFolder, ListedHostWorktree, MovedMain,
+    fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
 use crate::redact::{
@@ -404,22 +404,44 @@ pub fn remote_fingerprint(url: &str) -> String {
 /// Ids saved before TEM-148 of remotes on IPv6 servers match nothing now. They
 /// are not to be accepted: one stood for the same path on many servers. Where the
 /// clone can be asked for its remote instead, see [`Self::may_be_of`].
+///
+/// Up to TEM-170 an id was the digest of the address in small letters. It still is
+/// on servers that ignore capitals. For others it is `exact:`, that digest, `:` and
+/// the digest with its capitals, so that one saved before is known for what it is:
+/// it stands for every way to write the path ([`Self::may_be`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteId(String);
 
 impl RemoteId {
     /// None for an address that names nothing another machine can reach.
     pub fn of(url: &str) -> Option<RemoteId> {
-        let name = normalize_remote_url(url)?.to_ascii_lowercase();
-        Some(RemoteId(hex::encode(Sha256::digest(name.as_bytes()))))
+        let name = normalize_remote_url(url)?;
+        let digest = |name: &str| hex::encode(Sha256::digest(name.as_bytes()));
+        let small = digest(&name.to_ascii_lowercase());
+        Some(RemoteId(match ignores_capitals(&name) {
+            true => small,
+            false => format!("exact:{small}:{}", digest(&name)),
+        }))
+    }
+
+    /// The id that was saved up to TEM-170 for what `self` stands for, if another.
+    fn before_capitals(&self) -> Option<&str> {
+        Some(self.0.strip_prefix("exact:")?.split_once(':')?.0)
+    }
+
+    /// Whether this id, on record, is `now`, or was saved before capitals counted
+    /// and can be: then only the clone's own remote tells.
+    pub fn may_be(&self, now: &RemoteId) -> bool {
+        self == now || now.before_capitals() == Some(&self.0)
     }
 
     /// Whether a clone with this on record is worth asking for its remote, to see
     /// if it is `url`. That is not yet to say it is: on an IPv6 server the id can
-    /// be from before TEM-148, and is not gone by.
+    /// be from before TEM-148, and is not gone by. On others it can be from before
+    /// TEM-170, and says nothing of capitals.
     pub fn may_be_of(&self, url: &str) -> bool {
         let is_on_ipv6 = || normalize_remote_url(url).is_some_and(|name| name.starts_with('['));
-        Self::of(url).as_ref() == Some(self) || is_on_ipv6()
+        Self::of(url).is_some_and(|id| self.may_be(&id)) || is_on_ipv6()
     }
 
     /// What is saved of the remote a clone on a machine has. One that names
@@ -492,12 +514,45 @@ fn split_scp_form(url: &str) -> Option<(&str, &str)> {
     Some((&url[..end], &url[end + 1..]))
 }
 
-/// Whether two remotes' addresses name the same repository.
+/// Servers known to take a repository's path in any capitals, by each name they
+/// are reached at. On any other, `team/App` and `team/app` can be two repositories.
+const IGNORE_CAPITALS: [&str; 8] = [
+    "github.com",
+    "ssh.github.com",
+    "gitlab.com",
+    "altssh.gitlab.com",
+    "bitbucket.org",
+    "altssh.bitbucket.org",
+    "codeberg.org",
+    // GitHub Enterprise Cloud: each company has a name of its own under it.
+    ".ghe.com",
+];
+
+/// Whether the server of a [`normalize_remote_url`] does. Its name can end in the
+/// dot that DNS has at the end of every name.
+fn ignores_capitals(name: &str) -> bool {
+    let host = name.split('/').next().unwrap_or_default();
+    let host = host.strip_suffix('.').unwrap_or(host);
+    IGNORE_CAPITALS.iter().any(|known| match known.starts_with('.') {
+        true => host.ends_with(known),
+        false => host == *known,
+    })
+}
+
+/// The one name of the repository at `url`: [`normalize_remote_url`], in small
+/// letters where its server does not tell capitals apart. Not to be shown, or
+/// cloned from.
+fn repository_name(url: &str) -> Option<String> {
+    let name = normalize_remote_url(url)?;
+    Some(if ignores_capitals(&name) { name.to_ascii_lowercase() } else { name })
+}
+
+/// Whether two remotes' addresses name the same repository. Paths that differ in
+/// capitals do only on a server known to ignore them: taking two repositories for
+/// one can put work in the wrong clone, while taking one for two only leaves a
+/// clone without its link.
 pub fn same_remote(a: &str, b: &str) -> bool {
-    match (normalize_remote_url(a), normalize_remote_url(b)) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-        _ => false,
-    }
+    repository_name(a).is_some_and(|a| repository_name(b) == Some(a))
 }
 
 /// What a folder on a machine turned out to be.
@@ -669,7 +724,15 @@ pub fn probe_same_clone(
     let probe = probe_main_checkout(runner, &clone.path)?;
     let now = probe.origin.as_deref();
     let is_ours = now.zip(ours).is_some_and(|(now, ours)| same_remote(now, ours));
-    if is_ours || clone.origin.is_none() || clone.origin == now.map(RemoteId::of_clone) {
+    let is_on_record = clone.origin.as_ref().zip(now).is_some_and(|(on_record, now)| {
+        let id = RemoteId::of_clone(now);
+        // Saved before capitals counted, it does not tell the repository's own
+        // remote from one that differs from it in these alone.
+        let is_mistakable =
+            || ours.and_then(RemoteId::of).is_some_and(|ours| on_record.may_be(&ours));
+        *on_record == id || (on_record.may_be(&id) && !is_mistakable())
+    });
+    if is_ours || clone.origin.is_none() || is_on_record {
         return Ok(probe);
     }
     // Its address is not said: it can have that machine's token in it.
@@ -792,7 +855,7 @@ fn parse_worktree_list(text: &str, end: char) -> Vec<ListedHostWorktree> {
 const OF_OTHERS_SCRIPT: &str = "\
 nl='
 '
-ours=$(git rev-parse --path-format=absolute --git-common-dir && echo .) || exit 0
+ours=$(git rev-parse --path-format=absolute --git-common-dir && echo .) || exit 2
 ours=${ours%\"$nl.\"}
 [ -d \"$ours\" ] || exit 0
 is_others() {
@@ -838,7 +901,7 @@ fn others_among(
     let mut argv = vec!["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_"];
     argv.extend(paths);
     let out = ask(&argv)?;
-    // A git that is too old to be asked: the script ends without a word.
+    // A git that is too old to be asked names no folder, and does not fail.
     if out.succeeded() && out.stdout.is_empty() {
         return Ok((others, unsure));
     }
@@ -1079,6 +1142,62 @@ const IS_THERE_SCRIPT: &str = "\
 said=$(LC_ALL=C ls -d -- \"$1/.\" 2>&1) && exit 0
 case $said in *': No such file or directory' | *': Not a directory') exit 1 ;; esac
 exit 2";
+
+/// Whether the machine says that neither a worktree's folder nor its repository is
+/// there. Not the folder alone: it can be on a disk that is not connected, and git
+/// not have answered for another reason.
+pub fn is_gone_with_repo(runner: &dyn HostRunner, repo: &str, folder: &str) -> bool {
+    [folder, repo].iter().all(|path| is_there(runner, path) == Ok(Some(false)))
+}
+
+/// The path git has for a fan-out contestant's worktree at `folder`: the one that
+/// `repo`, which it was made from, has there on its `branch`. `Ok(None)` when it is
+/// gone or something else is there, `Err` when the machine could not tell.
+pub fn contestant_at(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+    folder: &str,
+) -> Result<Option<String>, String> {
+    match worktree_at(runner, repo, folder) {
+        Ok(FoundAt::Worktree(found)) => {
+            Ok((found.branch.as_deref() == Some(branch)).then_some(found.path))
+        }
+        Ok(FoundAt::Nothing) => Ok(None),
+        // One from before can have the clone's sign-in in its own path.
+        Ok(FoundAt::Unsure) => Err(without_sign_ins_of_path(repo, &not_told(folder))),
+        // Its repository can be gone too, and then lists nothing.
+        Err(_) if is_gone_with_repo(runner, repo, folder) => Ok(None),
+        Err(error) => Err(without_sign_ins_of_path(repo, &error)),
+    }
+}
+
+/// [`contestant_at`] for the one to keep, which has to be there: git goes on listing
+/// a locked worktree without its folder, or with another folder in its place.
+pub fn kept_contestant_at(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+    folder: &str,
+) -> Result<Option<String>, String> {
+    let Some(found) = contestant_at(runner, repo, branch, folder)? else {
+        return Ok(None);
+    };
+    if is_there(runner, &found)? == Some(false) {
+        return Ok(None);
+    }
+    let look = ["/bin/sh", "-c", "[ -d \"$1\" ] || exit 2; [ -e \"$1/.git\" ]", "_", &found];
+    match runner.run(&look, None, QUICK)?.code {
+        Some(0) => {}
+        Some(1) => return Ok(None),
+        _ => return Err(without_sign_ins_of_path(repo, &not_told(folder))),
+    }
+    // By git there, not by the record alone: a `.git` can be left that is no use.
+    let head = git_ok(runner, &found, &["symbolic-ref", "HEAD"], QUICK)
+        .map_err(|error| without_sign_ins_of_path(repo, &error))?;
+    // In full: the short name is another when a tag is called the same.
+    Ok((head.trim().strip_prefix("refs/heads/") == Some(branch)).then_some(found))
+}
 
 /// Whether a folder is there; none when the machine cannot tell. Ask before a
 /// program is run in one that may be gone: that it could not be started there
@@ -1472,9 +1591,99 @@ pub fn home_dir(runner: &dyn HostRunner) -> Result<String, String> {
 pub fn worktree_dest(home: &str, repo_path: &str, name: &str) -> String {
     // A repository at the top of a drive (`C:/app`) has the drive in its slug,
     // and no folder can be called that there.
-    let slug = repo_slug(repo_path);
+    let slug = repo_slug(&without_sign_in_parts(repo_path));
     let slug = if is_drive_path(repo_path) { slug.replace(':', "") } else { slug };
     join_remote_path(&join_remote_path(&join_remote_path(home, "tempest/worktrees"), &slug), name)
+}
+
+/// The clone kept on `machine` to use for the repository at `local_repo` here,
+/// whose remote is `origin`: the first of [`HostFolders::repos_for`]. One that is
+/// there only for an id from before capitals counted is asked for its remote, and
+/// passed over when that is another. `Err` when that could not be told.
+pub fn clone_to_use<'a>(
+    runner: &dyn HostRunner,
+    folders: &'a HostFolders,
+    machine: &str,
+    local_repo: &str,
+    origin: Option<&str>,
+) -> Result<Option<&'a HostRepo>, String> {
+    let id = origin.and_then(RemoteId::of);
+    for clone in folders.repos_for(machine, local_repo, origin) {
+        let is_certain = clone.local_repo.as_deref() == Some(local_repo) || clone.origin == id;
+        // What to do about one that is gone is for the caller to say.
+        if is_certain || is_free(runner, &clone.path)? {
+            return Ok(Some(clone));
+        }
+        let now = remote_of_clone(runner, &clone.path)?;
+        if now.as_deref().zip(origin).is_some_and(|(now, ours)| same_remote(now, ours)) {
+            return Ok(Some(clone));
+        }
+    }
+    Ok(None)
+}
+
+/// The path of a clone without the sign-in in the name of a folder that is called as
+/// an address is: a worktree's path is shown in more places than its clone's. For
+/// new worktrees on machines only. Here, Jujutsu's are found by the name of the
+/// folder they are in ([`repo_slug`]), so that one has to stay the same.
+fn without_sign_in_parts(repo_path: &str) -> String {
+    let mut before = "";
+    let parts = repo_path.split('/').filter_map(|whole| {
+        // What is asked for first: it can have an `@` in it.
+        let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
+        let sign_in = sign_in_of_part(before, part);
+        before = if part.is_empty() { before } else { part };
+        (whole.is_empty() || !part.is_empty()).then(|| &part[sign_in.map_or(0, str::len)..])
+    });
+    parts.collect::<Vec<_>>().join("/")
+}
+
+/// Whether a folder is called as an address starts, unlike the drive in `C:/app@2`.
+fn is_scheme(part: &str) -> bool {
+    let scheme = part.strip_suffix(':').unwrap_or_default().to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https" | "ssh" | "git" | "git+ssh" | "ftp" | "ftps")
+}
+
+/// What an address asks for (`?access_token=…`), at the end of a folder's name.
+fn query_of_part(part: &str) -> Option<&str> {
+    let at = part.find('?').filter(|at| part[*at..].contains('='))?;
+    Some(&part[at..])
+}
+
+/// The sign-in at the start of a folder's name, with its `@`, where `before` is the
+/// name of the folder it is in. Right after an address's `https:`, or with a
+/// password, it is one whatever follows. Otherwise not the user everyone has
+/// (`git@`), nor a name with a version (`app@2.0`).
+fn sign_in_of_part<'a>(before: &str, part: &'a str) -> Option<&'a str> {
+    let (user, host) = part.rsplit_once('@')?;
+    // What is left has to be a name of a folder.
+    if user.is_empty() || host.chars().all(|c| c == '.') {
+        return None;
+    }
+    let is_after_scheme = is_scheme(before);
+    let numbers = host.strip_prefix('v').unwrap_or(host);
+    let is_version = numbers.starts_with(|c: char| c.is_ascii_digit())
+        && numbers.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && numbers.split('.').count() != 4;
+    let is_one = is_after_scheme || user.contains(':') || !(user == "git" || is_version);
+    is_one.then(|| &part[..=user.len()])
+}
+
+/// What was said of a clone on a machine, without the sign-ins in its path. Git can
+/// give that path with links resolved, so each is looked for alone.
+pub fn without_sign_ins_of_path(repo_path: &str, said: &str) -> String {
+    let mut before = "";
+    let mut sign_ins: Vec<&str> = Vec::new();
+    for part in repo_path.split('/').filter(|part| !part.is_empty()) {
+        let query = query_of_part(part);
+        sign_ins.extend(query);
+        let part = &part[..part.len() - query.map_or(0, str::len)];
+        sign_ins.extend(sign_in_of_part(before, part));
+        before = part;
+    }
+    // One can be the end of a longer one.
+    sign_ins.sort_by_key(|sign_in| std::cmp::Reverse(sign_in.len()));
+    sign_ins.iter().fold(said.to_owned(), |said, sign_in| said.replace(sign_in, ""))
 }
 
 /// Where Tempest clones a repository it was not shown a checkout of.
@@ -2211,15 +2420,152 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
+/// Run at the top of a worktree: prints `G` and the folder of each repository its
+/// submodules have, also of those not checked out just now, and after it the logs
+/// of `HEAD` in it and in each of its own worktrees: `L` and what is in the file,
+/// or `R` and what git makes of one that is in no file. Each ends in a NUL, as
+/// does the `.` that comes last. `!` stands for what could not be looked at.
+///
+/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
+/// but one can have its repository in its own directory. The folders are written
+/// as git does, for git to find them on Windows too.
+const SUBMODULES_SCRIPT: &str = r#"
+head_log() {
+  if [ -f "$1/logs/HEAD" ]; then
+    printf L; cat -- "$1/logs/HEAD"
+  elif [ -d "$1/reftable" ]; then
+    printf R
+    git --git-dir "$1" --work-tree . reflog show --no-show-signature --format=%H%x09%gs HEAD --
+  else
+    printf L
+  fi
+  printf '\0'
+}
+tell() (
+  printf 'G%s\0' "$1"
+  head_log "$1"
+  for at in "$1"/worktrees/*; do
+    if [ -f "$at/HEAD" ] || [ -f "$at/gitdir" ]; then head_log "$at"; fi
+  done
+)
+stored() (
+  for at in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ -L "$at" ] || [ ! -d "$at" ]; then continue; fi
+    if [ -f "$at/HEAD" ] && [ -d "$at/objects" ]; then
+      stored "$at/modules"
+      tell "$at"
+    else
+      stored "$at"
+    fi
+  done
+)
+tab=$(printf '\t')
+checked_out() (
+  { git -C "$1" -c core.quotePath=false ls-files --stage || echo '160000 '; } |
+    sed -n 's/^160000 //p' |
+    while IFS= read -r link; do
+      at=${link#*"$tab"}
+      case $at in "$link" | \"*) printf '!\0'; continue ;; esac
+      [ -e "$1/$at/.git" ] || continue
+      dir=$(git -C "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+      tell "$dir"
+      checked_out "$1/$at"
+    done
+)
+own=$(git rev-parse --absolute-git-dir) || exit 2
+stored "$own/modules"
+checked_out .
+printf '.\0'"#;
+
+/// Whether removing a worktree would delete the only copy of commits or stashes
+/// made in a submodule, of which `git status` says nothing: the submodule's
+/// repository is deleted with it. As for one here
+/// ([`crate::vcs::VcsProvider::has_commits_only_in_submodules`]).
+pub fn has_commits_only_in_submodules(
+    runner: &dyn HostRunner,
+    worktree: &str,
+) -> Result<bool, String> {
+    let unsure = || "The host could not say what the submodules in it have".to_owned();
+    let out = runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT], Some(worktree), SLOW)?;
+    // What a commit is called in a log need not be UTF-8, which does not matter.
+    // Of a folder that is not, git finds nothing, and says so.
+    let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
+    let mut repositories: Vec<(&str, Vec<String>)> = Vec::new();
+    for record in told.ok_or_else(unsure)?.split_terminator('\0') {
+        let logs = repositories.last_mut().map(|(_, logs)| logs);
+        match (record.get(..1), logs) {
+            (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
+            (Some("L"), Some(logs)) => logs.push(record[1..].to_owned()),
+            (Some("R"), Some(logs)) => {
+                let is_linked = !logs.is_empty();
+                logs.push(crate::vcs::log_of_reflog(&record[1..], is_linked));
+            }
+            _ => return Err(unsure()),
+        }
+    }
+    repositories.sort();
+    repositories.dedup();
+    for (git_dir, logs) in &repositories {
+        // Its own work tree can be gone, which is an error. Any other will do.
+        let run = |args: &[&str]| {
+            let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
+            git_ok_allow_lossy(runner, worktree, &args, SLOW)
+        };
+        if crate::vcs::has_own_commits(run, logs)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What may be lost with a worktree that is removed from a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRemoval {
+    /// Nothing. Git keeps one with uncommitted changes, and any with submodules.
+    Unforced,
+    /// Its uncommitted changes, but no commits or stashes that only a submodule
+    /// in it has.
+    WithChanges,
+    /// Everything.
+    Forced,
+}
+
+impl HostRemoval {
+    /// What was agreed to by somebody who was told whether it has uncommitted
+    /// changes and whether a submodule has commits of its own, or, for `None`,
+    /// that this could not be found out and any would be lost.
+    pub fn agreed(changes: Option<bool>, submodules: Option<bool>) -> Self {
+        match (changes, submodules) {
+            (Some(false), _) => HostRemoval::Unforced,
+            (_, Some(false)) => HostRemoval::WithChanges,
+            _ => HostRemoval::Forced,
+        }
+    }
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
-/// asked. The main checkout is never removed. With uncommitted changes it
-/// is removed only with `force`. A branch that could not be deleted is
+/// asked. The main checkout is never removed. What would be lost with it and
+/// `removal` does not allow for keeps it. A branch that could not be deleted is
 /// reported, the worktree being gone all the same.
 pub fn remove_worktree(
     runner: &dyn HostRunner,
     repo: &str,
     worktree: &str,
-    force: bool,
+    removal: HostRemoval,
+    delete_branch: Option<&str>,
+) -> Result<Option<String>, String> {
+    // Git can name the clone in what it says, also of a branch.
+    let shown = |said: String| without_sign_ins_of_path(repo, &said);
+    remove_worktree_and_say(runner, repo, worktree, removal, delete_branch)
+        .map(|branch_error| branch_error.map(shown))
+        .map_err(shown)
+}
+
+fn remove_worktree_and_say(
+    runner: &dyn HostRunner,
+    repo: &str,
+    worktree: &str,
+    removal: HostRemoval,
     delete_branch: Option<&str>,
 ) -> Result<Option<String>, String> {
     if worktree == repo {
@@ -2235,8 +2581,14 @@ pub fn remove_worktree(
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
+    // Made since the user was asked, or since it was looked for.
+    if removal == HostRemoval::WithChanges && has_commits_only_in_submodules(runner, worktree)? {
+        return Err("A submodule in it has commits or stashes that are on no remote branch. \
+                    Delete it again to be asked about them"
+            .to_owned());
+    }
     let mut args = vec!["worktree", "remove"];
-    if force {
+    if removal != HostRemoval::Unforced {
         args.push("--force");
     }
     args.extend(["--", worktree]);
@@ -2739,6 +3091,94 @@ mod tests {
         assert!(!same_remote("/srv/git/app.git", "/srv/git/app.git"));
         assert_eq!(clone_name("git@github.com:owner/my.app.git").as_deref(), Some("my.app"));
         assert_eq!(clone_name("/srv/app"), None);
+    }
+
+    #[test]
+    fn capitals_in_a_path_count_unless_the_server_is_known_to_ignore_them() {
+        for host in [
+            "github.com",
+            "ssh.github.com",
+            "GitLab.com",
+            "bitbucket.org",
+            "acme.ghe.com",
+            "github.com.",
+        ] {
+            let (a, b) = (format!("git@{host}:team/App.git"), format!("https://{host}/Team/app"));
+            assert!(same_remote(&a, &b), "{host}");
+            assert_eq!(RemoteId::of(&a), RemoteId::of(&b), "{host}");
+        }
+        // Names that only look like those are other servers.
+        for host in ["forge.test", "github.com.forge.test", "notgithub.com", "ghe.com", "[::1]"] {
+            let (a, b) = (format!("ssh://git@{host}/team/App"), format!("https://{host}/team/app"));
+            assert!(!same_remote(&a, &b), "{host}");
+            assert_ne!(RemoteId::of(&a), RemoteId::of(&b), "{host}");
+            assert!(same_remote(&a, &format!("https://{host}:8443/team/App.git")), "{host}");
+        }
+        // The server's own name is the same in any capitals everywhere.
+        assert!(same_remote("git@Forge.test:team/App", "git@forge.TEST:team/App"));
+    }
+
+    #[test]
+    fn a_remote_s_id_from_before_capitals_counted_is_worth_asking_about() {
+        // What was saved of `team/App`, in small letters then.
+        let old = RemoteId(hex::encode(Sha256::digest(b"forge.test/team/app")));
+        assert!(old.may_be_of("git@forge.test:team/App"));
+        assert!(!old.may_be_of("git@forge.test:team/Other"));
+        // One with capitals was saved since they count.
+        let new = RemoteId::of("git@forge.test:team/App").expect("a remote");
+        assert!(!new.may_be_of("git@forge.test:team/app"));
+        assert!(!new.may_be_of("/srv/git/team/App"));
+        let small = RemoteId::of("git@forge.test:team/app").expect("a remote");
+        assert!(old.may_be(&small) && old.may_be(&new));
+        assert!(!small.may_be(&new) && !small.may_be(&old));
+        // Where they do not count, ids are what they were.
+        let github = RemoteId(hex::encode(Sha256::digest(b"github.com/team/app")));
+        assert_eq!(RemoteId::of("git@github.com:Team/App"), Some(github));
+    }
+
+    #[test]
+    fn a_clone_saved_before_capitals_counted_is_used_only_for_its_own_repository() {
+        let (_dir, runner, _) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let clone = format!("{home}/clone");
+        sh(&runner, &home, "git init -q clone && git -C clone remote add origin x");
+        let now_at = |url: &str| {
+            sh(&runner, &clone, &format!("git remote set-url origin {url}"));
+        };
+        let (big, small) = ("git@forge.test:team/App.git", "git@forge.test:team/app.git");
+        let old = RemoteId(hex::encode(Sha256::digest(b"forge.test/team/app")));
+        let kept = HostRepo {
+            machine: "box".into(),
+            path: clone.clone(),
+            name: "clone".into(),
+            local_repo: None,
+            origin: Some(old),
+            managed: true,
+        };
+        let mut folders = HostFolders::default();
+        folders.add_repo(kept.clone());
+        let used = |folders: &HostFolders, origin: &str| {
+            clone_to_use(&runner, folders, "box", "/here", Some(origin)).unwrap().is_some()
+        };
+        now_at(big);
+        assert!(used(&folders, big) && !used(&folders, small));
+        // Nor is it when Tempest chooses it, linked or not.
+        assert!(probe_same_clone(&runner, &kept, Some(big)).is_ok());
+        assert!(probe_same_clone(&runner, &kept, Some(small)).is_err());
+        // Another remote here says nothing against one that did not change.
+        assert!(probe_same_clone(&runner, &kept, Some("git@forge.test:me/fork")).is_ok());
+        now_at(small);
+        assert!(probe_same_clone(&runner, &kept, Some(big)).is_err());
+        // It is still the one Tempest made, and known exactly once it is seen.
+        now_at(big);
+        folders.add_repo(HostRepo { origin: RemoteId::of(big), managed: false, ..kept.clone() });
+        let there = folders.repo_at("box", &clone).unwrap();
+        assert!(there.managed && there.origin == RemoteId::of(big));
+        assert!(used(&folders, big) && !used(&folders, small));
+        // One that is gone is left to the caller.
+        let mut gone = HostFolders::default();
+        gone.add_repo(HostRepo { path: format!("{home}/gone"), ..kept });
+        assert!(used(&gone, big));
     }
 
     #[test]
@@ -3325,7 +3765,7 @@ mod tests {
                 assert_eq!(shown.branch.as_deref(), Some("new"));
             }
             // It is not this repository's to delete.
-            assert!(remove_worktree(&runner, &b, &side, true, Some("old")).is_err());
+            assert!(remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some("old")).is_err());
             // Not being told in time is not the same as it being this one's.
             let all = [kept.as_str(), &side];
             for (script, untold) in [(OF_OTHERS_SCRIPT, &all[..]), (IS_OWN_SCRIPT, &all[1..])] {
@@ -3335,7 +3775,7 @@ mod tests {
                 unsure.sort_unstable();
                 assert_eq!(unsure, untold);
                 assert!(lists(&listed, &b) && !lists(&listed, &side));
-                assert!(remove_worktree(&slow, &b, &side, true, None).is_err());
+                assert!(remove_worktree(&slow, &b, &side, HostRemoval::Forced, None).is_err());
                 assert_eq!(worktree_at(&slow, &b, &side), Ok(FoundAt::Unsure));
                 folders.add_listed("box", &b, &listed);
                 let shown = folders.find(&format!("ssh://box{side}")).unwrap();
@@ -3348,6 +3788,9 @@ mod tests {
             // Nor is one untold when the script ends early.
             let listed = list_worktrees(&Short(&runner), &b).unwrap();
             assert_eq!(listed.unsure.len(), 2, "{listed:?}");
+            let ask = ["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_", &side];
+            let no_git = runner.run(&ask, Some(&home), QUICK).unwrap();
+            assert_eq!((no_git.code, no_git.stdout.as_str()), (Some(2), ""), "git failed");
             // What is done with one of them asks about it alone.
             for (path, is_ours) in [(&kept, true), (&side, false)] {
                 let found = worktree_at(&Hangs(&runner, path), &b, path).unwrap();
@@ -3454,8 +3897,11 @@ mod tests {
         };
         assert_eq!(at(&task), Some(by_git.clone()));
         assert_eq!((at(&by_git), at(&home)), (Some(by_git.clone()), None));
-        assert!(remove_worktree(&runner, &repo, &task, true, None).is_err());
-        assert_eq!(remove_worktree(&runner, &repo, &by_git, false, Some("task")), Ok(None));
+        assert!(remove_worktree(&runner, &repo, &task, HostRemoval::Forced, None).is_err());
+        assert_eq!(
+            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some("task")),
+            Ok(None)
+        );
         assert!(!std::path::Path::new(&by_git).exists());
     }
 
@@ -3581,6 +4027,36 @@ mod tests {
         );
         // Elsewhere a colon is part of a name like any other.
         assert_eq!(worktree_dest("/h", "/srv/a:b", "fix"), "/h/tempest/worktrees/srv-a:b/fix");
+        // The sign-in of a clone that is called as its address is goes no further.
+        for (repo, slug) in [
+            ("/srv/https:/me:s3cret@git.example/app", "git.example-app"),
+            ("/srv/https://me:s3cret@git.example/app", "git.example-app"),
+            ("/srv/s3cret@localhost/app", "localhost-app"),
+            ("/srv/s3cret@git.example:8443/app", "git.example:8443-app"),
+            ("/srv/s3cret@10.0.0.5/app", "10.0.0.5-app"),
+            ("/srv/https:/s3cret@127.1/app", "127.1-app"),
+            ("/srv/https:/s3cret@v2/app", "v2-app"),
+            ("/srv/https:/git.example/app?access_token=s3cret", "git.example-app"),
+            ("/srv/https:/git.example/app?access_token=a@s3cret", "git.example-app"),
+            ("/srv/https:/git.example/app/?access_token=s3cret", "git.example-app"),
+            ("/srv/releases:/app@v2/web", "app@v2-web"),
+            ("/project@..", "project@.."),
+            ("/srv/me:s3@cret@git.example/app", "git.example-app"),
+            ("/srv/s3cret@git.example/app", "git.example-app"),
+            ("/srv/app@2/web", "app@2-web"),
+            ("/srv/app@2.0/web", "app@2.0-web"),
+            ("/srv/git@git.example/app", "git@git.example-app"),
+        ] {
+            let dest = format!("/h/tempest/worktrees/{slug}/fix");
+            assert_eq!(worktree_dest("/h", repo, "fix"), dest);
+        }
+        // Git names the clone by another path when that one goes through a link.
+        let said = "dubious ownership in '/srv/me:s3cret@git.example/app'";
+        let shown = without_sign_ins_of_path("/srv/me:s3cret@git.example/current", said);
+        assert_eq!(shown, "dubious ownership in '/srv/git.example/app'");
+        let nested = "/srv/x@mirror/me:s3cret@x@git.example/app";
+        assert_eq!(without_sign_ins_of_path(nested, nested), "/srv/mirror/git.example/app");
+        assert!(worktree_dest(home, "C:/app@2", "fix").ends_with("/C-app@2/fix"));
     }
 
     #[test]
@@ -4131,7 +4607,7 @@ mod tests {
         let of = |url: &str| RemoteId::of(url).expect("a remote");
         let app = of("git@forge.test:team/app.git");
         for url in [
-            "https://build:s3cret@forge.test/Team/App",
+            "https://build:s3cret@forge.test/team/app",
             "ssh://git@FORGE.test:2222/team/app.git/",
             "https://forge.test/team/app",
         ] {
@@ -4302,16 +4778,89 @@ mod tests {
         // Uncommitted work stops a removal unless it is forced.
         sh(&runner, &made.path, "echo draft > c.txt");
         assert_eq!(uncommitted_count(&runner, &made.path), Ok(1));
-        assert!(remove_worktree(&runner, &repo, &made.path, false, Some("feature")).is_err());
+        assert!(
+            remove_worktree(&runner, &repo, &made.path, HostRemoval::Unforced, Some("feature"))
+                .is_err()
+        );
         assert!(Path::new(&made.path).exists());
-        assert_eq!(remove_worktree(&runner, &repo, &made.path, true, Some("feature")), Ok(None));
+        assert_eq!(
+            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some("feature")),
+            Ok(None)
+        );
         assert!(!Path::new(&made.path).exists());
         let branches = git_ok(&runner, &repo, &["branch", "--list", "feature"], QUICK).unwrap();
         assert!(branches.trim().is_empty());
 
         // Never the main checkout, and never a folder that is not a worktree.
-        assert!(remove_worktree(&runner, &repo, &repo, true, None).is_err());
-        assert!(remove_worktree(&runner, &repo, &home, true, None).is_err());
+        assert!(remove_worktree(&runner, &repo, &repo, HostRemoval::Forced, None).is_err());
+        assert!(remove_worktree(&runner, &repo, &home, HostRemoval::Forced, None).is_err());
+    }
+
+    #[test]
+    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        let repo = format!("{home}/app");
+        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
+        // One whose name git would write in quotes unless told otherwise, one in
+        // a folder, and one that has its repository in its own directory.
+        let add = "git -c protocol.file.allow=always submodule --quiet add";
+        let make = |name: &str| {
+            let at = format!("{home}/{name}");
+            sh(&runner, &repo, &format!("git worktree add -q {at}"));
+            assert_eq!(commits(&at), Ok(false), "without any");
+            let script = format!(
+                "{add} {remote} 'libé one' && {add} {remote} deep/er/lib && git clone -q {remote} own \
+                 && git -c advice.addEmbeddedRepo=false add own && git commit -q -m submodules"
+            );
+            sh(&runner, &at, &script);
+            assert_eq!(commits(&at), Ok(false), "as they were cloned");
+            at
+        };
+        let stash = "echo stashed > a.txt && git stash -q";
+
+        let at = make("stashed");
+        for lib in ["libé one", "deep/er/lib", "own"] {
+            let lib = format!("{at}/{lib}");
+            sh(&runner, &lib, stash);
+            // Which git does not count as a change.
+            assert_eq!((uncommitted_count(&runner, &at), commits(&at)), (Ok(0), Ok(true)), "{lib}");
+            sh(&runner, &lib, "git stash drop -q");
+            assert_eq!(commits(&at), Ok(false), "{lib}");
+        }
+        // Git keeps one with submodules. Being told of changes is not being told
+        // of what is stashed.
+        sh(&runner, &format!("{at}/own"), stash);
+        sh(&runner, &at, "echo draft > draft.txt");
+        for removal in [
+            HostRemoval::agreed(Some(false), Some(true)),
+            HostRemoval::agreed(Some(true), Some(false)),
+            HostRemoval::agreed(None, Some(false)),
+        ] {
+            assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err(), "{removal:?}");
+            assert_eq!(commits(&at), Ok(true));
+        }
+        for told in [Some(true), None] {
+            assert_eq!(HostRemoval::agreed(Some(true), told), HostRemoval::Forced);
+        }
+        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Forced, None), Ok(None));
+        assert!(!Path::new(&at).exists());
+
+        // With none stashed, being told of the changes is enough.
+        let at = make("changed");
+        sh(&runner, &at, "echo draft > draft.txt");
+        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None), Ok(None));
+        assert!(!Path::new(&at).exists());
+
+        // What cannot be looked at is no "no", and keeps it.
+        let at = make("unsure");
+        sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
+        sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
+        assert!(commits(&at).is_err());
+        let removal = HostRemoval::WithChanges;
+        assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
+        assert!(Path::new(&at).join("draft.txt").exists());
     }
 
     #[test]
@@ -4827,7 +5376,8 @@ mod tests {
         assert_eq!(list_worktrees(&unsure, &saved).unwrap().moved, main(&saved, false));
         assert_eq!(list_worktrees(&runner, &moved).unwrap().moved, None);
         // By git's path, it is still not removed as a worktree of the clone.
-        let refused = remove_worktree(&runner, &saved, &moved, false, None).unwrap_err();
+        let refused =
+            remove_worktree(&runner, &saved, &moved, HostRemoval::Unforced, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
 
         // A link to a worktree, or into the checkout, is not one to it.
@@ -4851,9 +5401,13 @@ mod tests {
         // Nor is a folder in the checkout the checkout.
         let sub = format!("{home}/sub");
         assert_eq!(list_worktrees(&runner, &sub).unwrap().moved, main(&sub, true));
-        let refused = remove_worktree(&runner, &task, &moved, false, None).unwrap_err();
+        let refused =
+            remove_worktree(&runner, &task, &moved, HostRemoval::Unforced, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
-        assert_eq!(remove_worktree(&runner, &task, &started.created.path, false, None), Ok(None));
+        assert_eq!(
+            remove_worktree(&runner, &task, &started.created.path, HostRemoval::Unforced, None),
+            Ok(None)
+        );
         // Also one whose name goes on in another line.
         let broken = format!("{moved}\nblue");
         std::fs::rename(&moved, &broken).unwrap();
@@ -4961,7 +5515,7 @@ mod tests {
         assert_eq!(listed(), made);
         // By that path it is removed, and the others stay.
         let gone = format!("{home}/wt\nbare");
-        assert_eq!(remove_worktree(&runner, &repo, &gone, false, None), Ok(None));
+        assert_eq!(remove_worktree(&runner, &repo, &gone, HostRemoval::Unforced, None), Ok(None));
         made.retain(|(path, _)| *path != gone);
         assert_eq!(listed(), made);
     }

@@ -293,7 +293,10 @@ look for both before anything is ended.
   what was made there counts, and without a whole log the commit it is on and all tagged ones do.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
   losing its uncommitted changes was confirmed, which forces it. A submodule's commits
-  are then asked about too.
+  are therefore looked for only if there are changes. The dialog names both at once,
+  and asks again about commits that turn up later.
+  On hosts the same goes for "Keep this one" and for deleting a worktree
+  (`ssh-hosts.md`, "Removing").
 - **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):
   a commit made after the look is on the branch and nowhere else. From a dialog that is
   where it was when the dialog opened. With `UnsavedWork::KeepIf` it is read again

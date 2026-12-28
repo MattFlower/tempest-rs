@@ -1066,6 +1066,7 @@ mod tests {
             kept_worktree_path: None,
             contestants: vec![
                 FanOutContestant {
+                    host_repo: None,
                     id: "c1".into(),
                     agent: AgentKind::Claude,
                     model: None,
@@ -1089,6 +1090,7 @@ mod tests {
                     }),
                 },
                 FanOutContestant {
+                    host_repo: None,
                     id: "c2".into(),
                     agent: AgentKind::Codex,
                     model: None,

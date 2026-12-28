@@ -343,8 +343,8 @@ fn build_host_agent_env(
     req: &HostAgentLaunchRequest<'_>,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     use tempest_core::agents::{
-        GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs,
-        MCP_TOOLS_ENV, terminal_context_env,
+        CHANGE_REVIEW_ENV, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
+        HostAgentArgs, MCP_TOOLS_ENV, terminal_context_env,
     };
     use tempest_core::config::McpToolConfig;
 
@@ -360,6 +360,8 @@ fn build_host_agent_env(
     if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(req.config)) {
         env.insert(HOST_AGENT_ARGS_ENV.to_owned(), text);
     }
+    let review = req.config.change_review.unwrap_or_default();
+    env.insert(CHANGE_REVIEW_ENV.to_owned(), review.key().to_owned());
     // Snapshot Tempest's own context variables BEFORE any Keychain secrets are
     // inserted so a user-configured Keychain secret named `TEMPEST_*` can never
     // leak into Vibe's `mcp.json` or remote shell arguments.
@@ -581,12 +583,15 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
 ) -> Result<(PreparedHostAgent, Option<PromptToSave<'a>>), String> {
     use std::path::Path;
     use tempest_core::agents::{
-        ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, PI_EXTENSION, antigravity_args_override_settings,
-        antigravity_hooks_json, claude_session_settings, codex_args_override_hooks,
-        codex_hooks_toml, codex_mcp_server_toml, mcp_servers_json, short_hash, vibe_hooks_toml,
-        vibe_mcp_json, vibe_mcp_wrapper_script, vibe_plugin_json,
+        ANTIGRAVITY_MCP_ALLOW_RULE, AgentCommand, GIVEN_ENV_NAMES, PI_EXTENSION,
+        antigravity_args_override_settings, antigravity_change_review_plugin_json,
+        antigravity_change_review_skill_md, antigravity_hooks_json, claude_session_settings,
+        codex_args_override_hooks, codex_hooks_toml, codex_host_mcp_server_toml, mcp_servers_json,
+        pi_change_review_extension, pi_change_review_extension_name, short_hash,
+        vibe_change_review_skill_md, vibe_hooks_toml, vibe_mcp_json, vibe_mcp_wrapper_script,
+        vibe_plugin_json,
     };
-    use tempest_core::config::McpToolConfig;
+    use tempest_core::config::{ChangeReviewMode, McpToolConfig};
     use tempest_core::host_helpers::{
         HostHelperPaths, HostHelpersStatus, validate_remote_session_id,
     };
@@ -684,7 +689,10 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
         None => (req.resume, None),
     };
 
-    let mcp_enabled = McpToolConfig::any_enabled(req.config.mcp_tools.as_ref());
+    // As for an agent here (`AgentLauncher`): Change Review alone is reason
+    // enough for the server.
+    let review_enabled = req.config.change_review != Some(ChangeReviewMode::Off);
+    let mcp_enabled = McpToolConfig::any_enabled(req.config.mcp_tools.as_ref()) || review_enabled;
     let mut injection = HostAgentInjection::default();
     let mut hooks_active = false;
     let mut hooks_disabled_reason = None;
@@ -757,8 +765,11 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
                             req.remote_cwd,
                         );
                         if trust.is_some() && mcp_enabled {
-                            injection.codex_mcp_toml =
-                                Some(codex_mcp_server_toml(Path::new(&tempest_bin)));
+                            let given = env.get(GIVEN_ENV_NAMES).map_or("", String::as_str);
+                            injection.codex_mcp_toml = Some(codex_host_mcp_server_toml(
+                                Path::new(&tempest_bin),
+                                given.split(','),
+                            ));
                             mcp_active = true;
                         }
                         if codex_args_override_hooks(configured) {
@@ -803,6 +814,14 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
                         } else {
                             r#"{"mcpServers":{}}"#.to_owned()
                         };
+                        let (plugin, skill) = if review_enabled {
+                            (
+                                antigravity_change_review_plugin_json(),
+                                antigravity_change_review_skill_md(),
+                            )
+                        } else {
+                            Default::default()
+                        };
                         match client.exec_argv(
                             Some(req.machine),
                             &[
@@ -814,6 +833,8 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
                                 &canonical_cwd,
                                 &hooks_json,
                                 &mcp_json,
+                                &plugin,
+                                &skill,
                             ],
                             None,
                             &BTreeMap::new(),
@@ -895,6 +916,17 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
                             injection.pi_extension = Some(ext_path);
                             env.insert("TEMPEST_HOOK".to_owned(), hook_bin);
                         }
+                        if review_enabled {
+                            let source = pi_change_review_extension(Path::new(&tempest_bin));
+                            injection.pi_review_extension = write_remote_private_file(
+                                client,
+                                req.machine,
+                                &runtime_dir,
+                                &pi_change_review_extension_name(&source),
+                                &source,
+                            )
+                            .ok();
+                        }
                     }
                     "vibe" => {
                         let manifest = vibe_plugin_json();
@@ -912,8 +944,13 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
                         } else {
                             (String::new(), String::new())
                         };
+                        let skill = if review_enabled {
+                            vibe_change_review_skill_md()
+                        } else {
+                            String::new()
+                        };
                         let fingerprint =
-                            format!("{manifest}\0{hooks_toml}\0{mcp_json}\0{mcp_wrapper}");
+                            format!("{manifest}\0{hooks_toml}\0{mcp_json}\0{mcp_wrapper}\0{skill}");
                         let dir_name = format!("tempest-{}", &short_hash(&fingerprint)[..12]);
                         match client.exec_argv(
                             Some(req.machine),
@@ -928,6 +965,7 @@ pub fn prepare_host_agent_launch_unsaved<'a>(
                                 &hooks_toml,
                                 &mcp_json,
                                 &mcp_wrapper,
+                                &skill,
                             ],
                             None,
                             &BTreeMap::new(),

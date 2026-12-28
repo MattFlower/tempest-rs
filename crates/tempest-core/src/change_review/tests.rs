@@ -575,6 +575,39 @@ fn one_reviewer_failing_leaves_one_reviewers_review() {
     assert!(report.notes[0].contains("Codex did not finish"), "{:?}", report.notes);
 }
 
+/// Claude is installed on many SSH hosts where it is not signed in.
+#[test]
+fn an_agent_that_could_not_review_is_not_left_to_check() {
+    let agents = Agents::new();
+    agents.install("claude", &json!("Not logged in"), &NO_PAIRS(), 1);
+    let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("codex", &found, &NO_PAIRS(), 0);
+    let holds = json!({ "key": "F1", "holds": "yes", "cause": "change", "intent": "none" });
+    agents.checks("codex", &json!({ "findings": [holds] }));
+    let repo = repository();
+    let one = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(one.checker.as_deref(), Some("Codex"));
+    assert_eq!(one.findings[0].tier, Tier::Fix);
+    assert_eq!(one.findings[0].check.as_ref().unwrap().holds, Holds::Yes);
+    let said = |report: &ReviewReport| {
+        report.notes.iter().any(|note| {
+            note == "Codex checked the findings, because Claude did not finish its review."
+        })
+    };
+    assert!(said(&one), "{:?}", one.notes);
+
+    // Nor to say how the earlier findings stand.
+    edit_after_review(repo.path());
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    let still = json!({ "key": "F1", "standing": "still_present", "why": "It is a word yet." });
+    agents.standings("codex", &json!({ "findings": [still] }));
+    let two = agents.review_again(repo.path(), &ReviewRequest::default()).unwrap();
+    let carried = two.findings[0].carried.as_ref().unwrap();
+    assert_eq!(carried.standing, Standing::StillPresent, "{:?}", two.notes);
+    assert_eq!(two.checker.as_deref(), Some("Codex"));
+    assert!(said(&two), "{:?}", two.notes);
+}
+
 #[test]
 fn a_failed_pairing_step_falls_back_to_wording() {
     let agents = Agents::new();

@@ -361,12 +361,40 @@ launched for Antigravity and Pi), so it applies to agents started afterwards.
 command. With every other MCP tool switched off, the server is still registered
 for an agent unless Change Review is off too (`agents.rs`, `mcp()`).
 
-Not offered on SSH hosts: the reviewers and the repository are on the Mac.
+### On SSH hosts
+
+A review asked for by an agent on a host runs on that host, in the `tempest
+mcp` (or `tempest review`) of its helpers: the repository is there, and the
+reviewers are the Claude and Codex installed there, signed in as they are
+there. Nothing of it goes through the Mac.
+
+- **The setting** is the Mac's. It travels as `TEMPEST_CHANGE_REVIEW` (`off`,
+  `whenAsked`, `always`) in the environment of the agent or shell tab, as
+  `TEMPEST_MCP_TOOLS` does. Missing or not understood, it is `off`
+  (`agents::host_change_review`): a host never offers what the Mac did not
+  say. An agent launched from the host by another gets the same value.
+- **Keys** (`review::HostKeys`): with **Send Keychain keys to agents** on, the
+  calling agent was given its own kind's variables. `tempest` keeps them in
+  memory before it takes them out of its environment, and gives them to
+  reviewer and checker runs of that same kind only. So a Claude that is signed
+  in only by a forwarded `CLAUDE_CODE_OAUTH_TOKEN` can review when Claude
+  asked, and not when Codex did.
+- **Reviewers that are installed but not signed in** are therefore ordinary
+  there: the other one's review stands, and it checks too (below).
+- **Reports** are under `~/.local/share/tempest/change-reviews/` on the host
+  and are not copied to the Mac. `tempest review show` on the host reads them.
+- **`worktree`** may be given as `ssh://<this machine>/path`, as the other
+  tools name it. Another machine's is refused.
+- **Follow-ups**: a worktree cannot be made from a host, so `session` gives the
+  prompt for the user to start one with; and which tracker a repository's
+  tickets go to is in the Mac's settings, so `ticket` has the agent ask the
+  user and never takes GitHub for granted.
+- The app's own **Review Changes** and **Show Last Change Review** are still
+  not offered for host folders (`app_view/hosts.rs`, `LOCAL_ONLY`).
 
 ## Invoking via `/tempest:change-review`
 
-When Change Review is not `off` (and the launch is local, not on an SSH host),
-Tempest exposes a command so users can trigger the exact same agent-driven
+When Change Review is not `off`, on this Mac or on an SSH host, Tempest exposes a command so users can trigger the exact same agent-driven
 change review without typing a prose prompt, without touching any agent's
 user-level config (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`):
 
@@ -383,10 +411,11 @@ user-level config (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`):
   `/change-review`). The skill's `description` explicitly instructs Antigravity
   to activate it only when invoked or asked, so it does not auto-trigger in
   `whenAsked` mode.
-- **Pi:** When Change Review is enabled on a local launch, Tempest loads a
-  dedicated content-hashed extension (`pi-change-review-<hash>.ts`, mode `0600`)
-  via a second `-e` flag (separate from `pi-tempest-extension.ts`, so SSH hosts,
-  `off` mode, and user shell/Keychain env vars can never activate or alter it).
+- **Pi:** When Change Review is enabled, Tempest loads a dedicated
+  content-hashed extension (`pi-change-review-<hash>.ts`, mode `0600`; on an SSH
+  host written under `~/.local/share/tempest/runtime/`) via a second `-e` flag
+  (separate from `pi-tempest-extension.ts`, so `off` mode and user
+  shell/Keychain env vars can never activate or alter it).
   It registers `/tempest:change-review` via `pi.registerCommand`, baking in the
   resolved `tempest` binary path and the `MAX_COMMAND_REQUEST_CHARS` cap. Its
   handler sends a user message (`pi.sendUserMessage`, queued as `followUp` if Pi
@@ -895,7 +924,7 @@ them by id into a scratch `git clone --shared` and point `--repo` at that.
 
 Actions on a finding in the app (open its line, send it to an agent), a
 request for reviews started in the app and a way to ask there for a review of
-the whole change, SSH hosts, Jujutsu workspaces without a colocated git
+the whole change, both for folders on SSH hosts too, Jujutsu workspaces without a colocated git
 repository. For re-review: fix rounds in the eval harness, merging a new
 finding with the earlier one it repeats, and collecting the rounds' numbers.
 

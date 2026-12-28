@@ -25,6 +25,7 @@ Branch followed: git main
 | 2026-12-26 | `1038b1f5` (no new commits) | Nothing to port. Session for giving agents the images in Linear and ptrack issues, which is new in tempest3. |
 | 2026-12-27 | `1038b1f5` (no new commits) | Nothing to port. Session for cloning from and creating on GitHub under Add repository, which is new in tempest3. |
 | 2026-12-27 | `1038b1f5` (no new commits) | Nothing to port. Session for agents archiving their own worktree, which is new in tempest3: a contract addition tempest2 does not have (the `archive_worktree` MCP tool). |
+| 2026-12-28 | `1038b1f5` (no new commits) | Nothing to port. Session for Change Review on SSH hosts, which is new in tempest3: `TEMPEST_CHANGE_REVIEW` in the environment of terminals on a host. |
 
 ## Port map
 

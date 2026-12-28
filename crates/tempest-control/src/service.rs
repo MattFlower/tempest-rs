@@ -17,15 +17,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempest_core::agents::{
-    AgentCommand, AgentLauncher, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
-    HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
+    AgentCommand, AgentLauncher, CHANGE_REVIEW_ENV, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV,
+    HOST_MACHINE_ENV, HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust,
+    terminal_context_env,
 };
 use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
 };
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{
-    AppConfig, AutomaticHosts, AutomaticHostsMode, McpToolConfig, PathResolver, Paths,
+    AppConfig, AutomaticHosts, AutomaticHostsMode, ChangeReviewMode, McpToolConfig, PathResolver,
+    Paths,
 };
 use tempest_core::fan_out::{
     FanOutContestant, FanOutError, FanOutRun, FanOutStore, plan_run, reserve_agent_slots,
@@ -946,6 +948,9 @@ pub struct Control {
     pub mcp_tools_override: Option<McpToolConfig>,
     /// Configured extra agent arguments propagated from the Mac when running on an SSH host.
     pub host_agent_args: Option<HostAgentArgs>,
+    /// The Mac's Change Review setting when running on an SSH host, for the
+    /// agents launched from there.
+    pub host_change_review: ChangeReviewMode,
     /// Variables for the agents started on SSH hosts from this Mac, such as
     /// where they reach this Mac's ssh-agent when it is forwarded there.
     pub host_env: BTreeMap<String, String>,
@@ -988,6 +993,7 @@ impl Control {
             app_wait: tempest_core::archive_request::ANSWER_WAIT,
             mcp_tools_override: None,
             host_agent_args: None,
+            host_change_review: ChangeReviewMode::Off,
             host_env: BTreeMap::new(),
             host_path_resolver: None,
             manager: None,
@@ -2883,7 +2889,7 @@ impl Control {
         }
         config.mcp_tools =
             Some(self.mcp_tools_override.clone().unwrap_or_else(McpToolConfig::all_disabled));
-        config.change_review = Some(tempest_core::config::ChangeReviewMode::Off);
+        config.change_review = Some(self.host_change_review);
         let resolver = self.host_path_resolver.clone().unwrap_or_default();
         let probe = |codex: &Path, hooks: &str, cwd: &str| {
             probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
@@ -3020,6 +3026,7 @@ impl Control {
         {
             env.insert(HOST_AGENT_ARGS_ENV.into(), text);
         }
+        env.insert(CHANGE_REVIEW_ENV.into(), self.host_change_review.key().into());
         let mut mcp_env: BTreeMap<String, String> = env
             .iter()
             .filter(|(k, _)| k.starts_with("TEMPEST_"))

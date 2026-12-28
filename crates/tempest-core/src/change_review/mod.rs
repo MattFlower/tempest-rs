@@ -1259,7 +1259,7 @@ fn run_review_inner(
     });
     // How the earlier findings stand is asked of the checker while the
     // reviewers run: neither needs the other's answer.
-    let checker_agent = choose_checker(context, &agents);
+    let mut checker_agent = choose_checker(context, &agents);
     let standing_prompts: Vec<String> = match (fix, &owed) {
         (Some(fix), Some(owed)) => owed
             .asked
@@ -1317,7 +1317,7 @@ fn run_review_inner(
     report_stage(&format!("Reviewing ({})", names.join(" & ")));
     let tracker_ref = tracker.as_ref();
     let reviewers_started = Instant::now();
-    let (replies, focused, standings): (Vec<(Result<RawReview, String>, u64)>, _, _) =
+    let (replies, focused, mut standings): (Vec<(Result<RawReview, String>, u64)>, _, _) =
         std::thread::scope(|threads| {
             let standing_prompts = &standing_prompts;
             let standings = threads.spawn(move || {
@@ -1423,6 +1423,39 @@ fn run_review_inner(
     }
 
     let mut notes = Vec::new();
+    // An agent that could not finish its own review (one that is installed but
+    // not signed in, as on an SSH host) is not relied on for the rest of it:
+    // everything found would be reported unchecked.
+    let mut asked_first = agents[0];
+    let mut other_checker_because = None;
+    let finished = |agent: ReviewAgentKind| {
+        agents.iter().zip(&replies).filter(|(kind, _)| **kind == agent).any(|(_, r)| r.0.is_ok())
+    };
+    if let Some(other) = agents.iter().copied().find(|agent| finished(*agent)) {
+        if !finished(asked_first) {
+            asked_first = other;
+        }
+        if agents.contains(&checker_agent) && !finished(checker_agent) {
+            other_checker_because = Some(format!(
+                "{} checked the findings, because {} did not finish its review.",
+                other.display_name(),
+                checker_agent.display_name()
+            ));
+            checker_agent = other;
+            if !standings.is_empty() && standings.iter().all(Result::is_err) {
+                standings = ask_checker(
+                    context,
+                    checker_agent,
+                    settings::Stage::Check,
+                    worktree,
+                    &standing_prompts,
+                    rereview::parse_standings,
+                    &|| {},
+                );
+                check_cancelled()?;
+            }
+        }
+    }
     if request_truncated {
         notes.push(format!(
             "The request is longer than the reviewers are shown: they saw its first {} characters.",
@@ -1588,7 +1621,7 @@ fn run_review_inner(
         .take(MAX_PAIRED.saturating_sub(to_check.len()))
         .collect();
     let may_be_old: Vec<&Finding> = to_check.iter().chain(&to_follow).copied().collect();
-    let decided = already_decided(context, paths, worktree, agents[0], &may_be_old);
+    let decided = already_decided(context, paths, worktree, asked_first, &may_be_old);
     // What the user has dealt with is checked last, if there is room, so
     // that it does not keep something new from being offered.
     to_follow.sort_by_key(|finding| decided.contains(&finding.id));
@@ -1940,6 +1973,9 @@ fn run_review_inner(
             ..Default::default()
         },
     };
+    if checker.is_some() {
+        notes.extend(other_checker_because);
+    }
     if idle {
         runs.clear();
         reviewer_stats.clear();

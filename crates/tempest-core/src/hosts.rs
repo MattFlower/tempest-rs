@@ -2282,6 +2282,8 @@ pub struct HostAgentInjection {
     pub antigravity_settings: Option<String>,
     /// Pi: path to `pi-tempest-extension.ts` on the host.
     pub pi_extension: Option<String>,
+    /// Pi: path to the extension with `/tempest:change-review` on the host.
+    pub pi_review_extension: Option<String>,
     /// Mistral Vibe: private `--add-dir` directory containing
     /// `.vibe/plugins/tempest/` (hooks and MCP).
     pub vibe_add_dir: Option<String>,
@@ -2494,10 +2496,10 @@ pub fn host_agent_arguments(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
             }
         }
         "pi" => {
-            if let Some(inj) = spec.injection
-                && let Some(ext) = &inj.pi_extension
-            {
-                arguments.extend(["-e".to_owned(), ext.clone()]);
+            if let Some(inj) = spec.injection {
+                for ext in [&inj.pi_extension, &inj.pi_review_extension].into_iter().flatten() {
+                    arguments.extend(["-e".to_owned(), ext.clone()]);
+                }
             }
             match (valid_session.as_deref(), spec.resume) {
                 (Some(file), _) => arguments.extend(["--session".to_owned(), file.to_owned()]),
@@ -2643,7 +2645,7 @@ mv -f -- \"$tmp\" \"$dir/$name\"";
 /// writes `.agents/hooks.json` and `.agents/mcp_config.json` (`0600`), and
 /// prints the canonical injection directory path to stdout.
 pub const REMOTE_AGY_INJECT_SCRIPT: &str = r#"set -eu
-raw_cwd=$1 canon_cwd=$2 hooks=$3 mcp=$4
+raw_cwd=$1 canon_cwd=$2 hooks=$3 mcp=$4 plugin=${5:-} skill=${6:-}
 chosen=''
 for root in /tmp /var/tmp; do
   [ -d "$root" ] || continue
@@ -2666,6 +2668,11 @@ if ! (
   printf '%s' "$hooks" > "$agents/hooks.json"
   printf '%s' "$mcp" > "$agents/mcp_config.json"
   chmod 600 "$agents/hooks.json" "$agents/mcp_config.json"
+  if [ -n "$plugin" ] && [ -n "$skill" ]; then
+    mkdir -p -- "$agents/plugins/tempest/skills/change-review"
+    printf '%s' "$plugin" > "$agents/plugins/tempest/plugin.json"
+    printf '%s' "$skill" > "$agents/plugins/tempest/skills/change-review/SKILL.md"
+  fi
 ); then
   rm -rf -- "$chosen" 2>/dev/null || true
   exit 1
@@ -2885,7 +2892,7 @@ exit 1";
 /// that writes a private (`0700`) Mistral Vibe plugin directory under
 /// `$1/vibe-plugins/$2` and prints its path to stdout.
 pub const REMOTE_VIBE_INJECT_SCRIPT: &str = r#"set -eu
-runtime=$1 name=$2 manifest=$3 hooks=$4 mcp=$5 wrapper=$6
+runtime=$1 name=$2 manifest=$3 hooks=$4 mcp=$5 wrapper=$6 skill=${7:-}
 case "$runtime" in /*) ;; *) exit 22;; esac
 case "$name" in ''|*/*|*..*) exit 22;; esac
 parent="$runtime/vibe-plugins"
@@ -2915,6 +2922,10 @@ if [ -n "$mcp" ] && [ -n "$wrapper" ]; then
   chmod 600 "$plugin/mcp.json"
   printf '%s' "$wrapper" > "$plugin/run-mcp.sh"
   chmod 700 "$plugin/run-mcp.sh"
+fi
+if [ -n "$skill" ]; then
+  mkdir -p -- "$plugin/skills/change-review"
+  printf '%s' "$skill" > "$plugin/skills/change-review/SKILL.md"
 fi
 if ! mv -f -- "$staging" "$target" 2>/dev/null; then
   rm -rf -- "$staging"
@@ -3842,6 +3853,7 @@ mod tests {
                 "/home/me/.local/share/tempest/runtime/agy-settings-0123456789ab.json".into(),
             ),
             pi_extension: Some("/home/me/.local/share/tempest/runtime/pi.ts".into()),
+            pi_review_extension: Some("/home/me/.local/share/tempest/runtime/review.ts".into()),
             vibe_add_dir: Some("/home/me/.local/share/tempest/runtime/vibe-plugins/abc".into()),
         };
         let claude = host_agent_command(&HostAgentSpec {

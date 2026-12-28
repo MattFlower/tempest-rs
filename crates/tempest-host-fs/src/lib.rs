@@ -5456,6 +5456,85 @@ mod tests {
             }
         }
 
+        // Change Review is offered there as the setting here says: told to the
+        // host's `tempest mcp`, and as a command where the agent has those.
+        let runtime = std::path::PathBuf::from(
+            HostHelperPaths::from_home(&far_home_str).unwrap().runtime_dir(),
+        );
+        use tempest_core::config::{ChangeReviewMode, McpToolConfig};
+        for mode in [ChangeReviewMode::Always, ChangeReviewMode::Off] {
+            let on = mode != ChangeReviewMode::Off;
+            // With every other tool off, the server is there for it alone.
+            let config = AppConfig {
+                change_review: Some(mode),
+                mcp_tools: Some(McpToolConfig::all_disabled()),
+                ..Default::default()
+            };
+            for kind in ["claude", "pi", "vibe", "antigravity"] {
+                let launch = prepare_host_agent_launch(
+                    &host.client,
+                    &HostAgentLaunchRequest {
+                        machine: &host.machine,
+                        remote_folder: &project_str,
+                        remote_cwd: &project_str,
+                        worktree_path: &worktree,
+                        folder_name: "proj",
+                        terminal_id: "11111111-2222-3333-4444-555555555555",
+                        kind,
+                        resume: false,
+                        session_id: None,
+                        require_exact_session: false,
+                        expected_session_sha256: None,
+                        prompt: None,
+                        config: &config,
+                        forward_keys: false,
+                        secrets: None,
+                        known_helpers: Some(ready.clone()),
+                    },
+                )
+                .unwrap()
+                .command;
+                assert_eq!(launch.env["TEMPEST_CHANGE_REVIEW"], mode.key(), "{kind}");
+                let line = &launch.command[2];
+                // The directory of plugins the line names, which is quoted twice.
+                let added = || {
+                    let rest = line.split_once("--add-dir").expect("--add-dir").1;
+                    let start = rest.find('/').unwrap();
+                    let end = rest[start..].find('\'').unwrap();
+                    std::path::PathBuf::from(&rest[start..start + end])
+                };
+                let skill = "plugins/tempest/skills/change-review/SKILL.md";
+                match kind {
+                    "claude" => assert_eq!(launch.mcp_active, on),
+                    "pi" => assert_eq!(line.contains("/pi-change-review-"), on, "{line}"),
+                    "vibe" => {
+                        assert_eq!(launch.mcp_active, on);
+                        assert_eq!(added().join(".vibe").join(skill).is_file(), on, "{line}");
+                    }
+                    // Where its directory cannot sort after the project's there is none.
+                    _ if !launch.hooks_active => {}
+                    _ => {
+                        assert_eq!(launch.mcp_active, on);
+                        assert_eq!(added().join(".agents").join(skill).is_file(), on, "{line}");
+                    }
+                }
+            }
+        }
+        let written = std::fs::read_dir(&runtime).unwrap().filter_map(Result::ok);
+        let review_extension = written
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().contains("pi-change-review-"))
+            .unwrap();
+        // It runs the `tempest` of the host.
+        let source = std::fs::read_to_string(review_extension).unwrap();
+        let named = source.lines().find(|line| line.starts_with("const TEMPEST_BIN")).unwrap();
+        let bin = std::path::Path::new(named.split('"').nth(1).unwrap());
+        assert_eq!(
+            bin.canonicalize().unwrap().to_string_lossy(),
+            HostHelperPaths::from_home(&far_home_str).unwrap().tempest(),
+            "{named}"
+        );
+
         // 11. Wrong-version checksum-valid helper pair fails BEFORE overwriting
         //     the existing working binaries on the host.
         let bad_dir = tempfile::tempdir().unwrap();

@@ -679,9 +679,10 @@ has a space and an accent.) What a new script does on Windows belongs there.
 ## What runs there
 
 - A shell tab is the machine's own shell (`argv` empty), with
-  `TEMPEST_HOST_MACHINE`, `TEMPEST_HOST_FOLDER`, `TEMPEST_MCP_TOOLS`, and
-  `TEMPEST_HOST_AGENT_ARGS` set so `tempest agent launch` from a host shell
-  honours the Mac's effective agent arguments and MCP policy.
+  `TEMPEST_HOST_MACHINE`, `TEMPEST_HOST_FOLDER`, `TEMPEST_MCP_TOOLS`,
+  `TEMPEST_CHANGE_REVIEW` and `TEMPEST_HOST_AGENT_ARGS` set so `tempest agent
+  launch` from a host shell honours the Mac's effective agent arguments, MCP
+  policy and Change Review setting.
 - An agent tab starts through the user's login shell (`hosts::login_line_with_path`,
   compatible with bash, zsh, fish and sh) so that start-up files set `PATH`.
 - **When matching Tempest helpers (`tempest` and `tempest-hook`) are installed
@@ -693,7 +694,11 @@ has a space and an accent.) What a new script does on Windows belongs there.
       under `~/.local/share/tempest/runtime/`.
     - **Codex**: hook trust hashes probed remotely via `codex app-server`
       (`REMOTE_CODEX_PROBE_SCRIPT`, cached per `(machine, hooks_toml)`), then
-      passed with `-c hooks=…` and `-c mcp_servers.tempest=…`.
+      passed with `-c hooks=…` and `-c mcp_servers.tempest=…`. Codex starts an
+      MCP server with next to nothing of its own environment, so on a host the
+      latter names what `tempest mcp` needs in `env_vars`
+      (`agents::codex_host_mcp_server_toml`); without it the server takes the
+      host for a Mac, with the wrong data folder and session.
     - **Antigravity**: `.agents/hooks.json` and `.agents/mcp_config.json`
       written (`0700`/`0600`) inside a private per-launch `mktemp -d` directory
       directly under `/tmp/tempest-agy-XXXXXX` (or `/var/tmp/tempest-agy-XXXXXX`,
@@ -900,6 +905,9 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
     neither a sibling worktree on the same host core nor a machine alias rebind
     can read, forge, or cross boundaries. Loopback URLs automatically set up or
     reuse a port forward from the worktree's host.
+  - `start_change_review`, `wait_for_change_review`, `handle_follow_up` and the
+    `change-review` prompt, as `TEMPEST_CHANGE_REVIEW` says: the review runs on
+    the host (`change-review.md`, "On SSH hosts").
 - **Refused with a clear error (`unsupported_on_host`)**:
   - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
     (`create_workspace`): host folders are opened individually and have no
@@ -983,7 +991,8 @@ supervises the user's own `ssh -N -L` to `Machine.target` off the main thread
 - When enabled, values are read from the Mac's Keychain in memory at launch and
   passed only in `RunParams.env` (never on the command line or in any file on
   disk), together with `TEMPEST_AGENT_ENV_NAMES` so `tempest` on the host
-  strips them before running child tools.
+  strips them before running child tools. The one exception is a change review,
+  which hands them to its own runs of the kind of agent that was given them.
 - **Claude on a macOS host.** Over ssh the host's login Keychain is locked
   (`security` says "User interaction is not allowed"), so Claude Code falls
   back to `~/.claude/.credentials.json` there. That file goes stale once the

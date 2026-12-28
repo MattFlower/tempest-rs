@@ -58,18 +58,28 @@ only: a worktree someone asks for is made where they asked.
   PowerShell where there is no `/bin/sh`), whether or not helpers are installed. `ticket_hosts` starts from what the app has on
   record (`core.host_helpers`) and asks a host that has none, or whose name
   leads to another machine by now.
-- **Here if at all possible.** Tickets without such a label, and any that name
-  this Mac's system, are taken here as ever, however busy this Mac is. The rest
-  need a host that is connected, takes new worktrees (`takesWork`, the user's
-  consent to clone and work there), runs the system, has the agent where a
-  launch would find it (`host_agent_probe_argv`: starting one that is missing would
-  succeed and leave a claimed ticket to nobody; `windows_agent::find_argv` on
-  Windows, which needs Git for Windows as well: `ssh-hosts.md`) and is not busy
+- **Here while this Mac has room, or on a host when busy.** Tickets without
+  such a label, and any that name this Mac's system, stay here while this Mac
+  is under its `placement` limits (`placement::place_here_if_free`, which
+  measures no host and holds a reservation on this Mac so several tickets in
+  one poll count each other; Jujutsu repositories always stay here). Once this
+  Mac is over its limits—and always for tickets whose labels exclude this Mac's
+  system—pickup looks for a host that is connected, takes new worktrees
+  (`takesWork`, the user's consent to clone and work there), runs an allowed
+  system (this Mac's own system when the ticket has no system label, or any
+  system its labels name), has the agent where a launch would find it
+  (`host_agent_probe_argv`: starting one that is missing would succeed and
+  leave a claimed ticket to nobody; `windows_agent::find_argv` on Windows,
+  which needs Git for Windows as well: `ssh-hosts.md`) and is not busy
   (`placement::place_on_host`). One where the repository cannot be
   had is passed over for the rest of the poll and the next is tried; once making
-  the worktree has begun, no other is. So whatever can be known to be wrong with
-  a clone, such as a remembered one that is now a worktree of another checkout,
-  is looked for before that (`TicketHosts::checkout_on`). A remembered clone has
+  the worktree has begun, no other is (and no fallback to this Mac is made
+  either, as the worktree may already exist there). So whatever can be known to
+  be wrong with a clone, such as a remembered one that is now a worktree of
+  another checkout, is looked for before that (`TicketHosts::checkout_on`).
+  For a ticket that can run here, if no host can take it in `place` or before
+  worktree creation has begun in `make` (`NotMade::BeforeStart`), it runs here
+  instead, holding a reservation, rather than waiting or failing. A remembered clone has
   to have this repository's remote or the one on record in `hosts.json`
   (`check_is_same_clone`), as another project can have been put at its path. The
   second is for a clone linked on purpose that has another remote: with none on
@@ -88,10 +98,12 @@ only: a worktree someone asks for is made where they asked.
   repository's limit and follow its settings. Nor is a host that would have to
   clone from an address that looks like it has a token in it
   (`TicketHosts::clone_on`; "Tokens in a remote's address" in `ssh-hosts.md`).
-- **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest
+- **Otherwise nothing is claimed** (for tickets whose labels exclude this Mac's
+  system). The ticket stays as it is for another Tempest
   or a later poll, the tickets after it are still taken, and
   `RepoPickupStatus::waiting` says why in Settings. The label is checked again on
-  the claimed issue, which is given back if it changed.
+  the claimed issue (`TicketTarget::suits`, which accepts a ticket without
+  system labels placed on a host), which is given back if it changed.
 - **A worktree on a host is a ticket's like any other**: its `ssh://` path is the
   key in `issue-links.json` and `linear-pending-launches.json`, and it counts
   against the repository's limit (`worktrees_on_hosts`). Whether it still exists

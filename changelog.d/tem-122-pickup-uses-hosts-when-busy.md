@@ -1,0 +1,3 @@
+### Changed
+
+- **Automatic ticket pickup uses SSH hosts when this Mac is busy.** When this Mac is over its placement limits, Git tickets picked up automatically that could run here now go to a connected host whose **Take new worktrees and tickets when this Mac is busy** box in **Settings → SSH Hosts** is ticked and that has room. Tickets without an operating system label only go to hosts running the same system as this Mac, while labelled tickets can go to any system they name; if no host can take a ticket before its worktree is begun, it runs on this Mac as before instead of waiting or failing.

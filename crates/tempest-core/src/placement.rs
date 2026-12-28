@@ -446,6 +446,16 @@ pub fn place_on_host(paths: &Paths, snapshot: &Snapshot) -> Option<Placed> {
     })
 }
 
+/// Reserve room on this Mac if it is not busy, counting the reservations on
+/// file. Returns `None` without writing a reservation when this Mac is over
+/// its limits.
+pub fn place_here_if_free(paths: &Paths, snapshot: &Snapshot) -> Option<Placed> {
+    reserve(paths, snapshot, |counted| match decide(counted, &Want::Auto) {
+        here @ Placement::Here { busy: None } => Some(here),
+        _ => None,
+    })
+}
+
 /// Decide on `snapshot` with the reservations on file counted, and write
 /// down what was decided, if anything was.
 fn reserve(
@@ -795,6 +805,23 @@ mod tests {
         let counted = counted(&paths, &snapshot);
         assert_eq!(counted.hosts[1].load.unwrap().starting, 1);
         assert_eq!(counted.local.unwrap().starting, 1);
+    }
+
+    #[test]
+    fn place_here_if_free_counts_its_own_reservations_and_stops_when_busy() {
+        let (_dir, paths) = scratch_paths();
+        let snapshot = Snapshot {
+            local: Some(load(0.0, 8, 0)),
+            local_limits: Some(limits(1.0, 2)),
+            hosts: Vec::new(),
+            occupied: HashSet::new(),
+        };
+        let first = place_here_if_free(&paths, &snapshot).expect("first fits");
+        assert_eq!(first.placement, Placement::Here { busy: None });
+        let second = place_here_if_free(&paths, &snapshot).expect("second fits");
+        assert_eq!(second.placement, Placement::Here { busy: None });
+        assert_eq!(place_here_if_free(&paths, &snapshot), None);
+        assert_eq!(load_ledger(&paths).entries.len(), 2, "a refusal reserves nothing");
     }
 
     #[test]

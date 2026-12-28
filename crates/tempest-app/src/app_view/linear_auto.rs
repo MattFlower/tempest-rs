@@ -51,7 +51,7 @@ use super::ticket_hosts::{
 const TICK: Duration = Duration::from_secs(5);
 /// Minimum interval between automatic polls of the same repository.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
-/// How long a ticket whose worktree creation failed is skipped before retrying.
+/// How long a ticket that failed is skipped before it is tried again.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// How many errors of one check a notice has in full. Settings has them all.
 const ERRORS_IN_NOTICE: usize = 3;
@@ -85,9 +85,14 @@ fn ticket_server(tracker: IssueTracker, url: &str) -> Option<String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RepoPickupStatus {
     pub last_checked_ms: Option<u64>,
-    /// What went wrong in the last check: with the check itself, if anything,
-    /// and then with each ticket that failed.
-    pub last_errors: Vec<String>,
+    /// What ended the last check, if anything did. It can name a ticket, which
+    /// is not skipped.
+    pub check_error: Option<String>,
+    /// The tickets that failed lately, in the order they first did.
+    pub skipped: Vec<SkippedTicket>,
+    /// All that went wrong in the last check, to tell what is new in the next.
+    /// What is shown is [`Self::error_text`].
+    last_errors: Vec<String>,
     pub last_picked_up: Option<String>,
     /// Why pickup is holding back although the repository has room, such as
     /// the global limit on active agents being reached. Not an error.
@@ -96,18 +101,121 @@ pub(super) struct RepoPickupStatus {
     pub max_concurrent: usize,
 }
 
+/// A ticket pickup could not get to work, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FailedTicket {
+    /// Its identifier as the tracker has it, in uppercase.
+    pub id: String,
+    pub why: String,
+    /// Its worktree, when it has one and only its agent could not be started.
+    pub worktree: Option<String>,
+    /// Whether it was left available in the tracker, or is again.
+    pub available: bool,
+}
+
+impl FailedTicket {
+    fn new(id: String, why: String, available: bool) -> Self {
+        Self { id, why, worktree: None, available }
+    }
+
+    /// One that was claimed, and given back but for `rollback_errors`. It is
+    /// only available again if its status was `restorable`: one that was
+    /// changed and is not known is not put back, which is no error.
+    fn given_back(
+        id: String,
+        tracker: IssueTracker,
+        why: String,
+        restorable: bool,
+        rollback_errors: Vec<String>,
+    ) -> Self {
+        let available = restorable && rollback_errors.is_empty();
+        Self::new(id, append_rollback_errors(tracker, why, rollback_errors), available)
+    }
+
+    fn error(&self) -> String {
+        format!("{}: {}", one_line(&self.id), self.why)
+    }
+}
+
+/// A ticket that failed, for as long as pickup leaves it alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SkippedTicket {
+    pub ticket: FailedTicket,
+    pub since: Instant,
+    /// Whether it was available when it failed, or a check has found it so
+    /// since. If a later one does not, it was taken or changed elsewhere.
+    /// Otherwise the tracker may not have taken it back.
+    pub seen_available: bool,
+}
+
+impl SkippedTicket {
+    fn is_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= FAILURE_COOLDOWN
+    }
+
+    /// Whether one of the repository's worktrees, `linked` to tickets by path,
+    /// is for this one, other than the one it failed with.
+    fn is_begun_in(&self, linked: &[(String, String)]) -> bool {
+        let FailedTicket { id, worktree, .. } = &self.ticket;
+        linked.iter().any(|(path, linked)| linked == id && worktree.as_ref() != Some(path))
+    }
+}
+
 impl RepoPickupStatus {
-    /// Take note of what went wrong in a check, and say whether any of it is
-    /// new since the one before.
-    fn note_errors(&mut self, errors: Vec<String>) -> bool {
+    /// Take note of what went wrong in a check: what ended it, if anything did,
+    /// and the tickets that failed, which are skipped from now on. Says whether
+    /// any of it is new since the check before. A ticket that is only skipped
+    /// has no error in a check, so it is news when it fails again.
+    fn note_errors(&mut self, check_error: Option<String>, failed: Vec<FailedTicket>) -> bool {
+        let tickets = failed.iter().map(FailedTicket::error);
+        let errors: Vec<String> = check_error.iter().cloned().chain(tickets).collect();
         let any_new = errors.iter().any(|error| !self.last_errors.contains(error));
         self.last_errors = errors;
+        self.check_error = check_error;
+        let since = Instant::now();
+        for ticket in failed {
+            let seen_available = ticket.available;
+            let skipped = SkippedTicket { ticket, since, seen_available };
+            let same = |had: &&mut SkippedTicket| {
+                let (had, new) = (&had.ticket, &skipped.ticket);
+                had.id == new.id && had.worktree == new.worktree
+            };
+            match self.skipped.iter_mut().find(same) {
+                Some(had) => *had = skipped,
+                None => self.skipped.push(skipped),
+            }
+        }
         any_new
     }
 
-    /// All that went wrong in the last check.
+    /// Skip the tickets `is_over` is true of no longer, and forget why they
+    /// were. Says whether there were any.
+    fn stop_skipping(&mut self, is_over: impl Fn(&SkippedTicket) -> bool) -> bool {
+        let before = self.skipped.len();
+        self.skipped.retain(|ticket| !is_over(ticket));
+        self.skipped.len() != before
+    }
+
+    /// Stop skipping the tickets that were available before and that a check
+    /// did not find `available`: they are no longer pickup's to take.
+    fn note_available(&mut self, available: &HashSet<String>) {
+        self.stop_skipping(|skipped| {
+            skipped.seen_available && !available.contains(&skipped.ticket.id)
+        });
+        for skipped in &mut self.skipped {
+            skipped.seen_available |= available.contains(&skipped.ticket.id);
+        }
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.check_error.is_some() || !self.skipped.is_empty()
+    }
+
+    /// What ended the last check, and why each ticket that is skipped is.
     pub fn error_text(&self) -> Option<String> {
-        (!self.last_errors.is_empty()).then(|| listed_errors(&self.last_errors))
+        let tickets = self.skipped.iter().map(|skipped| skipped.ticket.error());
+        let errors: Vec<String> = self.check_error.iter().cloned().chain(tickets).collect();
+        (!errors.is_empty()).then(|| listed_errors(&errors))
     }
 }
 
@@ -150,9 +258,6 @@ pub(super) struct LinearAutoState {
     pub due_now: HashSet<String>,
     /// Per-repository status shown in Settings and the sidebar.
     pub status: HashMap<String, RepoPickupStatus>,
-    /// `(repo_path, uppercase_issue_id)` on cooldown after a local creation or
-    /// per-team workflow state failure.
-    pub cooldowns: HashMap<(String, String), (Instant, String)>,
     /// Tickets already picked up when `move_to_in_progress` is off,
     /// shared across repositories and cleared when a ticket is transitioned to Done.
     pub locally_claimed: Arc<parking_lot::Mutex<HashSet<Ticket>>>,
@@ -213,7 +318,6 @@ impl Default for LinearAutoState {
             last_poll: HashMap::new(),
             due_now: HashSet::new(),
             status: HashMap::new(),
-            cooldowns: HashMap::new(),
             locally_claimed: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             paused: PerTracker::default(),
             paused_flag: PerTracker::default(),
@@ -353,6 +457,16 @@ impl PendingLinearLaunch {
                 None => (v["started"] == true).then(uuid::Uuid::new_v4),
             },
         })
+    }
+
+    /// Its ticket, as one whose agent could not be started.
+    fn failed(&self, why: String) -> FailedTicket {
+        FailedTicket {
+            id: self.issue_label.to_ascii_uppercase(),
+            why,
+            worktree: Some(self.worktree_path.clone()),
+            available: false,
+        }
     }
 
     /// Whether its agent was started, and its worktree is left to list. None
@@ -653,10 +767,10 @@ fn give_up(
     hosts: &TicketHosts,
     launch: &PendingLinearLaunch,
     why: &str,
-) -> (String, String) {
+) -> FailedTicket {
     drop_launch(paths, &launch.worktree_path);
     hosts.forget_launch(&launch.worktree_path);
-    (launch.issue_label.to_ascii_uppercase(), format!("Its agent was not started: {why}."))
+    launch.failed(format!("Its agent was not started: {why}."))
 }
 
 /// Best-effort rollback of a claim when local worktree creation or
@@ -702,17 +816,21 @@ fn append_rollback_errors(
 
 /// What went wrong with a ticket that is given back because `what` came in its
 /// way, if anything did: what is `left` on the host that was at work on it, and
-/// that the tracker did not take it back.
-fn errors_in_giving_way(
+/// that the tracker did not take it back. For `restorable`, see
+/// [`FailedTicket::given_back`].
+fn failed_in_giving_way(
+    id: String,
     tracker: IssueTracker,
     what: String,
     left: Option<String>,
+    restorable: bool,
     rollback_errors: Vec<String>,
-) -> Option<String> {
+) -> Option<FailedTicket> {
+    let available = restorable && rollback_errors.is_empty();
     let not_given_back = (!rollback_errors.is_empty())
         .then(|| append_rollback_errors(tracker, what, rollback_errors));
     let errors: Vec<String> = left.into_iter().chain(not_given_back).collect();
-    (!errors.is_empty()).then(|| errors.join("\n"))
+    (!errors.is_empty()).then(|| FailedTicket::new(id, errors.join("\n"), available))
 }
 
 /// A tracker's settings for a repository with automatic pickup turned on or off.
@@ -860,8 +978,13 @@ struct PollOutcome {
     /// though no run had got to noting that.
     started_on_hosts: Vec<(String, KeptOnHost)>,
     has_remaining_pending: bool,
+    /// Worktrees that wait for an agent no longer, by path, though this check
+    /// started none: one runs there already, or the worktree is gone.
+    settled: Vec<String>,
     worktrees: Option<Vec<Worktree>>,
-    failed_issues: Vec<(String, String)>,
+    failed_issues: Vec<FailedTicket>,
+    /// Which of the tickets that are skipped can be taken, if that was asked.
+    available: Option<HashSet<String>>,
     error: Option<String>,
     /// Set when the global agent limit stopped this poll from picking up more.
     waiting: Option<String>,
@@ -911,13 +1034,21 @@ impl AppCore {
     /// from the one before, and does not take a ticket of the same identifier
     /// while it is still working on one: most likely it is a copy.
     pub(super) fn active_ticket_identifiers(&self, repo_id: &str) -> HashSet<String> {
+        self.ticket_worktrees(repo_id).into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The worktrees of `repo_id` that are linked to a ticket, by path, each
+    /// with the ticket's uppercase identifier.
+    fn ticket_worktrees(&self, repo_id: &str) -> Vec<(String, String)> {
         let here = self.worktrees.get(repo_id).into_iter().flatten().map(|wt| wt.path.clone());
         let on_hosts = self
             .repos
             .iter()
             .filter(|repo| repo.id == repo_id)
             .flat_map(|repo| self.worktrees_on_hosts(&repo.path));
-        here.chain(on_hosts).filter_map(|path| self.linked_ticket_id(&path)).collect()
+        here.chain(on_hosts)
+            .filter_map(|path| self.linked_ticket_id(&path).map(|id| (path, id)))
+            .collect()
     }
 
     /// The uppercase identifier of the ticket a worktree is linked to.
@@ -1031,11 +1162,8 @@ impl AppCore {
             return LinearAutoToggleState::Unconfigured;
         };
         if cfg.is_auto_pickup_enabled() {
-            let has_error = self
-                .linear_auto
-                .status
-                .get(repo_path)
-                .is_some_and(|status| !status.last_errors.is_empty());
+            let has_error =
+                self.linear_auto.status.get(repo_path).is_some_and(RepoPickupStatus::has_errors);
             LinearAutoToggleState::Enabled {
                 globally_paused: self.auto_pickup_paused(tracker),
                 has_error,
@@ -1171,12 +1299,12 @@ impl AppCore {
 
     /// Trigger an immediate check for `repo_path` (e.g. after archiving a
     /// worktree, saving Repository Settings, or clicking "Check Now").
-    /// When `clear_cooldowns` is true, failed-ticket cooldowns and prior errors
-    /// for `repo_path` only are cleared first.
+    /// When `forget_errors` is true, what went wrong in `repo_path` before is
+    /// forgotten first, and no ticket is skipped for it.
     pub(super) fn trigger_linear_pickup_for_repo(
         &mut self,
         repo_path: &str,
-        clear_cooldowns: bool,
+        forget_errors: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(repo) = self.repos.iter().find(|r| r.path == repo_path).cloned() else {
@@ -1189,11 +1317,9 @@ impl AppCore {
         if self.auto_pickup_paused(tracker) {
             return;
         }
-        if clear_cooldowns {
-            self.linear_auto.cooldowns.retain(|(path, _), _| path != repo_path);
-            if let Some(status) = self.linear_auto.status.get_mut(repo_path) {
-                status.last_errors.clear();
-            }
+        if forget_errors && let Some(status) = self.linear_auto.status.get_mut(repo_path) {
+            status.note_errors(None, Vec::new());
+            status.skipped.clear();
         }
         if self.linear_auto.in_flight_repos.contains(&repo.path) {
             self.linear_auto.due_now.insert(repo.path);
@@ -1232,13 +1358,16 @@ impl AppCore {
     /// Poll every enabled repository that is due.
     pub(super) fn poll_linear_auto(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        self.linear_auto
-            .cooldowns
-            .retain(|_, (since, _)| now.saturating_duration_since(*since) < FAILURE_COOLDOWN);
-
         let repos = self.repos.clone();
         let active_paths: HashSet<String> = repos.iter().map(|r| r.path.clone()).collect();
         self.linear_auto.status.retain(|path, _| active_paths.contains(path));
+        let mut any_due = false;
+        for status in self.linear_auto.status.values_mut() {
+            any_due |= status.stop_skipping(|ticket| ticket.is_due(now));
+        }
+        if any_due {
+            cx.notify();
+        }
 
         let listed = self.linear_auto.listed_started;
         if listed.is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL) {
@@ -1366,16 +1495,21 @@ impl AppCore {
         let Some(manager) = self.manager.clone() else {
             return;
         };
-        let active_links = self.active_ticket_identifiers(&repo.id);
+        let now = Instant::now();
+        let linked = self.ticket_worktrees(&repo.id);
+        let active_links: HashSet<String> = linked.iter().map(|(_, id)| id.clone()).collect();
         let max_concurrent = linear_cfg.effective_max_concurrent();
         let global_cap =
             tempest_core::fan_out::effective_agent_cap(self.config.max_concurrent_agents);
         let active_agents = self.active_agent_count();
-        {
-            let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
-            status.active_count = active_links.len();
-            status.max_concurrent = max_concurrent;
+        let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
+        status.active_count = active_links.len();
+        status.max_concurrent = max_concurrent;
+        if status.stop_skipping(|ticket| ticket.is_due(now) || ticket.is_begun_in(&linked)) {
+            cx.notify();
         }
+        let skipped_ids: HashSet<String> =
+            status.skipped.iter().map(|skipped| skipped.ticket.id.clone()).collect();
 
         let needs_pending_check = self.may_have_pending_launches(&repo.path);
 
@@ -1385,7 +1519,7 @@ impl AppCore {
             && let Err(err) = linear_cfg.validate()
         {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
-            let changed = status.note_errors(vec![err.clone()]);
+            let changed = status.note_errors(Some(err.clone()), Vec::new());
             status.last_checked_ms = Some(now_ms());
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             if changed {
@@ -1401,7 +1535,10 @@ impl AppCore {
         if active_links.len() >= max_concurrent && !needs_pending_check {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             status.last_checked_ms = Some(now_ms());
-            status.last_errors.clear();
+            if status.check_error.is_some() {
+                cx.notify();
+            }
+            status.note_errors(None, Vec::new());
             status.waiting = None;
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             return;
@@ -1412,7 +1549,7 @@ impl AppCore {
                 "Automatic {tracker} ticket pickup requires herdr-core (hc) so agents can run in the background."
             );
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
-            let changed = status.note_errors(vec![err.clone()]);
+            let changed = status.note_errors(Some(err.clone()), Vec::new());
             status.last_checked_ms = Some(now_ms());
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             if changed {
@@ -1462,16 +1599,6 @@ impl AppCore {
             self.config.default_pane_kind.and_then(agent_kind_for_pane).unwrap_or(AgentKind::Claude)
         });
 
-        let now = Instant::now();
-        let cooldown_ids: HashSet<String> = self
-            .linear_auto
-            .cooldowns
-            .iter()
-            .filter(|((path, _), (since, _))| {
-                path == &repo.path && now.saturating_duration_since(*since) < FAILURE_COOLDOWN
-            })
-            .map(|((_, id), _)| id.clone())
-            .collect();
         let locally_claimed = self.linear_auto.locally_claimed.clone();
         let in_process_claims = self.linear_auto.in_process_claims.clone();
         let instance_id = self.linear_auto.instance_id.clone();
@@ -1545,6 +1672,7 @@ impl AppCore {
                     let mut failed_issues = Vec::new();
                     let mut recovered = Vec::new();
                     let mut started_on_hosts = Vec::new();
+                    let mut settled = Vec::new();
                     let mut has_remaining_pending = false;
 
                     // Recover any worktrees created before a crash/restart whose
@@ -1575,8 +1703,7 @@ impl AppCore {
                                 }
                                 Err(why) => {
                                     has_remaining_pending = true;
-                                    failed_issues.push((
-                                        entry.issue_label.to_ascii_uppercase(),
+                                    failed_issues.push(entry.failed(
                                         format!("Could not resume pending agent: {why}"),
                                     ));
                                     continue;
@@ -1588,6 +1715,7 @@ impl AppCore {
                         if !exists {
                             drop_launch(&paths, &entry.worktree_path);
                             ticket_hosts.forget_launch(&entry.worktree_path);
+                            settled.push(entry.worktree_path);
                             continue;
                         }
                         let get_images = |entry: &mut PendingLinearLaunch| {
@@ -1634,14 +1762,14 @@ impl AppCore {
                             match running {
                                 Ok(true) => {
                                     note_started(&paths, &entry.worktree_path);
+                                    settled.push(entry.worktree_path.clone());
                                     started_on_hosts
                                         .extend(on_host.map(|kept| (entry.worktree_path, kept)));
                                     continue;
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
-                                    failed_issues.push((
-                                        entry.issue_label.to_ascii_uppercase(),
+                                    failed_issues.push(entry.failed(
                                         format!("Could not verify pending agent: {}", err.message),
                                     ));
                                     continue;
@@ -1662,8 +1790,7 @@ impl AppCore {
                                 }
                                 Err(why) => {
                                     has_remaining_pending = true;
-                                    failed_issues.push((
-                                        entry.issue_label.to_ascii_uppercase(),
+                                    failed_issues.push(entry.failed(
                                         format!("Could not resume pending agent: {why}"),
                                     ));
                                     continue;
@@ -1770,8 +1897,7 @@ impl AppCore {
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
-                                    failed_issues.push((
-                                        entry.issue_label.to_ascii_uppercase(),
+                                    failed_issues.push(entry.failed(
                                         format!("Could not resume pending agent: {}", err.message),
                                     ));
                                 }
@@ -1809,8 +1935,10 @@ impl AppCore {
                             recovered,
                             started_on_hosts,
                             has_remaining_pending,
+                            settled,
                             worktrees: None,
                             failed_issues,
+                            available: None,
                             error: None,
                             waiting: cap_wait,
                         };
@@ -1835,8 +1963,10 @@ impl AppCore {
                                 recovered,
                                 started_on_hosts,
                                 has_remaining_pending,
+                                settled,
                                 worktrees: None,
                                 failed_issues,
+                                available: None,
                                 error: Some(format!(
                                     "Not connected to {tracker}. Connect in Settings → {tracker}."
                                 )),
@@ -1854,8 +1984,10 @@ impl AppCore {
                                 recovered,
                                 started_on_hosts,
                                 has_remaining_pending,
+                                settled,
                                 worktrees: None,
                                 failed_issues,
+                                available: None,
                                 error: Some(one_line_error(&err)),
                                 waiting: None,
                             };
@@ -1909,6 +2041,12 @@ impl AppCore {
                     let mut known_ids = active_links;
                     known_ids.extend(taken_ids(&load_live_disk_links(), &[]));
 
+                    let available = candidates
+                        .iter()
+                        .map(|candidate| candidate.identifier.to_ascii_uppercase())
+                        .filter(|id| skipped_ids.contains(id))
+                        .collect();
+
                     let mut picked = Vec::new();
                     let mut bad_teams: HashSet<String> = HashSet::new();
                     let mut fatal_error = None;
@@ -1932,7 +2070,7 @@ impl AppCore {
                             continue;
                         }
                         let id_upper = candidate.identifier.to_ascii_uppercase();
-                        if known_ids.contains(&id_upper) || cooldown_ids.contains(&id_upper) {
+                        if known_ids.contains(&id_upper) || skipped_ids.contains(&id_upper) {
                             continue;
                         }
 
@@ -2045,27 +2183,36 @@ impl AppCore {
                         let target_status =
                             move_to_in_progress.then_some(in_progress_status.as_str());
                         let claim_id = uuid::Uuid::new_v4().to_string();
-                        let (issue, previous_state_id, claim_attachment_id, comments_warning) =
-                            match client.claim_issue_for_worktree_unless(
-                                &candidate.identifier,
-                                &available_status,
-                                target_status,
-                                &instance_id,
-                                &claim_id,
-                                claim_verify_delay,
-                                stopped,
-                            ) {
-                                Ok(ClaimOutcome::Claimed {
-                                    issue,
-                                    previous_state_id,
-                                    claim_attachment_id,
-                                    comments_warning,
-                                }) => (
-                                    *issue,
-                                    previous_state_id,
-                                    claim_attachment_id,
-                                    comments_warning,
-                                ),
+                        let (
+                            issue,
+                            restorable,
+                            previous_state_id,
+                            claim_attachment_id,
+                            comments_warning,
+                        ) = match client.claim_issue_for_worktree_unless(
+                            &candidate.identifier,
+                            &available_status,
+                            target_status,
+                            &instance_id,
+                            &claim_id,
+                            claim_verify_delay,
+                            stopped,
+                        ) {
+                            Ok(ClaimOutcome::Claimed {
+                                issue,
+                                moved,
+                                previous_state_id,
+                                claim_attachment_id,
+                                comments_warning,
+                            }) => (
+                                *issue,
+                                // Whether its status is as it was once it
+                                // is given back.
+                                !moved || previous_state_id.is_some(),
+                                previous_state_id,
+                                claim_attachment_id,
+                                comments_warning,
+                            ),
                             Ok(
                                 ClaimOutcome::NoLongerAvailable { .. }
                                 | ClaimOutcome::ClaimedByAnother { .. }
@@ -2077,8 +2224,10 @@ impl AppCore {
                             Err(err @ LinearError::MissingWorkflowState { .. }) => {
                                 // Only this team lacks the configured status; record
                                 // it and continue checking tickets from other teams.
+                                // Nothing was changed: the ticket is still available.
                                 bad_teams.insert(team_upper);
-                                failed_issues.push((id_upper, err.to_string()));
+                                let why = err.to_string();
+                                failed_issues.push(FailedTicket::new(id_upper, why, true));
                                 continue;
                             }
                             Err(err) => {
@@ -2086,7 +2235,7 @@ impl AppCore {
                                 // In Progress failed; otherwise the ticket would
                                 // stay Available and be picked up again. The
                                 // next claim would most likely fail too, so the
-                                // check ends, and this ticket gets no cooldown.
+                                // check ends, and this ticket is not skipped.
                                 fatal_error = Some(format!(
                                     "{}: {}",
                                     one_line(&id_upper),
@@ -2108,16 +2257,10 @@ impl AppCore {
                                 claim_attachment_id.as_deref(),
                             );
                             if !rb_errs.is_empty() {
-                                failed_issues.push((
-                                    id_upper,
-                                    append_rollback_errors(
-                                        tracker,
-                                        format!(
-                                            "It was labelled for {} meanwhile",
-                                            HostOs::names(&systems)
-                                        ),
-                                        rb_errs,
-                                    ),
+                                let systems = HostOs::names(&systems);
+                                let why = format!("It was labelled for {systems} meanwhile");
+                                failed_issues.push(FailedTicket::given_back(
+                                    id_upper, tracker, why, restorable, rb_errs,
                                 ));
                             }
                             continue;
@@ -2235,8 +2378,11 @@ impl AppCore {
                         let mut created = match attempt {
                             CreateAttempt::Created(created) => created,
                             CreateAttempt::AlreadyLinked => {
-                                failed_issues
-                                    .extend(left_there.map(|left| (id_upper.clone(), left)));
+                                failed_issues.extend(
+                                    left_there.map(|left| {
+                                        FailedTicket::new(id_upper.clone(), left, false)
+                                    }),
+                                );
                                 known_ids.insert(id_upper);
                                 continue;
                             }
@@ -2252,9 +2398,14 @@ impl AppCore {
                                     "This repository began work on another {} before worktree creation",
                                     one_line(&id_upper)
                                 );
-                                let error =
-                                    errors_in_giving_way(tracker, what, left_there, rb_errs);
-                                failed_issues.extend(error.map(|error| (id_upper.clone(), error)));
+                                failed_issues.extend(failed_in_giving_way(
+                                    id_upper.clone(),
+                                    tracker,
+                                    what,
+                                    left_there,
+                                    restorable,
+                                    rb_errs,
+                                ));
                                 known_ids.insert(id_upper);
                                 continue;
                             }
@@ -2266,13 +2417,14 @@ impl AppCore {
                                     claim_attachment_id.as_deref(),
                                 );
                                 let what = "Repository reached its concurrent ticket limit before worktree creation";
-                                let error = errors_in_giving_way(
+                                failed_issues.extend(failed_in_giving_way(
+                                    id_upper,
                                     tracker,
                                     what.to_owned(),
                                     left_there,
+                                    restorable,
                                     rb_errs,
-                                );
-                                failed_issues.extend(error.map(|error| (id_upper, error)));
+                                ));
                                 break;
                             }
                             CreateAttempt::Failed(err_msg) => {
@@ -2282,9 +2434,8 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
-                                failed_issues.push((
-                                    id_upper,
-                                    append_rollback_errors(tracker, err_msg, rb_errs),
+                                failed_issues.push(FailedTicket::given_back(
+                                    id_upper, tracker, err_msg, restorable, rb_errs,
                                 ));
                                 continue;
                             }
@@ -2350,8 +2501,9 @@ impl AppCore {
                                 claim_attachment_id.as_deref(),
                             );
                             let why = format!("Could not start agent: {why}");
-                            failed_issues
-                                .push((id_upper, append_rollback_errors(tracker, why, rb_errs)));
+                            failed_issues.push(FailedTicket::given_back(
+                                id_upper, tracker, why, restorable, rb_errs,
+                            ));
                             continue;
                         }
                         // One here was prepared as it was made. One that is not
@@ -2431,13 +2583,10 @@ impl AppCore {
                                             previous_state_id.as_deref(),
                                             claim_attachment_id.as_deref(),
                                         );
-                                        failed_issues.push((
-                                            id_upper,
-                                            append_rollback_errors(
-                                                tracker,
-                                                format!("Could not start agent: {}", err.message),
-                                                rb_errs,
-                                            ),
+                                        let why =
+                                            format!("Could not start agent: {}", err.message);
+                                        failed_issues.push(FailedTicket::given_back(
+                                            id_upper, tracker, why, restorable, rb_errs,
                                         ));
                                         continue;
                                     }
@@ -2505,8 +2654,10 @@ impl AppCore {
                         recovered,
                         started_on_hosts,
                         has_remaining_pending,
+                        settled,
                         worktrees,
                         failed_issues,
+                        available: Some(available),
                         error: fatal_error,
                         waiting: cap_wait.or_else(|| system_wait.message()),
                     }
@@ -2547,10 +2698,12 @@ impl AppCore {
                 let mut last_picked = None;
                 let tracker = outcome.tracker;
                 let repo_name = one_line(&outcome.repo_name);
+                let mut settled = outcome.settled;
                 for (path, kept) in outcome.started_on_hosts {
                     this.keep_on_host(&path, &kept, cx);
                 }
                 for rec in outcome.recovered {
+                    settled.push(rec.worktree_path.clone());
                     if let Some(kept) = &rec.on_host {
                         this.keep_on_host(&rec.worktree_path, kept, cx);
                     }
@@ -2590,18 +2743,6 @@ impl AppCore {
                     last_picked = Some(label);
                 }
 
-                let now = Instant::now();
-                let mut errors: Vec<String> = outcome.error.into_iter().collect();
-                let mut failed = Vec::new();
-                for (id, err) in outcome.failed_issues {
-                    let shown = one_line(&id);
-                    errors.push(format!("{shown}: {err}"));
-                    failed.push(shown);
-                    this.linear_auto
-                        .cooldowns
-                        .insert((outcome.repo_path.clone(), id), (now, err));
-                }
-
                 let active_count = this.active_ticket_identifiers(&outcome.repo_id).len();
                 let max_concurrent = this
                     .repo_settings
@@ -2609,14 +2750,23 @@ impl AppCore {
                     .and_then(|s| s.tracker_config(s.tracker()))
                     .map(LinearRepoConfig::effective_max_concurrent)
                     .unwrap_or(LinearRepoConfig::DEFAULT_MAX_CONCURRENT);
+                let status = this.linear_auto.status.entry(outcome.repo_path.clone()).or_default();
+                status.stop_skipping(|skipped| {
+                    let worktree = skipped.ticket.worktree.as_ref();
+                    worktree.is_some_and(|path| settled.contains(path))
+                });
+                if let Some(available) = &outcome.available {
+                    status.note_available(available);
+                }
                 // Every ticket is named: a launch that is given up is not heard
                 // of again.
-                let failure = (!errors.is_empty()).then(|| {
-                    let errors = errors_notice(&errors, &failed);
+                let failed: Vec<String> =
+                    outcome.failed_issues.iter().map(|ticket| one_line(&ticket.id)).collect();
+                let any_new = status.note_errors(outcome.error, outcome.failed_issues);
+                let failure = (!status.last_errors.is_empty()).then(|| {
+                    let errors = errors_notice(&status.last_errors, &failed);
                     format!("{tracker} auto-pickup for {repo_name}: {errors}")
                 });
-                let status = this.linear_auto.status.entry(outcome.repo_path.clone()).or_default();
-                let any_new = status.note_errors(errors);
                 status.last_checked_ms = Some(now_ms());
                 status.active_count = active_count;
                 status.max_concurrent = max_concurrent;
@@ -3222,17 +3372,260 @@ mod tests {
     #[test]
     fn errors_are_news_unless_the_check_before_had_them_all() {
         let mut status = super::RepoPickupStatus::default();
-        let mut note = |errors: &[&str]| {
-            status.note_errors(errors.iter().map(|error| (*error).to_owned()).collect())
+        let mut note = |errors: &[(&str, &str)]| {
+            let failed = errors.iter().map(|(id, why)| failed(id, why, None)).collect();
+            status.note_errors(None, failed)
         };
         assert!(!note(&[]));
-        assert!(note(&["TEM-1: no"]));
-        assert!(note(&["TEM-1: no", "TEM-2: no"]));
+        assert!(note(&[("TEM-1", "no")]));
+        assert!(note(&[("TEM-1", "no"), ("TEM-2", "no")]));
         // Else the notice that has both would give way to one with the first.
-        assert!(!note(&["TEM-1: no"]));
-        assert!(note(&["TEM-1: not now"]));
+        assert!(!note(&[("TEM-1", "no")]));
+        assert!(note(&[("TEM-1", "not now")]));
+        // It is skipped, and then fails as it did before.
         assert!(!note(&[]));
-        assert!(note(&["TEM-1: not now"]));
+        assert!(note(&[("TEM-1", "not now")]));
+        assert!(status.note_errors(Some("No answer".into()), Vec::new()));
+        assert!(!status.note_errors(Some("No answer".into()), Vec::new()));
+    }
+
+    fn failed(id: &str, why: &str, worktree: Option<&str>) -> super::FailedTicket {
+        let worktree = worktree.map(str::to_owned);
+        super::FailedTicket { id: id.into(), why: why.into(), worktree, available: false }
+    }
+
+    #[test]
+    fn an_error_is_shown_for_as_long_as_its_ticket_is_skipped() {
+        let mut status = super::RepoPickupStatus::default();
+        let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        let shown = |status: &super::RepoPickupStatus| status.error_text().unwrap_or_default();
+        assert!(!status.has_errors() && status.error_text().is_none());
+        let first = vec![failed("TEM-1", "no\nroom", None), failed("TEM-2", "no", None)];
+        status.note_errors(Some("No answer".into()), first);
+        assert_eq!(shown(&status), "No answer\nTEM-1: no\n    room\nTEM-2: no");
+
+        // The next check has an answer, and another ticket fails. One that
+        // fails again keeps its place.
+        status.note_errors(None, vec![failed("TEM-3", "no", None), failed("TEM-1", "why", None)]);
+        assert_eq!(shown(&status), "TEM-1: why\nTEM-2: no\nTEM-3: no");
+        assert!(status.has_errors());
+
+        // One the tracker did not take back is not among those available, which
+        // does not say that anyone else took it.
+        status.note_available(&ids(&["TEM-1", "TEM-3"]));
+        status.note_available(&ids(&["TEM-3"]));
+        assert_eq!(shown(&status), "TEM-2: no\nTEM-3: no");
+        // Now it is, and TEM-3 no longer.
+        status.note_available(&ids(&["TEM-2"]));
+        assert_eq!(shown(&status), "TEM-2: no");
+
+        let since = status.skipped[0].since;
+        let almost = since + super::FAILURE_COOLDOWN - std::time::Duration::from_millis(1);
+        assert!(!status.stop_skipping(|ticket| ticket.is_due(almost)));
+        assert!(status.stop_skipping(|ticket| ticket.is_due(since + super::FAILURE_COOLDOWN)));
+        assert!(!status.has_errors());
+    }
+
+    #[test]
+    fn a_ticket_that_was_given_back_can_be_taken_before_a_check_has_seen_it() {
+        let tracker = IssueTracker::Linear;
+        let denied = |is: bool| is.then(|| "denied".to_owned()).into_iter().collect::<Vec<_>>();
+        let given_back = |id: &str, restorable, is_denied| {
+            let errors = denied(is_denied);
+            super::FailedTicket::given_back(id.into(), tracker, "no".into(), restorable, errors)
+        };
+        let gave_way = |id: &str, restorable, is_denied| {
+            let (what, left) = ("no room".into(), Some("a branch is left".into()));
+            let errors = denied(is_denied);
+            super::failed_in_giving_way(id.into(), tracker, what, left, restorable, errors).unwrap()
+        };
+        let mut status = super::RepoPickupStatus::default();
+        let tickets = vec![
+            given_back("TEM-1", true, false),
+            given_back("TEM-2", true, true),
+            given_back("TEM-3", false, false),
+            gave_way("TEM-4", true, false),
+            gave_way("TEM-5", true, true),
+            gave_way("TEM-6", false, false),
+        ];
+        status.note_errors(None, tickets);
+        status.note_available(&Default::default());
+        let kept: Vec<&str> = status.skipped.iter().map(|it| it.ticket.id.as_str()).collect();
+        assert_eq!(kept, ["TEM-2", "TEM-3", "TEM-5", "TEM-6"], "these can still be claimed");
+    }
+
+    #[test]
+    fn a_ticket_is_begun_by_hand_in_a_worktree_it_did_not_fail_with() {
+        let begun = |worktree: Option<&str>, linked: &[(&str, &str)]| {
+            let linked: Vec<_> =
+                linked.iter().map(|(path, id)| ((*path).to_owned(), (*id).to_owned())).collect();
+            let ticket = failed("TEM-1", "no", worktree);
+            let since = std::time::Instant::now();
+            super::SkippedTicket { ticket, since, seen_available: false }.is_begun_in(&linked)
+        };
+        assert!(!begun(None, &[]) && !begun(None, &[("/w/2", "TEM-2")]));
+        assert!(begun(None, &[("/w/2", "TEM-2"), ("/w/1", "TEM-1")]));
+        assert!(!begun(Some("/w/1"), &[("/w/1", "TEM-1")]), "its agent is still to start");
+        assert!(begun(Some("/w/1"), &[("/w/1", "TEM-1"), ("/w/again", "TEM-1")]));
+    }
+
+    /// Have the repository checked as it is every minute, and wait for the end.
+    /// Returns what is shown of what went wrong, there and in the sidebar.
+    fn check_again(
+        view: &gpui_kit::Entity<AppView>,
+        repo: &SourceRepo,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<String> {
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+        wait_for_poll(view, repo, cx);
+        shown_errors(view, repo, cx)
+    }
+
+    fn shown_errors(
+        view: &gpui_kit::Entity<AppView>,
+        repo: &SourceRepo,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<String> {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let error = core.linear_auto.status[&repo.path].error_text();
+            let has_error = error.is_some();
+            assert_eq!(
+                core.linear_auto_toggle_state(&repo.path),
+                LinearAutoToggleState::Enabled { globally_paused: false, has_error }
+            );
+            error
+        })
+    }
+
+    /// A ticket that fails, as its team has no status to move it to.
+    fn add_failing_issue(fake: &FakeLinear, team: &str) {
+        let mut states = tempest_linear::fake::default_team_states(team);
+        states.retain(|state| state["name"] != "In Progress");
+        fake.set_team_states(team, states);
+        add_issue(fake, &format!("{team}-1"), "Fix it", &[]);
+    }
+
+    #[gpui_kit::test]
+    fn why_a_ticket_failed_is_shown_until_it_is_tried_again_or_begun_by_hand(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                let told = core.notice.as_deref().map(str::to_owned);
+                core.notice.clear();
+                told
+            })
+        };
+        add_failing_issue(&fake, "API");
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let why = error.expect("it failed");
+        assert!(why.starts_with("API-1: Linear team API has no "), "{why}");
+        let told = Some(format!("Linear auto-pickup for {}: {why}", repo.name));
+        assert_eq!(notice(cx), told);
+
+        // The checks that skip it still show why, and say nothing more of it.
+        for _ in 0..2 {
+            assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+            assert_eq!(notice(cx), None);
+        }
+
+        // Its time is up, which takes no check to be seen.
+        core.update(cx, |core, cx| {
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].since -= super::FAILURE_COOLDOWN;
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "it was checked just now");
+        });
+        assert_eq!(shown_errors(&view, &repo, cx), None);
+        // It fails as before, and that is news again.
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+
+        // Someone makes a worktree for it, which takes the only place.
+        core.update(cx, |core, _| {
+            let manager = core.manager.clone().unwrap();
+            let mut manager = manager.lock();
+            let issue = ticket("API-1", "me/api-1");
+            let made = manager.create_worktree_from_issue(&repo.id, None, None, &issue).unwrap();
+            core.issue_links.insert(made.worktree.path, issue.to_linked());
+            core.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
+        });
+        assert_eq!(check_again(&view, &repo, cx), None);
+        assert_eq!(notice(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn why_a_ticket_failed_is_not_shown_once_it_is_taken_elsewhere(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        add_failing_issue(&fake, "API");
+        add_failing_issue(&fake, "WEB");
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let both = error.expect("both failed");
+        let (_, web) = both.split_once('\n').expect("a line for each");
+        assert!(both.starts_with("API-1: ") && web.starts_with("WEB-1: "), "{both}");
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&both));
+        fake.set_issue_state("API-1", "Done");
+        assert_eq!(check_again(&view, &repo, cx).as_deref(), Some(web));
+
+        // Nor if that is before any check has looked for it again.
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        assert_eq!(error.as_deref(), Some(web));
+        fake.set_issue_state("WEB-1", "Done");
+        assert_eq!(check_again(&view, &repo, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn why_an_agent_could_not_be_started_is_not_shown_once_its_worktree_waits_no_longer(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let (_fake, repo) = connect(&view, cx);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        let gone = format!("{}-gone", scratch.worktree);
+        let given_up = format!("{}-given-up", scratch.worktree);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let pending = |id: &str, path: &str| {
+                    json!({
+                        "repoId": repo.id, "repoPath": repo.path, "worktreePath": path,
+                        "issueLabel": id, "issueTitle": "Task", "agentKind": "claude",
+                        "prompt": "Go on with it",
+                    })
+                };
+                let left = json!({
+                    &scratch.worktree: pending("TEM-1", &scratch.worktree),
+                    &gone: pending("TEM-2", &gone),
+                });
+                std::fs::write(super::pending_launches_path(&core.paths), left.to_string())
+                    .unwrap();
+                core.linear_auto.has_pending_launches.insert(repo.path.clone());
+                let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+                let why = "Could not resume pending agent: no";
+                let failed = [
+                    failed("TEM-1", why, Some(&scratch.worktree)),
+                    failed("TEM-2", why, Some(&gone)),
+                    failed("TEM-3", "Its agent was not started: no.", Some(&given_up)),
+                ];
+                status.note_errors(None, failed.into());
+            });
+        });
+        // The first is started and the second is gone. Nobody hears of the
+        // third again.
+        assert_eq!(
+            check_again(&view, &repo, cx).as_deref(),
+            Some("TEM-3: Its agent was not started: no.")
+        );
+        let told = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(told.starts_with("Resumed agent for Linear issue TEM-1 "), "{told}");
     }
 
     #[test]
@@ -3286,9 +3679,9 @@ mod tests {
 
         // The refused ticket does not have to wait before it is tried again.
         view.read_with(cx, |app, cx| {
-            let cooldowns = &app.core.read(cx).linear_auto.cooldowns;
-            let waiting: Vec<&str> = cooldowns.keys().map(|(_, id)| id.as_str()).collect();
-            assert_eq!(waiting, ["API-1"]);
+            let skipped = &app.core.read(cx).linear_auto.status[&repo.path].skipped;
+            let skipped: Vec<&str> = skipped.iter().map(|it| it.ticket.id.as_str()).collect();
+            assert_eq!(skipped, ["API-1"]);
         });
     }
 
@@ -3360,7 +3753,7 @@ mod tests {
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
                     && core.linear_auto.status.get(&repo.path).is_some_and(|s| {
                         s.waiting.as_deref().is_some_and(|w| w.contains("2 of 2"))
-                            && s.last_errors.is_empty()
+                            && !s.has_errors()
                     })
             })
         });
@@ -3759,8 +4152,7 @@ mod tests {
 
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
 
-        // Seed a stale issue-links.json entry for TEM-40 pointing to a nonexistent path (F9),
-        // and a cooldown on another repository that must survive clearing this repo (F1).
+        // Seed a stale issue-links.json entry for TEM-40 pointing to a nonexistent path (F9).
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
                 tempest_core::issue::IssueLinkStore::update(&core.paths, |store| {
@@ -3777,10 +4169,6 @@ mod tests {
                     );
                 })
                 .unwrap();
-                core.linear_auto.cooldowns.insert(
-                    ("/other/repo".to_owned(), "OTHER-1".to_owned()),
-                    (std::time::Instant::now(), "prior error".to_owned()),
-                );
                 // Test F5: poll_linear_auto must not discard due_now while repo is in flight.
                 core.linear_auto.in_flight_repos.insert(repo.path.clone());
                 core.linear_auto.due_now.insert(repo.path.clone());
@@ -3807,11 +4195,13 @@ mod tests {
                 core.linear_auto.in_flight_repos.remove(&repo.path);
                 core.linear_auto.due_now.remove(&repo.path);
 
+                // Tickets skipped in another repository must survive clearing this repo (F1).
+                let other = core.linear_auto.status.entry("/other/repo".to_owned()).or_default();
+                other.note_errors(None, vec![failed("OTHER-1", "prior error", None)]);
                 core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
-                assert!(
-                    core.linear_auto
-                        .cooldowns
-                        .contains_key(&("/other/repo".to_owned(), "OTHER-1".to_owned())),
+                assert_eq!(
+                    core.linear_auto.status["/other/repo"].error_text().as_deref(),
+                    Some("OTHER-1: prior error"),
                     "clearing cooldowns for one repo must not clear other repos"
                 );
             });
@@ -4028,23 +4418,14 @@ mod tests {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
                 core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
-                core.linear_auto.cooldowns.insert(
-                    (repo1.path.clone(), "EMPTY-1".to_owned()),
-                    (std::time::Instant::now(), "prior failure".to_owned()),
-                );
-                core.linear_auto.status.entry(repo1.path.clone()).or_default().last_errors =
-                    vec!["prior failure".to_owned()];
+                let status = core.linear_auto.status.entry(repo1.path.clone()).or_default();
+                let skipped = vec![failed("EMPTY-1", "prior failure", None)];
+                status.note_errors(Some("No answer".to_owned()), skipped);
                 core.trigger_linear_pickup_for_repo(&repo1.path, true, cx);
-                assert!(
-                    core.linear_auto
-                        .cooldowns
-                        .contains_key(&(repo1.path.clone(), "EMPTY-1".to_owned())),
-                    "paused trigger must not wipe cooldowns"
-                );
                 assert_eq!(
-                    core.linear_auto.status[&repo1.path].last_errors,
-                    ["prior failure"],
-                    "paused trigger must not wipe errors"
+                    core.linear_auto.status[&repo1.path].error_text().as_deref(),
+                    Some("No answer\nEMPTY-1: prior failure"),
+                    "paused trigger must not wipe cooldowns or errors"
                 );
             });
         });
@@ -5405,8 +5786,8 @@ mod tests {
             let core = app.core.read(cx);
             let told = format!("Linear auto-pickup for {}: {error}", repo.name);
             assert_eq!(core.notice.as_deref(), Some(told.as_str()));
-            let failed = (repo.path.clone(), "OPS-1\nAGAIN".to_owned());
-            assert!(core.linear_auto.cooldowns.contains_key(&failed));
+            let skipped = &core.linear_auto.status[&repo.path].skipped;
+            assert_eq!(skipped[0].ticket.id, "OPS-1\nAGAIN");
         });
 
         // What the tracker says is part of the notice too.
@@ -7137,9 +7518,8 @@ mod tests {
                           Linear: Denied; ticket may still be In Progress in Linear)";
         assert!(error.ends_with(given_back), "{error}");
         view.read_with(cx, |app, cx| {
-            let auto = &app.core.read(cx).linear_auto;
-            let (_, why) = &auto.cooldowns[&(repo.path.clone(), "TEM-6".to_owned())];
-            assert_eq!(auto.status[&repo.path].last_errors, [format!("TEM-6: {why}")]);
+            let skipped = &app.core.read(cx).linear_auto.status[&repo.path].skipped;
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
         });
         fake.set_update_error(None);
         std::fs::remove_file(lock).unwrap();

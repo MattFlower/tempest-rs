@@ -81,12 +81,20 @@ pub(super) struct BoundHcRunner {
 }
 
 impl BoundHcRunner {
-    /// Bind to the machine `machine` is a name for in `machines`.
+    /// Bind to the machine `runner`'s name leads to in `machines`. `Err` when
+    /// that does not say which one it is.
     pub fn new(runner: HcRunner, machines: &[tempest_hc::Machine]) -> Result<Self, String> {
         let known = machines
             .iter()
             .find(|known| known.name == runner.machine)
             .ok_or_else(|| format!("{} is no longer one of the hosts.", runner.machine))?;
+        // Two that did not say are not known to be the same.
+        if known.id.is_empty() {
+            return Err(format!(
+                "herdr-core did not say which machine {} is, so nothing was sent to it.",
+                runner.machine
+            ));
+        }
         Ok(Self { target: known.target.clone(), id: known.id.clone(), runner })
     }
 
@@ -907,10 +915,10 @@ impl AppView {
                 .spawn(async move {
                     let runner = HcRunner { host, machine: asked };
                     let listed: Vec<(String, HostListing)> = repos
-                        .into_iter()
+                        .iter()
                         .filter_map(|repo| {
-                            let listed = host_worktrees::list_worktrees(&runner, &repo).ok()?;
-                            Some((repo, listed))
+                            let listed = host_worktrees::list_worktrees(&runner, repo).ok()?;
+                            Some((repo.clone(), listed))
                         })
                         .collect();
                     // A plain folder that is the top of a working copy.
@@ -919,13 +927,20 @@ impl AppView {
                         let Ok(Some(probe)) = host_worktrees::probe_repo(&runner, &dir) else {
                             continue;
                         };
-                        if probe.toplevel != dir
-                            || found.iter().any(|(main, _, _): &(String, _, _)| *main == probe.main)
-                        {
+                        if probe.toplevel != dir {
                             continue;
                         }
-                        if let Ok(listed) = host_worktrees::list_worktrees(&runner, &probe.main) {
-                            found.push((probe.main, probe.origin, listed));
+                        // Not a second repository when its clone is kept by
+                        // another path; not to be told apart, asked again later.
+                        let main = host_worktrees::kept_main(&runner, &repos, &probe.main);
+                        let Ok(main) = main else {
+                            continue;
+                        };
+                        if found.iter().any(|(known, _, _): &(String, _, _)| *known == main) {
+                            continue;
+                        }
+                        if let Ok(listed) = host_worktrees::list_worktrees(&runner, &main) {
+                            found.push((main, probe.origin, listed));
                         }
                     }
                     let origins = match (&manager, found.is_empty()) {
@@ -1396,6 +1411,111 @@ mod tests {
         // No machine of that name.
         let nowhere = HcRunner { machine: "nowhere".into(), ..runner() };
         assert!(BoundHcRunner::new(nowhere, &machines).is_err());
+
+        // One that did not say which it is could be any other that does not.
+        let unnamed: Vec<_> = machines
+            .into_iter()
+            .map(|machine| tempest_hc::Machine { id: String::new(), ..machine })
+            .collect();
+        let error = BoundHcRunner::new(runner(), &unnamed).err().unwrap();
+        assert!(error.contains("did not say which machine"), "{error}");
+    }
+
+    /// A clone kept by a path that goes through a link stays one repository
+    /// when its main checkout, or a worktree of it, is added by git's path.
+    #[gpui_kit::test]
+    fn a_moved_clone_added_by_git_s_path_is_not_a_second_repository(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("tm") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let (scratch, view, cx) = app_on_repo(cx);
+        let at = |path: &str| home.join(path).display().to_string();
+        let (kept, moved, task) = (at("srv/app"), at("data/app"), at("data/task"));
+        git(&scratch.repo, &["clone", "-q", ".", &moved]);
+        git(std::path::Path::new(&moved), &["worktree", "add", "-q", "-b", "task", &task]);
+        std::fs::create_dir(home.join("srv")).unwrap();
+        std::os::unix::fs::symlink(&moved, &kept).unwrap();
+
+        let machines = host.client.machines().unwrap();
+        let on_host = |path: &str| hosts::host_path("box", path).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.host_folders.add_repo(HostRepo {
+                    machine: "box".into(),
+                    path: kept.clone(),
+                    name: "app".into(),
+                    local_repo: None,
+                    origin: None,
+                    managed: false,
+                });
+                core.host_folders.add("box", &task).unwrap();
+            });
+        });
+        let kept_now = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let folders = &app.core.read(cx).host_folders;
+                let repos: Vec<String> = folders.repos.iter().map(|r| r.path.clone()).collect();
+                let mut listed: Vec<_> =
+                    folders.of("box").map(|f| (f.path.clone(), f.repo.clone())).collect();
+                listed.sort();
+                (repos, listed)
+            })
+        };
+        let of_kept = |path: &String| (path.clone(), Some(kept.clone()));
+        let expected = (vec![kept.clone()], vec![of_kept(&task), of_kept(&kept)]);
+
+        // The worktree is asked about, as when it is added: it is one of the
+        // repository that is there.
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", true, window, cx));
+        eventually(cx, "the worktree is the repository's", |cx| kept_now(cx).1.len() == 2);
+        assert_eq!(kept_now(cx), expected);
+
+        // Adding the main checkout by git's path goes to the one that is there.
+        view.update_in(cx, |app, window, cx| {
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
+        });
+        eventually(cx, "the folder is gone to", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(on_host(&kept).as_str()))
+        });
+        assert_eq!(kept_now(cx), expected);
+
+        // One that is in the sidebar already is no repository either.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.moved_mains.clear();
+                core.host_folders.add("box", &moved).unwrap();
+            });
+            app.sync_host_repos("box", true, window, cx);
+        });
+        eventually(cx, "the host has answered", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).host_folders.moved_mains.is_empty())
+        });
+        assert_eq!(kept_now(cx).0, expected.0);
+
+        // Where the link leads now counts, not where it led when last asked.
+        let other = at("data/other");
+        git(&scratch.repo, &["clone", "-q", ".", &other]);
+        std::fs::remove_file(&kept).unwrap();
+        std::os::unix::fs::symlink(&other, &kept).unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host_folders.remove(&on_host(&moved)));
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
+        });
+        eventually(cx, "the folder itself is gone to", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(on_host(&moved).as_str()))
+        });
     }
 
     #[test]

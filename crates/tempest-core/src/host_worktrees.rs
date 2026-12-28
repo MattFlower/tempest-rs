@@ -12,7 +12,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -85,34 +84,58 @@ impl RunOutput {
 /// To be given what was said as it was: once [`without_sign_ins`] has been
 /// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
-    // To the first space or quote: git puts an address it names in quotes.
-    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*)://([^\s'"<>`]*)"#).expect("a valid pattern")
-    });
     let said: String = said.split_inclusive('\n').map(without_secrets_at_sign).collect();
     let said = without_sign_ins(&said);
-    let shown = ADDRESS.replace_all(&said, |found: &regex::Captures<'_>| {
-        let scheme = &found[1];
-        let rest = &found[2];
-        let is_path = !is_over_ssh(scheme) && !scheme.eq_ignore_ascii_case("file");
-        if !is_path {
-            return found[0].to_owned();
+    let mut shown = String::with_capacity(said.len());
+    let mut left = said.as_str();
+    while let Some(at) = left.find("://") {
+        let (before, after) = left.split_at(at + "://".len());
+        shown.push_str(before);
+        left = after;
+        if has_only_a_path(scheme_at_end(&before[..at])) {
+            continue;
         }
-        let (rest, asked) = match rest.find(['?', '#']) {
-            Some(at) if rest[at..].starts_with('#') => (&rest[..at], "#…"),
-            Some(at) => (&rest[..at], "?…"),
-            None => (rest, ""),
+        let (address, rest) = after.split_at(address_end(after));
+        left = rest;
+        let (address, asked) = match address.find(['?', '#']) {
+            Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
+            Some(at) => (&address[..at], "?…"),
+            None => (address, ""),
         };
-        let mut parts = rest.split('/');
-        let authority = parts.next().unwrap_or_default();
-        let parts = parts.map(|part| match looks_like_token(part) {
-            true => "…",
-            false => part,
-        });
-        let path: String = parts.map(|part| format!("/{part}")).collect();
-        format!("{scheme}://{authority}{path}{asked}")
-    });
-    shown.into_owned()
+        let mut parts = address.split('/');
+        shown.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            shown.push('/');
+            shown.push_str(if looks_like_token(part) { "…" } else { part });
+        }
+        shown.push_str(asked);
+    }
+    shown + left
+}
+
+/// The scheme of an address, given the text up to its `://`.
+fn scheme_at_end(before: &str) -> &str {
+    let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+    before.rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default()
+}
+
+/// Whether all after the sign-in of an address with this scheme is a path,
+/// a `?` in it too.
+fn has_only_a_path(scheme: &str) -> bool {
+    is_over_ssh(scheme) || scheme.eq_ignore_ascii_case("file")
+}
+
+/// Where an address ends that `text` starts in the middle of: at the first
+/// space, or mark that none has in it. Git puts an address it names between
+/// apostrophes, but one can have an apostrophe of its own, as in `/o'brien/`.
+/// So the last one ends it, and only if no letter or digit follows it.
+fn address_end(text: &str) -> usize {
+    let is_end = |c: char| c.is_whitespace() || "\"<>`".contains(c);
+    let end = text.find(is_end).unwrap_or(text.len());
+    match text[..end].rfind('\'') {
+        Some(quote) if !text[quote..end].contains(char::is_alphanumeric) => quote,
+        _ => end,
+    }
 }
 
 /// A line with `…` for what follows its last `@`, where that is in an address
@@ -120,7 +143,6 @@ pub fn without_secrets(said: &str) -> String {
 /// path that looks like a token. [`without_sign_ins`] leaves out all before that
 /// `@`, and what follows would then pass for the name of a machine.
 fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
-    let is_end = |c: char| c.is_whitespace() || "'\"<>`".contains(c);
     let Some((before, after)) = line.rsplit_once('@') else {
         return Cow::Borrowed(line);
     };
@@ -128,22 +150,18 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
     let Some((scheme, address)) = word.split_once("://") else {
         return Cow::Borrowed(line);
     };
-    let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
-    let scheme = scheme.rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default();
-    if is_over_ssh(scheme) || scheme.eq_ignore_ascii_case("file") {
+    if has_only_a_path(scheme_at_end(scheme)) {
         return Cow::Borrowed(line);
     }
-    let end = if address.contains(['?', '#']) {
-        after.find(is_end)
-    } else {
-        let end = after.find(|c| is_end(c) || "/?#".contains(c));
-        let rest = &after[..end.unwrap_or(after.len())];
+    let mut end = address_end(after);
+    if !address.contains(['?', '#']) {
+        end = after[..end].find(['/', '?', '#']).unwrap_or(end);
         match address.rsplit_once('/') {
-            Some((_, part)) if looks_like_token(&format!("{part}@{rest}")) => end,
+            Some((_, part)) if looks_like_token(&format!("{part}@{}", &after[..end])) => {}
             _ => return Cow::Borrowed(line),
         }
-    };
-    Cow::Owned(format!("{before}@…{}", &after[end.unwrap_or(after.len())..]))
+    }
+    Cow::Owned(format!("{before}@…{}", &after[end..]))
 }
 
 /// Runs a program on a machine, with no shell between: arguments arrive
@@ -281,8 +299,9 @@ pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) ->
 }
 
 /// What git said when talking to `remote` failed, to be shown: without what
-/// looks like a token in the address it went to, however git wrote it.
-/// [`RunOutput::reason`] hides one only where it finds an address.
+/// may be secret in the address it went to, however git or the server wrote it.
+/// [`RunOutput::reason`] hides that only where it finds an address. When the
+/// address cannot be had, without every word that looks like a token.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
@@ -290,15 +309,57 @@ pub(crate) fn failed_with(
     out: &RunOutput,
 ) -> String {
     let reason = out.reason();
-    // One that was stopped is not asked about: the machine may be gone.
-    if out.code.is_none() || reason.is_empty() {
+    if reason.is_empty() {
         return reason;
     }
-    match address_there(runner, cwd, remote) {
+    // One that was stopped is not asked about: the machine may be gone.
+    match out.code.and_then(|_| address_there(runner, cwd, remote)) {
         // Its last part too: the repository's name is not told from a token.
-        Some(url) => without_these_tokens(path_token_parts(&url, true), &reason),
-        None => reason,
+        Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), &reason),
+        None => without_token_like_words(&reason),
     }
+}
+
+/// `said` with `…` for each word that looks like a token. A commit's name and
+/// many a path look like one too. An address has been seen to
+/// ([`without_secrets`]), but not what stands before it in one word with it.
+fn without_token_like_words(said: &str) -> String {
+    let is_between = |c: char| c.is_whitespace() || "'\"<>`()[]{},;".contains(c);
+    let shown = |word: &str| {
+        let (word, end) = word.split_at(word.trim_end_matches(is_between).len());
+        let (word, address) = word.split_at(word.find("://").unwrap_or(word.len()));
+        match looks_like_token(word) {
+            true => format!("…{address}{end}"),
+            false => format!("{word}{address}{end}"),
+        }
+    };
+    said.split_inclusive(is_between).map(shown).collect()
+}
+
+/// What may be secret in an address besides its path: the password, the user
+/// name if it is not a plain word (a token can stand in its place), and what is
+/// given in the query and the fragment.
+fn secret_values(url: &str) -> Vec<&str> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Vec::new();
+    };
+    // A password can have a `?` in it, and a query an `@`: both are guesses.
+    let authority = rest.split('/').next().unwrap_or_default();
+    let mut values = Vec::new();
+    if let Some((sign_in, _)) = authority.rsplit_once('@') {
+        let (user, password) = sign_in.split_once(':').unwrap_or((sign_in, ""));
+        let is_word = user.len() < 16 && user.chars().all(|c| c.is_ascii_alphabetic());
+        if !is_word && !is_over_ssh(scheme) {
+            values.push(user);
+        }
+        values.push(password);
+    }
+    if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme)) {
+        let given = rest[at..].split(['?', '#', '&', ';']);
+        values.extend(given.map(|given| given.split_once('=').map_or(given, |(_, value)| value)));
+    }
+    values.retain(|value| !value.is_empty());
+    values
 }
 
 /// Whether a remote's address looks like it has a token in its path. A machine
@@ -307,18 +368,18 @@ pub fn may_hold_token(url: &str) -> bool {
     !token_parts(url).is_empty()
 }
 
-/// `said` with `…` for what looks like a token in the path of `url`, whichever
-/// of its characters are written as `%XX` there: for the part between slashes
-/// that it is, and for all of a line that names a piece of it in another way,
-/// such as the value of `token=…` alone. Where that ends cannot be told.
+/// `said` with `…` for what may be secret in `url`, whichever of its characters
+/// are written as `%XX` there. What looks like a token in its path is left out
+/// as the part between slashes that it is, and with all of a line that names a
+/// piece of it in another way, such as the value of `token=…` alone: where that
+/// ends cannot be told. So is a line that has one of its [`secret_values`].
 fn without_tokens_of(url: &str, said: &str) -> String {
-    without_these_tokens(token_parts(url), said)
+    without_these(&token_parts(url), &secret_values(url), said)
 }
 
-/// [`without_tokens_of`] for these parts of an address's path.
-fn without_these_tokens(parts: Vec<&str>, said: &str) -> String {
-    let parts: BTreeSet<&str> = parts.into_iter().collect();
-    if parts.is_empty() {
+/// [`without_tokens_of`] for these parts of an address's path, and these values.
+fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
+    if parts.is_empty() && values.is_empty() {
         return said.to_owned();
     }
     let either_way = |c: char| {
@@ -327,11 +388,33 @@ fn without_these_tokens(parts: Vec<&str>, said: &str) -> String {
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
-    let read: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
-    let runs: BTreeSet<&str> = read.iter().flat_map(|part| mixed_runs(part)).collect();
+    let read = |texts: &[&str]| -> BTreeSet<String> {
+        texts.iter().map(|text| percent_decode(text)).collect()
+    };
+    let (read_parts, read_values) = (read(parts), read(values));
+    // A short value can be in a word that has nothing to do with it.
+    let alone = |value: &str, pattern: String| {
+        let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        let is_short = value.chars().count() < 8;
+        let start = match is_short && is_in_word(value.chars().next()) {
+            true => "(?:^|[^0-9A-Za-z]|%[0-9A-Fa-f]{2})",
+            false => "",
+        };
+        let end = match is_short && is_in_word(value.chars().next_back()) {
+            true => "(?:$|[^0-9A-Za-z])",
+            false => "",
+        };
+        format!("{start}{pattern}{end}")
+    };
+    let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
+    let pieces: Vec<String> = runs
+        .into_iter()
+        .map(way)
+        .chain(read_values.iter().map(|value| alone(value, way(value))))
+        .chain(values.iter().map(|value| alone(value, regex::escape(value))))
+        .collect();
     let as_written = parts.iter().map(|part| regex::escape(part));
-    let whole: Vec<String> = read.iter().map(|part| way(part)).chain(as_written).collect();
-    let pieces: Vec<String> = runs.into_iter().map(way).collect();
+    let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
     let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
     let (Ok(whole), Ok(piece)) = (whole, Regex::new(&pieces.join("|"))) else {
         return "…".to_owned();
@@ -342,11 +425,11 @@ fn without_these_tokens(parts: Vec<&str>, said: &str) -> String {
         false => line.to_owned(),
     };
     // One can have a line break in it, escaped, and so go on in the next line.
-    if read.iter().any(|part| part.contains('\n')) {
+    if read_parts.iter().chain(&read_values).any(|text| text.contains('\n')) {
         return shown(said);
     }
     // One with a `/` of its own, escaped, can go on where another one ends.
-    let said = match read.iter().any(|part| part.contains('/')) {
+    let said = match parts.is_empty() || read_parts.iter().any(|part| part.contains('/')) {
         true => Cow::Borrowed(said),
         false => whole.replace_all(said, "/…/"),
     };
@@ -546,6 +629,42 @@ pub fn probe_main_checkout(runner: &dyn HostRunner, repo: &str) -> Result<RepoPr
 /// in what it reports, and a path that was kept can go through one.
 pub fn leads_to(runner: &dyn HostRunner, path: &str, real: &str) -> Result<bool, String> {
     Ok(path == real || physical(runner, path)? == real)
+}
+
+/// Prints the first of the other paths that leads to the directory `$1`, given
+/// as [`PHYSICAL_SCRIPT`] names it. The dot keeps a line break its name ends in.
+const FIND_KEPT_SCRIPT: &str = "\
+real=$1
+shift
+for kept; do
+  there=$(cd -P -- \"$kept\" 2>/dev/null && pwd -P && echo .)
+  if [ \"$there\" = \"$real
+.\" ]; then printf '%s\\n' \"$kept\"; exit 0; fi
+done
+exit 1";
+
+/// The path among `kept`, those that main checkouts on a machine are kept by,
+/// which leads to the directory git calls `main`: a clone can have been moved,
+/// and a link left in its place. `main` itself if none does. `Err` when the
+/// machine did not say: `main` can then be there by another path.
+pub fn kept_main(runner: &dyn HostRunner, kept: &[String], main: &str) -> Result<String, String> {
+    if kept.is_empty() || kept.iter().any(|kept| kept == main) {
+        return Ok(main.to_owned());
+    }
+    let mut ask = vec!["/bin/sh", "-c", FIND_KEPT_SCRIPT, "_", main];
+    ask.extend(kept.iter().map(String::as_str));
+    let out = runner.run(&ask, None, QUICK).map_err(|error| without_secrets(&error))?;
+    match out.code {
+        Some(0) => {
+            out.require_complete_utf8("pwd -P")?;
+            let found = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+            let found = kept.iter().find(|kept| *kept == found);
+            found.cloned().ok_or_else(|| "The host named another folder".to_owned())
+        }
+        Some(1) => Ok(main.to_owned()),
+        Some(_) => Err(out.reason()),
+        None => Err("Finding out where the folders lead took too long".to_owned()),
+    }
 }
 
 /// The remote a repository on a machine is known by: `origin`, or the
@@ -1054,6 +1173,11 @@ pub fn create_worktree(
 /// first when it does not. A commit only this Mac has (not pushed) is
 /// not there either way: `Ok(false)`.
 pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
+    // What kept a command from being run at all can name an address too.
+    fetch_commit(runner, repo, commit).map_err(|error| without_secrets(&error))
+}
+
+fn fetch_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
     if !crate::vcs::is_commit_id(commit) {
         return Err(format!("{commit} is not a commit"));
     }
@@ -2185,6 +2309,19 @@ mod tests {
             let url = format!("https://forge.test/{part}/app.git");
             assert_eq!(without_tokens_of(&url, said), shown);
         }
+        // So is one that names what is given in the query.
+        for (asks, said, shown) in [
+            ("token=s3cret", "bad token 's3cret'\nfatal: 403", "…\nfatal: 403"),
+            ("a=1&token=s%33cret;b", "bad token%3Ds3cre%74", "…"),
+            ("s3cret", "remote: s3cret\n", "…\n"),
+            ("token=s3cret", "no s3crets here", "no s3crets here"),
+            ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
+            ("token=its-s3cret", "no xits-s3cretx", "…"),
+            ("token=", "no token", "no token"),
+        ] {
+            let url = format!("https://forge.test/app.git?{asks}");
+            assert_eq!(without_tokens_of(&url, said), shown, "{asks}");
+        }
         // However long it is, what does not name it is shown.
         let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
         assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
@@ -2296,6 +2433,24 @@ mod tests {
             ("no https://forge.test/@team/app", "no https://…@team/app"),
             ("see https://forge.test/app?a=1 or me@b.test", "see https://…@b.test"),
             ("ssh://git@forge.test/what?/me@v1/app", "ssh://…@v1/app"),
+            // An apostrophe in an address does not end it.
+            (
+                "no https://forge.test/o'brien/app?access_token=s3cret here",
+                "no https://forge.test/o'brien/app?… here",
+            ),
+            (
+                "fatal: 'https://forge.test/o'brien/a1b2c3d4e5f6a7b8c9d0/app.git/': 403",
+                "fatal: 'https://forge.test/o'brien/…/app.git/': 403",
+            ),
+            ("no 'https://forge.test/app?token=it's3cret'.", "no 'https://forge.test/app?…'."),
+            (
+                "fatal: 'https://forge.test/app?as=me@o'brien.example' not found",
+                "fatal: 'https://…@…' not found",
+            ),
+            (
+                "'file:///srv/app','https://forge.test/app?token=s3cret'",
+                "'file:///srv/app','https://forge.test/app?…'",
+            ),
             // A name, and a path over ssh or on the machine, are left as they are.
             (
                 "fatal: repository 'https://forge.test/team/tempest-rs.git/' not found",
@@ -2390,6 +2545,117 @@ mod tests {
             NewHostWorktree { repo: &repo, name: "fix2", branch: None, use_existing_branch: false };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
+    }
+
+    #[test]
+    fn a_failed_fetch_shows_no_sign_in_or_token_that_the_server_names_alone() {
+        /// A machine that says this address is where git went, and this of why
+        /// it failed.
+        struct Went(Option<&'static str>);
+        impl HostRunner for Went {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                let url = self.0.ok_or("the connection was lost")?;
+                Ok(RunOutput { code: Some(0), stdout: format!("{url}\n"), ..Default::default() })
+            }
+        }
+        let shown = |went: Option<&'static str>, code: Option<i32>, said: &str| {
+            let out = RunOutput { code, stderr: said.to_owned(), ..Default::default() };
+            failed_with(&Went(went), "/r", "origin", &out)
+        };
+        for (url, said, expected) in [
+            // The password, however short or common, and what may be one.
+            ("https://me:pw@forge.test/app.git", "remote: pw is wrong\n403", "…\n403"),
+            ("https://me:p%40w@forge.test/app.git", "remote: 'p@w' is wrong\n403", "…\n403"),
+            ("https://me:p?w@forge.test/app.git", "remote: p?w is wrong\n403", "…\n403"),
+            ("https://s3cret:x@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
+            ("https://s3cret@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
+            ("ssh://git:pw@forge.test/app.git", "git: pw is wrong", "…"),
+            // A name is shown, and so is what only has the password in a word.
+            (
+                "https://git:pw@forge.test/app.git",
+                "fatal: no 'https://git:pw@forge.test/app.git'\nnot a git pwd",
+                "fatal: no 'https://…@forge.test/app.git'\nnot a git pwd",
+            ),
+            // A short value of the query, with an `@` in it or not.
+            ("https://forge.test/app.git?key=abc", "remote: key abc expired\n403", "…\n403"),
+            ("https://forge.test?key=me@b.test", "remote: no me@b.test\n403", "…\n403"),
+        ] {
+            assert_eq!(shown(Some(url), Some(128), said), expected, "{url}");
+        }
+        // Where it went is not known, or not asked: a guess at what is a token.
+        let said = "remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n\
+                    fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
+        let expected = "remote: token '…' was revoked\n\
+                        fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
+        assert_eq!(shown(None, Some(128), said), expected);
+        assert_eq!(shown(Some("https://forge.test/app.git"), None, said), expected);
+        let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
+        assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
+        let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
+        assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
+    }
+
+    #[test]
+    fn a_main_checkout_is_found_by_the_link_it_is_kept_by() {
+        let (_dir, runner, _) = fixture();
+        let home = home_dir(&runner).unwrap();
+        // A name can have a quote or a line break in it, and end in one.
+        sh(
+            &runner,
+            &home,
+            "mkdir -p srv \"it's\" data 'data\n' && ln -s ../data srv/app \
+             && ln -s 'nowhere' srv/gone && ln -s '../data\n' srv/break",
+        );
+        let at = |path: &str| format!("{home}/{path}");
+        let kept = [at("srv/gone"), at("it's"), at("srv/break"), at("srv/app"), at("removed")];
+        let find = |main: &str| kept_main(&runner, &kept, &at(main));
+        assert_eq!(find("data"), Ok(at("srv/app")));
+        assert_eq!(find("data\n"), Ok(at("srv/break")));
+        assert_eq!(find("it's"), Ok(at("it's")));
+        assert_eq!(find("srv"), Ok(at("srv")), "none leads there");
+        assert_eq!(kept_main(&runner, &[], "/data"), Ok("/data".to_owned()));
+
+        // Not told is not the same as none.
+        struct Says(Result<RunOutput, String>);
+        impl HostRunner for Says {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                self.0.clone()
+            }
+        }
+        let code = |code| Ok(RunOutput { code, ..Default::default() });
+        let printed = Ok(RunOutput { code: Some(0), stdout: "/x\n".into(), ..Default::default() });
+        for said in [code(None), code(Some(127)), Err("no https://me:pw@a.test".into()), printed] {
+            let error = kept_main(&Says(said), &kept, "/data").unwrap_err();
+            assert!(!error.contains("pw"), "{error}");
+        }
+    }
+
+    #[test]
+    fn asking_for_a_commit_shows_no_token_of_an_address() {
+        /// Cannot run the fetch, and says so with the address in it.
+        struct Unable(Scratch, &'static str);
+        impl HostRunner for Unable {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                match argv.contains(&self.1) {
+                    true => Err("no https://me:pw@forge.test/app.git?token=s3cret".to_owned()),
+                    false => self.0.run(argv, cwd, within),
+                }
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let mut unable = Unable(runner, "");
+        for argument in ["cat-file", "remote", "fetch"] {
+            unable.1 = argument;
+            let error = ensure_commit(&unable, &repo, &"a".repeat(40)).unwrap_err();
+            assert_eq!(error, "no https://…@forge.test/app.git?…", "{argument}");
+        }
     }
 
     #[test]

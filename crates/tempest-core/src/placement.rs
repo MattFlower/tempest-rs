@@ -435,7 +435,8 @@ fn decide(counted: &Snapshot, want: &Want) -> Placement {
     }
 }
 
-/// The snapshot with the reservations now on file counted, for showing.
+/// The snapshot with the reservations now on file counted, for showing. Not
+/// to be decided on: [`place`] and the like count them themselves.
 pub fn counted(paths: &Paths, snapshot: &Snapshot) -> Snapshot {
     let mut ledger = load_ledger(paths);
     prune(&mut ledger, &snapshot.occupied, crate::time::now_ms());

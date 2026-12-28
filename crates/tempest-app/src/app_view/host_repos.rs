@@ -21,7 +21,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
-use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, RepoSettings};
+use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, Paths, RepoSettings};
 use tempest_core::host_worktrees::{
     self, Cloned, FoundAt, HostRemoval, HostRunner, RemoteId, RepoProbe, RunOutput,
     StartHostWorktree, StartedHostWorktree,
@@ -156,12 +156,30 @@ pub(super) struct PlaceState {
     pub vcs: VcsType,
     /// There is no remote to clone the repository from, and no host has it.
     pub no_remote: bool,
-    /// This Mac and those hosts once measured, with the placements other
-    /// windows and `tempest` processes have made counted.
-    pub measured: Option<Snapshot>,
+    /// This Mac and those hosts, once measured.
+    pub measured: Option<Box<Measured>>,
     /// Where it was decided to go when the dialog was submitted, and the
     /// reservation that holds that machine's room meanwhile.
     pub decided: Option<Placed>,
+}
+
+/// This Mac and the hosts, as measured when the dialog opened.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Measured {
+    /// Without the reservations on file. This is what a place is decided on:
+    /// [`placement::place`] counts those there are by then.
+    uncounted: Snapshot,
+    /// With the reservations that were on file then, of other windows and
+    /// `tempest` processes, counted. This is what the dialog shows.
+    counted: Snapshot,
+}
+
+impl Measured {
+    /// Reads the reservations on file: not for the main thread.
+    fn new(paths: &Paths, uncounted: Snapshot) -> Self {
+        let counted = placement::counted(paths, &uncounted);
+        Self { uncounted, counted }
+    }
 }
 
 impl Place {
@@ -390,12 +408,14 @@ fn place_of_choice(
                     ),
                 }
             }
-            Placement::Here { busy: None } => match state.measured.as_ref().and_then(|m| m.local) {
-                Some(load) => {
-                    format!("This Mac has room ({}): it is made here.", describe_load(&load))
+            Placement::Here { busy: None } => {
+                match state.measured.as_ref().and_then(|m| m.counted.local) {
+                    Some(load) => {
+                        format!("This Mac has room ({}): it is made here.", describe_load(&load))
+                    }
+                    None => "It is made here unless this Mac is busy.".to_owned(),
                 }
-                None => "It is made here unless this Mac is busy.".to_owned(),
-            },
+            }
         },
     }
 }
@@ -553,7 +573,7 @@ impl AppView {
         let Some(measured) = &state.measured else {
             return Placement::Here { busy: None };
         };
-        let takers = self.takers(measured, &state.repo_path, cx);
+        let takers = self.takers(&measured.counted, &state.repo_path, cx);
         let limits = takers.local_limits.unwrap_or_else(|| {
             self.core.read(cx).config.placement.clone().unwrap_or_default().limits()
         });
@@ -604,7 +624,7 @@ impl AppView {
         let decided_for = repo_path.clone();
         let tools = self.core.read(cx).pr_tools();
         let mut snapshot = match &state.measured {
-            Some(measured) => self.takers(measured, &state.repo_path, cx),
+            Some(measured) => self.takers(&measured.uncounted, &state.repo_path, cx),
             None => Snapshot::default(),
         };
         snapshot.hosts.retain(|host| !lost.contains(&host.machine));
@@ -716,7 +736,7 @@ impl AppView {
                         &host_folders,
                         &asked,
                     );
-                    (placement::counted(&paths, &measured), asked)
+                    (Box::new(Measured::new(&paths, measured)), asked)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2449,6 +2469,11 @@ mod tests {
         }
     }
 
+    /// `snapshot` as what was measured, with no reservations on file.
+    fn none_on_file(snapshot: Snapshot) -> Box<Measured> {
+        Box::new(Measured { counted: snapshot.clone(), uncounted: snapshot })
+    }
+
     #[test]
     fn the_dialog_says_where_the_worktree_goes_and_why() {
         let any = AutomaticHosts::default();
@@ -2458,7 +2483,7 @@ mod tests {
             hosts: vec!["box".into()],
             vcs: VcsType::Git,
             no_remote: false,
-            measured: Some(measured(load(2.0, 8), load(0.1, 4))),
+            measured: Some(none_on_file(measured(load(2.0, 8), load(0.1, 4)))),
             decided: None,
         };
         let here = Placement::Here { busy: None };
@@ -3360,7 +3385,8 @@ mod tests {
         });
     }
 
-    /// Open New Worktree with `measured` as what it measured.
+    /// Open New Worktree with `measured` as what it measured, before the
+    /// reservations now on file.
     fn open_measured(
         view: &gpui_kit::Entity<AppView>,
         measured: Snapshot,
@@ -3372,7 +3398,8 @@ mod tests {
             let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
                 panic!("the New Worktree dialog is open");
             };
-            from.place.as_mut().unwrap().measured = Some(measured);
+            let measured = Measured::new(&app.core.read(cx).paths, measured);
+            from.place.as_mut().unwrap().measured = Some(Box::new(measured));
         });
     }
 
@@ -3631,6 +3658,47 @@ mod tests {
         entries.into_iter().map(|entry| (entry.machine, entry.worktree)).collect()
     }
 
+    /// A worktree placed not long ago, which no agent has opened in yet, counts as
+    /// one agent on its machine: in what the dialog says, and when it is decided.
+    #[gpui_kit::test]
+    fn automatic_counts_a_reservation_on_file_once(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::app_on_repo_in_root;
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let on_box = Some("box".to_owned());
+        // Where the one on file is, how many agents may work on a machine, this
+        // Mac's load on 4 cores, and where the next worktree goes.
+        for (on_file, most, here, goes) in [
+            (Want::Host("box".into()), 2, 40.0, &on_box),
+            (Want::Host("box".into()), 1, 40.0, &None),
+            (Want::Here, 2, 0.1, &None),
+            (Want::Here, 1, 0.1, &on_box),
+        ] {
+            let case = format!("{on_file:?} of {most}");
+            let _ = std::fs::remove_file(paths.root().join("placement-reservations.json"));
+            placement::place(&paths, &Snapshot::default(), &on_file);
+            let mut machines = measured(load(here, 4), load(0.1, 4));
+            machines.local_limits.as_mut().unwrap().max_working_agents = Some(most);
+            machines.hosts[0].limits.max_working_agents = Some(most);
+            open_measured(&view, machines, cx);
+            assert_eq!(automatic(&view, cx).0, *goes, "{case}: the dialog");
+
+            cx.simulate_input("next");
+            view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+            // One task at a time: the choice is on file, and has yet to be
+            // looked at.
+            while reservations(&view, cx).len() < 2 {
+                assert!(cx.executor().tick(), "{case}: nothing is decided");
+            }
+            assert_eq!(reservations(&view, cx)[1].0, *goes, "{case}: decided");
+            // Nothing is made for a dialog that was closed.
+            view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+            cx.run_until_parked();
+        }
+    }
+
     /// A host that Automatic chose and that disconnects before anything is
     /// started there is not an error: it is decided again without it.
     #[gpui_kit::test]
@@ -3646,7 +3714,7 @@ mod tests {
                 panic!("the New Worktree dialog is open");
             };
             let place = from.place.as_mut().unwrap();
-            place.measured = Some(measured(load(40.0, 4), load(0.1, 4)));
+            place.measured = Some(none_on_file(measured(load(40.0, 4), load(0.1, 4))));
             assert_eq!(place.place, Place::Auto);
         });
         cx.simulate_input("stays");
@@ -3713,7 +3781,7 @@ mod tests {
                 ..both.hosts[0].clone()
             };
             both.hosts.push(vps);
-            from.place.as_mut().unwrap().measured = Some(both);
+            from.place.as_mut().unwrap().measured = Some(none_on_file(both));
         });
         cx.simulate_input("back");
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
@@ -3780,7 +3848,7 @@ mod tests {
                 ..both.hosts[0].clone()
             };
             both.hosts.push(vps);
-            from.place.as_mut().unwrap().measured = Some(both);
+            from.place.as_mut().unwrap().measured = Some(none_on_file(both));
             app.set_new_worktree_place(Place::Host("vps".into()), cx);
         });
         cx.simulate_input("far");
@@ -3967,8 +4035,8 @@ mod tests {
                 };
                 from.place.as_ref().and_then(|place| place.measured.as_ref()).is_some_and(
                     |measured| {
-                        measured.local.is_some()
-                            && measured.hosts.iter().all(|host| host.load.is_some())
+                        measured.counted.local.is_some()
+                            && measured.counted.hosts.iter().all(|host| host.load.is_some())
                     },
                 )
             })
@@ -4055,7 +4123,7 @@ mod tests {
                 panic!("the New Worktree dialog is open");
             };
             let place = from.place.as_mut().unwrap();
-            place.measured = Some(measured(load(40.0, 4), load(0.1, 4)));
+            place.measured = Some(none_on_file(measured(load(40.0, 4), load(0.1, 4))));
         });
         cx.simulate_input("far-two");
         cx.simulate_keystrokes("enter");
@@ -4500,7 +4568,8 @@ mod tests {
                 else {
                     panic!("the New Worktree dialog is open");
                 };
-                from.place.as_mut().unwrap().measured = Some(measured(load(40.0, 4), load(0.1, 4)));
+                from.place.as_mut().unwrap().measured =
+                    Some(none_on_file(measured(load(40.0, 4), load(0.1, 4))));
                 branch.clone().update(cx, |input, cx| input.set_value(bookmark, window, cx));
             });
             let name = format!("from-{bookmark}-{}", std::process::id());
@@ -4544,7 +4613,10 @@ mod tests {
         });
         let place = new_worktree_place(&view, &repo, cx);
         assert!(place.no_remote && place.hosts.is_empty());
-        assert!(place.measured.unwrap().hosts.is_empty(), "Automatic has no host to choose");
+        assert!(
+            place.measured.unwrap().counted.hosts.is_empty(),
+            "Automatic has no host to choose"
+        );
 
         // Without a `.git` folder there is no choice at all.
         view.update_in(cx, |app, _, cx| {

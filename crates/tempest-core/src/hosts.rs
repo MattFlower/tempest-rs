@@ -1202,6 +1202,8 @@ fn leads_to(
     }
     match listing.linked.iter().find(|link| link.kept == path) {
         Some(link) => link.path.as_deref() == Some(listed),
+        // It is a worktree of its own by now, not a link to that one.
+        None if listing.worktrees.iter().any(|worktree| worktree.path == path) => false,
         None => {
             let there = host_path(machine, path).and_then(|path| known.get(&path));
             there.is_some() && there == host_path(machine, listed).as_ref()
@@ -1820,6 +1822,9 @@ impl HostFolders {
             synced.gone.push(path);
             false
         });
+        for path in &synced.gone {
+            self.linked.remove(path);
+        }
         let contested = &mut synced.contested;
         synced.changed = self.use_listed(machine, repo_path, listing, Some(contested));
         synced.changed |= !synced.gone.is_empty();
@@ -1976,6 +1981,18 @@ impl HostFolders {
             }
         }
         for worktree in &listing.worktrees {
+            // Git can have an old record of a worktree by the path it had before,
+            // which leads to where it lists it as well.
+            let is_old_record = listing.linked.iter().any(|link| {
+                link.kept == worktree.path
+                    && link.path.as_ref().is_some_and(|there| {
+                        *there != worktree.path
+                            && listing.worktrees.iter().any(|other| other.path == *there)
+                    })
+            });
+            if is_old_record {
+                continue;
+            }
             // The main checkout of a clone that was moved is kept by the path
             // the repository is, not by where the link left there leads.
             // Nor is another worktree that is kept by a path leading to it.
@@ -2105,6 +2122,7 @@ impl HostFolders {
     fn forget_seen(&mut self) {
         let kept: HashSet<String> = self.folders.iter().map(HostFolder::worktree_path).collect();
         self.seen.retain(|path, _| kept.contains(path));
+        self.linked.retain(|path, _| kept.contains(path));
     }
 
     /// Forget the link to a repository here, when that repository is
@@ -2137,6 +2155,24 @@ impl HostFolders {
             }
         }
         self.forget_seen();
+    }
+
+    /// Keep a worktree again that was taken out to be deleted ([`Self::remove`])
+    /// and is still there, by the path it was kept by and not git's, `by_git`:
+    /// its issue goes by that one.
+    pub fn put_back(&mut self, folder: HostFolder, by_git: &str) {
+        let repo = folder.repo.as_deref();
+        let is_kept = repo.is_some_and(|repo| self.repo_at(&folder.machine, repo).is_some());
+        let path = folder.worktree_path();
+        if !is_kept || self.find(&path).is_some() {
+            return;
+        }
+        if folder.path != by_git
+            && let Some(there) = host_path(&folder.machine, by_git)
+        {
+            self.linked.insert(path, there);
+        }
+        self.folders.push(folder);
     }
 
     /// Forget a machine's folders and per-host settings when the machine itself
@@ -4701,6 +4737,25 @@ mod tests {
             };
             assert_eq!(shown(&kept), expected);
         }
+        // Deleting it failed: it is back by the path it was kept by.
+        let mut kept = two_repos();
+        let told = with(&link, of_a(2..3));
+        kept.sync_worktrees("box", "/a", &told, &[]);
+        let folder = kept.find(&gone[0]).unwrap().clone();
+        kept.remove(&gone[0]);
+        kept.put_back(folder, "/data/work/task");
+        kept.sync_worktrees("box", "/a", &of_a(100..101), &[]);
+        assert_eq!(shown(&kept), [one("/work/task", Some("/a"), None)]);
+        // Moved back, and another made where it was: they are two.
+        let two = [("/a", None), ("/work/task", None), ("/data/work/task", None)];
+        kept.sync_worktrees("box", "/a", &listing(start, 102..103, &two), &[]);
+        assert_eq!(shown(&kept).len(), 2);
+        // But one when git lists it by the old path only as an old record.
+        let mut kept = two_repos();
+        let record = [("/a", None), ("/work/task", Some("old")), ("/data/work/task", Some("new"))];
+        kept.sync_worktrees("box", "/a", &with(&link, listing(start, 2..3, &record)), &[]);
+        assert_eq!(shown(&kept), [one("/work/task", Some("/a"), Some("new"))]);
+
         // An agent was started by git's path before it was listed.
         let mut kept = two_repos();
         let told = with(&link, of_a(2..3));

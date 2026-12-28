@@ -97,7 +97,7 @@ pub(super) struct HostLoser {
     pub machine: String,
     /// The main checkout there it is a worktree of.
     pub repo: String,
-    /// Its absolute path there.
+    /// Its absolute path there, as git has it.
     pub there: String,
     pub branch: String,
     pub has_uncommitted: Option<bool>,
@@ -1774,34 +1774,34 @@ impl AppView {
                     // cannot drive destructive Keep cleanup).
                     // A contestant on a host is the one made for the run when
                     // its host's git lists it at its path, on its branch.
-                    let found_on_host = |snap: &SiblingSnapshot| -> bool {
+                    let found_on_host = |snap: &SiblingSnapshot| -> Option<String> {
                         let (Some((machine, repo, branch)), Some(client), Some((_, there))) = (
                             &snap.on_host,
                             &client,
                             tempest_core::hosts::parse_host_path(&snap.path),
                         ) else {
-                            return false;
+                            return None;
                         };
                         if repo.is_empty() {
-                            return false;
+                            return None;
                         }
                         let runner = tempest_control::placement::HcRunner {
                             client: client.clone(),
                             machine: machine.clone(),
                         };
-                        tempest_core::host_worktrees::list_worktrees(&runner, repo).is_ok_and(
-                            |listed| {
-                                tempest_core::host_worktrees::listed_at(&runner, &listed, there)
-                                    .is_some_and(|wt| wt.branch.as_deref() == Some(branch))
-                            },
-                        )
+                        // By git's path, which is the one to delete.
+                        tempest_core::host_worktrees::worktree_at(&runner, repo, there)
+                            .ok()
+                            .flatten()
+                            .filter(|found| found.branch.as_deref() == Some(branch))
+                            .map(|found| found.path)
                     };
                     let winner_identity = snapshots
                         .iter()
                         .find(|s| s.path == kept_path_bg)
                         .and_then(|winner| {
                             if winner.on_host.is_some() {
-                                return found_on_host(winner).then_some(WinnerIdentity::Host);
+                                return found_on_host(winner).map(|_| WinnerIdentity::Host);
                             }
                             let path = Path::new(&winner.path);
                             if winner.worktree.is_none() || !path.exists() {
@@ -1847,10 +1847,9 @@ impl AppView {
                     let mut host_losers: HashMap<String, HostLoser> = HashMap::new();
                     for snap in snapshots {
                         if let Some((machine, repo, branch)) = snap.on_host.clone() {
-                            let found = found_on_host(&snap);
-                            let there = tempest_core::hosts::parse_host_path(&snap.path)
-                                .map(|(_, there)| there.to_owned())
-                                .unwrap_or_default();
+                            let there = found_on_host(&snap);
+                            let found = there.is_some();
+                            let there = there.unwrap_or_default();
                             let has_uncommitted = if found {
                                 client.as_ref().and_then(|client| {
                                     let runner = tempest_control::placement::HcRunner {
@@ -2110,8 +2109,11 @@ impl AppView {
                 }
             };
             // Their tabs first, which ends what runs in them.
+            let mut folders = HashMap::new();
             let _ = this.update_in(cx, |this, window, cx| {
                 for loser in &losers {
+                    let folder = this.core.read(cx).host_folders.find(&loser.path).cloned();
+                    folders.extend(folder.map(|folder| (loser.path.clone(), folder)));
                     this.forget_host_folder(&loser.path, window, cx);
                 }
             });
@@ -2150,10 +2152,20 @@ impl AppView {
                             "{} was deleted, but its branch was not: {branch_error}",
                             loser.name
                         )),
-                        Err(error) => problems.push(format!(
-                            "{} could not be deleted on {}: {error}",
-                            loser.name, loser.machine
-                        )),
+                        Err(error) => {
+                            problems.push(format!(
+                                "{} could not be deleted on {}: {error}",
+                                loser.name, loser.machine
+                            ));
+                            // By the path the run has it by, not git's.
+                            if let Some(folder) = folders.remove(&loser.path)
+                                && folder.path != loser.there
+                            {
+                                this.core.update(cx, |core, _| {
+                                    core.host_folders.put_back(folder, &loser.there)
+                                });
+                            }
+                        }
                     }
                     if let Ok(listed) = listed {
                         this.apply_listed_worktrees(

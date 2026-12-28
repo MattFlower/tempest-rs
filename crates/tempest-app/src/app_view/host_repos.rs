@@ -1151,8 +1151,12 @@ impl AppView {
             let listed = &started.listed;
             self.apply_listed_worktrees(machine, &started.repo, listed, &[], window, cx);
         } else {
-            // Only the new one is listed: the others are not gone.
+            // Only the new one is listed: the others are not gone. Nor is a folder
+            // that led there taken for it: what is there is not known.
             self.core.update(cx, |core, _| {
+                let (repo, listed) = (&started.repo, &started.listed);
+                let made = hosts::host_path(machine, &started.created.path);
+                core.settle_linked_worktrees(machine, repo, listed, made.as_deref());
                 core.host_folders.add_listed(machine, &started.repo, &started.listed)
             });
         }
@@ -1325,18 +1329,30 @@ impl AppView {
                     changed |= this.apply_listed_again(&machine, &repo, listed, &told, window, cx);
                 }
                 // One that leads to a worktree of the same one, which is kept by
-                // git's path, is a plain folder now, but for the same work.
+                // git's path, is a plain folder now, but for the same work. Not if
+                // it is another's: git can still list that for this one.
+                let is_anothers = |path: &str| {
+                    let mut links = again.others.iter().flat_map(|(_, listed)| {
+                        let is_there = |there: &String| {
+                            listed.worktrees.iter().any(|worktree| worktree.path == *there)
+                        };
+                        let links = listed.linked.iter();
+                        links.filter(move |link| link.path.as_ref().is_some_and(is_there))
+                    });
+                    links.any(|link| link.kept == path) || again.plain.iter().any(|one| one == path)
+                };
                 let leads_to_own = |path: &str| {
                     let folder = hosts::parse_host_path(path).map(|(_, folder)| folder);
-                    again.listed.as_ref().is_some_and(|listed| {
-                        listed.linked.iter().any(|link| {
-                            Some(link.kept.as_str()) == folder
-                                && listed
-                                    .worktrees
-                                    .iter()
-                                    .any(|one| Some(&one.path) == link.path.as_ref())
+                    folder.is_some_and(|folder| !is_anothers(folder))
+                        && again.listed.as_ref().is_some_and(|listed| {
+                            listed.linked.iter().any(|link| {
+                                Some(link.kept.as_str()) == folder
+                                    && listed
+                                        .worktrees
+                                        .iter()
+                                        .any(|one| Some(&one.path) == link.path.as_ref())
+                            })
                         })
-                    })
                 };
                 replaced
                     .retain(|path| is_ours(this, path, cx) == Some(false) && !leads_to_own(path));
@@ -1670,12 +1686,24 @@ impl AppView {
         let path = path.to_owned();
         cx.spawn_in(window, async move |this, cx| {
             let runner = HcRunner { host: host.clone(), machine: machine.clone() };
-            let there = folder.path.clone();
-            let dirty = cx
+            let (main, kept) = (repo.clone(), folder.path.clone());
+            // What is deleted is what the user is asked about, wherever a link in
+            // its path leads by then.
+            let (found, dirty) = cx
                 .background_executor()
-                .spawn(async move { host_worktrees::uncommitted_count(&runner, &there) })
+                .spawn(async move {
+                    let found = host_worktrees::worktree_at(&runner, &main, &kept).ok().flatten();
+                    let there = found.as_ref().map_or(kept.as_str(), |found| &found.path);
+                    let dirty = host_worktrees::uncommitted_count(&runner, there);
+                    (found.filter(|found| found.path != kept), dirty)
+                })
                 .await;
-            let mut detail = vec![format!("Its folder on {machine} is removed: {}.", folder.path)];
+            let by_git = found.as_ref().map_or(&folder.path, |found| &found.path).clone();
+            let branch = match found {
+                Some(found) => found.branch,
+                None => folder.branch.clone(),
+            };
+            let mut detail = vec![format!("Its folder on {machine} is removed: {by_git}.")];
             match &dirty {
                 Ok(0) => {}
                 Ok(count) => detail.push(format!(
@@ -1693,8 +1721,7 @@ impl AppView {
                     if open == 1 { "is" } else { "are" }
                 ));
             }
-            let with_branch =
-                folder.branch.as_ref().map(|branch| format!("Delete with Branch {branch}"));
+            let with_branch = branch.as_ref().map(|branch| format!("Delete with Branch {branch}"));
             let mut answers: Vec<&str> = Vec::new();
             if let Some(with_branch) = &with_branch {
                 answers.push(with_branch);
@@ -1715,7 +1742,7 @@ impl AppView {
                 return;
             };
             let delete_branch = match (answer, with_branch.is_some()) {
-                (0, true) => folder.branch.clone(),
+                (0, true) => branch.clone(),
                 (0, false) | (1, true) => None,
                 _ => return,
             };
@@ -1742,7 +1769,7 @@ impl AppView {
                 return;
             };
             let (runner, main, there) =
-                (HcRunner { host, machine: machine.clone() }, repo.clone(), folder.path.clone());
+                (HcRunner { host, machine: machine.clone() }, repo.clone(), by_git.clone());
             let force = !matches!(dirty, Ok(0));
             let (gone, name) = (path.clone(), folder.name.clone());
             let (removed, listed, (ticket_warning, done_ticket)) = cx
@@ -1787,8 +1814,16 @@ impl AppView {
                             }
                         });
                     }
-                    Err(error) => said
-                        .push(format!("The worktree could not be deleted on {machine}:\n{error}")),
+                    Err(error) => {
+                        said.push(format!(
+                            "The worktree could not be deleted on {machine}:\n{error}"
+                        ));
+                        if by_git != folder.path {
+                            this.core.update(cx, |core, _| {
+                                core.host_folders.put_back(folder.clone(), &by_git)
+                            });
+                        }
+                    }
                 }
                 if !said.is_empty() {
                     this.notice.set(said.join("\n"));
@@ -3028,15 +3063,44 @@ mod tests {
         eventually(cx, "the other one is closed", |cx| shown(cx) == of(&a));
         assert_eq!(terminals(cx), opened);
 
-        // 2. It is made again from a repository that is not in the sidebar.
-        git(a.as_ref(), &["worktree", "remove", "--force", &by_git]);
+        // Adding it by git's path goes to the one that is there.
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&format!("ssh://box{a}"), window, cx);
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), by_git.clone(), window, cx);
+        });
+        eventually(cx, "the worktree is gone to", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(task.as_str()))
+        });
+        assert_eq!(shown(cx), of(&a));
+
+        // 2. It is deleted by hand, which leaves the first one's record of it, and
+        //    made again from a repository that is not in the sidebar. The ticket
+        //    is not that one's.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.issue_links = serde_json::from_value(serde_json::json!({ &task: {
+                    "source": "linear",
+                    "number": 17,
+                    "title": "A bug",
+                    "url": "https://linear.app/tempest-rs/issue/TEM-17",
+                    "identifier": "TEM-17",
+                } }))
+                .unwrap();
+            })
+        });
+        std::fs::remove_dir_all(&by_git).unwrap();
         git(b.as_ref(), &["worktree", "add", "-q", "-b", "task", &by_git]);
         view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
         eventually(cx, "it is shown with that one", |cx| shown(cx) == of(&b));
+        view.read_with(cx, |app, cx| {
+            assert!(!app.core.read(cx).issue_links.contains_key(&task));
+        });
         assert_eq!(terminals(cx), opened);
 
         // 3. And from the first again, when both are.
         git(b.as_ref(), &["worktree", "remove", "--force", &by_git]);
+        git(a.as_ref(), &["worktree", "prune"]);
         git(a.as_ref(), &["worktree", "add", "-q", "-B", "task", &by_git]);
         view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
         eventually(cx, "it is shown with the first", |cx| shown(cx) == of(&a));

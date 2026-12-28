@@ -210,7 +210,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   by git's path. One that leads to another repository's worktree is contested, as
   one at the same path is, and goes to it once the host was asked
   (`take_over_worktrees`). When git's path is kept, the folder that leads there becomes a plain one, whose tabs
-  stay and which is not offered for deletion. To find a kept path in a listing
+  stay and which is not offered for deletion. `remove_worktree` takes git's path only: ask
+  `worktree_at` before the user is asked, as the link can lead to another worktree
+  afterwards. To find a kept path in a listing
   use `listed_at`.
   Going from a path git gave to a folder in the sidebar, use
   `HostFolders::kept_path_of`. Add a Folder by git's path goes to

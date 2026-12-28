@@ -43,6 +43,8 @@ pub enum HcError {
     /// The connection to the core was lost.
     #[error("the connection to herdr-core was lost")]
     Disconnected,
+    /// No answer came in time. That does not say that nothing was done: the
+    /// request may have been carried out, or be yet.
     #[error("herdr-core did not answer {0} in time")]
     Timeout(String),
     /// The core refused the call. `kind` is its stable error kind, such as
@@ -363,6 +365,19 @@ impl Inner {
 
     fn send(&self, frame: &[u8]) -> Result<(), HcError> {
         self.writer.lock().write_all(frame).map_err(|_| HcError::Disconnected)
+    }
+
+    /// [`Self::send`], unless it is `until` before the frame can be sent. That
+    /// is looked at with the connection in hand, since other threads' frames
+    /// can take a while. False if the time was up, and nothing was sent.
+    fn send_before(&self, until: Instant, frame: &[u8]) -> Result<bool, HcError> {
+        let Some(mut writer) = self.writer.try_lock_until(until) else {
+            return Ok(false);
+        };
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        writer.write_all(frame).map(|()| true).map_err(|_| HcError::Disconnected)
     }
 
     /// Fail everything that is waiting; the connection is gone.
@@ -889,8 +904,7 @@ fn is_not_started<T>(result: &Result<T, HcError>) -> bool {
 }
 
 /// How long to wait for `method`, which may take `usual`, on behalf of a caller
-/// who stops waiting at `until`. With no time left it is not to be called: it
-/// would be done after the caller was told that it was not.
+/// who stops waiting at `until`. With no time left it is not to be called.
 fn time_left(until: Option<Instant>, usual: Duration, method: &str) -> Result<Duration, HcError> {
     let Some(until) = until else {
         return Ok(usual);
@@ -1003,12 +1017,15 @@ impl HcClient {
         !self.inner.closed.load(Ordering::Acquire)
     }
 
+    /// Send a call and wait `timeout` for its result, but no longer than
+    /// `until`, if that is given. It is not sent once that has passed.
     fn start_call(
         &self,
         method: &str,
         params: Value,
         pending: impl FnOnce(mpsc::Sender<Result<Value, HcError>>) -> Pending,
         timeout: Duration,
+        until: Option<Instant>,
     ) -> Result<Value, HcError> {
         if !self.is_connected() {
             return Err(HcError::Disconnected);
@@ -1017,10 +1034,17 @@ impl HcClient {
         let (reply, wait) = mpsc::channel();
         self.inner.pending.lock().insert(id, pending(reply));
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = self.inner.send(&wire::frame(0, DATA, message.to_string().as_bytes())) {
+        let frame = wire::frame(0, DATA, message.to_string().as_bytes());
+        let sent = match until {
+            Some(until) => self.inner.send_before(until, &frame),
+            None => self.inner.send(&frame).map(|()| true),
+        };
+        if !matches!(sent, Ok(true)) {
             self.inner.pending.lock().remove(&id);
-            return Err(error);
+            return Err(sent.err().unwrap_or_else(|| HcError::Timeout(method.to_owned())));
         }
+        let timeout = until
+            .map_or(timeout, |until| until.saturating_duration_since(Instant::now()).min(timeout));
         match wait.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
@@ -1057,18 +1081,24 @@ impl HcClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HcError> {
-        let timeout = if POSIX_ONLY_METHODS.contains(&method) {
-            self.refuse_windows(method, params.get("on").and_then(Value::as_str), timeout)?
+        let until = if POSIX_ONLY_METHODS.contains(&method) {
+            self.refuse_windows(params.get("on").and_then(Value::as_str), timeout)?
         } else {
-            timeout
+            None
         };
-        self.send_call(method, params, timeout)
+        self.send_call(method, params, timeout, until)
     }
 
     /// [`Self::call_within`] without the check for [`Self::posix_only`], for
     /// what has checked already, or is how a machine is asked what it runs.
-    fn send_call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, HcError> {
-        self.start_call(method, params, Pending::Call, timeout)
+    fn send_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        until: Option<Instant>,
+    ) -> Result<Value, HcError> {
+        self.start_call(method, params, Pending::Call, timeout, until)
     }
 
     fn terminal(value: Value) -> Result<HcTerminal, HcError> {
@@ -1090,7 +1120,7 @@ impl HcClient {
     }
 
     fn run_inner(&self, params: RunParams, ephemeral: bool) -> Result<HcTerminal, HcError> {
-        let within = self.refuse_windows("terminal.run", params.on.as_deref(), CALL_TIMEOUT)?;
+        let until = self.refuse_windows(params.on.as_deref(), CALL_TIMEOUT)?;
         let mut request = json!({
             "argv": params.argv,
             "env": params.env,
@@ -1111,7 +1141,7 @@ impl HcClient {
         if let Some(machine) = params.on {
             request["on"] = Value::from(machine);
         }
-        Self::terminal(self.send_call("terminal.run", request, within)?)
+        Self::terminal(self.send_call("terminal.run", request, CALL_TIMEOUT, until)?)
     }
 
     /// Live terminals carrying all of `labels`.
@@ -1200,6 +1230,7 @@ impl HcClient {
             params,
             |reply| Pending::Attach(reply, sink),
             CALL_TIMEOUT,
+            None,
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         Ok(Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) })
@@ -1228,6 +1259,7 @@ impl HcClient {
             params,
             |reply| Pending::Attach(reply, sink),
             CALL_TIMEOUT,
+            None,
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         let attachment =
@@ -1267,6 +1299,7 @@ impl HcClient {
             params,
             |reply| Pending::Attach(reply, sink),
             CALL_TIMEOUT,
+            None,
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         let attachment =
@@ -1301,6 +1334,7 @@ impl HcClient {
             params,
             |reply| Pending::Attach(reply, sink),
             CALL_TIMEOUT,
+            None,
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         let attachment =
@@ -1327,6 +1361,7 @@ impl HcClient {
             json!({ "labels": labels }),
             Pending::Subscribe,
             CALL_TIMEOUT,
+            None,
         )?;
         let terminals =
             result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1346,6 +1381,7 @@ impl HcClient {
             json!({ "docs": docs }),
             Pending::Subscribe,
             CALL_TIMEOUT,
+            None,
         )?;
         Ok(())
     }
@@ -1381,8 +1417,7 @@ impl HcClient {
 
     /// [`Self::machines`], for a caller who stops waiting at `until`.
     fn machines_by(&self, until: Option<Instant>) -> Result<Vec<Machine>, HcError> {
-        let within = time_left(until, CALL_TIMEOUT, "machine.list")?;
-        let result = self.send_call("machine.list", json!({}), within)?;
+        let result = self.send_call("machine.list", json!({}), CALL_TIMEOUT, until)?;
         let machines =
             result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
         let machines: Vec<Machine> =
@@ -1463,7 +1498,7 @@ impl HcClient {
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
         }
-        self.finish_exec(request, timeout + CALL_TIMEOUT)
+        self.finish_exec(request, timeout + CALL_TIMEOUT, None)
     }
 
     /// Run a program and its arguments directly (no shell), here or on a
@@ -1485,8 +1520,11 @@ impl HcClient {
         // is the answer. One taken for Windows may be another machine by now.
         let starting_says = argv.first() == Some(&"/bin/sh")
             && on.is_none_or(|machine| self.known_windows(machine).is_none());
-        let timeout =
-            if starting_says { timeout } else { self.refuse_windows("machine.exec", on, timeout)? };
+        let timeout = if starting_says {
+            timeout
+        } else {
+            time_left(self.refuse_windows(on, timeout)?, timeout, "machine.exec")?
+        };
         match on {
             Some(machine) if windows::needs_git_for_windows(argv) => {
                 self.exec_posix(machine, argv, cwd, env, input, timeout)
@@ -1519,7 +1557,7 @@ impl HcClient {
         if let Some(bytes) = input {
             request["input"] = Value::from(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
-        self.finish_exec(request, timeout + CALL_TIMEOUT)
+        self.finish_exec(request, timeout + CALL_TIMEOUT, None)
     }
 
     /// This connection for what has only been written for POSIX systems (much
@@ -1537,15 +1575,15 @@ impl HcClient {
 
     /// Refuse what is about to be done on a machine if this connection is
     /// [`Self::posix_only`] and the machine runs Windows, or does not say.
-    /// Otherwise, what finding out has left of `timeout` for `method`.
+    /// Otherwise, when `timeout` is over if finding out was part of it: what is
+    /// to be done must be sent before that. `None` if there was nothing to ask.
     fn refuse_windows(
         &self,
-        method: &str,
         on: Option<&str>,
         timeout: Duration,
-    ) -> Result<Duration, HcError> {
+    ) -> Result<Option<Instant>, HcError> {
         let Some(machine) = on.filter(|_| self.posix_only) else {
-            return Ok(timeout);
+            return Ok(None);
         };
         let until = Instant::now().checked_add(timeout);
         // Any connection can give the name to another machine, and herdr-core
@@ -1557,7 +1595,7 @@ impl HcClient {
             _ => None,
         };
         match known.map_or_else(|| self.ask_system(machine, until), Ok)? {
-            System::Posix => time_left(until, timeout, method),
+            System::Posix => Ok(until),
             System::Windows(_) => Err(not_on_windows(machine)),
         }
     }
@@ -1615,7 +1653,11 @@ impl HcClient {
         let ask = |argv: &[&str]| {
             let wait = time_left(until, LOOK_WITHIN + CALL_TIMEOUT, "machine.exec")?;
             let timeout = wait.min(LOOK_WITHIN).as_secs_f64();
-            self.finish_exec(json!({ "on": machine, "argv": argv, "timeout": timeout }), wait)
+            self.finish_exec(
+                json!({ "on": machine, "argv": argv, "timeout": timeout }),
+                wait,
+                until,
+            )
         };
         let id = self.machine_id(machine, until)?;
         // A machine that has `/bin/sh` can have PowerShell as well, and one that
@@ -1691,11 +1733,17 @@ impl HcClient {
         }
     }
 
-    /// Send a `machine.exec` and wait that long for what came of it.
-    fn finish_exec(&self, request: Value, wait: Duration) -> Result<ExecOutput, HcError> {
+    /// Send a `machine.exec` and wait for what came of it, as
+    /// [`Self::start_call`] does.
+    fn finish_exec(
+        &self,
+        request: Value,
+        wait: Duration,
+        until: Option<Instant>,
+    ) -> Result<ExecOutput, HcError> {
         use base64::Engine;
         // Unchecked: this is also how a machine is asked what it runs.
-        let result = self.send_call("machine.exec", request, wait)?;
+        let result = self.send_call("machine.exec", request, wait, until)?;
         let decode = |field: &str| {
             base64::engine::general_purpose::STANDARD
                 .decode(result[field].as_str().unwrap_or_default())
@@ -1730,7 +1778,7 @@ impl HcClient {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<FileReadOutput, HcError> {
-        let within = self.refuse_windows("file.read", on, CALL_TIMEOUT)?;
+        let until = self.refuse_windows(on, CALL_TIMEOUT)?;
         let mut request = json!({ "path": path });
         if let Some(machine) = on {
             request["on"] = Value::from(machine);
@@ -1744,7 +1792,7 @@ impl HcClient {
         if let Some(limit) = limit {
             request["limit"] = Value::from(limit);
         }
-        let result = self.send_call("file.read", request, within)?;
+        let result = self.send_call("file.read", request, CALL_TIMEOUT, until)?;
         Ok(FileReadOutput {
             text: result["text"].as_str().unwrap_or_default().to_owned(),
             first: result["first"].as_u64().unwrap_or(0) as usize,
@@ -1763,7 +1811,7 @@ impl HcClient {
         data: &[u8],
     ) -> Result<usize, HcError> {
         use base64::Engine;
-        let within = self.refuse_windows("file.write", on, CALL_TIMEOUT)?;
+        let until = self.refuse_windows(on, CALL_TIMEOUT)?;
         let mut request = json!({
             "path": path,
             "data": base64::engine::general_purpose::STANDARD.encode(data),
@@ -1774,7 +1822,7 @@ impl HcClient {
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
         }
-        let result = self.send_call("file.write", request, within)?;
+        let result = self.send_call("file.write", request, CALL_TIMEOUT, until)?;
         Ok(result["bytes"].as_u64().unwrap_or(0) as usize)
     }
 
@@ -2161,6 +2209,31 @@ mod tests {
             attempt(&client).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(core.reached(), ["/bin/sh", name]);
         }
+    }
+
+    #[test]
+    fn what_cannot_be_sent_before_the_deadline_is_not_sent_after_it() {
+        let core = StandIn::new(Kind::Posix);
+        let client = core.client.posix_only();
+        attempt(&client, "git").unwrap();
+        core.reached();
+        core.slow.lock().push("machine.list");
+        let write = std::thread::spawn(move || {
+            let params = json!({ "on": "box", "path": "/a", "data": "" });
+            client.call_within("file.write", params, SLOW * 2)
+        });
+        // Once it has asked which machine this is, and until its time is up,
+        // the connection is taken: it gets that far, and is held up there.
+        std::thread::sleep(SLOW / 2);
+        let taken = core.client.inner.writer.lock();
+        std::thread::sleep(SLOW * 2);
+        // It does not wait for the connection longer than it was given.
+        assert!(write.is_finished());
+        drop(taken);
+        let result = write.join().unwrap();
+        assert_eq!(result, Err(HcError::Timeout("file.write".into())));
+        assert_eq!(core.reached_in_the_end(), [""; 0]);
+        assert!(core.client.inner.pending.lock().is_empty());
     }
 
     #[test]

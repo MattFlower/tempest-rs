@@ -1015,3 +1015,48 @@ fn what_a_sign_in_sends_is_not_shown_when_it_is_refused() {
     assert!(detail.contains("&code=[REDACTED]&"), "{detail}");
     assert!(detail.ends_with("&code_verifier=[REDACTED]"), "{detail}");
 }
+
+#[test]
+fn archiving_with_a_link_saved_with_the_key_does_not_show_it() {
+    const KEY: &str = "lin_api_example12345";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let trackers = tempest_core::config::PerTracker {
+        linear: LinearIssueProvider::new(client.clone()),
+        ptrack: LinearIssueProvider::new(client),
+    };
+    // Saved by an earlier version, as a server that repeated the key gave it.
+    let linked = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Linear,
+        number: 0,
+        title: "Repeats the key".into(),
+        url: String::new(),
+        repo_slug: None,
+        identifier: Some(format!("TEM-83 {KEY}")),
+    };
+    let archive = || {
+        let settings = tempest_core::config::RepoSettings::default();
+        tempest_linear::finish_issue(&trackers, &settings, Some(linked.clone()), "tem-83")
+    };
+
+    // The tracker answers that there is no such issue, naming it in the error.
+    let (Some(warning), None) = archive() else { panic!("expected a warning") };
+    assert_eq!(
+        warning,
+        "Archived tem-83, but could not move Linear issue TEM-83 [REDACTED] to \"Done\": \
+         Linear: No Linear issue TEM-83 [REDACTED] found."
+    );
+
+    // The tracker cannot be reached.
+    drop(fake);
+    let (Some(warning), None) = archive() else { panic!("expected a warning") };
+    assert!(
+        warning
+            .starts_with("Archived tem-83, but could not move Linear issue TEM-83 [REDACTED] to"),
+        "{warning}"
+    );
+    assert!(!warning.contains(KEY), "{warning}");
+}

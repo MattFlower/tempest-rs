@@ -1881,6 +1881,11 @@ impl Control {
                 "It starts from {base} on {machine}: commits not pushed from this Mac are not in it."
             ));
         }
+        if let Some(error) = &started.list_error {
+            warnings.push(format!(
+                "It was made, but {machine} could not list its worktrees afterwards: {error}"
+            ));
+        }
         let title_note = params.title.as_ref().map(|_| {
             "Titles are not kept for worktrees on SSH hosts yet; it is listed by its name."
                 .to_owned()

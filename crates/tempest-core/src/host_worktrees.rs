@@ -1375,7 +1375,8 @@ pub struct StartedHostWorktree {
     pub created: CreatedHostWorktree,
     /// The repository's working copies, the new one among them. Only the
     /// new one if there is a `list_error`, so nothing is to be taken for gone
-    /// because it is not here ([`crate::hosts::HostFolders::add_listed`]).
+    /// because it is not here ([`crate::hosts::HostFolders::add_listed`]), and
+    /// without its branch: the prepare script may have checked out another.
     pub listed: HostListing,
     /// The machine could not list them. The worktree exists all the same.
     pub list_error: Option<String>,
@@ -1433,10 +1434,7 @@ pub fn start_worktree(
     let (listed, list_error) = match list_worktrees(runner, &repo) {
         Ok(listed) => (listed, None),
         Err(error) => {
-            let new = ListedHostWorktree {
-                path: created.path.clone(),
-                branch: Some(created.branch.clone()),
-            };
+            let new = ListedHostWorktree { path: created.path.clone(), branch: None };
             (HostListing { asked: made, answered: made, worktrees: vec![new] }, Some(error))
         }
     };
@@ -2459,16 +2457,15 @@ mod tests {
         assert_eq!(started.list_error.as_deref(), Some("connection lost"));
         let unprepared = started.prepare_error.unwrap();
         assert!(unprepared.contains("could not be run: connection lost"), "{unprepared}");
-        let new = ListedHostWorktree {
-            path: started.created.path.clone(),
-            branch: Some("me/one".to_owned()),
-        };
+        // Nobody could look which branch the prepare script left it on.
+        let mut new = ListedHostWorktree { path: started.created.path.clone(), branch: None };
         assert_eq!(started.listed.worktrees, std::slice::from_ref(&new));
         // An answer from before it was made does not count against it.
         assert!(started.listed.answered > before);
 
         let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
         assert_eq!(listed.len(), 2);
+        new.branch = Some("me/one".to_owned());
         assert!(listed.contains(&new), "git calls it the same: {listed:?}");
     }
 

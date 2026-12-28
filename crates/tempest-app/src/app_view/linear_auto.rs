@@ -5505,7 +5505,8 @@ mod tests {
         let path = format!("ssh://box{folder}");
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
-            assert!(core.host_folders.find(&path).is_some(), "it is in the sidebar");
+            let kept = core.host_folders.find(&path).expect("it is in the sidebar");
+            assert_eq!(kept.branch, None, "nobody could look which it has out");
             assert!(core.issue_links.contains_key(&path), "it is the ticket's");
             let told = core.notice.as_deref().unwrap_or_default();
             assert_eq!(told.matches("could not list its worktrees").count(), 1, "{told}");
@@ -5517,6 +5518,41 @@ mod tests {
         std::fs::write(&config, broken.replace("[broken\n", "")).unwrap();
         assert_eq!(poll(&view, &repo, 2, cx), None);
         assert_eq!(made(), [folder.as_str()]);
+
+        // Another can be listed once it is made, but no more once the prepare
+        // script has checked out a branch of its own: the one it was made on is
+        // not shown, nor offered to be deleted with it.
+        std::fs::remove_file(far("tempest/repos/app/.git/hooks/post-checkout")).unwrap();
+        let settings = tempest_core::config::RepoSettings {
+            prepare_script: "git switch -q -c elsewhere && \
+                             echo '[broken' >> \"$(git rev-parse --git-common-dir)/config\""
+                .to_owned(),
+            ..Default::default()
+        };
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.placement.as_mut().unwrap().max_working_agents = Some(2);
+                let manager = core.manager.clone().unwrap();
+                manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+            })
+        });
+        add_issue(&fake, "TEM-2", "Fix that", &["linux"]);
+        assert_eq!(poll(&view, &repo, 3, cx), None);
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
+        let second = made().into_iter().find(|made| made != folder).expect("it has one too");
+        let head = std::fs::read_to_string(
+            far("tempest/repos/app/.git/worktrees")
+                .join(Path::new(&second).file_name().unwrap())
+                .join("HEAD"),
+        );
+        assert_eq!(head.unwrap().trim(), "ref: refs/heads/elsewhere");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let kept = core.host_folders.find(&format!("ssh://box{second}"));
+            assert_eq!(kept.expect("it is in the sidebar").branch, None);
+            let told = core.notice.as_deref().unwrap_or_default();
+            assert!(told.contains("is not shown for now, as box could not list"), "{told}");
+        });
     }
 
     #[gpui_kit::test]

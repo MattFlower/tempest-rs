@@ -1131,13 +1131,15 @@ pub struct HostFolders {
     #[serde(skip)]
     pub seen: HashMap<String, Instant>,
     /// When the answer that each worktree follows was asked for, by worktree
-    /// path, or when it was taken out of the sidebar. An answer asked for no
-    /// later does not change it. Those that are gone stay in it, or such an
-    /// answer would list them again. Not saved, as `seen` is not.
+    /// path, or when the user took it out of the sidebar. An answer asked for
+    /// no later does not change it. Those that are no longer kept stay in it, or
+    /// such an answer would list one that was taken out again. Not saved, as
+    /// `seen` is not.
     #[serde(skip)]
     pub as_of: HashMap<String, Instant>,
     /// The same for the list of all worktrees of each repository, by the
-    /// worktree path of its main checkout.
+    /// worktree path of its main checkout. An older answer of that repository
+    /// does not list what was not in it.
     #[serde(skip)]
     pub synced: HashMap<String, Instant>,
 }
@@ -1531,7 +1533,7 @@ impl HostFolders {
             return (Vec::new(), false);
         };
         let mut gone = Vec::new();
-        let (seen, as_of) = (&mut self.seen, &mut self.as_of);
+        let seen = &mut self.seen;
         self.folders.retain(|folder| {
             let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
             if !ours || listing.worktrees.iter().any(|worktree| worktree.path == folder.path) {
@@ -1542,11 +1544,12 @@ impl HostFolders {
                 return true;
             }
             seen.remove(&path);
-            as_of.insert(path.clone(), listing.asked);
             gone.push(path);
             false
         });
         let changed = self.add_listed(machine, repo_path, listing) || !gone.is_empty();
+        // This alone says that those are gone, not `as_of`: another repository
+        // can have one at the same path by now, which this list does not tell.
         let synced = self.synced.entry(main).or_insert(listing.asked);
         *synced = listing.asked.max(*synced);
         (gone, changed)
@@ -3772,8 +3775,17 @@ mod tests {
         // that one's newest list: an answer from then does not take it back.
         let mut kept = first();
         kept.sync_worktrees("box", "/other", &listing(start, 2..3, &others));
-        kept.sync_worktrees("box", "/r", &listing(start, 6..7, &[("/r", Some("main"))]));
+        let without_it = listing(start, 6..7, &[("/r", Some("main"))]);
+        kept.sync_worktrees("box", "/r", &without_it);
         assert!(!kept.add_listed("box", "/r", &listing(start, 4..5, &on("old"))));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+
+        // That one's list does not say whether another repository has it now.
+        // An answer that does is used, though it was asked for before that.
+        let mut kept = first();
+        let (gone, _) = kept.sync_worktrees("box", "/r", &without_it);
+        assert_eq!(gone, ["ssh://box/task"]);
+        assert!(kept.add_listed("box", "/other", &listing(start, 4..5, &others)));
         assert_eq!(task(&kept), is("/other", "theirs"));
     }
 
@@ -3813,17 +3825,15 @@ mod tests {
         let main = [("/r", Some("main"))];
         let with_task = [("/r", Some("main")), ("/task", Some("task"))];
         let other = [("/other", Some("main"))];
-        let others = [("/other", Some("main")), ("/task", Some("theirs"))];
         let is_there = |kept: &HostFolders| kept.find("ssh://box/task").is_some();
         let first = || two_repos(&listing(start, 0..1, &with_task), &listing(start, 0..1, &other));
 
-        // Its machine's git no longer lists it. Neither an older answer of its
-        // repository nor one of another that had it before says otherwise.
+        // Its machine's git no longer lists it, and an older answer of its
+        // repository does not say otherwise.
         let mut kept = first();
         let (gone, _) = kept.sync_worktrees("box", "/r", &listing(start, 4..5, &main));
         assert_eq!(gone, ["ssh://box/task"]);
         assert!(!kept.add_listed("box", "/r", &listing(start, 2..3, &with_task)));
-        assert!(!kept.add_listed("box", "/other", &listing(start, 2..3, &others)));
         assert!(!is_there(&kept));
         // It was made and deleted again between two answers.
         kept.sync_worktrees("box", "/r", &listing(start, 8..9, &main));

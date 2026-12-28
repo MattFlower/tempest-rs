@@ -1142,17 +1142,31 @@ impl AppCore {
             let from = paths.clone();
             let launches = cx
                 .background_executor()
-                .spawn(async move { load_pending_launches(&from) })
+                .spawn(async move {
+                    let launches = load_pending_launches(&from).into_values();
+                    let with_state = launches.map(|launch| (launch.is_started(&from), launch));
+                    with_state.collect::<Vec<_>>()
+                })
                 .await;
             let Ok(ticket_hosts) = this.update(cx, |this, _| {
-                this.ticket_hosts(&repo, manager.clone(), agent_kind)
+                let hosts = this.ticket_hosts(&repo, manager.clone(), agent_kind);
+                // Without its repository, or with only an agent to start and
+                // pickup off, nothing finds out that a worktree is gone.
+                let is_seen_to = |started: Option<bool>, launch: &PendingLinearLaunch| {
+                    this.repos.iter().any(|repo| repo.path == launch.repo_path)
+                        && (started != Some(false)
+                            || this.auto_pickup_config(&launch.repo_path).is_some())
+                };
+                let counted = launches.iter().filter(|(started, launch)| {
+                    is_on_host(&launch.worktree_path) && is_seen_to(*started, launch)
+                });
+                hosts.count_launches(counted.map(|(_, launch)| {
+                    (launch.worktree_path.clone(), launch.repo_path == repo.path)
+                }));
+                hosts
             }) else {
                 return;
             };
-            let on_hosts = launches.values().filter(|launch| is_on_host(&launch.worktree_path));
-            ticket_hosts.count_launches(on_hosts.map(|launch| {
-                (launch.worktree_path.clone(), launch.repo_path == repo.path)
-            }));
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
@@ -1173,8 +1187,10 @@ impl AppCore {
 
                     // Recover any worktrees created before a crash/restart whose
                     // agent launch never completed (`linear-pending-launches.json`).
-                    let pending_for_repo =
-                        launches.into_values().filter(|entry| entry.repo_path == repo.path);
+                    let pending_for_repo = launches
+                        .into_iter()
+                        .map(|(_, entry)| entry)
+                        .filter(|entry| entry.repo_path == repo.path);
                     for entry in pending_for_repo {
                         match entry.is_started(&paths) {
                             Some(false) => {}
@@ -1191,7 +1207,8 @@ impl AppCore {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
                                 Ok(Found::NotOurs(why)) => {
-                                    failed_issues.push(give_up(&paths, &ticket_hosts, &entry, &why));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
@@ -1260,7 +1277,8 @@ impl AppCore {
                             match refused {
                                 Ok(None) => {}
                                 Ok(Some(why)) => {
-                                    failed_issues.push(give_up(&paths, &ticket_hosts, &entry, &why));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
@@ -1351,7 +1369,8 @@ impl AppCore {
                                     });
                                 }
                                 Err(err) if err.code == NOT_THE_WORKTREE => {
-                                    failed_issues.push(give_up(&paths, &ticket_hosts, &entry, &err.message));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &err.message);
+                                    failed_issues.push(told);
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
@@ -5015,12 +5034,38 @@ mod tests {
         }
         // 2. Another repository's takes no place here, but its ticket is taken.
         let another = SourceRepo { id: "another".into(), path: "/another".into(), ..repo.clone() };
+        let core = |change: &dyn Fn(&mut super::AppCore), cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
+        };
+        core(&|core| core.repos.push(another.clone()), cx);
         leave_launches(&paths, &[(path, "TEM-1", &another, true)], &MadeFrom::default());
         assert_eq!(poll(1, cx), ["TEM-2"]);
         // 3. With one more place, one more ticket is taken, and not the same.
         leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
         assert_eq!(poll(2, cx), ["TEM-2"]);
         assert_eq!(poll(3, cx), ["TEM-2", "TEM-3"]);
+        // 4. One that waits for another repository's pickup to start its agent
+        //    counts while that is on. Off, nothing sees to it.
+        let pickup = |on: bool, cx: &mut gpui_kit::VisualTestContext| {
+            let config = LinearRepoConfig { auto_pickup: Some(on), ..Default::default() };
+            let set = |core: &mut super::AppCore| {
+                let settings = core.repo_settings.entry(another.path.clone()).or_default();
+                settings.linear = Some(config.clone());
+            };
+            core(&set, cx);
+        };
+        leave_launches(&paths, &[(path, "TEM-1", &another, false)], &MadeFrom::default());
+        pickup(true, cx);
+        assert_eq!(poll(5, cx), ["TEM-2", "TEM-3"]);
+        pickup(false, cx);
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        // 5. Nor does anything see to one whose repository was removed.
+        add_issue(&fake, "TEM-4", "Fix it", &[]);
+        let path = "ssh://box/home/me/another";
+        leave_launches(&paths, &[(path, "TEM-4", &another, true)], &MadeFrom::default());
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        core(&|core| core.repos.retain(|repo| repo.path != another.path), cx);
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3", "TEM-4"]);
     }
 
     #[gpui_kit::test]

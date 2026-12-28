@@ -2260,6 +2260,35 @@ for f do
   echo $((n + 1 - e))
 done | awk '{s+=$1} END {print s+0}'"#;
 
+/// `git check-attr --source "$1"` for the paths in the other arguments, with a git
+/// before 2.40, which does not have it: that one is given an index of the commit to
+/// read `.gitattributes` from.
+const ATTRS_AT_SCRIPT: &str = r#"d=$(mktemp -d "${TMPDIR:-/tmp}/tempest-attr.XXXXXX") || exit 1
+trap 'rm -rf "$d"' EXIT
+trap 'exit 1' HUP INT TERM
+export GIT_INDEX_FILE="$d/index"
+git read-tree "$1" || exit 1
+shift
+git check-attr --cached -z linguist-generated linguist-vendored -- "$@""#;
+
+/// What `.gitattributes` said of `paths` at the commit `base`.
+fn linguist_attrs_at(
+    runner: &dyn HostRunner,
+    worktree: &str,
+    base: &str,
+    paths: &[&str],
+) -> Result<RunOutput, String> {
+    let ask =
+        ["check-attr", "--source", base, "-z", "linguist-generated", "linguist-vendored", "--"];
+    let said = git(runner, worktree, &[&ask, paths].concat(), SLOW)?;
+    // An option it does not know.
+    if said.code != Some(129) {
+        return Ok(said);
+    }
+    let ask = ["/bin/sh", "-c", ATTRS_AT_SCRIPT, "sh", base];
+    runner.run(&[&ask, paths].concat(), Some(worktree), SLOW)
+}
+
 /// What the working copy whose top is `worktree` changed since `base`, committed
 /// or not, new files included, as the same counts are made for one here. At the
 /// top `diff.relative` leaves nothing out, so `--no-relative` is not given: a git
@@ -2345,17 +2374,7 @@ pub fn changes_since(
             .filter(|p| matches!(merged.get(*p), None | Some(LinguistAttrOverride::Unspecified)))
             .collect();
         for chunk in deleted_unspecified.chunks(200) {
-            let mut args = vec![
-                "check-attr",
-                "--source",
-                base,
-                "-z",
-                "linguist-generated",
-                "linguist-vendored",
-                "--",
-            ];
-            args.extend_from_slice(chunk);
-            if let Ok(base_attr) = git(runner, worktree, &args, SLOW)
+            if let Ok(base_attr) = linguist_attrs_at(runner, worktree, base, chunk)
                 && base_attr.succeeded()
             {
                 base_attr.require_complete_utf8("git check-attr")?;
@@ -2855,6 +2874,7 @@ diff*)
   for arg; do
     [ "$arg" != --no-relative ] || { echo 'usage: git diff [<options>]' >&2; exit 129; }
   done ;;
+'check-attr --source') echo "error: unknown option \`source'" >&2; exit 129 ;;
 esac
 exec git "$@"
 "#;
@@ -3050,11 +3070,12 @@ mod tests {
         );
         let changed2 = changes_since(&runner, &made2.path, &gen_base).unwrap();
         // `.gitattributes` (-1 deletion), `a.txt` (-1 old deletion, +2 new untracked lines, 1 file);
-        // `retired.ts` (-3 deletions) is excluded via `--source <base>`.
+        // `retired.ts` (-3 deletions) is excluded by the rule at the base.
         assert_eq!(
             changed2.stats,
             crate::vcs::DiffStats { additions: 2, deletions: 2, files_changed: 2 }
         );
+        assert_eq!(changes_since(&old, &made2.path, &gen_base).as_ref(), Ok(&changed2));
         drop(dir);
     }
 

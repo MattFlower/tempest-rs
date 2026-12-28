@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::diff_filter::{
-    LinguistAttrOverride, encode_nul_byte_paths, parse_linguist_check_attr_z_bytes,
-    parse_numstat_z_bytes, should_include_bytes_in_diff_stats,
+    LinguistAttrOverride, encode_nul_byte_paths, linguist_attrs_at,
+    parse_linguist_check_attr_z_bytes, parse_numstat_z_bytes, should_include_bytes_in_diff_stats,
 };
 use super::{
     BRANCH_MOVED_ERROR, BaseSpec, BranchAt, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR,
@@ -327,19 +327,9 @@ impl GitProvider {
             .collect();
         if !missing_unspecified.is_empty() {
             let base_stdin = encode_nul_byte_paths(missing_unspecified);
-            if let Ok((0, base_out, _)) = self.run_raw_with_stdin(
-                &[
-                    "check-attr",
-                    "--source",
-                    base_commit,
-                    "--stdin",
-                    "-z",
-                    "linguist-generated",
-                    "linguist-vendored",
-                ],
-                toplevel,
-                &base_stdin,
-            ) {
+            if let Some(base_out) =
+                linguist_attrs_at(&self.git, &[], toplevel, base_commit, &base_stdin)
+            {
                 for (path_b, val) in parse_linguist_check_attr_z_bytes(&base_out) {
                     map.entry(path_b).or_insert(val);
                 }
@@ -1937,18 +1927,22 @@ mod tests {
         let base = git.resolve_base(&BaseSpec::Trunk, None).unwrap();
 
         // 1. Retiring a generated file AND removing its `.gitattributes` rule in the same
-        // branch must still exclude the deleted generated file via `--source <base>`.
+        // branch must still exclude the deleted generated file by the rule at the base,
+        // also with a git that has no `check-attr --source`.
         let retire_wt = worktrees.join("retire");
         git.create_worktree_at("retire", &retire_wt, "retire", &base.commit).unwrap();
         sh(&retire_wt, "git rm -q legacy_gen.ts .gitattributes && git commit -q -m 'retire'");
-        assert_eq!(
-            git.diff_stats(&retire_wt).unwrap(),
-            DiffStats { additions: 0, deletions: 1, files_changed: 1 }
-        );
-        assert_eq!(
-            git.diff_stats_from(&retire_wt, &base.commit).unwrap(),
-            DiffStats { additions: 0, deletions: 1, files_changed: 1 }
-        );
+        let old_git = Tool::new("git", None, old_git_resolver(&root));
+        for git in [&git, &GitProvider::new(&repo, old_git)] {
+            assert_eq!(
+                git.diff_stats(&retire_wt).unwrap(),
+                DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+            );
+            assert_eq!(
+                git.diff_stats_from(&retire_wt, &base.commit).unwrap(),
+                DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+            );
+        }
 
         // 2. Staged deletion (`git rm replaced.txt`) plus a brand-new untracked file at
         // the exact same path must count both the old deletions and the new untracked

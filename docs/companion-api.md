@@ -616,7 +616,9 @@ is refused with `shell_input_off` unless all of these hold:
 
 While a message waits for text being typed on the Mac, the daemon looks
 again ten times a second, and withdraws it if 2 or 3 stops holding or
-the phone is removed. The answer is then `delivery_unknown`.
+the phone is removed. The answer is then `delivery_unknown`, and says that
+the message may or may not have been typed: herdr-core can have typed it just
+before it was withdrawn, on the Mac or on an SSH host, and may not say so.
 
 herdr-core only acts on that from 0.1.20: an older one types the message
 all the same. So with an older core running, `send` to an agent on the Mac
@@ -631,12 +633,13 @@ old (tried, 0.1.18 to 0.1.23).
 helper that `Control::send` runs there, and hanging up here reaches neither.
 So the daemon tells the helper to withdraw the message (`Withdrawal`), which
 hangs up on its own core and says so. The helper also withdraws it when it has
-heard nothing from the Mac for ten seconds: the connection may be lost, or the
-daemon gone, and then nobody looks whether the agent is still one. The helper
-says which herdr-core is running there, and when that is older than 0.1.20, or
-does not say, `send` is refused with `herdr_core_too_old` before the message
-leaves the Mac. The `message` then has the command that updates it, also to be
-run on the Mac: `HC_SESSION=tempest hc machine update <machine>`.
+heard nothing from the Mac for about ten seconds (not a hard limit: word that
+comes late, but before it has given up, still counts): the connection may be
+lost, or the daemon gone, and then nobody looks whether the agent is still one.
+The helper says which herdr-core is running there, and when that is older than
+0.1.20, or does not say, `send` is refused with `herdr_core_too_old` before the
+message leaves the Mac. The `message` then has the command that updates it, also
+to be run on the Mac: `HC_SESSION=tempest hc machine update <machine>`.
 
 **With "Allow typing into shells" on** (from 0.53), rules 2 and 3 are not
 applied: the user has said a phone may run commands, so `send`, `keys` and
@@ -661,7 +664,7 @@ What this does not catch:
 - An editor the agent has opened over itself (Claude's Ctrl-G, which no
   named key can press). What is sent goes into the editor.
 - A change in the few milliseconds between looking and typing. For an agent
-  on an SSH host that is as long as the connection takes, and up to ten
+  on an SSH host that is as long as the connection takes, and about ten
   seconds when it is lost while a message waits there. If the host does not
   confirm that it withdrew a message, the `delivery_unknown` says that it may
   still be typed.

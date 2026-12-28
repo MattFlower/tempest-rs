@@ -568,8 +568,8 @@ impl GitProvider {
             let Ok(git_dir) = git_dir.canonicalize() else { continue };
             if !found.contains(&git_dir) {
                 found.push(git_dir);
-                self.checked_out_submodules(&submodule, found)?;
             }
+            self.checked_out_submodules(&submodule, found)?;
         }
         Ok(())
     }
@@ -580,46 +580,74 @@ impl GitProvider {
         // Its own work tree can be gone, which is an error. Any other will do.
         let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
         let run = |args: &[&str]| self.run(&[&in_it[..], args].concat(), &self.repo_path);
-        let read = |name: &str| std::fs::read(git_dir.join(name)).unwrap_or_default();
-
-        // A tag may be the user's own or have come from the remote, which is
-        // not to be told. So none counts as a copy, and one is looked at only
-        // if it is on a commit that was made here.
-        let log = read("logs/HEAD");
+        let log = std::fs::read(git_dir.join("logs/HEAD")).unwrap_or_default();
         let log = String::from_utf8_lossy(&log);
-        let made_here: Vec<&str> = log
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(_, action)| action.starts_with("commit"))
-            .filter_map(|(ids, _)| ids.split(' ').nth(1))
-            .collect();
-        let tags = match made_here.is_empty() {
-            true => String::new(),
-            false => run(&["for-each-ref", "--format=%(objectname) %(*objectname)", "refs/tags"])?,
-        };
-        let tagged = tags.split_whitespace().filter(|commit| made_here.contains(commit));
+        let log = HeadLog::parse(&log);
 
-        // A commit fetched by its name, as for a shallow submodule, is on no
-        // branch. What was fetched from the repository itself is no copy, and
-        // what was fetched can be gone by now.
-        let fetched = read("FETCH_HEAD");
-        let fetched = String::from_utf8_lossy(&fetched);
-        let fetched = fetched.lines().filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let (commit, from) = (parts.next()?, parts.nth(1)?);
-            let from = from.rsplit(" of ").next()?;
-            let is_remote = from.contains(':') && !from.starts_with(['.', '/']);
-            (is_remote && is_commit_id(commit)).then_some(commit)
-        });
-        let fetched = fetched.filter(|commit| run(&["cat-file", "-e", commit]).is_ok());
+        // Its branches and its stash. Without a log from the start it cannot be
+        // told where the commit it is on came from either.
+        let mut kept = vec!["rev-list", "--max-count=1"];
+        kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
+        let has_head = run(&["rev-parse", "--quiet", "--verify", "HEAD^{commit}"]).is_ok();
+        let head = has_head.then_some("HEAD");
+        kept.extend(head.filter(|_| !log.is_whole));
+        kept.extend(["--not", "--remotes"]);
+        if !run(&kept)?.trim().is_empty() {
+            return Ok(true);
+        }
+        if log.made_here.is_empty() {
+            return Ok(false);
+        }
+        // What is on no branch: the commit it is on, those that were left
+        // without one, which the repository around it can still point to, and
+        // tagged ones. Most of these came from the remote, as with a submodule
+        // that is kept at a tag or was fetched by commit. The log tells.
+        let mut loose = vec!["rev-list", "--ignore-missing", "--tags"];
+        loose.extend(head);
+        loose.extend(&log.left_loose);
+        loose.extend(["--not", "--remotes"]);
+        Ok(run(&loose)?.lines().any(|commit| log.made_here.contains(commit)))
+    }
+}
 
-        // Its branches, its stash and `HEAD`.
-        let mut args = vec!["rev-list", "--max-count=1"];
-        args.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--all"]);
-        args.extend(tagged);
-        args.extend(["--not", "--remotes"]);
-        args.extend(fetched);
-        Ok(!run(&args)?.trim().is_empty())
+/// What a repository's log of its `HEAD` tells of where commits came from.
+struct HeadLog<'a> {
+    /// The commits made in it, and not fetched into it.
+    made_here: HashSet<&'a str>,
+    /// Those it was on without a branch when it went to another.
+    left_loose: Vec<&'a str>,
+    /// Whether it goes back to when the repository was made: git drops old entries.
+    is_whole: bool,
+}
+
+impl<'a> HeadLog<'a> {
+    fn parse(log: &'a str) -> Self {
+        let mut found =
+            HeadLog { made_here: HashSet::new(), left_loose: Vec::new(), is_whole: false };
+        for (number, line) in log.lines().enumerate() {
+            let Some((ids, action)) = line.split_once('\t') else { continue };
+            let mut ids = ids.split(' ');
+            let (Some(from), Some(to)) = (ids.next(), ids.next()) else { continue };
+            if number == 0 {
+                found.is_whole = from.bytes().all(|byte| byte == b'0');
+            }
+            if let Some(moved) = action.strip_prefix("checkout: moving from ")
+                && moved.split(' ').next() == Some(from)
+                && !found.left_loose.contains(&from)
+            {
+                found.left_loose.push(from);
+            }
+            // Everything else makes one: `commit`, `cherry-pick`, `revert`, `am`,
+            // a merge that is one, a step of a rebase.
+            let only_moves = ["clone", "checkout", "reset"].iter().any(|it| action.starts_with(it))
+                || action.contains("(start)")
+                || action.ends_with("Fast-forward")
+                || action.ends_with("fast-forward");
+            if !only_moves {
+                found.made_here.insert(to);
+            }
+        }
+        found
     }
 }
 
@@ -1284,6 +1312,75 @@ fn parse_worktree_list(output: &[u8], end: u8) -> Vec<WorktreeEntry> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    #[test]
+    fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sh = |dir: &Path, script: &str| {
+            let script = format!(
+                "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+                 GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=t \
+                 GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=t@e.test \
+                 GIT_CONFIG_KEY_2=protocol.file.allow GIT_CONFIG_VALUE_2=always \
+                 GIT_CONFIG_KEY_3=commit.gpgsign GIT_CONFIG_VALUE_3=false\n\
+                 new() {{ git commit -q --allow-empty -m \"$1\"; }}\n{script}"
+            );
+            let mut shell = std::process::Command::new("sh");
+            let out = shell.args(["-c", &script]).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        // One submodule at a tag that is on no branch, and a shallow one at a
+        // commit that is not the last of its branch.
+        sh(
+            &root,
+            "git init -q -b main lib; cd lib; new a; new b; new c
+             echo x > x; git add x; git checkout -q -b topic; new topic; git commit -q --amend -m x
+             git checkout -q main 2> /dev/null; git checkout -q --detach; new release; git tag v1
+             git checkout -q main; cd ..
+             git init -q -b main app; cd app; new first
+             for name in tagged shallow; do git submodule --quiet add file://$PWD/../lib $name; done
+             git -C tagged checkout -q v1; git -C shallow checkout -q HEAD~1
+             git config -f .gitmodules submodule.shallow.shallow true; git add -A; new submodules",
+        );
+        let provider = GitProvider::new(&root.join("app"), tool("git"));
+        let cases = [
+            ("as it was cloned", "true", false),
+            ("fetched since", "git -C shallow fetch -q; git -C tagged fetch -q", false),
+            ("a commit left without a branch", "cd tagged; new own; git checkout -q v1", true),
+            ("still on it", "cd shallow; new own", true),
+            (
+                "a tagged cherry-pick",
+                "cd tagged; git checkout -q -b own; git cherry-pick --allow-empty origin/topic
+                 git tag own; git checkout -q v1; git branch -q -D own",
+                true,
+            ),
+            (
+                "one that was thrown away",
+                "cd tagged; git checkout -q -b own; new own; git checkout -q v1; git branch -q -D own",
+                false,
+            ),
+            ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
+            ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
+            (
+                "in a repository inside a submodule",
+                "cd tagged; git init -q inner; cd inner; new own; cd ..
+                 git -c advice.addEmbeddedRepo=false add inner; new inner
+                 git push -q origin HEAD:refs/heads/inner",
+                true,
+            ),
+        ];
+        for (number, (what, script, expected)) in cases.into_iter().enumerate() {
+            let path = root.join(format!("wt-{number}"));
+            let add = format!(
+                "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
+                path.display()
+            );
+            sh(&root.join("app"), &add);
+            sh(&path, script);
+            assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(expected), "{what}");
+        }
+    }
 
     #[test]
     fn parses_the_worktree_list() {

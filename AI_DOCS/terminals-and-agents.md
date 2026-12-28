@@ -274,9 +274,11 @@ look for both before anything is ended.
   they are into the working-copy commit, so the last one has to be the one checked.
 - Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
   forces it only after that has failed and a second look has found nothing changed, and
-  no submodule with commits or stashes of its own (`has_commits_only_in_submodules`; a
-  tag is no copy, since it may be the user's own): its repository is deleted with the
+  no submodule with commits or stashes of its own (`has_commits_only_in_submodules`): its repository is deleted with the
   worktree, and `git status` says nothing of them.
+  A commit on no remote branch may still have come from the remote, as with a
+  submodule kept at a tag. The submodule's log of its `HEAD` tells (`HeadLog`): only
+  what was made there counts, and without a whole log the commit it is on does.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
   losing its uncommitted changes was confirmed, which forces it. A submodule's commits
   are then asked about too.

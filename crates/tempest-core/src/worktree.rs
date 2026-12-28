@@ -2720,11 +2720,6 @@ mod tests {
 
     #[test]
     fn a_worktree_with_submodules_is_archived_unless_one_has_changes() {
-        fn sh_output(dir: &Path, command: &str) -> String {
-            let mut shell = std::process::Command::new("sh");
-            let out = shell.args(["-c", command]).current_dir(dir).output().unwrap();
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        }
         let fixture = Fixture::new();
         let library = git_repo(&fixture.root, "library");
         let repo_path = git_repo(&fixture.root, "app");
@@ -2779,12 +2774,13 @@ mod tests {
             ("echo more >> file.txt && git stash -q", "git stash drop -q"),
             // A tag of the user's own is no copy, nor is what was fetched from here.
             (
-                "git commit -q --allow-empty -m own && git tag own && git checkout -q HEAD~1",
+                "git checkout -q -b own && git commit -q --allow-empty -m own && git tag own \
+                 && git checkout -q - && git branch -q -D own",
                 "git tag -d own > /dev/null",
             ),
             (
                 "git checkout -q -b own && git commit -q --allow-empty -m own \
-                 && git fetch -q . own:other && git checkout -q --detach HEAD~1",
+                 && git fetch -q . own:other && git checkout -q -",
                 "git branch -q -D own other",
             ),
         ] {
@@ -2796,7 +2792,7 @@ mod tests {
         }
 
         // Agreeing to lose uncommitted changes is not agreeing to lose commits.
-        sh(&lib, "git tag own && git commit -q --allow-empty -m own && git tag -f own > /dev/null");
+        sh(&lib, "git checkout -q -b own && git commit -q --allow-empty -m own");
         std::fs::write(path.join("lib/new.txt"), "new").unwrap();
         let mut discard = |changes, submodules| {
             manager.archive_worktree_deleting_branch(
@@ -2810,13 +2806,9 @@ mod tests {
         let changed = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
         assert_eq!(discard(false, true), Err(changed));
         std::fs::remove_file(path.join("lib/new.txt")).unwrap();
-        sh(&lib, "git tag -d own > /dev/null && git checkout -q --detach HEAD~1");
+        sh(&lib, "git checkout -q - && git branch -q -D own");
 
-        // What was fetched once can be gone, and a repository can be committed
-        // without `.gitmodules` listing it.
-        let git_dir = path.join(sh_output(&lib, "git rev-parse --absolute-git-dir"));
-        let gone = format!("{}\t\thttps://forge.test/lib\n", "1".repeat(40));
-        std::fs::write(git_dir.join("FETCH_HEAD"), gone).unwrap();
+        // A repository can be committed without `.gitmodules` listing it.
         sh(path, "git clone -q lib unlisted && git add unlisted 2> /dev/null");
         sh(path, "git commit -q -m unlisted");
 

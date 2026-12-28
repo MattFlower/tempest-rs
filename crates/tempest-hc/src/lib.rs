@@ -99,15 +99,20 @@ impl Foreground {
         }
         let mut args = self.argv.iter().skip(1).map(String::as_str);
         while let Some(arg) = args.next() {
-            let takes_the_next = match arg.strip_prefix('-') {
-                None => return false,
-                Some(long) if long.starts_with("-command") => return false,
-                Some(long) if long.starts_with('-') => {
-                    matches!(arg, "--rcfile" | "--init-file" | "--config" | "--env-config")
-                }
-                Some(letters) if letters.contains('c') => return false,
-                Some(letters) => letters.ends_with(['o', 'O']),
+            // An option not known to take the next one leaves it to be looked
+            // at: better to call a prompt busy than a command a prompt.
+            let takes_the_next = matches!(
+                arg,
+                "-o" | "-O" | "--rcfile" | "--init-file" | "--config" | "--env-config"
+            );
+            let runs_something = match arg.strip_prefix('-') {
+                None => true,
+                Some(long) if long.starts_with('-') => long.starts_with("-command"),
+                Some(letters) => letters.contains(['c', 'C']),
             };
+            if runs_something {
+                return false;
+            }
             if takes_the_next {
                 args.next();
             }
@@ -2060,6 +2065,9 @@ mod tests {
         assert!(at_prompt("zsh", &["zsh", "-o", "vi"]));
         assert!(!at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "build.sh"]));
         assert!(!at_prompt("fish", &["fish", "--command=make"]));
+        assert!(at_prompt("pwsh", &["pwsh", "-NoLogo"]));
+        assert!(!at_prompt("pwsh", &["pwsh", "-NoLogo", "-c", "-1; Start-Sleep 600"]));
+        assert!(!at_prompt("bash", &["bash", "-eo", "pipefail", "build.sh"]));
         assert!(!at_prompt("bash", &["/bin/bash", "build.sh"]));
         assert!(!at_prompt("bash", &["bash", "-e", "./build.sh"]));
         assert!(!at_prompt("sh", &["sh", "-c", "make"]));

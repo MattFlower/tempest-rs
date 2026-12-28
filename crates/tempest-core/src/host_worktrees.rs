@@ -67,11 +67,20 @@ impl RunOutput {
     /// ([`without_secrets`]). Nothing is repeated of what was cut off, as half an address
     /// does not show where its sign-in is.
     pub fn reason(&self) -> String {
+        self.reason_without(str::to_owned)
+    }
+
+    /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
+    /// the text with the spaces around it: they can be a part of a secret.
+    fn reason_without(&self, hide: impl FnOnce(&str) -> String) -> String {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
         let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
-        without_secrets(said.trim())
+        if said.trim().is_empty() {
+            return String::new();
+        }
+        hide(&without_secrets(said.trim_matches(['\n', '\r']))).trim().to_owned()
     }
 }
 
@@ -211,7 +220,11 @@ fn git_ok(
     within: Duration,
 ) -> Result<String, String> {
     let out = git(runner, cwd, args, within)?;
-    let sub = args.first().copied().unwrap_or_default();
+    printed_by(args.first().copied().unwrap_or_default(), out)
+}
+
+/// What `git <sub>` printed, held to having succeeded.
+fn printed_by(sub: &str, out: RunOutput) -> Result<String, String> {
     if out.succeeded() {
         out.require_complete_utf8(&format!("git {sub}"))?;
         return Ok(out.stdout);
@@ -283,15 +296,26 @@ fn looks_like_token(part: &str) -> bool {
     part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some()
 }
 
-/// The address git on the machine goes to for `remote`, a remote's name or an
-/// address, after its own settings (`url.*.insteadOf`) have had their say:
-/// what it may name when that fails. Git contacts nothing to tell it. None
-/// when it cannot.
-pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) -> Option<String> {
-    if remote.starts_with('-') {
-        return None;
-    }
-    let out = runner.run(&["git", "ls-remote", "--get-url", remote], Some(cwd), QUICK).ok()?;
+/// What git on a machine was told to talk to. Git takes either in the same
+/// place, and a remote it does not know for an address.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// A remote of the repository, by its name.
+    Remote(&'a str),
+    Address(&'a str),
+}
+
+/// The address git on the machine goes to for `source`, after its own settings
+/// (`url.*.insteadOf`) have had their say: what it may name when that fails.
+/// Git contacts nothing to tell it. None when it cannot, or has no remote of
+/// that name (any more).
+fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<String> {
+    let ask = match source {
+        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => return None,
+        Source::Remote(name) => ["git", "remote", "get-url", name],
+        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
+    };
+    let out = runner.run(&ask, Some(cwd), QUICK).ok()?;
     if !out.succeeded() || !out.is_complete_utf8() {
         return None;
     }
@@ -299,26 +323,28 @@ pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) ->
     (!url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
 }
 
-/// What git said when talking to `remote` failed, to be shown: without what
-/// may be secret in the address it went to, however git or the server wrote it.
-/// [`RunOutput::reason`] hides that only where it finds an address. When the
+/// What git said when talking to `source` failed, to be shown: without what
+/// may be secret in the address it went to, and in one that is given, however
+/// git or the server wrote it. [`RunOutput::reason`] hides that only where it finds an address. When the
 /// address cannot be had, without every word that looks like a token.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
-    remote: &str,
+    source: Source,
     out: &RunOutput,
 ) -> String {
-    let reason = out.reason();
-    if reason.is_empty() {
-        return reason;
-    }
-    // One that was stopped is not asked about: the machine may be gone.
-    match out.code.and_then(|_| address_there(runner, cwd, remote)) {
-        // Its last part too: the repository's name is not told from a token.
-        Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), &reason),
-        None => without_token_like_words(&reason),
-    }
+    out.reason_without(|said| {
+        // One that was stopped is not asked about: the machine may be gone.
+        let said = match out.code.and_then(|_| address_there(runner, cwd, source)) {
+            // Its last part too: the repository's name is not told from a token.
+            Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), said),
+            None => without_token_like_words(said),
+        };
+        match source {
+            Source::Remote(_) => said,
+            Source::Address(url) => without_tokens_of(url, &said),
+        }
+    })
 }
 
 /// `said` with `…` for each word that looks like a token. A commit's name and
@@ -339,25 +365,40 @@ fn without_token_like_words(said: &str) -> String {
 
 /// What may be secret in an address besides its path: the password, the user
 /// name if it is not a plain word (a token can stand in its place), and what is
-/// given in the query and the fragment.
-fn secret_values(url: &str) -> Vec<&str> {
+/// given in the query and the fragment. That also with a space for each `+`,
+/// which is how a server reads one there.
+fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return Vec::new();
     };
-    // A password can have a `?` in it, and a query an `@`: both are guesses.
-    let authority = rest.split('/').next().unwrap_or_default();
+    // A password can have a `?` in it, and a query an `@`: where the query
+    // starts is a guess, so what each of them would give is looked for.
+    let to_path = rest.split('/').next().unwrap_or_default();
+    let queries = to_path.match_indices(['?', '#']).map(|(at, _)| at);
+    let sign_ins: BTreeSet<&str> = queries
+        .chain([to_path.len()])
+        .filter_map(|end| Some(to_path[..end].rsplit_once('@')?.0))
+        .collect();
     let mut values = Vec::new();
-    if let Some((sign_in, _)) = authority.rsplit_once('@') {
+    for sign_in in sign_ins {
         let (user, password) = sign_in.split_once(':').unwrap_or((sign_in, ""));
         let is_word = user.len() < 16 && user.chars().all(|c| c.is_ascii_alphabetic());
         if !is_word && !is_over_ssh(scheme) {
-            values.push(user);
+            values.push(Cow::Borrowed(user));
         }
-        values.push(password);
+        values.push(Cow::Borrowed(password));
     }
     if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme)) {
         let given = rest[at..].split(['?', '#', '&', ';']);
-        values.extend(given.map(|given| given.split_once('=').map_or(given, |(_, value)| value)));
+        for given in given {
+            let value = given.split_once('=').map_or(given, |(_, value)| value);
+            values.push(Cow::Borrowed(value));
+            let read = value.replace('+', " ");
+            // Nothing but spaces would be found in any message.
+            if read != value && !percent_decode(&read).trim().is_empty() {
+                values.push(Cow::Owned(read));
+            }
+        }
     }
     values.retain(|value| !value.is_empty());
     values
@@ -379,7 +420,7 @@ fn without_tokens_of(url: &str, said: &str) -> String {
 }
 
 /// [`without_tokens_of`] for these parts of an address's path, and these values.
-fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
+fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
     if parts.is_empty() && values.is_empty() {
         return said.to_owned();
     }
@@ -389,10 +430,8 @@ fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
-    let read = |texts: &[&str]| -> BTreeSet<String> {
-        texts.iter().map(|text| percent_decode(text)).collect()
-    };
-    let (read_parts, read_values) = (read(parts), read(values));
+    let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let read_values: BTreeSet<String> = values.iter().map(|value| percent_decode(value)).collect();
     // A short value can be in a word that has nothing to do with it.
     let alone = |value: &str, pattern: String| {
         let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
@@ -538,10 +577,11 @@ pub struct RepoProbe {
     pub origin: Option<String>,
 }
 
-/// The lines git printed, which end in `\n` alone, on Windows too. `str::lines`
-/// would also take a `\r` that a folder's name ends in.
-fn printed_lines(printed: &str) -> impl Iterator<Item = &str> {
-    printed.split_terminator('\n')
+/// The path that is all a program printed, without the end of its line: `\n`
+/// alone, on Windows too. A folder's name can have a line break in it, and end
+/// in one, in a `\r` or in a space.
+fn printed_path(printed: &str) -> &str {
+    printed.strip_suffix('\n').unwrap_or(printed)
 }
 
 /// The directory's own name for itself, links resolved, as git reports
@@ -558,31 +598,12 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
 }
 
 fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
-    // In English, to be told apart below.
-    let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute"];
-    let ask = [&ask[..], &["--show-toplevel", "--git-common-dir"]].concat();
-    let out = runner.run(&ask, Some(dir), QUICK)?;
-    if !out.succeeded() {
-        let reason = out.reason();
-        let is_plain = [
-            "not a git repository",
-            // A worktree whose repository is gone, as git 2.56 puts it.
-            "gitfile does not point to a valid repository",
-            "this operation must be run in a work tree",
-        ];
-        // How it starts: a folder it goes on to name can be called anything.
-        let fatal = reason.lines().find_map(|line| line.strip_prefix("fatal: "));
-        let is_plain = fatal.is_some_and(|said| is_plain.iter().any(|way| said.starts_with(way)));
-        return match out.code {
-            None => Err("git rev-parse took too long".to_owned()),
-            Some(_) if is_plain => Ok(None),
-            Some(_) if reason.is_empty() => Err("git rev-parse failed".to_owned()),
-            Some(_) => Err(reason),
-        };
-    }
-    out.require_complete_utf8("git rev-parse")?;
-    let mut lines = printed_lines(&out.stdout);
-    let (Some(toplevel), Some(common)) = (lines.next(), lines.next()) else {
+    // One at a time: where one path ends and the next begins cannot be told
+    // when a name has a line break in it.
+    let Some(toplevel) = ask_for_path(runner, dir, "--show-toplevel")? else {
+        return Ok(None);
+    };
+    let Some(common) = ask_for_path(runner, dir, "--git-common-dir")? else {
         return Ok(None);
     };
     // The main checkout holds the repository's `.git` directory.
@@ -611,7 +632,35 @@ fn read_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, St
         }
         None => None,
     };
-    Ok(Some(RepoProbe { main: main.to_owned(), toplevel: toplevel.to_owned(), origin }))
+    Ok(Some(RepoProbe { main: main.to_owned(), toplevel, origin }))
+}
+
+/// Ask `git rev-parse` for one path. `Ok(None)` when `dir` is not in a working
+/// copy, `Err` when git could not tell.
+fn ask_for_path(runner: &dyn HostRunner, dir: &str, which: &str) -> Result<Option<String>, String> {
+    // In English, to be told apart below.
+    let ask = ["env", "LC_ALL=C", "git", "rev-parse", "--path-format=absolute", which];
+    let out = runner.run(&ask, Some(dir), QUICK)?;
+    if !out.succeeded() {
+        let reason = out.reason();
+        let is_plain = [
+            "not a git repository",
+            // A worktree whose repository is gone, as git 2.56 puts it.
+            "gitfile does not point to a valid repository",
+            "this operation must be run in a work tree",
+        ];
+        // How it starts: a folder it goes on to name can be called anything.
+        let fatal = reason.lines().find_map(|line| line.strip_prefix("fatal: "));
+        let is_plain = fatal.is_some_and(|said| is_plain.iter().any(|way| said.starts_with(way)));
+        return match out.code {
+            None => Err("git rev-parse took too long".to_owned()),
+            Some(_) if is_plain => Ok(None),
+            Some(_) if reason.is_empty() => Err("git rev-parse failed".to_owned()),
+            Some(_) => Err(reason),
+        };
+    }
+    out.require_complete_utf8("git rev-parse")?;
+    Ok(Some(printed_path(&out.stdout).to_owned()))
 }
 
 /// Ask git about the repository whose main checkout `repo` should be, itself
@@ -691,7 +740,7 @@ pub fn kept_main(runner: &dyn HostRunner, kept: &[String], main: &str) -> Result
     match out.code {
         Some(0) => {
             out.require_complete_utf8("pwd -P")?;
-            let found = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+            let found = printed_path(&out.stdout);
             let found = kept.iter().find(|kept| *kept == found);
             found.cloned().ok_or_else(|| "The host named another folder".to_owned())
         }
@@ -715,16 +764,29 @@ fn tracked_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, 
     })
 }
 
-/// Read `git worktree list --porcelain`: each working copy and the branch
-/// it has out. Bare entries and ones git calls prunable (their directory
-/// is gone) are left out.
-pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
+/// What `git worktree list --porcelain` prints about `repo`, and what its lines
+/// end in: NUL, or from a git before 2.36, which has no `-z`, a line break. A
+/// path that has a line break in it is not told from other lines then.
+fn printed_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<(String, char), String> {
+    let list = ["worktree", "list", "--porcelain", "-z"];
+    let out = git(runner, repo, &list, QUICK)?;
+    // An option it does not know. What it says of that is in its own language.
+    if out.code == Some(129) {
+        return Ok((git_ok(runner, repo, &list[..3], QUICK)?, '\n'));
+    }
+    Ok((printed_by("worktree", out)?, '\0'))
+}
+
+/// Read `git worktree list --porcelain`, whose lines end in `end`: each working
+/// copy and the branch it has out. Bare entries and ones git calls prunable
+/// (their directory is gone) are left out.
+fn parse_worktree_list(text: &str, end: char) -> Vec<ListedHostWorktree> {
     let mut found = Vec::new();
-    for block in text.split("\n\n") {
+    for block in text.split(&format!("{end}{end}")) {
         let mut path = None;
         let mut branch = None;
         let mut usable = true;
-        for line in printed_lines(block) {
+        for line in block.split_terminator(end) {
             if let Some(rest) = line.strip_prefix("worktree ") {
                 path = Some(rest.to_owned());
             } else if let Some(rest) = line.strip_prefix("branch ") {
@@ -747,23 +809,22 @@ pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
 /// in its place), and the listing says which of them is the main checkout.
 pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing, String> {
     let asked = Instant::now();
-    let text = git_ok(runner, repo, &["worktree", "list", "--porcelain"], QUICK)?;
+    let (text, end) = printed_worktrees(runner, repo)?;
     let answered = Instant::now();
-    let worktrees = parse_worktree_list(&text);
+    let worktrees = parse_worktree_list(&text, end);
     let is_listed = |path: &str| worktrees.iter().any(|worktree| worktree.path == path);
     // Not one that is left out: a bare repository has no main checkout.
-    let main = printed_lines(&text).next().and_then(|line| line.strip_prefix("worktree "));
+    let main = text.split(end).next().and_then(|line| line.strip_prefix("worktree "));
     let moved = match main.filter(|main| is_listed(main) && !is_listed(repo)) {
         Some(main) => {
             // Git has answered: not knowing where it leads takes nothing from
             // that. It is then taken for the main checkout, as it was kept.
-            // Git's list has a path only up to a line break in it.
+            // An older git's list has a path only up to a line break in it.
             let leads_to = physical(runner, repo).ok();
             Some(MovedMain {
                 kept: repo.to_owned(),
                 path: main.to_owned(),
-                leads_elsewhere: leads_to
-                    .is_some_and(|real| printed_lines(&real).next() != Some(main)),
+                leads_elsewhere: leads_to.is_some_and(|real| real.split(end).next() != Some(main)),
             })
         }
         None => None,
@@ -1047,7 +1108,7 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
                 Ok(Cloned::New)
             } else {
                 // The machine's own settings can have sent git elsewhere.
-                let reason = without_tokens_of(url, &failed_with(runner, parent, url, &out));
+                let reason = failed_with(runner, parent, Source::Address(url), &out);
                 let own_access = if url == given {
                     ""
                 } else {
@@ -1079,8 +1140,7 @@ fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
         }
     }
     out.require_complete_utf8("pwd -P")?;
-    // Only the end of the line: a folder's name can end in a space, or a `\r`.
-    Ok(out.stdout.strip_suffix('\n').unwrap_or(&out.stdout).to_owned())
+    Ok(printed_path(&out.stdout).to_owned())
 }
 
 fn ref_exists(runner: &dyn HostRunner, repo: &str, name: &str) -> Result<bool, String> {
@@ -1191,7 +1251,7 @@ fn create_worktree_in(
         if !fetched.succeeded() {
             warnings.push(format!(
                 "The remote could not be fetched there, so the worktree starts from what that machine already had:\n{}",
-                failed_with(runner, new.repo, "origin", &fetched)
+                failed_with(runner, new.repo, Source::Remote("origin"), &fetched)
             ));
         }
     }
@@ -2020,14 +2080,19 @@ mod tests {
                     worktree /srv/wt/loose\nHEAD 123\ndetached\n\n\
                     worktree /srv/wt/gone\nHEAD 456\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n\n\
                     worktree /srv/bare.git\nbare\n";
-        assert_eq!(
-            parse_worktree_list(text),
-            vec![
-                ListedHostWorktree { path: "/srv/app".into(), branch: Some("main".into()) },
-                ListedHostWorktree { path: "/srv/wt/fix".into(), branch: Some("fix/login".into()) },
-                ListedHostWorktree { path: "/srv/wt/loose".into(), branch: None },
-            ]
-        );
+        for end in ['\n', '\0'] {
+            assert_eq!(
+                parse_worktree_list(&text.replace('\n', &end.to_string()), end),
+                vec![
+                    ListedHostWorktree { path: "/srv/app".into(), branch: Some("main".into()) },
+                    ListedHostWorktree {
+                        path: "/srv/wt/fix".into(),
+                        branch: Some("fix/login".into())
+                    },
+                    ListedHostWorktree { path: "/srv/wt/loose".into(), branch: None },
+                ]
+            );
+        }
     }
 
     #[test]
@@ -2245,7 +2310,8 @@ mod tests {
                 _: Duration,
             ) -> Result<RunOutput, String> {
                 let (code, stdout) = match argv {
-                    [.., "--git-common-dir"] => (0, "D:/\nD:/.git\n"),
+                    [.., "--show-toplevel"] => (0, "D:/\n"),
+                    [.., "--git-common-dir"] => (0, "D:/.git\n"),
                     ["/bin/sh", ..] => (0, "D:/"),
                     [.., "remote"] => (0, ""),
                     _ => (1, ""),
@@ -2375,6 +2441,12 @@ mod tests {
             ("token=s3cret", "no s3crets here", "no s3crets here"),
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
+            ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
+            ("token=+abcdefg", "no  abcdefgXYZ", "…"),
+            ("token=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("token=+", "no token here", "no token here"),
+            ("token=%20+", "no-token", "no-token"),
+            ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
             ("token=", "no token", "no token"),
         ] {
             let url = format!("https://forge.test/app.git?{asks}");
@@ -2618,16 +2690,27 @@ mod tests {
         }
         let shown = |went: Option<&'static str>, code: Option<i32>, said: &str| {
             let out = RunOutput { code, stderr: said.to_owned(), ..Default::default() };
-            failed_with(&Went(went), "/r", "origin", &out)
+            failed_with(&Went(went), "/r", Source::Remote("origin"), &out)
         };
         for (url, said, expected) in [
             // The password, however short or common, and what may be one.
             ("https://me:pw@forge.test/app.git", "remote: pw is wrong\n403", "…\n403"),
             ("https://me:p%40w@forge.test/app.git", "remote: 'p@w' is wrong\n403", "…\n403"),
             ("https://me:p?w@forge.test/app.git", "remote: p?w is wrong\n403", "…\n403"),
+            ("https://me:pw@forge.test?to=me@b.test", "remote: pw is wrong\n403", "…\n403"),
+            ("https://me:p?w@forge.test?to=a@b.test", "remote: p?w is wrong\n403", "…\n403"),
+            ("https://me:p#w@forge.test?to=a@b.test#c", "remote: p#w is wrong\n403", "…\n403"),
             ("https://s3cret:x@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("https://s3cret@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("ssh://git:pw@forge.test/app.git", "git: pw is wrong", "…"),
+            // One with a space at its end, where the message has its own.
+            ("https://a.test/x?t=private+", "fatal: 403\nno private \n", "fatal: 403\n…"),
+            ("https://a.test/x?t=+private", "\n private expired\n403\n", "…\n403"),
+            ("https://a.test/x?t=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
+            // A `+` is one in a password.
+            ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),
+            ("https://me:not+found@forge.test/app", "remote: no not+found", "…"),
             // A name is shown, and so is what only has the password in a word.
             (
                 "https://git:pw@forge.test/app.git",
@@ -2647,6 +2730,31 @@ mod tests {
                         fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
         assert_eq!(shown(None, Some(128), said), expected);
         assert_eq!(shown(Some("https://forge.test/app.git"), None, said), expected);
+        // Nor is it when the remote was removed since: git can then take its
+        // name for an address, and settings can have another for that.
+        let (_dir, runner, _) = fixture();
+        let out = RunOutput { code: Some(128), stderr: said.to_owned(), ..Default::default() };
+        let seed = format!("{}/seed", runner.home);
+        let origin = Source::Remote("origin");
+        assert_eq!(failed_with(&runner, &seed, origin, &out), expected);
+        sh(&runner, &seed, "git config url.https://other.test/.insteadOf origin");
+        assert_eq!(failed_with(&runner, &seed, origin, &out), expected);
+        sh(&runner, &seed, "git remote add origin https://forge.test/app.git");
+        sh(&runner, &seed, "git config url.https://went.test/.insteadOf https://forge.test/");
+        let went = address_there(&runner, &seed, origin);
+        assert_eq!(went.as_deref(), Some("https://went.test/app.git"));
+        let went = address_there(&runner, &seed, Source::Address("https://forge.test/app.git"));
+        assert_eq!(went.as_deref(), Some("https://went.test/app.git"));
+        // An address can look like a name.
+        for address in ["git@forge.test:app.git", "/srv/app.git", "../mirror.git", "mirror"] {
+            let went = address_there(&runner, &seed, Source::Address(address));
+            assert_eq!(went.as_deref(), Some(address));
+        }
+        // An address that was given is known, if not where that led.
+        let given = Source::Address("https://forge.test/app.git?t=private+");
+        let out = RunOutput { code: Some(1), stderr: "no private \n".into(), ..Default::default() };
+        assert_eq!(failed_with(&Went(None), "/r", given, &out), "…");
+        assert_eq!(failed_with(&Went(None), "/r", origin, &out), "no private");
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
@@ -3308,12 +3416,14 @@ mod tests {
         let refused = remove_worktree(&runner, &task, &moved, false, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
         assert_eq!(remove_worktree(&runner, &task, &started.created.path, false, None), Ok(None));
-        // One whose name goes on in another line is told by its first.
+        // Also one whose name goes on in another line.
         let broken = format!("{moved}\nblue");
         std::fs::rename(&moved, &broken).unwrap();
         std::fs::remove_file(&saved).unwrap();
         std::os::unix::fs::symlink(&broken, &saved).unwrap();
-        assert_eq!(list_worktrees(&runner, &saved).unwrap().moved, main(&saved, false));
+        let listed = list_worktrees(&runner, &saved).unwrap();
+        assert_eq!(listed.moved_main(&saved), Some(broken.as_str()));
+        assert_eq!(listed.kept_path(&saved, &broken), saved);
         std::fs::rename(&broken, &moved).unwrap();
         std::fs::remove_file(&saved).unwrap();
         std::os::unix::fs::symlink(&moved, &saved).unwrap();
@@ -3353,35 +3463,112 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_is_recognised_though_its_folders_name_ends_in_a_carriage_return() {
+    fn a_clone_is_recognised_whatever_its_folder_is_called() {
         let (_dir, runner, remote) = fixture();
         let home = home_dir(&runner).unwrap();
         let origin = "https://example.test/team/app.git";
         let config = format!("{home}/gitconfig");
         std::fs::write(&config, format!("[url \"{remote}\"]\n\tinsteadOf = {origin}\n")).unwrap();
         let runner = WithConfig(runner, config);
-        // Where Tempest clones to is a link to it.
-        let clone = format!("{home}/data/app\r");
-        ensure_clone(&runner, origin, &clone).unwrap();
         std::fs::create_dir_all(format!("{home}/tempest/repos")).unwrap();
-        std::os::unix::fs::symlink(&clone, clone_dest(&home, "app")).unwrap();
+        let link = clone_dest(&home, "app");
+        for name in ["app\r", "app\nold", "app\n", "app\n\nworktree "] {
+            // Where Tempest clones to is a link to it.
+            let clone = format!("{home}/data/{name}");
+            ensure_clone(&runner, origin, &clone).unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&clone, &link).unwrap();
 
-        let start = StartHostWorktree {
-            origin: Some(origin.into()),
-            name: "one".into(),
-            ..Default::default()
-        };
-        let started = start_worktree(&runner, &start).unwrap();
-        assert_eq!((&started.repo, started.cloned), (&clone, Some(Cloned::Found)));
-        let made = started.created.path;
-        assert_eq!(made, format!("{home}/tempest/worktrees/data-app\r/one"));
-        // Git's answers name the same folders.
-        let listed: Vec<_> = started.listed.worktrees.iter().map(|listed| &listed.path).collect();
-        assert_eq!(listed, [&clone, &made]);
-        for folder in [&clone, &made] {
-            let probe = probe_repo(&runner, folder).unwrap().unwrap();
-            assert_eq!((&probe.main, &probe.toplevel), (&clone, folder));
+            let start = StartHostWorktree {
+                origin: Some(origin.into()),
+                name: "one".into(),
+                ..Default::default()
+            };
+            let started = start_worktree(&runner, &start).unwrap();
+            assert_eq!((&started.repo, started.cloned), (&clone, Some(Cloned::Found)));
+            let made = started.created.path;
+            assert_eq!(made, format!("{home}/tempest/worktrees/data-{name}/one"));
+            // Git's answers name the same folders.
+            let listed: Vec<_> = started.listed.worktrees.iter().map(|one| &one.path).collect();
+            assert_eq!(listed, [&clone, &made]);
+            assert_eq!(started.listed.moved, None);
+            for folder in [&clone, &made] {
+                let probe = probe_repo(&runner, folder).unwrap().unwrap();
+                assert_eq!((&probe.main, &probe.toplevel), (&clone, folder));
+            }
         }
+    }
+
+    #[test]
+    fn a_worktree_is_listed_whatever_its_folder_is_called() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let mut made = vec![(repo.clone(), Some("main".to_owned()))];
+        // Git says `bare` and `prunable` itself, of one that is not listed.
+        for name in ["wt\nbare", "wt\nprunable x", "wt\nold", "wt\n", "wt\n\nworktree ", "wt\r"] {
+            let (path, branch) = (format!("{home}/{name}"), format!("b{}", made.len()));
+            let add = ["git", "worktree", "add", "-q", "-b", &branch, "--", &path];
+            assert!(runner.run(&add, Some(&repo), QUICK).unwrap().succeeded(), "{name:?}");
+            made.push((path, Some(branch)));
+        }
+        let listed = || {
+            let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
+            let mut listed: Vec<_> = listed.into_iter().map(|w| (w.path, w.branch)).collect();
+            listed.sort();
+            listed
+        };
+        made.sort();
+        assert_eq!(listed(), made);
+        // By that path it is removed, and the others stay.
+        let gone = format!("{home}/wt\nbare");
+        assert_eq!(remove_worktree(&runner, &repo, &gone, false, None), Ok(None));
+        made.retain(|(path, _)| *path != gone);
+        assert_eq!(listed(), made);
+    }
+
+    #[test]
+    fn worktrees_are_listed_by_a_git_that_cannot_end_lines_in_nul() {
+        /// A git before 2.36: `worktree list` has no `-z`.
+        struct OldGit<'a>(&'a Scratch);
+        impl HostRunner for OldGit<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if argv.starts_with(&["git", "worktree", "list"]) && argv.contains(&"-z") {
+                    let stderr = "Fehler: Unbekannter Schalter `z'\nVerwendung: git …".into();
+                    return Ok(RunOutput { code: Some(129), stderr, ..Default::default() });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = format!("{home}/app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        sh(&runner, &repo, "git worktree add -q -b fix ../fix && git worktree add -q -d ../loose");
+        let listed = list_worktrees(&OldGit(&runner), &repo).unwrap();
+        assert_eq!(listed.worktrees.len(), 3, "{listed:?}");
+        assert_eq!(listed.worktrees, list_worktrees(&runner, &repo).unwrap().worktrees);
+        assert_eq!(listed.moved, None);
+
+        // What went wrong is said as by any other.
+        let error = list_worktrees(&OldGit(&runner), &home).unwrap_err();
+        assert!(error.contains("not a git repository"), "{error}");
+
+        // It names a folder only up to a line break, which is still known for
+        // where a link leads.
+        sh(&runner, &home, "mv app 'moved\nto' && ln -s 'moved\nto' app");
+        let main = |path: &str| {
+            let path = format!("{home}/{path}");
+            Some(MovedMain { kept: repo.clone(), path, leads_elsewhere: false })
+        };
+        assert_eq!(list_worktrees(&OldGit(&runner), &repo).unwrap().moved, main("moved"));
+        assert_eq!(list_worktrees(&runner, &repo).unwrap().moved, main("moved\nto"));
     }
 
     #[test]

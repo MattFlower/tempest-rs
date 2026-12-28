@@ -167,9 +167,18 @@ only: a worktree someone asks for is made where they asked.
   no second agent. A clone made for the ticket is on the record by its path
   (`hostNewClone`), so that it is still saved as Tempest's own (`managed`): only
   while it is there with the remote it had, as the user can have moved it or put
-  another there. That the agent was started is noted by taking a file away
+  another there. One already saved as `managed` stops being that when it is saved
+  again and has another remote than the one on record, or none
+  (`HostFolders::saw_remote`). Nothing looks in between, so look at the remote
+  again before going by `managed`. That a launch did not make its clone says
+  nothing about who did. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
   written again.
+- **A clone made for a ticket is saved when it is made**
+  (`AppCore::keep_made_clone`), not with the worktree. It stays on the host when
+  the worktree cannot be made or is taken back, and no launch is on record then:
+  the next pickup would find it there and take it for the user's.
+  One that Tempest made and the user has deleted there is cloned again.
 - **A worktree on record counts before it is listed**, in the first poll after
   a restart and for as long as its host is out of reach: against its
   repository's limit, and its ticket as taken for every repository
@@ -265,8 +274,8 @@ What Tempest saved itself before answers were cleaned (a worktree's
 names an issue from a saved link goes through `LinearClient::without_secret`,
 which takes out the key kept now, without refreshing it: `finish_issue` and
 `update_issue_state_to_done` do, for the workspace in the link's address too. If
-the sign-in cannot be read (a locked Keychain), it leaves nothing but an
-identifier alone, such as `TEM-9`. A worktree can be named after such an
+the sign-in cannot be read (a locked Keychain), or there is none any more, it
+leaves nothing but an identifier alone, such as `TEM-9`. A worktree can be named after such an
 identifier, in small letters and cut off, so `finish_issue` leaves its name out
 if a piece of the key is in it (`is_secret_in_name`), or if that cannot be told.
 

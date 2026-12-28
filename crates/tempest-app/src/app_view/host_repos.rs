@@ -741,6 +741,7 @@ impl AppView {
             managed: started.cloned == Some(Cloned::New),
         };
         self.core.update(cx, |core, _| {
+            core.host_folders.saw_remote(machine, &started.repo, kept.origin.as_ref());
             let known = core.host_folders.repo_at(machine, &started.repo);
             if let Some(on_record) = known.and_then(|known| known.origin.clone())
                 && request.because.is_some()
@@ -974,6 +975,7 @@ impl AppView {
                         managed: false,
                     };
                     this.core.update(cx, |core, _| {
+                        core.host_folders.saw_remote(&machine, &main, kept.origin.as_ref());
                         core.host_folders.add_repo(kept);
                     });
                     this.apply_listed_worktrees(&machine, &main, &listed, &[], window, cx);
@@ -1452,18 +1454,19 @@ mod tests {
 
         let machines = host.client.machines().unwrap();
         let on_host = |path: &str| hosts::host_path("box", path).unwrap();
+        let repo_at = |path: &str| HostRepo {
+            machine: "box".into(),
+            path: path.to_owned(),
+            name: "app".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        };
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host = Some(SessionHost::from_client(host.client.clone()));
                 core.machines = machines;
-                core.host_folders.add_repo(HostRepo {
-                    machine: "box".into(),
-                    path: kept.clone(),
-                    name: "app".into(),
-                    local_repo: None,
-                    origin: None,
-                    managed: false,
-                });
+                core.host_folders.add_repo(repo_at(&kept));
                 core.host_folders.add("box", &task).unwrap();
             });
         });
@@ -1509,13 +1512,52 @@ mod tests {
         });
         assert_eq!(kept_now(cx).0, expected.0);
 
+        // Taken out of the sidebar while the host is asked, it does not come back.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host_folders.remove(&on_host(&moved)));
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
+            app.core.update(cx, |core, _| core.host_folders.remove_repo("box", &kept));
+        });
+        eventually(cx, "the folder that was asked for is gone to", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(on_host(&moved).as_str()))
+        });
+        eventually(cx, "it is a repository of its own", |cx| kept_now(cx).0 == [moved.clone()]);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.remove_repo("box", &moved);
+                core.host_folders.add_repo(repo_at(&kept));
+                let now = std::time::Instant::now();
+                let listed = HostListing::of_one_made(&kept, now, now);
+                core.host_folders.add_listed("box", &kept, &listed);
+            });
+        });
+
+        // Another machine that has taken the name is not sent the kept paths.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines[0].id = "another".into();
+            });
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
+        });
+        eventually(cx, "the folder is not added", |cx| {
+            view.read_with(cx, |app, _| {
+                let error = app.dialog.as_ref().and_then(|state| state.error.clone());
+                error.is_some_and(|error| error.contains("another machine"))
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, _| core.machines = host.client.machines().unwrap());
+        });
+
         // Where the link leads now counts, not where it led when last asked.
         let other = at("data/other");
         git(&scratch.repo, &["clone", "-q", ".", &other]);
         std::fs::remove_file(&kept).unwrap();
         std::os::unix::fs::symlink(&other, &kept).unwrap();
         view.update_in(cx, |app, window, cx| {
-            app.core.update(cx, |core, _| core.host_folders.remove(&on_host(&moved)));
             app.open_add_host_folder("box", window, cx);
             app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
         });
@@ -1685,7 +1727,7 @@ mod tests {
                         name: "r".into(),
                         local_repo: Some("/here".into()),
                         origin: on_record.map(RemoteId::of_clone),
-                        managed: false,
+                        managed: true,
                     });
                 });
                 let (mut request, mut started) = task(listing(start, 0, &["/r", "/w/task"]));
@@ -1700,6 +1742,8 @@ mod tests {
                     Some(RemoteId::of_clone(then)),
                     "{because:?}, {cloned:?}, {on_record:?}"
                 );
+                // Whoever chose the host, Tempest did not make this one.
+                assert_eq!(there.managed, on_record.is_none(), "{because:?}, {cloned:?}");
             }
         });
     }
@@ -2185,6 +2229,30 @@ mod tests {
                         && !there.managed
                         && kept.worktrees_of(there).len() == 2
                 })
+            })
+        });
+
+        // 8. One on record as made by Tempest is not that any more once it is
+        //    found there without its remote.
+        let removed = std::process::Command::new("git")
+            .args(["remote", "remove", "origin"])
+            .current_dir(&clone)
+            .status()
+            .unwrap();
+        assert!(removed.success());
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.repos[0].managed = true;
+                core.host_folders.folders.clear();
+                core.host_folders
+                    .add("box", &format!("{far_home}/tempest/worktrees/repos-app/far-one"));
+            });
+            app.sync_host_repos("box", true, window, cx);
+        });
+        eventually(cx, "the clone is not taken for Tempest's", |cx| {
+            view.read_with(cx, |app, cx| {
+                let there = app.core.read(cx).host_folders.repo_at("box", &clone);
+                there.is_some_and(|there| !there.managed && there.origin.is_some())
             })
         });
     }

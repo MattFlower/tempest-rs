@@ -1028,7 +1028,8 @@ pub struct HostRepo {
     #[serde(default, rename = "remoteId", skip_serializing_if = "Option::is_none")]
     pub origin: Option<RemoteId>,
     /// Whether Tempest made the clone, rather than being shown one that
-    /// was there.
+    /// was there. As of when its remote was last looked at
+    /// ([`HostFolders::saw_remote`]): another can have been put there since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed: bool,
 }
@@ -1524,8 +1525,15 @@ impl HostFolders {
     /// here unless a new one is given. Without one, a linked repository keeps
     /// the remote on record too: another project can have been put at its path,
     /// and tickets for the repository here must not go there.
+    ///
+    /// One that is not `managed` was only not made just now, and stays as it
+    /// is on record unless its `origin` is another. Where the remote was looked
+    /// at and `origin` does not say so, call [`Self::saw_remote`] first.
     pub fn add_repo(&mut self, repo: HostRepo) -> Option<&HostRepo> {
         host_path(&repo.machine, &repo.path)?;
+        if repo.origin.is_some() {
+            self.saw_remote(&repo.machine, &repo.path, repo.origin.as_ref());
+        }
         let at = self
             .repos
             .iter()
@@ -1546,6 +1554,20 @@ impl HostFolders {
             }
         };
         self.repos.get(at)
+    }
+
+    /// Take note of the remote a clone was found to have, none if it has none
+    /// it can be known by. When that is not the one on record, the clone is not
+    /// the one Tempest made any more: the user has put another project at its
+    /// path, or made it one. The remote on record stays.
+    pub fn saw_remote(&mut self, machine: &str, path: &str, now: Option<&RemoteId>) {
+        let kept = self.repos.iter_mut().find(|kept| kept.machine == machine && kept.path == path);
+        if let Some(kept) = kept
+            && kept.origin.is_some()
+            && kept.origin.as_ref() != now
+        {
+            kept.managed = false;
+        }
     }
 
     /// The repository a folder is a working copy of.
@@ -4203,10 +4225,21 @@ mod tests {
         let again = kept.repo_at("box", "/srv/app").unwrap();
         assert_eq!(again.local_repo.as_deref(), Some("/Users/me/code/app"));
         assert!(again.managed && again.origin.is_some());
+        // A later worktree in it did not make it, which does not make it another.
+        kept.add_repo(repo.clone());
+        kept.saw_remote("box", "/srv/app", repo.origin.as_ref());
+        assert!(kept.repo_at("box", "/srv/app").unwrap().managed);
         // What is found at its path does not say that it is the one linked.
         let other = RemoteId::of("git@example.com:team/other.git");
         kept.add_repo(HostRepo { local_repo: None, origin: other, ..repo.clone() });
-        assert_eq!(kept.repo_at("box", "/srv/app").unwrap().origin, repo.origin);
+        let there = kept.repo_at("box", "/srv/app").unwrap();
+        assert_eq!((&there.origin, there.managed), (&repo.origin, false));
+        // Nor is one without a remote the one that Tempest made.
+        kept.add_repo(HostRepo { managed: true, ..repo.clone() });
+        assert!(kept.repo_at("box", "/srv/app").unwrap().managed);
+        kept.saw_remote("box", "/srv/app", None);
+        let there = kept.repo_at("box", "/srv/app").unwrap();
+        assert_eq!((&there.origin, there.managed), (&repo.origin, false));
         // Its remote can be changed there to one that is only on that machine.
         let url = Some("https://example.com/team/app");
         assert!(kept.repo_for("box", "/elsewhere", url).is_some());

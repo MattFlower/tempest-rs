@@ -15,10 +15,11 @@ use tempest_control::host_launch::{
 };
 use tempest_control::placement::host_worktrees::{self, Cloned, HostRunner, StartHostWorktree};
 use tempest_control::placement::{HcRunner, host_load, hosts};
-use tempest_control::types::AgentKind;
+use tempest_control::service::{Caller, Control};
+use tempest_control::types::{AgentKind, ControlError, LaunchAgentParams};
 use tempest_control::windows_agent;
 use tempest_core::agents::AgentCommand;
-use tempest_core::config::AppConfig;
+use tempest_core::config::{AppConfig, Paths};
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::ImageFolder;
 use tempest_hc::windows::NOT_ON_WINDOWS;
@@ -324,6 +325,37 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     assert!(why.contains("is another machine now"), "{why}");
     let saved = windows.sh("[ -e \"$1/.tempest/prompts\" ] || echo none", &[folder]);
     assert_eq!(saved.trim(), "none");
+    // Nor does it stay in a folder that is another project's once it is saved.
+    let data = tempfile::tempdir().unwrap();
+    let caller = Caller {
+        agent_id: None,
+        worktree_path: None,
+        cwd: data.path().display().to_string(),
+        hc_terminal: None,
+        host: None,
+    };
+    let mut control = Control::new(client.clone(), Paths::new(data.path().to_owned()), caller);
+    let count = "ls -- \"$1/.tempest/prompts\" 2>/dev/null | wc -l";
+    let seen = std::cell::RefCell::new(Vec::new());
+    let may_start = |_: &str| {
+        let mut seen = seen.borrow_mut();
+        seen.push(windows.sh(count, &[folder]).trim().to_owned());
+        match seen.len() {
+            1 => Ok(()),
+            _ => Err(ControlError::new(409, "not_the_worktree", "another project")),
+        }
+    };
+    let params = LaunchAgentParams {
+        agent: Some(AgentKind::Claude),
+        prompt: Some(prompt.clone()),
+        no_header: true,
+        ..Default::default()
+    };
+    let path = hosts::host_path(&machine, folder).unwrap();
+    let refused = control.launch_in_host_worktree(&path, params, &may_start).unwrap_err();
+    assert_eq!(refused.code, "not_the_worktree", "{}", refused.message);
+    assert_eq!(seen.into_inner(), ["0", "1"]);
+    assert_eq!(windows.sh(count, &[folder]).trim(), "0");
     let (terminal, arguments) = windows.launch(AgentKind::Claude, folder, &prompt);
     let told = arguments.last().unwrap();
     let file = told.split(' ').find(|word| word.starts_with(".tempest/prompts/")).unwrap();

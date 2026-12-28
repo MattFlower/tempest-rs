@@ -601,7 +601,7 @@ pub(crate) fn printed_remote_url(printed: &str) -> Option<String> {
 /// What git said, with `…` for all between the start of an address and the
 /// last `@` of its line. That can be more than a sign-in, but a password
 /// someone typed in unescaped can have anything in it, spaces too.
-pub(crate) fn without_sign_ins(said: &str) -> String {
+pub fn without_sign_ins(said: &str) -> String {
     let shown = |line: &str| match (line.find("://"), line.rfind('@')) {
         (Some(scheme), Some(at)) if scheme < at => {
             format!("{}://…{}", &line[..scheme], &line[at..])

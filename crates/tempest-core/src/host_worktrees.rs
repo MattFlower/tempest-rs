@@ -179,13 +179,15 @@ fn address_that_may_ask(word: &str) -> Option<&str> {
         // A `?` after the next `://` is not known to be this one's.
         let own = address.split("://").next().unwrap_or_default();
         // In JSON, the quote it began with ends it. One in its query is escaped,
-        // or has more of that after it. In XML, a closing tag does.
+        // or has more of that after it. In XML, a closing tag does, if no other
+        // comes before it: that is in its query.
         let before = word[..at].strip_suffix(scheme_at_end(&word[..at]))?;
         let is_last_quote = |(own, rest): (&str, &str)| {
             !own.ends_with('\\') && rest.starts_with([',', ':', '}', ']'])
         };
         let has_ended = before.ends_with('"') && address.split_once('"').is_some_and(is_last_quote)
-            || before.ends_with('>') && address.contains("</");
+            || before.ends_with('>')
+                && address.split_once('<').is_some_and(|(_, tag)| tag.starts_with('/'));
         (own.contains(['?', '#']) && !has_ended).then_some(address)
     };
     more_than_a_path(word.find("://")?)
@@ -3037,6 +3039,10 @@ mod tests {
                 "<a>ssh://…@d.test/app</d>",
             ),
             ("<a>ssh://a.test</a><b>https://b.test/?k=a@s3cret</b>", "<a>ssh://…@…</b>"),
+            (
+                "<a>ssh://a.test</a><b>https://b.test/?next=<i>ssh://git</i>@s3cret</b>",
+                "<a>ssh://…@…</b>",
+            ),
             // A `?` in the path of one over ssh is not a query of the one before.
             (
                 "ssh://a.test,https://b.test,ssh://c.test/build?linux@release.git",

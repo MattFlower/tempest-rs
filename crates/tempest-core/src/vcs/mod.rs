@@ -1104,8 +1104,12 @@ pub(crate) mod test_support {
         use std::os::unix::fs::PermissionsExt;
         const GIT: &str = r#"#!/bin/sh
 PATH=${PATH#*:}
+before=
 for arg; do
-  [ "$arg" != --source ] || { echo "error: unknown option \`source'" >&2; exit 129; }
+  case "$before $arg" in
+  'check-attr --source') echo "error: unknown option \`source'" >&2; exit 129 ;;
+  esac
+  before=$arg
 done
 exec git "$@"
 "#;

@@ -5851,19 +5851,21 @@ mod tests {
         }
         assert_eq!(fake.attachment_claim_id("TEM-2"), None);
 
-        // Starting herdr-core would not help a repository kept on this Mac.
-        view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| {
-                core.repo_settings.entry(repo.path.clone()).or_default().automatic_hosts =
-                    Some(tempest_core::config::AutomaticHosts {
-                        mode: tempest_core::config::AutomaticHostsMode::ThisMac,
-                        hosts: Vec::new(),
-                    });
+        // Starting herdr-core would not help a repository that may use no host.
+        use tempest_core::config::{AutomaticHosts, AutomaticHostsMode};
+        for (mode, why) in [
+            (AutomaticHostsMode::ThisMac, "Repository Settings keep this repository's work on"),
+            (AutomaticHostsMode::Selected, "no host is selected in Repository Settings."),
+        ] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.repo_settings.entry(repo.path.clone()).or_default().automatic_hosts =
+                        Some(AutomaticHosts { mode, hosts: Vec::new() });
+                });
             });
-        });
-        let waiting = poll(&view, &repo, 5, cx).expect("tickets wait");
-        let why = "TEM-1 is only for Windows: Repository Settings keep this repository's work on";
-        assert!(waiting.starts_with(why), "{waiting}");
+            let waiting = poll(&view, &repo, 5, cx).expect("tickets wait");
+            assert!(waiting.starts_with(&format!("TEM-1 is only for Windows: {why}")), "{waiting}");
+        }
     }
 
     #[gpui_kit::test]

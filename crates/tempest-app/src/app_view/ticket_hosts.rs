@@ -507,8 +507,15 @@ impl TicketHosts {
         let asked = host_systems(systems);
         let names = HostOs::names(&asked);
         // First: no host would be used, whatever else is in the way.
-        if self.allowed.mode == AutomaticHostsMode::ThisMac {
-            return Err("Repository Settings keep this repository's work on this Mac".to_owned());
+        match self.allowed.mode {
+            AutomaticHostsMode::ThisMac => {
+                let why = "Repository Settings keep this repository's work on this Mac";
+                return Err(why.to_owned());
+            }
+            AutomaticHostsMode::Selected if self.allowed.hosts.is_empty() => {
+                return Err("no host is selected in Repository Settings".to_owned());
+            }
+            _ => {}
         }
         let (client, _) = self.core()?;
         if !self.repo.can_have_host_worktrees() {

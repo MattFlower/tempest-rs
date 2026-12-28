@@ -11,6 +11,7 @@
 //! by choice, or because this Mac is busy (`tempest_core::placement`) and
 //! a host that takes work has room.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -404,11 +405,10 @@ fn automatic_host_rows(
         false => "not connected",
     };
     let is_known = |name: &String| machines.iter().any(|machine| machine.name == *name);
-    let lost = allowed
-        .hosts
-        .iter()
-        .filter(|name| !is_known(name))
-        .map(|name| AutomaticHostRow { machine: name.clone(), note: Some(note) });
+    // Once each, though a file changed by hand can name one twice.
+    let lost: BTreeSet<&String> = allowed.hosts.iter().filter(|name| !is_known(name)).collect();
+    let lost =
+        lost.into_iter().map(|name| AutomaticHostRow { machine: name.clone(), note: Some(note) });
     known.chain(lost).collect()
 }
 
@@ -2825,7 +2825,7 @@ mod tests {
                 let settings = RepoSettings {
                     automatic_hosts: Some(AutomaticHosts {
                         mode: AutomaticHostsMode::Selected,
-                        hosts: vec!["box".into(), "gone".into(), "lost".into()],
+                        hosts: ["box", "gone", "lost", "gone"].map(str::to_owned).to_vec(),
                     }),
                     ..Default::default()
                 };

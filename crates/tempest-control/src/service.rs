@@ -32,6 +32,7 @@ use tempest_core::fan_out::{
 };
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
+use tempest_core::issue::one_line;
 use tempest_core::placement::{Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::VcsType;
@@ -1691,15 +1692,15 @@ impl Control {
             Placement::Here { busy: Some(because) } => Some(match allowed.mode {
                 AutomaticHostsMode::Any => format!(
                     "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
-                    repo.name
+                    one_line(&repo.name)
                 ),
                 AutomaticHostsMode::Selected => format!(
                     "This Mac is busy ({because}), but no SSH host that the settings of {} allow, that takes new worktrees and that keeps a clone of it has room, so it was made here.",
-                    repo.name
+                    one_line(&repo.name)
                 ),
                 AutomaticHostsMode::ThisMac => format!(
                     "This Mac is busy ({because}), but the settings of {} keep its work on this Mac, so it was made here.",
-                    repo.name
+                    one_line(&repo.name)
                 ),
             }),
             _ => None,
@@ -2037,7 +2038,7 @@ impl Control {
             None if allowed.allows(machine) => format!("It was made on {machine}, as asked."),
             None => format!(
                 "It was made on {machine}, as asked, though the settings of {} keep automatic placement from using that host.",
-                repo.name
+                one_line(&repo.name)
             ),
         });
         let prompt = params

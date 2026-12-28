@@ -110,7 +110,11 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   still counts as that repository (`path_kept_under`). A worktree of a bare
   repository stays as a plain folder (`HostFolders::make_plain`), as such a one
   does when it is added. The other repository has to list the path: the folder of
-  a worktree that was copied there names a repository too. A path the host cannot
+  a worktree that was copied there names a repository too. That alone is not
+  enough, as git goes on listing a locked worktree whose folder is gone, so what
+  is at each path is always asked. The issue and pull requests of the old
+  worktree are not the new one's, and are forgotten although nothing is closed
+  (`forget_replaced_worktrees`). A path the host cannot
   tell about (`unsure`) is not closed either; it stays in
   `host_worktrees_in_doubt` until the answer is used, or it would be asked about
   again at once, without end.

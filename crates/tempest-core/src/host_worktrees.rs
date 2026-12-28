@@ -898,10 +898,11 @@ pub struct ListedAgain {
     /// Just before the machine was asked what is at their paths.
     pub asked: Instant,
     /// The other repositories that have a worktree at such a path now, and what
-    /// git lists for them. `main` is the path that one is kept under, if it is.
+    /// git lists for them, without those of the paths that are not theirs. `main`
+    /// is the path that one is kept under, if it is.
     pub others: Vec<(RepoProbe, HostListing)>,
-    /// The paths where there is a working copy now of a repository without a
-    /// main checkout, which is not kept as one: a bare one, or a submodule's.
+    /// The paths where there is a worktree now of a repository without a main
+    /// checkout, which is not kept as one: a bare one.
     pub plain: Vec<String>,
     /// The paths of which the machine could not tell what is there.
     pub unsure: Vec<String>,
@@ -913,7 +914,7 @@ pub struct ListedAgain {
 enum NowThere {
     /// A worktree of another one.
     Of(RepoProbe, HostListing),
-    /// A working copy of one that has no main checkout.
+    /// A worktree of one that has no main checkout.
     Plain,
     /// None of those. Whether there is one of the same repository, its own
     /// listing says.
@@ -932,17 +933,29 @@ pub fn list_again(
     kept: &[String],
 ) -> Result<ListedAgain, String> {
     let asked = Instant::now();
-    let (mut others, mut plain, mut unsure) = (Vec::new(), Vec::new(), Vec::new());
+    let mut others: Vec<(RepoProbe, HostListing)> = Vec::new();
+    let (mut plain, mut unsure, mut owned) = (Vec::new(), Vec::new(), Vec::new());
     for path in paths {
-        if others.iter().any(|(_, listing)| lists(listing, path)) {
-            continue;
-        }
         match now_there(runner, repo, path, kept) {
-            Ok(NowThere::Of(probe, listing)) => others.push((probe, listing)),
+            Ok(NowThere::Of(probe, listing)) => {
+                owned.push((path, probe.main.clone()));
+                // The newest of each.
+                others.retain(|(there, _)| there.main != probe.main);
+                others.push((probe, listing));
+            }
             Ok(NowThere::Plain) => plain.push(path.clone()),
             Ok(NowThere::NoOther) => {}
             Err(_) => unsure.push(path.clone()),
         }
+    }
+    // Git goes on listing a locked worktree whose folder is gone, also when there
+    // is one of another repository at its path now.
+    for (there, listing) in &mut others {
+        listing.worktrees.retain(|worktree| {
+            let is_theirs =
+                |(path, main): &(&String, String)| **path == worktree.path && *main == there.main;
+            !paths.contains(&worktree.path) || owned.iter().any(is_theirs)
+        });
     }
     let listed = list_worktrees(runner, repo)?;
     Ok(ListedAgain { asked, others, plain, unsure, listed })
@@ -965,17 +978,21 @@ fn now_there(
     let Some(top) = read_top(runner, path)?.filter(|top| top.toplevel == path) else {
         return Ok(NowThere::NoOther);
     };
-    let Some(mut probe) = read_repo_of(runner, path, top)? else {
-        return Ok(NowThere::Plain);
-    };
-    probe.main = path_kept_under(runner, probe.main, kept)?;
-    if probe.main == repo {
-        return Ok(NowThere::NoOther);
+    let mut probe = read_repo_of(runner, path, top)?;
+    if let Some(probe) = &mut probe {
+        probe.main = path_kept_under(runner, std::mem::take(&mut probe.main), kept)?;
+        if probe.main == repo {
+            return Ok(NowThere::NoOther);
+        }
     }
     // A copy of a worktree's folder names that one's repository, but is none of
-    // its worktrees.
-    let listing = list_worktrees(runner, &probe.main)?;
-    Ok(if lists(&listing, path) { NowThere::Of(probe, listing) } else { NowThere::NoOther })
+    // its worktrees. One without a main checkout is asked from here.
+    let listing = list_worktrees(runner, probe.as_ref().map_or(path, |probe| &probe.main))?;
+    Ok(match probe {
+        _ if !lists(&listing, path) => NowThere::NoOther,
+        Some(probe) => NowThere::Of(probe, listing),
+        None => NowThere::Plain,
+    })
 }
 
 /// The path in `kept` that leads to the main checkout git calls `main`, which
@@ -2469,10 +2486,37 @@ mod tests {
             // Of two answers the later one counts, which is to be its own.
             assert!(other.asked <= listing.asked && listing.answered <= other.listed.asked);
         }
-        // Both of its worktrees are missing: it is asked once.
-        let two = [task.clone(), format!("{home}/w/side")];
-        let both = list_again(&runner, &a, &two, std::slice::from_ref(&a)).unwrap();
+        // It has both that are missing: it is one repository.
+        let side = format!("{home}/w/side");
+        let two = |first: &str, second: &str| {
+            let paths = [first.to_owned(), second.to_owned()];
+            list_again(&runner, &a, &paths, std::slice::from_ref(&a)).unwrap()
+        };
+        let both = two(&task, &side);
         assert_eq!(others(&both), [b.as_str()]);
+        assert!(lists(&both.others[0].1, &task) && lists(&both.others[0].1, &side));
+        // It still lists a locked one whose folder is gone, but at that path
+        // there is nothing now, and then one of a third.
+        let shown_by_b = |again: &ListedAgain| {
+            let of_b = again.others.iter().find(|(there, _)| there.main == b);
+            of_b.is_some_and(|(_, listing)| lists(listing, &side))
+        };
+        sh(&runner, &home, "git -C b worktree lock ../w/side && rm -rf w/side");
+        assert!(lists(&list_worktrees(&runner, &b).unwrap(), &side));
+        assert!(!shown_by_b(&two(&task, &side)));
+        sh(
+            &runner,
+            &home,
+            &format!("git clone -q {remote} c && git -C c worktree add -q -b side ../w/side"),
+        );
+        let c = format!("{home}/c");
+        for (first, second) in [(&task, &side), (&side, &task)] {
+            let mut each = two(first, second);
+            assert!(!shown_by_b(&each));
+            each.others.sort_by(|(one, _), (other, _)| one.main.cmp(&other.main));
+            assert_eq!(others(&each), [b.as_str(), &c]);
+            assert!(lists(&each.others[1].1, &side) && lists(&each.others[0].1, &task));
+        }
 
         // That one was moved, with a link left where it is kept. Of another that
         // is kept, the folder is gone.
@@ -2497,6 +2541,15 @@ mod tests {
         sh(&runner, &home, "rm -rf w/task && git -C remote.git worktree add -q -b task ../w/task");
         let bare = again(&[&a, &b]);
         assert_eq!((bare.plain.as_slice(), bare.others.len()), (&[task.clone()][..], 0));
+        // Not the folder of one of its worktrees, copied there.
+        sh(&runner, &home, "mv w/task w/copied && git -C remote.git worktree prune");
+        sh(
+            &runner,
+            &home,
+            "rm -rf w/copied && git -C remote.git worktree add -q ../w/bare-side topic \
+             && cp -R w/bare-side w/task",
+        );
+        assert!(is_nowhere(&again(&[&a, &b])));
     }
 
     #[test]

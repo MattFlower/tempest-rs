@@ -905,6 +905,12 @@ impl AppView {
                 });
             is_answered(&told, cx);
             let used = this.update_in(cx, |this, window, cx| {
+                let is_ours = |this: &AppView, path: &str, cx: &App| {
+                    let folder = this.core.read(cx).host_folders.find(path);
+                    folder.map(|folder| folder.repo.as_deref() == Some(&repo))
+                };
+                let mut replaced = told.clone();
+                replaced.retain(|path| is_ours(this, path, cx) == Some(true));
                 // First those that have such a worktree now: it is not this
                 // repository's any more then.
                 let mut changed = false;
@@ -919,6 +925,8 @@ impl AppView {
                 });
                 changed |=
                     this.apply_listed_worktrees(&machine, &repo, &again.listed, &told, window, cx);
+                replaced.retain(|path| is_ours(this, path, cx) == Some(false));
+                this.core.update(cx, |core, cx| core.forget_replaced_worktrees(&replaced, cx));
                 if changed {
                     this.synced_worktrees_changed(cx);
                 }
@@ -2090,6 +2098,7 @@ mod tests {
         use super::super::test_support::{app_on_repo, eventually, git};
         use crate::host_fs::test_support::ScratchHost;
         use std::os::unix::fs::PermissionsExt as _;
+        use tempest_core::issue::IssueLinkStore;
 
         let Some(host) = ScratchHost::start_with_isolated_home("ot") else {
             eprintln!("skipped: hc is not installed");
@@ -2169,6 +2178,54 @@ mod tests {
             })
         };
 
+        // The issue and the pull request of the worktree that is there.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+        eventually(cx, "what is saved was read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let pull = "https://github.com/o/r/pull/51";
+        let is_for = |cx: &mut gpui_kit::VisualTestContext| {
+            let issue = tempest_core::issue::LinkedIssue {
+                source: tempest_core::issue::IssueSource::Linear,
+                number: 17,
+                title: "A bug".into(),
+                url: "https://linear.app/tempest-rs/issue/TEM-17".into(),
+                repo_slug: None,
+                identifier: Some("TEM-17".into()),
+            };
+            IssueLinkStore::update(&paths, |links| links.set(&task, issue.clone())).unwrap();
+            core.update(cx, |core, _| {
+                core.issue_links.insert(task.clone(), issue);
+                let found = super::super::pr_watch::DiscoveredBranchPrs {
+                    head: Some("task".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: Vec::new(),
+                    is_review_checkout: false,
+                };
+                core.discovered_branch_prs.insert(task.clone(), found);
+                let watch = core.pr_watch.entry(pull);
+                watch.auto_archive = true;
+                watch.worktree_path = Some(task.clone());
+            });
+        };
+        // Whether they still are what the one there now is for: all or none.
+        let is_still_for = |cx: &mut gpui_kit::VisualTestContext| {
+            let (issue, found, watch) = core.read_with(cx, |core, _| {
+                (
+                    core.issue_links.contains_key(&task),
+                    core.discovered_branch_prs.contains_key(&task),
+                    core.pr_watch.get(pull),
+                )
+            });
+            assert_eq!([found, watch.auto_archive, watch.worktree_path.is_some()], [issue; 3]);
+            eventually(cx, "the same is saved", |_| {
+                IssueLinkStore::load(&paths).get(&task).is_some() == issue
+            });
+            issue
+        };
+        is_for(cx);
+
         // 1. From one that is not in the sidebar. It is from then on, with the
         //    repository here that has its remote.
         delete(&a);
@@ -2181,17 +2238,20 @@ mod tests {
             assert_eq!((kept.name.as_str(), kept.managed), ("b", false));
             assert_eq!(kept.local_repo.as_deref(), Some(local.as_str()));
         });
-        let saved = view.read_with(cx, |app, cx| app.core.read(cx).paths.root().join("hosts.json"));
+        assert!(!is_still_for(cx));
+        let saved = paths.root().join("hosts.json");
         eventually(cx, "that is saved", |_| {
             std::fs::read_to_string(&saved).is_ok_and(|saved| saved.contains(&format!("{b:?}")))
         });
 
         // 2. From one that is in the sidebar, but was not asked.
+        is_for(cx);
         delete(&b);
         make(&a);
         use_list_of(&b, cx);
         assert_eq!(shown_with(cx), Some(a.clone()));
         assert_eq!(terminals(cx), opened);
+        assert!(!is_still_for(cx));
 
         // 3. The host cannot tell what is there: nothing is closed, and it is
         //    not asked over and over.
@@ -2199,11 +2259,13 @@ mod tests {
             let allowed = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(&above, allowed).unwrap();
         };
+        is_for(cx);
         mode(0o000);
         use_list_of(&a, cx);
         mode(0o755);
         assert_eq!(shown_with(cx), Some(a.clone()));
         assert_eq!(terminals(cx), opened);
+        assert!(is_still_for(cx));
 
         // 4. From a bare one, which is not shown as a repository.
         delete(&a);
@@ -2211,6 +2273,7 @@ mod tests {
         use_list_of(&a, cx);
         assert_eq!(shown_with(cx), None);
         assert_eq!(terminals(cx), opened);
+        assert!(!is_still_for(cx));
 
         // 5. Its repository's again, then gone for good: it is closed.
         delete(&bare);

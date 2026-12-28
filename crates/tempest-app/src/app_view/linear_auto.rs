@@ -371,12 +371,11 @@ impl PendingLinearLaunch {
         if !load_pending_launches(paths).contains_key(&self.worktree_path) {
             return Ok(());
         }
-        self.put_on_record(paths)
-    }
-
-    fn put_on_record(&self, paths: &Paths) -> io::Result<()> {
         update_pending_launches(paths, |map| {
-            map.insert(self.worktree_path.clone(), self.clone());
+            // It can have been taken off the record since.
+            if let Some(on_record) = map.get_mut(&self.worktree_path) {
+                on_record.clone_from(self);
+            }
         })
     }
 
@@ -404,7 +403,9 @@ impl PendingLinearLaunch {
         if is_on_host(&self.worktree_path) {
             self.unstarted = Some(mark_unstarted(paths)?);
         }
-        let recorded = self.put_on_record(paths);
+        let recorded = update_pending_launches(paths, |map| {
+            map.insert(self.worktree_path.clone(), self.clone());
+        });
         if recorded.is_err()
             && let Some(mark) = self.unstarted.take()
         {
@@ -5923,9 +5924,10 @@ mod tests {
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
     }
 
-    /// A script that ends the line to the host it runs on, and works on.
-    fn cut_the_line(host: &tempest_host_fs::test_support::ScratchHost) -> String {
-        let link = host.far_state_dir().join("link.pid");
+    /// A script that ends the line to the host it runs on, whose core keeps its
+    /// state in `far_state`, and works on.
+    fn cut_the_line(far_state: &Path) -> String {
+        let link = far_state.join("link.pid");
         format!(
             "touch '{0}.down'\nlink=$(cat '{0}')\npkill -P $link\nkill $link\nsleep 20\n",
             link.display()
@@ -5958,7 +5960,7 @@ mod tests {
             })
         };
 
-        set_script(cut_the_line(&host));
+        set_script(cut_the_line(host.far_state_dir()));
         add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
         poll(&view, &repo, 1, cx);
         let notice = told(cx);
@@ -6118,7 +6120,7 @@ mod tests {
         // 4. The line to the host is lost while it runs: no agent is started in
         //    what is half prepared, and it is run once more when the host is back.
         cut_off(cx);
-        set_script(&cut_the_line(&host));
+        set_script(&cut_the_line(host.far_state_dir()));
         let (error, _) = poll_for_error(&view, &repo, 1, cx);
         let error = error.expect("it is not started");
         let why = "TEM-1: Could not resume pending agent: The prepare script could not be run: ";

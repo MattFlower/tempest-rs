@@ -343,10 +343,12 @@ fn secret_values(url: &str) -> Vec<&str> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return Vec::new();
     };
-    // A password can have a `?` in it, and a query an `@`: both are guesses.
-    let authority = rest.split('/').next().unwrap_or_default();
+    // A password can have a `?` in it, and a query an `@`: both ways to tell
+    // where the sign-in ends are guesses, so what either gives is looked for.
+    let to_path = rest.split('/').next().unwrap_or_default();
+    let to_query = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let mut values = Vec::new();
-    if let Some((sign_in, _)) = authority.rsplit_once('@') {
+    for (sign_in, _) in [to_path, to_query].iter().filter_map(|text| text.rsplit_once('@')) {
         let (user, password) = sign_in.split_once(':').unwrap_or((sign_in, ""));
         let is_word = user.len() < 16 && user.chars().all(|c| c.is_ascii_alphabetic());
         if !is_word && !is_over_ssh(scheme) {
@@ -2567,6 +2569,7 @@ mod tests {
             ("https://me:pw@forge.test/app.git", "remote: pw is wrong\n403", "…\n403"),
             ("https://me:p%40w@forge.test/app.git", "remote: 'p@w' is wrong\n403", "…\n403"),
             ("https://me:p?w@forge.test/app.git", "remote: p?w is wrong\n403", "…\n403"),
+            ("https://me:pw@forge.test?to=me@b.test", "remote: pw is wrong\n403", "…\n403"),
             ("https://s3cret:x@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("https://s3cret@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("ssh://git:pw@forge.test/app.git", "git: pw is wrong", "…"),

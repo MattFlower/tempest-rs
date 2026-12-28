@@ -245,9 +245,9 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   (`auto_archive_ended`). The watch ends only when the archive has, and until then it
   is put off as for a busy agent: nothing is begun while the first look finds
   something in the way. Both looks are the same one (`work_to_lose`), or what stopped
-  it the first time could go unseen before the second. A second late stop ends the watch, or tabs could be ended and
-  brought back at every poll. Which of this has happened is not saved: an app started
-  again begins anew.
+  it the first time could go unseen before the second. A second late stop ends the
+  watch, or tabs could be ended and brought back at every poll. Which of this has
+  happened is not saved: an app started again begins anew.
 - **"Uncommitted" is not the test for a pull request that is done.** In Jujutsu its
   changes can be the working-copy commit itself. Automatic archiving passes
   `UnsavedWork::KeepIf` with `watch::archive_blocker`, which also finds commits that

@@ -618,6 +618,14 @@ fn inspect_local_agent(
     }
 }
 
+/// Where the agent of a move is to start, when that is not the path its folder is kept by in
+/// the sidebar: in the checkout git was asked about, by git's own path. An exact session is
+/// looked for by that path, and a link at the other could lead elsewhere by now.
+fn start_folder(host_worktree: &str, host_checkout_path: &str) -> Option<String> {
+    let (_, kept_path) = hosts::parse_host_path(host_worktree)?;
+    (kept_path != host_checkout_path).then(|| host_checkout_path.to_owned())
+}
+
 struct MoveExecutionOutcome {
     move_id: String,
     binding: HostTargetBinding,
@@ -801,9 +809,18 @@ impl AppCore {
             return Err(reason);
         }
 
-        let Some(host_wt_path) =
-            hosts::host_path(&outcome.binding.machine, &outcome.setup.host_worktree_path)
-        else {
+        // The main checkout of a clone that was moved is in the sidebar by another path than
+        // git's. Tabs and the record go by that one; what git is asked about goes by its own.
+        let kept_path = self
+            .host_folders
+            .kept_path_of(
+                &outcome.binding.machine,
+                &outcome.binding.host_repo,
+                &outcome.setup.listed,
+                &outcome.setup.host_worktree_path,
+            )
+            .to_owned();
+        let Some(host_wt_path) = hosts::host_path(&outcome.binding.machine, &kept_path) else {
             self.release_move_in_flight(local_worktree_path, &outcome.move_id);
             return Err("Invalid host worktree path.".to_owned());
         };
@@ -822,7 +839,7 @@ impl AppCore {
         let record = MovedWorktreeRecord {
             local_path: local_worktree_path.to_owned(),
             machine: outcome.binding.machine.clone(),
-            host_path: outcome.setup.host_worktree_path.clone(),
+            host_path: kept_path,
             branch: outcome.push.branch.clone(),
             commit: outcome.push.commit.clone(),
             remote: outcome.push.remote.clone(),
@@ -886,6 +903,7 @@ impl AppCore {
             };
             let mut tab = PaneTab::new(kind, tab_label);
             tab.terminal_id = Some(host_term_id.clone());
+            tab.shell_cwd = start_folder(&host_wt_path, &outcome.setup.host_worktree_path);
             tab.use_omlx = outcome.use_omlx;
             let carry_description = if let Some(exact_sid) = &outcome.exact_session_id {
                 tab.resume = true;
@@ -2732,6 +2750,8 @@ impl AppView {
                 let host_term_id = uuid::Uuid::new_v4().to_string();
                 let mut tab = PaneTab::new(consumed_fb.agent_kind, consumed_fb.agent_name);
                 tab.terminal_id = Some(host_term_id.clone());
+                tab.shell_cwd =
+                    start_folder(&consumed_fb.host_worktree, &consumed_fb.host_checkout_path);
                 tab.resume = false;
                 tab.session_id = None;
                 let carry_description =
@@ -3004,6 +3024,7 @@ impl AppView {
                 let host_term_id = uuid::Uuid::new_v4().to_string();
                 let mut tab = PaneTab::new(fb.agent_kind, fb.agent_name);
                 tab.terminal_id = Some(host_term_id.clone());
+                tab.shell_cwd = start_folder(&fb.host_worktree, &fb.host_checkout_path);
                 tab.use_omlx = false;
                 let carry_description = if let Some(exact_sid) = &fb.exact_session_id {
                     tab.resume = true;
@@ -5669,6 +5690,92 @@ mod tests {
                 core.failed_exact_resume_fallback_for(&feat_dest).is_none(),
                 "normal exit after readiness must NOT reinstate the old fallback button"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_move_into_a_moved_clone_goes_by_the_path_its_main_checkout_is_kept_by(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx) = app_on_repo(cx);
+        let local_wt = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        let machine = serde_json::json!({
+            "name": "devbox", "target": "devbox", "id": "m-1", "state": "connected",
+        });
+        // `/srv/app` was moved to `/data/app`, a link left in its place, and the branch that
+        // is moved there is the one its main checkout has out.
+        let asked = std::time::Instant::now();
+        let listed = hosts::HostListing {
+            asked,
+            answered: asked,
+            worktrees: vec![hosts::ListedHostWorktree {
+                path: "/data/app".into(),
+                branch: Some("feat".into()),
+            }],
+            moved: Some(hosts::MovedMain {
+                kept: "/srv/app".into(),
+                path: "/data/app".into(),
+                leads_elsewhere: false,
+            }),
+        };
+        let outcome = MoveExecutionOutcome {
+            move_id: "move-1".into(),
+            binding: HostTargetBinding {
+                machine: "devbox".into(),
+                machine_id: "m-1".into(),
+                target: "devbox".into(),
+                host_repo: "/srv/app".into(),
+                launch_epoch: 0,
+            },
+            push: LocalPushResult {
+                branch: "feat".into(),
+                commit: "deadbeef".into(),
+                remote: "origin".into(),
+                created_wip_commit: false,
+            },
+            setup: HostWorktreeSetup {
+                host_worktree_path: "/data/app".into(),
+                created_new: false,
+                head_commit: "deadbeef".into(),
+                host_common_dir_id: None,
+                warnings: Vec::new(),
+                listed,
+            },
+            copied_transcript_dest: None,
+            agent_kind: Some(PaneTabKind::Claude),
+            local_agent_terminal_id: None,
+            local_agent_session: None,
+            local_agent_turn: None,
+            exact_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+            expected_session_sha256: None,
+            handoff_prompt: None,
+            fallback_handoff_prompt: None,
+            use_omlx: false,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.machines = vec![serde_json::from_value(machine).unwrap()];
+                core.host_folders.add_repo(HostRepo {
+                    machine: "devbox".into(),
+                    path: "/srv/app".into(),
+                    name: "app".into(),
+                    local_repo: Some(local_wt.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                let (folder, terminal) =
+                    core.complete_move_execution(&local_wt, &local_wt, outcome, cx).unwrap();
+                assert_eq!(folder, "ssh://devbox/srv/app");
+                // The agent starts by git's path, which its transcript was copied for.
+                let tab = core.trees[&folder].all_panes()[0].tabs.last().cloned().unwrap();
+                assert_eq!(tab.terminal_id, terminal);
+                assert_eq!(tab.shell_cwd.as_deref(), Some("/data/app"));
+                assert_eq!(start_folder("ssh://devbox/data/app", "/data/app"), None);
+                assert!(core.host_folders.find("ssh://devbox/srv/app").is_some());
+                assert!(core.host_folders.find("ssh://devbox/data/app").is_none());
+            });
+            app.jump_to_moved_host_worktree(&local_wt, window, cx);
+            assert_eq!(app.selected.as_deref(), Some("ssh://devbox/srv/app"));
         });
     }
 

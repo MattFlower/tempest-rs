@@ -25,7 +25,7 @@ use tempest_core::host_worktrees::{
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
-use tempest_core::worktree::{SourceRepo, without_sign_ins};
+use tempest_core::worktree::SourceRepo;
 use tempest_term::hosted::SessionHost;
 
 use super::AppView;
@@ -54,7 +54,9 @@ impl HostRunner for HcRunner {
                 within,
             )
             // It can name the folder, whose path can have an address in it.
-            .map_err(|error| without_sign_ins(&host_fs::hc_error(&self.machine, error)))?;
+            .map_err(|error| {
+                host_worktrees::without_secrets(&host_fs::hc_error(&self.machine, error))
+            })?;
         let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
             code: if out.timed_out { None } else { out.code },
@@ -1347,6 +1349,9 @@ mod tests {
         let folder = Some("/srv/https://me:s3cret@a.test/x");
         let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
         assert!(error.contains("a.test/x") && !error.contains("s3cret"), "{error}");
+        let folder = Some("/srv/https://a.test/x?account=me@s3cret.test");
+        let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
+        assert!(!error.contains("s3cret"), "{error}");
     }
 
     #[test]
@@ -1466,7 +1471,7 @@ mod tests {
                 .iter()
                 .map(|path| hosts::ListedHostWorktree { path: (*path).to_owned(), branch: None })
                 .collect(),
-            linked: None,
+            moved: None,
         }
     }
 

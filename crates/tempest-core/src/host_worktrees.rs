@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    HostListing, LinkedPath, ListedHostWorktree, is_drive_path, is_full_path_there,
+    HostListing, ListedHostWorktree, MovedMain, is_drive_path, is_full_path_there,
     join_remote_path, whole_drive,
 };
 use crate::url_utils::percent_decode;
@@ -81,12 +81,16 @@ impl RunOutput {
 /// [`shown_address`]: where an address in a message ends is a guess, and a
 /// name hidden there costs little. Over ssh, and in a `file:` address, the
 /// path is a path, and all after the sign-in is kept.
+///
+/// To be given what was said as it was: once [`without_sign_ins`] has been
+/// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
     // To the first space or quote: git puts an address it names in quotes.
     static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*)://([^\s'"<>`]*)"#).expect("a valid pattern")
     });
-    let said = without_sign_ins(said);
+    let said: String = said.split_inclusive('\n').map(without_secrets_at_sign).collect();
+    let said = without_sign_ins(&said);
     let shown = ADDRESS.replace_all(&said, |found: &regex::Captures<'_>| {
         let scheme = &found[1];
         let rest = &found[2];
@@ -109,6 +113,37 @@ pub fn without_secrets(said: &str) -> String {
         format!("{scheme}://{authority}{path}{asked}")
     });
     shown.into_owned()
+}
+
+/// A line with `…` for what follows its last `@`, where that is in an address
+/// but does not end its sign-in: in its query or fragment, or in a part of its
+/// path that looks like a token. [`without_sign_ins`] leaves out all before that
+/// `@`, and what follows would then pass for the name of a machine.
+fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
+    let is_end = |c: char| c.is_whitespace() || "'\"<>`".contains(c);
+    let Some((before, after)) = line.rsplit_once('@') else {
+        return Cow::Borrowed(line);
+    };
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let Some((scheme, address)) = word.split_once("://") else {
+        return Cow::Borrowed(line);
+    };
+    let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+    let scheme = scheme.rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default();
+    if is_over_ssh(scheme) || scheme.eq_ignore_ascii_case("file") {
+        return Cow::Borrowed(line);
+    }
+    let end = if address.contains(['?', '#']) {
+        after.find(is_end)
+    } else {
+        let end = after.find(|c| is_end(c) || "/?#".contains(c));
+        let rest = &after[..end.unwrap_or(after.len())];
+        match address.rsplit_once('/') {
+            Some((_, part)) if looks_like_token(&format!("{part}@{rest}")) => end,
+            _ => return Cow::Borrowed(line),
+        }
+    };
+    Cow::Owned(format!("{before}@…{}", &after[end.unwrap_or(after.len())..]))
 }
 
 /// Runs a program on a machine, with no shell between: arguments arrive
@@ -323,7 +358,7 @@ pub fn shown_address(url: &str) -> String {
     let url = without_sign_in(url);
     let tokens = token_parts(&url);
     let is_token = |part: &str| {
-        !part.is_empty() && tokens.iter().any(|token| token.split('?').next() == Some(part))
+        !part.is_empty() && tokens.iter().any(|token| token.split(['?', '#']).next() == Some(part))
     };
     let (address, asked) = match url.find(['?', '#']) {
         Some(at) if url[at..].starts_with('#') => (&url[..at], "#…"),
@@ -554,23 +589,33 @@ pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
 
 /// The working copies of the repository whose main checkout is `repo`.
 ///
-/// Git lists them with links resolved. When `repo` is not among them, it can
-/// go through a link (the clone was moved, and a link left in its place), and
-/// the listing says to which of them it leads, if the machine can say.
+/// Git lists them with links resolved, the main checkout first. When `repo` is
+/// not among them, it goes through a link (the clone was moved, and a link left
+/// in its place), and the listing says which of them is the main checkout.
 pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing, String> {
     let asked = Instant::now();
     let text = git_ok(runner, repo, &["worktree", "list", "--porcelain"], QUICK)?;
     let answered = Instant::now();
     let worktrees = parse_worktree_list(&text);
-    let linked = if worktrees.iter().any(|worktree| worktree.path == repo) {
-        None
-    } else {
-        // Git has answered: not knowing where it leads takes nothing from that.
-        let leads_to = physical(runner, repo).ok();
-        let leads_to = leads_to.filter(|real| worktrees.iter().any(|w| w.path == *real));
-        leads_to.map(|leads_to| LinkedPath { path: repo.to_owned(), leads_to })
+    let is_listed = |path: &str| worktrees.iter().any(|worktree| worktree.path == path);
+    // Not one that is left out: a bare repository has no main checkout.
+    let main = printed_lines(&text).next().and_then(|line| line.strip_prefix("worktree "));
+    let moved = match main.filter(|main| is_listed(main) && !is_listed(repo)) {
+        Some(main) => {
+            // Git has answered: not knowing where it leads takes nothing from
+            // that. It is then taken for the main checkout, as it was kept.
+            // Git's list has a path only up to a line break in it.
+            let leads_to = physical(runner, repo).ok();
+            Some(MovedMain {
+                kept: repo.to_owned(),
+                path: main.to_owned(),
+                leads_elsewhere: leads_to
+                    .is_some_and(|real| printed_lines(&real).next() != Some(main)),
+            })
+        }
+        None => None,
     };
-    Ok(HostListing { asked, answered, worktrees, linked })
+    Ok(HostListing { asked, answered, worktrees, moved })
 }
 
 /// Batched script that prints `<index>\t<created_ms>\t<last_modified_ms>` for
@@ -2144,6 +2189,11 @@ mod tests {
         let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
         assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
         assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
+        // Where the path ends, a token in it does too.
+        for (end, shown) in [("?ref=x/app.git", "?…"), ("#mirror/app.git", "#…")] {
+            let url = format!("https://forge.test/a1b2c3d4e5f6a7b8{end}");
+            assert_eq!(shown_address(&url), format!("https://forge.test/…{shown}"));
+        }
         // Nothing hidden brings out what is beside it.
         for (url, shown) in [
             ("/project123456789%3F/project123456789?token=s3cret", "/…/project123456789?…"),
@@ -2225,6 +2275,27 @@ mod tests {
                 "https://forge.test/team/app.git\nhttp://x.test/v1/a1b2c3d4e5f6a7b8c9d0",
                 "https://forge.test/team/app.git\nhttp://x.test/v1/…",
             ),
+            // An `@` in the query, the fragment or the path ends no sign-in.
+            (
+                "no https://forge.test/app?account=user@private.example, sorry",
+                "no https://…@… sorry",
+            ),
+            (
+                "fatal: 'https://me:pw@forge.test/app#user@private.example/x' not found",
+                "fatal: 'https://…@…' not found",
+            ),
+            (
+                "https://forge.test/app?next=https://b.test@private.example\nno, me@b.test",
+                "https://…@…\nno, me@b.test",
+            ),
+            (
+                "no https://forge.test/me@a1b2c3d4e5f6a7b8c9d0/app.git?token=s3cret",
+                "no https://…@…/app.git?…",
+            ),
+            ("no https://forge.test/a1b2c3d4@e5f6a7b8", "no https://…@…"),
+            ("no https://forge.test/@team/app", "no https://…@team/app"),
+            ("see https://forge.test/app?a=1 or me@b.test", "see https://…@b.test"),
+            ("ssh://git@forge.test/what?/me@v1/app", "ssh://…@v1/app"),
             // A name, and a path over ssh or on the machine, are left as they are.
             (
                 "fatal: repository 'https://forge.test/team/tempest-rs.git/' not found",
@@ -2775,11 +2846,16 @@ mod tests {
         // It is still known by the path it was saved under.
         assert_eq!(started.repo, saved);
         assert_eq!(started.listed.worktrees[0].path, moved);
-        // The listing says that the path it is known by leads there.
-        let linked = LinkedPath { path: saved.clone(), leads_to: moved.clone() };
-        assert_eq!(started.listed.linked.as_ref(), Some(&linked));
-        assert_eq!(list_worktrees(&runner, &saved).unwrap().linked, Some(linked));
-        assert_eq!(list_worktrees(&runner, &moved).unwrap().linked, None);
+        // The listing says that this is the main checkout by git's path, and
+        // still does when the machine cannot say where the link leads.
+        let main = |kept: &str, leads_elsewhere| {
+            Some(MovedMain { kept: kept.to_owned(), path: moved.clone(), leads_elsewhere })
+        };
+        assert_eq!(started.listed.moved, main(&saved, false));
+        assert_eq!(list_worktrees(&runner, &saved).unwrap().moved, main(&saved, false));
+        let unsure = Slow(&runner, PHYSICAL_SCRIPT, false);
+        assert_eq!(list_worktrees(&unsure, &saved).unwrap().moved, main(&saved, false));
+        assert_eq!(list_worktrees(&runner, &moved).unwrap().moved, None);
         // By git's path, it is still not removed as a worktree of the clone.
         let refused = remove_worktree(&runner, &saved, &moved, false, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
@@ -2799,6 +2875,24 @@ mod tests {
             let refused = format!("{other} is not a Git repository's main checkout");
             assert_eq!(probe_main_checkout(&runner, &other), Err(refused));
         }
+        // Kept under a link to a worktree, it is not that one that is spared.
+        let task = format!("{home}/task");
+        assert_eq!(list_worktrees(&runner, &task).unwrap().moved, main(&task, true));
+        // Nor is a folder in the checkout the checkout.
+        let sub = format!("{home}/sub");
+        assert_eq!(list_worktrees(&runner, &sub).unwrap().moved, main(&sub, true));
+        let refused = remove_worktree(&runner, &task, &moved, false, None).unwrap_err();
+        assert!(refused.contains("main checkout is not removed"), "{refused}");
+        assert_eq!(remove_worktree(&runner, &task, &started.created.path, false, None), Ok(None));
+        // One whose name goes on in another line is told by its first.
+        let broken = format!("{moved}\nblue");
+        std::fs::rename(&moved, &broken).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        std::os::unix::fs::symlink(&broken, &saved).unwrap();
+        assert_eq!(list_worktrees(&runner, &saved).unwrap().moved, main(&saved, false));
+        std::fs::rename(&broken, &moved).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        std::os::unix::fs::symlink(&moved, &saved).unwrap();
 
         // Not being told where it leads is not the same as it being another.
         let error =

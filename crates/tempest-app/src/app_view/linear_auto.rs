@@ -303,6 +303,7 @@ impl PendingLinearLaunch {
             "imagesWarning": self.images_warning,
             "hostRemote": self.made_from.remote,
             "hostCommit": self.made_from.commit,
+            "hostNewClone": self.made_from.new_clone,
             "unstarted": self.unstarted.map(|mark| mark.to_string()),
         })
     }
@@ -327,6 +328,7 @@ impl PendingLinearLaunch {
             made_from: MadeFrom {
                 remote: v["hostRemote"].as_str().map(str::to_owned),
                 commit: v["hostCommit"].as_str().map(str::to_owned),
+                new_clone: v["hostNewClone"].as_str().map(str::to_owned),
             },
             unstarted: match v["unstarted"].as_str() {
                 Some(mark) => mark.parse().ok(),
@@ -2512,7 +2514,11 @@ mod tests {
 
     #[test]
     fn a_launch_left_by_an_older_version_is_from_linear() {
-        let made_from = MadeFrom { remote: Some("a1b2".into()), commit: Some("c3d4".into()) };
+        let made_from = MadeFrom {
+            remote: Some("a1b2".into()),
+            commit: Some("c3d4".into()),
+            new_clone: Some("/home/me/app".into()),
+        };
         let launch = |tracker| super::PendingLinearLaunch {
             tracker,
             repo_id: "r".into(),
@@ -2538,8 +2544,16 @@ mod tests {
         let images = (3, Some("TEM-9".to_owned()), Some("One is missing".to_owned()));
         let unstarted = Some(uuid::Uuid::from_u128(7));
         assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, unstarted, images));
-        let added = ["tracker", "hostRemote", "hostCommit", "unstarted", "comments", "imagesOf"];
-        for later in added.into_iter().chain(["imagesWarning"]) {
+        for later in [
+            "tracker",
+            "hostRemote",
+            "hostCommit",
+            "hostNewClone",
+            "unstarted",
+            "comments",
+            "imagesOf",
+            "imagesWarning",
+        ] {
             kept.as_object_mut().unwrap().remove(later).expect(later);
         }
         let none = (0, None, None);
@@ -5370,7 +5384,7 @@ mod tests {
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
                 "agentKind": "claude", "prompt": "Go on with it",
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
-                "unstarted": mark.to_string(),
+                "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
             left.insert((*path).to_owned(), launch);
             let linked = ticket(id, "me/task").to_linked();
@@ -5499,6 +5513,10 @@ mod tests {
             });
             let file = super::pending_launches_path(&paths);
             eventually(cx, "it is listed for good", |_| !file.exists());
+            // The clone is still known as one Tempest made.
+            let saved = tempest_core::hosts::HostFolders::load(&paths);
+            let clones: Vec<_> = saved.repos_linked_to(&repo.path).collect();
+            assert!(matches!(clones[..], [clone] if clone.managed), "{clones:?}");
         }
 
         // 2. One whose worktree is gone, or is another's by now, takes no place:
@@ -5568,7 +5586,8 @@ mod tests {
             }
         };
         let own = "git@example.test:team/app.git";
-        assert_eq!(made.made_from, MadeFrom::remote(own));
+        let new_clone = Some(clone.display().to_string());
+        assert_eq!(made.made_from, MadeFrom { new_clone, ..MadeFrom::remote(own) });
         // One that was linked without a remote is known by what is in it.
         tempest_core::placement::release_worktree(&paths, &made.path);
         set_remote(None);
@@ -5611,7 +5630,7 @@ mod tests {
                 "worktreePath": made.path, "issueLabel": "TEM-1", "issueTitle": "Task",
                 "agentKind": "claude", "prompt": "Go on with it",
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
-                "unstarted": mark.to_string(),
+                "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
             std::fs::write(&file, json!({ &made.path: launch }).to_string()).unwrap();
         };
@@ -5688,12 +5707,14 @@ mod tests {
 
         // 4. An agent that was started is there, whatever has become of the
         //    remote: its worktree is only listed. That does not make the clone
-        //    one for new tickets: the remote on record stays.
+        //    one for new tickets: the remote on record stays. Nor is it the one
+        //    that Tempest made.
         set_remote(Some(another));
         let on_record = crate::app_view::ticket_hosts::on_record(own);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.repos[0].origin.clone_from(&on_record);
+                core.host_folders.repos[0].managed = false;
             });
         });
         for started in [false, true] {
@@ -5712,8 +5733,25 @@ mod tests {
         view.read_with(cx, |app, cx| {
             let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
             assert!(!told.contains("Could not list"), "{told}");
-            assert_eq!(app.core.read(cx).host_folders.repos[0].origin, on_record);
+            let clone = &app.core.read(cx).host_folders.repos[0];
+            assert_eq!((&clone.origin, clone.managed), (&on_record, false));
         });
+
+        // 5. It is the clone's own remote that tells, not one that only the
+        //    worktree has.
+        git(clone, &["config", "extensions.worktreeConfig", "true"]);
+        git(clone, &["config", "--unset", "remote.origin.url"]);
+        for (of_clone, of_worktree, managed) in [(another, own, false), (own, another, true)] {
+            for (dir, url) in [(clone, of_clone), (Path::new(&folder), of_worktree)] {
+                git(dir, &["config", "--worktree", "remote.origin.url", url]);
+            }
+            let Ok(Found::Kept(kept)) = ticket_hosts(cx).find(&made.path, &made.made_from) else {
+                panic!("the link says that it is the repository's");
+            };
+            let remote = kept.remote.expect("the worktree's remote");
+            assert_eq!(MadeFrom::remote(&remote), MadeFrom::remote(of_worktree));
+            assert_eq!(kept.repo.managed, managed, "{of_clone}");
+        }
     }
 
     #[gpui_kit::test]

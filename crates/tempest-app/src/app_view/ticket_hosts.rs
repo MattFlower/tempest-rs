@@ -785,9 +785,9 @@ impl TicketHosts {
         made_from: &MadeFrom,
     ) -> Result<Found<(HostRepo, Option<String>)>, String> {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
-            return Ok(Found::NotOurs(format!("{} is not on a host", one_line(path))));
+            return Ok(Found::NotOurs(format!("{} is not on a host", shown_path(path))));
         };
-        let (host_name, folder_name) = (one_line(machine), one_line(folder));
+        let (host_name, folder_name) = (one_line(machine), shown_path(folder));
         let machines = self.core()?.0.machines().map_err(|error| error.to_string())?;
         let Some(known) = machines.iter().find(|known| known.name == machine) else {
             return Ok(Found::NotOurs(format!("there is no SSH host called {host_name} any more")));
@@ -803,10 +803,7 @@ impl TicketHosts {
                 Some(0) => Ok(true),
                 Some(1) => Ok(false),
                 _ => {
-                    // Before and after: putting it on one line can make or
-                    // undo what a sign-in is told by.
-                    let hidden = |text: &str| tempest_core::worktree::without_sign_ins(text);
-                    let folder = hidden(&one_line(&hidden(folder)));
+                    let folder = shown_path(folder);
                     Err(format!("{host_name} could not say whether {folder} is there"))
                 }
             }
@@ -1048,9 +1045,37 @@ pub(super) fn hosts_that_say(program: &'static str, code: i32, stdout: &'static 
     Box::new(move |_| Box::new(Says(program, code, stdout)))
 }
 
+/// A folder on a host, or a path to one, to be shown in a message: on one
+/// line, and with what of an address in it can be a secret left out
+/// ([`host_worktrees::without_secrets`]). A folder's name can be anything.
+/// Hidden before and after it is put on one line, as that can make or undo
+/// what an address is told by.
+fn shown_path(path: &str) -> String {
+    host_worktrees::without_secrets(&one_line(&host_worktrees::without_secrets(path)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_named_in_a_message_has_no_secret_of_an_address_in_it() {
+        let shown = |path: &str| {
+            let shown = shown_path(path);
+            for secret in ["alice", "s3cret", "t0k3n"] {
+                assert!(!shown.contains(secret), "{path:?} shown as {shown:?}");
+            }
+            shown
+        };
+        assert_eq!(shown("/srv/app"), "/srv/app");
+        shown("/srv/https://alice:s3cret@example.test/app");
+        shown("/srv/https://example.test/app?token=t0k3n");
+        shown("ssh://box/srv/https://alice:s3cret@example.test/app\nmore");
+        // Putting it on one line neither makes nor undoes an address.
+        shown("/srv/https:/\x1b[0m/alice:s3cret@example.test/app");
+        shown("/srv/https://alice:s3cret\x1b[@example.test/app");
+        assert!(!shown("/srv/a\nb").contains('\n'));
+    }
 
     #[test]
     fn a_clone_is_the_one_tempest_made_only_where_and_as_it_was_made() {

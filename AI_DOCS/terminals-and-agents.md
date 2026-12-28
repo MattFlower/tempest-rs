@@ -230,8 +230,10 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   folder during the last look. A worktree that is then kept gets them back from the
   saved session (`set_worktree_aside`, `put_worktree_back`), in the windows that show
   it, as after a restart of the app. While a dialog asks, they wait for the answer.
-  What could not be made again is not dropped until the worktree is gone
-  (`release_worktree` against `forget_worktree`): the sign-ins of its agents' browser.
+  So they do when the dialog's window is closed. What could not be made again, or not
+  after the app was quit while the dialog asked, is not dropped until the worktree is
+  gone (`forget_for_good`): the sign-ins of its agents' browser, and where it was
+  moved to.
   Its pull request monitor is resumed with the drafts that were not sent.
 - With a dialog open, the changes are looked for once more before the tabs are ended:
   the user may have had it open for long.
@@ -242,7 +244,8 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
 - **Automatic archiving is tried again after a late stop**, once
   (`auto_archive_ended`). The watch ends only when the archive has, and until then it
   is put off as for a busy agent: nothing is begun while the first look finds
-  something in the way. A second late stop ends the watch, or tabs could be ended and
+  something in the way. Both looks are the same one (`work_to_lose`), or what stopped
+  it the first time could go unseen before the second. A second late stop ends the watch, or tabs could be ended and
   brought back at every poll. Which of this has happened is not saved: an app started
   again begins anew.
 - **"Uncommitted" is not the test for a pull request that is done.** In Jujutsu its

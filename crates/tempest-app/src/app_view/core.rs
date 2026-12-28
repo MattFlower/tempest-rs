@@ -426,11 +426,12 @@ pub(super) enum NoticeActionKind {
 /// What a worktree gets back when it is kept although archiving it had begun.
 #[derive(Default)]
 pub(super) struct SetAside {
-    pub(super) moved: Option<tempest_core::move_to_host::MovedWorktreeRecord>,
     pub(super) pr_monitor: Option<super::pr_monitor::PausedMonitor>,
     /// The tabs of its detached windows, by window. The others are in the
     /// saved session.
     pub(super) detached: Vec<(String, tempest_core::pane::PaneNodeState)>,
+    /// The window whose dialog asks whether to remove it after all.
+    pub(super) asked_in: Option<String>,
 }
 
 pub(crate) struct AppCore {
@@ -1363,6 +1364,16 @@ impl AppCore {
         self.recompute_visibility(cx);
         if !self.quitting {
             self.sync_session_windows(cx);
+            // Its dialog went unanswered, so the worktree it asked about stays.
+            let unanswered: Vec<_> = self
+                .set_aside
+                .iter()
+                .filter(|(_, aside)| aside.asked_in.as_deref() == Some(window_id))
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in unanswered {
+                self.put_worktree_back(&path, cx);
+            }
         }
         cx.notify();
     }

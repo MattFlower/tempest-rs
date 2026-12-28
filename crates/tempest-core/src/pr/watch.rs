@@ -925,6 +925,9 @@ pub fn fetch(
     Ok((detail, feedback))
 }
 
+/// Why a worktree is not archived when looking for unsaved work failed.
+pub const UNSURE: &str = "it could not be told whether it has unsaved work";
+
 /// Why archiving a worktree would lose work, if it would: changes not
 /// committed, or commits that are not in the pull request's head (which
 /// deleting the branch would drop). `None` when it is safe.
@@ -934,7 +937,6 @@ pub fn archive_blocker(
     vcs: VcsType,
     head_oid: &str,
 ) -> Option<&'static str> {
-    const UNSURE: &str = "it could not be told whether it has unsaved work";
     const DIRTY: &str = UNCOMMITTED_CHANGES;
     const AHEAD: &str = "it has commits that are not in the pull request";
     if !review::is_commit_oid(head_oid) {

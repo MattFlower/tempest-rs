@@ -7099,7 +7099,7 @@ impl AppCore {
                             )
                         } else {
                             // The rest went before its script ran (`release_worktree`).
-                            this.delete_agent_logins(&worktree.path);
+                            this.forget_for_good(&worktree.path, cx);
                             (std::collections::HashSet::new(), false)
                         };
                         this.unbind_pr_watches_for_worktree(&worktree.path, cx);
@@ -7311,7 +7311,7 @@ impl AppCore {
                     else {
                         app.notice.set(kept_notice(&worktree, &reason));
                         cx.notify();
-                        return false;
+                        return None;
                     };
                     if let NotArchived::WouldLoseWork { script_ran, .. } = &reason
                         && let Dialog::Archive {
@@ -7335,16 +7335,25 @@ impl AppCore {
                             "Worktree now has uncommitted changes; confirm below to {remove}."
                         ));
                         cx.notify();
-                        return true;
+                        return Some(app.window_id.clone());
                     }
                     app.fail_dialog(kept_notice(&worktree, &reason), cx);
-                    true
+                    Some(app.window_id.clone())
                 });
                 // While the dialog asks, the worktree may yet be removed, so its
-                // tabs wait for the answer (`keep_worktree_of_dialog`).
-                if !matches!(told, Ok(true)) {
-                    let _ = this.update(cx, |core, cx| core.put_worktree_back(&worktree.path, cx));
-                }
+                // tabs wait for the answer (`keep_worktree_of_dialog`), or for
+                // the window to be closed without one (`unregister_window`).
+                let asked_in = told.ok().flatten();
+                let _ = this.update(cx, |core, cx| {
+                    match asked_in.filter(|id| core.windows.iter().any(|window| window.id == *id)) {
+                        Some(window) => {
+                            if let Some(aside) = core.set_aside.get_mut(&worktree.path) {
+                                aside.asked_in = Some(window);
+                            }
+                        }
+                        None => core.put_worktree_back(&worktree.path, cx),
+                    }
+                });
             }
             Some(ArchiveFollowUp::Err { dialog_owner: None, .. }) | None => {}
         }
@@ -7353,7 +7362,6 @@ impl AppCore {
     /// Drop everything held for a worktree that is about to be removed. What
     /// it would miss if it is kept after all is held on to.
     pub(super) fn set_worktree_aside(&mut self, path: &str, cx: &mut Context<Self>) {
-        let moved = self.moved_worktrees.get(path).cloned();
         let pr_monitor = self.pr_monitor.store.paused_monitor(path);
         let detached: Vec<_> = self
             .windows
@@ -7366,7 +7374,7 @@ impl AppCore {
         self.release_worktree(path, cx);
         // Archived again after it was stopped, it has nothing left to drop.
         let aside = self.set_aside.entry(path.to_owned()).or_default();
-        aside.moved = moved.or(aside.moved.take());
+        aside.asked_in = None;
         aside.pr_monitor = pr_monitor.or(aside.pr_monitor.take());
         aside.detached.extend(detached);
     }
@@ -7377,10 +7385,6 @@ impl AppCore {
         let Some(aside) = self.set_aside.remove(path) else {
             return;
         };
-        if let Some(record) = aside.moved {
-            self.moved_worktrees.set(record);
-            self.save_moved_worktrees(cx);
-        }
         if let Some(paused) = aside.pr_monitor {
             self.resume_pr_monitor(paused, cx);
         }
@@ -7528,7 +7532,17 @@ impl AppCore {
     /// Drop everything held for a worktree, ending its terminals.
     pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         self.release_worktree(path, cx);
-        // Views for this worktree have been dropped above, so identifier removal is safe.
+        self.forget_for_good(path, cx);
+    }
+
+    /// The rest of [`Self::forget_worktree`] after `release_worktree`, once the
+    /// worktree is gone: what it could not be given back, or not after the app
+    /// had been quit while a dialog asked about it.
+    fn forget_for_good(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.moved_worktrees.remove(path) {
+            self.save_moved_worktrees(cx);
+        }
+        // Views for this worktree have been dropped, so identifier removal is safe.
         self.delete_agent_logins(path);
     }
 
@@ -7541,7 +7555,7 @@ impl AppCore {
     }
 
     /// [`Self::forget_worktree`] for one that may yet be kept: what it could
-    /// not get back, the sign-ins of its agents' browser, is left alone.
+    /// not get back is left alone (`forget_for_good`).
     fn release_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         self.replace_undos.remove(path);
         if let Some(tree) = self.trees.remove(path) {
@@ -7569,9 +7583,6 @@ impl AppCore {
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
-        if self.moved_worktrees.remove(path) {
-            self.save_moved_worktrees(cx);
-        }
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);
@@ -9649,8 +9660,10 @@ mod tests {
         assert!(said.contains("archive script may have written them"), "{said}");
         let handoff = Path::new(&path).join("handoff.txt");
         assert!(handoff.exists());
-        // Its tabs were ended for the script, and wait for the answer.
+        // Its tabs were ended for the script, and wait for the answer. Were the
+        // app quit now, it would still be known where the worktree was moved to.
         assert!(!has_tabs(cx) && detached_tabs(cx).is_none());
+        core.read_with(cx, |core, _| assert!(core.moved_worktrees.get(&path).is_some()));
 
         // Kept: the windows get its tabs back, and it is what it was.
         view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
@@ -9676,6 +9689,39 @@ mod tests {
             assert!(core.moved_worktrees.get(&path).is_none() && core.set_aside.is_empty());
             assert_eq!(core.logins_deleted, [path.as_str()]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_of_a_dialog_that_asks_keeps_the_worktree(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&path, window, cx);
+            app.open_tab_of_kind(PaneTabKind::Shell, false, false, window, cx);
+            let pane = app.current_pane(cx).unwrap();
+            let (pane, tab) = (pane.id.clone(), pane.tabs[0].id.clone());
+            app.move_tab_to_new_window(&pane, &tab, None, cx);
+        });
+        let other_has_tabs = |cx: &mut VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                core.windows.iter().any(|window| window.detached && window.detached_tree.is_some())
+            })
+        };
+        eventually(cx, "the tab has its own window", |cx| other_has_tabs(cx));
+
+        ask_to_archive(&view, &path, cx);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        changes_turned_up(&view, cx);
+        assert!(!other_has_tabs(cx));
+        view.update_in(cx, |app, window, cx| {
+            assert!(app.handle_window_should_close(window, cx));
+            window.remove_window();
+        });
+        eventually(cx, "the other window has its tab back", |cx| other_has_tabs(cx));
+        core.read_with(cx, |core, _| assert!(core.set_aside.is_empty()));
+        assert!(Path::new(&path).join("handoff.txt").exists());
     }
 
     #[gpui_kit::test]

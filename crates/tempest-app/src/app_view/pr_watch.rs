@@ -29,7 +29,7 @@ use tempest_core::pr::{self, host as pr_host};
 use tempest_core::session_state::OpenPrState;
 use tempest_core::time::{iso8601, now_ms};
 use tempest_core::types::{AgentKind, PaneTabKind, VcsType};
-use tempest_core::worktree::{ArchiveScript, NotArchived, UnsavedWork};
+use tempest_core::worktree::{ArchiveScript, NotArchived, UnsavedWork, WouldLose};
 use tempest_history::insights::service::{
     AgentKind as InsightsAgentKind, Request as InsightsRequest,
 };
@@ -3030,14 +3030,22 @@ impl AppCore {
                 let folder = PathBuf::from(&path);
                 cx.background_executor()
                     .spawn(async move {
-                        let blocker = move |folder: &std::path::Path| {
+                        let blocker: WouldLose = Box::new(move |folder| {
                             watch::archive_blocker(&tools, folder, vcs, &head_oid)
+                        });
+                        // All that can stop it after the archive script, or what
+                        // did so would not be seen here before the next attempt.
+                        let target = manager.lock().sidebar_target(&path);
+                        let found = match target {
+                            Some(target) => {
+                                target.work_to_lose(&blocker).unwrap_or(Some(watch::UNSURE))
+                            }
+                            None => blocker(&folder),
                         };
-                        let found = blocker(&folder);
                         let manager = manager.lock();
                         let current = manager.worktree_vcs_info(&path).map(|(_, branch)| branch);
                         // Looked at again after the archive script.
-                        let work = UnsavedWork::KeepIf(Box::new(blocker));
+                        let work = UnsavedWork::KeepIf(blocker);
                         (found, work, current, manager.deletable_branch(&path))
                     })
                     .await

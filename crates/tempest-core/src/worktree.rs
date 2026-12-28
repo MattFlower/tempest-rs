@@ -497,6 +497,12 @@ impl SidebarTarget {
         })
     }
 
+    /// What would stop archiving the worktree with [`UnsavedWork::KeepIf`], as
+    /// it is now, without holding the manager's lock.
+    pub fn work_to_lose(&self, would_lose: &WouldLose) -> Result<Option<&'static str>, VcsError> {
+        work_to_lose(self.provider.as_ref(), Path::new(&self.worktree_path), would_lose)
+    }
+
     /// Diff stats against a specific base commit, without holding the manager's lock.
     pub fn diff_stats_from(&self, base_commit: &str) -> Result<DiffStats, VcsError> {
         self.provider.diff_stats_from(Path::new(&self.worktree_path), base_commit)
@@ -758,6 +764,25 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
         },
         Err(error) => ScriptResult { exit_code: 1, output: error.to_string() },
     }
+}
+
+/// Why archiving a worktree would lose work, going by [`UnsavedWork::KeepIf`].
+fn work_to_lose(
+    provider: &dyn VcsProvider,
+    path: &Path,
+    would_lose: &WouldLose,
+) -> Result<Option<&'static str>, VcsError> {
+    if is_gone(path) {
+        return Ok(None);
+    }
+    // What Jujutsu calls changed can be the pull request itself, except for
+    // what it has not taken into any commit.
+    if provider.vcs_type() == VcsType::Jj && provider.has_changes_in_no_commit(path)? {
+        return Ok(Some(UNCOMMITTED_CHANGES));
+    }
+    // Last, as every look at a Jujutsu worktree takes the files as they are
+    // into its commit: this is the one that is checked.
+    Ok(would_lose(path))
 }
 
 /// Whether nothing is at `path` any more, as after a script that removed it.
@@ -1714,22 +1739,12 @@ impl WorktreeManager {
             UnsavedWork::Discard => true,
             UnsavedWork::Keep => false,
             UnsavedWork::KeepIf(would_lose) => {
+                let provider = entry.provider.as_ref();
                 let path = Path::new(&worktree.path);
-                let kept = |why| Err(NotArchived::WouldLoseWork { why, script_ran });
-                // What Jujutsu calls changed can be the pull request itself,
-                // except for what it has not taken into any commit.
-                let is_jj = entry.provider.vcs_type() == VcsType::Jj;
-                if is_jj && !is_gone(path) && entry.provider.has_changes_in_no_commit(path)? {
-                    return kept(UNCOMMITTED_CHANGES);
+                if let Some(why) = work_to_lose(provider, path, would_lose)? {
+                    return Err(NotArchived::WouldLoseWork { why, script_ran });
                 }
-                // Last, as every look at a Jujutsu worktree takes the files as
-                // they are into its commit: this is the one that is checked.
-                if !is_gone(path)
-                    && let Some(why) = would_lose(path)
-                {
-                    return kept(why);
-                }
-                is_jj
+                provider.vcs_type() == VcsType::Jj
             }
         };
         self.commit_archive_worktree_with_policy(worktree_id, policy, allow_dirty, None)
@@ -2573,9 +2588,16 @@ mod tests {
         let late = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true };
         assert_eq!(kept, Err(late));
         assert!(path.join("large.bin").exists());
+        // It is found before the next attempt as well.
+        let would_lose = |manager: &WorktreeManager| {
+            let target = manager.sidebar_target(&worktree.path).unwrap();
+            target.work_to_lose(&(Box::new(|_: &Path| None) as WouldLose)).unwrap()
+        };
+        assert_eq!(would_lose(&manager), Some(UNCOMMITTED_CHANGES));
 
         manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
         std::fs::remove_file(path.join("large.bin")).unwrap();
+        assert_eq!(would_lose(&manager), None);
         manager
             .archive_worktree_deleting_branch(
                 &worktree.id,

@@ -1675,23 +1675,12 @@ impl Control {
                     format!("No clone of {} is kept on {machine}", repo.name),
                 )
             })?;
-            let placement = match because {
-                Some(because) => {
-                    format!("This Mac is busy ({because}), so it was made on {machine}.")
-                }
-                None if allowed.allows(&machine) => {
-                    format!("It was made on {machine}, as asked.")
-                }
-                None => format!(
-                    "It was made on {machine}, as asked, though the settings of {} keep automatic placement from using that host.",
-                    repo.name
-                ),
-            };
             return self.create_host_worktree(
                 &repo,
                 &machine,
                 &host_repo,
-                placement,
+                because,
+                &allowed,
                 &name,
                 start_from,
                 params,
@@ -1961,14 +1950,16 @@ impl Control {
 
     /// Make a new worktree in the clone of `repo` kept on `machine`, run
     /// the prepare script there, and start the agent asked for in it.
-    /// `placement` says why it is there.
+    /// `because` is why this Mac was too busy for it, or `None` if the host was
+    /// asked for by name, which need not be one of those `allowed`.
     #[allow(clippy::too_many_arguments)]
     fn create_host_worktree(
         &mut self,
         repo: &SourceRepo,
         machine: &str,
         host_repo: &hosts::HostRepo,
-        placement: String,
+        because: Option<String>,
+        allowed: &AutomaticHosts,
         name: &str,
         start_from: Option<String>,
         params: CreateWorktreeParams,
@@ -2041,6 +2032,14 @@ impl Control {
             "Titles are not kept for worktrees on SSH hosts yet; it is listed by its name."
                 .to_owned()
         });
+        let placement = Some(match &because {
+            Some(because) => format!("This Mac is busy ({because}), so it was made on {machine}."),
+            None if allowed.allows(machine) => format!("It was made on {machine}, as asked."),
+            None => format!(
+                "It was made on {machine}, as asked, though the settings of {} keep automatic placement from using that host.",
+                repo.name
+            ),
+        });
         let prompt = params
             .prompt
             .filter(|prompt| !prompt.trim().is_empty())
@@ -2093,7 +2092,7 @@ impl Control {
             launch_error,
             agent_may_be_running,
             machine: Some(machine.to_owned()),
-            placement: Some(placement),
+            placement,
         })
     }
 

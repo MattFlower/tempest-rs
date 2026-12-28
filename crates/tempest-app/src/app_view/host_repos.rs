@@ -706,8 +706,8 @@ impl AppView {
     }
 
     /// The part of Repository Settings that says which hosts Tempest may choose
-    /// by itself: for a Git repository, once there is a host or something was
-    /// said of them.
+    /// by itself: for a repository that can have worktrees on hosts, once there
+    /// is a host or something was said of them.
     pub(super) fn render_automatic_hosts(
         &self,
         repo: &SourceRepo,
@@ -717,7 +717,7 @@ impl AppView {
     ) -> Option<AnyElement> {
         let core = self.core.read(cx);
         let nothing_to_say = core.machines.is_empty() && draft.automatic_hosts.is_none();
-        if repo.vcs_type != VcsType::Git || nothing_to_say {
+        if !repo.can_have_host_worktrees() || nothing_to_say {
             return None;
         }
         let allowed = draft.automatic_hosts.clone().unwrap_or_default();
@@ -2876,6 +2876,16 @@ mod tests {
         click("repo-automatic-hosts-Any host", cx);
         save(cx);
         assert_eq!(on_disk(), None);
+
+        // A Jujutsu repository is asked too, if a host could have it.
+        for (is_colocated, asked) in [(true, true), (false, false)] {
+            let repo = SourceRepo { vcs_type: VcsType::Jj, is_colocated, ..repo.clone() };
+            view.update_in(cx, |app, window, cx| app.open_repo_settings(repo, window, cx));
+            cx.run_until_parked();
+            let shown = cx.debug_bounds("repo-automatic-hosts-Any host").is_some();
+            assert_eq!(shown, asked, "colocated: {is_colocated}");
+            view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        }
     }
 
     /// A new worktree of a local repository is made on a host: by choice

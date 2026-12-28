@@ -18,3 +18,8 @@
     of the setting when you pick one it leaves out.
   - A selected host that is out of reach or was removed stays in the list, where
     you can untick it.
+
+### Fixed
+
+- A repository you remove and add again keeps to its saved Repository Settings
+  at once. Parts of Tempest went by the defaults until the next start.

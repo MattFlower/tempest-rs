@@ -87,60 +87,112 @@ pub fn is_git_shell_path(path: &str) -> bool {
     path.starts_with('/') && !path.starts_with("//")
 }
 
-/// Finds the folder `$1` (`C:/…`) on a machine that runs Windows, and prints
-/// the path to keep it under. There a folder usually answers to its name in any
-/// capitals, but not in every folder, so each name is looked up in the folder
-/// that holds it: one that is there as given is right. Names that cannot be
-/// listed stay as given. Without a locale the shell knows no capitals but those
-/// of ASCII, and none may be set there. The other arguments are full paths too, and the first
-/// that leads to the same folder is printed instead.
-const FIND_ON_DRIVE_SCRIPT: &str = "\
-case $(uname -s) in MINGW*|MSYS*|CYGWIN*) ;; *) exit 1 ;; esac
+/// Whether a path is `//server/share/…`, as one on a network share is written
+/// where Windows runs. Elsewhere it is the same as with one `/`.
+fn is_share_path(path: &str) -> bool {
+    path.strip_prefix("//").is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+}
+
+/// Finds the folder `$1` (`C:/…`, `//server/share/…`) on a machine that runs
+/// Windows, and prints the path to keep it under. There a folder usually answers
+/// to its name in any capitals, but not in every folder, so each name is looked
+/// up in the folder that holds it: one that is there as given is right. Names
+/// that cannot be listed stay as given, and so do a server's and a share's:
+/// those are the same in any capitals, git writes them as they were first
+/// connected to, and to list them can take seconds. Without a locale the shell
+/// knows no capitals but those of ASCII, and none may be set there.
+///
+/// The other arguments are full paths too, and the first that leads to the same
+/// folder is printed instead. `-ef` alone does not tell: on a share that has no
+/// Windows permissions, such as WSL's (`//wsl$/…`), the shell does not trust the
+/// files' numbers and goes by the path in capitals, so `App` and `app` are one
+/// folder to it where there are both. A drive can be such a share too. So the
+/// names that are listed have to be the same (`names`, with `?`, which is in no
+/// name there, for one that is not listed). If the first is the very path that is
+/// looked for, nothing is listed: on a share that can take long.
+///
+/// Elsewhere there is no `C:/`, and `//` is `/`: such a path is printed as given.
+const FIND_ON_WINDOWS_SCRIPT: &str = "\
+case $(uname -s) in
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *)
+    case $1 in //*) ;; *) exit 1 ;; esac
+    [ -d \"$1\" ] || exit 1
+    printf '\\n%s/' \"$1\"
+    exit 0
+    ;;
+esac
 [ -d \"$1\" ] || exit 1
-folder=$1
-shift
-for kept; do
-  if [ \"$kept\" -ef \"$folder\" ]; then printf '\\n%s/' \"$kept\"; exit 0; fi
-done
+if [ \"$1\" = \"${2-}\" ]; then printf '\\n%s/' \"$1\"; exit 0; fi
 LC_ALL=C.UTF-8
 shopt -s nocasematch
-found=${folder%%/*}
-rest=${folder#*/}/
-while [ -n \"$rest\" ]; do
-  name=${rest%%/*}
-  rest=${rest#*/}
-  case $name in ''|.) continue ;; esac
-  there=$name
-  for entry in \"$found\"/* \"$found\"/.*; do
-    entry=${entry##*/}
-    if [ \"$entry\" = \"$name\" ]; then there=$name; break; fi
-    case $entry in \"$name\") there=$entry ;; esac
+look_up() {
+  found=${1%%/*}
+  rest=${1#*/}/
+  names=
+  as_given=0
+  case $1 in //*) found=/; as_given=2 ;; esac
+  while [ -n \"$rest\" ]; do
+    name=${rest%%/*}
+    rest=${rest#*/}
+    case $name in ''|.) continue ;; esac
+    if [ $as_given -gt 0 ]; then
+      as_given=$((as_given - 1))
+      found=$found/$name
+      continue
+    fi
+    there=
+    for entry in \"$found\"/* \"$found\"/.*; do
+      entry=${entry##*/}
+      if [ \"$entry\" = \"$name\" ]; then there=$name; break; fi
+      case $entry in \"$name\") there=$entry ;; esac
+    done
+    found=$found/${there:-$name}
+    names=$names/${there:-?}
   done
-  found=$found/$there
+}
+folder=$1
+shift
+look_up \"$folder\"
+folder_found=$found
+folder_names=$names
+for kept; do
+  [ \"$kept\" -ef \"$folder\" ] || continue
+  look_up \"$kept\"
+  if [ \"$names\" = \"$folder_names\" ]; then printf '\\n%s/' \"$kept\"; exit 0; fi
 done
-printf '\\n%s/' \"$found\"";
+printf '\\n%s/' \"$folder_found\"";
 
-/// A shell line that succeeds if there is a folder at this full path. For
-/// `C:/…` it also prints the path to keep the folder under ([`found_folder`]):
-/// the one of `alike` ([`HostFolders::alike`]) that is this folder, or else this
-/// path in the capitals the folders really have. Such a path is a full one on
-/// Windows only: elsewhere it would be looked for in the folder the line is run
-/// in.
+/// A shell line that succeeds if there is a folder at this full path. For `C:/…`
+/// and `//server/share/…` it also prints the path to keep the folder under
+/// ([`found_folder`]): on Windows the one of `alike` ([`HostFolders::alike`]) that
+/// is this folder, or else this path in the capitals the folders really have.
+/// `C:/…` is a full path on Windows only: elsewhere it would be looked for in the
+/// folder the line is run in.
 pub fn find_folder_line(path: &str, alike: &[String]) -> String {
-    if !is_drive_path(path) {
+    if !is_drive_path(path) && !is_share_path(path) {
         return format!("test -d {}", shell_quote(path));
     }
-    let paths = [path].into_iter().chain(alike.iter().map(String::as_str));
+    let paths = [without_last_slash(path)].into_iter().chain(alike.iter().map(String::as_str));
     let quoted: Vec<String> = paths.map(shell_quote).collect();
-    format!("set -- {}\n{FIND_ON_DRIVE_SCRIPT}", quoted.join(" "))
+    format!("set -- {}\n{FIND_ON_WINDOWS_SCRIPT}", quoted.join(" "))
+}
+
+/// The names in a path, in capitals. Not in small letters: `Σ` has another one
+/// at the end of a word.
+fn names_in_capitals(path: &str) -> Vec<String> {
+    let names = path.split('/').filter(|name| !matches!(*name, "" | "."));
+    names.map(str::to_uppercase).collect()
 }
 
 /// The path to keep the folder at `path` under, once [`find_folder_line`] has
-/// found it: the last line it printed, for one on a drive.
+/// found it: the last line it printed, for one on a drive or a share. Not if
+/// that is another path, which something else has printed.
 pub fn found_folder(path: &str, printed: &str) -> String {
     let last = printed.lines().next_back().unwrap_or_default();
-    let found = if is_drive_path(path) && is_drive_path(last) { last } else { path };
-    without_last_slash(found).to_owned()
+    let is_found = [is_drive_path, is_share_path].iter().any(|is| is(path) && is(last))
+        && names_in_capitals(path) == names_in_capitals(last);
+    without_last_slash(if is_found { last } else { path }).to_owned()
 }
 
 /// `ssh://<machine>/<absolute path there>`, with a `/` before the drive on a
@@ -1560,6 +1612,21 @@ impl HostFolders {
         self.repos.get(at)
     }
 
+    /// Link a repository kept on a machine, that is linked to none, to the one
+    /// at `local_repo` here. It comes after those that are linked already
+    /// ([`Self::repos_for`]). Returns whether it was.
+    pub fn link_repo(&mut self, machine: &str, path: &str, local_repo: &str) -> bool {
+        let at = self.repos.iter().position(|kept| {
+            kept.machine == machine && kept.path == path && kept.local_repo.is_none()
+        });
+        let Some(at) = at else {
+            return false;
+        };
+        let kept = self.repos.remove(at);
+        self.repos.push(HostRepo { local_repo: Some(local_repo.to_owned()), ..kept });
+        true
+    }
+
     /// Have a repository's clone at `path` come before the others on its machine
     /// ([`Self::repos_for`]): it was made as none of them could be used.
     pub fn prefer_repo(&mut self, machine: &str, path: &str) {
@@ -1884,15 +1951,10 @@ impl HostFolders {
     /// written in other capitals, `path` itself first. Which of them are is for
     /// the machine to say, so this rather takes one too many.
     pub fn alike(&self, machine: &str, path: &str) -> Vec<String> {
-        // Not in small letters: `Σ` has another one at the end of a word.
-        let capitals = |path: &str| -> Vec<String> {
-            let names = path.split('/').filter(|name| !matches!(*name, "" | "."));
-            names.map(str::to_uppercase).collect()
-        };
-        let (given, wanted) = (without_last_slash(path), capitals(path));
+        let (given, wanted) = (without_last_slash(path), names_in_capitals(path));
         let mut alike: Vec<String> = self
             .of(machine)
-            .filter(|folder| capitals(&folder.path) == wanted)
+            .filter(|folder| names_in_capitals(&folder.path) == wanted)
             .map(|folder| folder.path.clone())
             .collect();
         alike.sort_by_key(|kept| kept != given);
@@ -2785,6 +2847,27 @@ pub fn ssh_config_hosts(config: &Path, home: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clone_linked_later_comes_after_those_already_linked() {
+        let mut kept = HostFolders::default();
+        for (path, local) in [("/srv/old", None), ("/srv/app", Some("/here"))] {
+            kept.add_repo(HostRepo {
+                machine: "box".into(),
+                path: path.into(),
+                name: "app".into(),
+                local_repo: local.map(str::to_owned),
+                origin: None,
+                managed: false,
+            });
+        }
+        assert!(kept.link_repo("box", "/srv/old", "/here"));
+        assert!(!kept.link_repo("box", "/srv/old", "/elsewhere"), "it is linked");
+        assert!(!kept.link_repo("box", "/srv/none", "/here"));
+        let linked: Vec<&str> =
+            kept.repos_linked_to("/here").map(|repo| repo.path.as_str()).collect();
+        assert_eq!(linked, ["/srv/app", "/srv/old"]);
+    }
 
     #[test]
     fn a_host_path_round_trips_a_machine_and_an_absolute_path() {
@@ -4629,8 +4712,13 @@ mod tests {
     /// What [`find_folder_line`] finds in `home`, on a machine whose `uname`
     /// says `system`; none if there is no folder.
     fn found_in(home: &Path, system: &str, path: &str, alike: &[&str]) -> Option<String> {
+        found_after(home, &format!("uname() {{ echo {system}; }}"), path, alike)
+    }
+
+    /// The same in a shell that has run `first`.
+    fn found_after(home: &Path, first: &str, path: &str, alike: &[&str]) -> Option<String> {
         let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
-        let line = format!("uname() {{ echo {system}; }}; {}", find_folder_line(path, &alike));
+        let line = format!("{first}\n{}", find_folder_line(path, &alike));
         let mut shell = std::process::Command::new("/bin/sh");
         for locale in ["LANG", "LC_ALL", "LC_CTYPE"] {
             shell.env_remove(locale);
@@ -4703,6 +4791,71 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_on_a_share_goes_by_the_capitals_it_has_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        for folder in ["Src/My [App]", "Src/Zoë", "Src/Other"] {
+            std::fs::create_dir_all(home.path().join(folder)).unwrap();
+        }
+        // `//` is `/` here, so the first two folders of this one's path stand in
+        // for a server and a share.
+        let share = format!("/{}", home.path().display());
+        let at = |path: &str| format!("{share}/{path}");
+        let find = |path: &str, alike: &[&str]| found_in(home.path(), WINDOWS_UNAME, path, alike);
+        let app = at("Src/My [App]");
+        assert_eq!(find(&app, &[]), Some(app.clone()));
+        assert_eq!(find(&at("Src/none"), &[]), None);
+        let twice = at("Src//Other/.");
+        assert_eq!(find(&twice, &[]), Some(at("Src/Other")));
+        // Where Windows does not run it stays as it was typed.
+        for system in ["Linux", "Darwin"] {
+            assert_eq!(found_in(home.path(), system, &twice, &[&app]), Some(twice.clone()));
+            assert_eq!(found_in(home.path(), system, &at("Src/none"), &[]), None);
+        }
+        // Nor is it replaced by what else is printed there.
+        let greets = format!("uname() {{ echo Linux; }}; echo '{}/'", at("SRC/other"));
+        assert_eq!(found_after(home.path(), &greets, &twice, &[]), Some(twice.clone()));
+        // One that is kept by the very path it is typed in is found before any
+        // name is looked up.
+        let stops = format!("uname() {{ echo {WINDOWS_UNAME}; }}; shopt() {{ exit 9; }}");
+        let at_once = |path: &str| found_after(home.path(), &stops, path, &[&app]);
+        assert_eq!(at_once(&format!("{app}/")), Some(app.clone()));
+        assert_eq!(at_once(&at("Src/Other")), None);
+        // Also in a shell that takes a variable that is not set for an error.
+        let strict = format!("uname() {{ echo {WINDOWS_UNAME}; }}; set -u");
+        for alike in [&[][..], &[app.as_str()]] {
+            assert_eq!(found_after(home.path(), &strict, &twice, alike), Some(at("Src/Other")));
+        }
+        if !home.path().join("src").exists() {
+            assert_eq!(find(&at("src/My [App]"), &[]), None);
+            return;
+        }
+        assert_eq!(find(&at("SRC/my [aPP]/"), &[]), Some(app.clone()));
+        assert_eq!(find(&at("src/ZOË"), &[]), Some(at("Src/Zoë")));
+        // The server's and the share's names are not looked up.
+        let names: Vec<&str> = share.splitn(5, '/').collect();
+        let (server, inside) = (names[2..4].join("/"), names[4]);
+        let shouted = |path: &str| format!("//{}/{inside}/{path}", server.to_uppercase());
+        assert_eq!(find(&shouted("src/other"), &[]), Some(shouted("Src/Other")));
+
+        // One that was added in other capitals keeps the path it has.
+        let kept = shouted("src/MY [app]");
+        for typed in [&app, &at("SRC/my [aPP]")] {
+            assert_eq!(find(typed, &[&at("Src/Other"), &kept]), Some(kept.clone()));
+        }
+        assert_eq!(find(&app, &[&at("Src/Other")]), Some(app.clone()));
+        // Also where the names may not be listed.
+        let folder = home.path().join("Src");
+        let allow = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o311);
+        let hidden = (find(&at("src/zoë"), &[]), find(&app, &[&kept]));
+        allow(0o755);
+        assert_eq!(hidden, (Some(at("Src/zoë")), Some(kept)));
+    }
+
+    #[test]
     fn folders_that_differ_in_capitals_are_kept_for_the_machine_to_tell_apart() {
         let mut folders = HostFolders::default();
         for path in ["C:/src/App", "C:/src/app/", "C:/src/app/sub", "C:/src/É", "C:/ΟΣ"] {
@@ -4718,17 +4871,24 @@ mod tests {
             assert_eq!(folders.alike("box", sigma), ["C:/ΟΣ"]);
         }
         assert!(folders.alike("box", "C:/src").is_empty());
+        folders.add("box", "//server/share/App").unwrap();
+        assert_eq!(folders.alike("box", "//SERVER/Share/app/"), ["//server/share/App"]);
+        assert!(folders.alike("box", "//server/other/App").is_empty());
     }
 
     #[test]
-    fn only_a_drive_path_is_replaced_by_what_a_machine_prints() {
+    fn only_a_path_on_a_drive_or_a_share_is_replaced_by_what_a_machine_prints() {
         let found = found_folder("C:/users/me/", "Welcome\nC:/Users/Me/");
         assert_eq!(found, "C:/Users/Me");
         assert_eq!(found_folder("c:/", "\nC:/"), "C:/");
-        for printed in ["", "Welcome", "C:/Users/Me/\nWelcome"] {
+        for printed in ["", "Welcome", "C:/Users/Me/\nWelcome", "C:/Users/You/"] {
             assert_eq!(found_folder("C:/users/me/", printed), "C:/users/me");
         }
-        for printed in ["", "/home/me", "C:/Users/Me/"] {
+        assert_eq!(found_folder("//box/s/app/", "\n//box/s/App/"), "//box/s/App");
+        for printed in ["", "Welcome", "/box/s/App/", "//", "C:/s/App/", "//box/s/old/"] {
+            assert_eq!(found_folder("//box/s/app/", printed), "//box/s/app");
+        }
+        for printed in ["", "/home/me", "C:/Users/Me/", "//box/s/App/"] {
             assert_eq!(found_folder("/srv/app", printed), "/srv/app");
         }
     }

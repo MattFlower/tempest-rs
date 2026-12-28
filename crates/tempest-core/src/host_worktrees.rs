@@ -23,8 +23,11 @@ use crate::hosts::{
     is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
+use crate::types::VcsType;
 use crate::url_utils::percent_decode;
-use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins};
+use crate::worktree::{
+    hiding_in_escaped_too, is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins,
+};
 
 /// What a program run on a machine left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,18 +110,7 @@ pub fn without_secrets(said: &str) -> String {
         }
         let (address, rest) = after.split_at(address_end(after));
         left = rest;
-        let (address, asked) = match address.find(['?', '#']) {
-            Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
-            Some(at) => (&address[..at], "?…"),
-            None => (address, ""),
-        };
-        let mut parts = address.split('/');
-        shown.push_str(parts.next().unwrap_or_default());
-        for part in parts {
-            shown.push('/');
-            shown.push_str(if looks_like_token(part) { "…" } else { part });
-        }
-        shown.push_str(asked);
+        shown.push_str(&without_query_and_tokens(address));
     }
     shown + left
 }
@@ -135,13 +127,17 @@ fn has_only_a_path(scheme: &str) -> bool {
     is_over_ssh(scheme) || scheme.eq_ignore_ascii_case("file")
 }
 
+/// Whether no address has this in it, wherever it is written.
+fn ends_address(c: char) -> bool {
+    c.is_whitespace() || "\"<>`".contains(c)
+}
+
 /// Where an address ends that `text` starts in the middle of: at the first
 /// space, or mark that none has in it. Git puts an address it names between
 /// apostrophes, but one can have an apostrophe of its own, as in `/o'brien/`.
 /// So the last one ends it, and only if no letter or digit follows it.
 fn address_end(text: &str) -> usize {
-    let is_end = |c: char| c.is_whitespace() || "\"<>`".contains(c);
-    let end = text.find(is_end).unwrap_or(text.len());
+    let end = text.find(ends_address).unwrap_or(text.len());
     match text[..end].rfind('\'') {
         Some(quote) if !text[quote..end].contains(char::is_alphanumeric) => quote,
         _ => end,
@@ -157,21 +153,74 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
         return Cow::Borrowed(line);
     };
     let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
-    let Some((scheme, address)) = word.split_once("://") else {
-        return Cow::Borrowed(line);
-    };
-    if has_only_a_path(scheme_at_end(scheme)) {
-        return Cow::Borrowed(line);
-    }
-    let mut end = address_end(after);
-    if !address.contains(['?', '#']) {
-        end = after[..end].find(['/', '?', '#']).unwrap_or(end);
-        match address.rsplit_once('/') {
-            Some((_, part)) if looks_like_token(&format!("{part}@{}", &after[..end])) => {}
-            _ => return Cow::Borrowed(line),
+    if let Some(address) = address_that_may_ask(word) {
+        let mut end = address_end(after);
+        let mut is_secret = address.contains(['?', '#']);
+        if !is_secret {
+            end = after[..end].find(['/', '?', '#']).unwrap_or(end);
+            is_secret = address
+                .rsplit_once('/')
+                .is_some_and(|(_, part)| looks_like_token(&format!("{part}@{}", &after[..end])));
+        }
+        if is_secret {
+            return Cow::Owned(format!("{before}@…{}", &after[end..]));
         }
     }
-    Cow::Owned(format!("{before}@…{}", &after[end..]))
+    // It ends a sign-in. [`without_sign_ins`] puts what follows after the first
+    // scheme of the line, and if that is ssh, its query would pass for a path.
+    match before.rfind("://") {
+        Some(at) if !has_only_a_path(scheme_at_end(&before[..at])) => {
+            let (address, rest) = after.split_at(address_end(after));
+            Cow::Owned(format!("{before}@{}{rest}", without_query_and_tokens(address)))
+        }
+        _ => Cow::Borrowed(line),
+    }
+}
+
+/// The first address in `word`, from after its `://`. If that is only a path, the
+/// one with a query that has not ended, as all that follows is in that, or else
+/// the last; none if that is only a path as well.
+fn address_that_may_ask(word: &str) -> Option<&str> {
+    let more_than_a_path = |at: usize| {
+        let scheme = scheme_at_end(&word[..at]);
+        (!has_only_a_path(scheme)).then(|| &word[at + "://".len()..])
+    };
+    let with_open_query = |at: usize| {
+        let address = more_than_a_path(at)?;
+        // A `?` after the next `://` is not known to be this one's.
+        let own = address.split("://").next().unwrap_or_default();
+        // In JSON, the quote it began with ends it. One in its query is escaped,
+        // or has more of that after it. In XML, a closing tag does, if no other
+        // comes before it: that is in its query.
+        let before = word[..at].strip_suffix(scheme_at_end(&word[..at]))?;
+        let is_last_quote = |(own, rest): (&str, &str)| {
+            !own.ends_with('\\') && rest.starts_with([',', ':', '}', ']'])
+        };
+        let has_ended = before.ends_with('"') && address.split_once('"').is_some_and(is_last_quote)
+            || before.ends_with('>')
+                && address.split_once('<').is_some_and(|(_, tag)| tag.starts_with('/'));
+        (own.contains(['?', '#']) && !has_ended).then_some(address)
+    };
+    more_than_a_path(word.find("://")?)
+        .or_else(|| word.match_indices("://").find_map(|(at, _)| with_open_query(at)))
+        .or_else(|| more_than_a_path(word.rfind("://")?))
+}
+
+/// An address, from after its `://` or its sign-in, without its query and
+/// fragment and the parts of its path that look like a token.
+fn without_query_and_tokens(address: &str) -> String {
+    let (address, asked) = match address.find(['?', '#']) {
+        Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
+        Some(at) => (&address[..at], "?…"),
+        None => (address, ""),
+    };
+    let mut parts = address.split('/');
+    let mut shown = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        shown.push('/');
+        shown.push_str(if looks_like_token(part) { "…" } else { part });
+    }
+    shown + asked
 }
 
 /// Runs a program on a machine, with no shell between: arguments arrive
@@ -1374,6 +1423,8 @@ pub struct NewHostWorktree<'a> {
     /// Whether the branch is one that exists, there or on the remote,
     /// rather than a new one.
     pub use_existing_branch: bool,
+    /// The branch a new one starts from, when not the remote's default.
+    pub start_from: Option<&'a str>,
 }
 
 /// A worktree made on a machine.
@@ -1442,9 +1493,10 @@ fn create_worktree_in(
         }
     }
 
-    let base = match new.use_existing_branch {
-        true => None,
-        false => Some(default_base(runner, new.repo)?),
+    let base = match (new.use_existing_branch, new.start_from) {
+        (true, _) => None,
+        (false, Some(start)) => Some(base_named(runner, new.repo, start)?),
+        (false, None) => Some(default_base(runner, new.repo)?),
     };
     if let Some(found) = found
         && probe_main_checkout(runner, new.repo)? != *found
@@ -1464,6 +1516,45 @@ fn create_worktree_in(
     };
     git_ok(runner, new.repo, &add, SLOW)?;
     Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
+}
+
+/// What to start a new branch from for one that starts from the remote's
+/// `branch`. A branch only the clone has is another worktree's, whatever its
+/// name. `create_worktree` has fetched `origin`; a remote by another name is
+/// fetched here.
+fn base_named(runner: &dyn HostRunner, repo: &str, branch: &str) -> Result<String, String> {
+    if !is_branch_name(branch) {
+        return Err("That is not a branch's name".to_owned());
+    }
+    if let Some(remote) = tracked_remote(runner, repo)? {
+        if remote != "origin" {
+            // One that fails leaves the answer at what is there already.
+            let _ = git(runner, repo, &["fetch", "--quiet", "--end-of-options", &remote], NETWORK)?;
+        }
+        if ref_exists(runner, repo, &format!("refs/remotes/{remote}/{branch}"))? {
+            return Ok(format!("{remote}/{branch}"));
+        }
+    }
+    Err(format!(
+        "The remote has no {branch} to start from. Push it first, or make the worktree on this Mac."
+    ))
+}
+
+/// Said to an agent that starts in a worktree on a host while its repository
+/// is a Jujutsu one here: what it is told, or finds in the repository, can
+/// name `jj`.
+const GIT_NOT_JJ: &str = "This worktree is on an SSH host, where the repository is a plain Git \
+     clone, not a Jujutsu one. Use git here, even where instructions say to use jj.";
+
+/// `prompt` for an agent in a worktree on a host, of a repository kept with
+/// `vcs` here. A slash command stays as it is: what follows one is its
+/// arguments.
+pub fn prompt_on_host(vcs: VcsType, prompt: String) -> String {
+    let is_command = prompt.trim_start().starts_with('/');
+    if vcs == VcsType::Git || is_command || prompt.trim().is_empty() {
+        return prompt;
+    }
+    format!("{prompt}\n\n{GIT_NOT_JJ}")
 }
 
 /// Whether the clone at `repo` has `commit`, fetching from its remote
@@ -1926,18 +2017,29 @@ pub fn remove_worktree(
 
 /// Run a repository's prepare script in a new worktree, through the
 /// account's login shell so that its start-up files have set `PATH`.
-/// `Some` is what went wrong.
+/// `Some` is what went wrong, to be shown ([`without_secrets`]).
 pub fn run_prepare_script(
     runner: &dyn HostRunner,
     script: &str,
     worktree: &str,
 ) -> Result<Option<String>, String> {
     let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
+    // As one, in the order it was written: an address can be written partly to
+    // each, and its sign-in is only found in the whole.
+    let line = format!("exec 2>&1; {line}");
     let out = runner.run(&["/bin/sh", "-c", &line], Some(worktree), NETWORK)?;
     if out.succeeded() {
         return Ok(None);
     }
-    let said = format!("{}{}", out.stdout, out.stderr);
+    // Half an address does not show where its sign-in is, so of output that was
+    // cut off only whole lines are repeated.
+    let whole = |said: &str| match said.rfind('\n') {
+        _ if !out.truncated => said.to_owned(),
+        Some(end) => said[..=end].to_owned(),
+        None => String::new(),
+    };
+    let said = format!("{}{}", whole(&out.stdout), whole(&out.stderr));
+    let said = hiding_in_escaped_too(&said, without_secrets);
     Ok(Some(match out.code {
         Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
         None => "Prepare script did not finish in time".to_owned(),
@@ -1968,6 +2070,8 @@ pub struct StartHostWorktree {
     pub name: String,
     pub branch: Option<String>,
     pub use_existing_branch: bool,
+    /// The branch a new one starts from, when not the remote's default.
+    pub start_from: Option<String>,
     /// Run in the new worktree, through the login shell.
     pub prepare_script: Option<String>,
 }
@@ -2041,6 +2145,7 @@ pub fn start_worktree(
             name: &start.name,
             branch: start.branch.as_deref(),
             use_existing_branch: start.use_existing_branch,
+            start_from: start.start_from.as_deref(),
         },
         Some(&probe),
     )?;
@@ -2931,8 +3036,13 @@ mod tests {
                  fatal: unable to access 'https://…@mirror.test/…/team/app.git/': error: 403"
                 .to_owned())
         );
-        let new =
-            NewHostWorktree { repo: &repo, name: "fix", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(warnings.contains("'https://…@mirror.test/': error: 403"), "{warnings}");
         assert!(!warnings.contains("s3cret"), "{warnings}");
@@ -3083,8 +3193,13 @@ mod tests {
             ensure_checkout(&runner, Some("https://forge.test/team/app.git")),
             Err("Cloning https://forge.test/team/app.git failed:\n…\nfatal: 403".to_owned())
         );
-        let new =
-            NewHostWorktree { repo: &repo, name: "fix", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(warnings.ends_with(":\n…\nfatal: 403"), "{warnings}");
         assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
@@ -3092,8 +3207,13 @@ mod tests {
         // A token can be the last part of the address there, too.
         let last = "https://mirror.test/team/a1b2c3d4e5f6a7b8c9d0";
         sh(&runner.0, &repo, &format!("git remote set-url origin {last}"));
-        let new =
-            NewHostWorktree { repo: &repo, name: "fix2", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix2",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
     }
@@ -3387,6 +3507,7 @@ mod tests {
                 name: "feature",
                 branch: None,
                 use_existing_branch: false,
+                start_from: None,
             },
         )
         .unwrap();
@@ -3404,6 +3525,7 @@ mod tests {
                 name: "review",
                 branch: Some("topic"),
                 use_existing_branch: true,
+                start_from: None,
             },
         )
         .unwrap();
@@ -3417,12 +3539,18 @@ mod tests {
                 name: "feature",
                 branch: None,
                 use_existing_branch: false,
+                start_from: None,
             },
         );
         assert!(again.unwrap_err().contains("already something"));
         for name in ["", "a/b", "-x", "a b"] {
-            let bad =
-                NewHostWorktree { repo: &repo, name, branch: None, use_existing_branch: false };
+            let bad = NewHostWorktree {
+                repo: &repo,
+                name,
+                branch: None,
+                use_existing_branch: false,
+                start_from: None,
+            };
             assert!(create_worktree(&runner, &bad).is_err(), "{name:?}");
         }
 
@@ -3471,8 +3599,13 @@ mod tests {
         let others = worktree_dest(&home, &clone_dest(&home, "app"), "task");
         let beside = Path::new(&others).parent().unwrap();
         std::fs::create_dir_all(beside).unwrap();
-        let new =
-            NewHostWorktree { repo: &repo, name: "task", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "task",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let made = create_worktree(&runner, &new).unwrap();
         assert_eq!(made.path, worktree_dest(&home, &repo, "task"));
         assert!(Path::new(&made.path).join("a.txt").exists() && !Path::new(&others).exists());
@@ -3493,11 +3626,57 @@ mod tests {
                 name: "offline",
                 branch: None,
                 use_existing_branch: false,
+                start_from: None,
             },
         )
         .unwrap();
         assert_eq!(made.warnings.len(), 1);
         assert!(Path::new(&made.path).join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_new_branch_starts_from_the_one_named_as_the_remote_has_it() {
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let make = |name: &str, start_from: &str| {
+            create_worktree(
+                &runner,
+                &NewHostWorktree {
+                    repo: &repo,
+                    name,
+                    branch: None,
+                    use_existing_branch: false,
+                    start_from: Some(start_from),
+                },
+            )
+        };
+        let at = |rev: &str| git_ok(&runner, &repo, &["rev-parse", rev], QUICK).unwrap();
+        let made = make("one", "topic").unwrap();
+        assert_eq!((made.branch.as_str(), made.base.as_deref()), ("one", Some("origin/topic")));
+        assert_eq!(at("one"), at("origin/topic"));
+        // One the clone itself has out can be started from too.
+        assert_eq!(make("two", "main").unwrap().base.as_deref(), Some("origin/main"));
+        // One only the clone has is not what was asked for.
+        sh(&runner, &repo, "git branch kept origin/topic");
+        for name in ["kept", "unpushed"] {
+            assert!(make("four", name).unwrap_err().contains("Push it first"), "{name}");
+        }
+        assert!(make("five", "--all").is_err());
+        // A clone made by hand can call the remote something else.
+        sh(&runner, &repo, "git remote rename origin upstream");
+        assert_eq!(make("six", "topic").unwrap().base.as_deref(), Some("upstream/topic"));
+        let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
+        assert_eq!(listed.len(), 4, "{listed:?}");
+    }
+
+    #[test]
+    fn an_agent_on_a_host_is_told_that_a_jujutsu_repository_is_a_git_one_there() {
+        let said = |vcs, prompt: &str| prompt_on_host(vcs, prompt.to_owned());
+        assert_eq!(said(VcsType::Git, "Fix it"), "Fix it");
+        assert_eq!(said(VcsType::Jj, "Fix it"), format!("Fix it\n\n{GIT_NOT_JJ}"));
+        assert_eq!(said(VcsType::Jj, "/review 12"), "/review 12");
+        assert_eq!(said(VcsType::Jj, " "), " ");
     }
 
     #[test]
@@ -3511,6 +3690,104 @@ mod tests {
         assert_eq!(wrote.trim(), repo);
         let failed = run_prepare_script(&runner, "echo no; exit 3", &repo).unwrap().unwrap();
         assert!(failed.contains("exit 3") && failed.contains("no"), "{failed}");
+    }
+
+    #[test]
+    fn a_failed_prepare_script_shows_no_sign_in_from_what_it_said() {
+        let (_dir, runner, _remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let script = "echo installing; \
+                      echo \"no access to 'https://build:s3cret@forge.test/app.git/'\" >&2; exit 1";
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\ninstalling\n\
+             no access to 'https://…@forge.test/app.git/'"
+        );
+        // One it wrote partly to stderr and partly to stdout, or as JSON has it.
+        let script = r#"printf 'no https://build:' >&2; echo s3cret@forge.test/app.git
+            printf '%s\n' '{"url":"https:\/\/build:s3cret@forge.test\/app.git"}' >&2; exit 1"#;
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\nno https://…@forge.test/app.git\n\
+             {\"url\":\"https://…@forge.test/app.git\"}"
+        );
+
+        // An address over ssh before it does not keep a query from being hidden.
+        // After one, another's query does not hide where the last leads.
+        for (said, shown) in [
+            (
+                r#"{"a":"ssh:\/\/a.test","b":"https://b.test/?key=a@s3cret"}"#,
+                r#"{"a":"ssh://…@…"}"#,
+            ),
+            (
+                r#"{"a":"ssh:\/\/a.test","b":"https://git@b.test/app?key=s3cret"}"#,
+                r#"{"a":"ssh://…@b.test/app?…"}"#,
+            ),
+            (r"ssh:\/\/a.test or https://git@b.test/?key=s3cret", "ssh://…@b.test/?…"),
+            (
+                r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"https://git@c.test/?k=s3cret"}"#,
+                r#"{"a":"ssh://…@c.test/?…"}"#,
+            ),
+            (
+                r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"ssh://git@c.test/app"}"#,
+                r#"{"a":"ssh://…@c.test/app"}"#,
+            ),
+            ("ssh://a.test,https://b.test,ssh://deploy1234@c.test/app", "ssh://…@c.test/app"),
+            // One in the query of another is a part of that.
+            (r#""https://a.test/?args=["b","ssh://git@s3cret"]""#, r#""https://…@…"]""#),
+            ("ssh://a.test,https://b.test/?next=ssh://git@s3cret", "ssh://…@…"),
+            (r#"ssh://a.test,https://b.test/?args=["b","ssh://git@s3cret"]"#, r#"ssh://…@…"]"#),
+            (
+                r#"["ssh://a.test","https://b.test/?args=[\"b\",\"ssh://git@s3cret\"]"]"#,
+                r#"["ssh://…@…"]"]"#,
+            ),
+            (
+                "<a>ssh://a.test</a><b>https://b.test</b><c>why?</c><d>ssh://git@d.test/app</d>",
+                "<a>ssh://…@d.test/app</d>",
+            ),
+            ("<a>ssh://a.test</a><b>https://b.test/?k=a@s3cret</b>", "<a>ssh://…@…</b>"),
+            (
+                "<a>ssh://a.test</a><b>https://b.test/?next=<i>ssh://git</i>@s3cret</b>",
+                "<a>ssh://…@…</b>",
+            ),
+            // A `?` in the path of one over ssh is not a query of the one before.
+            (
+                "ssh://a.test,https://b.test,ssh://c.test/build?linux@release.git",
+                "ssh://…@release.git",
+            ),
+            (
+                r#"{"a":"ssh://a.test","b":"https://b.test/?next=ssh://git@s3cret"}"#,
+                r#"{"a":"ssh://…@…"}"#,
+            ),
+            ("ssh://a.test,https://b.test/abc12345678901234@s3cret/t", "ssh://…@…/t"),
+            // However short it is.
+            (r"ssh://a.test https:\/\/b.test/abc12345678901234@s3/t", "ssh://…@…/t"),
+            (r"https://a.test https:\/\/b.test/?pin=@123", "https://…@…"),
+            (r"https://a.test https:\/\/b.test/?pin=@1", "https://…@…"),
+            (r"https://a.test https:\/\/b.test/?pin=@……", "https://…@…"),
+            ("https://a.test/?b=\"x://c@s3cret", "https://…@…"),
+            ("https://a.test/?b=<ssh://c@s3cret", "https://…@…"),
+        ] {
+            assert_eq!(hiding_in_escaped_too(said, without_secrets), shown, "{said}");
+        }
+
+        /// A machine that kept only the start of what the script wrote.
+        struct CutOff;
+        impl HostRunner for CutOff {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Ok(RunOutput {
+                    code: Some(1),
+                    stdout: "installing\nfrom https://build:s3cr".into(),
+                    stderr: "https://build:s3".into(),
+                    truncated: true,
+                    ..Default::default()
+                })
+            }
+        }
+        assert_eq!(
+            run_prepare_script(&CutOff, "make", &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\ninstalling"
+        );
     }
 
     #[test]

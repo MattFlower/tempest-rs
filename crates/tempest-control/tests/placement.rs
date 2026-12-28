@@ -40,6 +40,11 @@ fn git(dir: &Path, args: &[&str]) {
 
 impl Scratch {
     fn start() -> Option<Scratch> {
+        Scratch::start_on(|_| {})
+    }
+
+    /// [`Self::start`], with the repository here changed by `set_up` first.
+    fn start_on(set_up: impl FnOnce(&Path)) -> Option<Scratch> {
         let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
         let dir = tempfile::Builder::new().prefix("tp").tempdir_in("/tmp").unwrap();
         let session = format!("tp-{}", std::process::id());
@@ -152,6 +157,7 @@ impl Scratch {
             .to_string(),
         )
         .unwrap();
+        set_up(&repo);
         scratch.control().manager().add_repo(&repo_path).unwrap();
         Some(scratch)
     }
@@ -258,6 +264,147 @@ fn a_busy_mac_sends_new_worktrees_to_a_host_until_it_too_is_full() {
     let here_anyway =
         scratch.control().create_worktree(worktree("six", Some("here"), None)).unwrap();
     assert_eq!(here_anyway.machine, None);
+}
+
+fn jj(dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new("jj").args(args).current_dir(dir).output().unwrap();
+    assert!(done.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+}
+
+fn has_jj() -> bool {
+    let found = tempest_core::config::PathResolver::default().resolve("jj", None).is_ok();
+    if !found {
+        eprintln!("skipped: jj is not installed");
+    }
+    found
+}
+
+/// A Jujutsu repository with a `.git` folder: a jj workspace here, a Git
+/// worktree on a host.
+#[test]
+fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
+    if !has_jj() {
+        return;
+    }
+    let Some(scratch) = Scratch::start_on(|repo| {
+        git(repo, &["fetch", "-q", "origin"]);
+        git(repo, &["branch", "mine", "main"]);
+        jj(repo, &["--quiet", "git", "init", "--colocate", "."]);
+    }) else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let worktree = |name: &str| CreateWorktreeParams { name: name.into(), ..Default::default() };
+    // 1. This Mac has room.
+    let here = scratch.control().create_worktree(worktree("one")).unwrap();
+    assert_eq!(here.machine, None);
+    assert!(Path::new(&here.worktree.path).join(".jj").exists());
+
+    // 2. It has none left, but no host has a bookmark that was not pushed.
+    let unpushed = |name: &str, place: Option<&str>| CreateWorktreeParams {
+        branch: Some("mine".into()),
+        use_existing_branch: true,
+        place: place.map(str::to_owned),
+        ..worktree(name)
+    };
+    let mine = scratch.control().create_worktree(unpushed("mine", None)).unwrap();
+    assert_eq!(mine.machine, None);
+    let refused = scratch.control().create_worktree(unpushed("far", Some("box"))).unwrap_err();
+    assert!(refused.message.contains("Push it first"), "{}", refused.message);
+
+    // The bookmark given is where it starts, though the
+    //    clone there has that branch out.
+    let there = scratch
+        .control()
+        .create_worktree(CreateWorktreeParams {
+            branch: Some("main".into()),
+            use_existing_branch: true,
+            agent: Some(AgentKind::Claude),
+            prompt: Some("go".into()),
+            ..worktree("two")
+        })
+        .unwrap();
+    assert_eq!(there.machine.as_deref(), Some("box"));
+    let far = scratch.far_home.join("tempest/worktrees/repos-app/two");
+    assert_eq!(there.worktree.path, format!("ssh://box{}", far.display()));
+    assert!(far.join(".git").is_file() && !far.join(".jj").exists());
+    assert!(there.warnings.iter().any(|said| said.contains("not pushed")), "{:?}", there.warnings);
+    assert!(there.warnings.iter().any(|said| said.contains("use git")), "{:?}", there.warnings);
+    eventually("the agent there is told to use git", || {
+        std::fs::read_to_string(far.join(".claude-args"))
+            .is_ok_and(|args| args.contains("go") && args.contains("not a Jujutsu one"))
+    });
+
+    // 3. A commit that was not pushed is no base for a run there, whatever
+    //    room the host has.
+    let hosts_file = scratch.dir.path().join("data").join("hosts.json");
+    let mut hosts: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts_file).unwrap()).unwrap();
+    hosts["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 9.into();
+    std::fs::write(&hosts_file, hosts.to_string()).unwrap();
+    scratch.busy_here();
+    jj(
+        Path::new(&scratch.repo()),
+        &["--config=user.name=t", "--config=user.email=t@example.com", "commit", "-m", "local"],
+    );
+    let run = |place: Option<&str>| tempest_control::types::FanOutParams {
+        prompt: "Fix it".into(),
+        contestants: vec![
+            tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+            tempest_core::fan_out::ContestantSpec::new(
+                AgentKind::Claude,
+                Some("opus".into()),
+                None,
+            ),
+        ],
+        base: tempest_core::vcs::BaseSpec::CurrentHead,
+        name: Some("race".into()),
+        repo: None,
+        from_agent_id: None,
+        no_header: true,
+        place: place.map(str::to_owned),
+    };
+    let refused = scratch.control().fan_out(run(Some("box"))).unwrap_err();
+    assert_eq!(refused.code, "host_repo_missing");
+    let stayed = scratch.control().fan_out(run(None)).unwrap();
+    assert_eq!(stayed.contestants.len(), 2);
+    for contestant in &stayed.contestants {
+        assert!(!contestant.worktree_path.starts_with("ssh://"), "{}", contestant.worktree_path);
+    }
+    // One that was pushed is.
+    let pushed = tempest_control::types::FanOutParams {
+        base: tempest_core::vcs::BaseSpec::Ref("main".into()),
+        ..run(None)
+    };
+    let went = scratch.control().fan_out(pushed).unwrap();
+    for contestant in &went.contestants {
+        assert!(contestant.worktree_path.starts_with("ssh://box"), "{}", contestant.worktree_path);
+    }
+}
+
+/// One without a `.git` folder has nothing a host could clone.
+#[test]
+fn a_jujutsu_repository_without_a_git_folder_stays_here() {
+    if !has_jj() {
+        return;
+    }
+    let Some(scratch) = Scratch::start_on(|repo| {
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        jj(repo, &["--quiet", "git", "init", "--no-colocate", "."]);
+    }) else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    scratch.busy_here();
+    let worktree = |name: &str, place: Option<&str>| CreateWorktreeParams {
+        name: name.into(),
+        place: place.map(str::to_owned),
+        ..Default::default()
+    };
+    let here = scratch.control().create_worktree(worktree("one", None)).unwrap();
+    assert_eq!(here.machine, None);
+    let refused = scratch.control().create_worktree(worktree("two", Some("box"))).unwrap_err();
+    assert!(refused.message.contains("needs a .git folder"), "{}", refused.message);
 }
 
 /// Another project may have been put at the path of the clone a host keeps: a
@@ -386,6 +533,7 @@ fn a_worktree_whose_host_is_lost_before_its_agent_starts_is_told_of() {
     assert!(made.agent.is_none());
     let reason = made.launch_error.as_deref().expect("why there is no agent");
     assert!(reason.contains("box"), "{reason}");
+    assert!(!made.agent_may_be_running, "{reason}");
     assert!(!folder.join(".claude-args").exists());
 }
 

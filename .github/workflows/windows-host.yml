@@ -84,6 +84,9 @@ jobs:
               -Value C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe | Out-Null
           }
           Start-Service sshd
+          New-Item -ItemType Directory C:\shared | Out-Null
+          icacls C:\shared /grant "${name}:(OI)(CI)M" | Out-Null
+          New-SmbShare -Name Tempest -Path C:\shared -ChangeAccess $name | Out-Null
       - name: Linux beside it
         shell: pwsh
         run: |

@@ -61,6 +61,28 @@ impl HcError {
             _ => None,
         }
     }
+
+    /// Whether the core may have done what it was asked all the same: no
+    /// answer came, or none that this version can read.
+    pub fn may_be_done(&self) -> bool {
+        /// How the core words it when nothing was sent to a machine.
+        const NOT_SENT: [&str; 4] =
+            [" is unreachable", "still connecting to ", " needs a login", " is not connected"];
+        match self {
+            HcError::Unavailable(_) => false,
+            HcError::Disconnected | HcError::Timeout(_) => true,
+            HcError::Refused { kind, message } => match kind.as_str() {
+                "unreadable" => true,
+                // A line to a machine that was lost during the call, or one that
+                // was down before it. Only the words tell them apart.
+                "unavailable" => {
+                    message.contains("during the call")
+                        || !NOT_SENT.iter().any(|words| message.contains(words))
+                }
+                _ => false,
+            },
+        }
+    }
 }
 
 /// A status a program reported through OSC 7501.
@@ -1925,6 +1947,23 @@ pub fn find_hc(search_path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_asked_may_be_done_unless_it_was_refused_or_not_sent() {
+        let refused = |kind: &str, message: &str| {
+            HcError::Refused { kind: kind.into(), message: message.into() }.may_be_done()
+        };
+        assert!(HcError::Disconnected.may_be_done());
+        assert!(HcError::Timeout("terminal.run".into()).may_be_done());
+        assert!(!HcError::Unavailable("not installed".into()).may_be_done());
+        assert!(refused("unreadable", "no address"));
+        assert!(!refused("spawn_failed", "cannot start claude"));
+        assert!(!refused("unavailable", "box is unreachable: the connection closed"));
+        assert!(!refused("unavailable", "still connecting to box"));
+        assert!(refused("unavailable", "lost the line to box during the call"));
+        assert!(refused("unavailable", "lost the line during the call: box is not connected"));
+        assert!(refused("unavailable", "in words that are not known"));
+    }
 
     #[test]
     fn a_data_directory_of_its_own_has_terminals_of_its_own() {

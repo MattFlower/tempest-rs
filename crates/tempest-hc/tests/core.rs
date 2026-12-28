@@ -433,7 +433,9 @@ fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
     assert!(client.list(&ours).unwrap().is_empty());
     let mut another = shell("true", &[]);
     another.on = Some("box".into());
-    assert_eq!(client.run(another).unwrap_err().kind(), Some("unavailable"));
+    let refused = client.run(another).unwrap_err();
+    assert_eq!(refused.kind(), Some("unavailable"));
+    assert!(!refused.may_be_done(), "{refused}");
     let refused = client.exec(Some("box"), "true", None, Duration::from_secs(5)).unwrap_err();
     assert_eq!(refused.kind(), Some("unavailable"));
     // The stream is not ended either: it waits.
@@ -445,6 +447,41 @@ fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
     // The same stream carries on.
     attachment.write(b"hello\n");
     read_until(&stream, "got hello");
+}
+
+/// The core has the same kind for this as for a machine that was out of reach
+/// before the call, though what was asked may have been done.
+#[test]
+fn a_call_under_way_when_the_line_is_lost_may_have_been_done() {
+    let Some(scratch) = Scratch::start("midway") else {
+        return;
+    };
+    let client = &scratch.client;
+    let far = Far::new("midway", &scratch);
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client.machines().unwrap().first().is_some_and(|machine| machine.is_connected())
+    });
+    // The line is held, so that the call goes out and no answer comes back.
+    let noted = std::fs::read_to_string(far.state.path().join("link.pid")).unwrap();
+    let signal = |signal: &str| {
+        let sent = std::process::Command::new("kill").args([signal, noted.trim()]).status();
+        assert!(sent.unwrap().success());
+    };
+    signal("-STOP");
+    let lost = std::thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            let mut params = shell("sleep 60", &[]);
+            params.on = Some("box".into());
+            client.run(params).unwrap_err()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        far.reachable(false);
+        signal("-KILL");
+        call.join().unwrap()
+    });
+    assert_eq!(lost.kind(), Some("unavailable"));
+    assert!(lost.may_be_done(), "{lost}");
 }
 
 #[test]

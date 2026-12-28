@@ -3,14 +3,17 @@
 //! Skipped when `hc` is not installed.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{
     ActivityLabel, AgentKind, BusyTab, ControlError, CreateWorktreeParams, Delivery, ExitCode,
-    LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
+    FanOutParams, LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
 };
 use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
@@ -68,6 +71,8 @@ impl Scratch {
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = serde_json::json!({
             "claudePath": agent, "codexPath": agent, "claudeArgs": [], "codexArgs": [],
+            // Its real path, by which git lists what is in it.
+            "worktreeRoot": dir.path().canonicalize().unwrap().join("worktrees"),
         });
         std::fs::write(data.join("config.json"), config.to_string()).unwrap();
         let repo = dir.path().join("repo");
@@ -4069,17 +4074,18 @@ fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
         let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut input };
         let mut connect = || Ok(scratch.control(None));
         let code = tempest_control::cli::run(&args, &mut io, &mut connect);
-        (code, String::from_utf8(out).unwrap())
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     };
     let path_of = |name: &str| {
         let listed = scratch.control(None).worktrees(None).unwrap();
         listed.into_iter().find(|worktree| worktree.name == name).expect(name).path
     };
-    let (exit, out) = run("worktree create two --agent claude");
+    let (exit, out, err) = run("worktree create two --agent claude");
+    let path = path_of("two");
     assert_eq!(exit, 1, "{out}");
-    assert!(out.contains(&format!("  path: {}\n", path_of("two"))), "{out}");
-    assert!(out.contains(&format!("could not be started in it: {reason}")), "{out}");
-    assert!(!out.contains("Launched"), "{out}");
+    assert!(out.contains(&format!("  path: {path}\n")) && !out.contains("rror"), "{out}");
+    let told_so = format!("Error: The worktree was created at {path}, but the agent could not be");
+    assert!(err.starts_with(&told_so) && err.contains(&reason), "{err}");
 
     let told = |answer: &serde_json::Value, name: &str| {
         let path = path_of(name);
@@ -4093,8 +4099,8 @@ fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
         let error = answer["error"].as_str().unwrap();
         assert!(error.contains(&path) && error.contains(&reason), "{error}");
     };
-    let (exit, out) = run("worktree create three --agent claude --json");
-    assert_eq!(exit, 1, "{out}");
+    let (exit, out, err) = run("worktree create three --agent claude --json");
+    assert_eq!((exit, err.as_str()), (1, ""), "{out}");
     told(&serde_json::from_str(&out).unwrap(), "three");
 
     // So does the MCP tool, whose answer is an error too.
@@ -4124,7 +4130,155 @@ fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
     let (failed, answer) = call(serde_json::json!({ "name": "five" }));
     assert!(!failed, "{answer}");
     assert!(answer.get("ok").is_none() && answer.get("launchError").is_none(), "{answer}");
-    assert_eq!(run("worktree create six").0, 0);
+    let (exit, _, err) = run("worktree create six");
+    assert_eq!((exit, err.as_str()), (0, ""));
+}
+
+/// What becomes of herdr-core's answer to a launch on its way to who asked.
+#[derive(Clone, Copy)]
+enum Spoilt {
+    Lost,
+    Unreadable,
+}
+
+/// A socket that passes on all that is said to and by the scratch core, but for
+/// its answers to launches.
+fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
+    /// One frame: its header and what it carries.
+    fn frame(from: &mut impl Read) -> Option<([u8; 9], Vec<u8>)> {
+        let mut header = [0; 9];
+        from.read_exact(&mut header).ok()?;
+        let mut payload = vec![0; u32::from_le_bytes(header[5..].try_into().unwrap()) as usize];
+        from.read_exact(&mut payload).ok()?;
+        Some((header, payload))
+    }
+    let socket = scratch.dir.path().join(format!("spoilt-{}.sock", uuid::Uuid::new_v4()));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let core = scratch.socket.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut caller, _)) = listener.accept() {
+            let mut core = UnixStream::connect(&core).unwrap();
+            let mut from_caller = BufReader::new(caller.try_clone().unwrap());
+            let mut from_core = BufReader::new(core.try_clone().unwrap());
+            // One line each way, and frames from then on.
+            let mut hello = String::new();
+            from_caller.read_line(&mut hello).unwrap();
+            core.write_all(hello.as_bytes()).unwrap();
+            hello.clear();
+            from_core.read_line(&mut hello).unwrap();
+            caller.write_all(hello.as_bytes()).unwrap();
+
+            let launches = Arc::new(Mutex::new(Vec::new()));
+            let asked = launches.clone();
+            std::thread::spawn(move || {
+                while let Some((header, payload)) = frame(&mut from_caller) {
+                    if let Ok(call) = serde_json::from_slice::<serde_json::Value>(&payload)
+                        && call["method"] == "terminal.run"
+                    {
+                        asked.lock().unwrap().push(call["id"].clone());
+                    }
+                    if core.write_all(&[&header[..], &payload].concat()).is_err() {
+                        break;
+                    }
+                }
+                let _ = core.shutdown(std::net::Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                while let Some((mut header, mut payload)) = frame(&mut from_core) {
+                    if let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&payload)
+                        && launches.lock().unwrap().contains(&answer["id"])
+                    {
+                        if matches!(how, Spoilt::Lost) {
+                            break;
+                        }
+                        let answer = serde_json::json!({ "id": answer["id"], "result": {} });
+                        payload = answer.to_string().into_bytes();
+                        header[5..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                    }
+                    if caller.write_all(&[&header[..], &payload].concat()).is_err() {
+                        break;
+                    }
+                }
+                let _ = caller.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    socket
+}
+
+/// herdr-core starts the agent, but its answer is lost or makes no sense:
+/// whoever asked is told that it may be running, and as which agent.
+#[test]
+fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let running = || -> Vec<String> {
+        let agents = scratch.control(None).agents(None, true).unwrap();
+        agents.into_iter().map(|agent| agent.id).collect()
+    };
+    let through = |socket: &Path| {
+        let client = HcClient::connect_socket(socket).unwrap();
+        let caller = Caller { cwd: scratch.repo(), ..Default::default() };
+        Control::new(client, Paths::new(scratch.dir.path().join("data")), caller)
+    };
+
+    // A fan-out run keeps it with the contestant.
+    let mut control = through(&spoiling_launch_answers(&scratch, Spoilt::Unreadable));
+    let spec = |agent| tempest_core::fan_out::ContestantSpec::new(agent, None, None);
+    let run = control
+        .fan_out(FanOutParams {
+            prompt: "go".into(),
+            contestants: vec![spec(AgentKind::Claude), spec(AgentKind::Codex)],
+            ..Default::default()
+        })
+        .unwrap();
+    let now = running();
+    assert_eq!(now.len(), 2);
+    for contestant in &run.contestants {
+        let error = contestant.launch_error.as_deref().unwrap();
+        assert!(now.iter().any(|agent| error.contains(&format!("look for {agent} "))), "{error}");
+    }
+
+    for how in [Spoilt::Lost, Spoilt::Unreadable] {
+        let socket = spoiling_launch_answers(&scratch, how);
+        let run = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err, mut stdin) = (Vec::new(), Vec::new(), &b""[..]);
+            let mut io =
+                tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut stdin };
+            let mut connect = || Ok(through(&socket));
+            let code = tempest_control::cli::run(&args, &mut io, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+        // The agent an error says to look for, which is there.
+        let named = |error: &str| {
+            assert!(error.contains("The agent may be running all the same"), "{error}");
+            let id = error.split("look for ").nth(1).unwrap().split(' ').next().unwrap();
+            assert!(running().iter().any(|agent| agent == id), "{error}");
+        };
+        let number = how as u8;
+
+        let (exit, out, err) = run("agent launch claude");
+        assert_eq!((exit, out.as_str()), (1, ""));
+        named(&err);
+        let (exit, out, _) = run("agent launch claude --json");
+        let answer: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((exit, &answer["agentMayBeRunning"]), (1, &true.into()), "{answer}");
+        named(answer["error"].as_str().unwrap());
+
+        let (exit, out, err) = run(&format!("worktree create text-{number} --agent claude"));
+        assert_eq!(exit, 1);
+        assert!(out.contains("  path: ") && !out.contains("rror"), "{out}");
+        assert!(err.contains("it is not known whether the agent started in it"), "{err}");
+        named(&err);
+        let line = format!("worktree create json-{number} --agent claude --json");
+        let answer: serde_json::Value = serde_json::from_str(&run(&line).1).unwrap();
+        assert_eq!(answer["code"], "agent_launch_failed");
+        assert_eq!(answer["agentMayBeRunning"], true);
+        named(answer["launchError"].as_str().unwrap());
+    }
 }
 
 /// Answers requests to archive a worktree in the app's place, one with each

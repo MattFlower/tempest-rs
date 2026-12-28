@@ -259,6 +259,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     also hides the tokens of the address it was given. An error from
     herdr-core about running a fetch or clone goes through `without_secrets`
     as well. An address itself is shown with `shown_address`.
+  - What a prepare script says is shown to people and given to agents, so
+    `run_prepare_script` passes it through `without_secrets` too, after leaving
+    out the last line of what was cut off, which may end inside an address. It
+    has the script write to one stream, as an address can be split over two, and
+    reads `https:\/\/`, as JSON may have it, as an address
+    (`hiding_in_escaped_too`). Of
+    the scripts run on this Mac, `script_failure` hides the sign-ins only
+    (`without_sign_ins`): `worktree.rs` may not depend on this module.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.
@@ -281,12 +289,15 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `maxWorkingAgents`, or live + starting at `maxLiveAgents`. Hosts are
   ranked by `utilization` (the fullest of those three as a share of the
   host's own limits), then fewest committed sessions, then name.
-  The New Worktree dialog (Blank mode, Git repositories, a
-  connected host) carries a `PlaceState`: Automatic, This Mac, or a host.
+  The New Worktree dialog (Blank mode, a connected host, and a
+  repository that can have worktrees on hosts) carries a `PlaceState`:
+  Automatic, This Mac, or a host.
   `measure_place` takes a `tempest_control::placement::snapshot` of this
   Mac and every connected host, with the reservations on file counted, for
-  the hint. Submitting first calls `decide_place`, which runs `place` off
-  the main thread against the hosts that take work and stores the result
+  the hint. If the repository has no remote it leaves out the hosts that keep
+  no clone of it, which could not make one. Submitting first calls
+  `decide_place`, which runs `place` off the main thread against the hosts
+  that take work and stores the result
   in `PlaceState::decided`, then submits again; `host_worktree_request`
   follows `decided`. A failed creation lets the reservation go
   (`fail_dialog` → `forget_dialog_placement`), so submitting again decides
@@ -294,7 +305,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Tickets.** Automatic pickup makes worktrees on hosts too
   (`app_view/ticket_hosts.rs`; see "Tickets for one operating system" in
   `issue-trackers.md`): always for tickets labelled with a system this Mac does
-  not run, and when this Mac is over its `placement` limits for Git tickets
+  not run, and when this Mac is over its `placement` limits for tickets
   that could run here (same-system hosts when unlabelled, or any labelled
   system; falling back to this Mac if no host can take the ticket before
   worktree creation begins, and holding a reservation either way so several
@@ -302,8 +313,27 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   among the eligible hosts with `place_on_host`, and its agent is started by
   `Control::launch` with `Control::host_env`, which carries the forwarded
   ssh-agent's address.
+- **Jujutsu repositories.** One with a `.git` folder beside `.jj` is a Git
+  repository on a host: a clone and ordinary worktrees, without `jj`, listed
+  under the repository here, whose own worktrees stay `jj` workspaces. All
+  that places work asks `SourceRepo::can_have_host_worktrees`, not the
+  `VcsType`; one without `.git` stays here. What differs there:
+  - A worktree starts from the remote's default branch, a `jj` one here from
+    local commits. The dialog says so once a host is chosen (`place_hint`).
+  - An existing bookmark given for it is where it starts, as here, and not the
+    branch it has out: `start_from`, taken from the remote (`StartOnHost`
+    turns `jj`'s `name@origin` into the branch). Automatic placement stays here
+    for one that was not pushed; a host asked for by name refuses it, also when
+    its clone has a branch of that name, which is another worktree's.
+  - `jj` commands in the prepare script fail there, and are reported as any
+    failure of it is. An agent Tempest starts there with a prompt is told to use git
+    (`prompt_on_host`), as instructions can name `jj`; a prompt that is a slash
+    command is left alone.
+  - A fan-out run's base is often a commit that was not pushed. No host has it,
+    so its contestants stay here (`ensure_commit`).
+  - Move Worktree to Host is for Git worktrees only.
 - **From the command line.** `Control::create_worktree` places plain new
-  worktrees of Git repositories (`place`: auto, here, or a host's name)
+  worktrees of Git repositories, and of Jujutsu ones with a `.git` folder (`place`: auto, here, or a host's name)
   with `place_new_worktree`, which measures the hosts only when this Mac is
   busy. A host is a candidate only if it is connected, takes work, and
   keeps a clone of the repository (`HostFolders::repo_for`: linked to it,
@@ -318,9 +348,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   made (here or on a host) is no error of `create_worktree`'s: the result
   has the worktree and `launch_error`. `CreateWorktreeResult::to_json`
   makes that read as an error (`agent_launch_failed`) with the worktree
-  beside it, for `--json` (exit code 1) and the MCP tool (`isError`).
-  `agent_may_be_running` is set when herdr-core gave no answer to the
-  launch: the caller is then told to look before starting another.
+  beside it, for `--json` (exit code 1) and the MCP tool (`isError`); as
+  text, the worktree goes to standard output and the error to standard error.
+  Every launch, not only this one, can fail without it being known whether
+  the agent started (`HcError::may_be_done`): no answer came, it could not be
+  read, or the line to the host was lost during the call. `run_error` then
+  sets `agent_may_be_running` and has the message name the agent to look for
+  before starting another.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
   qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,
@@ -485,7 +519,12 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   asks the host (`find_folder_line`), which prints the path in the capitals the
   folders really have. The path is the folder's identity, so one kept in other
   capitals is not renamed: `HostFolders::alike` finds those, and the host says
-  whether one of them is the same folder.
+  whether one of them is the same folder. The same goes for a network share
+  (`//server/share/…`), but for the names of the server and the share, which stay
+  as typed: git prints those as they were first connected to. Do not go by `-ef`
+  alone there: on WSL's share (`//wsl$/…`), and others without Windows
+  permissions, Git's shell compares the paths in capitals, and says that `App`
+  and `app` are one folder where there are both.
 - **Helpers**: there are none; `probe_host_helpers` answers
   `Unsupported { os: "Windows", … }`, which is also how tickets know the host.
 - **Agents** (`tempest-control/src/windows_agent.rs`): there is no login shell to
@@ -683,7 +722,8 @@ deferred pull requests for hosts, so this split is Tempest 3's own:
   uncommitted files could not be counted, rather than show none.
 - A host out of reach, or no herdr-core, is said as such (also by Open
   Repo in Browser), not as "no origin".
-- Jujutsu is not offered: a host folder is taken as Git.
+- Jujutsu is not offered: a host folder is taken as Git, also when it is a
+  worktree of a repository that is a Jujutsu one here.
 - Still local-only: **Check Out Pull Request for Review…** (`pr.review`;
   it makes a worktree on this Mac), the Session panel (so the PR panel,
   its watch options and the PR detail it asks for are not shown for a
@@ -980,7 +1020,10 @@ Found by experiment with hc 0.1.22, and pinned by tests in
   the program a second time. For the same reason a restored tab of a host
   folder always keeps its terminal id (`select_worktree`), where a local
   tab whose terminal is not listed gets a new one.
-- `terminal.run` and `machine.exec` are refused with kind `unavailable`.
+- `terminal.run` and `machine.exec` are refused with kind `unavailable`. So
+  is a call that was under way when the line was lost, which may have been
+  carried out: only the words differ (`lost the line to box during the call`,
+  not `box is unreachable: …`), and `HcError::may_be_done` goes by them.
 - An attach stream that was open stays open and carries on when the line
   is back. Nothing has to reattach.
 - Removing a machine ends its streams and listings here and leaves the
@@ -1061,7 +1104,9 @@ not list host worktrees, the command line does not clone a repository onto
 a host, and From Issue, From PR and Scheduled Work make worktrees on this
 Mac only; `.worktreeinclude`
 and archive scripts are not run on a host; titles, hiding and the Worktree
-Manager do not cover host worktrees; Jujutsu repositories are not placed.
+Manager do not cover host worktrees; `jj` itself (workspaces, bookmarks, the jj
+view) is not used on hosts, and Jujutsu repositories without a `.git` folder are
+not placed.
 Fan-out contestants on hosts cannot open a pull request from Agent Runs
 (the worktree identity that guards it is checked on local paths only;
 selecting the host folder and using Create Pull Request works),

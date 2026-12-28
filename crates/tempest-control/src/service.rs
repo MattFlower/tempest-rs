@@ -32,7 +32,8 @@ use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
 use tempest_core::placement::{Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
-use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
+use tempest_core::types::VcsType;
+use tempest_core::worktree::{SourceRepo, StartOnHost, Worktree, WorktreeManager};
 use tempest_core::worktree_titles::{TitleOutcome, TitleSource};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
 
@@ -777,6 +778,14 @@ pub fn busy_doing(terminal: &HcTerminal) -> Option<String> {
     (!program.is_shell_at_prompt()).then(|| format!("running {}", program.name))
 }
 
+/// Why a repository that cannot have worktrees on hosts gets none on `machine`.
+fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
+    ControlError::bad_request(format!(
+        "No worktree of {} can be made on {machine}: a Jujutsu repository needs a .git folder beside .jj for that.",
+        repo.name
+    ))
+}
+
 fn hc_error(error: HcError) -> ControlError {
     match error {
         HcError::Refused { kind, message } => ControlError::new(500, &kind, message),
@@ -784,17 +793,28 @@ fn hc_error(error: HcError) -> ControlError {
     }
 }
 
-/// The status of a launch that got no answer, after which the agent may be
-/// running all the same.
-const UNANSWERED: u16 = 504;
-
-/// Why an agent's terminal was not started, as far as is known.
-fn run_error(error: HcError) -> ControlError {
-    let status = match error {
-        HcError::Timeout(_) | HcError::Disconnected => UNANSWERED,
-        HcError::Unavailable(_) | HcError::Refused { .. } => 500,
+/// Why the terminal of the agent `id` was not started, on `machine` if it was
+/// to be on another. Where it may be running all the same, this says so.
+fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
+    let failed = |message| ControlError::new(500, "pty_create_failed", message);
+    if !error.may_be_done() {
+        return failed(error.to_string());
+    }
+    // An escape sequence it does not end would take the rest with it.
+    let reason = sanitize_message(&error.to_string());
+    let unlisted = match (error.kind(), machine) {
+        (Some("unreadable"), _) => {
+            " It can be missing there, as the list leaves out what this version cannot read."
+                .to_owned()
+        }
+        (_, Some(machine)) => format!(" It is listed only while {machine} is connected."),
+        _ => String::new(),
     };
-    ControlError::new(status, "pty_create_failed", error.to_string())
+    let message = format!(
+        "{}. The agent may be running all the same: before starting another, look for {id} in the list of all agents.{unlisted}",
+        reason.trim_end_matches('.')
+    );
+    ControlError { agent_may_be_running: true, ..failed(message) }
 }
 
 fn worktree_name_from_path(path: &str) -> Option<String> {
@@ -1600,19 +1620,39 @@ impl Control {
             .unwrap_or_else(|| self.caller.context_path().to_owned());
         let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
 
-        // Which machine: only a plain new worktree of a Git repository can
-        // go to a host, where it is made by that machine's own git.
+        // Which machine: only a plain new worktree of a repository git can
+        // clone can go to a host, where it is made by that machine's own git.
         let plain = from_pr.is_none() && from_issue.is_none();
-        let can_go_to_host =
-            plain && !params.omlx && repo.vcs_type == tempest_core::types::VcsType::Git;
+        let can_go_to_host = plain && !params.omlx && repo.can_have_host_worktrees();
         if let Want::Host(machine) = &want
             && !can_go_to_host
         {
+            if !repo.can_have_host_worktrees() {
+                return Err(not_on_host(&repo, machine));
+            }
             return Err(ControlError::bad_request(format!(
                 "Only a plain new worktree of a Git repository can be made on {machine}: not one from a pull request or an issue."
             )));
         }
-        let want = if can_go_to_host { want } else { Want::Here };
+        let mut want = if can_go_to_host { want } else { Want::Here };
+        // An existing bookmark is where a jj workspace starts, not what it has
+        // out, and so it is on a host.
+        let bookmark = params.branch.as_deref().map(str::trim).filter(|branch| {
+            params.use_existing_branch && repo.vcs_type == VcsType::Jj && !branch.is_empty()
+        });
+        let mut start_from = None;
+        if let Some(bookmark) = bookmark.filter(|_| want != Want::Here) {
+            let git = {
+                let manager = self.manager();
+                tempest_core::pr::Tools::new(manager.config(), manager.resolver()).git
+            };
+            let start = StartOnHost::of_bookmark(&git, &repo.path, bookmark);
+            // No host could start from one that was not pushed.
+            if want == Want::Auto && !start.is_pushed {
+                want = Want::Here;
+            }
+            start_from = Some(start.branch);
+        }
         let (placed, host_repo) = self.place_worktree(&repo, &want)?;
         let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
         if let Placement::Host { machine, because } = placed.placement {
@@ -1629,6 +1669,7 @@ impl Control {
                 &host_repo,
                 because,
                 &name,
+                start_from,
                 params,
                 reservation,
             );
@@ -1800,10 +1841,9 @@ impl Control {
             None => Ok(None),
         };
         // The worktree is there either way, and its caller has to hear where.
-        let agent_may_be_running = launched.as_ref().is_err_and(|error| error.status == UNANSWERED);
-        let (agent, launch_error) = match launched {
-            Ok(agent) => (agent, None),
-            Err(error) => (None, Some(error.message)),
+        let (agent, launch_error, agent_may_be_running) = match launched {
+            Ok(agent) => (agent, None, false),
+            Err(error) => (None, Some(error.message), error.agent_may_be_running),
         };
         Ok(CreateWorktreeResult {
             worktree: Self::worktree_info(&repo, &created.worktree, &[]),
@@ -1892,6 +1932,7 @@ impl Control {
         host_repo: &hosts::HostRepo,
         because: Option<String>,
         name: &str,
+        start_from: Option<String>,
         params: CreateWorktreeParams,
         reservation: crate::placement::ReservationGuard,
     ) -> Result<CreateWorktreeResult, ControlError> {
@@ -1899,6 +1940,8 @@ impl Control {
             return Err(ControlError::bad_request("Worktree name contains invalid characters"));
         }
         let prepare = self.manager().repo_settings(&repo.path).prepare_script;
+        let branch = params.branch.clone().filter(|branch| !branch.trim().is_empty());
+        let is_jj = repo.vcs_type == VcsType::Jj;
         let runner =
             crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
         let failed = |error| ControlError::new(400, "workspace_create_failed", error);
@@ -1921,8 +1964,9 @@ impl Control {
                 accepted,
                 origin: None,
                 name: name.to_owned(),
-                branch: params.branch.clone().filter(|branch| !branch.trim().is_empty()),
-                use_existing_branch: params.use_existing_branch,
+                branch: branch.filter(|_| start_from.is_none()),
+                use_existing_branch: params.use_existing_branch && start_from.is_none(),
+                start_from,
                 prepare_script: Some(prepare),
             },
         )
@@ -1945,6 +1989,11 @@ impl Control {
                 "It starts from {base} on {machine}: commits not pushed from this Mac are not in it."
             ));
         }
+        if is_jj {
+            warnings.push(format!(
+                "It is a plain Git worktree on {machine}, not a jj workspace: use git in it."
+            ));
+        }
         if let Some(error) = &started.list_error {
             warnings.push(format!(
                 "It was made, but {machine} could not list its worktrees afterwards: {error}"
@@ -1958,7 +2007,10 @@ impl Control {
             Some(because) => format!("This Mac is busy ({because}), so it was made on {machine}."),
             None => format!("It was made on {machine}, as asked."),
         });
-        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let prompt = params
+            .prompt
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map(|prompt| tempest_core::host_worktrees::prompt_on_host(repo.vcs_type, prompt));
         let launched = match params.agent {
             Some(agent) => self
                 .launch(LaunchAgentParams {
@@ -1980,10 +2032,9 @@ impl Control {
             None => Ok(None),
         };
         // The worktree is there either way, and its caller has to hear where.
-        let agent_may_be_running = launched.as_ref().is_err_and(|error| error.status == UNANSWERED);
-        let (agent, launch_error) = match launched {
-            Ok(agent) => (agent, None),
-            Err(error) => (None, Some(error.message)),
+        let (agent, launch_error, agent_may_be_running) = match launched {
+            Ok(agent) => (agent, None, false),
+            Err(error) => (None, Some(error.message), error.agent_may_be_running),
         };
         Ok(CreateWorktreeResult {
             worktree: WorktreeInfo {
@@ -2256,18 +2307,15 @@ impl Control {
             resolve::repo(&repos, &all_worktrees, params.repo.as_deref(), Some(&context))?.clone();
 
         // Which machines: automatic, this Mac, or one host by name. Only a
-        // Git repository's contestants can go to a host.
+        // repository git can clone can have contestants on a host.
         let want = crate::placement::parse_want(params.place.as_deref());
         if let Want::Host(machine) = &want {
-            if repo.vcs_type != tempest_core::types::VcsType::Git {
-                return Err(ControlError::bad_request(format!(
-                    "Only a Git repository's contestants can be made on {machine}."
-                )));
+            if !repo.can_have_host_worktrees() {
+                return Err(not_on_host(&repo, machine));
             }
             self.check_host_reachable(machine)?;
         }
-        let want =
-            if repo.vcs_type == tempest_core::types::VcsType::Git { want } else { Want::Here };
+        let want = if repo.can_have_host_worktrees() { want } else { Want::Here };
 
         let max_concurrent_agents = self.manager().config().max_concurrent_agents;
         let mut existing_worktrees: Vec<String> =
@@ -2402,9 +2450,10 @@ impl Control {
                 }
             };
 
+            let prompt = created.prompt(repo.vcs_type, &plan.prompt);
             let launched = self.launch(LaunchAgentParams {
                 agent: Some(planned.spec.agent),
-                prompt: Some(plan.prompt.clone()),
+                prompt: Some(prompt),
                 worktree: Some(created.worktree_path.clone()),
                 cwd_fallback: None,
                 model: planned.spec.model.clone(),
@@ -2966,7 +3015,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(run_error)?;
+            .map_err(|error| run_error(error, &terminal_id, None))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3144,7 +3193,7 @@ impl Control {
                 rows: ROWS,
                 on: Some(machine.to_owned()),
             })
-            .map_err(run_error)?;
+            .map_err(|error| run_error(error, &terminal_id, Some(machine)))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -3377,7 +3426,7 @@ impl Control {
                 rows: ROWS,
                 on: None,
             })
-            .map_err(run_error)?;
+            .map_err(|error| run_error(error, &terminal_id, None))?;
 
         Ok(LaunchAgentResult {
             id: terminal_id,
@@ -4590,16 +4639,45 @@ mod tests {
 
     use tempest_hc::{Foreground, HcError, HcTerminal, Status, labels};
 
-    use super::{Caller, UNANSWERED, bracketed_paste_setting, busy_doing, run_error};
+    use super::{Caller, bracketed_paste_setting, busy_doing, run_error};
 
     #[test]
-    fn a_launch_without_an_answer_is_told_from_one_refused() {
-        let status = |error| run_error(error).status;
-        assert_eq!(status(HcError::Timeout("terminal.run".into())), UNANSWERED);
-        assert_eq!(status(HcError::Disconnected), UNANSWERED);
-        assert_ne!(status(HcError::Unavailable("not installed".into())), UNANSWERED);
-        let refused = HcError::Refused { kind: "not_found".into(), message: "no such".into() };
-        assert_ne!(status(refused), UNANSWERED);
+    fn an_agent_that_may_have_started_is_told_of_with_its_id() {
+        let refused = |kind: &str, message: &str| HcError::Refused {
+            kind: kind.into(),
+            message: message.into(),
+        };
+        let error = run_error(HcError::Disconnected, "a1", None);
+        assert!(error.agent_may_be_running);
+        assert_eq!(
+            error.message,
+            "the connection to herdr-core was lost. The agent may be running all the same: \
+             before starting another, look for a1 in the list of all agents."
+        );
+        assert_eq!(error.to_json()["agentMayBeRunning"], true);
+
+        // The list does not have every agent, so that it is not there may say nothing.
+        let lost = refused("unavailable", "lost the line to box during the call");
+        let error = run_error(lost, "a1", Some("box"));
+        assert!(error.agent_may_be_running);
+        assert!(error.message.ends_with("It is listed only while box is connected."), "{error}");
+        let error = run_error(refused("unreadable", "no address."), "a1", None);
+        assert!(error.agent_may_be_running && error.message.starts_with("no address. The agent"));
+        assert!(error.message.contains("It can be missing there"), "{error}");
+
+        let unended = refused("unavailable", "lost the line to box during the call\u{1b}]0;box");
+        let error = run_error(unended, "a1", Some("box"));
+        let shown = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+        assert!(shown.contains("during the call. The agent may") && shown.contains("for a1 in"));
+        // One that is ended, in any of the ways there are, takes nothing with it.
+        for title in ["\u{1b}]0;box\u{9c}", "\u{1b}]0;box\u{7}", "\u{9d}0;box\u{9c}"] {
+            let error = run_error(refused("unavailable", &format!("{title}reset")), "a1", None);
+            assert!(error.message.starts_with("reset. The agent may"), "{error}");
+        }
+
+        let error = run_error(refused("spawn_failed", "no such program"), "a1", Some("box"));
+        assert_eq!(error.message, "no such program");
+        assert!(!error.agent_may_be_running && !error.to_json().contains_key("agentMayBeRunning"));
     }
 
     #[test]

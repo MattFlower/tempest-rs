@@ -1302,8 +1302,8 @@ mod tests {
         assert_eq!(seen(cx), (AutoPickupOverview::On, IssueTracker::Ptrack));
 
         core.update(cx, |core, _| {
-            core.linear_auto.status.entry(path.clone()).or_default().last_errors =
-                vec!["Not connected.".into()];
+            core.linear_auto.status.entry(path.clone()).or_default().check_error =
+                Some("Not connected.".into());
         });
         let failing = AutoPickupOverview::Failing {
             tracker: IssueTracker::Ptrack,

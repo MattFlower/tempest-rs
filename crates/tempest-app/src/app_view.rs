@@ -5258,7 +5258,7 @@ impl AppView {
                                 .linear_auto
                                 .status
                                 .get(&repo.path)
-                                .is_some_and(|status| !status.last_errors.is_empty());
+                                .is_some_and(linear_auto::RepoPickupStatus::has_errors);
                             let paused = core.auto_pickup_paused(tracker);
                             (active, max, has_err, paused)
                         },

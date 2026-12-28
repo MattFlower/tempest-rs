@@ -2099,6 +2099,7 @@ pub fn setup_host_worktree(
                 name: worktree_name,
                 branch: Some(&push.branch),
                 use_existing_branch: true,
+                start_from: None,
             },
         )
         .map_err(|e| make_err(format!("Could not create worktree on host:\n{e}"), None, false))?;

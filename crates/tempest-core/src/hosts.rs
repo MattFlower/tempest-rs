@@ -1217,6 +1217,11 @@ pub struct SyncedWorktrees {
     /// Not listed, but kept until git, asked again, does not list them
     /// either.
     pub in_doubt: Vec<String>,
+    /// Listed, but kept as worktrees of other repositories, which stay as they
+    /// are: each with the path of the repository it is kept for. Git goes on
+    /// listing a locked worktree whose folder is gone, so only what is at the
+    /// path tells whose it is ([`crate::host_worktrees::list_again`]).
+    pub contested: Vec<(String, String)>,
     /// Whether anything kept is different now.
     pub changed: bool,
 }
@@ -1764,8 +1769,9 @@ impl HostFolders {
     /// again ([`crate::host_worktrees::list_again`]), with those as `said_gone`.
     ///
     /// This listing does not tell whether another repository has one at such a
-    /// path by now. If so, use that one's listing first: it takes the worktree
-    /// over, which is then not this repository's to forget.
+    /// path by now. If so, give it the worktree first ([`Self::hand_over`]),
+    /// which is then not this repository's to forget. Nor does it take over one
+    /// that is kept for another repository: that is `contested`.
     ///
     /// One that git has answered with since this listing was asked for is not
     /// even in doubt. If it is gone after all, the next listing says so.
@@ -1814,7 +1820,9 @@ impl HostFolders {
             synced.gone.push(path);
             false
         });
-        synced.changed = self.add_listed(machine, repo_path, listing) || !synced.gone.is_empty();
+        let contested = &mut synced.contested;
+        synced.changed = self.use_listed(machine, repo_path, listing, Some(contested));
+        synced.changed |= !synced.gone.is_empty();
         // This alone says that those are gone, not `as_of`: another repository
         // can have one at the same path by now, which this list does not tell.
         let used = self.synced.entry(main).or_insert(listing.asked);
@@ -1912,8 +1920,9 @@ impl HostFolders {
     }
 
     /// The half of [`Self::sync_worktrees`] that forgets nothing, for where
-    /// what is open in a worktree that is gone cannot be closed. Returns
-    /// whether anything changed.
+    /// what is open in a worktree that is gone cannot be closed. It takes over
+    /// worktrees that are kept for other repositories. Returns whether anything
+    /// changed.
     ///
     /// Listings are not always used in the order they were asked for. Of two,
     /// the one asked for later says what branch and repository a worktree has,
@@ -1925,6 +1934,18 @@ impl HostFolders {
     /// becomes a plain one: what is open there stays, and it is not deleted as if
     /// it were a second worktree.
     pub fn add_listed(&mut self, machine: &str, repo_path: &str, listing: &HostListing) -> bool {
+        self.use_listed(machine, repo_path, listing, None)
+    }
+
+    /// [`Self::add_listed`], which with `contested` puts the worktrees that are
+    /// kept for other repositories there rather than take them over.
+    fn use_listed(
+        &mut self,
+        machine: &str,
+        repo_path: &str,
+        listing: &HostListing,
+        mut contested: Option<&mut Vec<(String, String)>>,
+    ) -> bool {
         if self.repo_at(machine, repo_path).is_none() {
             return false;
         }
@@ -1975,7 +1996,15 @@ impl HostFolders {
                 let second = host_path(machine, &link.kept).and_then(|path| self.find(&path));
                 let second = second.filter(|folder| !folder.is_main_checkout());
                 if let Some(owner) = second.and_then(|folder| folder.repo.clone()) {
-                    changed |= self.make_plain(machine, &owner, &link.kept, listing.asked);
+                    // Another's is asked about first, as below.
+                    if let Some(contested) = &mut contested
+                        && owner != repo_path
+                    {
+                        contested.extend(host_path(machine, &link.kept).map(|path| (path, owner)));
+                    } else {
+                        let asked = listing.asked;
+                        changed |= self.hand_over(machine, &owner, &link.kept, None, asked);
+                    }
                 }
             }
             let at = self
@@ -1984,13 +2013,18 @@ impl HostFolders {
                 .position(|folder| folder.machine == machine && folder.path == kept_path);
             // One that is not kept as this repository's was not among its
             // worktrees any more by the time of that newer list.
-            let is_ours = at.is_some_and(|at| self.folders[at].repo.as_deref() == Some(repo_path));
+            let owner = at.and_then(|at| self.folders[at].repo.clone());
+            let is_ours = owner.as_deref() == Some(repo_path);
             let is_old = is_newer(self.as_of.get(&path)) || (!is_ours && newer_synced);
             if at.is_some() || !is_old {
                 let seen = self.seen.entry(path.clone()).or_insert(listing.answered);
                 *seen = listing.answered.max(*seen);
             }
             if is_old {
+                continue;
+            }
+            if let (Some(contested), Some(owner), false) = (&mut contested, owner, is_ours) {
+                contested.push((path, owner));
                 continue;
             }
             self.as_of.insert(path, listing.asked);
@@ -2021,22 +2055,22 @@ impl HostFolders {
         changed
     }
 
-    /// Keep a worktree of a repository as a plain folder, as one that was added
-    /// by hand: by an answer that was asked for at `asked`, there is a working
-    /// copy at its path of a repository that cannot be kept as one. Returns
-    /// whether it was that repository's until now. As in [`Self::add_listed`],
-    /// an older answer than the one it follows changes nothing.
-    pub fn make_plain(
+    /// Keep a worktree of the repository `from` for `to`, with the branch it has
+    /// out, or as a plain folder, as one that was added by hand: by an answer
+    /// that was asked for at `asked`, there is a working copy of that one at its
+    /// path, or of a repository that cannot be kept as one. Returns whether it
+    /// was `from`'s until now. As in [`Self::add_listed`], an older answer than
+    /// the one it follows changes nothing.
+    pub fn hand_over(
         &mut self,
         machine: &str,
-        repo_path: &str,
+        from: &str,
         path: &str,
+        to: Option<(&str, Option<&str>)>,
         asked: Instant,
     ) -> bool {
         let folder = self.folders.iter_mut().find(|folder| {
-            folder.machine == machine
-                && folder.path == path
-                && folder.repo.as_deref() == Some(repo_path)
+            folder.machine == machine && folder.path == path && folder.repo.as_deref() == Some(from)
         });
         let Some(folder) = folder else {
             return false;
@@ -2045,7 +2079,8 @@ impl HostFolders {
         if self.as_of.get(&path).is_some_and(|used| *used >= asked) {
             return false;
         }
-        (folder.repo, folder.branch) = (None, None);
+        folder.repo = to.map(|(repo, _)| repo.to_owned());
+        folder.branch = to.and_then(|(_, branch)| branch).map(str::to_owned);
         self.as_of.insert(path, asked);
         true
     }
@@ -4142,7 +4177,7 @@ mod tests {
         let stale = listing(2..3, &["/r"]);
         assert!(kept.add_listed("box", "/r", &listing(4..5, &["/r", "/task", "/new"])));
         let gone = vec!["ssh://box/old".to_owned()];
-        let old_leaves = SyncedWorktrees { gone, in_doubt: Vec::new(), changed: true };
+        let old_leaves = SyncedWorktrees { gone, changed: true, ..Default::default() };
         assert_eq!(sync(&mut kept, &stale), old_leaves);
         assert!(kept.find("ssh://box/task").is_some() && kept.find("ssh://box/new").is_some());
 
@@ -4205,7 +4240,12 @@ mod tests {
         let other = vec!["ssh://box/other".to_owned()];
         assert_eq!(
             synced,
-            SyncedWorktrees { gone: vec![task.clone()], in_doubt: other, changed: true }
+            SyncedWorktrees {
+                gone: vec![task.clone()],
+                in_doubt: other,
+                changed: true,
+                ..Default::default()
+            }
         );
         assert!(kept.find(&task).is_none() && kept.find("ssh://box/other").is_some());
     }
@@ -4263,7 +4303,7 @@ mod tests {
 
         // Made again from another repository.
         let mut kept = first();
-        kept.sync_worktrees("box", "/other", &listing(start, 4..5, &others), &[]);
+        kept.add_listed("box", "/other", &listing(start, 4..5, &others));
         assert!(!kept.add_listed("box", "/r", &listing(start, 2..3, &on("old"))));
         assert_eq!(task(&kept), is("/other", "theirs"));
         // It goes back to the first one once a newer answer says so.
@@ -4273,7 +4313,7 @@ mod tests {
         // It was the first one's for a while, which was over by the time of
         // that one's newest list: an answer from then does not take it back.
         let mut kept = first();
-        kept.sync_worktrees("box", "/other", &listing(start, 2..3, &others), &[]);
+        kept.add_listed("box", "/other", &listing(start, 2..3, &others));
         let without_it = listing(start, 6..7, &[("/r", Some("main"))]);
         kept.sync_worktrees("box", "/r", &without_it, &[]);
         assert!(!kept.add_listed("box", "/r", &listing(start, 4..5, &on("old"))));
@@ -4285,6 +4325,40 @@ mod tests {
         let synced = kept.sync_worktrees("box", "/r", &without_it, &task_is_gone());
         assert_eq!(synced.gone, ["ssh://box/task"]);
         assert!(kept.add_listed("box", "/other", &listing(start, 4..5, &others)));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+    }
+
+    /// Two repositories can both list a path: git goes on listing a locked
+    /// worktree whose folder is gone. Only being told whose it is moves it.
+    #[test]
+    fn a_worktree_another_repository_lists_too_stays_until_it_is_handed_over() {
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let ours = [("/r", None), ("/task", Some("ours"))];
+        let theirs = [("/other", None), ("/task", Some("theirs"))];
+        let task = |kept: &HostFolders| {
+            let folder = kept.find("ssh://box/task").expect("it is kept");
+            (folder.repo.clone().unwrap(), folder.branch.clone().unwrap())
+        };
+        let is = |repo: &str, branch: &str| (repo.to_owned(), branch.to_owned());
+
+        let mut kept = two_repos(&listing(start, 0..1, &ours), &listing(start, 0..1, &theirs[..1]));
+        for second in [2, 4] {
+            let answer = listing(start, second..second + 1, &theirs);
+            let synced = kept.sync_worktrees("box", "/other", &answer, &[]);
+            assert_eq!(synced.contested, [("ssh://box/task".to_owned(), "/r".to_owned())]);
+            assert!(!synced.changed && synced.in_doubt.is_empty());
+            assert_eq!(task(&kept), is("/r", "ours"));
+        }
+        // An answer from before the newest list of the other one still counts, as
+        // that list did not say that it has none. Not one from before its own.
+        let to = Some(("/other", Some("theirs")));
+        assert!(!kept.hand_over("box", "/r", "/task", to, at(0)));
+        assert!(kept.hand_over("box", "/r", "/task", to, at(3)));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+        // Now it is the first one that lists what is not its own.
+        let synced = kept.sync_worktrees("box", "/r", &listing(start, 6..7, &ours), &[]);
+        assert_eq!(synced.contested, [("ssh://box/task".to_owned(), "/other".to_owned())]);
         assert_eq!(task(&kept), is("/other", "theirs"));
     }
 
@@ -4302,7 +4376,7 @@ mod tests {
         let is_ours = (Some("/r".to_owned()), Some("task".to_owned()));
 
         let mut kept = first();
-        assert!(kept.make_plain("box", "/r", "/task", at(4)));
+        assert!(kept.hand_over("box", "/r", "/task", None, at(4)));
         assert_eq!(task(&kept), (None, None));
         let without_it = listing(start, 5..6, &main);
         let synced = kept.sync_worktrees("box", "/r", &without_it, &task_is_gone());
@@ -4317,9 +4391,9 @@ mod tests {
         // It says nothing of one that a newer answer has listed since, nor of
         // one that is another repository's or not there.
         let mut kept = first();
-        assert!(!kept.make_plain("box", "/r", "/task", at(1)));
-        assert!(!kept.make_plain("box", "/other", "/task", at(4)));
-        assert!(!kept.make_plain("box", "/r", "/none", at(4)));
+        assert!(!kept.hand_over("box", "/r", "/task", None, at(1)));
+        assert!(!kept.hand_over("box", "/other", "/task", None, at(4)));
+        assert!(!kept.hand_over("box", "/r", "/none", None, at(4)));
         assert_eq!(task(&kept), is_ours);
     }
 
@@ -4558,7 +4632,10 @@ mod tests {
             with(&link, listing(start, seconds, &worktrees))
         };
         let mut kept = two_repos();
-        assert!(kept.sync_worktrees("box", "/b", &of_b(2..3), &[]).changed);
+        let contested = [(gone[0].clone(), "/a".to_owned())];
+        let synced = kept.sync_worktrees("box", "/b", &of_b(2..3), &[]);
+        assert_eq!((synced.changed, synced.contested.as_slice()), (false, &contested[..]));
+        assert!(kept.add_listed("box", "/b", &of_b(4..5)));
         assert_eq!(shown(&kept), [one("/work/task", Some("/b"), Some("new"))]);
 
         // That one had it already by git's path: there is no second worktree,
@@ -4566,7 +4643,14 @@ mod tests {
         let mut kept = two_repos();
         let by_git = with(&[], of_b(2..3));
         kept.sync_worktrees("box", "/b", &by_git, &[]);
-        assert!(kept.sync_worktrees("box", "/b", &of_b(4..5), &[]).changed);
+        assert_eq!(kept.sync_worktrees("box", "/b", &of_b(4..5), &[]).contested, contested);
+        assert!(kept.hand_over(
+            "box",
+            "/a",
+            "/work/task",
+            None,
+            start + std::time::Duration::from_secs(5)
+        ));
         let only_main = listing(start, 6..7, &[("/a", None)]);
         assert_eq!(kept.sync_worktrees("box", "/a", &only_main, &gone).gone, [""; 0]);
         let both = [one("/work/task", None, None), one("/data/work/task", Some("/b"), Some("new"))];

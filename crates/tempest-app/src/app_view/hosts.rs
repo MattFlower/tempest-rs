@@ -3073,7 +3073,7 @@ pub(super) fn hosts_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPa
             SettingGroup::new()
                 .title("When this Mac is busy")
                 .description(
-                    "A new worktree is made on a host that takes new worktrees instead of here, when this Mac is over either limit and the host is not. New Worktree says where it will go, and lets you choose.",
+                    "A new worktree is made on a host that takes new worktrees instead of here, when this Mac is over either limit and the host is not. New Worktree says where it will go, and lets you choose. A repository can be kept to some of the hosts, or to this Mac, in Repository Settings (right-click it in the sidebar).",
                 )
                 .item(
                     SettingItem::new(

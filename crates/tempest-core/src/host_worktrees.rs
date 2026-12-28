@@ -858,7 +858,8 @@ pub fn is_there(runner: &dyn HostRunner, folder: &str) -> Result<Option<bool>, S
     })
 }
 
-/// What a machine says of worktrees that a listing of their repository lacked.
+/// What a machine says of worktrees that a listing of their repository lacked, or
+/// that the listing of another one has too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedAgain {
     /// Just before the machine was asked what is at their paths.
@@ -874,8 +875,10 @@ pub struct ListedAgain {
     /// The paths of which the machine could not tell what is there.
     pub unsure: Vec<String>,
     /// What git lists for their own repository, asked after all of these. It
-    /// tells which of the paths lead to one of its worktrees through a link.
-    pub listed: HostListing,
+    /// tells which of the paths lead to one of its worktrees through a link. None
+    /// when it could not say, as when that one is gone: then nothing tells that
+    /// those which are not in `others` or `plain` are.
+    pub listed: Option<HostListing>,
 }
 
 /// What is where a worktree of a repository was.
@@ -913,7 +916,7 @@ own=$(pwd -P && echo .) || exit 2
 [ \"$own\" = \"$here\" ] || exit 1";
 
 /// Ask git once more for the worktrees of `repo`, some of which, at `paths`,
-/// were not in a listing. Another can have been made at such a path from
+/// were not in a listing, or were in that of another repository. Another can have been made at such a path from
 /// another repository, which the listings of `repo` do not tell, so each path is
 /// asked about too. `kept` are the paths that the machine's repositories are
 /// kept under.
@@ -954,10 +957,16 @@ pub fn list_again(
             first.is_none_or(|first| is_theirs(first) || at.any(|path| is_theirs(path)))
         });
     }
-    let mut listed = list_worktrees(runner, repo)?;
-    // What is not listed after this is closed, so not knowing is no answer.
     let there: Vec<&str> = paths.iter().map(String::as_str).collect();
-    listed.linked = links_of(runner, &there)?;
+    // What is not listed after this is closed, so not knowing where the paths
+    // lead is no answer.
+    let own = list_worktrees(runner, repo)
+        .and_then(|listed| Ok(HostListing { linked: links_of(runner, &there)?, ..listed }));
+    let listed = match own {
+        Ok(listed) => Some(listed),
+        Err(error) if others.is_empty() && plain.is_empty() => return Err(error),
+        Err(_) => None,
+    };
     Ok(ListedAgain { asked, others, plain, unsure, listed })
 }
 
@@ -2621,13 +2630,14 @@ mod tests {
         let others = |again: &ListedAgain| -> Vec<String> {
             again.others.iter().map(|(there, _)| there.main.clone()).collect()
         };
+        let own_lists = |again: &ListedAgain| lists(again.listed.as_ref().unwrap(), &task);
         let is_nowhere = |again: &ListedAgain| {
             again.others.is_empty() && again.plain.is_empty() && again.unsure.is_empty()
         };
 
         // Nothing is there, or only a folder: also one in another working copy.
         let gone = again(&[&a]);
-        assert!(is_nowhere(&gone) && !lists(&gone.listed, &task), "{gone:?}");
+        assert!(is_nowhere(&gone) && !own_lists(&gone), "{gone:?}");
         sh(&runner, &home, "mkdir w/task");
         assert!(is_nowhere(&again(&[&a])));
         sh(&runner, &home, "git init -q w");
@@ -2639,7 +2649,7 @@ mod tests {
         // Made again from the same repository: its own list says so.
         sh(&runner, &home, "rm -rf w/task && git -C a worktree add -q -b task ../w/task");
         let same = again(&[&a]);
-        assert!(is_nowhere(&same) && lists(&same.listed, &task), "{same:?}");
+        assert!(is_nowhere(&same) && own_lists(&same), "{same:?}");
 
         // From another one, whether or not that one is kept. The remote is that
         // one's, though this worktree has one of its own.
@@ -2657,10 +2667,16 @@ mod tests {
             assert_eq!(others(&other), [b.as_str()], "{kept:?}");
             let (there, listing) = &other.others[0];
             assert_eq!(there.origin.as_deref(), Some("git@example.test:team/b.git"));
-            assert!(lists(listing, &task) && !lists(&other.listed, &task));
+            assert!(lists(listing, &task) && !own_lists(&other));
             // Of two answers the later one counts, which is to be its own.
-            assert!(other.asked <= listing.asked && listing.answered <= other.listed.asked);
+            let own = other.listed.as_ref().unwrap();
+            assert!(other.asked <= listing.asked && listing.answered <= own.asked);
         }
+        // Also when the first one is gone, and so cannot say what it has.
+        sh(&runner, &home, "mv a a-gone");
+        let without_a = again(&[&a, &b]);
+        assert_eq!((others(&without_a), without_a.listed), (vec![b.clone()], None));
+        sh(&runner, &home, "mv a-gone a");
         // Git takes its record of one with another end of line, too.
         let record = format!("{b}/.git/worktrees/task/gitdir");
         let recorded = std::fs::read_to_string(&record).unwrap();
@@ -2773,7 +2789,7 @@ mod tests {
         assert_eq!(others(&linked), [b.as_str()]);
         assert_eq!(linked.others[0].1.linked, link_to("w/moved"));
         assert_eq!(
-            (linked.plain.len(), linked.listed.linked.as_slice()),
+            (linked.plain.len(), linked.listed.as_ref().unwrap().linked.as_slice()),
             (0, &link_to("w/moved")[..])
         );
         // To a main checkout: there is no second folder for that one.
@@ -2791,7 +2807,7 @@ mod tests {
         );
         let ours = again(&[&a, &b]);
         assert!(is_nowhere(&ours));
-        assert_eq!(ours.listed.linked, link_to("w/ours"));
+        assert_eq!(ours.listed.unwrap().linked, link_to("w/ours"));
         // Not being told where it leads is no answer.
         let slow = Slow(&runner, WHERE_SCRIPT, false);
         assert!(list_again(&slow, &a, std::slice::from_ref(&task), &[]).is_err());

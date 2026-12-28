@@ -62,7 +62,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 
 | Part | Where | Does |
 | --- | --- | --- |
-| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, make_plain, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
+| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, hand_over, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
 | `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `list_again`, `is_there`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
 | `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
 | `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
@@ -104,11 +104,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   asks: it is not kept, or only the first was asked, as after New Worktree or a
   deletion. So `list_again` also asks what is at each path in doubt, before it
   lists the first repository again. A worktree of another repository goes to
-  that one, whose listing is used first (`take_over_worktrees`); it is kept as a
+  that one (`HostFolders::hand_over`), whose listing is used first
+  (`take_over_worktrees`); it is kept as a
   repository from then on if it was not, as when a folder is added that turns
   out to be one, and linked to the one here with its remote. One that is kept by
   another path is still that one (`kept_main`). A worktree of a bare repository
-  stays as a plain folder (`HostFolders::make_plain`), as such a one does when
+  stays as a plain folder (`HostFolders::hand_over` to none), as such a one does when
   it is added, and so does a link to a main checkout. Neither side alone tells whose worktree a folder is.
   The folder of a worktree that was copied names a repository too, so git's
   record of it has to name the folder (`IS_OWN_SCRIPT`). And git goes on listing
@@ -118,9 +119,22 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   path the host cannot tell about (`unsure`) is not closed either; it stays in
   `host_worktrees_in_doubt` until the answer is used, or it would be asked about
   again at once, without end.
+- **Two repositories can list one path**, as git does list such a locked
+  worktree. So a listing does not take over a worktree that is kept for another
+  repository: `sync_worktrees` returns it as `contested`, and the host is asked
+  whose it is, as for one in doubt. Only then does it change hands and lose its
+  old issue and pull requests, in the regular sync too. While the stale record is
+  there, every sync asks. The answer to that is used without asking about others
+  that are contested in it (`apply_listed_again`), or two repositories that each
+  list one of the other's would have the host asked without end. If the old
+  repository is gone and lists nothing (`ListedAgain::listed` is none), the
+  worktree still goes to the new one, but keeps its issue and pull requests: a
+  clone that was moved, with no link left, looks the same, and its worktrees are
+  the same ones. A worktree that New Worktree just made is
+  handed over at once, as Tempest knows whose it is.
 - **Where nothing can be closed.** Code that cannot close what is open in a
   worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
-  forgets nothing. So does the New Worktree dialog when `start_worktree` has a
+  forgets nothing, and takes over what another repository had there. So does the New Worktree dialog when `start_worktree` has a
   `list_error`, as it then lists the new worktree alone (see "Making one").
 - **Listings can be used in another order than they were asked for in.** The
   sync asks every repository of a host and uses the answers together at the
@@ -172,7 +186,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `AppCore::settle_linked_worktrees` chooses the path before a listing is used:
   one that a listing without links had added by git's path makes way for the
   folder with the tabs, unless anything (an agent, an issue, a fan-out run) goes
-  by git's path. Then the folder that leads there becomes a plain one, whose tabs
+  by git's path. One that leads to another repository's worktree is contested, as
+  one at the same path is, and goes to it once the host was asked
+  (`take_over_worktrees`). When git's path is kept, the folder that leads there becomes a plain one, whose tabs
   stay and which is not offered for deletion. To find a kept path in a listing
   use `listed_at`.
   Going from a path git gave to a folder in the sidebar, use
@@ -302,6 +318,19 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `maxWorkingAgents`, or live + starting at `maxLiveAgents`. Hosts are
   ranked by `utilization` (the fullest of those three as a share of the
   host's own limits), then fewest committed sessions, then name.
+  A repository's settings can narrow which hosts are chosen for it
+  (`RepoSettings::automatic_hosts`, `automaticHosts` in
+  `repo-settings.json`: `mode` is `selected`, with the machine names in
+  `hosts`, or `thisMac`; absent for any host). It never adds a host: one has
+  to take work (`takesWork`) as well. `AutomaticHosts::allows` is asked
+  wherever Tempest picks the host: in `candidate_hosts` (tickets,
+  `create_worktree`, fan-out), before anything that has to ask the host, and
+  in `AppView::takers` (the dialog). With no host left the work stays here as
+  it does when none has room. A host asked for by name is used whatever the
+  setting says; the dialog's hint and `create_worktree`'s `placement` then
+  mention it. The names are herdr-core's, and are kept when such a host is out
+  of reach or removed: Repository Settings lists those too
+  (`automatic_host_rows`), so that they can be cleared.
   The New Worktree dialog (Blank mode, a connected host, and a
   repository that can have worktrees on hosts) carries a `PlaceState`:
   Automatic, This Mac, or a host.
@@ -323,7 +352,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   system; falling back to this Mac if no host can take the ticket before
   worktree creation begins, and holding a reservation either way so several
   tickets in one poll count each other). It clones as the dialog does, chooses
-  among the eligible hosts with `place_on_host`, and its agent is started by
+  among the eligible hosts with `place_on_host` (those the repository's
+  settings allow, `TicketHostsParts::allowed`), and its agent is started by
   `Control::launch` with `Control::host_env`, which carries the forwarded
   ssh-agent's address.
 - **Jujutsu repositories.** One with a `.git` folder beside `.jj` is a Git
@@ -355,10 +385,11 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **From the command line.** `Control::create_worktree` places plain new
   worktrees of Git repositories, and of Jujutsu ones with a `.git` folder (`place`: auto, here, or a host's name)
   with `place_new_worktree`, which measures the hosts only when this Mac is
-  busy. A host is a candidate only if it is connected, takes work, and
-  keeps a clone of the repository (`HostFolders::repo_for`: linked to it,
-  or with the same remote) — the command line reads `hosts.json` but never
-  writes it, since the app holds it in memory and would overwrite it, so
+  busy. A host is a candidate only if it is connected, takes work, is allowed
+  by the repository's settings, and keeps a clone of the repository
+  (`HostFolders::repo_for`: linked to it, or with the same remote) — the
+  command line reads `hosts.json` but never writes it, since the app holds it
+  in memory and would overwrite it, so
   it clones nothing. The worktree is made with `start_worktree` through
   `HcRunner`; the app finds it on its next `sync_host_repos` of that
   repository, and adopts the agent's terminal when it appears
@@ -377,8 +408,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   before starting another.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
-  qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,
-  the run's base commit (`ensure_commit`, memoized per host); the
+  qualifies only if the repository's settings allow it and it keeps a clone
+  (`repo_for`) that has, or can fetch, the run's base commit
+  (`ensure_commit`, memoized per host); the
   contestant is then made by `create_worktree_at_commit` (a new branch at
   that exact commit, `--no-track`), and its prepare script runs there.
   Otherwise it stays here. Both the dialog and `fan_out_agents` use it.

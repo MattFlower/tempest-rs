@@ -11,20 +11,23 @@
 //! by choice, or because this Mac is busy (`tempest_core::placement`) and
 //! a host that takes work has room.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
+use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, RepoSettings};
 use tempest_core::host_worktrees::{
     self, Cloned, HostRunner, RemoteId, RepoProbe, RunOutput, StartHostWorktree,
     StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
-use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
+use tempest_core::placement::{self, Candidate, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
 use tempest_core::worktree::{SourceRepo, StartOnHost, read_origin_url};
@@ -141,6 +144,9 @@ pub(super) enum Place {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PlaceState {
     pub place: Place,
+    /// The repository here that the worktree is to be of, whose settings say
+    /// which hosts Automatic may use.
+    pub repo_path: String,
     /// The hosts there is a line to, and, once measured, that could have the
     /// repository.
     pub hosts: Vec<String>,
@@ -270,13 +276,20 @@ fn describe_load(load: &MachineLoad) -> String {
     )
 }
 
-/// What the dialog says under the choice of where.
-pub(super) fn place_hint(state: &PlaceState, chosen: &Placement, any_takes_work: bool) -> String {
+/// What the dialog says under the choice of where. `allowed` is what the
+/// repository's settings say of the hosts, and `any_takes_work` whether one of
+/// those they allow takes new worktrees.
+pub(super) fn place_hint(
+    state: &PlaceState,
+    chosen: &Placement,
+    allowed: &AutomaticHosts,
+    any_takes_work: bool,
+) -> String {
     if state.no_remote {
         return "This repository has no remote a host could clone it from, so it is made on this Mac."
             .to_owned();
     }
-    let hint = place_of_choice(state, chosen, any_takes_work);
+    let hint = place_of_choice(state, chosen, allowed, any_takes_work);
     let on_host = match &state.place {
         Place::Here => false,
         Place::Host(_) => true,
@@ -296,23 +309,47 @@ pub(super) fn place_hint(state: &PlaceState, chosen: &Placement, any_takes_work:
     }
 }
 
-fn place_of_choice(state: &PlaceState, chosen: &Placement, any_takes_work: bool) -> String {
+fn place_of_choice(
+    state: &PlaceState,
+    chosen: &Placement,
+    allowed: &AutomaticHosts,
+    any_takes_work: bool,
+) -> String {
     match &state.place {
         Place::Here => "It is made on this Mac.".to_owned(),
-        Place::Host(machine) => format!(
-            "It is made on {machine}, from the remote's default branch. The repository is cloned there first if it is not there yet."
-        ),
+        Place::Host(machine) => {
+            let mut hint = format!(
+                "It is made on {machine}, from the remote's default branch. The repository is cloned there first if it is not there yet."
+            );
+            if !allowed.allows(machine) {
+                hint.push_str(
+                    " Repository Settings keep Automatic from using it for this repository.",
+                );
+            }
+            hint
+        }
         Place::Auto => match chosen {
             Placement::Host { machine, because: Some(because) } => {
                 format!("This Mac is busy ({because}), so it is made on {machine}.")
             }
             Placement::Host { machine, because: None } => format!("It is made on {machine}."),
-            Placement::Here { busy: Some(because) } if any_takes_work => format!(
-                "This Mac is busy ({because}), but no host that takes new worktrees has room: it is made here."
-            ),
-            Placement::Here { busy: Some(because) } => format!(
-                "This Mac is busy ({because}). No host takes new worktrees (Settings → SSH Hosts), so it is made here."
-            ),
+            Placement::Here { busy: Some(because) } => match (allowed.mode, any_takes_work) {
+                (AutomaticHostsMode::ThisMac, _) => format!(
+                    "This Mac is busy ({because}), but Repository Settings keep this repository's work on this Mac: it is made here."
+                ),
+                (AutomaticHostsMode::Selected, true) => format!(
+                    "This Mac is busy ({because}), but no host selected for this repository has room: it is made here."
+                ),
+                (AutomaticHostsMode::Selected, false) => format!(
+                    "This Mac is busy ({because}). No host selected in Repository Settings is connected and takes new worktrees (Settings → SSH Hosts), so it is made here."
+                ),
+                (AutomaticHostsMode::Any, true) => format!(
+                    "This Mac is busy ({because}), but no host that takes new worktrees has room: it is made here."
+                ),
+                (AutomaticHostsMode::Any, false) => format!(
+                    "This Mac is busy ({because}). No host takes new worktrees (Settings → SSH Hosts), so it is made here."
+                ),
+            },
             Placement::Here { busy: None } => match state.measured.as_ref().and_then(|m| m.local) {
                 Some(load) => {
                     format!("This Mac has room ({}): it is made here.", describe_load(&load))
@@ -333,6 +370,46 @@ fn bookmark_to_start_from(
 ) -> Option<String> {
     let typed = typed.read(cx).value().trim().to_owned();
     (repo.vcs_type == VcsType::Jj && !typed.is_empty()).then_some(typed)
+}
+
+/// A host in Repository Settings, and why Tempest would not choose it now even
+/// if it is selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutomaticHostRow {
+    machine: String,
+    note: Option<&'static str>,
+}
+
+/// The hosts to select from: those there are, then those selected that are not
+/// among them, so that they can be cleared.
+/// `verified` is whether `machines` is what herdr-core said last.
+fn automatic_host_rows(
+    machines: &[tempest_hc::Machine],
+    verified: bool,
+    folders: &hosts::HostFolders,
+    allowed: &AutomaticHosts,
+) -> Vec<AutomaticHostRow> {
+    let known = machines.iter().map(|machine| AutomaticHostRow {
+        machine: machine.name.clone(),
+        note: if !folders.takes_work(&machine.name) {
+            Some("does not take new worktrees (Settings → SSH Hosts)")
+        } else if !machine.is_connected() {
+            Some("not connected")
+        } else {
+            None
+        },
+    });
+    // Until herdr-core has said which machines it has, none is known to be gone.
+    let note = match verified {
+        true => "no longer one of your SSH hosts",
+        false => "not connected",
+    };
+    let is_known = |name: &String| machines.iter().any(|machine| machine.name == *name);
+    // Once each, though a file changed by hand can name one twice.
+    let lost: BTreeSet<&String> = allowed.hosts.iter().filter(|name| !is_known(name)).collect();
+    let lost =
+        lost.into_iter().map(|name| AutomaticHostRow { machine: name.clone(), note: Some(note) });
+    known.chain(lost).collect()
 }
 
 impl AppView {
@@ -372,6 +449,7 @@ impl AppView {
         }
         Some(PlaceState {
             place: Place::Auto,
+            repo_path: repo.path.clone(),
             hosts: connected,
             vcs: repo.vcs_type,
             no_remote: false,
@@ -380,11 +458,15 @@ impl AppView {
         })
     }
 
-    /// The measurements of the hosts that take work, for Automatic.
-    fn takers(&self, measured: &Snapshot, cx: &App) -> Snapshot {
+    /// The measurements of the hosts that take work and that the settings of
+    /// the repository at `repo_path` allow, for Automatic.
+    fn takers(&self, measured: &Snapshot, repo_path: &str, cx: &App) -> Snapshot {
         let core = self.core.read(cx);
+        let allowed = core.automatic_hosts(repo_path);
         let mut takers = measured.clone();
-        takers.hosts.retain(|candidate| core.host_folders.takes_work(&candidate.machine));
+        takers.hosts.retain(|Candidate { machine, .. }| {
+            core.host_folders.takes_work(machine) && allowed.allows(machine)
+        });
         takers
     }
 
@@ -393,7 +475,7 @@ impl AppView {
         let Some(measured) = &state.measured else {
             return Placement::Here { busy: None };
         };
-        let takers = self.takers(measured, cx);
+        let takers = self.takers(measured, &state.repo_path, cx);
         let limits = takers.local_limits.unwrap_or_else(|| {
             self.core.read(cx).config.placement.clone().unwrap_or_default().limits()
         });
@@ -429,7 +511,7 @@ impl AppView {
         let repo_path = repo.path.clone();
         let tools = self.core.read(cx).pr_tools();
         let mut snapshot = match &state.measured {
-            Some(measured) => self.takers(measured, cx),
+            Some(measured) => self.takers(measured, &state.repo_path, cx),
             None => Snapshot::default(),
         };
         let paths = self.core.read(cx).paths.clone();
@@ -599,11 +681,14 @@ impl AppView {
                 cx,
             ));
         }
-        let any_takes_work = {
-            let core = self.core.read(cx);
-            state.hosts.iter().any(|machine| core.host_folders.takes_work(machine))
-        };
-        let hint = place_hint(state, &self.chosen_placement(state, cx), any_takes_work);
+        let core = self.core.read(cx);
+        let allowed = core.automatic_hosts(&state.repo_path);
+        let any_takes_work = state
+            .hosts
+            .iter()
+            .any(|machine| core.host_folders.takes_work(machine) && allowed.allows(machine));
+        let chosen = self.chosen_placement(state, cx);
+        let hint = place_hint(state, &chosen, &allowed, any_takes_work);
         div()
             .flex()
             .flex_col()
@@ -618,6 +703,129 @@ impl AppView {
                     .child(hint),
             )
             .into_any_element()
+    }
+
+    /// The part of Repository Settings that says which hosts Tempest may choose
+    /// by itself: for a repository that can have worktrees on hosts, whether or
+    /// not there is a host yet, so that it can be kept on this Mac beforehand.
+    pub(super) fn render_automatic_hosts(
+        &self,
+        repo: &SourceRepo,
+        draft: &RepoSettings,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !repo.can_have_host_worktrees() {
+            return None;
+        }
+        let core = self.core.read(cx);
+        let allowed = draft.automatic_hosts.clone().unwrap_or_default();
+        let rows = automatic_host_rows(
+            &core.machines,
+            core.machines_verified,
+            &core.host_folders,
+            &allowed,
+        );
+        let small = |text: String| {
+            div().text_size(px(11.)).text_color(theme::overlay()).child(SharedString::from(text))
+        };
+        let mut modes = div().flex().flex_wrap().gap_1();
+        for mode in AutomaticHostsMode::ALL {
+            let id = format!("repo-automatic-hosts-{}", mode.label());
+            let selector = id.clone();
+            modes = modes.child(
+                Button::new(SharedString::from(id))
+                    .debug_selector(move || selector.clone())
+                    .outline()
+                    .xsmall()
+                    .when(allowed.mode == mode, |button| button.primary())
+                    .disabled(busy)
+                    .label(mode.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_automatic_hosts(|allowed| allowed.mode = mode, cx);
+                    })),
+            );
+        }
+        let hint = match allowed.mode {
+            AutomaticHostsMode::Any => {
+                "When this Mac is busy, or a ticket is for another system, Tempest can choose any host that takes new worktrees (Settings → SSH Hosts): for tickets it picks up, for Automatic in New Worktree and for fan-out runs."
+            }
+            AutomaticHostsMode::Selected => {
+                "Tempest only chooses the hosts ticked here, and only while they take new worktrees (Settings → SSH Hosts). You can still choose another one yourself."
+            }
+            AutomaticHostsMode::ThisMac => {
+                "Tempest chooses no host for this repository, however busy this Mac is, and does not pick up its tickets for other systems. You can still choose a host yourself."
+            }
+        };
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::subtext())
+                    .child("SSH hosts Tempest may choose"),
+            )
+            .child(modes)
+            .child(small(hint.to_owned()));
+        if allowed.mode == AutomaticHostsMode::Selected {
+            // Until herdr-core has said which there are, there may be some.
+            let none_selected = match rows.is_empty() && core.machines_verified {
+                true => "There is no SSH host to select, so Tempest keeps the work on this Mac.",
+                false => "No host is selected, so Tempest keeps the work on this Mac.",
+            };
+            for AutomaticHostRow { machine, note } in rows {
+                let id = format!("repo-automatic-host-{machine}");
+                let selector = id.clone();
+                let shown = machine.clone();
+                section = section.child(
+                    div()
+                        .pl_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Checkbox::new(SharedString::from(id))
+                                .debug_selector(move || selector.clone())
+                                .small()
+                                .checked(allowed.is_selected(&machine))
+                                .disabled(busy)
+                                .label(shown)
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    this.edit_automatic_hosts(
+                                        |allowed| allowed.select(&machine, checked),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .children(note.map(|note| small(note.to_owned()))),
+                );
+            }
+            if allowed.hosts.is_empty() {
+                section = section.child(
+                    div().text_size(px(11.)).text_color(theme::yellow()).child(none_selected),
+                );
+            }
+        }
+        Some(section.into_any_element())
+    }
+
+    /// Change which hosts Tempest may choose in the Repository Settings that
+    /// are open.
+    fn edit_automatic_hosts(
+        &mut self,
+        change: impl FnOnce(&mut AutomaticHosts),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(DialogState {
+            busy: false, dialog: Dialog::RepoSettings { draft, .. }, ..
+        }) = &mut self.dialog
+        {
+            change(draft.automatic_hosts.get_or_insert_with(Default::default));
+            cx.notify();
+        }
     }
 
     /// What the open dialog asks to be made on a host, if that is what it
@@ -924,6 +1132,21 @@ impl AppView {
                 core.host_folders.prefer_repo(machine, &started.repo);
             }
         });
+        self.core.update(cx, |core, cx| {
+            // Made where another repository's was, which is gone then.
+            let StartedHostWorktree { repo, created, listed, .. } = &started;
+            let path = hosts::host_path(machine, &created.path).unwrap_or_default();
+            let folders = &mut core.host_folders;
+            let owner = folders.find(&path).and_then(|folder| folder.repo.clone());
+            let Some(owner) = owner.filter(|owner| owner != repo) else {
+                return;
+            };
+            let made = listed.worktrees.iter().find(|worktree| worktree.path == created.path);
+            let to = (repo.as_str(), made.and_then(|made| made.branch.as_deref()));
+            if folders.hand_over(machine, &owner, &created.path, Some(to), listed.asked) {
+                core.forget_replaced_worktrees(&[path], cx);
+            }
+        });
         if started.list_error.is_none() {
             let listed = &started.listed;
             self.apply_listed_worktrees(machine, &started.repo, listed, &[], window, cx);
@@ -968,7 +1191,8 @@ impl AppView {
     /// lists, letting go of what was open in any that are gone. One that is
     /// not listed is only let go of if it is in `said_gone`
     /// ([`hosts::HostFolders::sync_worktrees`]); for the others git is asked
-    /// again.
+    /// again. So is it, before anything changes, about one that is kept for
+    /// another repository.
     pub(super) fn apply_listed_worktrees(
         &mut self,
         machine: &str,
@@ -978,22 +1202,44 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let SyncedWorktrees { gone, in_doubt, changed } = self.core.update(cx, |core, _| {
-            let settled = core.settle_linked_worktrees(machine, repo, listed, None);
-            let mut synced = core.host_folders.sync_worktrees(machine, repo, listed, said_gone);
-            synced.changed |= settled;
-            synced
-        });
-        self.core.update(cx, |core, cx| core.forget_host_issues(&gone, cx));
-        for path in gone {
-            self.forget_host_folder(&path, window, cx);
-        }
+        let SyncedWorktrees { in_doubt, contested, changed, .. } =
+            self.use_listed_worktrees(machine, repo, listed, said_gone, window, cx);
         self.ask_for_worktrees_again(machine, repo, in_doubt, window, cx);
+        let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (path, owner) in contested {
+            by_owner.entry(owner).or_default().push(path);
+        }
+        for (owner, paths) in by_owner {
+            self.ask_for_worktrees_again(machine, &owner, paths, window, cx);
+        }
         changed
     }
 
+    /// [`Self::apply_listed_worktrees`] without asking again.
+    fn use_listed_worktrees(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        listed: &HostListing,
+        said_gone: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SyncedWorktrees {
+        let synced = self.core.update(cx, |core, cx| {
+            let settled = core.settle_linked_worktrees(machine, repo, listed, None);
+            let mut synced = core.host_folders.sync_worktrees(machine, repo, listed, said_gone);
+            synced.changed |= settled;
+            core.forget_host_issues(&synced.gone, cx);
+            synced
+        });
+        for path in &synced.gone {
+            self.forget_host_folder(path, window, cx);
+        }
+        synced
+    }
     /// Ask a host's git once more which worktrees a repository has, and let go
-    /// of those `in_doubt` that it still does not list. One that was made again
+    /// of those `in_doubt` that it still does not list. They were not listed for
+    /// it, or were for another repository too. One that was made again
     /// from another repository stays open and goes to that one, which is kept
     /// from then on if it was not. It is not asked about one that it is being
     /// asked about already.
@@ -1064,18 +1310,42 @@ impl AppView {
                 // repository's any more then.
                 let mut changed = false;
                 for (there, listed) in &again.others {
-                    changed |= this
-                        .take_over_worktrees(&machine, &repo, there, listed, &origins, window, cx);
+                    changed |= this.take_over_worktrees(
+                        &machine, &repo, there, listed, &told, &origins, window, cx,
+                    );
                 }
                 this.core.update(cx, |core, _| {
                     for path in &again.plain {
-                        changed |= core.host_folders.make_plain(&machine, &repo, path, again.asked);
+                        changed |=
+                            core.host_folders.hand_over(&machine, &repo, path, None, again.asked);
                     }
                 });
-                changed |=
-                    this.apply_listed_worktrees(&machine, &repo, &again.listed, &told, window, cx);
-                replaced.retain(|path| is_ours(this, path, cx) == Some(false));
-                this.core.update(cx, |core, cx| core.forget_replaced_worktrees(&replaced, cx));
+                // Not known when that one is gone itself: the others stay then.
+                if let Some(listed) = &again.listed {
+                    changed |= this.apply_listed_again(&machine, &repo, listed, &told, window, cx);
+                }
+                // One that leads to a worktree of the same one, which is kept by
+                // git's path, is a plain folder now, but for the same work.
+                let leads_to_own = |path: &str| {
+                    let folder = hosts::parse_host_path(path).map(|(_, folder)| folder);
+                    again.listed.as_ref().is_some_and(|listed| {
+                        listed.linked.iter().any(|link| {
+                            Some(link.kept.as_str()) == folder
+                                && listed
+                                    .worktrees
+                                    .iter()
+                                    .any(|one| Some(&one.path) == link.path.as_ref())
+                        })
+                    })
+                };
+                replaced
+                    .retain(|path| is_ours(this, path, cx) == Some(false) && !leads_to_own(path));
+                // A clone that was moved is another repository by its path, but
+                // its worktrees are the same ones, for the same work. Then git
+                // answers no more where it was, as when it was deleted.
+                if again.listed.is_some() {
+                    this.core.update(cx, |core, cx| core.forget_replaced_worktrees(&replaced, cx));
+                }
                 if changed {
                     this.synced_worktrees_changed(cx);
                 }
@@ -1095,7 +1365,9 @@ impl AppView {
     /// Use what git lists for the repository `there`, which has a worktree now
     /// where `repo` had one. If it is not kept yet, it is from now on, as when a
     /// folder that is added turns out to be a repository: the worktree is shown
-    /// under it. Not if that one was closed here meanwhile.
+    /// under it. Not if that one was closed here meanwhile. `told` are the
+    /// worktrees of `repo` that the host was asked about: of these, it lists only
+    /// its own.
     #[allow(clippy::too_many_arguments)]
     fn take_over_worktrees(
         &mut self,
@@ -1103,6 +1375,7 @@ impl AppView {
         repo: &str,
         there: &RepoProbe,
         listed: &HostListing,
+        told: &[String],
         origins: &[(String, String)],
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1127,7 +1400,57 @@ impl AppView {
             });
             has_one && folders.add_repo(found).is_some()
         });
-        is_wanted && self.apply_listed_worktrees(machine, &there.main, listed, &[], window, cx)
+        if !is_wanted {
+            return false;
+        }
+        let mut changed = false;
+        self.core.update(cx, |core, _| {
+            changed |= core.settle_linked_worktrees(machine, &there.main, listed, None);
+            let folders = &mut core.host_folders;
+            let is_told = |path: &str| {
+                hosts::host_path(machine, path).is_some_and(|path| told.contains(&path))
+            };
+            for worktree in &listed.worktrees {
+                let path = worktree.path.as_str();
+                let kept = folders.kept_path_of(machine, &there.main, listed, path).to_owned();
+                // Its main checkout can be kept by another path.
+                if kept != path && listed.main_of(&there.main) == path {
+                    continue;
+                }
+                if is_told(&kept) {
+                    let to = (there.main.as_str(), worktree.branch.as_deref());
+                    changed |= folders.hand_over(machine, repo, &kept, Some(to), listed.asked);
+                }
+                // One that leads to it by yet another path is no second worktree.
+                for link in &listed.linked {
+                    if link.path.as_deref() == Some(path)
+                        && link.kept != kept
+                        && is_told(&link.kept)
+                    {
+                        changed |= folders.hand_over(machine, repo, &link.kept, None, listed.asked);
+                    }
+                }
+            }
+        });
+        changed | self.apply_listed_again(machine, &there.main, listed, &[], window, cx)
+    }
+
+    /// [`Self::apply_listed_worktrees`] for an answer to being asked again. It
+    /// leaves worktrees that are kept for other repositories to the next sync:
+    /// two that each list one of the other's would have the host asked in turns
+    /// without end.
+    fn apply_listed_again(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        listed: &HostListing,
+        said_gone: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let synced = self.use_listed_worktrees(machine, repo, listed, said_gone, window, cx);
+        self.ask_for_worktrees_again(machine, repo, synced.in_doubt, window, cx);
+        synced.changed
     }
 
     /// Save and show what a host's git was found to list.
@@ -1644,7 +1967,7 @@ impl AppView {
 mod tests {
     use super::*;
 
-    use tempest_core::placement::{Candidate, PlacementConfig};
+    use tempest_core::placement::PlacementConfig;
 
     #[test]
     fn a_host_that_cannot_run_a_program_does_not_show_a_sign_in() {
@@ -1885,8 +2208,10 @@ mod tests {
 
     #[test]
     fn the_dialog_says_where_the_worktree_goes_and_why() {
+        let any = AutomaticHosts::default();
         let mut state = PlaceState {
             place: Place::Auto,
+            repo_path: "/repo".into(),
             hosts: vec!["box".into()],
             vcs: VcsType::Git,
             no_remote: false,
@@ -1895,38 +2220,61 @@ mod tests {
         };
         let here = Placement::Here { busy: None };
         assert_eq!(
-            place_hint(&state, &here, true),
+            place_hint(&state, &here, &any, true),
             "This Mac has room (load 2.0 on 8 cores): it is made here."
         );
         let there =
             Placement::Host { machine: "box".into(), because: Some("load 20.0 on 8 cores".into()) };
         assert_eq!(
-            place_hint(&state, &there, true),
+            place_hint(&state, &there, &any, true),
             "This Mac is busy (load 20.0 on 8 cores), so it is made on box."
         );
         let stuck = Placement::Here { busy: Some("7 agents working".into()) };
         assert!(
-            place_hint(&state, &stuck, true).contains("no host that takes new worktrees has room")
+            place_hint(&state, &stuck, &any, true)
+                .contains("no host that takes new worktrees has room")
         );
-        assert!(place_hint(&state, &stuck, false).contains("Settings → SSH Hosts"));
+        assert!(place_hint(&state, &stuck, &any, false).contains("Settings → SSH Hosts"));
         state.measured = None;
-        assert_eq!(place_hint(&state, &here, true), "It is made here unless this Mac is busy.");
+        assert_eq!(
+            place_hint(&state, &here, &any, true),
+            "It is made here unless this Mac is busy."
+        );
         state.place = Place::Here;
-        assert_eq!(place_hint(&state, &there, true), "It is made on this Mac.");
+        assert_eq!(place_hint(&state, &there, &any, true), "It is made on this Mac.");
         state.place = Place::Host("box".into());
-        let on_box = place_hint(&state, &here, true);
+        let on_box = place_hint(&state, &here, &any, true);
         assert!(on_box.starts_with("It is made on box") && !on_box.contains("jj"), "{on_box}");
+
+        // What the repository's settings say comes before what the hosts do.
+        let only = |hosts: &[&str]| AutomaticHosts {
+            mode: AutomaticHostsMode::Selected,
+            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+        };
+        let hint = place_hint(&state, &here, &only(&["vps"]), true);
+        assert!(
+            hint.ends_with("Repository Settings keep Automatic from using it for this repository.")
+        );
+        assert!(!place_hint(&state, &here, &only(&["box"]), true).contains("Repository Settings"));
+        state.place = Place::Auto;
+        let hint = place_hint(&state, &stuck, &only(&["vps"]), true);
+        assert!(hint.contains("no host selected for this repository has room"), "{hint}");
+        let hint = place_hint(&state, &stuck, &only(&["vps"]), false);
+        assert!(hint.contains("No host selected in Repository Settings is connected"), "{hint}");
+        let here_only = AutomaticHosts { mode: AutomaticHostsMode::ThisMac, hosts: vec![] };
+        let hint = place_hint(&state, &stuck, &here_only, false);
+        assert!(hint.contains("keep this repository's work on this Mac"), "{hint}");
 
         // A Jujutsu repository is a Git one there, whoever chose the host.
         state.vcs = VcsType::Jj;
         for (place, chosen) in [(Place::Host("box".into()), &here), (Place::Auto, &there)] {
             state.place = place;
-            let hint = place_hint(&state, chosen, true);
+            let hint = place_hint(&state, chosen, &any, true);
             assert!(hint.contains("on box") && hint.contains("have not pushed"), "{hint}");
         }
-        assert!(!place_hint(&state, &here, true).contains("Git"));
+        assert!(!place_hint(&state, &here, &any, true).contains("Git"));
         state.no_remote = true;
-        assert!(place_hint(&state, &here, true).contains("no remote"));
+        assert!(place_hint(&state, &here, &any, true).contains("no remote"));
     }
 
     /// What `box` said its git lists, `second` seconds after `start`.
@@ -2072,6 +2420,38 @@ mod tests {
             let said = app.notice.as_deref().unwrap_or_default();
             assert!(said.contains("could not list them: connection lost"), "{said}");
         });
+    }
+
+    /// Tempest makes a worktree where one of another repository was, before the
+    /// regular check has found that one gone.
+    #[gpui_kit::test]
+    fn a_worktree_made_where_another_repository_had_one_is_its_own(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let start = std::time::Instant::now();
+        let task = "ssh://box/w/task";
+        for list_error in [None, Some("connection lost")] {
+            view.update_in(cx, |app, window, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders = Default::default();
+                    let repo = serde_json::json!({ "machine": "box", "path": "/a", "name": "a" });
+                    core.host_folders.add_repo(serde_json::from_value(repo).unwrap());
+                    let theirs = listing(start, 0, &["/a", "/w/task"]);
+                    core.host_folders.add_listed("box", "/a", &theirs);
+                    let link = serde_json::json!({ task: {
+                        "source": "linear", "number": 1, "title": "A bug", "identifier": "TEM-1",
+                        "url": "https://linear.app/tempest-rs/issue/TEM-1",
+                    } });
+                    core.issue_links = serde_json::from_value(link).unwrap();
+                });
+                task_is_made(app, listing(start, 2, &["/r", "/w/task"]), list_error, window, cx);
+                let core = app.core.read(cx);
+                let folder = core.host_folders.find(task).expect("it is in the sidebar");
+                assert_eq!(folder.repo.as_deref(), Some("/r"), "{list_error:?}");
+                assert!(core.issue_links.is_empty(), "{list_error:?}");
+            });
+        }
     }
 
     /// What the host lists once a worktree is made there is all it has: one
@@ -2465,6 +2845,50 @@ mod tests {
         assert_eq!(terminals(cx), opened);
         assert!(!is_still_for(cx));
 
+        //    So it is in the regular check, which asks both, whichever is first.
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            is_for(cx);
+            delete(from);
+            make(to);
+            view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+            eventually(cx, "it is the other one's", |cx| shown_with(cx).as_ref() == Some(to));
+            assert_eq!(terminals(cx), opened);
+            assert!(!is_still_for(cx));
+        }
+
+        //    Git goes on listing a locked one whose folder is gone. It does not
+        //    take the place, the ticket or the pull request of the one there.
+        delete(&a);
+        make(&b);
+        git(b.as_ref(), &["worktree", "lock", &folder]);
+        std::fs::remove_dir_all(&folder).unwrap();
+        make(&a);
+        is_for(cx);
+        for _ in 0..2 {
+            use_list_of(&b, cx);
+            assert_eq!(shown_with(cx), Some(a.clone()));
+            assert!(is_still_for(cx));
+        }
+        assert_eq!(terminals(cx), opened);
+        git(b.as_ref(), &["worktree", "unlock", &folder]);
+        std::fs::remove_dir_all(far_home.join("b/.git/worktrees/task")).unwrap();
+
+        //    A clone that is moved, and added by its new path, takes along its
+        //    worktree, which is still for the same ticket and pull request.
+        let moved = there("moved");
+        core.update(cx, |core, _| {
+            let kept = serde_json::json!({ "machine": "box", "path": moved, "name": "moved" });
+            core.host_folders.add_repo(serde_json::from_value(kept).unwrap());
+        });
+        for (from, to) in [(&a, &moved), (&moved, &a)] {
+            std::fs::rename(from, to).unwrap();
+            git(to.as_ref(), &["worktree", "repair", &folder]);
+            use_list_of(to, cx);
+            assert_eq!(shown_with(cx).as_ref(), Some(to));
+            assert!(is_still_for(cx));
+        }
+        core.update(cx, |core, _| core.host_folders.remove_repo("box", &moved));
+
         // 3. The host cannot tell what is there: nothing is closed, and it is
         //    not asked over and over.
         let mode = |mode| {
@@ -2617,6 +3041,181 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
         eventually(cx, "it leaves the sidebar", |cx| shown(cx).is_empty());
         assert_eq!(terminals(cx), Vec::<String>::new());
+    }
+
+    /// `box`, connected, and `vps`, which is not; both take new worktrees.
+    fn two_hosts(view: &gpui_kit::Entity<AppView>, cx: &mut gpui_kit::VisualTestContext) {
+        let machine = |name: &str, state: &str| {
+            let machine = serde_json::json!({ "name": name, "target": name, "state": state });
+            serde_json::from_value(machine).unwrap()
+        };
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines = vec![machine("box", "connected"), machine("vps", "unreachable")];
+                core.machines_verified = true;
+                core.host_folders.set_takes_work("box", true);
+                core.host_folders.set_takes_work("vps", true);
+            });
+        });
+    }
+
+    /// Automatic in New Worktree goes by the settings of the repository, as they
+    /// are when it is decided.
+    #[gpui_kit::test]
+    fn automatic_only_uses_the_hosts_the_repository_allows(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo_in_root, eventually};
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            let place = from.place.as_mut().unwrap();
+            place.measured = Some(measured(load(40.0, 4), load(0.1, 4)));
+        });
+        let chosen = |mode, hosts: &[&str], cx: &mut gpui_kit::VisualTestContext| {
+            let hosts = hosts.iter().map(|host| (*host).to_owned()).collect();
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.repo_settings.entry(repo.path.clone()).or_default().automatic_hosts =
+                        Some(AutomaticHosts { mode, hosts });
+                });
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    panic!("the New Worktree dialog is open");
+                };
+                let chosen = app.chosen_placement(from.place.as_ref().unwrap(), cx);
+                chosen.machine().map(str::to_owned)
+            })
+        };
+        assert_eq!(chosen(AutomaticHostsMode::Any, &[], cx).as_deref(), Some("box"));
+        assert_eq!(chosen(AutomaticHostsMode::Selected, &["box"], cx).as_deref(), Some("box"));
+        assert_eq!(chosen(AutomaticHostsMode::Selected, &["vps"], cx), None);
+        assert_eq!(chosen(AutomaticHostsMode::ThisMac, &[], cx), None);
+
+        // Submitted like that, it is made here though this Mac is busy.
+        cx.simulate_input("stays");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the worktree is made on this Mac", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                    panic!("the dialog failed: {error}");
+                }
+                app.dialog.is_none()
+                    && app.selected.as_deref().is_some_and(|path| path.ends_with("/stays"))
+            })
+        });
+        view.read_with(cx, |app, _| {
+            assert!(!hosts::is_host_path(app.selected.as_deref().unwrap()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn repository_settings_say_which_hosts_may_be_chosen(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo_in_root, eventually};
+
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let on_disk = || {
+            let text = std::fs::read_to_string(scratch.config.join("repo-settings.json")).unwrap();
+            let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+            saved[&repo.path].get("automaticHosts").cloned()
+        };
+        let open = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+            cx.run_until_parked();
+        };
+        let save = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+            eventually(cx, "the settings are saved", |cx| {
+                view.read_with(cx, |app, _| app.dialog.is_none())
+            });
+        };
+        let click = |selector: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+            let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
+            cx.simulate_click(at.center(), gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        // It can be kept on this Mac before there is any host.
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).machines.is_empty()));
+        open(cx);
+        click("repo-automatic-hosts-Only selected hosts", cx);
+        click("repo-automatic-hosts-This Mac only", cx);
+        save(cx);
+        assert_eq!(on_disk(), Some(serde_json::json!({ "mode": "thisMac" })));
+
+        // A host that is out of reach can be selected, and one that was removed
+        // is listed with it, to be cleared.
+        two_hosts(&view, cx);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let settings = RepoSettings {
+                    automatic_hosts: Some(AutomaticHosts {
+                        mode: AutomaticHostsMode::Selected,
+                        hosts: ["box", "gone", "lost", "gone"].map(str::to_owned).to_vec(),
+                    }),
+                    ..Default::default()
+                };
+                let manager = core.manager.clone().unwrap();
+                manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+                core.repo_settings.insert(repo.path.clone(), settings.clone());
+                let allowed = settings.automatic_hosts.unwrap();
+                let row = |machine: &str, note| AutomaticHostRow { machine: machine.into(), note };
+                let removed = Some("no longer one of your SSH hosts");
+                let rows = |core: &super::super::AppCore, verified| {
+                    let folders = &core.host_folders;
+                    automatic_host_rows(&core.machines, verified, folders, &allowed)
+                };
+                assert_eq!(
+                    rows(core, true),
+                    [
+                        row("box", None),
+                        row("vps", Some("not connected")),
+                        row("gone", removed),
+                        row("lost", removed),
+                    ]
+                );
+                let unsure = rows(core, false);
+                assert_eq!(unsure[2], row("gone", Some("not connected")), "nobody knows yet");
+                core.host_folders.set_takes_work("box", false);
+                let note = rows(core, true)[0].note.unwrap();
+                assert!(note.contains("does not take new worktrees"), "{note}");
+            });
+        });
+        open(cx);
+        click("repo-automatic-host-vps", cx);
+        click("repo-automatic-host-gone", cx);
+        assert!(cx.debug_bounds("repo-automatic-host-gone").is_none(), "cleared");
+        save(cx);
+        let kept = serde_json::json!({ "mode": "selected", "hosts": ["box", "lost", "vps"] });
+        assert_eq!(on_disk(), Some(kept));
+
+        open(cx);
+        click("repo-automatic-hosts-This Mac only", cx);
+        assert!(cx.debug_bounds("repo-automatic-host-box").is_none());
+        save(cx);
+        assert_eq!(on_disk(), Some(serde_json::json!({ "mode": "thisMac" })));
+        view.read_with(cx, |app, cx| {
+            assert!(!app.core.read(cx).automatic_hosts(&repo.path).allows("box"));
+        });
+
+        open(cx);
+        click("repo-automatic-hosts-Any host", cx);
+        save(cx);
+        assert_eq!(on_disk(), None);
+
+        // A Jujutsu repository is asked too, if a host could have it.
+        for (is_colocated, asked) in [(true, true), (false, false)] {
+            let repo = SourceRepo { vcs_type: VcsType::Jj, is_colocated, ..repo.clone() };
+            view.update_in(cx, |app, window, cx| app.open_repo_settings(repo, window, cx));
+            cx.run_until_parked();
+            let shown = cx.debug_bounds("repo-automatic-hosts-Any host").is_some();
+            assert_eq!(shown, asked, "colocated: {is_colocated}");
+            view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        }
     }
 
     /// A new worktree of a local repository is made on a host: by choice

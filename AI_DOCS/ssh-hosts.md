@@ -95,13 +95,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   change the branch or repository of a worktree, as Delete with Branch would
   then offer one that is not its own, and does not list one that has left
   since. `HostFolders::as_of` keeps when the answer that each worktree follows
-  was asked for, or when the user took it out (`remove`), also for those that
-  are gone; `synced` keeps the same for each repository's whole list, for
-  worktrees that came to a repository and left it between two answers. Neither
-  is saved. The order is that of asking, not of answering, so that a sync git
-  is still at does not hold back a worktree Tempest just made, which it lists
-  after making it. Of two that git was at together the later one can be wrong;
-  the next listing puts that right.
+  was asked for, or when the user took it out (`remove`). `synced` keeps the
+  same for each repository's whole list, and tells which worktrees are gone from
+  it. It counts for that repository's answers only: a worktree can have moved to
+  another repository at the same path, whose answer is used even if it was asked
+  for a little earlier. Neither is saved. The order is that of asking, not of
+  answering, so that a sync git is still at does not hold back a worktree
+  Tempest just made, which it lists after making it. Of two that git was at
+  together the later one can be wrong; the next listing puts that right.
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because

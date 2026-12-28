@@ -18,7 +18,7 @@ use tempest_companion::auth::Limits;
 use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_control::types::{AgentKind, LaunchAgentParams};
 use tempest_core::companion::Files;
-use tempest_hc::{RunParams, ScratchCore, find_hc, labels};
+use tempest_hc::{RunParams, ScratchCore, find_hc, labels, skipped_for_old_hc};
 
 use common::{AGENT, Daemon, Phone, Scratch, kind};
 
@@ -421,6 +421,10 @@ impl tempest_hc::AttachSink for Nothing {
 /// turns into a shell meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_message_is_not_typed_into_what_became_a_shell() {
+    // Older ones type a waiting message although whoever sent it hung up.
+    if skipped_for_old_hc([0, 1, 20]) {
+        return;
+    }
     let Some(rig) = Rig::start().await else {
         eprintln!("skipped: hc is not installed");
         return;

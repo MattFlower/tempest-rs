@@ -652,6 +652,35 @@ pub fn scratch_socket(state_home: &Path, session: &str) -> PathBuf {
     state_home.join("herdr-core").join(session).join(format!("{session}.sock"))
 }
 
+/// Whether the `hc` a test would start is older than `needed`, the first
+/// release that does what the test is about. Says so, for a test to be skipped
+/// as it is without `hc`. A version that cannot be told is not taken for an old
+/// one: the test is run.
+pub fn skipped_for_old_hc(needed: [u32; 3]) -> bool {
+    let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+        return false;
+    };
+    let Ok(said) = Command::new(&hc).arg("--version").output() else {
+        return false;
+    };
+    let said = String::from_utf8_lossy(&said.stdout);
+    let is_old = hc_version(&said).is_some_and(|version| version < needed);
+    if is_old {
+        let [major, minor, patch] = needed;
+        eprintln!("skipped: needs hc {major}.{minor}.{patch} or later, not {}", said.trim());
+    }
+    is_old
+}
+
+/// The version in what `hc --version` prints: `hc 0.1.22`.
+fn hc_version(said: &str) -> Option<[u32; 3]> {
+    let version = said.trim().strip_prefix("hc ")?;
+    // Without what can follow the numbers, as in `0.2.0-beta.1`.
+    let numbers = version.split(['-', '+', ' ']).next()?;
+    let numbers: Vec<u32> = numbers.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    numbers.try_into().ok()
+}
+
 /// A herdr-core of a test's own, in a scratch state directory, that is
 /// stopped when this is dropped: when the test ends, and also when it
 /// panics. A core is a daemon, so one that is not stopped outlives the
@@ -1969,6 +1998,16 @@ pub fn find_hc(search_path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_of_hc_are_compared_as_numbers() {
+        assert_eq!(hc_version("hc 0.1.22\n"), Some([0, 1, 22]));
+        assert_eq!(hc_version("hc 0.2.0-beta.1"), Some([0, 2, 0]));
+        assert!(hc_version("hc 0.1.9") < hc_version("hc 0.1.22"));
+        for unknown in ["", "0.1.22", "hc", "hc 0.1", "hc 0.1.x", "herdr 0.1.22"] {
+            assert_eq!(hc_version(unknown), None, "{unknown:?}");
+        }
+    }
 
     #[test]
     fn what_was_asked_may_be_done_unless_it_was_refused_or_not_sent() {

@@ -41,6 +41,10 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Takes what is typed and never says what it is doing, as an agent without
+/// hooks.
+const SILENT_AGENT: &str = "#!/bin/sh\nexec cat\n";
+
 struct Scratch {
     socket: PathBuf,
     client: HcClient,
@@ -313,6 +317,7 @@ fn what_cannot_be_observed_is_refused_up_front() {
     };
     let mut shell = scratch.control(None);
     // Launched without the hook helper: nothing will report its turns.
+    std::fs::write(scratch.dir.path().join("fake-agent"), SILENT_AGENT).unwrap();
     let agent = launch(&mut shell, AgentKind::Claude, None);
     let refused = shell.wait(&agent, WaitTarget::Idle, LONG).unwrap();
     assert_eq!(

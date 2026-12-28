@@ -1051,6 +1051,18 @@ pub struct HostListing {
     pub worktrees: Vec<ListedHostWorktree>,
 }
 
+impl HostListing {
+    /// In place of a listing that a machine could not give once a worktree was
+    /// made and prepared: that one alone, which is there since `made`. Its
+    /// branch is not known as of `prepared`, whatever was listed before: the
+    /// prepare script may have checked out another. For
+    /// [`HostFolders::add_listed`] only, as the others are not gone.
+    pub fn of_one_made(path: &str, made: Instant, prepared: Instant) -> HostListing {
+        let worktree = ListedHostWorktree { path: path.to_owned(), branch: None };
+        HostListing { asked: prepared, answered: made, worktrees: vec![worktree] }
+    }
+}
+
 /// Per-host preferences stored in `hosts.json` (never secrets or passwords).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -1118,6 +1130,16 @@ pub struct HostFolders {
     /// path. Not saved: any answer is newer than what was read from disk.
     #[serde(skip)]
     pub seen: HashMap<String, Instant>,
+    /// When the answer that each worktree follows was asked for, by worktree
+    /// path, or when it was taken out of the sidebar. An answer asked for no
+    /// later does not change it. Those that are gone stay in it, or such an
+    /// answer would list them again. Not saved, as `seen` is not.
+    #[serde(skip)]
+    pub as_of: HashMap<String, Instant>,
+    /// The same for the list of all worktrees of each repository, by the
+    /// worktree path of its main checkout.
+    #[serde(skip)]
+    pub synced: HashMap<String, Instant>,
 }
 
 fn file(paths: &Paths) -> PathBuf {
@@ -1497,17 +1519,19 @@ impl HostFolders {
     /// One that git has answered with since this listing was asked for is
     /// not forgotten: it may have been made meanwhile, also where another
     /// was before. If it is gone after all, the next listing says so.
+    /// What an older listing does not change is said at [`Self::add_listed`].
     pub fn sync_worktrees(
         &mut self,
         machine: &str,
         repo_path: &str,
         listing: &HostListing,
     ) -> (Vec<String>, bool) {
-        if self.repo_at(machine, repo_path).is_none() {
+        let main = host_path(machine, repo_path);
+        let Some(main) = main.filter(|_| self.repo_at(machine, repo_path).is_some()) else {
             return (Vec::new(), false);
-        }
+        };
         let mut gone = Vec::new();
-        let seen = &mut self.seen;
+        let (seen, as_of) = (&mut self.seen, &mut self.as_of);
         self.folders.retain(|folder| {
             let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
             if !ours || listing.worktrees.iter().any(|worktree| worktree.path == folder.path) {
@@ -1518,31 +1542,53 @@ impl HostFolders {
                 return true;
             }
             seen.remove(&path);
+            as_of.insert(path.clone(), listing.asked);
             gone.push(path);
             false
         });
         let changed = self.add_listed(machine, repo_path, listing) || !gone.is_empty();
+        let synced = self.synced.entry(main).or_insert(listing.asked);
+        *synced = listing.asked.max(*synced);
         (gone, changed)
     }
 
     /// The half of [`Self::sync_worktrees`] that forgets nothing, for where
     /// what is open in a worktree that is gone cannot be closed. Returns
     /// whether anything changed.
+    ///
+    /// Listings are not always used in the order they were asked for. Of two,
+    /// the one asked for later says what branch and repository a worktree has,
+    /// and whether one that is not kept is there. Not the one answered later:
+    /// a sync that git is still at must not hold back a worktree that was just
+    /// made, which is listed after that.
     pub fn add_listed(&mut self, machine: &str, repo_path: &str, listing: &HostListing) -> bool {
         if self.repo_at(machine, repo_path).is_none() {
             return false;
         }
+        let is_newer = |used: Option<&Instant>| used.is_some_and(|used| *used >= listing.asked);
+        let main = host_path(machine, repo_path);
+        let newer_synced = is_newer(main.and_then(|main| self.synced.get(&main)));
         let mut changed = false;
         for worktree in &listing.worktrees {
             let Some(path) = host_path(machine, &worktree.path) else {
                 continue;
             };
-            let seen = self.seen.entry(path).or_insert(listing.answered);
-            *seen = listing.answered.max(*seen);
             let at = self
                 .folders
                 .iter()
                 .position(|folder| folder.machine == machine && folder.path == worktree.path);
+            // One that is not kept as this repository's was not among its
+            // worktrees any more by the time of that newer list.
+            let is_ours = at.is_some_and(|at| self.folders[at].repo.as_deref() == Some(repo_path));
+            let is_old = is_newer(self.as_of.get(&path)) || (!is_ours && newer_synced);
+            if at.is_some() || !is_old {
+                let seen = self.seen.entry(path.clone()).or_insert(listing.answered);
+                *seen = listing.answered.max(*seen);
+            }
+            if is_old {
+                continue;
+            }
+            self.as_of.insert(path, listing.asked);
             match at {
                 Some(at) => {
                     let folder = &mut self.folders[at];
@@ -1609,8 +1655,15 @@ impl HostFolders {
         changed
     }
 
+    /// Forget one folder. An answer of its machine's git that was asked for
+    /// before this does not list it again.
     pub fn remove(&mut self, worktree_path: &str) {
+        let before = self.folders.len();
         self.folders.retain(|folder| folder.worktree_path() != worktree_path);
+        // One that a listing took out can have been made again since.
+        if self.folders.len() < before {
+            self.as_of.insert(worktree_path.to_owned(), Instant::now());
+        }
         self.forget_seen();
     }
 
@@ -3660,6 +3713,154 @@ mod tests {
         assert!(without_repo.seen.is_empty() && kept.seen.is_empty());
     }
 
+    /// What is left of `kept` once it is saved and read back.
+    fn kept_on_disk(kept: &HostFolders) -> HostFolders {
+        let (seen, as_of, synced) = Default::default();
+        HostFolders { seen, as_of, synced, ..kept.clone() }
+    }
+
+    /// `/r` and `/other` on `box` are kept, with what their git lists.
+    fn two_repos(first: &HostListing, second: &HostListing) -> HostFolders {
+        let mut kept = HostFolders::default();
+        for (path, listing) in [("/r", first), ("/other", second)] {
+            let repo = serde_json::json!({ "machine": "box", "path": path, "name": "r" });
+            kept.add_repo(serde_json::from_value(repo).unwrap());
+            kept.sync_worktrees("box", path, listing);
+        }
+        kept
+    }
+
+    #[test]
+    fn an_older_listing_does_not_undo_what_a_newer_one_said() {
+        let start = Instant::now();
+        let on = |branch| [("/r", Some("main")), ("/task", Some(branch))];
+        let other = [("/other", Some("main"))];
+        let others = [("/other", Some("main")), ("/task", Some("theirs"))];
+        let task = |kept: &HostFolders| {
+            let folder = kept.find("ssh://box/task")?;
+            Some((folder.repo.clone().unwrap(), folder.branch.clone().unwrap()))
+        };
+        let is = |repo: &str, branch: &str| Some((repo.to_owned(), branch.to_owned()));
+        let first = || two_repos(&listing(start, 0..1, &on("old")), &listing(start, 0..1, &other));
+
+        // Made again on another branch. The older answer is one from before
+        // that, or one that git was still at when the newer was asked for.
+        for older in [2..3, 2..9] {
+            let older = listing(start, older, &on("old"));
+            let mut kept = first();
+            kept.sync_worktrees("box", "/r", &listing(start, 4..5, &on("new")));
+            assert!(!kept.add_listed("box", "/r", &older));
+            assert_eq!(kept.sync_worktrees("box", "/r", &older), (Vec::new(), false));
+            assert_eq!(task(&kept), is("/r", "new"));
+            // In the order they were asked for, the newer one counts.
+            let mut kept = first();
+            kept.sync_worktrees("box", "/r", &older);
+            assert!(kept.add_listed("box", "/r", &listing(start, 4..5, &on("new"))));
+            assert_eq!(task(&kept), is("/r", "new"));
+        }
+
+        // Made again from another repository.
+        let mut kept = first();
+        kept.sync_worktrees("box", "/other", &listing(start, 4..5, &others));
+        assert!(!kept.add_listed("box", "/r", &listing(start, 2..3, &on("old"))));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+        // It goes back to the first one once a newer answer says so.
+        assert!(kept.add_listed("box", "/r", &listing(start, 6..7, &on("old"))));
+        assert_eq!(task(&kept), is("/r", "old"));
+
+        // It was the first one's for a while, which was over by the time of
+        // that one's newest list: an answer from then does not take it back.
+        let mut kept = first();
+        kept.sync_worktrees("box", "/other", &listing(start, 2..3, &others));
+        kept.sync_worktrees("box", "/r", &listing(start, 6..7, &[("/r", Some("main"))]));
+        assert!(!kept.add_listed("box", "/r", &listing(start, 4..5, &on("old"))));
+        assert_eq!(task(&kept), is("/other", "theirs"));
+    }
+
+    #[test]
+    fn a_branch_nobody_could_look_up_is_not_taken_from_an_older_listing() {
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let main = [("/r", Some("main"))];
+        let on = |branch| [("/r", Some("main")), ("/task", Some(branch))];
+        let branch = |kept: &HostFolders| kept.find("ssh://box/task").unwrap().branch.clone();
+        // Listed while its prepare script ran, which then changed the branch.
+        let meanwhile = listing(start, 4..5, &on("task"));
+        let made = HostListing::of_one_made("/task", at(2), at(8));
+        for meanwhile_first in [true, false] {
+            let mut kept = two_repos(&listing(start, 0..1, &main), &listing(start, 0..1, &[]));
+            let mut both = [&meanwhile, &made];
+            if !meanwhile_first {
+                both.reverse();
+            }
+            for listing in both {
+                kept.add_listed("box", "/r", listing);
+            }
+            assert_eq!(branch(&kept), None, "meanwhile first: {meanwhile_first}");
+            kept.add_listed("box", "/r", &listing(start, 10..11, &on("elsewhere")));
+            assert_eq!(branch(&kept).as_deref(), Some("elsewhere"));
+        }
+        // It was there when it was made, which does not say that it still is.
+        let mut kept = two_repos(&listing(start, 0..1, &main), &listing(start, 0..1, &[]));
+        kept.add_listed("box", "/r", &made);
+        let (gone, _) = kept.sync_worktrees("box", "/r", &listing(start, 4..5, &main));
+        assert_eq!(gone, ["ssh://box/task"]);
+    }
+
+    #[test]
+    fn an_older_listing_does_not_bring_back_a_worktree_that_is_gone() {
+        let start = Instant::now();
+        let main = [("/r", Some("main"))];
+        let with_task = [("/r", Some("main")), ("/task", Some("task"))];
+        let other = [("/other", Some("main"))];
+        let others = [("/other", Some("main")), ("/task", Some("theirs"))];
+        let is_there = |kept: &HostFolders| kept.find("ssh://box/task").is_some();
+        let first = || two_repos(&listing(start, 0..1, &with_task), &listing(start, 0..1, &other));
+
+        // Its machine's git no longer lists it. Neither an older answer of its
+        // repository nor one of another that had it before says otherwise.
+        let mut kept = first();
+        let (gone, _) = kept.sync_worktrees("box", "/r", &listing(start, 4..5, &main));
+        assert_eq!(gone, ["ssh://box/task"]);
+        assert!(!kept.add_listed("box", "/r", &listing(start, 2..3, &with_task)));
+        assert!(!kept.add_listed("box", "/other", &listing(start, 2..3, &others)));
+        assert!(!is_there(&kept));
+        // It was made and deleted again between two answers.
+        kept.sync_worktrees("box", "/r", &listing(start, 8..9, &main));
+        assert!(!kept.add_listed("box", "/r", &listing(start, 6..7, &with_task)));
+        assert!(!is_there(&kept));
+        // One made since is listed, also by an answer that was asked for while
+        // git was still at the one without it.
+        kept.sync_worktrees("box", "/r", &listing(start, 10..14, &main));
+        assert!(kept.add_listed("box", "/r", &listing(start, 12..13, &with_task)));
+        assert!(is_there(&kept));
+
+        // Taken out of the sidebar here, before it is deleted there. Git was
+        // asked just before that, and answers late.
+        let just_after = |listing: HostListing| HostListing {
+            asked: listing.asked + std::time::Duration::from_nanos(1),
+            ..listing
+        };
+        let mut kept = first();
+        kept.remove("ssh://box/task");
+        assert!(!kept.add_listed("box", "/r", &just_after(listing(start, 0..60, &with_task))));
+        assert!(!is_there(&kept));
+        // It could not be deleted: the next answer lists it again.
+        let later = Instant::now();
+        assert!(kept.add_listed("box", "/r", &listing(later, 1..2, &with_task)));
+        assert!(is_there(&kept));
+
+        // Letting go of what was open in one that git said is gone does not
+        // hold back the one made in its place, listed before that was done.
+        let mut kept = first();
+        kept.seen.clear();
+        let (gone, _) = kept.sync_worktrees("box", "/r", &listing(start, 0..1, &main));
+        assert_eq!(gone, ["ssh://box/task"]);
+        kept.remove("ssh://box/task");
+        assert!(kept.add_listed("box", "/r", &just_after(listing(start, 0..1, &with_task))));
+        assert!(is_there(&kept));
+    }
+
     #[test]
     fn a_repository_on_a_host_keeps_its_worktrees_as_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -3717,7 +3918,7 @@ mod tests {
 
         // Read back as written; adding the same repository again keeps its link.
         kept.save(&paths).unwrap();
-        assert_eq!(HostFolders::load(&paths), HostFolders { seen: HashMap::new(), ..kept.clone() });
+        assert_eq!(HostFolders::load(&paths), kept_on_disk(&kept));
         kept.add_repo(HostRepo { local_repo: None, origin: None, managed: true, ..repo.clone() });
         let again = kept.repo_at("box", "/srv/app").unwrap();
         assert_eq!(again.local_repo.as_deref(), Some("/Users/me/code/app"));

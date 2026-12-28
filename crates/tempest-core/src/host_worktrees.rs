@@ -1394,8 +1394,7 @@ pub struct StartedHostWorktree {
     pub created: CreatedHostWorktree,
     /// The repository's working copies, the new one among them. Only the
     /// new one if there is a `list_error`, so nothing is to be taken for gone
-    /// because it is not here ([`crate::hosts::HostFolders::add_listed`]), and
-    /// without its branch: the prepare script may have checked out another.
+    /// because it is not here ([`HostListing::of_one_made`]).
     pub listed: HostListing,
     /// The machine could not list them. The worktree exists all the same.
     pub list_error: Option<String>,
@@ -1450,12 +1449,10 @@ pub fn start_worktree(
     let made = Instant::now();
     let script = start.prepare_script.as_deref().unwrap_or_default();
     let prepare_error = prepare_worktree(runner, script, &created.path);
+    let prepared = Instant::now();
     let (listed, list_error) = match list_worktrees(runner, &repo) {
         Ok(listed) => (listed, None),
-        Err(error) => {
-            let new = ListedHostWorktree { path: created.path.clone(), branch: None };
-            (HostListing { asked: made, answered: made, worktrees: vec![new] }, Some(error))
-        }
+        Err(error) => (HostListing::of_one_made(&created.path, made, prepared), Some(error)),
     };
     Ok(StartedHostWorktree {
         repo,

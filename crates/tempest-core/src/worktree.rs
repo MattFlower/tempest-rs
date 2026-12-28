@@ -588,11 +588,18 @@ pub(crate) fn hiding_in_escaped_too(said: &str, hide: impl Fn(&str) -> String) -
     static ADDRESS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#":\\*/\\*/[^\s"<>`]*"#).expect("a valid pattern"));
     static SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));
+    let read = |line: &str| {
+        let plain = |address: &Captures<'_>| SLASH.replace_all(&address[0], "/").into_owned();
+        ADDRESS.replace_all(line, plain).into_owned()
+    };
+    // What `hide` finds depends on which address is the first of the line, and
+    // read, that can be another. So both are tried, and what hides more is shown.
     let shown = |line: &str| {
-        let read = |address: &Captures<'_>| SLASH.replace_all(&address[0], "/").into_owned();
-        let plain = ADDRESS.replace_all(line, read);
-        let hidden = hide(&plain);
-        if hidden == plain { hide(line) } else { hidden }
+        let written = hide(line);
+        let plain = read(&written);
+        let (hidden, read_first) = (hide(&plain), hide(&read(line)));
+        let hidden = if read_first.len() < hidden.len() { read_first } else { hidden };
+        if hidden == plain { written } else { hidden }
     };
     said.split_inclusive('\n').map(shown).collect()
 }

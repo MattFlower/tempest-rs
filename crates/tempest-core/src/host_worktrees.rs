@@ -99,18 +99,7 @@ pub fn without_secrets(said: &str) -> String {
         }
         let (address, rest) = after.split_at(address_end(after));
         left = rest;
-        let (address, asked) = match address.find(['?', '#']) {
-            Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
-            Some(at) => (&address[..at], "?…"),
-            None => (address, ""),
-        };
-        let mut parts = address.split('/');
-        shown.push_str(parts.next().unwrap_or_default());
-        for part in parts {
-            shown.push('/');
-            shown.push_str(if looks_like_token(part) { "…" } else { part });
-        }
-        shown.push_str(asked);
+        shown.push_str(&without_query_and_tokens(address));
     }
     shown + left
 }
@@ -153,25 +142,58 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
         return Cow::Borrowed(line);
     };
     let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
-    // Of several addresses with no space between, the `@` is in one that has not
-    // ended before it. One that is only a path says nothing of the others.
-    let open = word.rsplit(ends_address).next().unwrap_or_default();
-    let word = if open.contains("://") { open } else { word };
-    let mut addresses = word.match_indices("://").map(|(at, found)| (at, at + found.len()));
-    let Some((_, start)) = addresses.find(|(at, _)| !has_only_a_path(scheme_at_end(&word[..*at])))
-    else {
-        return Cow::Borrowed(line);
-    };
-    let address = &word[start..];
-    let mut end = address_end(after);
-    if !address.contains(['?', '#']) {
-        end = after[..end].find(['/', '?', '#']).unwrap_or(end);
-        match address.rsplit_once('/') {
-            Some((_, part)) if looks_like_token(&format!("{part}@{}", &after[..end])) => {}
-            _ => return Cow::Borrowed(line),
+    if let Some(address) = address_that_may_ask(word) {
+        let mut end = address_end(after);
+        let mut is_secret = address.contains(['?', '#']);
+        if !is_secret {
+            end = after[..end].find(['/', '?', '#']).unwrap_or(end);
+            is_secret = address
+                .rsplit_once('/')
+                .is_some_and(|(_, part)| looks_like_token(&format!("{part}@{}", &after[..end])));
+        }
+        if is_secret {
+            return Cow::Owned(format!("{before}@…{}", &after[end..]));
         }
     }
-    Cow::Owned(format!("{before}@…{}", &after[end..]))
+    // It ends a sign-in. [`without_sign_ins`] puts what follows after the first
+    // scheme of the line, and if that is ssh, its query would pass for a path.
+    match before.rfind("://") {
+        Some(at) if !has_only_a_path(scheme_at_end(&before[..at])) => {
+            let (address, rest) = after.split_at(address_end(after));
+            Cow::Owned(format!("{before}@{}{rest}", without_query_and_tokens(address)))
+        }
+        _ => Cow::Borrowed(line),
+    }
+}
+
+/// The first address in `word`, from after its `://`, that is more than a path.
+/// None if both the first of all and the one that `word` ends in are only that.
+fn address_that_may_ask(word: &str) -> Option<&str> {
+    let is_path =
+        |text: &str| text.find("://").is_some_and(|at| has_only_a_path(scheme_at_end(&text[..at])));
+    if is_path(word) && word.rsplit(ends_address).next().is_some_and(is_path) {
+        return None;
+    }
+    word.match_indices("://")
+        .find(|(at, _)| !has_only_a_path(scheme_at_end(&word[..*at])))
+        .map(|(at, found)| &word[at + found.len()..])
+}
+
+/// An address, from after its `://` or its sign-in, without its query and
+/// fragment and the parts of its path that look like a token.
+fn without_query_and_tokens(address: &str) -> String {
+    let (address, asked) = match address.find(['?', '#']) {
+        Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
+        Some(at) => (&address[..at], "?…"),
+        None => (address, ""),
+    };
+    let mut parts = address.split('/');
+    let mut shown = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        shown.push('/');
+        shown.push_str(if looks_like_token(part) { "…" } else { part });
+    }
+    shown + asked
 }
 
 /// Runs a program on a machine, with no shell between: arguments arrive
@@ -2967,14 +2989,31 @@ mod tests {
              {\"url\":\"https://…@forge.test/app.git\"}"
         );
 
-        // An address over ssh beside it does not keep a query from being hidden.
-        let said = r#"{"a":"ssh:\/\/host","b":"https://api/path?token=part@private"}"#;
-        let shown = hiding_in_escaped_too(said, without_secrets);
-        assert!(!shown.contains("part") && !shown.contains("private"), "{shown}");
-        // Nor does another's query hide where one over ssh leads.
-        let said = r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"ssh://git@c.test/app"}"#;
-        assert_eq!(without_secrets(said), r#"{"a":"ssh://…@c.test/app"}"#);
-        assert_eq!(without_secrets("no https://a.test/?b=\"c@s3cret"), "no https://…@…");
+        // An address over ssh before it does not keep a query from being hidden,
+        // nor does another's query hide where one over ssh leads.
+        for (said, shown) in [
+            (
+                r#"{"a":"ssh:\/\/a.test","b":"https://b.test/?key=a@s3cret"}"#,
+                r#"{"a":"ssh://…@…"}"#,
+            ),
+            (
+                r#"{"a":"ssh:\/\/a.test","b":"https://git@b.test/app?key=s3cret"}"#,
+                r#"{"a":"ssh://…@b.test/app?…"}"#,
+            ),
+            (r"ssh:\/\/a.test or https://git@b.test/?key=s3cret", "ssh://…@b.test/?…"),
+            (
+                r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"https://git@c.test/?k=s3cret"}"#,
+                r#"{"a":"ssh://…@…"}"#,
+            ),
+            (
+                r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"ssh://git@c.test/app"}"#,
+                r#"{"a":"ssh://…@c.test/app"}"#,
+            ),
+            ("https://a.test/?b=\"x://c@s3cret", "https://…@…"),
+            ("https://a.test/?b=<ssh://c@s3cret", "https://…@…"),
+        ] {
+            assert_eq!(hiding_in_escaped_too(said, without_secrets), shown, "{said}");
+        }
 
         /// A machine that kept only the start of what the script wrote.
         struct CutOff;

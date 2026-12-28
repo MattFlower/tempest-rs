@@ -57,7 +57,10 @@ pub(crate) fn redact_with_bearer_tokens<'a>(
     let known = merged(find_all(&views, secrets));
     let mut found = known.clone();
     for view in &views {
-        found.extend(find_bearer_tokens(view, &known).into_iter().map(|range| view.origin(range)));
+        for ends in [ENDS, ENDS_OR_CANCELS] {
+            let tokens = find_bearer_tokens(view, &known, ends);
+            found.extend(tokens.into_iter().map(|range| view.origin(range)));
+        }
     }
     without(text, found)
 }
@@ -241,14 +244,16 @@ impl Escape {
             (Started | Charset, _) => &[Outside],
             (Csi, '@'..='~') => &[Outside],
             (Csi, '\x1b') => &[Csi, Started],
+            // CAN and SUB cancel a sequence, but not everything ends it there.
+            (Csi, '\x18' | '\x1a') => &[Csi, Outside],
             (Csi, _) => &[Csi],
             // `ESC \` ends these. Another ESC may, or be part of the text.
             (Osc | Dcs, '\x1b') if rest.starts_with('\\') => &[Started],
             (Osc, '\x1b') => &[Osc, Outside, Started],
             (Dcs, '\x1b') => &[Dcs, Outside, Started],
             (Osc, '\x07') => &[Outside],
-            (Osc, '\u{9c}') => &[Osc, Outside],
-            (Dcs, '\x07' | '\u{9c}') => &[Dcs, Outside],
+            (Osc, '\u{9c}' | '\x18' | '\x1a') => &[Osc, Outside],
+            (Dcs, '\x07' | '\u{9c}' | '\x18' | '\x1a') => &[Dcs, Outside],
             (Osc, _) => &[Osc],
             (Dcs, _) => &[Dcs],
         }
@@ -375,25 +380,34 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// Where the tokens of `Bearer` headers are in `view`. A secret in `known` (see
+/// What ends an escape sequence with text in it.
+const ENDS: &[&str] = &["\x07", "\u{9c}", "\x1b\\"];
+
+/// As [`ENDS`], and CAN and SUB, which cancel one. Not everything that strips
+/// sequences goes by these, and what is a token can depend on it, so tokens are
+/// looked for both ways.
+const ENDS_OR_CANCELS: &[&str] = &["\x07", "\u{9c}", "\x1b\\", "\x18", "\x1a"];
+
+/// Where the tokens of `Bearer` headers are in `view`, going by `ends` for what
+/// ends an escape sequence with text in it. A secret in `known` (see
 /// [`View::end_of_known`]) does not end a token, whatever is in it.
-fn find_bearer_tokens(view: &View, known: &[Range<usize>]) -> Vec<Range<usize>> {
+fn find_bearer_tokens(view: &View, known: &[Range<usize>], ends: &[&str]) -> Vec<Range<usize>> {
     let text = view.text.as_str();
     let mut found: Vec<Range<usize>> = Vec::new();
     // Broken up, the word is hardly anything else, however short it is.
     let word = ['b', 'e', 'a', 'r', 'e', 'r'];
     for header in find_chars(text, &word, true, char::eq_ignore_ascii_case) {
-        let gap = Gap::before(&text[header.end..]);
+        let gap = Gap::before(&text[header.end..], ends);
         if gap.len == 0 {
             continue;
         }
         let quotes = header.end + gap.len;
-        let start = quotes + opening_quotes_len(&text[quotes..]);
+        let start = quotes + opening_quotes_len(&text[quotes..], ends);
         if found.last().is_some_and(|last| start < last.end) {
             // In a token that has the word in it.
             continue;
         }
-        let mut token = Token::at(view, start, known);
+        let mut token = Token::at(view, start, known, ends);
         let mut at = start + token.len;
         // After a quote there can also be what follows the word in quotes
         // (`"Bearer ": no`), or a message.
@@ -405,8 +419,8 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>]) -> Vec<Range<usize>> 
         }
         // One too long for its line goes on in the next.
         while token.looks_like_one() {
-            let gap = Gap::before(&text[at..]);
-            token = Token::at(view, at + gap.len, known);
+            let gap = Gap::before(&text[at..], ends);
+            token = Token::at(view, at + gap.len, known, ends);
             if !gap.has_break || !token.looks_like_one() {
                 break;
             }
@@ -420,7 +434,7 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>]) -> Vec<Range<usize>> 
 /// How long what `text` starts with is up to the last quote before a token,
 /// as in `"`, `\'` or `("`, with any escape sequences. 0 if there is no quote:
 /// an escape sequence right before the token can have a piece of it.
-fn opening_quotes_len(text: &str) -> usize {
+fn opening_quotes_len(text: &str, ends: &[&str]) -> usize {
     let mut len = 0;
     let mut at = 0;
     while let Some(c) = text[at..].chars().next() {
@@ -430,7 +444,7 @@ fn opening_quotes_len(text: &str) -> usize {
         } else if matches!(c, '\\' | '(' | '[' | '{' | '<') {
             at += 1;
         } else {
-            match escape_len(&text[at..]) {
+            match escape_len(&text[at..], ends) {
                 0 => break,
                 escape => at += escape,
             }
@@ -448,7 +462,7 @@ struct Gap {
 }
 
 impl Gap {
-    fn before(text: &str) -> Self {
+    fn before(text: &str, ends: &[&str]) -> Self {
         let mut gap = Self::default();
         let mut at = 0;
         while let Some(c) = text[at..].chars().next() {
@@ -457,7 +471,7 @@ impl Gap {
                 gap.len = at;
                 gap.has_break |= is_line_break(c);
             } else {
-                match escape_len(&text[at..]) {
+                match escape_len(&text[at..], ends) {
                     0 => break,
                     len => at += len,
                 }
@@ -477,14 +491,14 @@ struct Token {
 
 impl Token {
     /// The one at `start` in `view`, with any of `known` in it.
-    fn at(view: &View, start: usize, known: &[Range<usize>]) -> Self {
+    fn at(view: &View, start: usize, known: &[Range<usize>], ends: &[&str]) -> Self {
         let text = view.text.as_str();
         let mut token = Self { len: 0, shown: String::new() };
         let mut at = start;
         while let Some(c) = text[at..].chars().next() {
             let end = if let Some(end) = view.end_of_known(at, known) {
                 end
-            } else if let escape @ 1.. = escape_len(&text[at..]) {
+            } else if let escape @ 1.. = escape_len(&text[at..], ends) {
                 at += escape;
                 continue;
             } else if c == '\\' {
@@ -517,8 +531,9 @@ impl Token {
 }
 
 /// How long the escape sequence or control character is that `text` starts
-/// with. 0 for anything else, white space included.
-fn escape_len(text: &str) -> usize {
+/// with, where one with text in it is up to any of `ends`. 0 for anything else,
+/// white space included.
+fn escape_len(text: &str, ends: &[&str]) -> usize {
     let after = |starts: &[&str]| starts.iter().find_map(|start| text.strip_prefix(start));
     if let Some(rest) = after(&["\x1b[", "\u{9b}"]) {
         let end = rest.trim_start_matches(|c| (' '..='?').contains(&c));
@@ -527,7 +542,6 @@ fn escape_len(text: &str) -> usize {
     let texts = ["\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_"];
     let c1_texts = ["\u{90}", "\u{98}", "\u{9d}", "\u{9e}", "\u{9f}"];
     if let Some(rest) = after(&texts).or_else(|| after(&c1_texts)) {
-        let ends = ["\x07", "\u{9c}", "\x1b\\"];
         let end = ends.iter().filter_map(|end| Some(rest.find(end)? + end.len())).min();
         // One that does not end is only what it starts with.
         return text.len() - rest.len() + end.unwrap_or(0);
@@ -556,6 +570,9 @@ mod tests {
         "\x1b]0;title\x07",
         "\x1bPdata\x1b\\",
         "\x1bPda\x07ta\x1b\\",
+        "\x1b]0;title\x18",
+        "\x1bPdata\x1a",
+        "\x1b[38;5\x18",
         "\u{9d}0;title\u{9c}",
         "\x1b]0;title\x1b7",
         "\x1b(B",
@@ -656,6 +673,13 @@ mod tests {
             // The code has a character in it that would end a token.
             ("Bearer abc\x1b[38;5;1mdef no", "Bearer [REDACTED] no"),
             ("Bearer abc\u{9b}1;2mdef no", "Bearer [REDACTED] no"),
+            ("Bearer abc\x1b]0;a title\x18def no", "Bearer [REDACTED] no"),
+            ("Bearer abc\x1bPa, b\x1adef no", "Bearer [REDACTED] no"),
+            ("Bearer abc\x1b[1;2\x18def no", "Bearer [REDACTED] no"),
+            // Not everything ends a sequence where it was cancelled.
+            ("Bearer abc\x1b]x\x18 y\x07def no", "Bearer [REDACTED] no"),
+            ("Bearer abc\x1b]x\x18def y\x07 no", "Bearer [REDACTED] y\x07 no"),
+            ("Bearer\x1b]a\x18b\x07 demo-token no", "Bearer\x1b]a\x18b\x07 [REDACTED] no"),
             // Taken for the end of a code, the first letter is still the token's.
             ("Bearer \x1b[abcdef no", "Bearer [REDACTED] no"),
             // One of more than one line.
@@ -769,7 +793,7 @@ mod tests {
     fn stripping_never_joins_a_secret_that_was_not_found() {
         const BITS: &[&str] = &[
             "\x1b", "[", "]", "(", "P", "\\", "\x07", "0", ";", "m", "B", "E", "7", "p", "a", "\r",
-            "\n", " ", "\t", "\0", "\u{85}", "\u{9b}", "\u{9c}", "\u{9d}", "é",
+            "\n", " ", "\t", "\0", "\u{85}", "\u{9b}", "\u{9c}", "\u{9d}", "é", "\x18", "\x1a",
         ];
         // The same numbers every time.
         let mut seed = 98_u64;

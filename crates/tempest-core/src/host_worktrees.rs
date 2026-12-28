@@ -902,10 +902,13 @@ pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Resul
     has(runner)
 }
 
-/// The commit a working copy on a machine has out.
+/// The commit a working copy on a machine has out, by its full name. What else
+/// is printed is not repeated: this is saved.
 pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let head = git_ok(runner, dir, &["rev-parse", "--verify", "HEAD^{commit}"], QUICK)?;
-    Ok(head.trim().to_owned())
+    let head = head.trim();
+    let is_full = crate::vcs::is_commit_id(head) && matches!(head.len(), 40 | 64);
+    is_full.then(|| head.to_owned()).ok_or_else(|| "git rev-parse gave no commit".to_owned())
 }
 
 /// Whether the repository at `repo` has `commit`, asking no remote for it.
@@ -2103,6 +2106,19 @@ mod tests {
         std::fs::write(format!("{another}/.git/config"), "[remote").unwrap();
         assert!(has_commit(&runner, &another, &commit).unwrap_err().contains("bad config"));
         assert_eq!(has_commit(&runner, &repo, "--all"), Ok(false));
+
+        /// A git that says more than the commit it is asked for.
+        struct Prints(String);
+        impl HostRunner for Prints {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Ok(RunOutput { code: Some(0), stdout: self.0.clone(), ..Default::default() })
+            }
+        }
+        assert_eq!(head_commit(&Prints(format!("{commit}\n")), "/r"), Ok(commit.clone()));
+        for said in [&format!("https://me:s3cret@a.test/x\n{commit}\n"), "", &commit[..12]] {
+            let error = head_commit(&Prints(said.to_owned()), "/r").unwrap_err();
+            assert!(!error.contains("s3cret"), "{error}");
+        }
 
         /// A git that names an address in what it says of a failure.
         struct Says(&'static str, bool);

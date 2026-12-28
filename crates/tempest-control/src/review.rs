@@ -11,9 +11,15 @@
 //! ([`ChangeReviewMode`]): off, the tools are not listed and nothing is said
 //! about them; otherwise the instructions say when to run a review, which is
 //! the only difference between "when asked" and "before every pull request".
+//!
+//! On an SSH host the review runs there, in the `tempest` the agent's MCP
+//! server is: the repository and the reviewers (that machine's own Claude and
+//! Codex) are there. What it has of the Mac's is the setting and the keys the
+//! calling agent was given ([`HostKeys`]); reports stay on the host.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -22,6 +28,7 @@ use tempest_core::change_review::{self, Consequence, Harm, ReviewReport, ReviewR
 use tempest_core::config::{AppConfig, ChangeReviewMode, IssueTracker, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner, ReviewAgentKind};
 use tempest_core::review_stats::ReviewSource;
+use tempest_core::secrets::{SecretError, SecretStore};
 
 use crate::types::ControlError;
 
@@ -49,12 +56,35 @@ pub fn run(paths: &Paths, ask: &Ask) -> Result<ReviewReport, String> {
     let resolver = PathResolver::default();
     let service = tempest_core::secrets::env_var_service().map_err(|error| error.to_string())?;
     let keychain = tempest_core::secrets::MacKeychain::new(service);
-    let context = AgentContext {
-        config: &config,
-        resolver: &resolver,
-        secrets: Some(&keychain),
-        runner: &ProcessRunner,
-    };
+    run_with(paths, ask, &config, &resolver, &keychain)
+}
+
+/// Run a review on the SSH host this is, with the agents installed there.
+/// They are signed in as they are on that machine, except that the calling
+/// agent's own kind has the keys that agent was given.
+pub fn run_on_host(paths: &Paths, keys: &HostKeys, ask: &Ask) -> Result<ReviewReport, String> {
+    let mut config = AppConfig::load(paths);
+    keys.name_in(&mut config);
+    // The agent that asked was found on its own `PATH`, which can have
+    // directories a login shell does not (one started by hand in a shell, say).
+    let mut search = PathResolver::default().search_path().to_owned();
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        if !dir.is_empty() && !search.split(':').any(|known| known == dir) {
+            search.push(':');
+            search.push_str(dir);
+        }
+    }
+    run_with(paths, ask, &config, &PathResolver::with_search_path(search), keys)
+}
+
+fn run_with(
+    paths: &Paths,
+    ask: &Ask,
+    config: &AppConfig,
+    resolver: &PathResolver,
+    secrets: &dyn SecretStore,
+) -> Result<ReviewReport, String> {
+    let context = AgentContext { config, resolver, secrets: Some(secrets), runner: &ProcessRunner };
     let request = ReviewRequest {
         base: ask.base.as_deref(),
         request: ask.request.as_deref(),
@@ -66,6 +96,89 @@ pub fn run(paths: &Paths, ask: &Ask) -> Result<ReviewReport, String> {
         ..Default::default()
     };
     change_review::run_review(&context, paths, &ask.worktree, &request)
+}
+
+/// The Keychain variables the Mac gave the agent this was started by, on an
+/// SSH host where the user allowed that. There is no Keychain to ask there, and
+/// `tempest` takes them out of its own environment at once so that nothing else
+/// it starts has them. A review gives them to runs of that same agent, which
+/// had them already, and to no other: each agent has its own keys.
+#[derive(Clone, Default)]
+pub struct HostKeys {
+    agent: Option<ReviewAgentKind>,
+    values: BTreeMap<String, String>,
+}
+
+/// Never what they hold.
+impl std::fmt::Debug for HostKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&String> = self.values.keys().collect();
+        f.debug_struct("HostKeys").field("agent", &self.agent).field("names", &names).finish()
+    }
+}
+
+static KEPT_HOST_KEYS: OnceLock<HostKeys> = OnceLock::new();
+
+impl HostKeys {
+    /// Those in an environment Tempest started an agent with.
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Self {
+        let agent = match env("TEMPEST_AGENT_KIND").as_deref() {
+            Some("claude") => Some(ReviewAgentKind::Claude),
+            Some("codex") => Some(ReviewAgentKind::Codex),
+            Some("antigravity") => Some(ReviewAgentKind::Antigravity),
+            Some("vibe") => Some(ReviewAgentKind::Vibe),
+            _ => None,
+        };
+        let names = env(tempest_core::agents::GIVEN_ENV_NAMES).unwrap_or_default();
+        let values = names
+            .split(',')
+            .filter(|name| tempest_core::secrets::is_valid_env_var_name(name))
+            .filter_map(|name| Some((name.to_owned(), env(name)?)))
+            .collect();
+        HostKeys { agent, values }
+    }
+
+    /// Keep these for the reviews this process runs: they are about to be taken
+    /// out of its environment.
+    pub fn keep(self) {
+        let _ = KEPT_HOST_KEYS.set(self);
+    }
+
+    pub fn kept() -> Self {
+        KEPT_HOST_KEYS.get().cloned().unwrap_or_default()
+    }
+
+    /// Have `config` ask for these for the agent they were given to, and for
+    /// nothing for any other: what a configuration on the host lists must not
+    /// bring another agent this one's.
+    fn name_in(&self, config: &mut AppConfig) {
+        config.claude_env_var_names = None;
+        config.codex_env_var_names = None;
+        config.antigravity_env_var_names = None;
+        config.vibe_env_var_names = None;
+        let names = Some(self.values.keys().cloned().collect());
+        match self.agent {
+            Some(ReviewAgentKind::Claude) => config.claude_env_var_names = names,
+            Some(ReviewAgentKind::Codex) => config.codex_env_var_names = names,
+            Some(ReviewAgentKind::Antigravity) => config.antigravity_env_var_names = names,
+            Some(ReviewAgentKind::Vibe) => config.vibe_env_var_names = names,
+            None => {}
+        }
+    }
+}
+
+impl SecretStore for HostKeys {
+    fn set(&self, _name: &str, _value: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+        Ok(self.values.get(name).cloned())
+    }
+
+    fn delete(&self, _name: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
 }
 
 /// A review as JSON. What it withheld is counted, and included only with
@@ -114,9 +227,12 @@ fn one_line(text: &str) -> String {
 /// Show a follow-up, or carry out what the user chose for it: `session`,
 /// `ticket`, `here`, `discard`, or `undo` to take a choice back. A session
 /// or a ticket is made by whoever asks, so without a `reference` to it this
-/// says how to make one, and with one it is remembered.
+/// says how to make one, and with one it is remembered. On an SSH host
+/// (`on_host`) neither the worktree for a session can be made nor the
+/// repository's tracker be looked up, and it says that instead.
 pub fn follow_up(
     paths: &Paths,
+    on_host: bool,
     review: &str,
     finding: &str,
     action: Option<&str>,
@@ -151,6 +267,12 @@ pub fn follow_up(
     match (action, reference) {
         (Action::Session, None) => {
             value["prompt"] = json!(follow_ups::session_prompt(&found));
+            if on_host {
+                value["next"] = json!(
+                    "Not started yet, and it cannot be from here: worktrees are not made from an SSH host. Give the user this prompt, for a new worktree they make in Tempest. Once they say what that is called, call this again (or run `tempest review follow-up` again) with its name as the reference."
+                );
+                return Ok(value);
+            }
             value["next"] = json!(format!(
                 "Not started yet. Call create_worktree with `repo` set to {repo}, this prompt, a short name and title, and an agent. If you have no such tool, run `tempest worktree create` with the same; if that cannot be done either, give the user the prompt. Then call this again (or run `tempest review follow-up` again) with the new worktree's name as the reference."
             ));
@@ -160,6 +282,7 @@ pub fn follow_up(
             let team = follow_ups::ticket_team(paths, &repo);
             let readers = match &team {
                 Some((tracker, _)) => format!("who can see that {tracker} team"),
+                None if on_host => "who can see that team or repository".to_owned(),
                 None => "`gh repo view --json visibility`".to_owned(),
             };
             let tracker = match team {
@@ -174,6 +297,11 @@ pub fn follow_up(
                         "Create it in {tracker}, in team {team}, with your {tracker} tools. If you have none, say so to the user{missing}; do not file it on GitHub instead."
                     )
                 }
+                // The settings that say so are the Mac's. Filing it on GitHub
+                // unasked could publish what belongs in a private tracker.
+                None if on_host => format!(
+                    "Where this repository's tickets go is set in Tempest on the user's Mac and not known on this host. Unless the user has said, ask them: Linear, ptrack or GitHub. Create it there with your tools for it (for GitHub, `gh issue create`, run in {repo}). If you have none, give the user the title and the text."
+                ),
                 None => format!("Create it with `gh issue create`, run in {repo}."),
             };
             let caution = if found.security || found.consequence == Consequence::SecretLeak {
@@ -376,6 +504,8 @@ pub struct Reviews {
     paths: Paths,
     /// Where the agent is working: the worktree reviewed unless one is named.
     cwd: PathBuf,
+    /// The Mac's name for this machine, when it is one of its SSH hosts.
+    host: Option<String>,
     runner: Arc<Runner>,
     jobs: Vec<Job>,
 }
@@ -394,13 +524,26 @@ fn optional_text(args: &Map<String, Value>, key: &str) -> Result<Option<String>,
 
 impl Reviews {
     pub fn new(mode: ChangeReviewMode, paths: Paths, cwd: PathBuf, runner: Arc<Runner>) -> Self {
-        Reviews { mode, paths, cwd, runner, jobs: Vec::new() }
+        Reviews { mode, paths, cwd, host: None, runner, jobs: Vec::new() }
     }
 
     /// Reviews run by the installed agents.
     pub fn with_installed_agents(mode: ChangeReviewMode, paths: Paths, cwd: PathBuf) -> Self {
         let run_paths = paths.clone();
         Self::new(mode, paths, cwd, Arc::new(move |ask| run(&run_paths, ask)))
+    }
+
+    /// Reviews on the SSH host `machine`, run by the agents installed there.
+    pub fn on_host(
+        mode: ChangeReviewMode,
+        paths: Paths,
+        cwd: PathBuf,
+        machine: String,
+        keys: HostKeys,
+    ) -> Self {
+        let run_paths = paths.clone();
+        let runner = Arc::new(move |ask: &Ask| run_on_host(&run_paths, &keys, ask));
+        Reviews { host: Some(machine), ..Self::new(mode, paths, cwd, runner) }
     }
 
     pub fn offers(&self, tool: &str) -> bool {
@@ -417,6 +560,7 @@ impl Reviews {
                 };
                 follow_up(
                     &self.paths,
+                    self.host.is_some(),
                     &required("review_id")?,
                     &required("follow_up")?,
                     optional_text(args, "action")?.as_deref(),
@@ -428,7 +572,22 @@ impl Reviews {
     }
 
     fn start(&mut self, args: &Map<String, Value>) -> Result<Value, ControlError> {
-        let worktree = match optional_text(args, "worktree")? {
+        // Tempest's other tools name a folder on a host with the machine in it.
+        let worktree = optional_text(args, "worktree")?;
+        let on_machine = worktree.as_deref().and_then(|path| path.strip_prefix("ssh://"));
+        let worktree = match on_machine
+            .map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len())))
+        {
+            Some((machine, path)) if self.host.as_deref() == Some(machine) => Some(path.to_owned()),
+            // Not repeated back: an address can have a password in it.
+            Some(_) => {
+                return Err(ControlError::bad_request(
+                    "A review runs on the machine its worktree is on, and that is not this one",
+                ));
+            }
+            None => worktree,
+        };
+        let worktree = match worktree {
             Some(path) if !Path::new(&path).is_absolute() => {
                 return Err(invalid("worktree must be an absolute path"));
             }
@@ -714,7 +873,7 @@ mod tests {
         assert!(next.contains("run in /w."), "{next}");
         assert!(session["next"].as_str().unwrap().contains("`repo` set to /w"));
         // A blank reference is no ticket, from the command line too.
-        let blank = follow_up(&paths, "cr-9", "F3", Some("ticket"), Some(" ")).unwrap();
+        let blank = follow_up(&paths, false, "cr-9", "F3", Some("ticket"), Some(" ")).unwrap();
         assert_eq!((decided(), &blank["recorded"]), (0, &json!(false)));
 
         // A repository with a Linear team keeps its tickets there.
@@ -745,6 +904,88 @@ mod tests {
         assert_eq!(follow_ups::decisions(&paths, "/w")[0].reference.as_deref(), Some("TEM-9"));
         call(json!({ "action": "undo" })).unwrap();
         assert_eq!(decided(), 0);
+    }
+
+    #[test]
+    fn on_a_host_a_worktree_may_be_named_as_the_mac_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reviews, release, asks) = reviews(ChangeReviewMode::Always, dir.path());
+        let folder = dir.path().canonicalize().unwrap();
+        let on = |machine: &str| {
+            args(json!({ "worktree": format!("ssh://{machine}{}", folder.display()) }))
+        };
+        // Here, no path with a machine in it is one of ours.
+        assert!(reviews.call(START_TOOL, &on("box")).is_err());
+        reviews.host = Some("box".to_owned());
+        for elsewhere in ["other", "me:s3cret@box"] {
+            let error = reviews.call(START_TOOL, &on(elsewhere)).unwrap_err();
+            assert!(error.message.contains("that is not this one"), "{}", error.message);
+            assert!(!error.message.contains("s3cret"), "{}", error.message);
+        }
+        reviews.call(START_TOOL, &on("box")).unwrap();
+        assert_eq!(asks.recv().unwrap().worktree, folder);
+        release.send(Ok(())).unwrap();
+    }
+
+    #[test]
+    fn on_a_host_a_follow_up_goes_through_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("data"));
+        let mut saved = report("cr-9");
+        let found = &mut saved.findings[2];
+        (found.id, found.tier, found.withheld_as) = ("F3".to_owned(), Tier::FollowUp, None);
+        found.consequence = Consequence::SecretLeak;
+        change_review::save_report(&paths, &saved).unwrap();
+        let next = |action: &str| {
+            let answer = follow_up(&paths, true, "cr-9", "F3", Some(action), None).unwrap();
+            assert_eq!(answer["recorded"], false);
+            answer["next"].as_str().unwrap().to_owned()
+        };
+        // No worktree can be made from there, and the settings that say where
+        // tickets go are the Mac's: GitHub is not taken for granted.
+        let session = next("session");
+        assert!(session.contains("Give the user this prompt"), "{session}");
+        assert!(!session.contains("create_worktree"), "{session}");
+        let ticket = next("ticket");
+        assert!(ticket.contains("ask them: Linear, ptrack or GitHub"), "{ticket}");
+        assert!(ticket.contains("security problem"), "{ticket}");
+        let kept = follow_up(&paths, true, "cr-9", "F3", Some("ticket"), Some("TEM-9")).unwrap();
+        assert_eq!(kept["recorded"], true);
+    }
+
+    #[test]
+    fn on_a_host_an_agents_keys_go_to_its_own_kind_of_reviewer() {
+        let started = |kind: &'static str| {
+            HostKeys::from_env(&move |name| {
+                Some(match name {
+                    "TEMPEST_AGENT_KIND" => kind.to_owned(),
+                    tempest_core::agents::GIVEN_ENV_NAMES => "TOKEN,not a name,GONE".to_owned(),
+                    "TOKEN" => "s3cret".to_owned(),
+                    _ => return None,
+                })
+            })
+        };
+        let keys = started("claude");
+        assert_eq!(keys.get("TOKEN").unwrap().as_deref(), Some("s3cret"));
+        assert_eq!((keys.get("GONE").unwrap(), keys.get("PATH").unwrap()), (None, None));
+        assert!(!format!("{keys:?}").contains("s3cret"), "{keys:?}");
+        let named = |keys: &HostKeys| {
+            // The host's own configuration asks for the same name for both.
+            let listed = Some(vec!["TOKEN".to_owned()]);
+            let mut config = AppConfig {
+                claude_env_var_names: listed.clone(),
+                codex_env_var_names: listed,
+                ..Default::default()
+            };
+            keys.name_in(&mut config);
+            (config.claude_env_var_names, config.codex_env_var_names)
+        };
+        let token = Some(vec!["TOKEN".to_owned()]);
+        assert_eq!(named(&keys), (token.clone(), None));
+        assert_eq!(named(&started("codex")), (None, token));
+        // Pi reviews nothing, and its keys go to no other agent.
+        assert_eq!(named(&started("pi")), (None, None));
+        assert_eq!(named(&HostKeys::default()), (None, None));
     }
 
     #[test]

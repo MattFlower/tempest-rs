@@ -22,8 +22,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
 use parking_lot::Mutex;
 use tempest_core::agents::{
-    GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV, HostAgentArgs,
-    MCP_TOOLS_ENV,
+    CHANGE_REVIEW_ENV, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
+    HostAgentArgs, MCP_TOOLS_ENV,
 };
 use tempest_core::config::{McpToolConfig, PathResolver};
 use tempest_core::host_helpers::{
@@ -758,6 +758,9 @@ impl AppCore {
                 if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(&self.config)) {
                     env.insert(HOST_AGENT_ARGS_ENV.to_owned(), text);
                 }
+                // For the agents started from this shell with `tempest`.
+                let review = self.config.change_review.unwrap_or_default();
+                env.insert(CHANGE_REVIEW_ENV.to_owned(), review.key().to_owned());
                 ("shell", Vec::new(), env, BTreeMap::new())
             }
             PaneTabKind::Claude

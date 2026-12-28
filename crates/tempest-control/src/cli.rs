@@ -512,11 +512,6 @@ fn execute(
             }
         }
         Command::Review { base, worktree, request, request_file, agents, all, full } => {
-            if schedule_env.on_host {
-                return Err(ControlError::bad_request(
-                    "Change review is not available on SSH hosts yet.",
-                ));
-            }
             let request = read_prompt_source(&request, request_file.as_deref(), io)?;
             let ask = review::Ask {
                 worktree: std::path::PathBuf::from(worktree.as_deref().unwrap_or(schedule_env.cwd)),
@@ -527,8 +522,12 @@ fn execute(
                 source: tempest_core::review_stats::ReviewSource::Cli,
                 full,
             };
-            let report = review::run(schedule_env.paths, &ask)
-                .map_err(|message| ControlError::new(422, "review_failed", message))?;
+            let ran = if schedule_env.on_host {
+                review::run_on_host(schedule_env.paths, &review::HostKeys::kept(), &ask)
+            } else {
+                review::run(schedule_env.paths, &ask)
+            };
+            let report = ran.map_err(|message| ControlError::new(422, "review_failed", message))?;
             show_review(io, json, &report, all);
         }
         Command::ReviewShow { id, all } => {
@@ -539,6 +538,7 @@ fn execute(
         Command::ReviewFollowUp { id, finding, action, reference } => {
             let done = review::follow_up(
                 schedule_env.paths,
+                schedule_env.on_host,
                 &id,
                 &finding,
                 action.as_deref(),
@@ -1826,9 +1826,10 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.contains("no branch or commit named nope"), "{err}");
 
-        let (code, _, err) = review_in_scratch(json!([]), "host review");
-        assert_eq!(code, 1);
-        assert!(err.contains("SSH hosts"), "{err}");
+        // On an SSH host it is run there, in the same way.
+        let (code, out, err) = review_in_scratch(json!([]), "host review --agent claude");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("No findings. Nothing here needs fixing"), "{out}");
 
         let (code, _, err) = review_in_scratch(json!([]), "review show cr-none");
         assert_eq!(code, 1);

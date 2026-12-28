@@ -522,6 +522,14 @@ fn a_paste_is_bracketed_and_not_submitted() {
     assert_eq!(code(shell.paste(&pastes, " \n ").unwrap_err()), "bad_request");
 }
 
+/// Codex passes on only what it is told to, and is told by name.
+#[test]
+fn codex_on_a_host_passes_its_browser_token_to_tempest() {
+    let name = tempest_core::browser::protocol::BROWSER_TOKEN_ENV;
+    let toml = tempest_core::agents::codex_host_mcp_server_toml(Path::new("/t"), []);
+    assert!(toml.contains(&format!("\"{name}\"")), "{toml}");
+}
+
 #[test]
 fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_ops() {
     use tempest_control::service::HostContext;

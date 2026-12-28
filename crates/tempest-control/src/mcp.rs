@@ -1250,7 +1250,7 @@ pub struct Server<'a> {
     pub host_machine: Option<String>,
     /// Optional explicit browser client; defaults to `BrowserClient::from_env`.
     pub browser: Option<BrowserClient>,
-    /// Change Review, where there is one to offer: not on an SSH host.
+    /// Change Review, where there is one to offer.
     pub reviews: Option<Reviews>,
     pub connect: &'a mut dyn FnMut() -> Result<Control, ControlError>,
 }
@@ -1263,10 +1263,9 @@ impl Server<'_> {
         })
     }
 
-    /// Change Review, unless the user has it off or this is an SSH host.
+    /// Change Review, unless the user has it off.
     fn reviews(&mut self) -> Option<&mut Reviews> {
-        let local = self.host_machine.is_none();
-        self.reviews.as_mut().filter(|reviews| local && reviews.offers(review::START_TOOL))
+        self.reviews.as_mut().filter(|reviews| reviews.offers(review::START_TOOL))
     }
 
     /// Where computer use listens. It is not for an agent on an SSH host, which is not to reach into this Mac.
@@ -1303,18 +1302,18 @@ impl Server<'_> {
                 let agent_control =
                     self.config.as_ref().and_then(|config| config.agent_control) != Some(false);
                 let instructions = match &self.host_machine {
+                    // Served for Change Review alone: the other tools are
+                    // all off, so nothing is said about them.
+                    _ if !McpToolConfig::any_enabled(self.config.as_ref()) => {
+                        "You are running inside Tempest, a developer tool with a pane-based UI."
+                            .to_owned()
+                    }
                     Some(machine) => format!(
                         "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, pages shown with show_* open in a pane on the Mac, and browser_* tools drive browser panes on the Mac (loopback URLs like http://localhost:<port> automatically forward from this host's 127.0.0.1 for unprivileged ports 1024-65535; use browser_forward / browser_forwards / browser_unforward to manage forwards). list_repos, list_worktrees, create_worktree, set_worktree_title, and archive_worktree are not available on SSH hosts."
                     ),
                     // Only where the tool is: with agent control switched
                     // off there is nothing to call.
                     None if agent_control => format!("{INSTRUCTIONS}\n\n{TITLE_INSTRUCTIONS}"),
-                    // Served for Change Review alone: the other tools are
-                    // all off, so nothing is said about them.
-                    None if !McpToolConfig::any_enabled(self.config.as_ref()) => {
-                        "You are running inside Tempest, a developer tool with a pane-based UI."
-                            .to_owned()
-                    }
                     None => INSTRUCTIONS.to_owned(),
                 };
                 let told = self.reviews().and_then(|reviews| review::instructions(reviews.mode));
@@ -1660,15 +1659,18 @@ mod tests {
         let unknown = serve_reviews(ChangeReviewMode::Always, None, &[wait]);
         assert_eq!(unknown[0]["result"]["isError"], true);
 
-        // Not on an SSH host, whatever the setting.
+        // On an SSH host the same, as the setting passed there says.
         let host = serve_reviews(ChangeReviewMode::Always, Some("buildbox"), &lines);
-        assert!(!told(&host).contains("Change Review"));
-        assert!(offered(&host).is_empty());
-        assert_eq!(host[2]["error"]["message"], "Unknown tool: start_change_review");
+        assert!(told(&host).contains("Run it before you open a pull request"));
+        assert!(!told(&host).contains("launch_agent"), "{}", told(&host));
+        assert_eq!(offered(&host).len(), 3);
+        assert!(host[2]["result"]["isError"].is_null(), "{}", host[2]);
+        let host = serve_reviews(ChangeReviewMode::Off, Some("buildbox"), &lines);
+        assert!(offered(&host).is_empty() && !told(&host).contains("Change Review"));
     }
 
     #[test]
-    fn change_review_mcp_prompt_follows_setting_and_host_scope() {
+    fn change_review_mcp_prompt_follows_the_setting_here_and_on_hosts() {
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
         let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list" });
         let get_plain = json!({
@@ -1714,10 +1716,11 @@ mod tests {
             assert!(answers[5]["error"]["message"].as_str().unwrap().contains("arguments"));
         }
 
-        // SSH host: never advertised or callable.
+        // SSH host: the same.
         let host = serve_reviews(ChangeReviewMode::Always, Some("buildbox"), &lines);
+        assert_eq!(host[1]["result"]["prompts"][0]["name"], "change-review");
+        let host = serve_reviews(ChangeReviewMode::Off, Some("buildbox"), &lines);
         assert!(host[0]["result"]["capabilities"].get("prompts").is_none());
-        assert_eq!(host[1]["result"]["prompts"], json!([]));
         assert_eq!(host[2]["error"]["code"], -32602);
     }
 

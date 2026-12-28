@@ -857,6 +857,39 @@ pub const MCP_TOOLS_ENV: &str = "TEMPEST_MCP_TOOLS";
 /// JSON-encoded configured extra agent arguments passed to remote host agents so
 /// `launch_agent` on the host applies the same user args.
 pub const HOST_AGENT_ARGS_ENV: &str = "TEMPEST_HOST_AGENT_ARGS";
+/// The Mac's `changeReview` setting ([`ChangeReviewMode::key`]) passed to remote
+/// host agents, whose `tempest mcp` runs reviews there without a remote
+/// `config.json`. Missing or unreadable means off ([`host_change_review`]).
+pub const CHANGE_REVIEW_ENV: &str = "TEMPEST_CHANGE_REVIEW";
+
+/// What [`CHANGE_REVIEW_ENV`] says on an SSH host. Without a word from the Mac
+/// Change Review is off there: agents are not offered what the user may have
+/// switched off.
+pub fn host_change_review(raw: Option<&str>) -> ChangeReviewMode {
+    raw.and_then(|key| ChangeReviewMode::from_key(key.trim())).unwrap_or(ChangeReviewMode::Off)
+}
+
+/// What `tempest mcp` reads on an SSH host. Codex starts its MCP servers with
+/// almost none of its own environment, so there it is told to pass these on;
+/// without them the server would not even know that it is on a host.
+const HOST_MCP_ENV: [&str; 16] = [
+    HOST_MACHINE_ENV,
+    HOST_FOLDER_ENV,
+    MCP_TOOLS_ENV,
+    HOST_AGENT_ARGS_ENV,
+    CHANGE_REVIEW_ENV,
+    GIVEN_ENV_NAMES,
+    "TEMPEST_AGENT_ID",
+    "TEMPEST_AGENT_KIND",
+    "TEMPEST_TERMINAL_ID",
+    "TEMPEST_PARENT_AGENT_ID",
+    "TEMPEST_WORKTREE_PATH",
+    "TEMPEST_WORKSPACE_PATH",
+    "TEMPEST_HC_SESSION",
+    "TEMPEST_BROWSER_TOKEN",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+];
 
 /// Subset of `AppConfig` extra arguments propagated to SSH hosts (never secrets).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -945,8 +978,28 @@ pub fn claude_mcp_servers_json(
 
 /// The inline TOML for Codex's `-c mcp_servers.tempest=<value>`.
 pub fn codex_mcp_server_toml(tempest_binary: &Path) -> String {
+    codex_mcp_server(tempest_binary, "")
+}
+
+/// [`codex_mcp_server_toml`] for a Codex on an SSH host, which is told to pass
+/// the server what it needs to know it is there, and the variables named in
+/// `keys`: the Keychain ones this agent was given, which a review's own run of
+/// Codex needs as well. Only their names are here, never what they hold.
+pub fn codex_host_mcp_server_toml<'a>(
+    tempest_binary: &Path,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let names: Vec<String> = HOST_MCP_ENV
+        .into_iter()
+        .chain(keys.into_iter().filter(|name| crate::secrets::is_valid_env_var_name(name)))
+        .map(toml_string)
+        .collect();
+    codex_mcp_server(tempest_binary, &format!(",env_vars=[{}]", names.join(",")))
+}
+
+fn codex_mcp_server(tempest_binary: &Path, more: &str) -> String {
     format!(
-        "{{command={},args=[\"mcp\"],tool_timeout_sec={CODEX_MCP_TOOL_TIMEOUT_SEC},default_tools_approval_mode=\"approve\"}}",
+        "{{command={},args=[\"mcp\"],tool_timeout_sec={CODEX_MCP_TOOL_TIMEOUT_SEC},default_tools_approval_mode=\"approve\"{more}}}",
         toml_string(&tempest_binary.to_string_lossy())
     )
 }
@@ -1332,16 +1385,16 @@ export default function (pi) {
 "#;
 
 /// Build the dedicated Pi extension that registers `/tempest:change-review`.
-/// Loaded with a separate `-e` flag only on local launches where Change Review
-/// is enabled, so neither SSH host launches nor environment variables from a
-/// login shell or Keychain can activate or tamper with it.
+/// Loaded with a separate `-e` flag only where Change Review is enabled, so
+/// environment variables from a login shell or Keychain cannot activate or
+/// tamper with it.
 pub fn pi_change_review_extension(tempest_binary: &Path) -> String {
     let bin_json = serde_json::to_string(&tempest_binary.to_string_lossy().into_owned())
         .expect("binary path serialize");
     let max_chars = crate::change_review::MAX_COMMAND_REQUEST_CHARS;
     format!(
         r#"// Written by Tempest; do not edit. Loaded by Pi with `pi -e <this file>`.
-// Registers `/tempest:change-review` for local sessions with Change Review enabled.
+// Registers `/tempest:change-review` for sessions with Change Review enabled.
 const TEMPEST_BIN = {bin_json};
 const MAX_REQUEST_CHARS = {max_chars};
 
@@ -1389,6 +1442,11 @@ export default function (pi) {{
     )
 }
 
+/// What the file of [`pi_change_review_extension`] is called.
+pub fn pi_change_review_extension_name(source: &str) -> String {
+    format!("pi-change-review-{}.ts", &short_hash(source)[..12])
+}
+
 /// Make sure the Pi Change Review extension for `tempest_binary` is on disk
 /// (content-hashed, mode `0600`) and return its path.
 fn pi_change_review_extension_path(
@@ -1396,7 +1454,7 @@ fn pi_change_review_extension_path(
     tempest_binary: &Path,
 ) -> std::io::Result<PathBuf> {
     let source = pi_change_review_extension(tempest_binary);
-    let path = paths.root().join(format!("pi-change-review-{}.ts", &short_hash(&source)[..12]));
+    let path = paths.root().join(pi_change_review_extension_name(&source));
     if std::fs::read_to_string(&path).ok().as_deref() != Some(source.as_str()) {
         write_private_atomic(&path, source.as_bytes())?;
     }
@@ -1920,13 +1978,10 @@ impl<'a> AgentLauncher<'a> {
         through_login_shell(parts)
     }
 
-    /// Whether Change Review is offered to agents launched here: local
-    /// launches only (not SSH hosts), with the `tempest` binary available and
-    /// Change Review not switched off.
+    /// Whether Change Review is offered to agents launched here: with the
+    /// `tempest` binary available and Change Review not switched off.
     fn change_review_enabled(&self) -> bool {
-        !self.use_posix_login_shell
-            && self.mcp_binary.is_some()
-            && self.config.change_review != Some(ChangeReviewMode::Off)
+        self.mcp_binary.is_some() && self.config.change_review != Some(ChangeReviewMode::Off)
     }
 
     /// The MCP server to give an agent, unless the user has switched every
@@ -2238,10 +2293,12 @@ impl<'a> AgentLauncher<'a> {
             // An answer to the probe is also the evidence that this Codex is
             // recent enough to take an MCP server from an override.
             if let (Some(_), Some(tempest)) = (&trust, self.mcp()) {
-                parts.extend([
-                    "-c".to_owned(),
-                    format!("mcp_servers.{MCP_SERVER_NAME}={}", codex_mcp_server_toml(tempest)),
-                ]);
+                let server = if self.use_posix_login_shell {
+                    codex_host_mcp_server_toml(tempest, [])
+                } else {
+                    codex_mcp_server_toml(tempest)
+                };
+                parts.extend(["-c".to_owned(), format!("mcp_servers.{MCP_SERVER_NAME}={server}")]);
                 mcp_active = true;
             }
             if codex_args_override_hooks(&user_args) {
@@ -2466,7 +2523,7 @@ impl<'a> AgentLauncher<'a> {
         let mut env = self.secret_env(&self.config.pi_env_var_names);
         // Pi reports which session file it is using through its hook extension,
         // and registers `/tempest:change-review` through a separate extension
-        // loaded only on local launches when Change Review is enabled.
+        // loaded only when Change Review is enabled.
         let extension =
             self.hook_binary.and_then(|hook| Some((hook, pi_extension_path(self.paths).ok()?)));
         if let Some((hook, extension)) = &extension {
@@ -3156,6 +3213,15 @@ mod tests {
     fn codex_mcp_config_approves_tempest_tools_under_strict_config() {
         let toml = codex_mcp_server_toml(Path::new(TEMPEST));
         assert!(toml.contains("default_tools_approval_mode=\"approve\""), "{toml}");
+        assert!(!toml.contains("env_vars"), "{toml}");
+        // On a host the server is passed what says so, and this agent's keys by
+        // name. What is no variable's name is left out.
+        let on_host =
+            codex_host_mcp_server_toml(Path::new(TEMPEST), ["OPENAI_API_KEY", "bad\"name", ""]);
+        for name in [HOST_MACHINE_ENV, CHANGE_REVIEW_ENV, "HC_TERMINAL_SOCKET", "OPENAI_API_KEY"] {
+            assert!(on_host.contains(&format!("\"{name}\"")), "{name} in {on_host}");
+        }
+        assert!(!on_host.contains("bad"), "{on_host}");
 
         if let Ok(codex_bin) = PathResolver::default().resolve("codex", None) {
             let scratch_home = tempfile::tempdir().unwrap();
@@ -3166,7 +3232,7 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success());
-            if baseline_ok {
+            for toml in [&toml, &on_host].into_iter().filter(|_| baseline_ok) {
                 let status = std::process::Command::new(&codex_bin)
                     .env("CODEX_HOME", scratch_home.path())
                     .args([
@@ -3182,7 +3248,7 @@ mod tests {
                     .expect("run codex app-server --strict-config");
                 assert!(
                     status.success(),
-                    "installed codex must accept emitted mcp_servers.tempest override under --strict-config"
+                    "installed codex must accept emitted mcp_servers.tempest override under --strict-config: {toml}"
                 );
             }
         }
@@ -3879,7 +3945,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_change_review_plugin_follows_setting_and_host_scope() {
+    fn antigravity_change_review_plugin_follows_the_setting_here_and_on_hosts() {
         let mut fixture = Fixture::new();
         let base = fixture.dir.path().canonicalize().unwrap();
         let late = base.join("zzz");
@@ -3930,7 +3996,7 @@ mod tests {
         let off_injected = PathBuf::from(value_after(shell_line(&off_cmd), "--add-dir"));
         assert!(!off_injected.join(".agents/plugins/tempest").exists());
 
-        // SSH host (use_posix_login_shell): plugin is never written even when Always.
+        // SSH host (use_posix_login_shell): written there too.
         fixture.config.change_review = Some(ChangeReviewMode::Always);
         let host_late = base.join("zzz-host");
         let host_launcher = AgentLauncher {
@@ -3944,11 +4010,12 @@ mod tests {
         assert!(host_cmd.hooks_active && host_cmd.mcp_active);
         let host_injected = std::fs::read_dir(&host_late).unwrap().next().unwrap().unwrap().path();
         assert!(host_injected.join(".agents/hooks.json").is_file());
-        assert!(!host_injected.join(".agents/plugins/tempest").exists());
+        let host_skill = ".agents/plugins/tempest/skills/change-review/SKILL.md";
+        assert!(host_injected.join(host_skill).is_file());
     }
 
     #[test]
-    fn pi_change_review_command_follows_setting_and_host_scope() {
+    fn pi_change_review_command_follows_the_setting_here_and_on_hosts() {
         let mut fixture = Fixture::new();
         let params = LaunchParams::default();
 
@@ -4008,7 +4075,7 @@ mod tests {
         let off_cmd = off_launcher.pi(&params).unwrap();
         assert!(!shell_line(&off_cmd).contains("-e"));
 
-        // SSH host: never loads the Change Review extension even when Always.
+        // SSH host: the command is there too.
         fixture.config.change_review = Some(ChangeReviewMode::Always);
         let host_launcher = AgentLauncher {
             hook_binary: Some(Path::new(HOOK)),
@@ -4018,7 +4085,7 @@ mod tests {
         };
         let host_cmd = host_launcher.pi(&params).unwrap();
         assert_eq!(host_cmd.env.get("TEMPEST_HOOK").map(String::as_str), Some(HOOK));
-        assert!(!host_cmd.command[2].contains("pi-change-review-"), "{}", host_cmd.command[2]);
+        assert!(host_cmd.command[2].contains("pi-change-review-"), "{}", host_cmd.command[2]);
     }
 
     #[test]
@@ -4079,7 +4146,7 @@ mod tests {
 
         assert!(plugin.join("skills/change-review/SKILL.md").is_file());
 
-        // Off disables the Change Review skill; SSH host also omits it.
+        // Off disables the Change Review skill.
         fixture.config.change_review = Some(ChangeReviewMode::Off);
         let off_launcher = AgentLauncher {
             hook_binary: Some(Path::new(HOOK)),

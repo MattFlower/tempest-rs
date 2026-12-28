@@ -12,7 +12,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -85,34 +84,58 @@ impl RunOutput {
 /// To be given what was said as it was: once [`without_sign_ins`] has been
 /// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
-    // To the first space or quote: git puts an address it names in quotes.
-    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*)://([^\s'"<>`]*)"#).expect("a valid pattern")
-    });
     let said: String = said.split_inclusive('\n').map(without_secrets_at_sign).collect();
     let said = without_sign_ins(&said);
-    let shown = ADDRESS.replace_all(&said, |found: &regex::Captures<'_>| {
-        let scheme = &found[1];
-        let rest = &found[2];
-        let is_path = !is_over_ssh(scheme) && !scheme.eq_ignore_ascii_case("file");
-        if !is_path {
-            return found[0].to_owned();
+    let mut shown = String::with_capacity(said.len());
+    let mut left = said.as_str();
+    while let Some(at) = left.find("://") {
+        let (before, after) = left.split_at(at + "://".len());
+        shown.push_str(before);
+        left = after;
+        if has_only_a_path(scheme_at_end(&before[..at])) {
+            continue;
         }
-        let (rest, asked) = match rest.find(['?', '#']) {
-            Some(at) if rest[at..].starts_with('#') => (&rest[..at], "#…"),
-            Some(at) => (&rest[..at], "?…"),
-            None => (rest, ""),
+        let (address, rest) = after.split_at(address_end(after));
+        left = rest;
+        let (address, asked) = match address.find(['?', '#']) {
+            Some(at) if address[at..].starts_with('#') => (&address[..at], "#…"),
+            Some(at) => (&address[..at], "?…"),
+            None => (address, ""),
         };
-        let mut parts = rest.split('/');
-        let authority = parts.next().unwrap_or_default();
-        let parts = parts.map(|part| match looks_like_token(part) {
-            true => "…",
-            false => part,
-        });
-        let path: String = parts.map(|part| format!("/{part}")).collect();
-        format!("{scheme}://{authority}{path}{asked}")
-    });
-    shown.into_owned()
+        let mut parts = address.split('/');
+        shown.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            shown.push('/');
+            shown.push_str(if looks_like_token(part) { "…" } else { part });
+        }
+        shown.push_str(asked);
+    }
+    shown + left
+}
+
+/// The scheme of an address, given the text up to its `://`.
+fn scheme_at_end(before: &str) -> &str {
+    let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+    before.rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default()
+}
+
+/// Whether all after the sign-in of an address with this scheme is a path,
+/// a `?` in it too.
+fn has_only_a_path(scheme: &str) -> bool {
+    is_over_ssh(scheme) || scheme.eq_ignore_ascii_case("file")
+}
+
+/// Where an address ends that `text` starts in the middle of: at the first
+/// space, or mark that none has in it. Git puts an address it names between
+/// apostrophes, but one can have an apostrophe of its own, as in `/o'brien/`.
+/// So the last one ends it, and only if no letter or digit follows it.
+fn address_end(text: &str) -> usize {
+    let is_end = |c: char| c.is_whitespace() || "\"<>`".contains(c);
+    let end = text.find(is_end).unwrap_or(text.len());
+    match text[..end].rfind('\'') {
+        Some(quote) if !text[quote..end].contains(char::is_alphanumeric) => quote,
+        _ => end,
+    }
 }
 
 /// A line with `…` for what follows its last `@`, where that is in an address
@@ -120,7 +143,6 @@ pub fn without_secrets(said: &str) -> String {
 /// path that looks like a token. [`without_sign_ins`] leaves out all before that
 /// `@`, and what follows would then pass for the name of a machine.
 fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
-    let is_end = |c: char| c.is_whitespace() || "'\"<>`".contains(c);
     let Some((before, after)) = line.rsplit_once('@') else {
         return Cow::Borrowed(line);
     };
@@ -128,22 +150,18 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
     let Some((scheme, address)) = word.split_once("://") else {
         return Cow::Borrowed(line);
     };
-    let is_in_scheme = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
-    let scheme = scheme.rsplit(|c| !is_in_scheme(c)).next().unwrap_or_default();
-    if is_over_ssh(scheme) || scheme.eq_ignore_ascii_case("file") {
+    if has_only_a_path(scheme_at_end(scheme)) {
         return Cow::Borrowed(line);
     }
-    let end = if address.contains(['?', '#']) {
-        after.find(is_end)
-    } else {
-        let end = after.find(|c| is_end(c) || "/?#".contains(c));
-        let rest = &after[..end.unwrap_or(after.len())];
+    let mut end = address_end(after);
+    if !address.contains(['?', '#']) {
+        end = after[..end].find(['/', '?', '#']).unwrap_or(end);
         match address.rsplit_once('/') {
-            Some((_, part)) if looks_like_token(&format!("{part}@{rest}")) => end,
+            Some((_, part)) if looks_like_token(&format!("{part}@{}", &after[..end])) => {}
             _ => return Cow::Borrowed(line),
         }
-    };
-    Cow::Owned(format!("{before}@…{}", &after[end.unwrap_or(after.len())..]))
+    }
+    Cow::Owned(format!("{before}@…{}", &after[end..]))
 }
 
 /// Runs a program on a machine, with no shell between: arguments arrive
@@ -2301,6 +2319,24 @@ mod tests {
             ("no https://forge.test/@team/app", "no https://…@team/app"),
             ("see https://forge.test/app?a=1 or me@b.test", "see https://…@b.test"),
             ("ssh://git@forge.test/what?/me@v1/app", "ssh://…@v1/app"),
+            // An apostrophe in an address does not end it.
+            (
+                "no https://forge.test/o'brien/app?access_token=s3cret here",
+                "no https://forge.test/o'brien/app?… here",
+            ),
+            (
+                "fatal: 'https://forge.test/o'brien/a1b2c3d4e5f6a7b8c9d0/app.git/': 403",
+                "fatal: 'https://forge.test/o'brien/…/app.git/': 403",
+            ),
+            ("no 'https://forge.test/app?token=it's3cret'.", "no 'https://forge.test/app?…'."),
+            (
+                "fatal: 'https://forge.test/app?as=me@o'brien.example' not found",
+                "fatal: 'https://…@…' not found",
+            ),
+            (
+                "'file:///srv/app','https://forge.test/app?token=s3cret'",
+                "'file:///srv/app','https://forge.test/app?…'",
+            ),
             // A name, and a path over ssh or on the machine, are left as they are.
             (
                 "fatal: repository 'https://forge.test/team/tempest-rs.git/' not found",

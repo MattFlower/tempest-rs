@@ -22,7 +22,7 @@ use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_core::host_worktrees::{
     self, Cloned, HostRunner, RemoteId, RunOutput, StartHostWorktree, StartedHostWorktree,
 };
-use tempest_core::hosts::{self, HostListing, HostRepo};
+use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
 use tempest_core::worktree::{SourceRepo, without_sign_ins};
@@ -680,7 +680,8 @@ impl AppView {
             core.host_folders.add_repo(kept);
         });
         if started.list_error.is_none() {
-            self.apply_listed_worktrees(machine, &started.repo, &started.listed, window, cx);
+            let listed = &started.listed;
+            self.apply_listed_worktrees(machine, &started.repo, listed, &[], window, cx);
         } else {
             // Only the new one is listed: the others are not gone.
             self.core.update(cx, |core, _| {
@@ -715,22 +716,90 @@ impl AppView {
     }
 
     /// Make the folders kept for a repository on a host those its git
-    /// lists, letting go of what was open in any that are gone.
+    /// lists, letting go of what was open in any that are gone. One that is
+    /// not listed is only let go of if it is in `said_gone`
+    /// ([`hosts::HostFolders::sync_worktrees`]); for the others git is asked
+    /// again.
     pub(super) fn apply_listed_worktrees(
         &mut self,
         machine: &str,
         repo: &str,
         listed: &HostListing,
+        said_gone: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (gone, changed) =
-            self.core.update(cx, |core, _| core.host_folders.sync_worktrees(machine, repo, listed));
+        let SyncedWorktrees { gone, in_doubt, changed } = self.core.update(cx, |core, _| {
+            core.host_folders.sync_worktrees(machine, repo, listed, said_gone)
+        });
         self.core.update(cx, |core, cx| core.forget_host_issues(&gone, cx));
         for path in gone {
             self.forget_host_folder(&path, window, cx);
         }
+        self.ask_for_worktrees_again(machine, repo, in_doubt, window, cx);
         changed
+    }
+
+    /// Ask a host's git once more which worktrees a repository has, and let go
+    /// of those `in_doubt` that it still does not list. It is not asked about
+    /// one that it is being asked about already.
+    fn ask_for_worktrees_again(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        mut in_doubt: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.core.read(cx).host.clone() else {
+            return;
+        };
+        self.core.update(cx, |core, _| {
+            in_doubt.retain(|path| core.host_worktrees_in_doubt.insert(path.clone()));
+        });
+        if in_doubt.is_empty() {
+            return;
+        }
+        let runner = HcRunner { host, machine: machine.to_owned() };
+        let (machine, repo) = (machine.to_owned(), repo.to_owned());
+        let core = self.core.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let main = repo.clone();
+            let listed = cx
+                .background_executor()
+                .spawn(async move { host_worktrees::list_worktrees(&runner, &main) })
+                .await;
+            // Also when it did not answer.
+            core.update(cx, |core, _| {
+                for path in &in_doubt {
+                    core.host_worktrees_in_doubt.remove(path);
+                }
+            });
+            // Out of reach is not gone: the next sync finds them missing again.
+            let Ok(listed) = listed else {
+                return;
+            };
+            let used = this.update_in(cx, |this, window, cx| {
+                if this.apply_listed_worktrees(&machine, &repo, &listed, &in_doubt, window, cx) {
+                    this.synced_worktrees_changed(cx);
+                }
+            });
+            // This window was closed meanwhile: another one is to ask.
+            if used.is_err() {
+                core.update(cx, |core, cx| {
+                    core.pending_host_syncs.entry(machine).or_insert(false);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Save and show what a host's git was found to list.
+    fn synced_worktrees_changed(&mut self, cx: &mut Context<Self>) {
+        self.host_folders_changed(cx);
+        self.core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
+        cx.notify();
     }
 
     /// Ask a host's git which worktrees its repositories have, and with
@@ -826,16 +895,15 @@ impl AppView {
                     this.core.update(cx, |core, _| {
                         core.host_folders.add_repo(kept);
                     });
-                    this.apply_listed_worktrees(&machine, &main, &listed, window, cx);
+                    this.apply_listed_worktrees(&machine, &main, &listed, &[], window, cx);
                     changed = true;
                 }
                 for (repo, listed) in listed {
-                    changed |= this.apply_listed_worktrees(&machine, &repo, &listed, window, cx);
+                    changed |=
+                        this.apply_listed_worktrees(&machine, &repo, &listed, &[], window, cx);
                 }
                 if changed {
-                    this.host_folders_changed(cx);
-                    this.core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
-                    cx.notify();
+                    this.synced_worktrees_changed(cx);
                 }
             });
         })
@@ -1010,6 +1078,7 @@ impl AppView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut said = Vec::new();
+                let deleted = removed.is_ok().then(|| path.clone());
                 match removed {
                     Ok(branch_error) => {
                         said.extend(branch_error.map(|error| {
@@ -1035,7 +1104,8 @@ impl AppView {
                 }
                 // Whatever is still there is shown again.
                 if let Ok(listed) = listed {
-                    this.apply_listed_worktrees(&machine, &repo, &listed, window, cx);
+                    let deleted = deleted.as_slice();
+                    this.apply_listed_worktrees(&machine, &repo, &listed, deleted, window, cx);
                 }
                 this.host_folders_changed(cx);
                 cx.notify();
@@ -1308,7 +1378,7 @@ mod tests {
         app.core.update(cx, |core, _| {
             core.host_folders.add_repo(serde_json::from_value(repo).unwrap());
         });
-        app.apply_listed_worktrees("box", "/r", listed, window, cx);
+        app.apply_listed_worktrees("box", "/r", listed, &[], window, cx);
     }
 
     /// `/w/task`, as asked for in the New Worktree dialog, and as made.
@@ -1426,9 +1496,9 @@ mod tests {
     }
 
     /// What the host lists once a worktree is made there is all it has: one
-    /// that was deleted there meanwhile is closed at once.
+    /// that was deleted there meanwhile is closed, once git says so again.
     #[gpui_kit::test]
-    fn a_worktree_gone_from_its_host_is_closed_when_another_is_made(
+    fn a_worktree_gone_from_its_host_is_closed_after_another_is_made(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
@@ -1440,6 +1510,10 @@ mod tests {
             }
             let all = listing(start, 2, &["/r", "/w/other", "/w/task"]);
             task_is_made(app, all, None, window, cx);
+            let old = "ssh://box/w/old".to_owned();
+            assert!(app.core.read(cx).trees.contains_key(&old), "it may have been made again");
+            let again = listing(start, 4, &["/r", "/w/other", "/w/task"]);
+            app.apply_listed_worktrees("box", "/r", &again, &[old], window, cx);
             assert_eq!(app.selected.as_deref(), Some("ssh://box/w/task"));
             let core = app.core.read(cx);
             for (path, there) in [("old", false), ("other", true), ("task", true)] {
@@ -1469,16 +1543,178 @@ mod tests {
             assert_eq!(app.selected.as_deref(), Some(task));
             assert!(is_open(app, cx));
 
-            app.apply_listed_worktrees("box", "/r", &without_it, window, cx);
+            let gone = [task.to_owned()];
+            app.apply_listed_worktrees("box", "/r", &without_it, &gone, window, cx);
             assert_eq!(app.selected.as_deref(), Some(task));
             assert!(is_open(app, cx), "it is still in the sidebar, with its panes");
 
             // Once it is gone, the next answer closes it.
-            app.apply_listed_worktrees("box", "/r", &listing(start, 6, &["/r"]), window, cx);
+            app.apply_listed_worktrees("box", "/r", &listing(start, 6, &["/r"]), &gone, window, cx);
             assert_ne!(app.selected.as_deref(), Some(task));
             let core = app.core.read(cx);
             assert!(core.host_folders.find(task).is_none() && !core.trees.contains_key(task));
         });
+    }
+
+    /// A worktree is deleted on its host and made again at the same path, and
+    /// an answer from between the two is used before Tempest knows of the new
+    /// one: while its prepare script runs, or when it was made there by hand.
+    /// What was open in the first stays open.
+    #[gpui_kit::test]
+    fn an_outdated_answer_leaves_the_tabs_of_a_worktree_being_made_again(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("ag") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let (scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let there = far_home.join("app");
+        let main = there.display().to_string();
+        git(&scratch.repo, &["clone", "-q", ".", &main]);
+        // What git is asked for there is written down.
+        let asked = far_home.join("asked");
+        let config = format!("[trace2]\n\teventTarget = {}\n", asked.display());
+        std::fs::write(far_home.join(".gitconfig"), config).unwrap();
+        let times_asked = || {
+            let asked = std::fs::read_to_string(&asked).unwrap();
+            // A line that git is still writing is none yet.
+            let events = asked.lines().filter_map(|line| serde_json::from_str(line).ok());
+            events
+                .filter(|event: &serde_json::Value| {
+                    event["event"] == "cmd_name" && event["name"] == "worktree"
+                })
+                .count()
+        };
+        let machines = host.client.machines().unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+            })
+        });
+        let folder = host_worktrees::worktree_dest(&far_home.display().to_string(), &main, "task");
+        let task = format!("ssh://box{folder}");
+        let request = HostWorktreeRequest {
+            machine: "box".into(),
+            repo: Some(main.clone()),
+            local_repo: None,
+            name: "task".into(),
+            branch: None,
+            use_existing_branch: false,
+            because: None,
+            reservation: None,
+        };
+        let runner = || HcRunner {
+            host: SessionHost::from_client(host.client.clone()),
+            machine: "box".into(),
+        };
+
+        // Made as New Worktree does, but on a thread of its own: the test's is
+        // the app's, which goes on while the prepare script waits for `ready`.
+        let ready = far_home.join("ready");
+        let make_it = || {
+            let start = StartHostWorktree {
+                repo: Some(main.clone()),
+                name: "task".into(),
+                prepare_script: Some(format!(
+                    "n=0; while [ ! -e '{}' ]; do n=$((n + 1)); [ $n -lt 400 ] || exit 1; \
+                     sleep 0.05; done",
+                    ready.display()
+                )),
+                ..Default::default()
+            };
+            let runner = runner();
+            std::thread::spawn(move || host_worktrees::start_worktree(&runner, &start).unwrap())
+        };
+        let is_made = |started: StartedHostWorktree, cx: &mut gpui_kit::VisualTestContext| {
+            assert_eq!(started.prepare_error, None);
+            view.update_in(cx, |app, window, cx| {
+                app.host_worktree_started(&request, started, window, cx);
+                assert_eq!(app.selected.as_deref(), Some(task.as_str()));
+            });
+        };
+        let is_deleted_there = || {
+            git(&there, &["worktree", "remove", "--force", &folder]);
+            git(&there, &["branch", "-q", "-D", "task"]);
+            host_worktrees::list_worktrees(&runner(), &main).unwrap()
+        };
+        // The terminals open in it.
+        let terminals = |cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+            view.read_with(cx, |app, cx| {
+                let tree = app.core.read(cx).trees.get(&task);
+                let panes = tree.map(|tree| tree.all_panes()).unwrap_or_default();
+                let tabs = panes.iter().flat_map(|pane| pane.tabs.iter());
+                tabs.filter_map(|tab| tab.terminal_id.clone()).collect()
+            })
+        };
+        let use_answer = |answer: &HostListing, cx: &mut gpui_kit::VisualTestContext| {
+            let used = std::time::Instant::now();
+            view.update_in(cx, |app, window, cx| {
+                app.apply_listed_worktrees("box", &main, answer, &[], window, cx);
+            });
+            used
+        };
+        let is_listed_after = |used: std::time::Instant, cx: &mut gpui_kit::VisualTestContext| {
+            eventually(cx, "git lists it when asked again", |cx| {
+                view.read_with(cx, |app, cx| {
+                    app.core.read(cx).host_folders.seen.get(&task).is_some_and(|seen| *seen > used)
+                })
+            });
+        };
+
+        std::fs::write(&ready, "").unwrap();
+        is_made(make_it().join().unwrap(), cx);
+        let mut opened = Vec::new();
+        eventually(cx, "it has a terminal", |cx| {
+            opened = terminals(cx);
+            !opened.is_empty()
+        });
+
+        // 1. New Worktree is still preparing it.
+        let outdated = is_deleted_there();
+        std::fs::remove_file(&ready).unwrap();
+        let making = make_it();
+        eventually(cx, "it is there again", |_| there.join(&folder).join("notes.txt").exists());
+        let used = use_answer(&outdated, cx);
+        is_listed_after(used, cx);
+        assert!(!making.is_finished(), "it is still being prepared");
+        assert_eq!(terminals(cx), opened);
+        std::fs::write(&ready, "").unwrap();
+        is_made(making.join().unwrap(), cx);
+        assert_eq!(terminals(cx), opened);
+
+        // 2. It was made there by hand, and no answer has listed it yet. Two
+        //    that lack it are used at once: git is asked again only once.
+        let outdated = is_deleted_there();
+        git(&there, &["worktree", "add", "-q", "-b", "task", &folder]);
+        let before = times_asked();
+        use_answer(&outdated, cx);
+        let used = use_answer(&outdated, cx);
+        is_listed_after(used, cx);
+        assert_eq!(terminals(cx), opened);
+        assert_eq!(times_asked() - before, 1);
+
+        // Gone for good: git is asked again, and it is closed. That is up to
+        // another window if the one that asked is closed before the answer.
+        view.update_in(cx, |app, window, cx| app.run_command("window.new", window, cx));
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "a second window opened", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        let gone = is_deleted_there();
+        view.update_in(cx, |app, window, cx| {
+            app.apply_listed_worktrees("box", &main, &gone, &[], window, cx);
+            window.remove_window();
+        });
+        eventually(cx, "it leaves the sidebar", |cx| {
+            core.read_with(cx, |core, _| core.host_folders.find(&task).is_none())
+        });
+        assert_eq!(terminals(cx), Vec::<String>::new());
     }
 
     /// A new worktree of a local repository is made on a host: by choice

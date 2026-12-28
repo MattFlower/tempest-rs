@@ -189,8 +189,12 @@ unsaved changes, and because archiving takes what it shows with it.
     in time counts for the next call too, though the answer in between left it out:
     were each to age on its own, a user slow to answer could be asked about one after
     the other for ever.
-  - It is remembered only once the answer is on the terminal, in time for the agent
-    to have read it. The app forgets it when it quits, and then tells once more.
+  - **Only an answer that was read counts.** The tool takes `tempest.archive-answer`
+    off the terminal once it has read it, and leaves it there when it gave up or lost
+    herdr-core first. An answer still there at the next request was therefore never
+    read, and the app tells everything again. Do not clear one that was not read.
+  - The app remembers what its last answer named, so nothing after a refusal, which
+    names nothing. It forgets that when it quits, and then tells once more.
 - **A label outlives an app that never saw it.** A request therefore lapses after 15
   seconds, less than its asker waits: once the agent has been told that nothing was
   archived, nothing will be. It is also ignored when the label no longer holds it by

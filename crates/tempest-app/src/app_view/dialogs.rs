@@ -28,7 +28,9 @@ use tempest_core::scripts::{
 use tempest_core::types::{
     AgentKind, SUBMODULE_COMMITS, ScriptOutputBehavior, UNCOMMITTED_CHANGES, VcsType,
 };
-use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, SUBMODULE_COMMITS_ERROR, VcsError};
+use tempest_core::vcs::{
+    BranchAt, BranchOption, DIRTY_WORKTREE_ERROR, SUBMODULE_COMMITS_ERROR, VcsError,
+};
 use tempest_core::worktree::{
     ArchiveScript, NotArchived, SourceRepo, UnsavedWork, Worktree, holds,
 };
@@ -85,9 +87,9 @@ pub(super) enum ArchiveBranchState {
     /// Waiting for the VCS to report whether this worktree has a deletable
     /// branch or bookmark.
     Pending,
-    /// VCS answered: `Some(name)` if deletable, `None` if there is none or it
-    /// is protected.
-    Ready(Option<String>),
+    /// VCS answered: `Some` if deletable, `None` if there is none or it is
+    /// protected. It is only deleted if it is still where it was found here.
+    Ready(Option<BranchAt>),
 }
 
 /// One parameter row in the in-place custom script editor.
@@ -2092,7 +2094,7 @@ impl AppView {
     fn archive_worktree_now_checked(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
+        expected_branch: Option<BranchAt>,
         dialog_id: Option<u64>,
         from_keep: bool,
         work: UnsavedWork,
@@ -2733,8 +2735,8 @@ impl AppView {
                     ),
                     ArchiveBranchState::Ready(Some(branch)) => {
                         let text = match vcs {
-                            VcsType::Git => format!("Also delete the branch {branch}"),
-                            VcsType::Jj => format!("Also forget the bookmark {branch}"),
+                            VcsType::Git => format!("Also delete the branch {}", branch.name),
+                            VcsType::Jj => format!("Also forget the bookmark {}", branch.name),
                         };
                         Some(
                             Checkbox::new("archive-delete-branch")
@@ -6519,7 +6521,7 @@ impl AppCore {
     pub(super) fn archive_worktree_now(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
+        expected_branch: Option<BranchAt>,
         work: UnsavedWork,
         cx: &mut Context<Self>,
     ) {
@@ -6530,7 +6532,7 @@ impl AppCore {
     pub(super) fn try_archive_worktree(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
+        expected_branch: Option<BranchAt>,
         work: UnsavedWork,
         script: ArchiveScript,
         cx: &mut Context<Self>,
@@ -6565,7 +6567,7 @@ impl AppCore {
     pub(super) fn archive_worktree_now_checked(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
+        expected_branch: Option<BranchAt>,
         dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
         from_keep: bool,
         work: UnsavedWork,
@@ -6952,8 +6954,8 @@ impl AppCore {
                             }
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
-                                expected_branch.as_deref(),
-                                may_lose_changes || may_lose_commits,
+expected_branch.as_ref(),
+may_lose_changes || may_lose_commits,
                                 &expected_identity,
                             )?;
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
@@ -7029,7 +7031,7 @@ impl AppCore {
     fn remove_worktree_now(
         &mut self,
         worktree: Worktree,
-        expected_branch: Option<String>,
+        expected_branch: Option<BranchAt>,
         work: UnsavedWork,
         script: ArchiveScript,
         dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
@@ -7056,7 +7058,7 @@ impl AppCore {
                             let mut manager = manager.lock();
                             let archived = manager.archive_worktree_deleting_branch(
                                 &worktree.id,
-                                expected_branch.as_deref(),
+                                expected_branch.as_ref(),
                                 &work,
                                 script,
                             )?;
@@ -9448,7 +9450,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "delete-me"
+                    }) if b.name == "delete-me"
                 )
             })
         });
@@ -9482,7 +9484,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "keep-me"
+                    }) if b.name == "keep-me"
                 )
             })
         });
@@ -9553,7 +9555,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "switched-a"
+                    }) if b.name == "switched-a"
                 )
             })
         });
@@ -9592,7 +9594,7 @@ mod tests {
                             ..
                         },
                         ..
-                    }) if b == "shared"
+                    }) if b.name == "shared"
                 )
             })
         });

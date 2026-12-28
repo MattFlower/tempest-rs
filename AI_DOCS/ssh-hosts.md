@@ -125,8 +125,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   with the old branch. So `list_worktrees` asks whose working copy is at each
   path (`leave_out_others`) and leaves out those of other repositories and
   clones, for everything that uses a listing. A locked one whose folder is just
-  gone stays listed, as its disk may only not be connected. If the host does not
-  answer that, the listing fails.
+  gone stays listed, as its disk may only not be connected. So does
+  one the host does not tell about in time, as on a network disk that hangs.
 - **A listing does not take over a worktree that is kept for another
   repository**: `sync_worktrees` returns it as `contested`, and the host is asked
   whose it is, as for one in doubt. Only then does it change hands and lose its
@@ -349,11 +349,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   wherever Tempest picks the host: in `candidate_hosts` (tickets,
   `create_worktree`, fan-out), before anything that has to ask the host, and
   in `AppView::takers` (the dialog). With no host left the work stays here as
-  it does when none has room. A host asked for by name is used whatever the
-  setting says; the dialog's hint and `create_worktree`'s `placement` then
-  mention it. The names are herdr-core's, and are kept when such a host is out
-  of reach or removed: Repository Settings lists those too
-  (`automatic_host_rows`), so that they can be cleared.
+  it does when none has room. A host whose load could not be read (it did not
+  answer in time, or `LOAD_SCRIPT` failed there) is not chosen either, but it
+  may have room: `Placement::Here` names such hosts (`BusyHere::unread`), and
+  the dialog and `create_worktree` say so rather than that none has room. A host
+  asked for by name is used whatever the setting says; the dialog's hint and
+  `create_worktree`'s `placement` then mention it. The names are herdr-core's,
+  and are kept when such a host is out of reach or removed: Repository Settings
+  lists those too (`automatic_host_rows`), so that they can be cleared.
   The New Worktree dialog (Blank mode, a connected host, and a
   repository that can have worktrees on hosts) carries a `PlaceState`:
   Automatic, This Mac, or a host.

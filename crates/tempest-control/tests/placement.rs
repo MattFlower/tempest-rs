@@ -272,6 +272,32 @@ fn a_busy_mac_sends_new_worktrees_to_a_host_until_it_too_is_full() {
     assert_eq!(here_anyway.machine, None);
 }
 
+/// A host that has room but whose load cannot be read is not said to have
+/// none.
+#[test]
+fn a_busy_mac_says_which_hosts_load_it_could_not_read() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let uptime = scratch.far_home.join("bin/uptime");
+    std::fs::write(&uptime, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&uptime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let worktree = |name: &str| CreateWorktreeParams { name: name.into(), ..Default::default() };
+
+    scratch.busy_here();
+    let unread = scratch.control().create_worktree(worktree("one")).unwrap();
+    assert_eq!(unread.machine, None);
+    let why = unread.placement.unwrap();
+    assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
+    assert!(why.contains("known to have room (the load of box could not be read), so"), "{why}");
+
+    // Once it can be read, the host is chosen.
+    std::fs::remove_file(&uptime).unwrap();
+    let there = scratch.control().create_worktree(worktree("two")).unwrap();
+    assert_eq!(there.machine.as_deref(), Some("box"));
+}
+
 fn jj(dir: &Path, args: &[&str]) {
     let done = std::process::Command::new("jj").args(args).current_dir(dir).output().unwrap();
     assert!(done.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&done.stderr));

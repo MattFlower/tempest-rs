@@ -3069,7 +3069,7 @@ impl AppCore {
                     return this.put_off_archive(&url, number, &worktree.name, why, cx);
                 }
                 // The pull request's branch, and no other.
-                let branch = deletable.filter(|branch| delete_branch && *branch == head_branch);
+                let branch = deletable.filter(|branch| delete_branch && branch.name == head_branch);
                 let put_off = this.pr_work.archive_put_off.get(&url);
                 let script = put_off.map(|put_off| put_off.script).unwrap_or_default();
                 let name = worktree.name.clone();

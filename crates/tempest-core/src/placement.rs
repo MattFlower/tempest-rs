@@ -246,12 +246,36 @@ pub struct Candidate {
     pub limits: Limits,
 }
 
+/// Why a new worktree stays on this Mac though the Mac is busy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusyHere {
+    /// Why this Mac counts as busy.
+    pub because: String,
+    /// The hosts that take work but whose load could not be read. They may
+    /// well have room; the other hosts have none.
+    pub unread: Vec<String>,
+}
+
+impl BusyHere {
+    /// What is wrong with the hosts, to follow "no host that …".
+    pub fn no_room(&self) -> String {
+        let Some((last, others)) = self.unread.split_last() else {
+            return "has room".to_owned();
+        };
+        let unread = match others {
+            [] => last.clone(),
+            others => format!("{} and {last}", others.join(", ")),
+        };
+        format!("is known to have room (the load of {unread} could not be read)")
+    }
+}
+
 /// Where a new worktree should be made.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Placement {
-    /// On this Mac. `busy` says why it would rather not have been, when
-    /// it is busy and no host could take the work.
-    Here { busy: Option<String> },
+    /// On this Mac. `busy` is there when it would rather not have been: it
+    /// is busy, and no host is known to have room.
+    Here { busy: Option<BusyHere> },
     /// On a host. `because` says why this Mac was passed over; none when
     /// the host was asked for by name.
     Host { machine: String, because: Option<String> },
@@ -277,7 +301,11 @@ pub fn choose(
     };
     match roomiest(candidates) {
         Some(machine) => Placement::Host { machine: machine.to_owned(), because: Some(because) },
-        None => Placement::Here { busy: Some(because) },
+        None => {
+            let unread = candidates.iter().filter(|candidate| candidate.load.is_none());
+            let unread = unread.map(|candidate| candidate.machine.clone()).collect();
+            Placement::Here { busy: Some(BusyHere { because, unread }) }
+        }
     }
 }
 
@@ -655,15 +683,35 @@ mod tests {
                 because: Some("load 20.0 on 8 cores".into())
             }
         );
-        // Busy, and every host is busy or cannot be asked: here, saying so.
+        // Busy, and every host is busy or cannot be asked: here, saying so,
+        // and which could not be asked.
+        let stays = |because: &str, unread: &[&str]| Placement::Here {
+            busy: Some(BusyHere {
+                because: because.into(),
+                unread: unread.iter().map(|machine| (*machine).to_owned()).collect(),
+            }),
+        };
         assert_eq!(
             choose(Some(load(1.0, 8, 5)), &here, &hosts[2..]),
-            Placement::Here { busy: Some("5 agents working".into()) }
+            stays("5 agents working", &["silent"])
         );
         assert_eq!(
-            choose(Some(load(20.0, 8, 0)), &here, &[]),
-            Placement::Here { busy: Some("load 20.0 on 8 cores".into()) }
+            choose(Some(load(20.0, 8, 0)), &here, &hosts[2..3]),
+            stays("load 20.0 on 8 cores", &[])
         );
+        assert_eq!(choose(Some(load(20.0, 8, 0)), &here, &[]), stays("load 20.0 on 8 cores", &[]));
+    }
+
+    #[test]
+    fn a_host_whose_load_could_not_be_read_is_not_said_to_be_full() {
+        let no_room = |unread: &[&str]| {
+            let unread = unread.iter().map(|machine| (*machine).to_owned()).collect();
+            BusyHere { because: "5 agents working".into(), unread }.no_room()
+        };
+        assert_eq!(no_room(&[]), "has room");
+        assert_eq!(no_room(&["box"]), "is known to have room (the load of box could not be read)");
+        assert!(no_room(&["box", "vps"]).contains("the load of box and vps could"));
+        assert!(no_room(&["a", "b", "c"]).contains("the load of a, b and c could"));
     }
 
     #[test]

@@ -583,12 +583,17 @@ impl GitProvider {
         // It can have worktrees of its own, which keep their commits in it.
         let mut dirs = vec![git_dir.to_owned()];
         if let Ok(worktrees) = std::fs::read_dir(git_dir.join("worktrees")) {
-            dirs.extend(worktrees.flatten().map(|worktree| worktree.path()));
+            // Not what else is put there, such as Finder's `.DS_Store`.
+            let is_worktree =
+                |dir: &PathBuf| ["HEAD", "gitdir"].iter().any(|it| dir.join(it).is_file());
+            dirs.extend(worktrees.flatten().map(|it| it.path()).filter(is_worktree));
         }
-        let read = |path: PathBuf| {
-            String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
-        };
-        let logs: Vec<String> = dirs.iter().map(|dir| read(dir.join("logs/HEAD"))).collect();
+        let logs = dirs.iter().map(|dir| match std::fs::read(dir.join("logs/HEAD")) {
+            Ok(log) => String::from_utf8_lossy(&log).into_owned(),
+            Err(_) if dir.join("reftable").is_dir() => self.reftable_log(dir, dir != git_dir),
+            Err(_) => String::new(),
+        });
+        let logs: Vec<String> = logs.collect();
         let log = HeadLog::parse(&logs);
         // The commits they are on, which can be on no branch. The files do not
         // say it in every format a repository can have.
@@ -629,6 +634,33 @@ impl GitProvider {
         left.extend(&log.left_loose);
         left.extend(["--not", "--remotes"]);
         Ok(!log.left_loose.is_empty() && made_here(run(&left)?))
+    }
+}
+
+impl GitProvider {
+    /// The log of `HEAD` where it is in no file, written as it would be in one.
+    /// Empty if git cannot read it.
+    fn reftable_log(&self, git_dir: &Path, is_linked: bool) -> String {
+        let args = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
+        let show = ["reflog", "show", "--no-show-signature", "--format=%H%x09%gs", "HEAD", "--"];
+        let entries = self.run(&[&args[..], &show].concat(), &self.repo_path).unwrap_or_default();
+        let mut log = String::new();
+        let mut from = None;
+        // The newest is first, and none says where `HEAD` was before.
+        for (to, message) in
+            entries.lines().rev().map(|line| line.split_once('\t').unwrap_or((line, "")))
+        {
+            let from = from.replace(to).unwrap_or_else(|| {
+                let is_first = message.starts_with("clone: ")
+                    || message.starts_with("commit (initial)")
+                    || (is_linked && message.is_empty());
+                if is_first { "0" } else { "dropped" }
+            });
+            // Without a message there is no tab, as when a worktree is made.
+            let tab = if message.is_empty() { "" } else { "\t" };
+            log.push_str(&format!("{from} {to} {tab}{message}\n"));
+        }
+        log
     }
 }
 
@@ -1395,8 +1427,9 @@ mod tests {
                 true,
             ),
             (
-                "a worktree of the submodule without any",
-                "cd tagged; git worktree add -q --detach ../../unchanged",
+                "a worktree of the submodule without any, and a stray file beside it",
+                "cd tagged; git worktree add -q --detach ../../unchanged
+                 touch $(git rev-parse --absolute-git-dir)/worktrees/.DS_Store",
                 false,
             ),
             (
@@ -1472,12 +1505,29 @@ mod tests {
         }
         sh(
             &root.join("app"),
-            "git clone -q --ref-format=reftable ../lib reftable; git -C reftable checkout -q --detach
+            "cd ../lib; git checkout -q --detach v1; new another; git tag v2; git checkout -q main
+             cd ../app; git clone -q --ref-format=reftable ../lib reftable
+             git -C reftable checkout -q v2; git -C reftable worktree add -q --detach ../../beside
              git add reftable 2> /dev/null; new reftable",
         );
-        assert_eq!(provider.has_commits_only_in_submodules(&root.join("app")), Ok(false));
-        sh(&path, "new own");
-        assert_eq!(provider.has_commits_only_in_submodules(&root.join("app")), Ok(true));
+        // Tags that are on no branch came with it.
+        let has_own = || provider.has_commits_only_in_submodules(&root.join("app"));
+        assert_eq!(has_own(), Ok(false));
+        for (script, expected) in [
+            ("new own", true),
+            ("git checkout -q v2", true),
+            ("git push -q origin HEAD@{1}:refs/heads/kept", false),
+            ("cd ../../beside; new beside", true),
+        ] {
+            sh(&path, script);
+            assert_eq!(has_own(), Ok(expected), "{script}");
+        }
+        sh(&path, "cd ../../beside; git push -q origin HEAD:refs/heads/beside");
+        assert_eq!(has_own(), Ok(false));
+        // Its first entries are dropped, so where the tagged ones came from is not known.
+        sh(&path, "cd ../../lib; git checkout -q --detach v1; new unpushed; git tag v3");
+        sh(&path, "git fetch -q --tags; git reflog expire --expire=all --all");
+        assert_eq!(has_own(), Ok(true));
     }
 
     #[test]

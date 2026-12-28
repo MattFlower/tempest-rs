@@ -1109,6 +1109,10 @@ impl HostFolders {
             if let Some(serde_json::Value::String(origin)) = repo.remove("origin") {
                 has_addresses = true;
                 repo.insert("remoteId".to_owned(), serde_json::json!(RemoteId::of_clone(&origin)));
+            } else if repo.get("remoteId").is_some_and(|id| id == "") {
+                // Builds between 0.55.1 and the next release saved this for any
+                // path on the machine, so it does not say which one it was.
+                repo.remove("remoteId");
             }
         }
         let mut folders: HostFolders = serde_json::from_value(saved).ok()?;
@@ -3753,6 +3757,15 @@ mod tests {
         );
         // One without an id is not that of an address that has none either.
         assert_eq!(found("/srv/git/s3cret.git"), None);
+
+        // Two paths on the machine are two repositories. An empty id was once
+        // saved for all of them, and says nothing.
+        let on_record = |path: &str| loaded.repo_at("box", path).unwrap().origin.clone();
+        assert_eq!(on_record("/srv/local"), Some(RemoteId::of_clone("/srv/git/s3cret.git")));
+        assert_ne!(on_record("/srv/local"), Some(RemoteId::of_clone("/srv/git/other.git")));
+        let empty = r#"{"repos":[{"machine":"box","path":"/r","name":"r","remoteId":""}]}"#;
+        std::fs::write(&file, empty).unwrap();
+        assert_eq!(HostFolders::load(&paths).repo_at("box", "/r").unwrap().origin, None);
 
         // With none in it, or when it cannot be understood, it is not written.
         for text in [cleaned.replace("  ", " "), r#"{"repos":[{"origin":"a@b:c"}]}"#.to_owned()] {

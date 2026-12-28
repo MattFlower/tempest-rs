@@ -1105,7 +1105,12 @@ pub(crate) mod test_support {
     pub fn jj_records_roots(repo: &Path) -> bool {
         let jj = resolver().resolve("jj", None).unwrap();
         let list = ["workspace", "list", "--ignore-working-copy", "-T", "root"];
-        Command::new(jj).args(list).current_dir(repo).output().unwrap().status.success()
+        let listed = Command::new(jj).args(list).current_dir(repo).output().unwrap();
+        let said = VcsError::new(String::from_utf8_lossy(&listed.stderr).into_owned());
+        let too_old = jj_changes::is_unsupported_template_flag(&said)
+            || said.0.contains("Failed to parse template");
+        assert!(listed.status.success() || too_old, "{}: {said:?}", listed.status);
+        !too_old
     }
 
     /// Run a setup command, panicking with its output if it fails.

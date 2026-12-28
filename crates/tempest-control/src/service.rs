@@ -3074,13 +3074,14 @@ impl Control {
                 terminal_labels.insert(name.to_owned(), value);
             }
         }
-        if let Some(prompt) = &prompt_to_save {
+        let mut saved_prompt = None;
+        if let Some(prompt) = prompt_to_save {
             // Asked before too, so that it is not written into another project.
             may_start(&worktree_path)?;
-            prompt.save().map_err(failed)?;
+            saved_prompt = Some(prompt.save().map_err(failed)?);
         }
         if let Err(refused) = may_start(&worktree_path) {
-            if let Some(prompt) = &prompt_to_save {
+            if let Some(prompt) = saved_prompt {
                 prompt.remove();
             }
             return Err(refused);

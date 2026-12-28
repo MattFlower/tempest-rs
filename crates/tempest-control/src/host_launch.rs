@@ -416,10 +416,21 @@ pub struct PromptToSave<'a> {
     prompt: String,
 }
 
-impl PromptToSave<'_> {
+/// A [`PromptToSave`] whose file is there.
+pub struct SavedPrompt<'a>(PromptToSave<'a>);
+
+impl SavedPrompt<'_> {
+    /// Take the file away again, for an agent that is not started after all. It
+    /// stays if the machine cannot be reached.
+    pub fn remove(self) {
+        self.0.remove();
+    }
+}
+
+impl<'a> PromptToSave<'a> {
     /// Write the file, before the agent is started. If that fails, nothing of
     /// it is left there.
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(self) -> Result<SavedPrompt<'a>, String> {
         let machine = self.machine;
         if let Some(approved) = self.approved_target {
             let machines = self.client.machines().map_err(|error| hc_error(machine, error))?;
@@ -429,7 +440,8 @@ impl PromptToSave<'_> {
                 ));
             }
         }
-        self.write().inspect_err(|_| self.remove())
+        self.write().inspect_err(|_| self.remove())?;
+        Ok(SavedPrompt(self))
     }
 
     fn write(&self) -> Result<(), String> {
@@ -445,9 +457,7 @@ impl PromptToSave<'_> {
             .map_err(|error| format!("The prompt could not be saved: {error}"))
     }
 
-    /// Take the file away again, for an agent that is not started after all. It
-    /// stays if the machine cannot be reached.
-    pub fn remove(&self) {
+    fn remove(&self) {
         let _ = self.run(windows_agent::REMOVE_PROMPT_FOLDER_SCRIPT);
     }
 

@@ -969,6 +969,15 @@ fn a_clone_of_a_repository_with_other_capitals_is_passed_over() {
     }
     // With the other repository's alone, the host is not chosen, and is refused.
     keep(&["small"]);
-    assert_eq!(make("here", None).unwrap().machine, None);
+    let here = make("here", None).unwrap();
+    assert_eq!(here.machine, None);
+    assert!(!here.placement.unwrap().contains("could not be told"));
     assert_eq!(make("there", Some("box")).unwrap_err().code, "host_repo_missing");
+    // One whose clone cannot be told about is not said to be full.
+    std::fs::create_dir(repos.join("broken")).unwrap();
+    keep(&["broken"]);
+    let unsure = make("unsure", None).unwrap();
+    assert_eq!(unsure.machine, None);
+    let why = unsure.placement.unwrap();
+    assert!(why.contains("could not be told of box, which may have room"), "{why}");
 }

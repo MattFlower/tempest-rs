@@ -1676,7 +1676,7 @@ impl Control {
             start_from = Some(start.branch);
         }
         let allowed = self.manager().repo_settings(&repo.path).automatic_hosts.unwrap_or_default();
-        let (placed, host_repo) = self.place_worktree(&repo, &want, &allowed)?;
+        let (placed, host_repo, unsure) = self.place_worktree(&repo, &want, &allowed)?;
         let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
         if let Placement::Host { machine, because } = placed.placement {
             let host_repo = host_repo.ok_or_else(|| {
@@ -1719,6 +1719,13 @@ impl Control {
             }
             _ => None,
         };
+        let busy_note = busy_note.map(|note| match unsure.is_empty() {
+            true => note,
+            false => format!(
+                "{note} Whether a clone is kept could not be told of {}, which may have room.",
+                unsure.join(", ")
+            ),
+        });
 
         let mut linked_issue = None;
         let mut pr_url = None;
@@ -1903,13 +1910,14 @@ impl Control {
     /// Decide which machine a new worktree of `repo` is made on, and
     /// reserve its room there. With a host, also the clone kept there that
     /// it is to be a worktree of. Only the hosts `allowed` are chosen; one
-    /// asked for by name need not be.
+    /// asked for by name need not be. Last come the hosts that were not chosen as
+    /// they could not say whether they keep one.
     fn place_worktree(
         &mut self,
         repo: &SourceRepo,
         want: &Want,
         allowed: &AutomaticHosts,
-    ) -> Result<(Placed, Option<hosts::HostRepo>), ControlError> {
+    ) -> Result<(Placed, Option<hosts::HostRepo>, Vec<String>), ControlError> {
         let host_folders = hosts::HostFolders::load(&self.paths);
         let config = self.manager().config().placement.clone().unwrap_or_default();
         let origin = match want {
@@ -1951,6 +1959,7 @@ impl Control {
         // The clone each host was chosen for. One that cannot be told about is no
         // reason to choose its host.
         let found = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let unsure = std::cell::RefCell::new(Vec::new());
         let placed = crate::placement::place_new_worktree(
             &self.hc,
             &self.paths,
@@ -1959,14 +1968,17 @@ impl Control {
             allowed,
             want,
             &|machine| {
-                let clone = ask(machine).ok().flatten();
+                let clone = ask(machine).unwrap_or_else(|_| {
+                    unsure.borrow_mut().push(one_line(machine));
+                    None
+                });
                 found.borrow_mut().insert(machine.to_owned(), clone);
                 clone.is_some()
             },
         );
         let chosen = |machine: &str| found.borrow().get(machine).copied().flatten();
         let host_repo = named.or_else(|| placed.placement.machine().and_then(chosen)).cloned();
-        Ok((placed, host_repo))
+        Ok((placed, host_repo, unsure.take()))
     }
 
     /// Refuse a host asked for by name that herdr-core does not know or

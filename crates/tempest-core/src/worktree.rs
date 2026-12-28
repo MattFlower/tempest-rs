@@ -637,6 +637,20 @@ impl NotArchived {
             NotArchived::Failed(error)
         }
     }
+
+    /// That the archive script may be behind what keeps a worktree, to be said
+    /// after it: one that leaves files there on purpose does so every time.
+    pub fn script_hint(&self) -> &'static str {
+        match self {
+            NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true } => {
+                " Its archive script may have written them."
+            }
+            NotArchived::WouldLoseWork { script_ran: true, .. } => {
+                " Its archive script may be the reason."
+            }
+            _ => "",
+        }
+    }
 }
 
 impl From<VcsError> for NotArchived {

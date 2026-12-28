@@ -36,7 +36,6 @@ use tempest_history::insights::service::{
 
 use super::AppView;
 use super::core::{AppCore, NoticeActionKind};
-use super::dialogs::script_hint;
 use super::host_repos::HcRunner;
 use super::pr::gh_cwd_here;
 use crate::session_panel::{PRS_SHOWN, WatchOption};
@@ -3091,12 +3090,12 @@ impl AppCore {
     ) {
         self.pr_work.archiving.remove(url);
         match ended {
-            Some(Err(NotArchived::WouldLoseWork { why, script_ran }))
+            Some(Err(kept @ NotArchived::WouldLoseWork { why, .. }))
                 if script == ArchiveScript::Run && self.pr_watch.get(url).auto_archive =>
             {
                 let put_off = PutOff { why: why.to_owned(), script: ArchiveScript::Skip };
                 self.pr_work.archive_put_off.insert(url.to_owned(), put_off);
-                let hint = script_hint(why, script_ran);
+                let hint = kept.script_hint();
                 let notice =
                     format!("#{number} is done; {name} will be archived later: {why}.{hint}");
                 self.show_notice(notice, cx);

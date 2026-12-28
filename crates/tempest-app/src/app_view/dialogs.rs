@@ -25,7 +25,7 @@ use tempest_core::repo_sources::{self, CloneRequest, GithubRepo};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::{AgentKind, ScriptOutputBehavior, UNCOMMITTED_CHANGES, VcsType};
+use tempest_core::types::{AgentKind, ScriptOutputBehavior, VcsType};
 use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{
     ArchiveScript, NotArchived, SourceRepo, UnsavedWork, Worktree, holds,
@@ -193,22 +193,12 @@ impl NewWorktreeFrom {
 /// dialog is there to ask.
 fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
     match reason {
-        NotArchived::WouldLoseWork { why, script_ran } => format!(
+        NotArchived::WouldLoseWork { why, .. } => format!(
             "{} was not archived after all: {why}.{} Look through it, then archive it from the sidebar.",
             worktree.label(),
-            script_hint(why, *script_ran),
+            reason.script_hint(),
         ),
         NotArchived::Failed(error) => error.0.clone(),
-    }
-}
-
-/// That the archive script may be behind what keeps a worktree: one that
-/// leaves files there on purpose does so every time.
-pub(super) fn script_hint(why: &str, script_ran: bool) -> &'static str {
-    match script_ran {
-        true if why == UNCOMMITTED_CHANGES => " Its archive script may have written them.",
-        true => " Its archive script may be the reason.",
-        false => "",
     }
 }
 
@@ -7323,7 +7313,7 @@ impl AppCore {
                         cx.notify();
                         return false;
                     };
-                    if let NotArchived::WouldLoseWork { why, script_ran } = &reason
+                    if let NotArchived::WouldLoseWork { script_ran, .. } = &reason
                         && let Dialog::Archive {
                             dirty_warning, dirty_confirmed, script, deleting, ..
                         } = &mut state.dialog
@@ -7337,7 +7327,7 @@ impl AppCore {
                         };
                         *dirty_warning = Some(format!(
                             "Uncommitted changes appeared in this worktree before it was {removed}.{} Confirm below to discard them.",
-                            script_hint(why, *script_ran),
+                            reason.script_hint(),
                         ));
                         *dirty_confirmed = false;
                         state.busy = false;

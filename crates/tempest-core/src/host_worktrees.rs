@@ -10,6 +10,8 @@
 //! machine. The app's runner speaks to herdr-core; the tests' runs the
 //! program on this machine, against real repositories in a scratch home.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -152,6 +154,15 @@ fn is_over_ssh(scheme: &str) -> bool {
     ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh))
 }
 
+/// The runs of 8 or more letters and digits in `text` that have both.
+fn mixed_runs(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|run| {
+        run.len() >= 8
+            && run.contains(|c: char| c.is_ascii_digit())
+            && run.contains(|c: char| c.is_ascii_alphabetic())
+    })
+}
+
 /// The parts of an address's path that look like a token: 16 characters or
 /// more, with letters and digits mixed. This is a guess, as nothing tells a
 /// token from a name. The last part is the repository's name whatever it looks
@@ -162,16 +173,7 @@ fn token_parts(url: &str) -> Vec<&str> {
     };
     let mut parts: Vec<&str> = rest.trim_end_matches('/').split('/').skip(1).collect();
     parts.pop();
-    parts.retain(|part| {
-        let decoded = percent_decode(part);
-        let mut runs = decoded.split(|c: char| !c.is_ascii_alphanumeric());
-        part.len() >= 16
-            && runs.any(|run| {
-                run.len() >= 8
-                    && run.contains(|c: char| c.is_ascii_digit())
-                    && run.contains(|c: char| c.is_ascii_alphabetic())
-            })
-    });
+    parts.retain(|part| part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some());
     parts
 }
 
@@ -182,27 +184,44 @@ pub fn may_hold_token(url: &str) -> bool {
 }
 
 /// `said` with `…` for what looks like a token in the path of `url`, whichever
-/// of its characters are written as `%XX` there. The longest is looked for
-/// first: one can be the start of another.
+/// of its characters are written as `%XX` there: for the part between slashes
+/// that it is, and for all of a line that names a piece of it in another way,
+/// such as the value of `token=…` alone. Where that ends cannot be told.
 fn without_tokens_of(url: &str, said: &str) -> String {
-    let mut tokens: Vec<(&str, String)> =
-        token_parts(url).into_iter().map(|token| (token, percent_decode(token))).collect();
-    if tokens.is_empty() {
+    let parts: BTreeSet<&str> = token_parts(url).into_iter().collect();
+    if parts.is_empty() {
         return said.to_owned();
     }
-    tokens.sort_by_key(|(_, read)| std::cmp::Reverse(read.len()));
     let either_way = |c: char| {
         let plain = c.to_string();
         let escaped: String = plain.bytes().map(|byte| format!("%{byte:02x}")).collect();
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
-    let ways = tokens.iter().map(|(token, read)| {
-        format!("{}|{}", read.chars().map(either_way).collect::<String>(), regex::escape(token))
-    });
-    match Regex::new(&ways.collect::<Vec<_>>().join("|")) {
-        Ok(any) => any.replace_all(said, "…").into_owned(),
-        Err(_) => "…".to_owned(),
+    let way = |text: &str| text.chars().map(either_way).collect::<String>();
+    let read: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let runs: BTreeSet<&str> = read.iter().flat_map(|part| mixed_runs(part)).collect();
+    let as_written = parts.iter().map(|part| regex::escape(part));
+    let whole: Vec<String> = read.iter().map(|part| way(part)).chain(as_written).collect();
+    let pieces: Vec<String> = runs.into_iter().map(way).collect();
+    let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
+    let (Ok(whole), Ok(piece)) = (whole, Regex::new(&pieces.join("|"))) else {
+        return "…".to_owned();
+    };
+    let shown = |line: &str| match piece.is_match(line) {
+        true if line.ends_with('\n') => "…\n".to_owned(),
+        true => "…".to_owned(),
+        false => line.to_owned(),
+    };
+    // One can have a line break in it, escaped, and so go on in the next line.
+    if read.iter().any(|part| part.contains('\n')) {
+        return shown(said);
     }
+    // One with a `/` of its own, escaped, can go on where another one ends.
+    let said = match read.iter().any(|part| part.contains('/')) {
+        true => Cow::Borrowed(said),
+        false => whole.replace_all(said, "/…/"),
+    };
+    said.split_inclusive('\n').map(shown).collect()
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -639,9 +658,14 @@ pub fn clone_dest(home: &str, name: &str) -> String {
     join_remote_path(&join_remote_path(home, "tempest/repos"), name)
 }
 
-/// The directory name for a clone of `url`: the last part of its path.
+/// The directory name for a clone of `url`: the last part of its path. None for
+/// one that asks for something (`?…`), which can hold a token: it is not cloned.
 pub fn clone_name(url: &str) -> Option<String> {
     let normalized = normalize_remote_url(url)?;
+    let is_web = url.split_once("://").is_some_and(|(scheme, _)| !is_over_ssh(scheme));
+    if is_web && without_sign_in(url).contains('?') {
+        return None;
+    }
     let name = normalized.rsplit('/').next()?.to_owned();
     is_valid_worktree_name(&name.replace('.', "-")).then_some(name)
 }
@@ -1943,6 +1967,35 @@ mod tests {
         // One that asks for something is never cloned, only named in an error.
         let asks = "https://forge.test/app.git?token=s3cret";
         assert_eq!(clone_name(asks), None);
+        for asks in ["token=s3cret/route", "token=s3cret&next=/app.git", "ref=refs/heads/main"] {
+            assert_eq!(clone_name(&format!("https://forge.test/team/app.git?{asks}")), None);
+            assert_eq!(clone_name(&format!("https://forge.test:443?{asks}")), None);
+        }
+        assert_eq!(clone_name("https://me:p?w@forge.test/app.git").as_deref(), Some("app"));
+        assert_eq!(clone_name("ssh://git@forge.test/what?/app.git").as_deref(), Some("app"));
+        // A line that names a token in another way is left out.
+        let value = "token=a1b2c3d4e5f6a7b8";
+        for (part, said, shown) in [
+            (value, "no /token=a1b2c3d4e5f6a7b8/app\nfatal: 403", "no /…/app\nfatal: 403"),
+            (value, "bad token 'a1b2c3d4e5f6a7b8'\nfatal: 403", "…\nfatal: 403"),
+            ("glpat-a1b2c3d4e5f6a7b8", "no a1b2c3d4%65%35f6a7b8", "…"),
+            ("token=a1b2c3d4=private", "no a1b2c3d4=private", "…"),
+            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no foo=a1b2c3d4-private", "…"),
+            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no /token=foo=a1b2c3d4-private/", "…"),
+            ("token=a1b2c3d4%2Fprivate", "no a1b2c3d4/private", "…"),
+            ("token=a1b2c3d4%2Fprivate", "no /token=a1b2c3d4/private/app", "…"),
+            ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key/app", "…"),
+            ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key", "…"),
+            ("a1b2c3d4e5f6%0Asecret%2Fx", "no /a1b2c3d4e5f6\nsecret/x/app\nfatal: 403", "…"),
+            ("a1b2c3d4e5f6%0Asecret%2Fx", "fatal: 403\n", "fatal: 403\n"),
+            ("token=my%20a1b2c3d4", "no 'my a1b2c3d4'", "…"),
+        ] {
+            let url = format!("https://forge.test/{part}/app.git");
+            assert_eq!(without_tokens_of(&url, said), shown);
+        }
+        // However long it is, what does not name it is shown.
+        let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
+        assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
         assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
         // Nothing hidden brings out what is beside it.
         for (url, shown) in [

@@ -1446,18 +1446,19 @@ mod tests {
 
         let machines = host.client.machines().unwrap();
         let on_host = |path: &str| hosts::host_path("box", path).unwrap();
+        let repo_at = |path: &str| HostRepo {
+            machine: "box".into(),
+            path: path.to_owned(),
+            name: "app".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        };
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host = Some(SessionHost::from_client(host.client.clone()));
                 core.machines = machines;
-                core.host_folders.add_repo(HostRepo {
-                    machine: "box".into(),
-                    path: kept.clone(),
-                    name: "app".into(),
-                    local_repo: None,
-                    origin: None,
-                    managed: false,
-                });
+                core.host_folders.add_repo(repo_at(&kept));
                 core.host_folders.add("box", &task).unwrap();
             });
         });
@@ -1503,10 +1504,30 @@ mod tests {
         });
         assert_eq!(kept_now(cx).0, expected.0);
 
+        // Taken out of the sidebar while the host is asked, it does not come back.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host_folders.remove(&on_host(&moved)));
+            app.open_add_host_folder("box", window, cx);
+            app.submit_add_host_folder("box".into(), moved.clone(), window, cx);
+            app.core.update(cx, |core, _| core.host_folders.remove_repo("box", &kept));
+        });
+        eventually(cx, "the folder that was asked for is gone to", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(on_host(&moved).as_str()))
+        });
+        eventually(cx, "it is a repository of its own", |cx| kept_now(cx).0 == [moved.clone()]);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.remove_repo("box", &moved);
+                core.host_folders.add_repo(repo_at(&kept));
+                let now = std::time::Instant::now();
+                let listed = HostListing::of_one_made(&kept, now, now);
+                core.host_folders.add_listed("box", &kept, &listed);
+            });
+        });
+
         // Another machine that has taken the name is not sent the kept paths.
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
-                core.host_folders.remove(&on_host(&moved));
                 core.machines[0].id = "another".into();
             });
             app.open_add_host_folder("box", window, cx);

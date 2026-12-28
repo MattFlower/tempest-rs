@@ -2500,16 +2500,23 @@ impl AppView {
                     }
                     let found = hosts::found_folder(&looked, &ran.text());
                     if kept.contains(&found) || mains.is_empty() {
-                        return Ok(found);
+                        return Ok((found.clone(), found));
                     }
                     // A main checkout that is there by the path of a link to it.
-                    host_worktrees::kept_main(&bound?, &mains, &found)
+                    let main = host_worktrees::kept_main(&bound?, &mains, &found)?;
+                    Ok((found, main))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
-                Ok(path) => {
+                Ok((found, main)) => {
                     let added = this.core.update(cx, |core, cx| {
-                        let worktree = core.host_folders.add(&machine, &path)?;
+                        // Another window can have taken it out meanwhile.
+                        let is_kept = |folder: &HostFolder| folder.path == main;
+                        let path = match core.host_folders.of(&machine).any(is_kept) {
+                            true => &main,
+                            false => &found,
+                        };
+                        let worktree = core.host_folders.add(&machine, path)?;
                         core.save_host_folders(cx);
                         cx.notify();
                         Some(worktree)

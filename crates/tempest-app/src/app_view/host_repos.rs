@@ -3601,11 +3601,10 @@ mod tests {
         open_measured(&view, measured(load(40.0, 4), load(0.1, 4)), cx);
         assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
         let core = view.read_with(cx, |app, _| app.core.clone());
-        let lost = core_that_hung_up();
 
         // No time passes in this test: the last answer stays a recent one.
         core.update(cx, |core, cx| {
-            core.host = Some(lost.clone());
+            core.host = Some(core_that_hung_up());
             core.watch_session_host(cx);
         });
         cx.run_until_parked();
@@ -3615,15 +3614,24 @@ mod tests {
         assert_eq!(machine, None);
         assert!(hint.contains(unknown), "{hint}");
 
-        // What it had still said before it went is too late.
-        core.update(cx, |core, cx| {
-            let machines = core.machines.clone();
-            assert!(!core.take_machines_answer(&lost, Ok(machines), cx));
+        // What it had still said before it was given up is too late, also when
+        // another connection has taken its place.
+        let answered = |generation: u64, cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, cx| {
+                core.take_machines_answer(generation, Ok(core.machines.clone()), cx)
+            })
+        };
+        let given_up = core.read_with(cx, |core, _| core.host_generation);
+        assert!(!answered(given_up, cx));
+        core.update(cx, |core, _| {
+            core.host_generation += 1;
+            core.reconnecting = false;
         });
+        assert!(!answered(given_up, cx));
         assert_eq!(automatic(&view, cx).0, None);
 
-        // A herdr-core says again which are connected.
-        core.update(cx, |core, cx| core.apply_machines_update(core.machines.clone(), cx));
+        // The new one says again which are connected.
+        assert!(answered(given_up + 1, cx));
         assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
 
         // Submitted while it is lost, it is made here though this Mac is busy.

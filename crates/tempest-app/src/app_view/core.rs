@@ -444,6 +444,9 @@ pub(crate) struct AppCore {
     pub(super) tab_terminals: HashSet<(String, String)>,
     pub(super) sessions_on_quit: SessionsOnQuit,
     pub(super) reconnecting: bool,
+    /// Counts the connections to herdr-core that took the place of a lost one,
+    /// to tell an answer over the one before (`take_machines_answer`).
+    pub(super) host_generation: u64,
     pub(super) hosted: HashMap<String, agents::Hosted>,
     pub(super) pick_post: Option<Arc<dyn browser::AgentPost>>,
     pub(super) download_opener: Option<Arc<dyn browser::DownloadOpener>>,
@@ -1083,6 +1086,7 @@ impl AppCore {
             tab_terminals: HashSet::new(),
             sessions_on_quit: SessionsOnQuit::Keep,
             reconnecting: false,
+            host_generation: 0,
             hosted: HashMap::new(),
             pick_post: None,
             download_opener: None,
@@ -4132,6 +4136,7 @@ impl AppCore {
                 let _ = this.update(cx, |this, cx| {
                     let client = host.client().clone();
                     this.host = Some(host);
+                    this.host_generation += 1;
                     this.sync_lsp_remote_host();
                     if let Some(lsp) = this.lsp.clone() {
                         std::thread::spawn(move || lsp.restart_errored_remote());

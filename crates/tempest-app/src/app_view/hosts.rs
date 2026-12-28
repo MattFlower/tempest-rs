@@ -376,18 +376,19 @@ impl AppCore {
         }
     }
 
-    /// Take what `host` said when asked for its machines. An answer that is only
-    /// handled once the connection it came over has ended counts for nothing: it
-    /// would bring back what [`Self::forget_machines_answer`] did away with.
-    /// Returns whether there is an answer to go by.
+    /// Take what herdr-core said when asked for its machines over the connection
+    /// that was `generation` (`host_generation`). It counts for nothing once that
+    /// one is given up, even if it is still open: it would bring back what
+    /// [`Self::forget_machines_answer`] did away with. Returns whether there is
+    /// an answer to go by.
     pub(super) fn take_machines_answer(
         &mut self,
-        host: &tempest_term::hosted::SessionHost,
+        generation: u64,
         answer: Result<Vec<Machine>, tempest_hc::HcError>,
         cx: &mut Context<Self>,
     ) -> bool {
         match answer {
-            Ok(machines) if host.is_connected() => {
+            Ok(machines) if !self.reconnecting && self.host_generation == generation => {
                 self.apply_machines_update(machines, cx);
                 true
             }
@@ -403,7 +404,9 @@ impl AppCore {
             loop {
                 // The connection of the moment: after herdr-core has been
                 // reconnected to, the one from before answers nothing.
-                let Ok(host) = this.update(cx, |this, _| this.host.clone()) else {
+                let Ok((host, generation)) =
+                    this.update(cx, |this, _| (this.host.clone(), this.host_generation))
+                else {
                     return;
                 };
                 if host.is_none() {
@@ -418,14 +421,13 @@ impl AppCore {
                     }
                 }
                 if let Some(host) = host {
-                    let asked = host.clone();
                     let answer = cx
                         .background_executor()
-                        .spawn(async move { asked.client().machines() })
+                        .spawn(async move { host.client().machines() })
                         .await;
                     ticks = ticks.wrapping_add(1);
                     let alive = this.update(cx, |this, cx| {
-                        this.machines_verified = this.take_machines_answer(&host, answer, cx);
+                        this.machines_verified = this.take_machines_answer(generation, answer, cx);
                         this.supervise_agent_forwards(cx);
                         // Worktrees made or removed on a host outside
                         // Tempest: a window asks its git for them.
@@ -548,12 +550,12 @@ impl AppCore {
         let Some(host) = self.host.clone() else {
             return;
         };
+        let generation = self.host_generation;
         cx.spawn(async move |this, cx| {
-            let asked = host.clone();
             let answer =
-                cx.background_executor().spawn(async move { asked.client().machines() }).await;
+                cx.background_executor().spawn(async move { host.client().machines() }).await;
             let _ = this.update(cx, |this, cx| {
-                this.take_machines_answer(&host, answer, cx);
+                this.take_machines_answer(generation, answer, cx);
             });
         })
         .detach();

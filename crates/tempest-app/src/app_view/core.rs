@@ -501,6 +501,9 @@ pub(crate) struct AppCore {
     /// Hosts whose repositories a window is to ask for their worktrees;
     /// `true` to ask their plain folders whether they are repositories too.
     pub(super) pending_host_syncs: HashMap<String, bool>,
+    /// Worktrees on hosts that an answer from git lacked, while git is being
+    /// asked about them again.
+    pub(super) host_worktrees_in_doubt: HashSet<String>,
     pub(super) prepared_epochs: HashMap<(String, String), (String, u64)>,
     pub(super) host_reattach_ready: HashSet<(String, String)>,
     pub(super) browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
@@ -1023,6 +1026,7 @@ impl AppCore {
             host_probe_gen: HashMap::new(),
             pending_editor_retries: HashSet::new(),
             pending_host_syncs: HashMap::new(),
+            host_worktrees_in_doubt: HashSet::new(),
             prepared_epochs: HashMap::new(),
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),

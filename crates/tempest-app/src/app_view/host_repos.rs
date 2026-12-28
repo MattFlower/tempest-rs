@@ -736,39 +736,51 @@ impl AppView {
         for path in gone {
             self.forget_host_folder(&path, window, cx);
         }
-        if !in_doubt.is_empty() {
-            self.ask_for_worktrees_again(machine, repo, in_doubt, window, cx);
-        }
+        self.ask_for_worktrees_again(machine, repo, in_doubt, window, cx);
         changed
     }
 
     /// Ask a host's git once more which worktrees a repository has, and let go
-    /// of those in `said_gone` that it still does not list.
+    /// of those `in_doubt` that it still does not list. It is not asked about
+    /// one that it is being asked about already.
     fn ask_for_worktrees_again(
         &mut self,
         machine: &str,
         repo: &str,
-        said_gone: Vec<String>,
+        mut in_doubt: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.core.read(cx).host.clone() else {
             return;
         };
+        self.core.update(cx, |core, _| {
+            in_doubt.retain(|path| core.host_worktrees_in_doubt.insert(path.clone()));
+        });
+        if in_doubt.is_empty() {
+            return;
+        }
         let runner = HcRunner { host, machine: machine.to_owned() };
         let (machine, repo) = (machine.to_owned(), repo.to_owned());
+        let core = self.core.clone();
         cx.spawn_in(window, async move |this, cx| {
             let main = repo.clone();
             let listed = cx
                 .background_executor()
                 .spawn(async move { host_worktrees::list_worktrees(&runner, &main) })
                 .await;
+            // Also when it did not answer, or this window was closed meanwhile.
+            core.update(cx, |core, _| {
+                for path in &in_doubt {
+                    core.host_worktrees_in_doubt.remove(path);
+                }
+            });
             // Out of reach is not gone: the next sync finds them missing again.
             let Ok(listed) = listed else {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.apply_listed_worktrees(&machine, &repo, &listed, &said_gone, window, cx) {
+                if this.apply_listed_worktrees(&machine, &repo, &listed, &in_doubt, window, cx) {
                     this.synced_worktrees_changed(cx);
                 }
             });
@@ -1557,6 +1569,17 @@ mod tests {
         let there = far_home.join("app");
         let main = there.display().to_string();
         git(&scratch.repo, &["clone", "-q", ".", &main]);
+        // What git is asked for there is written down.
+        let asked = far_home.join("asked");
+        let config = format!("[trace2]\n\teventTarget = {}\n", asked.display());
+        std::fs::write(far_home.join(".gitconfig"), config).unwrap();
+        let times_listed = || {
+            let asked = std::fs::read_to_string(&asked).unwrap();
+            let is_list = |line: &&str| {
+                line.contains(r#""event":"start""#) && line.contains(r#""worktree","list""#)
+            };
+            asked.lines().filter(is_list).count()
+        };
         let machines = host.client.machines().unwrap();
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
@@ -1655,12 +1678,16 @@ mod tests {
         is_made(making.join().unwrap(), cx);
         assert_eq!(terminals(cx), opened);
 
-        // 2. It was made there by hand, and no answer has listed it yet.
+        // 2. It was made there by hand, and no answer has listed it yet. Two
+        //    that lack it are used at once: git is asked again only once.
         let outdated = is_deleted_there();
         git(&there, &["worktree", "add", "-q", "-b", "task", &folder]);
+        let before = times_listed();
+        use_answer(&outdated, cx);
         let used = use_answer(&outdated, cx);
         is_listed_after(used, cx);
         assert_eq!(terminals(cx), opened);
+        assert_eq!(times_listed() - before, 1);
 
         // Gone for good: git is asked again, and it is closed.
         let gone = is_deleted_there();

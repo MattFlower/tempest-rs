@@ -261,9 +261,10 @@ impl RemoteId {
 
     /// What is saved of the remote a clone on a machine has. One that names
     /// nothing elsewhere is saved too, as an id [`Self::of`] never gives: it can
-    /// have taken the place of one that did.
+    /// have taken the place of one that did. It is another one for each such
+    /// address, as each is another repository on that machine.
     pub fn of_clone(url: &str) -> RemoteId {
-        Self::of(url).unwrap_or(RemoteId(String::new()))
+        Self::of(url).unwrap_or_else(|| RemoteId(format!("there:{}", remote_fingerprint(url))))
     }
 }
 

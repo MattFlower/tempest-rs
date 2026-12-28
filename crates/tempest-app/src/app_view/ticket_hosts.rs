@@ -832,16 +832,17 @@ fn check_is_same_clone(
     if is_ours || clone.origin.is_none() || clone.origin == now.map(RemoteId::of_clone) {
         return Ok(());
     }
+    // Its address is not said: it can have that machine's token in it.
     let path = one_line(&clone.path);
     Err(match now {
-        Some(now) => format!(
-            "{path} is now a clone of {}, and may be another project. If it is still the right \
-             one, make one worktree in it with New Worktree, and it gets tickets again",
-            host_worktrees::shown_address(now)
+        Some(_) => format!(
+            "{path} has another remote than it had, and may be another project now. If it is \
+             still the right clone, make one worktree in it with New Worktree, and it gets \
+             tickets again"
         ),
         None => format!(
-            "{path} no longer has a remote it can be known by, and may be another project. If it \
-             is still the right one, name its remote origin, and it gets tickets again"
+            "{path} no longer has a remote it can be known by, and may be another project now. It \
+             gets tickets again once its origin is this repository's, or the one it had"
         ),
     })
 }
@@ -864,6 +865,12 @@ fn is_or_are(machines: &[String]) -> String {
         [one] => format!("{one} is"),
         _ => format!("{} are", machines.join(" and ")),
     }
+}
+
+/// What is on record of a clone on a host whose remote is at `url`.
+#[cfg(test)]
+pub(super) fn on_record(url: &str) -> Option<RemoteId> {
+    Some(RemoteId::of_clone(url))
 }
 
 /// Hosts on which one program gives one answer, and no other is run.

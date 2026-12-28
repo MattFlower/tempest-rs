@@ -278,7 +278,8 @@ fn describe_load(load: &MachineLoad) -> String {
 
 /// What the dialog says under the choice of where. `allowed` is what the
 /// repository's settings say of the hosts, and `any_takes_work` whether one of
-/// those they allow takes new worktrees.
+/// the dialog's hosts that they allow is connected and takes new worktrees. A
+/// host that connected after the dialog opened is not among those.
 pub(super) fn place_hint(
     state: &PlaceState,
     chosen: &Placement,
@@ -341,13 +342,13 @@ fn place_of_choice(
                     "This Mac is busy ({because}), but no host selected for this repository has room: it is made here."
                 ),
                 (AutomaticHostsMode::Selected, false) => format!(
-                    "This Mac is busy ({because}). No host selected in Repository Settings is connected and takes new worktrees (Settings → SSH Hosts), so it is made here."
+                    "This Mac is busy ({because}). None of the hosts above is connected, selected in Repository Settings and set to take new worktrees (Settings → SSH Hosts), so it is made here."
                 ),
                 (AutomaticHostsMode::Any, true) => format!(
                     "This Mac is busy ({because}), but no host that takes new worktrees has room: it is made here."
                 ),
                 (AutomaticHostsMode::Any, false) => format!(
-                    "This Mac is busy ({because}). No host takes new worktrees (Settings → SSH Hosts), so it is made here."
+                    "This Mac is busy ({because}). None of the hosts above is connected and takes new worktrees (Settings → SSH Hosts), so it is made here."
                 ),
             },
             Placement::Here { busy: None } => match state.measured.as_ref().and_then(|m| m.local) {
@@ -458,15 +459,21 @@ impl AppView {
         })
     }
 
-    /// The measurements of the hosts that take work and that the settings of
-    /// the repository at `repo_path` allow, for Automatic.
+    /// Whether Automatic may choose `machine` now: there is a line to it, it
+    /// takes work, and the repository's settings allow it.
+    fn may_take(&self, machine: &str, allowed: &AutomaticHosts, cx: &App) -> bool {
+        self.host_connected(machine, cx)
+            && self.core.read(cx).host_folders.takes_work(machine)
+            && allowed.allows(machine)
+    }
+
+    /// The measurements of the hosts that Automatic may choose now for the
+    /// repository at `repo_path`. They were taken when the dialog opened, and
+    /// a host can have gone out of reach since.
     fn takers(&self, measured: &Snapshot, repo_path: &str, cx: &App) -> Snapshot {
-        let core = self.core.read(cx);
-        let allowed = core.automatic_hosts(repo_path);
+        let allowed = self.core.read(cx).automatic_hosts(repo_path);
         let mut takers = measured.clone();
-        takers.hosts.retain(|Candidate { machine, .. }| {
-            core.host_folders.takes_work(machine) && allowed.allows(machine)
-        });
+        takers.hosts.retain(|Candidate { machine, .. }| self.may_take(machine, &allowed, cx));
         takers
     }
 
@@ -681,12 +688,8 @@ impl AppView {
                 cx,
             ));
         }
-        let core = self.core.read(cx);
-        let allowed = core.automatic_hosts(&state.repo_path);
-        let any_takes_work = state
-            .hosts
-            .iter()
-            .any(|machine| core.host_folders.takes_work(machine) && allowed.allows(machine));
+        let allowed = self.core.read(cx).automatic_hosts(&state.repo_path);
+        let any_takes_work = state.hosts.iter().any(|machine| self.may_take(machine, &allowed, cx));
         let chosen = self.chosen_placement(state, cx);
         let hint = place_hint(state, &chosen, &allowed, any_takes_work);
         div()
@@ -2260,7 +2263,7 @@ mod tests {
         let hint = place_hint(&state, &stuck, &only(&["vps"]), true);
         assert!(hint.contains("no host selected for this repository has room"), "{hint}");
         let hint = place_hint(&state, &stuck, &only(&["vps"]), false);
-        assert!(hint.contains("No host selected in Repository Settings is connected"), "{hint}");
+        assert!(hint.contains("None of the hosts above is connected, selected in"), "{hint}");
         let here_only = AutomaticHosts { mode: AutomaticHostsMode::ThisMac, hosts: vec![] };
         let hint = place_hint(&state, &stuck, &here_only, false);
         assert!(hint.contains("keep this repository's work on this Mac"), "{hint}");
@@ -3100,6 +3103,82 @@ mod tests {
         assert_eq!(chosen(AutomaticHostsMode::Selected, &["box"], cx).as_deref(), Some("box"));
         assert_eq!(chosen(AutomaticHostsMode::Selected, &["vps"], cx), None);
         assert_eq!(chosen(AutomaticHostsMode::ThisMac, &[], cx), None);
+
+        // Submitted like that, it is made here though this Mac is busy.
+        cx.simulate_input("stays");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the worktree is made on this Mac", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                    panic!("the dialog failed: {error}");
+                }
+                app.dialog.is_none()
+                    && app.selected.as_deref().is_some_and(|path| path.ends_with("/stays"))
+            })
+        });
+        view.read_with(cx, |app, _| {
+            assert!(!hosts::is_host_path(app.selected.as_deref().unwrap()));
+        });
+    }
+
+    /// The hosts are measured when New Worktree opens. One that disconnects
+    /// after that is not chosen by Automatic.
+    #[gpui_kit::test]
+    fn automatic_passes_over_a_host_that_disconnected(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo_in_root, eventually};
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        let connected = |names: &[&str], cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                let mut machines = app.core.read(cx).machines.clone();
+                for machine in &mut machines {
+                    let is_up = names.contains(&machine.name.as_str());
+                    machine.state = if is_up { "connected" } else { "unreachable" }.to_owned();
+                }
+                app.apply_machines_update(machines, None, cx);
+            });
+            cx.run_until_parked();
+        };
+        // What Automatic comes to, and what the dialog says of it.
+        let chosen = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    panic!("the New Worktree dialog is open");
+                };
+                let state = from.place.as_ref().unwrap();
+                let chosen = app.chosen_placement(state, cx);
+                let allowed = AutomaticHosts::default();
+                let any = state.hosts.iter().any(|machine| app.may_take(machine, &allowed, cx));
+                let hint = place_hint(state, &chosen, &allowed, any);
+                (chosen.machine().map(str::to_owned), hint)
+            })
+        };
+
+        connected(&["box", "vps"], cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            // `box` has more room than `vps`.
+            let mut both = measured(load(40.0, 4), load(0.1, 4));
+            let vps = Candidate {
+                machine: "vps".into(),
+                load: Some(load(2.0, 4)),
+                ..both.hosts[0].clone()
+            };
+            both.hosts.push(vps);
+            from.place.as_mut().unwrap().measured = Some(both);
+        });
+        assert_eq!(chosen(cx).0.as_deref(), Some("box"));
+        connected(&["vps"], cx);
+        assert_eq!(chosen(cx).0.as_deref(), Some("vps"), "the other one that is connected");
+        connected(&[], cx);
+        let (machine, hint) = chosen(cx);
+        assert_eq!(machine, None);
+        assert!(hint.contains("None of the hosts above is connected and takes"), "{hint}");
 
         // Submitted like that, it is made here though this Mac is busy.
         cx.simulate_input("stays");

@@ -360,7 +360,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   the hint. If the repository has no remote it leaves out the hosts that keep
   no clone of it, which could not make one. Submitting first calls
   `decide_place`, which runs `place` off the main thread against the hosts
-  that take work and stores the result
+  Automatic may choose at that moment (`AppView::may_take`: still connected,
+  since the measurement is as old as the dialog, set to take work, and
+  allowed) and stores the result
   in `PlaceState::decided`, then submits again; `host_worktree_request`
   follows `decided`. A failed creation lets the reservation go
   (`fail_dialog` → `forget_dialog_placement`), so submitting again decides

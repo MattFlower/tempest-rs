@@ -178,7 +178,8 @@ unsaved changes, and because archiving takes what it shows with it.
 - **A label outlives an app that never saw it.** A request therefore lapses after 15
   seconds, less than its asker waits: once the agent has been told that nothing was
   archived, nothing will be. It is also ignored when the label no longer holds it by
-  the time the app has looked at the tabs.
+  the time the app has looked at the tabs, and when its answer is already there: an
+  app started again has forgotten that it said no.
 - A request is found in `labels` events and in every listing of the terminals, which
   is how one made while the app was starting or cut off is heard.
 - The caller's terminal is found by `HC_TERMINAL_ID`, then by `TEMPEST_AGENT_ID`,
@@ -187,6 +188,7 @@ unsaved changes, and because archiving takes what it shows with it.
 - **Which worktree a terminal is in is what its tab says**, in an open tree or in the
   saved session, and only without a tab what its label says. A renamed worktree's
   terminals keep the label with the old path, which a new worktree may have by now.
+  A tab in a host's folder says nothing of a terminal here that has its id.
 - Afterwards the app ends every terminal of the worktree by its address.
   `forget_worktree` ends only those with a tab, and looks for them by the
   worktree's path now, so it misses those of a worktree not shown since the app

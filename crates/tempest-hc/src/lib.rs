@@ -94,12 +94,25 @@ impl Foreground {
     /// script or a command (`bash build.sh`, `sh -c make`) is running it,
     /// under the shell's own name.
     pub fn is_shell_at_prompt(&self) -> bool {
-        let runs_something = |arg: &String| match arg.strip_prefix('-') {
-            None => true,
-            Some(long) if long.starts_with('-') => false,
-            Some(letters) => letters.contains('c'),
-        };
-        is_shell_name(&self.name) && !self.argv.iter().skip(1).any(runs_something)
+        if !is_shell_name(&self.name) {
+            return false;
+        }
+        let mut args = self.argv.iter().skip(1).map(String::as_str);
+        while let Some(arg) = args.next() {
+            let takes_the_next = match arg.strip_prefix('-') {
+                None => return false,
+                Some(long) if long.starts_with("-command") => return false,
+                Some(long) if long.starts_with('-') => {
+                    matches!(arg, "--rcfile" | "--init-file" | "--config" | "--env-config")
+                }
+                Some(letters) if letters.contains('c') => return false,
+                Some(letters) => letters.ends_with(['o', 'O']),
+            };
+            if takes_the_next {
+                args.next();
+            }
+        }
+        true
     }
 }
 
@@ -2042,6 +2055,11 @@ mod tests {
         assert!(at_prompt("zsh", &["-zsh"]));
         assert!(at_prompt("zsh", &["/bin/zsh", "-l"]));
         assert!(at_prompt("bash", &["bash", "--login", "-i"]));
+        // What an option takes is not a script.
+        assert!(at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "-i"]));
+        assert!(at_prompt("zsh", &["zsh", "-o", "vi"]));
+        assert!(!at_prompt("bash", &["bash", "--rcfile", "/tmp/project.bashrc", "build.sh"]));
+        assert!(!at_prompt("fish", &["fish", "--command=make"]));
         assert!(!at_prompt("bash", &["/bin/bash", "build.sh"]));
         assert!(!at_prompt("bash", &["bash", "-e", "./build.sh"]));
         assert!(!at_prompt("sh", &["sh", "-c", "make"]));

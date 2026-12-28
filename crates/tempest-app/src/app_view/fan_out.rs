@@ -471,11 +471,18 @@ impl AppCore {
                     Ok(looked) => looked,
                     Err(reason) => return refused(reason),
                 };
+                let asking = terminals.get(&terminal_id).map(|terminal| &terminal.labels);
+                let asking = |name| asking.and_then(|labels| labels.get(name));
                 // The agent stopped waiting, and was told that nothing came
                 // of it, or has asked again since.
-                let asking =
-                    terminals.get(&terminal_id).and_then(|t| t.labels.get(labels::ARCHIVE));
-                if asking != Some(&label) || request.has_lapsed(now_ms()) {
+                if asking(labels::ARCHIVE) != Some(&label) || request.has_lapsed(now_ms()) {
+                    return None;
+                }
+                // Answered before the app was last started: what was in the
+                // way then may be gone, but the agent has been told no.
+                let answered = asking(labels::ARCHIVE_ANSWER);
+                let answered = answered.and_then(|label| from_label::<ArchiveAnswer>(label));
+                if answered.is_some_and(|answer| answer.id == request.id) {
                     return None;
                 }
                 let worktree = match this.archivable_worktree_of(&terminal_id) {
@@ -555,9 +562,11 @@ impl AppCore {
         Ok(worktree.clone())
     }
 
-    /// Each terminal that has a tab, with the worktree the tab is in and
-    /// what it is called. A worktree not opened since the app started has
-    /// its tabs only in the saved session.
+    /// Each terminal on this Mac that has a tab, with the worktree the tab
+    /// is in and what it is called. A worktree not opened since the app
+    /// started has its tabs only in the saved session. A tab in a host's
+    /// folder is left out: its terminal is there, and one here may have the
+    /// same id.
     fn tabs_by_terminal(&self) -> HashMap<&str, (&str, &str)> {
         let unopened = self.session.iter().flat_map(|session| session.all_pane_states());
         let unopened = unopened.filter(|(path, _)| !self.trees.contains_key(*path)).flat_map(
@@ -572,7 +581,10 @@ impl AppCore {
                 Some((tab.terminal_id.as_deref()?, (path, tab.label.as_str())))
             })
         });
-        unopened.chain(open).collect()
+        unopened
+            .chain(open)
+            .filter(|(_, (path, _))| !tempest_core::hosts::is_host_path(path))
+            .collect()
     }
 
     /// The terminals on this Mac that belong to a worktree, each with its
@@ -5407,11 +5419,18 @@ mod archive_tests {
         let moved = start("moved", &worktree);
         let moved_unopened = start("moved-unopened", &worktree);
         let asking = start("asking", &worktree);
+        // A tab in a host's folder has the id of a terminal here.
+        let far = start("far", &worktree);
         view.update_in(cx, |app, window, cx| {
             let tab = |id: &str| PaneTab {
                 terminal_id: Some(id.to_owned()),
                 ..PaneTab::new(PaneTabKind::Claude, "Moved")
             };
+            let far = PaneNode::Leaf(Pane::new(Some(tab("far"))));
+            app.core.update(cx, |core, _| {
+                let session = core.session.as_mut().unwrap();
+                session.save_pane_state("ssh://box/home/me/app", far.to_state());
+            });
             for (path, id) in [(&unopened, "moved-unopened"), (&scratch.worktree, "moved")] {
                 app.select_worktree(path, window, cx);
                 let pane = app.current_pane(cx).unwrap().id.clone();
@@ -5430,15 +5449,31 @@ mod archive_tests {
         list(&host, &view, cx);
         let ArchiveVerdict::Unconfirmed { busy_tabs, .. } = answer(&host, &asking, request, cx)
         else {
-            panic!("the twin is busy");
+            panic!("two tabs are busy");
         };
         let busy: Vec<_> = busy_tabs.iter().filter_map(|tab| tab.agent_id.as_deref()).collect();
-        assert_eq!(busy, ["twin"]);
+        assert_eq!(busy, ["far", "twin"]);
+
+        // Started again, the app knows nothing of having answered. What it
+        // said stands, though nothing is in the way of this request now.
+        let answered = ArchiveRequest::new(true, true, now_ms());
+        let said = ArchiveAnswer {
+            id: answered.id,
+            verdict: ArchiveVerdict::Refused { reason: "not now.".to_owned() },
+        };
+        let mut both = label(answered);
+        both.insert(labels::ARCHIVE_ANSWER.to_owned(), to_label(&said));
+        host.client.label(&asking, &both).unwrap();
+        list(&host, &view, cx);
+        std::thread::sleep(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(Path::new(&worktree).exists() && live(&host, &asking));
 
         let request = ArchiveRequest::new(true, false, now_ms());
         ask(&host, &asking, request, &view, cx);
         eventually(cx, "the worktree is archived and its terminals end", |_| {
-            !Path::new(&worktree).exists() && !live(&host, &asking) && !live(&host, &own_twin)
+            !Path::new(&worktree).exists()
+                && [&asking, &own_twin, &far].iter().all(|address| !live(&host, address))
         });
         for other in [&twin, &moved, &moved_unopened] {
             assert!(live(&host, other), "another worktree's goes on");

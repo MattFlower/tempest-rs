@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope, Paths};
 use tempest_core::issue::images::MAX_IMAGE_BYTES;
 use tempest_core::issue::linear::parse_identifier;
-use tempest_core::issue::{DownloadedImages, IssueDetail, one_line, one_line_error};
+use tempest_core::issue::{DownloadedImages, IssueDetail, issue_slug, one_line, one_line_error};
 
 /// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
 pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
@@ -825,6 +825,24 @@ impl LinearClient {
             Some(secret) => redact(text, [secret, &secret.to_lowercase()]),
             None => text.to_owned(),
         }
+    }
+
+    /// Whether a worktree's name has the key kept for this tracker in it, or a
+    /// piece of it: a name can be made from an issue's identifier and title
+    /// ([`IssueDetail::worktree_name`]), in small letters and cut off. Also when
+    /// the sign-in cannot be read.
+    pub(crate) fn is_secret_in_name(&self, name: &str) -> bool {
+        /// How much of the key gives it away. Its start is the same for all.
+        const PIECE: usize = 12;
+        let Ok(kept) = self.auth.kept() else {
+            return true;
+        };
+        let authorization = kept.map(|credentials| credentials.authorization());
+        let secret = authorization.as_deref().and_then(secret_of).unwrap_or_default();
+        let (name, secret) = (issue_slug(name, usize::MAX), issue_slug(secret, usize::MAX));
+        // Both are ASCII alone.
+        let mut pieces = secret.as_bytes().windows(PIECE.min(secret.len()).max(1));
+        pieces.any(|piece| name.as_bytes().windows(piece.len()).any(|part| part == piece))
     }
 
     fn api_error(&self, text: impl Into<String>) -> Error {

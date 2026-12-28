@@ -1112,17 +1112,17 @@ fn an_archive_warning_does_not_show_a_key_that_cannot_be_read() {
     let failed = "to \"Done\": Could not keep the Linear sign-in: it is locked";
     // Whatever is not an identifier alone may have the key in it.
     assert_eq!(
-        archive_warning(&auth, "TEM-83 lin_api_example12345", "", "tem-83"),
-        format!("Archived tem-83, but could not move Linear issue [REDACTED] {failed}")
+        archive_warning(&auth, "TEM-83 lin_api_example12345", "", "tem-83-lin-api-example12345"),
+        format!("Archived the worktree, but could not move Linear issue [REDACTED] {failed}")
     );
     assert_eq!(
         archive_warning(&auth, "TEM-83", "", "tem-83"),
-        format!("Archived tem-83, but could not move Linear issue TEM-83 {failed}")
+        format!("Archived the worktree, but could not move Linear issue TEM-83 {failed}")
     );
 }
 
 #[test]
-fn an_archive_warning_does_not_show_the_key_in_the_link() {
+fn an_archive_warning_does_not_show_the_key_in_the_link_or_the_worktree_s_name() {
     const KEY: &str = "lin_api_Example_1234567890_abcdefghijklmnopqrstu";
     let fake = FakeLinear::start();
     fake.accept_api_key(KEY);
@@ -1138,4 +1138,22 @@ fn an_archive_warning_does_not_show_the_key_in_the_link() {
          worktree belongs to Linear workspace \"[REDACTED]\", but Tempest is connected to \
          \"acme\", where TEM-83 is a different issue."
     );
+
+    // In the name the worktree was given for an identifier with the key, which
+    // has it in small letters and without its end.
+    let detail: tempest_core::issue::IssueDetail = serde_json::from_value(serde_json::json!({
+        "source": "linear", "repoSlug": "", "number": 83, "title": "Fix it", "body": "",
+        "url": "", "state": "Todo", "author": "", "identifier": format!("TEM-83 {KEY}"),
+    }))
+    .unwrap();
+    let name = detail.worktree_name();
+    assert_eq!(name, "tem-83-lin-api-example-1234567890-abcdefghijklmnop");
+    for name in [name.as_str(), "tem-83-lin-api-example12345-2", "x-LIN_API_Example1"] {
+        let warning = archive_warning(&auth, "TEM-84", "", name);
+        assert!(warning.starts_with("Archived the worktree, but could not move"), "{warning}");
+    }
+    for name in ["tem-84-replace-lin-api-key", "my-app", "é"] {
+        let warning = archive_warning(&auth, "TEM-84", "", name);
+        assert!(warning.starts_with(&format!("Archived {name}, but could")), "{warning}");
+    }
 }

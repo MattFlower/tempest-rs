@@ -62,7 +62,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 
 | Part | Where | Does |
 | --- | --- | --- |
-| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, make_plain, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
+| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, hand_over, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
 | `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `list_again`, `is_there`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
 | `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
 | `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
@@ -104,11 +104,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   asks: it is not kept, or only the first was asked, as after New Worktree or a
   deletion. So `list_again` also asks what is at each path in doubt, before it
   lists the first repository again. A worktree of another repository goes to
-  that one, whose listing is used first (`take_over_worktrees`); it is kept as a
+  that one (`HostFolders::hand_over`), whose listing is used first
+  (`take_over_worktrees`); it is kept as a
   repository from then on if it was not, as when a folder is added that turns
   out to be one, and linked to the one here with its remote. One that is kept by
   another path is still that one (`kept_main`). A worktree of a bare repository
-  stays as a plain folder (`HostFolders::make_plain`), as such a one does when
+  stays as a plain folder (`HostFolders::hand_over` to none), as such a one does when
   it is added, and so does one that the path leads to through a link, which git
   lists by another path. Neither side alone tells whose worktree a folder is.
   The folder of a worktree that was copied names a repository too, so git's
@@ -119,9 +120,20 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   path the host cannot tell about (`unsure`) is not closed either; it stays in
   `host_worktrees_in_doubt` until the answer is used, or it would be asked about
   again at once, without end.
+- **Two repositories can list one path**, as git does list such a locked
+  worktree. So a listing does not take over a worktree that is kept for another
+  repository: `sync_worktrees` returns it as `contested`, and the host is asked
+  whose it is, as for one in doubt. Only then does it change hands and lose its
+  old issue and pull requests, in the regular sync too. While the stale record is
+  there, every sync asks. The answer to that is used without asking about others
+  that are contested in it (`apply_listed_again`), or two repositories that each
+  list one of the other's would have the host asked without end. If the old
+  repository is gone and lists nothing (`ListedAgain::listed` is none), the
+  worktree still goes to the new one. A worktree that New Worktree just made is
+  handed over at once, as Tempest knows whose it is.
 - **Where nothing can be closed.** Code that cannot close what is open in a
   worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
-  forgets nothing. So does the New Worktree dialog when `start_worktree` has a
+  forgets nothing, and takes over what another repository had there. So does the New Worktree dialog when `start_worktree` has a
   `list_error`, as it then lists the new worktree alone (see "Making one").
 - **Listings can be used in another order than they were asked for in.** The
   sync asks every repository of a host and uses the answers together at the

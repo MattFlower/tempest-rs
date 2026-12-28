@@ -11,7 +11,7 @@
 //! by choice, or because this Mac is busy (`tempest_core::placement`) and
 //! a host that takes work has room.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -1131,6 +1131,21 @@ impl AppView {
                 core.host_folders.prefer_repo(machine, &started.repo);
             }
         });
+        self.core.update(cx, |core, cx| {
+            // Made where another repository's was, which is gone then.
+            let StartedHostWorktree { repo, created, listed, .. } = &started;
+            let path = hosts::host_path(machine, &created.path).unwrap_or_default();
+            let folders = &mut core.host_folders;
+            let owner = folders.find(&path).and_then(|folder| folder.repo.clone());
+            let Some(owner) = owner.filter(|owner| owner != repo) else {
+                return;
+            };
+            let made = listed.worktrees.iter().find(|worktree| worktree.path == created.path);
+            let to = (repo.as_str(), made.and_then(|made| made.branch.as_deref()));
+            if folders.hand_over(machine, &owner, &created.path, Some(to), listed.asked) {
+                core.forget_replaced_worktrees(&[path], cx);
+            }
+        });
         if started.list_error.is_none() {
             let listed = &started.listed;
             self.apply_listed_worktrees(machine, &started.repo, listed, &[], window, cx);
@@ -1171,7 +1186,8 @@ impl AppView {
     /// lists, letting go of what was open in any that are gone. One that is
     /// not listed is only let go of if it is in `said_gone`
     /// ([`hosts::HostFolders::sync_worktrees`]); for the others git is asked
-    /// again.
+    /// again. So is it, before anything changes, about one that is kept for
+    /// another repository.
     pub(super) fn apply_listed_worktrees(
         &mut self,
         machine: &str,
@@ -1181,19 +1197,42 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let SyncedWorktrees { gone, in_doubt, changed } = self.core.update(cx, |core, _| {
-            core.host_folders.sync_worktrees(machine, repo, listed, said_gone)
-        });
-        self.core.update(cx, |core, cx| core.forget_host_issues(&gone, cx));
-        for path in gone {
-            self.forget_host_folder(&path, window, cx);
-        }
+        let SyncedWorktrees { in_doubt, contested, changed, .. } =
+            self.use_listed_worktrees(machine, repo, listed, said_gone, window, cx);
         self.ask_for_worktrees_again(machine, repo, in_doubt, window, cx);
+        let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (path, owner) in contested {
+            by_owner.entry(owner).or_default().push(path);
+        }
+        for (owner, paths) in by_owner {
+            self.ask_for_worktrees_again(machine, &owner, paths, window, cx);
+        }
         changed
     }
 
+    /// [`Self::apply_listed_worktrees`] without asking again.
+    fn use_listed_worktrees(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        listed: &HostListing,
+        said_gone: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SyncedWorktrees {
+        let synced = self.core.update(cx, |core, cx| {
+            let synced = core.host_folders.sync_worktrees(machine, repo, listed, said_gone);
+            core.forget_host_issues(&synced.gone, cx);
+            synced
+        });
+        for path in &synced.gone {
+            self.forget_host_folder(path, window, cx);
+        }
+        synced
+    }
     /// Ask a host's git once more which worktrees a repository has, and let go
-    /// of those `in_doubt` that it still does not list. One that was made again
+    /// of those `in_doubt` that it still does not list. They were not listed for
+    /// it, or were for another repository too. One that was made again
     /// from another repository stays open and goes to that one, which is kept
     /// from then on if it was not. It is not asked about one that it is being
     /// asked about already.
@@ -1264,16 +1303,20 @@ impl AppView {
                 // repository's any more then.
                 let mut changed = false;
                 for (there, listed) in &again.others {
-                    changed |= this
-                        .take_over_worktrees(&machine, &repo, there, listed, &origins, window, cx);
+                    changed |= this.take_over_worktrees(
+                        &machine, &repo, there, listed, &told, &origins, window, cx,
+                    );
                 }
                 this.core.update(cx, |core, _| {
                     for path in &again.plain {
-                        changed |= core.host_folders.make_plain(&machine, &repo, path, again.asked);
+                        changed |=
+                            core.host_folders.hand_over(&machine, &repo, path, None, again.asked);
                     }
                 });
-                changed |=
-                    this.apply_listed_worktrees(&machine, &repo, &again.listed, &told, window, cx);
+                // Not known when that one is gone itself: the others stay then.
+                if let Some(listed) = &again.listed {
+                    changed |= this.apply_listed_again(&machine, &repo, listed, &told, window, cx);
+                }
                 replaced.retain(|path| is_ours(this, path, cx) == Some(false));
                 this.core.update(cx, |core, cx| core.forget_replaced_worktrees(&replaced, cx));
                 if changed {
@@ -1295,7 +1338,9 @@ impl AppView {
     /// Use what git lists for the repository `there`, which has a worktree now
     /// where `repo` had one. If it is not kept yet, it is from now on, as when a
     /// folder that is added turns out to be a repository: the worktree is shown
-    /// under it. Not if that one was closed here meanwhile.
+    /// under it. Not if that one was closed here meanwhile. `told` are the
+    /// worktrees of `repo` that the host was asked about: of these, it lists only
+    /// its own.
     #[allow(clippy::too_many_arguments)]
     fn take_over_worktrees(
         &mut self,
@@ -1303,6 +1348,7 @@ impl AppView {
         repo: &str,
         there: &RepoProbe,
         listed: &HostListing,
+        told: &[String],
         origins: &[(String, String)],
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1320,7 +1366,42 @@ impl AppView {
             });
             has_one && folders.add_repo(found).is_some()
         });
-        is_wanted && self.apply_listed_worktrees(machine, &there.main, listed, &[], window, cx)
+        if !is_wanted {
+            return false;
+        }
+        let mut changed = false;
+        self.core.update(cx, |core, _| {
+            let folders = &mut core.host_folders;
+            for worktree in &listed.worktrees {
+                let path = worktree.path.as_str();
+                // Its main checkout can be kept by another path.
+                if hosts::host_path(machine, path).is_some_and(|path| told.contains(&path))
+                    && folders.kept_path_of(machine, &there.main, listed, path) == path
+                {
+                    let to = (there.main.as_str(), worktree.branch.as_deref());
+                    changed |= folders.hand_over(machine, repo, path, Some(to), listed.asked);
+                }
+            }
+        });
+        changed | self.apply_listed_again(machine, &there.main, listed, &[], window, cx)
+    }
+
+    /// [`Self::apply_listed_worktrees`] for an answer to being asked again. It
+    /// leaves worktrees that are kept for other repositories to the next sync:
+    /// two that each list one of the other's would have the host asked in turns
+    /// without end.
+    fn apply_listed_again(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        listed: &HostListing,
+        said_gone: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let synced = self.use_listed_worktrees(machine, repo, listed, said_gone, window, cx);
+        self.ask_for_worktrees_again(machine, repo, synced.in_doubt, window, cx);
+        synced.changed
     }
 
     /// Save and show what a host's git was found to list.
@@ -2285,6 +2366,38 @@ mod tests {
         });
     }
 
+    /// Tempest makes a worktree where one of another repository was, before the
+    /// regular check has found that one gone.
+    #[gpui_kit::test]
+    fn a_worktree_made_where_another_repository_had_one_is_its_own(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let start = std::time::Instant::now();
+        let task = "ssh://box/w/task";
+        for list_error in [None, Some("connection lost")] {
+            view.update_in(cx, |app, window, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders = Default::default();
+                    let repo = serde_json::json!({ "machine": "box", "path": "/a", "name": "a" });
+                    core.host_folders.add_repo(serde_json::from_value(repo).unwrap());
+                    let theirs = listing(start, 0, &["/a", "/w/task"]);
+                    core.host_folders.add_listed("box", "/a", &theirs);
+                    let link = serde_json::json!({ task: {
+                        "source": "linear", "number": 1, "title": "A bug", "identifier": "TEM-1",
+                        "url": "https://linear.app/tempest-rs/issue/TEM-1",
+                    } });
+                    core.issue_links = serde_json::from_value(link).unwrap();
+                });
+                task_is_made(app, listing(start, 2, &["/r", "/w/task"]), list_error, window, cx);
+                let core = app.core.read(cx);
+                let folder = core.host_folders.find(task).expect("it is in the sidebar");
+                assert_eq!(folder.repo.as_deref(), Some("/r"), "{list_error:?}");
+                assert!(core.issue_links.is_empty(), "{list_error:?}");
+            });
+        }
+    }
+
     /// What the host lists once a worktree is made there is all it has: one
     /// that was deleted there meanwhile is closed, once git says so again.
     #[gpui_kit::test]
@@ -2675,6 +2788,34 @@ mod tests {
         assert_eq!(shown_with(cx), Some(a.clone()));
         assert_eq!(terminals(cx), opened);
         assert!(!is_still_for(cx));
+
+        //    So it is in the regular check, which asks both, whichever is first.
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            is_for(cx);
+            delete(from);
+            make(to);
+            view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+            eventually(cx, "it is the other one's", |cx| shown_with(cx).as_ref() == Some(to));
+            assert_eq!(terminals(cx), opened);
+            assert!(!is_still_for(cx));
+        }
+
+        //    Git goes on listing a locked one whose folder is gone. It does not
+        //    take the place, the ticket or the pull request of the one there.
+        delete(&a);
+        make(&b);
+        git(b.as_ref(), &["worktree", "lock", &folder]);
+        std::fs::remove_dir_all(&folder).unwrap();
+        make(&a);
+        is_for(cx);
+        for _ in 0..2 {
+            use_list_of(&b, cx);
+            assert_eq!(shown_with(cx), Some(a.clone()));
+            assert!(is_still_for(cx));
+        }
+        assert_eq!(terminals(cx), opened);
+        git(b.as_ref(), &["worktree", "unlock", &folder]);
+        std::fs::remove_dir_all(far_home.join("b/.git/worktrees/task")).unwrap();
 
         // 3. The host cannot tell what is there: nothing is closed, and it is
         //    not asked over and over.

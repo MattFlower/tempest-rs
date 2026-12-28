@@ -32,7 +32,7 @@ use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, Paths};
 use tempest_core::host_helpers::HostHelperPaths;
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees::{
-    self, Cloned, HostRunner, RemoteId, RepoProbe, StartHostWorktree, TakenNames,
+    self, Cloned, HostRemoval, HostRunner, RemoteId, RepoProbe, StartHostWorktree, TakenNames,
 };
 use tempest_core::hosts::{self, HostFolders, HostListing, HostRepo};
 use tempest_core::issue::{
@@ -800,8 +800,13 @@ impl TicketHosts {
             Ok(linked) => linked,
             Err(what) => {
                 let branch = Some(started.created.branch.as_str());
-                let removed =
-                    host_worktrees::remove_worktree(&*runner, &started.repo, &folder, true, branch);
+                let removed = host_worktrees::remove_worktree(
+                    &*runner,
+                    &started.repo,
+                    &folder,
+                    HostRemoval::Forced,
+                    branch,
+                );
                 let left = match removed {
                     Ok(None) => None,
                     Ok(Some(error)) => Some(format!(
@@ -933,7 +938,13 @@ impl TicketHosts {
         }
         let HostTicketWorktree { kept: KeptOnHost { repo, .. }, folder, branch, .. } = made;
         let runner = self.runner(&repo.machine)?;
-        host_worktrees::remove_worktree(&*runner, &repo.path, folder, true, Some(branch))?;
+        host_worktrees::remove_worktree(
+            &*runner,
+            &repo.path,
+            folder,
+            HostRemoval::Forced,
+            Some(branch),
+        )?;
         placement::release_worktree(&self.paths, &made.path);
         self.own.borrow_mut().retain(|own| *own != made.path);
         let _ = IssueLinkStore::update_if_changed(&self.paths, |links| links.remove(&made.path));

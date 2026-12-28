@@ -328,6 +328,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.
+  Forced, it also deletes commits and stashes that only a submodule in it has,
+  so the question tells of those as well (`has_commits_only_in_submodules`).
+  `HostRemoval` says what was agreed to: with `WithChanges` they are looked for
+  once more right before the removal, and keep the worktree. A script on the host
+  lists the submodules' repositories and the logs of their `HEAD`. What these
+  mean is decided by the code for local worktrees (`vcs::has_own_commits`), and
+  one test runs the same cases through both.
   The main checkout's × takes the repository and its worktrees out of the
   sidebar and touches nothing on the host. A plain folder's × is as before.
 - **Placement.** Why reservations: a host's load average and its count
@@ -468,8 +475,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   Keep checks a host contestant by finding it in its host's
   `git worktree list` at its path on its branch (`WinnerIdentity::Host`),
   counts its agents there as busy (`is_worktree_agent_busy` with host
-  addresses), asks once for all losers on hosts (`delete_host_losers`),
-  removes them with `remove_worktree`, and then goes on to the local
+  addresses), asks once for all losers on hosts (`delete_host_losers`, which
+  names those with uncommitted changes or a submodule's commits), removes them
+  with `remove_worktree`, and then goes on to the local
   losers' Archive dialogs as before.
 
 ## Files, editor and Git over herdr-core

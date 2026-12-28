@@ -574,8 +574,7 @@ impl GitProvider {
         Ok(())
     }
 
-    /// Whether a submodule's repository has commits or a stash that, as far as
-    /// it knows, are on no branch of a remote.
+    /// Whether a submodule's repository has commits of its own ([`has_own_commits`]).
     fn has_commits_on_no_remote(&self, git_dir: &Path) -> Result<bool, VcsError> {
         // Its own work tree can be gone, which is an error. Any other will do.
         let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
@@ -593,75 +592,88 @@ impl GitProvider {
             Err(_) if dir.join("reftable").is_dir() => self.reftable_log(dir, dir != git_dir),
             Err(_) => String::new(),
         });
-        let logs: Vec<String> = logs.collect();
-        let log = HeadLog::parse(&logs);
-        // The commits they are on, which can be on no branch. The files do not
-        // say it in every format a repository can have.
-        let worktrees = run(&["worktree", "list", "--porcelain"])?;
-        let heads = worktrees.lines().filter_map(|line| line.strip_prefix("HEAD "));
-        let heads: Vec<&str> = heads.filter(|head| head.bytes().any(|byte| byte != b'0')).collect();
-
-        // Its branches and its stash. Without a log from the start it cannot be
-        // told where the commits it is on and the tagged ones came from, so
-        // those count too.
-        let mut kept = vec!["rev-list", "--max-count=1"];
-        kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
-        if !log.is_whole {
-            kept.push("--tags");
-            kept.extend(&heads);
-        }
-        kept.extend(["--not", "--remotes"]);
-        if !run(&kept)?.trim().is_empty() {
-            return Ok(true);
-        }
-        if log.made_here.is_empty() {
-            return Ok(false);
-        }
-        // What is on no branch: the commits it is on, those that were left
-        // without one, which the repository around it can still point to, and
-        // tagged ones. Most of these came from the remote, as with a submodule
-        // that is kept at a tag or was fetched by commit. The log tells.
-        let made_here = |found: String| found.lines().any(|it| log.made_here.contains(it));
-        let mut loose = vec!["rev-list", "--tags"];
-        loose.extend(&heads);
-        loose.extend(["--not", "--remotes"]);
-        if made_here(run(&loose)?) {
-            return Ok(true);
-        }
-        // Git may have deleted these by now. Anything else that is missing is
-        // damage, and an error: what is left of it is not to be deleted.
-        let mut left = vec!["rev-list", "--ignore-missing"];
-        left.extend(&log.left_loose);
-        left.extend(["--not", "--remotes"]);
-        Ok(!log.left_loose.is_empty() && made_here(run(&left)?))
+        has_own_commits(run, &logs.collect::<Vec<String>>())
     }
-}
 
-impl GitProvider {
-    /// The log of `HEAD` where it is in no file, written as it would be in one.
-    /// Empty if git cannot read it.
+    /// The log of `HEAD` where it is in no file ([`log_of_reflog`]). Empty if git
+    /// cannot read it.
     fn reftable_log(&self, git_dir: &Path, is_linked: bool) -> String {
         let args = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
         let show = ["reflog", "show", "--no-show-signature", "--format=%H%x09%gs", "HEAD", "--"];
         let entries = self.run(&[&args[..], &show].concat(), &self.repo_path).unwrap_or_default();
-        let mut log = String::new();
-        let mut from = None;
-        // The newest is first, and none says where `HEAD` was before.
-        for (to, message) in
-            entries.lines().rev().map(|line| line.split_once('\t').unwrap_or((line, "")))
-        {
-            let from = from.replace(to).unwrap_or_else(|| {
-                let is_first = message.starts_with("clone: ")
-                    || message.starts_with("commit (initial)")
-                    || (is_linked && message.is_empty());
-                if is_first { "0" } else { "dropped" }
-            });
-            // Without a message there is no tab, as when a worktree is made.
-            let tab = if message.is_empty() { "" } else { "\t" };
-            log.push_str(&format!("{from} {to} {tab}{message}\n"));
-        }
-        log
+        log_of_reflog(&entries, is_linked)
     }
+}
+
+/// Whether a repository has commits or a stash that, as far as it knows, are on
+/// no branch of a remote. `run` is git in it, wherever it is, and `logs` are
+/// those of `HEAD` in it and in each of its worktrees, empty where there is none.
+pub(crate) fn has_own_commits<E>(
+    run: impl Fn(&[&str]) -> Result<String, E>,
+    logs: &[String],
+) -> Result<bool, E> {
+    let log = HeadLog::parse(logs);
+    // The commits they are on, which can be on no branch. The files do not
+    // say it in every format a repository can have.
+    let worktrees = run(&["worktree", "list", "--porcelain"])?;
+    let heads = worktrees.lines().filter_map(|line| line.strip_prefix("HEAD "));
+    let heads: Vec<&str> = heads.filter(|head| head.bytes().any(|byte| byte != b'0')).collect();
+
+    // Its branches and its stash. Without a log from the start it cannot be
+    // told where the commits it is on and the tagged ones came from, so
+    // those count too.
+    let mut kept = vec!["rev-list", "--max-count=1"];
+    kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
+    if !log.is_whole {
+        kept.push("--tags");
+        kept.extend(&heads);
+    }
+    kept.extend(["--not", "--remotes"]);
+    if !run(&kept)?.trim().is_empty() {
+        return Ok(true);
+    }
+    if log.made_here.is_empty() {
+        return Ok(false);
+    }
+    // What is on no branch: the commits it is on, those that were left
+    // without one, which the repository around it can still point to, and
+    // tagged ones. Most of these came from the remote, as with a submodule
+    // that is kept at a tag or was fetched by commit. The log tells.
+    let made_here = |found: String| found.lines().any(|it| log.made_here.contains(it));
+    let mut loose = vec!["rev-list", "--tags"];
+    loose.extend(&heads);
+    loose.extend(["--not", "--remotes"]);
+    if made_here(run(&loose)?) {
+        return Ok(true);
+    }
+    // Git may have deleted these by now. Anything else that is missing is
+    // damage, and an error: what is left of it is not to be deleted.
+    let mut left = vec!["rev-list", "--ignore-missing"];
+    left.extend(&log.left_loose);
+    left.extend(["--not", "--remotes"]);
+    Ok(!log.left_loose.is_empty() && made_here(run(&left)?))
+}
+
+/// What `git reflog show --format=%H%x09%gs HEAD` printed, written as it would be
+/// in the file of that log.
+pub(crate) fn log_of_reflog(entries: &str, is_linked: bool) -> String {
+    let mut log = String::new();
+    let mut from = None;
+    // The newest is first, and none says where `HEAD` was before.
+    for (to, message) in
+        entries.lines().rev().map(|line| line.split_once('\t').unwrap_or((line, "")))
+    {
+        let from = from.replace(to).unwrap_or_else(|| {
+            let is_first = message.starts_with("clone: ")
+                || message.starts_with("commit (initial)")
+                || (is_linked && message.is_empty());
+            if is_first { "0" } else { "dropped" }
+        });
+        // Without a message there is no tab, as when a worktree is made.
+        let tab = if message.is_empty() { "" } else { "\t" };
+        log.push_str(&format!("{from} {to} {tab}{message}\n"));
+    }
+    log
 }
 
 /// What the logs of a repository's `HEAD`, one for each of its worktrees, tell
@@ -1378,9 +1390,36 @@ fn parse_worktree_list(output: &[u8], end: u8) -> Vec<WorktreeEntry> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::host_worktrees::{self, HostRunner, RunOutput};
 
+    /// A host that is this machine.
+    struct Here;
+
+    impl HostRunner for Here {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            _within: std::time::Duration,
+        ) -> Result<RunOutput, String> {
+            let mut command = std::process::Command::new(argv[0]);
+            command.args(&argv[1..]).current_dir(cwd.unwrap());
+            let out = command.output().map_err(|error| error.to_string())?;
+            Ok(RunOutput {
+                code: out.status.code(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                truncated: false,
+                stdout_lossy: std::str::from_utf8(&out.stdout).is_err(),
+            })
+        }
+    }
+
+    /// Here and on a host the same is found.
     #[test]
     fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
+        let on_host =
+            |path: &Path| host_worktrees::has_commits_only_in_submodules(&Here, path_str(path));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let sh = |dir: &Path, script: &str| {
@@ -1474,6 +1513,7 @@ mod tests {
             sh(&root.join("app"), &add);
             sh(&path, script);
             assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(expected), "{what}");
+            assert_eq!(on_host(&path), Ok(expected), "on a host: {what}");
         }
 
         // Of a damaged branch or `HEAD` it cannot be told, which is no "no".
@@ -1493,6 +1533,7 @@ mod tests {
             );
             sh(&path, &script);
             assert!(provider.has_commits_only_in_submodules(&path).is_err(), "{name}");
+            assert!(on_host(&path).is_err(), "on a host: {name}");
         }
 
         // Without files for `HEAD` and its log.
@@ -1511,7 +1552,11 @@ mod tests {
              git add reftable 2> /dev/null; new reftable",
         );
         // Tags that are on no branch came with it.
-        let has_own = || provider.has_commits_only_in_submodules(&root.join("app"));
+        let has_own = || {
+            let found = provider.has_commits_only_in_submodules(&root.join("app"));
+            assert_eq!(on_host(&root.join("app")).ok(), found.clone().ok());
+            found
+        };
         assert_eq!(has_own(), Ok(false));
         for (script, expected) in [
             ("new own", true),

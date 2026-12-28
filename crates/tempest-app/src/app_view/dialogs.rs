@@ -943,7 +943,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, false, false, None, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(worktree, false, false, None, None, None, None, Vec::new(), window, cx);
     }
 
     /// Archive under the name the Worktree Manager gives it: the same
@@ -954,17 +954,20 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, true, false, None, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(worktree, true, false, None, None, None, None, Vec::new(), window, cx);
     }
 
     /// Offer to delete a sibling contestant worktree from "Keep this one",
-    /// carrying any uncommitted-changes warning, recorded worktree identity,
-    /// keep context, and the remaining confirmation queue.
+    /// carrying the warning about what is lost with it, whether that tells of
+    /// commits in a submodule (`None` if it says that it could not be told), the
+    /// recorded worktree identity, keep context, and the remaining confirmation
+    /// queue.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_delete_worktree_for_keep(
         &mut self,
         worktree: Worktree,
         dirty_warning: Option<String>,
+        submodules: Option<bool>,
         expected_identity: WorktreeIdentity,
         keep_context: KeepContext,
         keep_queue: Vec<KeepDeleteCandidate>,
@@ -978,6 +981,7 @@ impl AppView {
             Some(expected_identity),
             Some(keep_context),
             dirty_warning,
+            submodules,
             keep_queue,
             window,
             cx,
@@ -993,6 +997,7 @@ impl AppView {
         expected_identity: Option<WorktreeIdentity>,
         keep_context: Option<KeepContext>,
         dirty_warning: Option<String>,
+        submodules: Option<bool>,
         keep_queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1035,7 +1040,7 @@ impl AppView {
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
                     uncommitted: from_keep.then_some(dirty_warning.is_some()),
-                    submodules: from_keep.then_some(false),
+                    submodules,
                     deleting,
                     from_keep,
                     expected_identity,
@@ -1057,7 +1062,7 @@ impl AppView {
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
                 uncommitted: from_keep.then_some(dirty_warning.is_some()),
-                submodules: from_keep.then_some(false),
+                submodules,
                 deleting,
                 from_keep,
                 expected_identity,

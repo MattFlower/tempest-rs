@@ -2211,15 +2211,138 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
+/// Run at the top of a worktree: prints `G` and the folder of each repository its
+/// submodules have, also of those not checked out just now, and after it the logs
+/// of `HEAD` in it and in each of its own worktrees: `L` and what is in the file,
+/// or `R` and what git makes of one that is in no file. Each ends in a NUL, as
+/// does the `.` that comes last. `!` stands for what could not be looked at.
+///
+/// A submodule can be told of twice: git keeps most in the worktree's `modules`,
+/// but one can have its repository in its own directory. The folders are written
+/// as git does, for git to find them on Windows too.
+const SUBMODULES_SCRIPT: &str = r#"
+head_log() {
+  if [ -f "$1/logs/HEAD" ]; then
+    printf L; cat -- "$1/logs/HEAD"
+  elif [ -d "$1/reftable" ]; then
+    printf R
+    git --git-dir "$1" --work-tree . reflog show --no-show-signature --format=%H%x09%gs HEAD --
+  else
+    printf L
+  fi
+  printf '\0'
+}
+tell() (
+  printf 'G%s\0' "$1"
+  head_log "$1"
+  for at in "$1"/worktrees/*; do
+    if [ -f "$at/HEAD" ] || [ -f "$at/gitdir" ]; then head_log "$at"; fi
+  done
+)
+stored() (
+  for at in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ -L "$at" ] || [ ! -d "$at" ]; then continue; fi
+    if [ -f "$at/HEAD" ] && [ -d "$at/objects" ]; then
+      stored "$at/modules"
+      tell "$at"
+    else
+      stored "$at"
+    fi
+  done
+)
+tab=$(printf '\t')
+checked_out() (
+  { git -C "$1" -c core.quotePath=false ls-files --stage || echo '160000 '; } |
+    sed -n 's/^160000 //p' |
+    while IFS= read -r link; do
+      at=${link#*"$tab"}
+      case $at in "$link" | \"*) printf '!\0'; continue ;; esac
+      [ -e "$1/$at/.git" ] || continue
+      dir=$(git -C "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+      tell "$dir"
+      checked_out "$1/$at"
+    done
+)
+own=$(git rev-parse --absolute-git-dir) || exit 2
+stored "$own/modules"
+checked_out .
+printf '.\0'"#;
+
+/// Whether removing a worktree would delete the only copy of commits or stashes
+/// made in a submodule, of which `git status` says nothing: the submodule's
+/// repository is deleted with it. As for one here
+/// ([`crate::vcs::VcsProvider::has_commits_only_in_submodules`]).
+pub fn has_commits_only_in_submodules(
+    runner: &dyn HostRunner,
+    worktree: &str,
+) -> Result<bool, String> {
+    let unsure = || "The host could not say what the submodules in it have".to_owned();
+    let out = runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT], Some(worktree), SLOW)?;
+    // What a commit is called in a log need not be UTF-8, which does not matter.
+    // Of a folder that is not, git finds nothing, and says so.
+    let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
+    let mut repositories: Vec<(&str, Vec<String>)> = Vec::new();
+    for record in told.ok_or_else(unsure)?.split_terminator('\0') {
+        let logs = repositories.last_mut().map(|(_, logs)| logs);
+        match (record.get(..1), logs) {
+            (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
+            (Some("L"), Some(logs)) => logs.push(record[1..].to_owned()),
+            (Some("R"), Some(logs)) => {
+                let is_linked = !logs.is_empty();
+                logs.push(crate::vcs::log_of_reflog(&record[1..], is_linked));
+            }
+            _ => return Err(unsure()),
+        }
+    }
+    repositories.sort();
+    repositories.dedup();
+    for (git_dir, logs) in &repositories {
+        // Its own work tree can be gone, which is an error. Any other will do.
+        let run = |args: &[&str]| {
+            let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
+            git_ok_allow_lossy(runner, worktree, &args, SLOW)
+        };
+        if crate::vcs::has_own_commits(run, logs)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What may be lost with a worktree that is removed from a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRemoval {
+    /// Nothing. Git keeps one with uncommitted changes, and any with submodules.
+    Unforced,
+    /// Its uncommitted changes, but no commits or stashes that only a submodule
+    /// in it has.
+    WithChanges,
+    /// Everything.
+    Forced,
+}
+
+impl HostRemoval {
+    /// What was agreed to by somebody who was told whether it has uncommitted
+    /// changes and whether a submodule has commits of its own, or, for `None`,
+    /// that this could not be found out and any would be lost.
+    pub fn agreed(changes: Option<bool>, submodules: Option<bool>) -> Self {
+        match (changes, submodules) {
+            (Some(false), _) => HostRemoval::Unforced,
+            (_, Some(false)) => HostRemoval::WithChanges,
+            _ => HostRemoval::Forced,
+        }
+    }
+}
+
 /// Remove a worktree from a machine: its directory, and its branch when
-/// asked. The main checkout is never removed. With uncommitted changes it
-/// is removed only with `force`. A branch that could not be deleted is
+/// asked. The main checkout is never removed. What would be lost with it and
+/// `removal` does not allow for keeps it. A branch that could not be deleted is
 /// reported, the worktree being gone all the same.
 pub fn remove_worktree(
     runner: &dyn HostRunner,
     repo: &str,
     worktree: &str,
-    force: bool,
+    removal: HostRemoval,
     delete_branch: Option<&str>,
 ) -> Result<Option<String>, String> {
     if worktree == repo {
@@ -2235,8 +2358,14 @@ pub fn remove_worktree(
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
+    // Made since the user was asked, or since it was looked for.
+    if removal == HostRemoval::WithChanges && has_commits_only_in_submodules(runner, worktree)? {
+        return Err("A submodule in it has commits or stashes that are on no remote branch. \
+                    Delete it again to be asked about them"
+            .to_owned());
+    }
     let mut args = vec!["worktree", "remove"];
-    if force {
+    if removal != HostRemoval::Unforced {
         args.push("--force");
     }
     args.extend(["--", worktree]);
@@ -3325,7 +3454,7 @@ mod tests {
                 assert_eq!(shown.branch.as_deref(), Some("new"));
             }
             // It is not this repository's to delete.
-            assert!(remove_worktree(&runner, &b, &side, true, Some("old")).is_err());
+            assert!(remove_worktree(&runner, &b, &side, HostRemoval::Forced, Some("old")).is_err());
             // Not being told in time is not the same as it being this one's.
             let all = [kept.as_str(), &side];
             for (script, untold) in [(OF_OTHERS_SCRIPT, &all[..]), (IS_OWN_SCRIPT, &all[1..])] {
@@ -3335,7 +3464,7 @@ mod tests {
                 unsure.sort_unstable();
                 assert_eq!(unsure, untold);
                 assert!(lists(&listed, &b) && !lists(&listed, &side));
-                assert!(remove_worktree(&slow, &b, &side, true, None).is_err());
+                assert!(remove_worktree(&slow, &b, &side, HostRemoval::Forced, None).is_err());
                 assert_eq!(worktree_at(&slow, &b, &side), Ok(FoundAt::Unsure));
                 folders.add_listed("box", &b, &listed);
                 let shown = folders.find(&format!("ssh://box{side}")).unwrap();
@@ -3454,8 +3583,11 @@ mod tests {
         };
         assert_eq!(at(&task), Some(by_git.clone()));
         assert_eq!((at(&by_git), at(&home)), (Some(by_git.clone()), None));
-        assert!(remove_worktree(&runner, &repo, &task, true, None).is_err());
-        assert_eq!(remove_worktree(&runner, &repo, &by_git, false, Some("task")), Ok(None));
+        assert!(remove_worktree(&runner, &repo, &task, HostRemoval::Forced, None).is_err());
+        assert_eq!(
+            remove_worktree(&runner, &repo, &by_git, HostRemoval::Unforced, Some("task")),
+            Ok(None)
+        );
         assert!(!std::path::Path::new(&by_git).exists());
     }
 
@@ -4302,16 +4434,89 @@ mod tests {
         // Uncommitted work stops a removal unless it is forced.
         sh(&runner, &made.path, "echo draft > c.txt");
         assert_eq!(uncommitted_count(&runner, &made.path), Ok(1));
-        assert!(remove_worktree(&runner, &repo, &made.path, false, Some("feature")).is_err());
+        assert!(
+            remove_worktree(&runner, &repo, &made.path, HostRemoval::Unforced, Some("feature"))
+                .is_err()
+        );
         assert!(Path::new(&made.path).exists());
-        assert_eq!(remove_worktree(&runner, &repo, &made.path, true, Some("feature")), Ok(None));
+        assert_eq!(
+            remove_worktree(&runner, &repo, &made.path, HostRemoval::Forced, Some("feature")),
+            Ok(None)
+        );
         assert!(!Path::new(&made.path).exists());
         let branches = git_ok(&runner, &repo, &["branch", "--list", "feature"], QUICK).unwrap();
         assert!(branches.trim().is_empty());
 
         // Never the main checkout, and never a folder that is not a worktree.
-        assert!(remove_worktree(&runner, &repo, &repo, true, None).is_err());
-        assert!(remove_worktree(&runner, &repo, &home, true, None).is_err());
+        assert!(remove_worktree(&runner, &repo, &repo, HostRemoval::Forced, None).is_err());
+        assert!(remove_worktree(&runner, &repo, &home, HostRemoval::Forced, None).is_err());
+    }
+
+    #[test]
+    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        sh(&runner, &home, &format!("git clone -q {remote} app"));
+        let repo = format!("{home}/app");
+        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
+        // One whose name git would write in quotes unless told otherwise, one in
+        // a folder, and one that has its repository in its own directory.
+        let add = "git -c protocol.file.allow=always submodule --quiet add";
+        let make = |name: &str| {
+            let at = format!("{home}/{name}");
+            sh(&runner, &repo, &format!("git worktree add -q {at}"));
+            assert_eq!(commits(&at), Ok(false), "without any");
+            let script = format!(
+                "{add} {remote} 'libé one' && {add} {remote} deep/er/lib && git clone -q {remote} own \
+                 && git -c advice.addEmbeddedRepo=false add own && git commit -q -m submodules"
+            );
+            sh(&runner, &at, &script);
+            assert_eq!(commits(&at), Ok(false), "as they were cloned");
+            at
+        };
+        let stash = "echo stashed > a.txt && git stash -q";
+
+        let at = make("stashed");
+        for lib in ["libé one", "deep/er/lib", "own"] {
+            let lib = format!("{at}/{lib}");
+            sh(&runner, &lib, stash);
+            // Which git does not count as a change.
+            assert_eq!((uncommitted_count(&runner, &at), commits(&at)), (Ok(0), Ok(true)), "{lib}");
+            sh(&runner, &lib, "git stash drop -q");
+            assert_eq!(commits(&at), Ok(false), "{lib}");
+        }
+        // Git keeps one with submodules. Being told of changes is not being told
+        // of what is stashed.
+        sh(&runner, &format!("{at}/own"), stash);
+        sh(&runner, &at, "echo draft > draft.txt");
+        for removal in [
+            HostRemoval::agreed(Some(false), Some(true)),
+            HostRemoval::agreed(Some(true), Some(false)),
+            HostRemoval::agreed(None, Some(false)),
+        ] {
+            assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err(), "{removal:?}");
+            assert_eq!(commits(&at), Ok(true));
+        }
+        for told in [Some(true), None] {
+            assert_eq!(HostRemoval::agreed(Some(true), told), HostRemoval::Forced);
+        }
+        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Forced, None), Ok(None));
+        assert!(!Path::new(&at).exists());
+
+        // With none stashed, being told of the changes is enough.
+        let at = make("changed");
+        sh(&runner, &at, "echo draft > draft.txt");
+        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None), Ok(None));
+        assert!(!Path::new(&at).exists());
+
+        // What cannot be looked at is no "no", and keeps it.
+        let at = make("unsure");
+        sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
+        sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
+        assert!(commits(&at).is_err());
+        let removal = HostRemoval::WithChanges;
+        assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
+        assert!(Path::new(&at).join("draft.txt").exists());
     }
 
     #[test]
@@ -4827,7 +5032,8 @@ mod tests {
         assert_eq!(list_worktrees(&unsure, &saved).unwrap().moved, main(&saved, false));
         assert_eq!(list_worktrees(&runner, &moved).unwrap().moved, None);
         // By git's path, it is still not removed as a worktree of the clone.
-        let refused = remove_worktree(&runner, &saved, &moved, false, None).unwrap_err();
+        let refused =
+            remove_worktree(&runner, &saved, &moved, HostRemoval::Unforced, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
 
         // A link to a worktree, or into the checkout, is not one to it.
@@ -4851,9 +5057,13 @@ mod tests {
         // Nor is a folder in the checkout the checkout.
         let sub = format!("{home}/sub");
         assert_eq!(list_worktrees(&runner, &sub).unwrap().moved, main(&sub, true));
-        let refused = remove_worktree(&runner, &task, &moved, false, None).unwrap_err();
+        let refused =
+            remove_worktree(&runner, &task, &moved, HostRemoval::Unforced, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
-        assert_eq!(remove_worktree(&runner, &task, &started.created.path, false, None), Ok(None));
+        assert_eq!(
+            remove_worktree(&runner, &task, &started.created.path, HostRemoval::Unforced, None),
+            Ok(None)
+        );
         // Also one whose name goes on in another line.
         let broken = format!("{moved}\nblue");
         std::fs::rename(&moved, &broken).unwrap();
@@ -4961,7 +5171,7 @@ mod tests {
         assert_eq!(listed(), made);
         // By that path it is removed, and the others stay.
         let gone = format!("{home}/wt\nbare");
-        assert_eq!(remove_worktree(&runner, &repo, &gone, false, None), Ok(None));
+        assert_eq!(remove_worktree(&runner, &repo, &gone, HostRemoval::Unforced, None), Ok(None));
         made.retain(|(path, _)| *path != gone);
         assert_eq!(listed(), made);
     }

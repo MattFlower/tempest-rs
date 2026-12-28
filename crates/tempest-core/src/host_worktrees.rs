@@ -924,11 +924,15 @@ enum NowThere {
 
 /// Run in a worktree: whether it is the one that git keeps for its `.git` file,
 /// which names a folder of the repository that in turn names the worktree. 1 for
-/// a copy of its folder, whose file is the same. A main checkout has none.
+/// a copy of its folder, whose file is the same. A main checkout, whose `.git`
+/// is the repository's own, has no such record. As git does, this leaves out
+/// spaces and line ends after the path.
 const IS_OWN_SCRIPT: &str = "\
-here=$(pwd -P) && kept=$(git rev-parse --absolute-git-dir) || exit 2
-[ -e \"$kept/gitdir\" ] || exit 0
+here=$(pwd -P) && kept=$(git rev-parse --path-format=absolute --git-dir) || exit 2
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 2
+[ \"$kept\" != \"$common\" ] && [ -e \"$kept/gitdir\" ] || exit 0
 own=$(cat -- \"$kept/gitdir\") && cd -- \"$kept\" || exit 2
+own=${own%\"${own##*[![:space:]]}\"}
 cd -P -- \"${own%/.git}\" 2>/dev/null && [ \"$(pwd -P)\" = \"$here\" ] || exit 1";
 
 /// Ask git once more for the worktrees of `repo`, some of which, at `paths`,
@@ -2481,6 +2485,13 @@ mod tests {
             // Of two answers the later one counts, which is to be its own.
             assert!(other.asked <= listing.asked && listing.answered <= other.listed.asked);
         }
+        // Git takes its record of one with another end of line, too.
+        let record = format!("{b}/.git/worktrees/task/gitdir");
+        let recorded = std::fs::read_to_string(&record).unwrap();
+        std::fs::write(&record, recorded.replace('\n', "\r\n")).unwrap();
+        assert!(lists(&list_worktrees(&runner, &b).unwrap(), &task));
+        assert_eq!(others(&again(&[&a])), [b.as_str()], "a record that ends in \\r\\n");
+        std::fs::write(&record, recorded).unwrap();
         // It has both that are missing: it is one repository.
         let side = format!("{home}/w/side");
         let two = |first: &str, second: &str| {
@@ -2554,6 +2565,9 @@ mod tests {
         // is not kept as a repository.
         sh(&runner, &home, &format!("rm -rf w/task && git clone -q {remote} w/task"));
         assert_eq!(others(&again(&[&a, &b])), [task.as_str()]);
+        // Git keeps no such record of a main checkout: the file is not git's.
+        sh(&runner, &home, "echo old-location > w/task/.git/gitdir");
+        assert_eq!(others(&again(&[&a, &b])), [task.as_str()], "a stray gitdir file");
         sh(&runner, &home, "rm -rf w/task && git -C remote.git worktree add -q -b task ../w/task");
         let bare = again(&[&a, &b]);
         assert_eq!((bare.plain.as_slice(), bare.others.len()), (&[task.clone()][..], 0));

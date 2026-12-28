@@ -1523,16 +1523,21 @@ impl HcClient {
     }
 
     /// The other machines this core has been given, and whether each is
-    /// connected. One that is not is listed, not waited for.
+    /// connected. One that is not is listed, not waited for. An answer with no
+    /// list in it is an error: it does not say that there are none.
     pub fn machines(&self) -> Result<Vec<Machine>, HcError> {
         self.machines_by(None)
     }
 
     /// [`Self::machines`], for a caller who stops waiting at `until`.
     fn machines_by(&self, until: Option<Instant>) -> Result<Vec<Machine>, HcError> {
-        let result = self.send_call("machine.list", json!({}), CALL_TIMEOUT, until)?;
-        let machines =
-            result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut result = self.send_call("machine.list", json!({}), CALL_TIMEOUT, until)?;
+        let Some(Value::Array(machines)) = result.get_mut("machines").map(Value::take) else {
+            return Err(HcError::Refused {
+                kind: "unreadable".into(),
+                message: "herdr-core sent no list of machines that this version can read".into(),
+            });
+        };
         let machines: Vec<Machine> =
             machines.into_iter().filter_map(|machine| Self::machine(machine).ok()).collect();
         self.inner.systems.lock().retain(|name, (id, _)| {

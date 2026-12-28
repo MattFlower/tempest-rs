@@ -306,6 +306,8 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
         eprintln!("skipped: hc is not installed");
         return;
     };
+    use tempest_hc::Spoilt;
+
     let make = |name: &str, socket: &Path| {
         scratch.busy_here();
         let mut control = scratch.control_through(HcClient::connect_socket(socket).unwrap());
@@ -313,13 +315,15 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
         let made = control.create_worktree(params).unwrap();
         (made.machine, made.placement.unwrap())
     };
-    let lost = scratch
-        .core
-        .spoiling_answers(|method| (method == "machine.list").then_some(tempest_hc::Spoilt::Lost));
-    let (machine, why) = make("one", &lost);
-    assert_eq!(machine, None);
-    assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
-    assert!(why.contains("known to have room (the hosts could not be listed), so"), "{why}");
+    // No answer, and one with no list in it.
+    for (name, how) in [("lost", Spoilt::Lost), ("unreadable", Spoilt::Unreadable)] {
+        let spoilt =
+            scratch.core.spoiling_answers(move |method| (method == "machine.list").then_some(how));
+        let (machine, why) = make(name, &spoilt);
+        assert_eq!(machine, None);
+        assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
+        assert!(why.contains("known to have room (the hosts could not be listed), so"), "{why}");
+    }
 
     // Once they can be, the host is chosen.
     assert_eq!(make("two", &scratch.socket).0.as_deref(), Some("box"));

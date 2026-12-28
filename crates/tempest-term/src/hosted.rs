@@ -1278,7 +1278,7 @@ impl SessionHost {
 
     /// End a terminal's program and forget its record. The record cannot go
     /// until the program has, which takes a moment after the kill.
-    fn end(&self, terminal: &HcTerminal) -> Result<(), HcError> {
+    pub fn end(&self, terminal: &HcTerminal) -> Result<(), HcError> {
         if terminal.is_live() {
             self.client.kill(&terminal.address)?;
         }

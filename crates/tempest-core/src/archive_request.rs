@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 
 /// How long a request stands. The label outlives an app that never saw it,
 /// so one found later than this is not acted on.
-pub const REQUEST_LIFETIME: Duration = Duration::from_secs(30);
+pub const REQUEST_LIFETIME: Duration = Duration::from_secs(15);
+
+/// How long the asker waits for its answer: longer than its request stands,
+/// so that one it gave up on is never carried out.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(20);
+const _: () = assert!(ANSWER_WAIT.as_secs() >= REQUEST_LIFETIME.as_secs() + 5);
 
 /// How much of a tab's name an answer carries, and how many tabs.
 const NAME_CHARS: usize = 80;
@@ -23,8 +28,10 @@ const MOST_TABS: usize = 20;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveRequest {
-    /// When it was made, in milliseconds since the epoch. Its answer names it.
+    /// Its own, for its answer to name.
     pub id: u64,
+    /// When it was made, in milliseconds since the epoch.
+    pub at: u64,
     /// Archive even though other tabs are busy.
     #[serde(default)]
     pub confirm_busy: bool,
@@ -34,9 +41,14 @@ pub struct ArchiveRequest {
 }
 
 impl ArchiveRequest {
+    pub fn new(confirm_busy: bool, discard_changes: bool, now_ms: u64) -> ArchiveRequest {
+        let id = uuid::Uuid::new_v4().as_u64_pair().1;
+        ArchiveRequest { id, at: now_ms, confirm_busy, discard_changes }
+    }
+
     /// Whether it is too old to act on.
     pub fn has_lapsed(&self, now_ms: u64) -> bool {
-        u128::from(now_ms.saturating_sub(self.id)) > REQUEST_LIFETIME.as_millis()
+        u128::from(now_ms.saturating_sub(self.at)) > REQUEST_LIFETIME.as_millis()
     }
 }
 
@@ -126,8 +138,9 @@ mod tests {
 
     #[test]
     fn each_thing_in_the_way_is_confirmed_on_its_own() {
-        let ask =
-            |confirm_busy, discard_changes| ArchiveRequest { id: 1, confirm_busy, discard_changes };
+        let ask = |confirm_busy, discard_changes| {
+            ArchiveRequest::new(confirm_busy, discard_changes, 1_000)
+        };
         let on = |request, tabs, changes| ArchiveVerdict::on(&request, busy(tabs), changes);
 
         assert_eq!(on(ask(false, false), 0, false), ArchiveVerdict::Archiving);
@@ -178,11 +191,12 @@ mod tests {
 
     #[test]
     fn a_request_lapses() {
-        let request = ArchiveRequest { id: 1_000, confirm_busy: true, discard_changes: false };
+        let request = ArchiveRequest::new(true, false, 1_000);
+        assert_ne!(request.id, ArchiveRequest::new(true, false, 1_000).id, "each is its own");
         assert_eq!(from_label::<ArchiveRequest>(&to_label(&request)), Some(request));
         assert!(!request.has_lapsed(1_000));
-        assert!(!request.has_lapsed(31_000));
-        assert!(request.has_lapsed(31_001));
+        assert!(!request.has_lapsed(16_000));
+        assert!(request.has_lapsed(16_001));
         // A clock set back does not lapse it.
         assert!(!request.has_lapsed(0));
     }

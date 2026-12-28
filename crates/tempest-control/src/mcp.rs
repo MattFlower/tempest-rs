@@ -1560,7 +1560,7 @@ mod tests {
         assert!(!names(&tools(Some(&no_eval))).contains(&"browser_eval"));
 
         let no_pages = McpToolConfig { show_webpage: Some(false), ..Default::default() };
-        assert_eq!(tools(Some(&no_pages)).len(), 33);
+        assert_eq!(tools(Some(&no_pages)).len(), 34);
         let only_control = McpToolConfig {
             show_webpage: Some(false),
             show_mermaid_diagram: Some(false),
@@ -1568,7 +1568,7 @@ mod tests {
             browser_control: Some(false),
             ..Default::default()
         };
-        assert_eq!(tools(Some(&only_control)).len(), 15);
+        assert_eq!(tools(Some(&only_control)).len(), 16);
         assert!(!names(&tools(Some(&no_pages))).contains(&"show_webpage"));
 
         // A tool that is switched off cannot be called either.

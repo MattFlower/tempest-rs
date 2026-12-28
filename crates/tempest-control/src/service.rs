@@ -23,7 +23,6 @@ use tempest_core::agents::{
 use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
 };
-use tempest_core::attention::is_shell_name;
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
 use tempest_core::fan_out::{
@@ -775,7 +774,7 @@ pub fn busy_doing(terminal: &HcTerminal) -> Option<String> {
         };
     }
     let program = terminal.foreground.as_ref()?;
-    (!is_shell_name(&program.name)).then(|| format!("running {}", program.name))
+    (!program.is_shell_at_prompt()).then(|| format!("running {}", program.name))
 }
 
 fn hc_error(error: HcError) -> ControlError {
@@ -937,7 +936,7 @@ impl Control {
             serving_agent: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
-            app_wait: Duration::from_secs(20),
+            app_wait: tempest_core::archive_request::ANSWER_WAIT,
             mcp_tools_override: None,
             host_agent_args: None,
             host_env: BTreeMap::new(),
@@ -2048,7 +2047,7 @@ impl Control {
             }
         });
         let found = named.or_else(|| {
-            let line = tempest_core::process::ancestry(std::process::id());
+            let line = tempest_hc::ancestry(std::process::id());
             here.iter().position(|terminal| terminal.pid.is_some_and(|pid| line.contains(&pid)))
         });
         Ok(found.map(|index| here.swap_remove(index)))
@@ -2071,7 +2070,7 @@ impl Control {
                 "Only an agent running in one of Tempest's tabs can archive its worktree. Nothing was archived.",
             ));
         };
-        let request = ArchiveRequest { id: now_ms(), confirm_busy, discard_changes };
+        let request = ArchiveRequest::new(confirm_busy, discard_changes, now_ms());
         let label = |name: &str, value: String| {
             self.hc.label(&terminal.address, &BTreeMap::from([(name.to_owned(), value)]))
         };
@@ -2098,9 +2097,19 @@ impl Control {
             }
             std::thread::sleep(self.poll.min(Duration::from_millis(100)));
         };
-        // Taken back, so that an app that sees it only now leaves it be.
-        let _ = label(labels::ARCHIVE, String::new());
-        let _ = label(labels::ARCHIVE_ANSWER, String::new());
+        // Taken back, unless another call has asked since: that one is still
+        // waiting for its own.
+        if let Ok(now) = self.hc.get(&terminal.address) {
+            let of = |name| now.labels.get(name).map(String::as_str).unwrap_or_default();
+            if from_label::<ArchiveRequest>(of(labels::ARCHIVE)) == Some(request) {
+                let _ = label(labels::ARCHIVE, String::new());
+            }
+            if from_label::<ArchiveAnswer>(of(labels::ARCHIVE_ANSWER))
+                .is_some_and(|answer| answer.id == request.id)
+            {
+                let _ = label(labels::ARCHIVE_ANSWER, String::new());
+            }
+        }
         match verdict {
             Some(ArchiveVerdict::Archiving) => Ok(ArchiveWorktreeResult {
                 archiving: true,
@@ -2115,22 +2124,27 @@ impl Control {
                 uncommitted_changes,
             }) => {
                 let mut needed = Vec::new();
-                let mut flags = Vec::new();
                 if !busy_tabs.is_empty() {
                     let more = match more_busy_tabs {
                         0 => String::new(),
                         more => format!(" ({more} more are not listed)"),
                     };
                     needed.push(format!("Other tabs in this worktree are busy{more}."));
-                    flags.push("confirm_busy=true");
                 }
                 if uncommitted_changes {
                     needed.push(
                         "This worktree has changes that are not committed, which archiving deletes."
                             .to_owned(),
                     );
-                    flags.push("discard_changes=true");
                 }
+                // Those given already are needed again.
+                let flags: Vec<&str> = [
+                    (confirm_busy || !busy_tabs.is_empty(), "confirm_busy=true"),
+                    (discard_changes || uncommitted_changes, "discard_changes=true"),
+                ]
+                .into_iter()
+                .filter_map(|(needed, flag)| needed.then_some(flag))
+                .collect();
                 let note = format!(
                     "Nothing was archived. {} Unless the user has already agreed to that, ask them. Then call archive_worktree again with {}.",
                     needed.join(" "),
@@ -4542,6 +4556,10 @@ mod tests {
         assert_eq!(doing("shell", None, Some("cargo")).as_deref(), Some("running cargo"));
         assert_eq!(doing("shell", None, Some("-zsh")), None);
         assert_eq!(doing("shell", None, None), None);
+        // A script goes by its shell's name.
+        let mut script = terminal("shell", None, Some("bash"));
+        script.foreground.as_mut().unwrap().argv = vec!["/bin/bash".into(), "build.sh".into()];
+        assert_eq!(busy_doing(&script).as_deref(), Some("running bash"));
 
         let finished = HcTerminal { state: "finished".into(), ..terminal("pi", None, None) };
         assert_eq!(busy_doing(&finished), None);

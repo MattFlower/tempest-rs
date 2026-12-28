@@ -8,6 +8,7 @@
 //! thread; writing to an attached terminal does not wait for anything.
 
 pub mod labels;
+mod process;
 pub mod windows;
 mod wire;
 
@@ -25,6 +26,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub use process::{ancestry, is_shell_name};
 pub use windows::WindowsMachine;
 use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
@@ -85,6 +87,20 @@ pub struct Foreground {
     pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: String,
+}
+
+impl Foreground {
+    /// Whether this is a shell waiting at its prompt. One that was given a
+    /// script or a command (`bash build.sh`, `sh -c make`) is running it,
+    /// under the shell's own name.
+    pub fn is_shell_at_prompt(&self) -> bool {
+        let runs_something = |arg: &String| match arg.strip_prefix('-') {
+            None => true,
+            Some(long) if long.starts_with('-') => false,
+            Some(letters) => letters.contains('c'),
+        };
+        is_shell_name(&self.name) && !self.argv.iter().skip(1).any(runs_something)
+    }
 }
 
 /// A terminal as the core describes it.
@@ -2014,6 +2030,23 @@ mod tests {
                 assert_eq!(core.reached(), ["/bin/sh", "powershell.exe"]);
             }
         }
+    }
+
+    #[test]
+    fn a_shell_at_its_prompt_is_told_from_one_running_something() {
+        let at_prompt = |name: &str, argv: &[&str]| {
+            let argv = argv.iter().map(|arg| arg.to_string()).collect();
+            Foreground { name: name.to_owned(), argv, ..Default::default() }.is_shell_at_prompt()
+        };
+        assert!(at_prompt("zsh", &[]));
+        assert!(at_prompt("zsh", &["-zsh"]));
+        assert!(at_prompt("zsh", &["/bin/zsh", "-l"]));
+        assert!(at_prompt("bash", &["bash", "--login", "-i"]));
+        assert!(!at_prompt("bash", &["/bin/bash", "build.sh"]));
+        assert!(!at_prompt("bash", &["bash", "-e", "./build.sh"]));
+        assert!(!at_prompt("sh", &["sh", "-c", "make"]));
+        assert!(!at_prompt("zsh", &["/bin/zsh", "-lc", "make"]));
+        assert!(!at_prompt("cargo", &["cargo"]));
     }
 
     #[test]

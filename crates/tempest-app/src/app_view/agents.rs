@@ -11,16 +11,14 @@ use gpui_kit::{Context, Hsla, SharedString, Window, div, px};
 use std::path::Path;
 
 use tempest_core::agents::{AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust};
-use tempest_core::attention::{
-    Activity, DeliveredBanner, Effect, Subject, describe_busy, elapsed, is_shell_name,
-};
+use tempest_core::attention::{Activity, DeliveredBanner, Effect, Subject, describe_busy, elapsed};
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths, SessionsOnQuit};
 use tempest_core::files::editor_command;
 use tempest_core::pane::PaneTab;
 use tempest_core::pane::default_worktree_tab;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
-use tempest_hc::{HcEvent, HcTerminal, labels};
+use tempest_hc::{HcEvent, HcTerminal, is_shell_name, labels};
 use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKTREE};
 
 use super::AppView;
@@ -355,6 +353,16 @@ impl AppCore {
             .collect();
         for (worktree, id) in ready_ids {
             self.confirm_hosted_agent_ready(&worktree, &id, cx);
+        }
+        // Asked for while the app was starting or cut off, when no event told it.
+        for terminal in &terminals {
+            let label = |name| terminal.labels.get(name).map(String::as_str);
+            if let (Some(id), Some(archive)) = (label(LABEL_TERMINAL), label(labels::ARCHIVE))
+                && !tempest_term::hosted::is_remote(&terminal.address)
+                && self.hosted.get(id).is_some_and(|hosted| hosted.address == terminal.address)
+            {
+                self.archive_asked(id, archive, cx);
+            }
         }
         // Reconcile any remote `tempest.show` pages present in the snapshot or
         // awaiting retry after a transient disconnect.

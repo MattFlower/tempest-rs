@@ -4122,11 +4122,12 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     assert!(both.note.contains("2 more are not listed"), "{}", both.note);
     assert!(both.note.contains("confirm_busy=true and discard_changes=true"), "{}", both.note);
     assert!(asked_nothing());
-    // Only what is still in the way is asked about.
+    // Only what is still in the way is asked about, but what was confirmed
+    // has to be given again.
     let one = inside.archive_worktree(false, true).unwrap();
     assert!(!one.archiving && !one.uncommitted_changes);
-    assert!(one.note.contains("confirm_busy=true"), "{}", one.note);
-    assert!(!one.note.contains("discard_changes"), "{}", one.note);
+    assert!(!one.note.contains("not committed"), "{}", one.note);
+    assert!(one.note.contains("confirm_busy=true and discard_changes=true"), "{}", one.note);
 
     let refused = inside.archive_worktree(true, false).unwrap_err();
     assert_eq!(refused.code, "cannot_archive");
@@ -4152,6 +4153,26 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     });
     assert!(inside.archive_worktree(true, true).unwrap().archiving);
     killer.join().unwrap();
+
+    // One that gives up leaves alone what another call has asked since.
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let mut inside = scratch.control(Some(&agent));
+    inside.app_wait = Duration::from_millis(500);
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let theirs = to_label(&ArchiveRequest::new(true, true, 1));
+    let (theirs_too, there) = (theirs.clone(), address.clone());
+    let other = std::thread::spawn(move || {
+        while !client.get(&there).unwrap().labels.contains_key(tempest_hc::labels::ARCHIVE) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let label = BTreeMap::from([(tempest_hc::labels::ARCHIVE.to_owned(), theirs_too)]);
+        client.label(&there, &label).unwrap();
+    });
+    assert_eq!(code(inside.archive_worktree(false, false).unwrap_err()), "app_not_answering");
+    other.join().unwrap();
+    let left = scratch.client.get(&address).unwrap().labels;
+    assert_eq!(left.get(tempest_hc::labels::ARCHIVE), Some(&theirs));
 
     // Folders on a host are not worktrees of this Mac's.
     let caller = Caller {

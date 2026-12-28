@@ -444,13 +444,42 @@ fn peer_ancestry_of(stream: &std::os::unix::net::UnixStream) -> Vec<u32> {
         if rc != 0 || pid <= 0 {
             return Vec::new();
         }
-        tempest_core::process::ancestry(pid as u32)
+        let mut ancestry = Vec::with_capacity(8);
+        let mut cur = pid;
+        for _ in 0..32 {
+            if cur <= 0 || ancestry.contains(&(cur as u32)) {
+                break;
+            }
+            ancestry.push(cur as u32);
+            match parent_pid_macos(cur) {
+                Some(ppid) if ppid > 1 && ppid != cur => cur = ppid,
+                _ => break,
+            }
+        }
+        ancestry
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = stream;
         Vec::new()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn parent_pid_macos(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `proc_pidinfo(PROC_PIDTBSDINFO)` fills `proc_bsdinfo` of exact size.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if n == size { Some(info.pbi_ppid as libc::pid_t) } else { None }
 }
 
 #[cfg(unix)]

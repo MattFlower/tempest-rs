@@ -366,7 +366,7 @@ fi
 CACHE="/Volumes/tempest-cache"
 cache_mounted() {
   case "$(mount)" in
-  *" on $CACHE ("*) return 0 ;;
+  *" on $CACHE (apfs,"*) return 0 ;;
   *) return 1 ;;
   esac
 }

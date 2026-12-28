@@ -4759,6 +4759,41 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_runs_windows_is_said_to_and_its_files_are_left_alone() {
+        let Some(host) = test_support::ScratchHost::start("hostwin") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+        git(&folder, &["init", "-q", "-b", "main"]);
+        let windows = tempest_hc::windows::WindowsMachine {
+            arch: "x86_64".into(),
+            home: "C:/Users/me".into(),
+            git_root: Some("C:/Program Files/Git".into()),
+        };
+        host.client.remember_windows(&host.machine, windows).unwrap();
+
+        // All of it would work on this machine, if it were tried.
+        let there = folder.to_string_lossy().into_owned();
+        let (file, new) = (format!("{there}/a.txt"), format!("{there}/new.txt"));
+        let fs = HostFs::new(host.client.clone(), &host.machine);
+        let why = "box runs Windows, where Tempest cannot do this yet".to_owned();
+        assert_eq!(fs.read_file_checked(&file), Err(RemoteReadError::Other(why.clone())));
+        assert_eq!(fs.file_stat(&file), None);
+        let other = Err(RemoteWriteError::Other(why.clone()));
+        assert_eq!(fs.write_file_checked(&file, b"two\n", None), other);
+        assert_eq!(fs.write_file_checked(&new, b"two\n", Some("MISSING")), other);
+        let read = fs.read_contained_regular_file(&there, "a.txt", 1024);
+        assert!(matches!(read, Err(said) if said == why));
+        let git = RemoteGit::new(host.client.clone(), &host.machine, &there);
+        assert_eq!(GitChanges::on_host(&git).status().unwrap_err().0, why);
+        assert_eq!(std::fs::read_to_string(folder.join("a.txt")).unwrap(), "one\n");
+        assert!(!folder.join("new.txt").exists());
+    }
+
+    #[test]
     fn remote_fs_and_git_work_over_a_scratch_host() {
         let Some(host) = test_support::ScratchHost::start("hostfs") else {
             eprintln!("skipped: hc is not installed");

@@ -305,12 +305,28 @@ struct Inner {
     events_channel: AtomicU64,
     next_id: AtomicU64,
     closed: AtomicBool,
-    /// The machines found to run Windows, by name, each with its core's id: a
+    /// What machines were found to run, by name, each with its core's id: a
     /// name can be given to another machine.
-    windows: Mutex<HashMap<String, (String, WindowsMachine)>>,
+    systems: Mutex<HashMap<String, (String, System)>>,
+}
+
+/// What a machine runs, as far as it matters to what can be run there.
+#[derive(Clone)]
+enum System {
+    /// It has a `/bin/sh` of its own.
+    Posix,
+    Windows(WindowsMachine),
 }
 
 impl Inner {
+    /// A machine that was taken for a Windows one is to be asked again.
+    fn forget_windows(&self, machine: &str) {
+        let mut systems = self.systems.lock();
+        if let Some((_, System::Windows(_))) = systems.get(machine) {
+            systems.remove(machine);
+        }
+    }
+
     fn send(&self, frame: &[u8]) -> Result<(), HcError> {
         self.writer.lock().write_all(frame).map_err(|_| HcError::Disconnected)
     }
@@ -900,7 +916,7 @@ impl HcClient {
             events_channel: AtomicU64::new(u64::MAX),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
-            windows: Mutex::default(),
+            systems: Mutex::default(),
         });
         let for_reader = inner.clone();
         std::thread::Builder::new()
@@ -990,6 +1006,7 @@ impl HcClient {
     }
 
     fn run_inner(&self, params: RunParams, ephemeral: bool) -> Result<HcTerminal, HcError> {
+        self.refuse_windows(params.on.as_deref())?;
         let mut request = json!({
             "argv": params.argv,
             "env": params.env,
@@ -1280,7 +1297,7 @@ impl HcClient {
             result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
         let machines: Vec<Machine> =
             machines.into_iter().filter_map(|machine| Self::machine(machine).ok()).collect();
-        self.inner.windows.lock().retain(|name, (id, _)| {
+        self.inner.systems.lock().retain(|name, (id, _)| {
             machines.iter().any(|now| now.name == *name && (now.id == *id || now.id.is_empty()))
         });
         Ok(machines)
@@ -1334,7 +1351,7 @@ impl HcClient {
 
     /// Forget a machine. Its terminals keep running there.
     pub fn remove_machine(&self, name: &str) -> Result<(), HcError> {
-        self.inner.windows.lock().remove(name);
+        self.inner.systems.lock().remove(name);
         self.call("machine.rm", json!({ "machine": name })).map(drop)
     }
 
@@ -1374,6 +1391,11 @@ impl HcClient {
         input: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<ExecOutput, HcError> {
+        // One that has not been asked need not be for `/bin/sh`: that it starts
+        // is the answer.
+        if argv.first() != Some(&"/bin/sh") {
+            self.refuse_windows(on)?;
+        }
         match on {
             Some(machine) if windows::needs_git_for_windows(argv) => {
                 self.exec_posix(machine, argv, cwd, env, input, timeout)
@@ -1411,23 +1433,41 @@ impl HcClient {
 
     /// This connection for what has only been written for POSIX systems (much
     /// of it changes files, and relies on how they are named there): on a
-    /// machine that runs Windows it is refused, and not run by the shell of Git
-    /// for Windows.
+    /// machine that runs Windows, running a program and reading or writing a
+    /// file are refused as [`windows::NOT_ON_WINDOWS`], whether or not they
+    /// would work there. A machine is asked what it runs before the first of
+    /// them, once for all copies of the connection.
     pub fn posix_only(&self) -> HcClient {
         HcClient { posix_only: true, ..self.clone() }
+    }
+
+    /// Refuse what is about to be done on a machine if this connection is
+    /// [`Self::posix_only`] and the machine runs Windows, or does not say.
+    fn refuse_windows(&self, on: Option<&str>) -> Result<(), HcError> {
+        let Some(machine) = on.filter(|_| self.posix_only) else {
+            return Ok(());
+        };
+        let known = self.inner.systems.lock().get(machine).map(|(_, system)| system.clone());
+        match known.map_or_else(|| self.ask_system(machine), Ok)? {
+            System::Posix => Ok(()),
+            System::Windows(_) => Err(windows::not_there(machine)),
+        }
     }
 
     /// What the last look at a machine found, if it runs Windows. Asks
     /// nothing: known once a script has been run there on this connection.
     pub fn known_windows(&self, machine: &str) -> Option<WindowsMachine> {
-        self.inner.windows.lock().get(machine).map(|(_, known)| known.clone())
+        match self.inner.systems.lock().get(machine) {
+            Some((_, System::Windows(known))) => Some(known.clone()),
+            _ => None,
+        }
     }
 
     /// Take a machine for one that runs Windows, as if it had said so.
     #[doc(hidden)]
     pub fn remember_windows(&self, machine: &str, found: WindowsMachine) -> Result<(), HcError> {
         let id = self.machine_id(machine)?;
-        self.inner.windows.lock().insert(machine.to_owned(), (id, found));
+        self.inner.systems.lock().insert(machine.to_owned(), (id, System::Windows(found)));
         Ok(())
     }
 
@@ -1443,40 +1483,42 @@ impl HcClient {
         if let Some(known) = self.known_windows(machine).filter(|known| known.git_root.is_some()) {
             return Ok(Some(known));
         }
+        match self.ask_system(machine) {
+            Ok(System::Windows(found)) => Ok(Some(found)),
+            Ok(System::Posix) => Ok(None),
+            Err(error) if error.kind() == Some("spawn_failed") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Ask a machine what it runs. For one that has no `/bin/sh` and does not
+    /// say that it is Windows, the error is that its shell cannot be started.
+    fn ask_system(&self, machine: &str) -> Result<System, HcError> {
         let ask = |argv: &[&str]| {
             self.exec_given(Some(machine), argv, None, &BTreeMap::new(), None, LOOK_WITHIN)
         };
         let id = self.machine_id(machine)?;
         // A machine that has `/bin/sh` can have PowerShell as well, and one that
         // reaches into Windows from inside it (WSL) runs Windows' own.
-        let shell = ask(&["/bin/sh", "-c", ":"]);
-        if !is_not_started(&shell) {
-            shell?;
-            self.inner.windows.lock().remove(machine);
-            return Ok(None);
-        }
-        let look = windows::powershell_argv(windows::LOOK_SCRIPT);
-        let looked = ask(&look.iter().map(String::as_str).collect::<Vec<_>>());
-        if is_not_started(&looked) {
-            return Ok(None);
-        }
-        let looked = looked?;
+        let shell = ask(&["/bin/sh", "-c", ":"]).map(|_| System::Posix);
+        let system = if is_not_started(&shell) {
+            let look = windows::powershell_argv(windows::LOOK_SCRIPT);
+            let looked = ask(&look.iter().map(String::as_str).collect::<Vec<_>>());
+            match looked.and_then(|looked| windows::read_look(machine, &looked)) {
+                Ok(Some(found)) => Ok(System::Windows(found)),
+                Err(error) if error.kind() != Some("spawn_failed") => Err(error),
+                _ => shell,
+            }
+        } else {
+            shell
+        };
         if self.machine_id(machine)? != id {
             // The name was given to another machine, which has not been asked.
-            return self.windows_machine(machine);
+            return self.ask_system(machine);
         }
-        // Half an answer would be one without Git.
-        if !looked.succeeded() || looked.truncated {
-            return Err(HcError::Refused {
-                kind: windows::NO_ANSWER.to_owned(),
-                message: format!("{machine} did not say what it runs"),
-            });
-        }
-        let found = windows::parse_look(&String::from_utf8_lossy(&looked.stdout));
-        if let Some(found) = &found {
-            self.inner.windows.lock().insert(machine.to_owned(), (id, found.clone()));
-        }
-        Ok(found)
+        let system = system?;
+        self.inner.systems.lock().insert(machine.to_owned(), (id, system.clone()));
+        Ok(system)
     }
 
     /// Run what [`windows::needs_git_for_windows`] on a machine that may be one.
@@ -1491,10 +1533,7 @@ impl HcClient {
     ) -> Result<ExecOutput, HcError> {
         let on_windows = |windows: &WindowsMachine| {
             if self.posix_only {
-                return Err(HcError::Refused {
-                    kind: windows::NOT_ON_WINDOWS.to_owned(),
-                    message: format!("{machine} runs Windows, where Tempest cannot do this yet"),
-                });
+                return Err(windows::not_there(machine));
             }
             let (argv, env) = windows.instead_of(argv, env).ok_or_else(|| HcError::Refused {
                 kind: windows::NO_GIT_FOR_WINDOWS.to_owned(),
@@ -1503,18 +1542,20 @@ impl HcClient {
             let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
             self.exec_given(Some(machine), &argv, cwd, &env, input, timeout)
         };
-        if let Some(known) = self.known_windows(machine).filter(|known| known.git_root.is_some()) {
+        // One without Git may have it by now, which only matters if it is used.
+        let is_enough = |known: &WindowsMachine| known.git_root.is_some() || self.posix_only;
+        if let Some(known) = self.known_windows(machine).filter(is_enough) {
             let ran = on_windows(&known);
             if !is_not_started(&ran) {
                 return ran;
             }
             // Git may have been moved, or the name lead to another machine by now.
-            self.inner.windows.lock().remove(machine);
+            self.inner.forget_windows(machine);
         }
         let ran = self.exec_given(Some(machine), argv, cwd, env, input, timeout);
         if !is_not_started(&ran) {
             if ran.is_ok() {
-                self.inner.windows.lock().remove(machine);
+                self.inner.forget_windows(machine);
             }
             return ran;
         }
@@ -1561,6 +1602,7 @@ impl HcClient {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<FileReadOutput, HcError> {
+        self.refuse_windows(on)?;
         let mut request = json!({ "path": path });
         if let Some(machine) = on {
             request["on"] = Value::from(machine);
@@ -1593,6 +1635,7 @@ impl HcClient {
         data: &[u8],
     ) -> Result<usize, HcError> {
         use base64::Engine;
+        self.refuse_windows(on)?;
         let mut request = json!({
             "path": path,
             "data": base64::engine::general_purpose::STANDARD.encode(data),
@@ -1751,6 +1794,200 @@ mod tests {
         assert_eq!(terminal.reported_state(), Some("blocked"));
         terminal.status_ms = Some(3000);
         assert_eq!(terminal.reported_state(), Some("working"));
+    }
+
+    /// What the machine of a [`StandIn`] is.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Posix,
+        /// Has `git`, `python3` and files too: only refusing keeps them unused.
+        Windows,
+        /// PowerShell stops before the end of its answer.
+        WindowsCutOff,
+        /// Has neither a `/bin/sh` nor a PowerShell.
+        Neither,
+    }
+
+    /// A core with one machine, `box`, which no Mac can be when it is one that
+    /// runs Windows. Notes all that reaches that machine.
+    struct StandIn {
+        client: HcClient,
+        machine: Arc<Mutex<(&'static str, Kind)>>,
+        reached: Arc<Mutex<Vec<String>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl StandIn {
+        fn new(kind: Kind) -> StandIn {
+            let dir = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
+            let socket = dir.path().join("s.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let machine = Arc::new(Mutex::new(("one", kind)));
+            let reached = Arc::new(Mutex::new(Vec::new()));
+            let (its_machine, its_reached) = (machine.clone(), reached.clone());
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut String::new()).unwrap();
+                stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+                while let Some(frame) = wire::read_frame(&mut reader) {
+                    let call: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let (id, kind) = *its_machine.lock();
+                    let mut reply = Self::answer(id, kind, &call, &mut its_reached.lock());
+                    reply["id"] = call["id"].clone();
+                    let _ = stream.write_all(&wire::frame(0, DATA, reply.to_string().as_bytes()));
+                }
+            });
+            let client = HcClient::connect_socket(&socket).unwrap();
+            StandIn { client, machine, reached, _dir: dir }
+        }
+
+        fn answer(id: &str, kind: Kind, call: &Value, reached: &mut Vec<String>) -> Value {
+            use base64::Engine;
+            let (method, params) = (call["method"].as_str().unwrap(), &call["params"]);
+            if method == "machine.list" {
+                let machine = json!({ "name": "box", "target": "box", "id": id });
+                return json!({ "result": { "machines": [machine] } });
+            }
+            assert_eq!(params["on"], "box", "{call}");
+            let program = params["argv"][0].as_str().unwrap_or(method);
+            reached.push(program.to_owned());
+            let is_there = match program {
+                "/bin/sh" => kind == Kind::Posix,
+                "powershell.exe" => matches!(kind, Kind::Windows | Kind::WindowsCutOff),
+                _ => true,
+            };
+            if !is_there {
+                let message = format!("cannot start {program}");
+                let data = json!({ "kind": "spawn_failed" });
+                return json!({ "error": { "code": 1, "message": message, "data": data } });
+            }
+            let said = match (program, kind) {
+                ("powershell.exe", Kind::Windows) => {
+                    "TEMPEST_WINDOWS\nAMD64\nC:\\Users\\me\nC:\\Git\n"
+                }
+                _ => "",
+            };
+            let code = i32::from(kind == Kind::WindowsCutOff);
+            let said = base64::engine::general_purpose::STANDARD.encode(said);
+            json!({ "result": {
+                "code": code, "stdout": said, "text": "", "address": "t1", "state": "live",
+            } })
+        }
+
+        fn reached(&self) -> Vec<String> {
+            std::mem::take(&mut *self.reached.lock())
+        }
+    }
+
+    type Attempt = fn(&HcClient) -> Result<(), HcError>;
+
+    fn attempt(client: &HcClient, program: &str) -> Result<(), HcError> {
+        let within = Duration::from_secs(5);
+        client.exec_argv(Some("box"), &[program], None, &BTreeMap::new(), None, within).map(drop)
+    }
+
+    /// All that can be done on a machine, and what of it reaches the machine.
+    const ATTEMPTS: [(&str, Attempt); 8] = [
+        ("/bin/sh", |client| client.exec(Some("box"), ":", None, Duration::from_secs(5)).map(drop)),
+        ("git", |client| attempt(client, "git")),
+        ("env", |client| attempt(client, "env")),
+        ("python3", |client| attempt(client, "python3")),
+        ("file.read", |client| client.file_read(Some("box"), "C:/a", None).map(drop)),
+        ("file.write", |client| client.file_write(Some("box"), "C:/a", None, b"").map(drop)),
+        ("python3", |client| client.run(python_there()).map(drop)),
+        ("python3", |client| client.run_ephemeral(python_there()).map(drop)),
+    ];
+
+    fn python_there() -> RunParams {
+        RunParams {
+            argv: vec!["python3".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            on: Some("box".into()),
+        }
+    }
+
+    #[test]
+    fn what_is_only_for_posix_systems_never_reaches_a_windows_machine() {
+        // Each as the first thing done there on a connection, and then again.
+        for (name, attempt) in ATTEMPTS {
+            let core = StandIn::new(Kind::Windows);
+            let client = core.client.posix_only();
+            let refused = attempt(&client).unwrap_err();
+            assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{name}: {refused}");
+            assert!(refused.to_string().starts_with("box runs Windows"), "{refused}");
+            let asked = core.reached();
+            assert_eq!(asked.last().unwrap(), "powershell.exe", "{name}");
+            assert!(
+                asked.iter().all(|one| one == "/bin/sh" || one == "powershell.exe"),
+                "{asked:?}"
+            );
+            // It has said so once, to all copies of the connection.
+            for (name, attempt) in ATTEMPTS {
+                let refused = attempt(&core.client.posix_only()).unwrap_err();
+                assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{name}: {refused}");
+            }
+            assert_eq!(core.reached(), [""; 0], "{name}");
+            // What is for Windows too is not refused.
+            core.client.file_read(Some("box"), "C:/a", None).unwrap();
+            self::attempt(&core.client, "python3").unwrap();
+            assert_eq!(core.reached(), ["file.read", "python3"]);
+        }
+    }
+
+    #[test]
+    fn a_posix_machine_is_asked_what_it_runs_no_more_than_once() {
+        for (first, attempt) in ATTEMPTS {
+            let core = StandIn::new(Kind::Posix);
+            // Nothing is asked for what may run on any machine.
+            attempt(&core.client).unwrap();
+            assert_eq!(core.reached(), [first]);
+            // That a script runs says enough.
+            let client = core.client.posix_only();
+            attempt(&client).unwrap();
+            let asked = core.reached();
+            assert_eq!(asked[asked.len() - 1], first);
+            let expected: &[&str] = if first == "/bin/sh" { &[] } else { &["/bin/sh"] };
+            assert_eq!(asked[..asked.len() - 1], *expected);
+            self::attempt(&client, "git").unwrap();
+            core.reached();
+            for (name, attempt) in ATTEMPTS {
+                attempt(&core.client.posix_only()).unwrap();
+                assert_eq!(core.reached(), [name], "after {first}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_given_to_a_windows_machine_is_not_taken_for_the_one_before() {
+        let core = StandIn::new(Kind::Posix);
+        let client = core.client.posix_only();
+        attempt(&client, "git").unwrap();
+        *core.machine.lock() = ("two", Kind::Windows);
+        core.client.machines().unwrap();
+        core.reached();
+        let refused = attempt(&client, "git").unwrap_err();
+        assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{refused}");
+        assert_eq!(core.reached(), ["/bin/sh", "powershell.exe"]);
+    }
+
+    #[test]
+    fn a_machine_that_does_not_say_what_it_runs_is_left_alone_and_asked_again() {
+        for (kind, why) in
+            [(Kind::WindowsCutOff, windows::NO_ANSWER), (Kind::Neither, "spawn_failed")]
+        {
+            let core = StandIn::new(kind);
+            let client = core.client.posix_only();
+            for _ in 0..2 {
+                let refused = attempt(&client, "python3").unwrap_err();
+                assert_eq!(refused.kind(), Some(why), "{refused}");
+                assert_eq!(core.reached(), ["/bin/sh", "powershell.exe"]);
+            }
+        }
     }
 
     #[test]

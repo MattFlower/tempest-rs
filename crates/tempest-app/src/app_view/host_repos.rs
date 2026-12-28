@@ -66,6 +66,55 @@ impl HostRunner for HcRunner {
     }
 }
 
+/// Runs programs on one machine only: the one a name led to when it was
+/// bound, by its target and its core's id. Each program is run only after
+/// the name is found to lead there still, so that an address sent to it
+/// does not go to another machine that has taken the name meanwhile.
+pub(super) struct BoundHcRunner {
+    pub runner: HcRunner,
+    /// How the machine is reached.
+    pub target: String,
+    /// Its core's own id.
+    pub id: String,
+}
+
+impl BoundHcRunner {
+    /// Bind to the machine `machine` is a name for in `machines`.
+    pub fn new(runner: HcRunner, machines: &[tempest_hc::Machine]) -> Result<Self, String> {
+        let known = machines
+            .iter()
+            .find(|known| known.name == runner.machine)
+            .ok_or_else(|| format!("{} is no longer one of the hosts.", runner.machine))?;
+        Ok(Self { target: known.target.clone(), id: known.id.clone(), runner })
+    }
+
+    /// Whether the name still leads to the machine it was bound to.
+    pub fn verify(&self) -> Result<(), String> {
+        let machine = &self.runner.machine;
+        let machines = self
+            .runner
+            .host
+            .client()
+            .machines()
+            .map_err(|error| host_fs::hc_error(machine, error))?;
+        let known = machines.iter().find(|known| known.name == *machine);
+        match known {
+            Some(known) if known.target == self.target && known.id == self.id => Ok(()),
+            Some(_) => Err(format!(
+                "{machine} is now the name of another machine, so nothing was sent to it. Try again if it is the one you mean."
+            )),
+            None => Err(format!("{machine} is no longer one of the hosts.")),
+        }
+    }
+}
+
+impl HostRunner for BoundHcRunner {
+    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
+        self.verify()?;
+        self.runner.run(argv, cwd, within)
+    }
+}
+
 /// Where the New Worktree dialog is to make the worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Place {
@@ -530,6 +579,16 @@ impl AppView {
         if !self.host_connected(&machine, cx) {
             return self.fail_dialog(format!("{machine} is out of reach"), cx);
         }
+        // The machine the name leads to now: whatever is sent, and the
+        // question about the address, are for that one only.
+        let bound = BoundHcRunner::new(
+            HcRunner { host, machine: machine.clone() },
+            &self.core.read(cx).machines,
+        );
+        let runner = match bound {
+            Ok(runner) => runner,
+            Err(error) => return self.fail_dialog(error, cx),
+        };
         if let Some(state) = &mut self.dialog {
             state.busy = true;
             state.error = None;
@@ -603,7 +662,6 @@ impl AppView {
             let started = cx
                 .background_executor()
                 .spawn(async move {
-                    let runner = HcRunner { host, machine: asked.machine.clone() };
                     let started = host_worktrees::start_worktree(
                         &runner,
                         &StartHostWorktree {
@@ -1289,6 +1347,50 @@ mod tests {
         let folder = Some("/srv/https://me:s3cret@a.test/x");
         let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
         assert!(error.contains("a.test/x") && !error.contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn a_bound_runner_runs_nothing_on_another_machine_of_the_same_name() {
+        let Some(far) = host_fs::test_support::ScratchHost::start("tb") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let runner = || HcRunner {
+            host: SessionHost::from_client(far.client.clone()),
+            machine: far.machine.clone(),
+        };
+        let machines = far.client.machines().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let mark = scratch.path().join("ran");
+        let touch = ["touch", mark.to_str().unwrap()];
+
+        // Bound to the machine the name leads to, it runs there.
+        let bound = BoundHcRunner::new(runner(), &machines).unwrap();
+        let out = bound.run(&touch, None, host_worktrees::QUICK).unwrap();
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert!(mark.exists());
+        std::fs::remove_file(&mark).unwrap();
+
+        // Another machine under that name: by its id, or by how it is reached.
+        let elsewhere = [
+            BoundHcRunner {
+                id: "another".into(),
+                ..BoundHcRunner::new(runner(), &machines).unwrap()
+            },
+            BoundHcRunner {
+                target: "elsewhere".into(),
+                ..BoundHcRunner::new(runner(), &machines).unwrap()
+            },
+        ];
+        for bound in elsewhere {
+            let error = bound.run(&touch, None, host_worktrees::QUICK).unwrap_err();
+            assert!(error.contains("another machine"), "{error}");
+            assert!(!mark.exists());
+        }
+
+        // No machine of that name.
+        let nowhere = HcRunner { machine: "nowhere".into(), ..runner() };
+        assert!(BoundHcRunner::new(nowhere, &machines).is_err());
     }
 
     #[test]

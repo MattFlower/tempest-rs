@@ -135,6 +135,14 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
             true,
         ),
         (
+            "left with a reset, and recorded by a submodule that is not checked out",
+            "cd tagged; git submodule --quiet add file://$PWD/../../lib inner; new inner
+             cd inner; new own; cd ..; git add inner; new recorded
+             git push -q origin HEAD:refs/heads/nested; git -C inner reset -q --hard HEAD~1
+             cd ..; git submodule --quiet deinit -f tagged; git -C ../lib branch -q -D nested",
+            true,
+        ),
+        (
             "left with a reset, recorded, and another is checked out there now",
             "cd tagged; new own; cd ..; git add tagged; new own; git -C tagged reset -q --hard v1
              rm -r tagged; git clone -q ../lib tagged; git add tagged",

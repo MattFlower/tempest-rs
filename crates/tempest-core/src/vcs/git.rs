@@ -1122,6 +1122,20 @@ impl VcsProvider for GitProvider {
         // Also those of submodules that are not checked out just now.
         let modules = Path::new(strip_trailing_newline(&own)).join("modules");
         submodule_git_dirs(&modules, &mut found.git_dirs);
+        // Which can point to commits of those inside them.
+        for git_dir in &found.git_dirs {
+            let run = |args: &[&str]| {
+                let in_it = ["--git-dir", path_str(git_dir), "--work-tree", "."];
+                self.run(&[&in_it[..], args].concat(), worktree_path)
+            };
+            if run(&["rev-parse", "--quiet", "--verify", "HEAD"]).is_ok() {
+                let tree = run(&["ls-tree", "-r", "-z", "--full-tree", "HEAD"])?;
+                let links = tree.split('\0').filter_map(|it| it.strip_prefix("160000 commit "));
+                found
+                    .recorded
+                    .extend(links.filter_map(|it| Some(it.split_once('\t')?.0.to_owned())));
+            }
+        }
         self.checked_out_submodules(worktree_path, &mut found)?;
         for git_dir in &found.git_dirs {
             if self.has_commits_on_no_remote(git_dir, &found.recorded)? {

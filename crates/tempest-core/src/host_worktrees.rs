@@ -2480,6 +2480,12 @@ stored() (
     if [ -f "$at/HEAD" ] && [ -d "$at/objects" ]; then
       stored "$at/modules"
       tell "$at"
+      if git --git-dir "$at" --work-tree . rev-parse --quiet --verify HEAD > /dev/null; then
+        ids=$({
+          git --git-dir "$at" --work-tree . ls-tree -r --full-tree HEAD || echo '160000 commit !'
+        } | LC_ALL=C sed -n 's/^160000 commit \([0-9a-f!]*\).*/\1/p')
+        case $ids in *!*) printf '!\0' ;; *) printf 'S%s\0' "$ids" ;; esac
+      fi
     else
       stored "$at"
     fi

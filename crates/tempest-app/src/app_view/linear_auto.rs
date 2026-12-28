@@ -6600,12 +6600,32 @@ mod tests {
         // After a restart the first clone is the one asked about first, but
         // the worktree is still found to be of the second, by its saved path,
         // not of a third repository by the path git reports.
-        let hosts = hosts_with(&[(&first, true), (&second, true)], cx);
-        match hosts.find(&made.path, &made.made_from) {
-            Ok(super::Found::Kept(kept)) => assert_eq!(kept.repo.path, second),
+        let find = |hosts: &super::TicketHosts| match hosts.find(&made.path, &made.made_from) {
+            Ok(super::Found::Kept(kept)) => Ok(kept.repo.path),
             Ok(super::Found::Gone) => panic!("it is there"),
-            Ok(super::Found::NotOurs(why)) | Err(why) => panic!("{why}"),
-        }
+            Ok(super::Found::NotOurs(why)) => panic!("{why}"),
+            Err(why) => Err(why),
+        };
+        let hosts = hosts_with(&[(&first, true), (&second, true)], cx);
+        assert_eq!(find(&hosts), Ok(second.clone()));
+
+        // A clone the host cannot say anything about does not keep it from
+        // the one that is it. Without that one, it is asked about again later.
+        let locked = format!("{home}/locked");
+        let unreadable = format!("{locked}/app");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let hosts = hosts_with(&[(&first, true), (&unreadable, true), (&second, true)], cx);
+        mode(0o000);
+        let past_it = find(&hosts);
+        let hosts = hosts_with(&[(&first, true), (&unreadable, true)], cx);
+        let without = find(&hosts);
+        mode(0o700);
+        assert_eq!(past_it, Ok(second));
+        assert_eq!(without, Err(format!("box could not say whether {unreadable} is there")));
     }
 
     #[gpui_kit::test]

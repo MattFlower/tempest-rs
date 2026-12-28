@@ -803,7 +803,7 @@ impl TicketHosts {
                 Some(0) => Ok(true),
                 Some(1) => Ok(false),
                 _ => {
-                    let folder = one_line(folder);
+                    let folder = one_line(&tempest_core::worktree::without_sign_ins(folder));
                     Err(format!("{host_name} could not say whether {folder} is there"))
                 }
             }
@@ -819,19 +819,37 @@ impl TicketHosts {
         // The clone it was made in can be kept by a path that goes through a
         // link. It stays the one repository, not a second by git's path. The
         // host can keep more than one clone of it, and any of them can be the
-        // one; one that cannot be told about is asked about again later.
+        // one. While one cannot be told about and no other is the one, it is
+        // asked about again later, not taken for leading elsewhere.
         if let Some(probe) = &mut there
             && self.folders.repo_at(machine, &probe.main).is_none()
         {
             let origin = self.manager.lock().origin_url(&self.repo.path);
+            let leads_there = |known: &HostRepo| {
+                Ok::<_, String>(
+                    is_there(&known.path)?
+                        && host_worktrees::leads_to(runner, &known.path, &probe.main)
+                            .map_err(|error| format!("{host_name}: {error}"))?,
+                )
+            };
+            let mut unsure = None;
+            let mut found = None;
             for known in self.folders.repos_for(machine, &self.repo.path, origin.as_deref()) {
-                if is_there(&known.path)?
-                    && host_worktrees::leads_to(runner, &known.path, &probe.main)
-                        .map_err(|error| format!("{host_name}: {error}"))?
-                {
-                    probe.main.clone_from(&known.path);
-                    break;
+                match leads_there(known) {
+                    Ok(true) => {
+                        found = Some(known.path.clone());
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        unsure.get_or_insert(error);
+                    }
                 }
+            }
+            match (found, unsure) {
+                (Some(path), _) => probe.main = path,
+                (None, Some(error)) => return Err(error),
+                (None, None) => {}
             }
         }
         let linked = there.as_ref().and_then(|probe| {

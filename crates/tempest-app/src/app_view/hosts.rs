@@ -1809,7 +1809,9 @@ impl AppView {
             _ => (IconName::Folder, folder.path.clone()),
         };
         let remove_tip = match &folder.repo {
-            Some(_) if folder.is_main_checkout() => "Remove this repository from the sidebar",
+            Some(_) if self.core.read(cx).host_folders.is_main_checkout(folder) => {
+                "Remove this repository from the sidebar"
+            }
             Some(_) => "Delete this worktree",
             None => "Remove from the sidebar",
         };
@@ -2515,10 +2517,11 @@ impl AppView {
     ) {
         // A repository's working copy: the main checkout takes the
         // repository out of the sidebar, a worktree is deleted there.
-        if let Some(folder) = self.core.read(cx).host_folders.find(path).cloned()
+        let folders = &self.core.read(cx).host_folders;
+        if let Some(folder) = folders.find(path).cloned()
             && let Some(repo) = folder.repo.clone()
         {
-            return if folder.is_main_checkout() {
+            return if folders.is_main_checkout(&folder) {
                 self.remove_host_repo(&folder.machine, &repo, window, cx)
             } else {
                 self.remove_host_worktree(path, window, cx)

@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    HostListing, ListedHostWorktree, is_drive_path, is_full_path_there, join_remote_path,
-    whole_drive,
+    HostListing, LinkedPath, ListedHostWorktree, is_drive_path, is_full_path_there,
+    join_remote_path, whole_drive,
 };
 use crate::url_utils::percent_decode;
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins};
@@ -458,10 +458,24 @@ pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
 }
 
 /// The working copies of the repository whose main checkout is `repo`.
+///
+/// Git lists them with links resolved. When `repo` is not among them, it can
+/// go through a link (the clone was moved, and a link left in its place), and
+/// the listing says to which of them it leads, if the machine can say.
 pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing, String> {
     let asked = Instant::now();
     let text = git_ok(runner, repo, &["worktree", "list", "--porcelain"], QUICK)?;
-    Ok(HostListing { asked, answered: Instant::now(), worktrees: parse_worktree_list(&text) })
+    let answered = Instant::now();
+    let worktrees = parse_worktree_list(&text);
+    let linked = if worktrees.iter().any(|worktree| worktree.path == repo) {
+        None
+    } else {
+        // Git has answered: not knowing where it leads takes nothing from that.
+        let leads_to = physical(runner, repo).ok();
+        let leads_to = leads_to.filter(|real| worktrees.iter().any(|w| w.path == *real));
+        leads_to.map(|leads_to| LinkedPath { path: repo.to_owned(), leads_to })
+    };
+    Ok(HostListing { asked, answered, worktrees, linked })
 }
 
 /// Batched script that prints `<index>\t<created_ms>\t<last_modified_ms>` for
@@ -1325,6 +1339,9 @@ pub fn remove_worktree(
         return Err("The repository's main checkout is not removed".to_owned());
     }
     let listed = list_worktrees(runner, repo)?;
+    if listed.moved_main(repo) == Some(worktree) {
+        return Err("The repository's main checkout is not removed".to_owned());
+    }
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
@@ -2536,6 +2553,14 @@ mod tests {
         // It is still known by the path it was saved under.
         assert_eq!(started.repo, saved);
         assert_eq!(started.listed.worktrees[0].path, moved);
+        // The listing says that the path it is known by leads there.
+        let linked = LinkedPath { path: saved.clone(), leads_to: moved.clone() };
+        assert_eq!(started.listed.linked.as_ref(), Some(&linked));
+        assert_eq!(list_worktrees(&runner, &saved).unwrap().linked, Some(linked));
+        assert_eq!(list_worktrees(&runner, &moved).unwrap().linked, None);
+        // By git's path, it is still not removed as a worktree of the clone.
+        let refused = remove_worktree(&runner, &saved, &moved, false, None).unwrap_err();
+        assert!(refused.contains("main checkout is not removed"), "{refused}");
 
         // A link to a worktree, or into the checkout, is not one to it.
         sh(

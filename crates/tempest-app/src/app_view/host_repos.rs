@@ -1466,6 +1466,7 @@ mod tests {
                 .iter()
                 .map(|path| hosts::ListedHostWorktree { path: (*path).to_owned(), branch: None })
                 .collect(),
+            linked: None,
         }
     }
 

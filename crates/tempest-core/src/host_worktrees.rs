@@ -181,36 +181,46 @@ pub fn may_hold_token(url: &str) -> bool {
     !token_parts(url).is_empty()
 }
 
-/// `said` with `…` for what looks like a token in the path of `url`, whichever
-/// of its characters are written as `%XX` there. Of `token=…` a server can name
-/// the value alone, so that is looked for too. The longest comes first: one can
-/// be the start of another.
+/// `said` with `…` for each part of the path of `url` that looks like a token,
+/// whichever of its characters are written as `%XX` there, and for each word
+/// that has a run of letters and digits of one in it: of `token=…` a server can
+/// name the value alone.
 fn without_tokens_of(url: &str, said: &str) -> String {
+    let parts = token_parts(url);
+    if parts.is_empty() {
+        return said.to_owned();
+    }
     let either_way = |c: char| {
         let plain = c.to_string();
         let escaped: String = plain.bytes().map(|byte| format!("%{byte:02x}")).collect();
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
-    let way = |text: &str| (text.len(), text.chars().map(either_way).collect::<String>());
-    let mut ways = Vec::new();
-    for token in token_parts(url) {
-        let read = percent_decode(token);
-        // A value can have a `=` of its own.
-        let to_the_end = read.match_indices('=').map(|(at, _)| &read[at + 1..]);
-        let values = read.split('=').chain(to_the_end);
-        let values = values.filter(|value| mixed_runs(value).next().is_some());
-        ways.extend(values.chain(mixed_runs(&read)).chain([read.as_str()]).map(way));
-        ways.push((read.len(), regex::escape(token)));
+    let way = |text: &str| text.chars().map(either_way).collect::<String>();
+    let read: Vec<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let runs: Vec<String> = read.iter().flat_map(|part| mixed_runs(part)).map(way).collect();
+    let around = r#"[^\s/'"()<>]*"#;
+    let mut ways = vec![format!("{around}(?:{}){around}", runs.join("|"))];
+    ways.extend(read.iter().map(|part| way(part)));
+    ways.extend(parts.iter().map(|part| regex::escape(part)));
+
+    let mut hidden = Vec::new();
+    for way in ways {
+        let Ok(way) = Regex::new(&way) else {
+            return "…".to_owned();
+        };
+        hidden.extend(way.find_iter(said).map(|found| found.range()));
     }
-    if ways.is_empty() {
-        return said.to_owned();
+    // Two can overlap: what either has in it is hidden.
+    hidden.sort_by_key(|range| range.start);
+    let (mut shown, mut at) = (String::new(), 0);
+    for range in hidden {
+        if range.start >= at {
+            shown.push_str(&said[at..range.start]);
+            shown.push('…');
+        }
+        at = at.max(range.end);
     }
-    ways.sort_by_key(|(length, _)| std::cmp::Reverse(*length));
-    let ways: Vec<String> = ways.into_iter().map(|(_, way)| way).collect();
-    match Regex::new(&ways.join("|")) {
-        Ok(any) => any.replace_all(said, "…").into_owned(),
-        Err(_) => "…".to_owned(),
-    }
+    shown + &said[at..]
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -1967,12 +1977,17 @@ mod tests {
             ("token=a1b2c3d4e5f6a7b8", "bad token 'a1b2c3d4e5f6a7b8'", "bad token '…'"),
             ("token%3Dabcdefgh-a1b2c3d4", "no abcdefgh-a1b2c3d4", "no …"),
             ("token=a1b2c3d4=private", "no a1b2c3d4=private", "no …"),
+            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no foo=a1b2c3d4-private.", "no …"),
+            ("a1b2c3d4e5%20secret", "no 'x=a1b2c3d4e5 secret'", "no '…'"),
             ("glpat-a1b2c3d4e5f6a7b8", "no a1b2c3d4%65%35f6a7b8", "no …"),
             ("token=a1b2c3d4e5f6a7b8", "no /token=a1b2c3d4e5f6a7b8/app", "no /…/app"),
         ] {
             let url = format!("https://forge.test/{part}/app.git");
             assert_eq!(without_tokens_of(&url, said), shown);
         }
+        // However long it is, what does not name it is shown.
+        let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
+        assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
         assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
         // Nothing hidden brings out what is beside it.
         for (url, shown) in [

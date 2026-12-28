@@ -492,7 +492,8 @@ fn handle(stream: TcpStream, state: &Mutex<State>) {
         authorization: authorization.clone(),
         body: body.clone(),
     });
-    if let Some(at) = state.before_answer.iter().position(|(text, _)| body.contains(text.as_str()))
+    while let Some(at) =
+        state.before_answer.iter().position(|(text, _)| body.contains(text.as_str()))
     {
         let (_, action) = state.before_answer.remove(at);
         action();

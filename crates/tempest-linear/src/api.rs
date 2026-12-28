@@ -1698,9 +1698,9 @@ impl LinearClient {
         // With its attachment the issue is claimed, and that is carried through.
         let stopped = || attachment_id.is_none() && stopped();
 
-        let (updated, previous_state_id) = if !found.issue.summary.state.id.is_empty()
-            && found.issue.summary.state.id == target.id
-        {
+        let in_place =
+            !found.issue.summary.state.id.is_empty() && found.issue.summary.state.id == target.id;
+        let (updated, previous_state_id) = if in_place {
             (found.issue, None)
         } else {
             let prev = (!found.issue.summary.state.id.is_empty())
@@ -1800,6 +1800,9 @@ impl LinearClient {
 
         let (comments, comments_truncated, comments_warning) =
             client.load_comments_best_effort(&updated.summary.id, &updated.summary.identifier);
+        if in_place && stopped() {
+            return Ok(ClaimOutcome::Stopped);
+        }
         let mut updated = updated;
         updated.comments = comments;
         updated.comments_truncated = comments_truncated;

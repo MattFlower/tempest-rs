@@ -695,12 +695,12 @@ fn a_claude_claim_can_be_stopped_until_something_was_changed() {
         }))
     };
     let (auth, client) = claude_client(None, Some(matt_account()), runner);
-    let claim = || {
+    let claim_for = |target: &str| {
         client
             .claim_issue_for_worktree_unless(
                 "TEM-43",
                 "Todo",
-                Some("In Progress"),
+                Some(target),
                 "inst-1",
                 "claim-1",
                 Duration::ZERO,
@@ -709,10 +709,14 @@ fn a_claude_claim_can_be_stopped_until_something_was_changed() {
             .unwrap()
     };
 
+    let claim = || claim_for("In Progress");
+
     // Stopped while Claude finds out that it cannot add the attachment.
     assert_eq!(claim(), ClaimOutcome::Stopped);
     // From then on the status change comes first, and is not made either.
     assert_eq!(claim(), ClaimOutcome::Stopped);
+    // The same if the issue has that status already: nothing is changed.
+    assert_eq!(claim_for("Todo"), ClaimOutcome::Stopped);
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert_eq!(moved.load(Ordering::SeqCst), 0);
 

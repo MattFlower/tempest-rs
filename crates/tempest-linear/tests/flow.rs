@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope};
@@ -805,6 +805,23 @@ fn a_claim_stopped_while_the_issue_is_looked_up_changes_nothing() {
     assert!(matches!(claim(Some("In Progress"), &stopped), ClaimOutcome::Claimed { .. }));
     assert!(stopped.load(Ordering::SeqCst));
     assert_eq!(fake.issue_state("TEM-76").as_deref(), Some("In Progress"));
+}
+
+#[test]
+fn everything_waiting_for_a_request_is_done_before_it_is_answered() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let done = Arc::new(AtomicUsize::new(0));
+    for text in ["query Viewer", "viewer {", "never sent"] {
+        let done = done.clone();
+        fake.before_answering(text, move || {
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    LinearClient::new(auth).viewer().unwrap();
+    assert_eq!(done.load(Ordering::SeqCst), 2);
 }
 
 /// The sign-in is renewed when it is about to run out, or when Linear refuses

@@ -254,25 +254,23 @@ pub struct BusyHere {
     /// The hosts that take work but whose load could not be read. They may
     /// well have room; the other hosts have none.
     pub unread: Vec<String>,
-    /// Which hosts there are could not be found out, so none was measured.
-    /// Whoever asked for them says so: [`choose`] is only given those found.
-    pub unlisted: bool,
+    /// Why there may be hosts that were not measured, if there may be. Whoever
+    /// asked which there are says so: [`choose`] is only given those found.
+    pub unlisted: Option<&'static str>,
 }
 
 impl BusyHere {
     /// What is wrong with the hosts, to follow "no host that …".
     pub fn no_room(&self) -> String {
-        if self.unlisted {
-            return "is known to have room (the hosts could not be listed)".to_owned();
-        }
-        let Some((last, others)) = self.unread.split_last() else {
+        let unread = self.unread.split_last().map(|(last, others)| match others {
+            [] => format!("the load of {last} could not be read"),
+            others => format!("the load of {} and {last} could not be read", others.join(", ")),
+        });
+        let why: Vec<String> = unread.into_iter().chain(self.unlisted.map(str::to_owned)).collect();
+        if why.is_empty() {
             return "has room".to_owned();
-        };
-        let unread = match others {
-            [] => last.clone(),
-            others => format!("{} and {last}", others.join(", ")),
-        };
-        format!("is known to have room (the load of {unread} could not be read)")
+        }
+        format!("is known to have room ({})", why.join(", and "))
     }
 }
 
@@ -310,7 +308,7 @@ pub fn choose(
         None => {
             let unread = candidates.iter().filter(|candidate| candidate.load.is_none());
             let unread = unread.map(|candidate| candidate.machine.clone()).collect();
-            Placement::Here { busy: Some(BusyHere { because, unread, unlisted: false }) }
+            Placement::Here { busy: Some(BusyHere { because, unread, unlisted: None }) }
         }
     }
 }
@@ -691,7 +689,7 @@ mod tests {
             busy: Some(BusyHere {
                 because: because.into(),
                 unread: unread.iter().map(|machine| (*machine).to_owned()).collect(),
-                unlisted: false,
+                unlisted: None,
             }),
         };
         assert_eq!(
@@ -711,14 +709,18 @@ mod tests {
             let unread = unread.iter().map(|machine| (*machine).to_owned()).collect();
             BusyHere { because: "5 agents working".into(), unread, unlisted }
         };
-        let no_room = |unread: &[&str]| busy(unread, false).no_room();
+        let no_room = |unread: &[&str]| busy(unread, None).no_room();
         assert_eq!(no_room(&[]), "has room");
         assert_eq!(no_room(&["box"]), "is known to have room (the load of box could not be read)");
         assert!(no_room(&["box", "vps"]).contains("the load of box and vps could"));
         assert!(no_room(&["a", "b", "c"]).contains("the load of a, b and c could"));
         assert_eq!(
-            busy(&[], true).no_room(),
+            busy(&[], Some("the hosts could not be listed")).no_room(),
             "is known to have room (the hosts could not be listed)"
+        );
+        assert_eq!(
+            busy(&["box"], Some("not every host could be listed")).no_room(),
+            "is known to have room (the load of box could not be read, and not every host could be listed)"
         );
     }
 

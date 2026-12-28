@@ -315,14 +315,25 @@ fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
         let made = control.create_worktree(params).unwrap();
         (made.machine, made.placement.unwrap())
     };
-    // No answer, and one with no list in it.
-    for (name, how) in [("lost", Spoilt::Lost), ("unreadable", Spoilt::Unreadable)] {
+    const BOX_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"box"}]}"#);
+    const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
+    const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
+    for (name, how, said) in [
+        // No answer, and one with no list in it.
+        ("lost", Spoilt::Lost, "is known to have room (the hosts could not be listed), so"),
+        ("none", Spoilt::Unreadable, "is known to have room (the hosts could not be listed), so"),
+        // A list with a host in it that cannot be read, and may be the one.
+        ("box", BOX_UNREAD, "is known to have room (not every host could be listed), so"),
+        ("nameless", NAMELESS, "is known to have room (not every host could be listed), so"),
+        // This one does not take new worktrees.
+        ("vps", VPS_UNREAD, "keeps a clone of repo has room, so"),
+    ] {
         let spoilt =
             scratch.core.spoiling_answers(move |method| (method == "machine.list").then_some(how));
         let (machine, why) = make(name, &spoilt);
         assert_eq!(machine, None);
         assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
-        assert!(why.contains("known to have room (the hosts could not be listed), so"), "{why}");
+        assert!(why.contains(said), "{name}: {why}");
     }
 
     // Once they can be, the host is chosen.

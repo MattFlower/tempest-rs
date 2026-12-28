@@ -187,11 +187,15 @@ pub fn place_new_worktree(
     if let Some(placed) = placement::place_here_if_free(paths, &here) {
         return placed;
     }
-    let (measured, unlisted) = match candidate_hosts(client, host_folders, allowed, eligible) {
-        Ok(hosts) => (snapshot(client, config, host_folders, &hosts), false),
+    let (measured, unlisted) = match client.machine_list() {
+        Ok(listed) => {
+            let (hosts, more) = candidates_in(&listed, host_folders, allowed, eligible);
+            let unlisted = more.then_some("not every host could be listed");
+            (snapshot(client, config, host_folders, &hosts), unlisted)
+        }
         // Not measured again: herdr-core may not tell of the agents either now,
         // and this Mac would seem to have room.
-        Err(_) => (here, true),
+        Err(_) => (here, Some("the hosts could not be listed")),
     };
     let mut placed = placement::place(paths, &measured, want);
     if let Placement::Here { busy: Some(busy) } = &mut placed.placement {

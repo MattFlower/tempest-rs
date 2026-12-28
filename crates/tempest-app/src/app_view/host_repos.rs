@@ -664,12 +664,17 @@ impl AppView {
             origin: started.origin.as_deref().map(RemoteId::of_clone),
             managed: started.cloned == Some(Cloned::New),
         };
-        // Those that are gone are left to `sync_host_repos`: not all may be
-        // listed here.
         self.core.update(cx, |core, _| {
             core.host_folders.add_repo(kept);
-            core.host_folders.add_listed(machine, &started.repo, &started.listed);
         });
+        if started.list_error.is_none() {
+            self.apply_listed_worktrees(machine, &started.repo, &started.listed, window, cx);
+        } else {
+            // Only the new one is listed: the others are not gone.
+            self.core.update(cx, |core, _| {
+                core.host_folders.add_listed(machine, &started.repo, &started.listed)
+            });
+        }
         self.host_folders_changed(cx);
         self.close_dialog(window, cx);
         if let Some(path) = hosts::host_path(machine, &started.created.path) {
@@ -1338,6 +1343,32 @@ mod tests {
             }
             let said = app.notice.as_deref().unwrap_or_default();
             assert!(said.contains("could not list them: connection lost"), "{said}");
+        });
+    }
+
+    /// What the host lists once a worktree is made there is all it has: one
+    /// that was deleted there meanwhile is closed at once.
+    #[gpui_kit::test]
+    fn a_worktree_gone_from_its_host_is_closed_when_another_is_made(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let start = std::time::Instant::now();
+        view.update_in(cx, |app, window, cx| {
+            keep_repo(app, &listing(start, 0, &["/r", "/w/old", "/w/other"]), window, cx);
+            for path in ["ssh://box/w/other", "ssh://box/w/old"] {
+                app.select_worktree(path, window, cx);
+            }
+            let all = listing(start, 2, &["/r", "/w/other", "/w/task"]);
+            task_is_made(app, all, None, window, cx);
+            assert_eq!(app.selected.as_deref(), Some("ssh://box/w/task"));
+            let core = app.core.read(cx);
+            for (path, there) in [("old", false), ("other", true), ("task", true)] {
+                let path = format!("ssh://box/w/{path}");
+                assert_eq!(core.host_folders.find(&path).is_some(), there, "{path} in the sidebar");
+                assert_eq!(core.trees.contains_key(&path), there, "the panes of {path}");
+            }
+            assert_eq!(app.notice.as_deref(), None);
         });
     }
 

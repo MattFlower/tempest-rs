@@ -586,10 +586,16 @@ impl TicketHosts {
             Ok(listed) => listed,
             Err(error) => {
                 notes.push(format!(
-                    "The branch shown for {shown_path} may be out of date, as {host_name} could \
-                     not list its worktrees: {error}"
+                    "The branch of {shown_path} is not shown for now, as {host_name} could not \
+                     list its worktrees: {error}"
                 ));
-                started.listed
+                let mut listed = started.listed;
+                for worktree in &mut listed.worktrees {
+                    if worktree.path == folder {
+                        worktree.branch = None;
+                    }
+                }
+                listed
             }
         };
         if cloned == Some(Cloned::New) {

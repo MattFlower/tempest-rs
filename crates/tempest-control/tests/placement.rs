@@ -254,6 +254,49 @@ fn a_busy_mac_sends_new_worktrees_to_a_host_until_it_too_is_full() {
     assert_eq!(here_anyway.machine, None);
 }
 
+/// The host stops answering for its repository just as a worktree is there: it
+/// is made all the same, and whoever asked for it is told.
+#[test]
+fn a_worktree_its_host_cannot_list_is_made_with_a_warning() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let make = |name: &str| {
+        let params = CreateWorktreeParams {
+            name: name.to_owned(),
+            place: Some("box".to_owned()),
+            ..Default::default()
+        };
+        scratch.control().create_worktree(params).unwrap()
+    };
+    let unlisted = "could not list its worktrees";
+    let fine = make("one");
+    assert!(!fine.warnings.iter().any(|said| said.contains(unlisted)), "{:?}", fine.warnings);
+
+    // The last thing git does for a new worktree there is to run this, after
+    // which it can no longer read the clone's settings.
+    let hook = scratch.far_home.join("repos/app/.git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho '[broken' >> \"$(git rev-parse --git-common-dir)/config\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let made = make("two");
+    let folder = scratch.far_home.join("tempest/worktrees/repos-app/two");
+    assert_eq!(made.worktree.path, format!("ssh://box{}", folder.display()));
+    assert!(folder.join("notes.txt").exists());
+    let told: Vec<&String> = made.warnings.iter().filter(|said| said.contains(unlisted)).collect();
+    assert_eq!(told.len(), 1, "{:?}", made.warnings);
+    assert!(
+        told[0].starts_with("It was made, but box could not list") && told[0].contains("config")
+    );
+    let shown = tempest_control::format::created_worktree(&made);
+    assert!(shown.contains(&format!("  warning: {}", told[0])), "{shown}");
+}
+
 #[test]
 fn an_image_larger_than_one_message_is_saved_whole_on_a_host() {
     let Some(scratch) = Scratch::start() else {

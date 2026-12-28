@@ -85,8 +85,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   tell: a worktree can be deleted and another made in its place meanwhile.
   What is kept wrongly leaves with the next listing. Code that cannot close
   what is open in a worktree (`keep_on_host`, Move Worktree to Host) uses
-  `add_listed`, which forgets nothing. So does the New Worktree dialog, as
-  what `start_worktree` lists can be the new worktree alone (see "Making one").
+  `add_listed`, which forgets nothing. So does the New Worktree dialog when
+  `start_worktree` has a `list_error`, as it then lists the new worktree alone
+  (see "Making one").
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because
@@ -120,8 +121,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   if the machine is lost: a caller told of a failure would leave the worktree
   behind, and automatic pickup would make another beside it. A prepare script
   that could not be run is a `prepare_error`. A listing that failed is a
-  `list_error`, and `listed` then has only the new worktree. Its path is
-  resolved before it is made for the same reason.
+  `list_error`, and `listed` then has only the new worktree, without a branch:
+  the prepare script may have checked out another, and Delete with Branch
+  would offer the wrong one. Ticket pickup, which lists again after its own
+  prepare script, leaves the branch out for the same reason. The command line
+  and the MCP tools pass a `list_error` on as a warning. The worktree's path is
+  resolved before it is made, as the machine may be lost afterwards.
 - **Tokens in a remote's address.** They can be this Mac's or the host's, and
   neither is written down here or shown.
   - *This Mac's sign-in* (`https://token@…`) is not given to a host

@@ -10,6 +10,7 @@
 //! machine. The app's runner speaks to herdr-core; the tests' runs the
 //! program on this machine, against real repositories in a scratch home.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -181,12 +182,12 @@ pub fn may_hold_token(url: &str) -> bool {
     !token_parts(url).is_empty()
 }
 
-/// `said` with `…` for each part of the path of `url` that looks like a token,
-/// whichever of its characters are written as `%XX` there, and for each word
-/// that has a run of letters and digits of one in it: of `token=…` a server can
-/// name the value alone.
+/// `said` with `…` for what looks like a token in the path of `url`, whichever
+/// of its characters are written as `%XX` there: for the part between slashes
+/// that it is, and for all of a line that names a piece of it in another way,
+/// such as the value of `token=…` alone. Where that ends cannot be told.
 fn without_tokens_of(url: &str, said: &str) -> String {
-    let parts = token_parts(url);
+    let parts: BTreeSet<&str> = token_parts(url).into_iter().collect();
     if parts.is_empty() {
         return said.to_owned();
     }
@@ -196,31 +197,21 @@ fn without_tokens_of(url: &str, said: &str) -> String {
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
-    let read: Vec<String> = parts.iter().map(|part| percent_decode(part)).collect();
-    let runs: Vec<String> = read.iter().flat_map(|part| mixed_runs(part)).map(way).collect();
-    let around = r#"[^\s/'"()<>]*"#;
-    let mut ways = vec![format!("{around}(?:{}){around}", runs.join("|"))];
-    ways.extend(read.iter().map(|part| way(part)));
-    ways.extend(parts.iter().map(|part| regex::escape(part)));
-
-    let mut hidden = Vec::new();
-    for way in ways {
-        let Ok(way) = Regex::new(&way) else {
-            return "…".to_owned();
-        };
-        hidden.extend(way.find_iter(said).map(|found| found.range()));
-    }
-    // Two can overlap: what either has in it is hidden.
-    hidden.sort_by_key(|range| range.start);
-    let (mut shown, mut at) = (String::new(), 0);
-    for range in hidden {
-        if range.start >= at {
-            shown.push_str(&said[at..range.start]);
-            shown.push('…');
-        }
-        at = at.max(range.end);
-    }
-    shown + &said[at..]
+    let read: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let runs: BTreeSet<&str> = read.iter().flat_map(|part| mixed_runs(part)).collect();
+    let as_written = parts.iter().map(|part| regex::escape(part));
+    let whole: Vec<String> = read.iter().map(|part| way(part)).chain(as_written).collect();
+    let pieces: Vec<String> = runs.into_iter().map(way).collect();
+    let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
+    let (Ok(whole), Ok(piece)) = (whole, Regex::new(&pieces.join("|"))) else {
+        return "…".to_owned();
+    };
+    let shown = |line: &str| match piece.is_match(line) {
+        true if line.ends_with('\n') => "…\n".to_owned(),
+        true => "…".to_owned(),
+        false => line.to_owned(),
+    };
+    whole.replace_all(said, "/…/").split_inclusive('\n').map(shown).collect()
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -1972,15 +1963,18 @@ mod tests {
         }
         assert_eq!(clone_name("https://me:p?w@forge.test/app.git").as_deref(), Some("app"));
         assert_eq!(clone_name("ssh://git@forge.test/what?/app.git").as_deref(), Some("app"));
-        // Of a part with a token in it, the token alone is hidden too.
+        // A line that names a token in another way is left out.
+        let value = "token=a1b2c3d4e5f6a7b8";
         for (part, said, shown) in [
-            ("token=a1b2c3d4e5f6a7b8", "bad token 'a1b2c3d4e5f6a7b8'", "bad token '…'"),
-            ("token%3Dabcdefgh-a1b2c3d4", "no abcdefgh-a1b2c3d4", "no …"),
-            ("token=a1b2c3d4=private", "no a1b2c3d4=private", "no …"),
-            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no foo=a1b2c3d4-private.", "no …"),
-            ("a1b2c3d4e5%20secret", "no 'x=a1b2c3d4e5 secret'", "no '…'"),
-            ("glpat-a1b2c3d4e5f6a7b8", "no a1b2c3d4%65%35f6a7b8", "no …"),
-            ("token=a1b2c3d4e5f6a7b8", "no /token=a1b2c3d4e5f6a7b8/app", "no /…/app"),
+            (value, "no /token=a1b2c3d4e5f6a7b8/app\nfatal: 403", "no /…/app\nfatal: 403"),
+            (value, "bad token 'a1b2c3d4e5f6a7b8'\nfatal: 403", "…\nfatal: 403"),
+            ("glpat-a1b2c3d4e5f6a7b8", "no a1b2c3d4%65%35f6a7b8", "…"),
+            ("token=a1b2c3d4=private", "no a1b2c3d4=private", "…"),
+            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no foo=a1b2c3d4-private", "…"),
+            ("token=foo=a1b2c3d4/a1b2c3d4-private", "no /token=foo=a1b2c3d4-private/", "…"),
+            ("token=a1b2c3d4%2Fprivate", "no a1b2c3d4/private", "…"),
+            ("token=a1b2c3d4%2Fprivate", "no /token=a1b2c3d4/private/app", "no /…/app"),
+            ("token=my%20a1b2c3d4", "no 'my a1b2c3d4'", "…"),
         ] {
             let url = format!("https://forge.test/{part}/app.git");
             assert_eq!(without_tokens_of(&url, said), shown);

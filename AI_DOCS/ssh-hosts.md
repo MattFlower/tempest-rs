@@ -348,7 +348,9 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   travel in the variable `TEMPEST_SH`: as arguments they would be quoted for
   Windows and read back by MSYS' rules, which lose a `'`, expand `*` and turn
   `/c/x` into `C:/x`. Windows takes at most 32,767 characters of either, so send
-  what may be long as input. `RunParams` (terminals) is **not** translated.
+  what may be long as input. `RunParams` (terminals) is **not** translated. No
+  locale is set there, so a script that looks at letters outside ASCII sets
+  `LC_ALL=C.UTF-8` first.
 - **Paths are `C:/Users/me`**, as git prints them: `ssh://box/C:/Users/me/app`.
   `hosts::is_full_path_there` is the check for "absolute there"; never
   `starts_with('/')`. The shell itself would say `/c/Users/me`, which nothing

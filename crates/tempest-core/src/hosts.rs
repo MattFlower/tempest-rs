@@ -91,7 +91,8 @@ pub fn is_git_shell_path(path: &str) -> bool {
 /// the path to keep it under. There a folder usually answers to its name in any
 /// capitals, but not in every folder, so each name is looked up in the folder
 /// that holds it: one that is there as given is right. Names that cannot be
-/// listed stay as given. The other arguments are full paths too, and the first
+/// listed stay as given. Without a locale the shell knows no capitals but those
+/// of ASCII, and none may be set there. The other arguments are full paths too, and the first
 /// that leads to the same folder is printed instead.
 const FIND_ON_DRIVE_SCRIPT: &str = "\
 case $(uname -s) in MINGW*|MSYS*|CYGWIN*) ;; *) exit 1 ;; esac
@@ -101,6 +102,7 @@ shift
 for kept; do
   if [ \"$kept\" -ef \"$folder\" ]; then printf '\\n%s/' \"$kept\"; exit 0; fi
 done
+LC_ALL=C.UTF-8
 shopt -s nocasematch
 found=${folder%%/*}
 rest=${folder#*/}/
@@ -1621,7 +1623,7 @@ impl HostFolders {
     /// written in other capitals, `path` itself first. Which of them are is for
     /// the machine to say, so this rather takes one too many.
     pub fn alike(&self, machine: &str, path: &str) -> Vec<String> {
-        // In capitals, as Windows compares names: `σ` and `ς` are both `Σ`.
+        // Not in small letters: `Σ` has another one at the end of a word.
         let capitals = |path: &str| -> Vec<String> {
             let names = path.split('/').filter(|name| !matches!(*name, "" | "."));
             names.map(str::to_uppercase).collect()
@@ -3973,6 +3975,9 @@ mod tests {
         let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
         let line = format!("uname() {{ echo {system}; }}; {}", find_folder_line(path, &alike));
         let mut shell = std::process::Command::new("/bin/sh");
+        for locale in ["LANG", "LC_ALL", "LC_CTYPE"] {
+            shell.env_remove(locale);
+        }
         let ran = shell.args(["-c", &line]).current_dir(home).output().unwrap();
         let printed = String::from_utf8(ran.stdout).unwrap();
         ran.status.success().then(|| super::found_folder(path, &printed))
@@ -3996,9 +4001,10 @@ mod tests {
     fn a_folder_on_a_drive_goes_by_the_capitals_it_has_there() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        for folder in ["C:/Users/Me/My [App]", "C:/Users/Me/.Config", "C:/Users/Other", "D:"] {
-            std::fs::create_dir_all(home.path().join(folder)).unwrap();
+        for folder in ["Users/Me/My [App]", "Users/Me/.Config", "Users/Zoë/É", "Users/Other"] {
+            std::fs::create_dir_all(home.path().join("C:").join(folder)).unwrap();
         }
+        std::fs::create_dir(home.path().join("D:")).unwrap();
         // Another name for a folder is not one to change to.
         std::os::unix::fs::symlink("Users", home.path().join("C:/A link")).unwrap();
         let find = |path: &str, alike: &[&str]| found_in(home.path(), WINDOWS_UNAME, path, alike);
@@ -4014,6 +4020,7 @@ mod tests {
             ("C:/users/ME/my [aPP]", "C:/Users/Me/My [App]"),
             ("C:/USERS//me/./.config/", "C:/Users/Me/.Config"),
             ("C:/a LINK/me", "C:/A link/Me"),
+            ("C:/users/ZOË/é", "C:/Users/Zoë/É"),
         ] {
             assert_eq!(find(typed, &[]).as_deref(), Some(there), "{typed}");
         }
@@ -4050,7 +4057,7 @@ mod tests {
         assert_eq!(folders.alike("box", "C:/src/app/"), ["C:/src/app", "C:/src/App"]);
         assert_eq!(folders.alike("box", "C:/src/é"), ["C:/src/É"]);
         assert_eq!(folders.alike("box", "C:/src//É/."), ["C:/src/É"]);
-        for sigma in ["C:/Οσ", "C:/ος"] {
+        for sigma in ["C:/Οσ", "C:/οσ"] {
             assert_eq!(folders.alike("box", sigma), ["C:/ΟΣ"]);
         }
         assert!(folders.alike("box", "C:/src").is_empty());

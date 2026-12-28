@@ -212,6 +212,10 @@ fn without_tokens_of(url: &str, said: &str) -> String {
         true => "…".to_owned(),
         false => line.to_owned(),
     };
+    // One can have a line break in it, escaped, and so go on in the next line.
+    if read.iter().any(|part| part.contains('\n')) {
+        return shown(said);
+    }
     // One with a `/` of its own, escaped, can go on where another one ends.
     let said = match read.iter().any(|part| part.contains('/')) {
         true => Cow::Borrowed(said),
@@ -1982,6 +1986,8 @@ mod tests {
             ("token=a1b2c3d4%2Fprivate", "no /token=a1b2c3d4/private/app", "…"),
             ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key/app", "…"),
             ("tenant1234567890/tenant1234567890%2Fkey", "no /tenant1234567890/key", "…"),
+            ("a1b2c3d4e5f6%0Asecret%2Fx", "no /a1b2c3d4e5f6\nsecret/x/app\nfatal: 403", "…"),
+            ("a1b2c3d4e5f6%0Asecret%2Fx", "fatal: 403\n", "fatal: 403\n"),
             ("token=my%20a1b2c3d4", "no 'my a1b2c3d4'", "…"),
         ] {
             let url = format!("https://forge.test/{part}/app.git");

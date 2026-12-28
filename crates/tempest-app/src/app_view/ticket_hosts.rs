@@ -803,7 +803,10 @@ impl TicketHosts {
                 Some(0) => Ok(true),
                 Some(1) => Ok(false),
                 _ => {
-                    let folder = tempest_core::worktree::without_sign_ins(&one_line(folder));
+                    // Before and after: putting it on one line can make or
+                    // undo what a sign-in is told by.
+                    let hidden = |text: &str| tempest_core::worktree::without_sign_ins(text);
+                    let folder = hidden(&one_line(&hidden(folder)));
                     Err(format!("{host_name} could not say whether {folder} is there"))
                 }
             }

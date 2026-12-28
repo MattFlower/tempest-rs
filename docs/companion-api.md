@@ -618,6 +618,15 @@ While a message waits for text being typed on the Mac, the daemon looks
 again ten times a second, and withdraws it if 2 or 3 stops holding or
 the phone is removed. The answer is then `delivery_unknown`.
 
+herdr-core only acts on that from 0.1.20: an older one types the message
+all the same. So with an older core running, `send` to an agent on the Mac
+is always refused with `herdr_core_too_old`, and nothing is typed. (Whether
+there is text to wait for cannot be asked.) Keys, `interrupt` and live
+streams still work. The answer's `message` has the command to run on the
+Mac, `HC_SESSION=tempest hc update`: without the session, `hc update`
+restarts only the core of `hc`'s own default session, and Tempest's stays
+old (tried, 0.1.18 to 0.1.23).
+
 **With "Allow typing into shells" on** (from 0.53), rules 2 and 3 are not
 applied: the user has said a phone may run commands, so `send`, `keys` and
 `interrupt` reach an agent's terminal whatever runs in it, a `!` line
@@ -1075,6 +1084,7 @@ change. Kinds so far:
 | `request_id_reused` | 409 | A `requestId` used for something else | A bug in the phone; make a new id |
 | `delivery_unknown` | 409 | It may or may not have been typed | Say so, and show the screen; never retry by itself |
 | `multiline_unsafe` | 409 | A message of several lines that cannot be sent safely there now | Offer to send one line |
+| `herdr_core_too_old` | 409 | `send` to an agent on the Mac while herdr-core older than 0.1.20 is running there. Nothing was typed | Show the `message`, which has the command that updates it; keep what was typed |
 | `host_unreachable` | 503 | The machine the agent runs on cannot be reached | Say so; keep what was shown |
 
 More kinds may be added. Treat an unknown kind as `internal`.

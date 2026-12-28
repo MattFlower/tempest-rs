@@ -20,17 +20,19 @@ pub enum Spoilt {
 }
 
 /// Listen at `socket`, and pass on all that is said to and by the core at
-/// `core`, but for the answers `spoils` picks.
+/// `core`, but for the answers `spoils` picks. With a `version`, the core is
+/// said to be of that one.
 pub(crate) fn listen(
     socket: &Path,
     core: PathBuf,
+    version: Option<&'static str>,
     spoils: impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static,
 ) {
     let listener = UnixListener::bind(socket).unwrap();
     let spoils = Arc::new(spoils);
     std::thread::spawn(move || {
         while let Ok((caller, _)) = listener.accept() {
-            pass_on(caller, UnixStream::connect(&core).unwrap(), spoils.clone());
+            pass_on(caller, UnixStream::connect(&core).unwrap(), version, spoils.clone());
         }
     });
 }
@@ -38,6 +40,7 @@ pub(crate) fn listen(
 fn pass_on(
     mut caller: UnixStream,
     mut core: UnixStream,
+    version: Option<&str>,
     spoils: Arc<impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static>,
 ) {
     let mut from_caller = BufReader::new(caller.try_clone().unwrap());
@@ -48,6 +51,11 @@ fn pass_on(
     core.write_all(hello.as_bytes()).unwrap();
     hello.clear();
     from_core.read_line(&mut hello).unwrap();
+    if let Some(version) = version {
+        let mut answer: Value = serde_json::from_str(&hello).unwrap();
+        answer["result"]["version"] = version.into();
+        hello = format!("{answer}\n");
+    }
     caller.write_all(hello.as_bytes()).unwrap();
 
     let spoilt = Arc::new(Mutex::new(Vec::new()));

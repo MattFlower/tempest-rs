@@ -7,6 +7,7 @@
 //! ever logged.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -102,6 +103,21 @@ fn needs_input() -> Failure {
         StatusCode::CONFLICT,
         "agent_needs_input",
         "This agent is waiting at a prompt, so the message was not typed",
+    )
+}
+
+/// The core at `socket` would type a message after it was withdrawn. Names
+/// its session: a plain `hc update` restarts only the core of `hc`'s own
+/// default session, and leaves this one as old as it was.
+fn core_too_old(socket: &Path) -> Failure {
+    let session = socket.file_stem().unwrap_or_default().to_string_lossy();
+    failure(
+        StatusCode::CONFLICT,
+        "herdr_core_too_old",
+        format!(
+            "Sending messages needs herdr-core 0.1.20 or later, so nothing was typed. \
+             Run `HC_SESSION={session} hc update` on the Mac"
+        ),
     )
 }
 
@@ -533,6 +549,12 @@ impl Agents {
         let needs_shells = shells && (runs_in_a_shell(&message) || in_shell_mode(&screen));
         if terminal.reported_state() == Some("blocked") || looks_like_a_prompt(&screen) {
             return Err(needs_input());
+        }
+        // It may have to wait for a draft, which cannot be told from here,
+        // and an older core types it even after it is withdrawn. (On another
+        // machine that machine's core does the waiting, and none withdraws.)
+        if !address.contains('/') && !client.withdraws_on_hang_up() {
+            return Err(core_too_old(&self.core.socket));
         }
         if cut_off(ended) {
             return Err(session_over());

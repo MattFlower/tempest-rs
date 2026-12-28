@@ -357,6 +357,8 @@ enum Pending {
 }
 
 struct Inner {
+    /// The release of the core at the other end, if it could be told.
+    version: Option<[u32; 3]>,
     writer: Mutex<UnixStream>,
     pending: Mutex<HashMap<u64, Pending>>,
     streams: Mutex<HashMap<u32, Box<dyn AttachSink>>>,
@@ -674,7 +676,11 @@ pub fn skipped_for_old_hc(needed: [u32; 3]) -> bool {
 
 /// The version in what `hc --version` prints: `hc 0.1.22`.
 fn hc_version(said: &str) -> Option<[u32; 3]> {
-    let version = said.trim().strip_prefix("hc ")?;
+    version_numbers(said.trim().strip_prefix("hc ")?)
+}
+
+/// The numbers of a version: `0.1.22`.
+fn version_numbers(version: &str) -> Option<[u32; 3]> {
     // Without what can follow the numbers, as in `0.2.0-beta.1`.
     let numbers = version.split(['-', '+', ' ']).next()?;
     let numbers: Vec<u32> = numbers.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
@@ -783,10 +789,24 @@ impl ScratchCore {
         &self,
         spoils: impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static,
     ) -> PathBuf {
+        self.relayed(None, spoils)
+    }
+
+    /// A socket that passes on all that is said to and by this core, which
+    /// says there that it is of `version`.
+    pub fn claiming_version(&self, version: &'static str) -> PathBuf {
+        self.relayed(Some(version), |_| None)
+    }
+
+    fn relayed(
+        &self,
+        version: Option<&'static str>,
+        spoils: impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static,
+    ) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let socket = self.state_home.join(format!("spoilt-{number}.sock"));
-        spoilt::listen(&socket, self.socket(), spoils);
+        spoilt::listen(&socket, self.socket(), version, spoils);
         socket
     }
 
@@ -1068,6 +1088,7 @@ impl HcClient {
 
         let hangup = Arc::new(Hangup(stream.try_clone().map_err(unavailable)?));
         let inner = Arc::new(Inner {
+            version: reply["result"]["version"].as_str().and_then(version_numbers),
             writer: Mutex::new(stream),
             pending: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
@@ -1279,9 +1300,18 @@ impl HcClient {
         self.call_within("terminal.keys", params, timeout).map(drop)
     }
 
+    /// Whether this core withdraws a waiting `terminal.send` when whoever
+    /// sent it hangs up ([`Self::hang_up`]), as it does from 0.1.20. It is
+    /// the running core that is asked, not the `hc` on `PATH`. One whose
+    /// version cannot be told is taken not to.
+    pub fn withdraws_on_hang_up(&self) -> bool {
+        self.inner.version.is_some_and(|version| version >= [0, 1, 20])
+    }
+
     /// Close the connection now, for every copy of this client. A call
     /// still waiting fails as disconnected, and herdr-core withdraws a
-    /// `terminal.send` that is still waiting for a person's draft to clear.
+    /// `terminal.send` that is still waiting for a person's draft to clear,
+    /// if [`Self::withdraws_on_hang_up`]. An older one types it all the same.
     pub fn hang_up(&self) {
         let _ = self._hangup.0.shutdown(std::net::Shutdown::Both);
     }
@@ -2007,6 +2037,7 @@ mod tests {
         for unknown in ["", "0.1.22", "hc", "hc 0.1", "hc 0.1.x", "herdr 0.1.22"] {
             assert_eq!(hc_version(unknown), None, "{unknown:?}");
         }
+        assert_eq!(version_numbers("0.1.22"), Some([0, 1, 22]), "as a core says it");
     }
 
     #[test]

@@ -630,8 +630,8 @@ pub struct ApiError {
     /// `agent_not_running`, `agent_changed`, `agent_needs_input`,
     /// `shell_input_off`, `screen_changed`, `epoch_changed`,
     /// `request_id_reused`, `delivery_unknown`, `multiline_unsafe`,
-    /// `host_unreachable`. More kinds may be added; treat an unknown one as
-    /// `internal`.
+    /// `host_unreachable`, `herdr_core_too_old`. More kinds may be added;
+    /// treat an unknown one as `internal`.
     pub kind: String,
     pub message: String,
 }

@@ -12,7 +12,7 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_control::placement::{ContestantPlacer, ContestantWorktree};
-use tempest_control::service::{Caller, Control, busy_doing};
+use tempest_control::service::{Caller, Control, busy_doing, cut_short_message};
 use tempest_control::types::LaunchAgentParams;
 use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveReport, ArchiveRequest, ArchiveVerdict, BusyTab, from_label, to_label,
@@ -1023,6 +1023,9 @@ impl AppView {
                     let mut created_tabs: Vec<(String, PaneTab, Option<AgentLaunchOverride>)> =
                         Vec::new();
                     let mut latest_runs: Option<Vec<FanOutRun>> = None;
+                    // What was said of each contestant that may be running
+                    // although its launch failed.
+                    let mut unsure: Vec<String> = Vec::new();
 
                     let mcp_binary = hook_binary
                         .as_deref()
@@ -1087,7 +1090,7 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
-                                    result: Err(err),
+                                    result: Err(cut_short_message(err, &unsure)),
                                 };
                             }
                         };
@@ -1131,7 +1134,13 @@ impl AppView {
                                         reservation.consume_one();
                                         (Some(launched.id), None, true, None)
                                     }
-                                    Err(err) => (None, Some(err.message), false, None),
+                                    Err(err) => {
+                                        if err.agent_may_be_running {
+                                            let name = &created.worktree_name;
+                                            unsure.push(format!("{name}: {}", err.message));
+                                        }
+                                        (None, Some(err.message), false, None)
+                                    }
                                 }
                             } else {
                                 // Harness tests (`live_mode = false`): allocate the tab's
@@ -1189,7 +1198,10 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
-                                    result: Err(format!("Could not save run record: {err}")),
+                                    result: Err(cut_short_message(
+                                        format!("Could not save run record: {err}"),
+                                        &unsure,
+                                    )),
                                 };
                             }
                         }
@@ -2531,6 +2543,79 @@ mod tests {
         // Persisted on disk in fan-out-runs.json.
         let reloaded = FanOutStore::load(&tempest_core::config::Paths::new(&scratch.config));
         assert_eq!(reloaded.runs.len(), 1);
+    }
+
+    /// herdr-core starts the first contestant's agent, but its answer makes no
+    /// sense, and the second worktree cannot be made. The dialog tells of both.
+    #[gpui_kit::test]
+    fn a_fan_out_that_ends_early_tells_of_an_agent_that_may_be_running(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc, labels};
+        use tempest_term::hosted::SessionHost;
+
+        let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let state = tempfile::Builder::new().prefix("fo").tempdir_in("/tmp").unwrap();
+        let session = format!("fan-out-unsure-{}", std::process::id());
+        let hosted = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        let spoiling = hosted.spoiling_launch_answers(Spoilt::Unreadable);
+        let client = HcClient::connect_socket(&spoiling).unwrap();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let agent = scratch.config.join("stand-in-agent");
+        std::fs::write(&agent, "#!/bin/sh\nsleep 600\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = agent.to_string_lossy().into_owned();
+        let worktrees_root = scratch.config.join("wt-root");
+        let slug = tempest_core::worktree::repo_slug(&scratch.worktree);
+        std::fs::create_dir_all(worktrees_root.join(slug).join("cut-codex/taken")).unwrap();
+        let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            cfg.claude_path = Some(agent.clone());
+            cfg.codex_path = Some(agent);
+            mgr.save_config(cfg).unwrap();
+        }
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host = Some(SessionHost::from_client(client)));
+            app.run_command("fan-out.start", window, cx);
+            let Some(DialogState {
+                dialog: Dialog::FanOut { prompt, name, contestants, .. }, ..
+            }) = &app.dialog
+            else {
+                panic!("expected Dialog::FanOut");
+            };
+            assert_eq!(contestants[0].agent, AgentKind::Claude);
+            assert_eq!(contestants[1].agent, AgentKind::Codex);
+            prompt.update(cx, |p, cx| p.set_value("go", window, cx));
+            name.update(cx, |n, cx| n.set_value("cut", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        let mut error = String::new();
+        eventually(cx, "the dialog says why the run ended", |cx| {
+            error = view.read_with(cx, |app, _| {
+                app.dialog.as_ref().and_then(|state| state.error.clone()).unwrap_or_default()
+            });
+            !error.is_empty()
+        });
+
+        let told = error.split_once("\ncut-claude: ");
+        let (why, unsure) = told.unwrap_or_else(|| panic!("no word of the first: {error}"));
+        assert!(why.contains("cut-codex"), "{error}");
+        let running = hosted.connect().unwrap().list(&Default::default()).unwrap();
+        assert_eq!(running.len(), 1);
+        let id = &running[0].labels[labels::TERMINAL];
+        assert!(unsure.contains(&format!("look for {id} ")), "{error}");
+        // The run has it too.
+        view.read_with(cx, |app, cx| {
+            let run = &app.core.read(cx).fan_out_runs[0];
+            assert_eq!(run.contestants.len(), 1);
+            assert_eq!(run.contestants[0].launch_error.as_deref(), Some(unsure));
+        });
     }
 
     #[gpui_kit::test]

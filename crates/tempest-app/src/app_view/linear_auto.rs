@@ -6547,6 +6547,68 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_ticket_found_again_in_a_second_clone_through_a_link_keeps_that_clone(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("ty", &scratch, &view, cx) else {
+            return;
+        };
+        let (_fake, repo) = connect(&view, cx);
+        let url = "git@example.test:team/app.git";
+        let remote = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        let clone_at = |path: &str| {
+            git(&scratch.repo, &["clone", "-q", &remote, path]);
+            git(Path::new(path), &["remote", "set-url", "origin", url]);
+        };
+        // Two clones of the repository there; the second is kept by a path
+        // through a link.
+        let first = format!("{home}/srv/first");
+        let (second, moved) = (format!("{home}/srv/second"), format!("{home}/data/second"));
+        clone_at(&first);
+        clone_at(&moved);
+        std::os::unix::fs::symlink(&moved, &second).unwrap();
+        let known = |path: &str, linked: bool| -> tempest_core::hosts::HostRepo {
+            let local_repo = linked.then_some(repo.path.as_str());
+            serde_json::from_value(json!({
+                "machine": "box", "path": path, "name": "app",
+                "localRepo": local_repo, "origin": url,
+            }))
+            .unwrap()
+        };
+        let hosts_with = |clones: &[(&str, bool)], cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    for (path, _) in [(first.as_str(), false), (second.as_str(), false)] {
+                        core.host_folders.remove_repo("box", path);
+                    }
+                    for (path, linked) in clones {
+                        core.host_folders.add_repo(known(path, *linked));
+                    }
+                    core.host_folders.set_takes_work("box", true);
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                })
+            })
+        };
+        // The ticket's worktree is made in the second clone.
+        let hosts = hosts_with(&[(&second, true)], cx);
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(made.kept.repo.path, second);
+
+        // After a restart the first clone is the one asked about first, but
+        // the worktree is still found to be of the second, by its saved path,
+        // not of a third repository by the path git reports.
+        let hosts = hosts_with(&[(&first, true), (&second, true)], cx);
+        match hosts.find(&made.path, &made.made_from) {
+            Ok(super::Found::Kept(kept)) => assert_eq!(kept.repo.path, second),
+            Ok(super::Found::Gone) => panic!("it is there"),
+            Ok(super::Found::NotOurs(why)) | Err(why) => panic!("{why}"),
+        }
+    }
+
+    #[gpui_kit::test]
     fn a_ticket_waits_for_a_host_that_has_its_agent(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let Some((_host, home)) = linux_host("tv", &scratch, &view, cx) else {

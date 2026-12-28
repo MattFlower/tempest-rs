@@ -817,17 +817,21 @@ impl TicketHosts {
             .map_err(|error| format!("{host_name}: {error}"))?
             .filter(|probe| probe.toplevel == folder);
         // The clone it was made in can be kept by a path that goes through a
-        // link. It stays the one repository, not a second by git's path.
+        // link. It stays the one repository, not a second by git's path. The
+        // host can keep more than one clone of it, and any of them can be the
+        // one; one that cannot be told about is asked about again later.
         if let Some(probe) = &mut there
             && self.folders.repo_at(machine, &probe.main).is_none()
         {
             let origin = self.manager.lock().origin_url(&self.repo.path);
-            if let Some(known) = self.folders.repo_for(machine, &self.repo.path, origin.as_deref())
-                && is_there(&known.path)?
-                && host_worktrees::leads_to(runner, &known.path, &probe.main)
-                    .map_err(|error| format!("{host_name}: {error}"))?
-            {
-                probe.main.clone_from(&known.path);
+            for known in self.folders.repos_for(machine, &self.repo.path, origin.as_deref()) {
+                if is_there(&known.path)?
+                    && host_worktrees::leads_to(runner, &known.path, &probe.main)
+                        .map_err(|error| format!("{host_name}: {error}"))?
+                {
+                    probe.main.clone_from(&known.path);
+                    break;
+                }
             }
         }
         let linked = there.as_ref().and_then(|probe| {

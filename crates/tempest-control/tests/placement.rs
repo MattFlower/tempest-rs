@@ -645,7 +645,7 @@ fn a_submodules_stash_is_found_on_a_host_and_keeps_its_worktree() {
     assert_eq!(found(), Ok(true));
     let remove = |removal| host_worktrees::remove_worktree(&runner, &repo, &there, removal, None);
     let kept = remove(HostRemoval::WithChanges).unwrap_err();
-    assert!(kept.contains("submodule") && at.join("lib/.git").exists(), "{kept}");
+    assert!(kept.contains("has commits or stashes") && at.join("lib/.git").exists(), "{kept}");
     assert_eq!(remove(HostRemoval::Forced), Ok(None));
     assert!(!at.exists());
 }

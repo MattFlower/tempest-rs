@@ -334,7 +334,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   once more right before the removal, and keep the worktree. A script on the host
   lists the submodules' repositories and the logs of their `HEAD`. What these
   mean is decided by the code for local worktrees (`vcs::has_own_commits`), and
-  one test runs the same cases through both.
+  `tempest-core/tests/submodule_commits.rs` runs the same cases through both.
   The main checkout's × takes the repository and its worktrees out of the
   sidebar and touches nothing on the host. A plain folder's × is as before.
 - **Placement.** Why reservations: a host's load average and its count

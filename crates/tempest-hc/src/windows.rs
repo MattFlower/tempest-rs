@@ -15,8 +15,6 @@ use std::collections::BTreeMap;
 
 use base64::Engine;
 
-use crate::{ExecOutput, HcError};
-
 /// Says whether this is Windows; [`parse_look`] reads the answer.
 pub(crate) const LOOK_SCRIPT: &str = include_str!("look_for_windows.ps1");
 const MARKER: &str = "TEMPEST_WINDOWS";
@@ -26,7 +24,7 @@ const CARRIER: &str = "TEMPEST_SH";
 /// `HcError::kind` when a machine runs Windows and has no Git for Windows.
 pub const NO_GIT_FOR_WINDOWS: &str = "no_git_for_windows";
 /// `HcError::kind` when a machine runs Windows and what was asked of it is not
-/// for Windows (`HcClient::posix_only`): [`not_there`].
+/// for Windows (`HcClient::posix_only`).
 pub const NOT_ON_WINDOWS: &str = "not_on_windows";
 /// `HcError::kind` when a machine was asked what it runs, and did not get to
 /// the end of its answer.
@@ -35,14 +33,6 @@ pub const NO_ANSWER: &str = "platform_unknown";
 /// Says that a machine needs it.
 pub fn needs_git(machine: &str) -> String {
     format!("{machine} runs Windows, where Tempest needs Git for Windows (gitforwindows.org)")
-}
-
-/// Refuses what is not for Windows.
-pub(crate) fn not_there(machine: &str) -> HcError {
-    HcError::Refused {
-        kind: NOT_ON_WINDOWS.to_owned(),
-        message: format!("{machine} runs Windows, where Tempest cannot do this yet"),
-    }
 }
 
 /// A machine that runs Windows.
@@ -70,22 +60,7 @@ fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// What [`LOOK_SCRIPT`] found, `None` if it is not Windows.
-pub(crate) fn read_look(
-    machine: &str,
-    looked: &ExecOutput,
-) -> Result<Option<WindowsMachine>, HcError> {
-    // Half an answer would be one without Git.
-    if !looked.succeeded() || looked.truncated {
-        return Err(HcError::Refused {
-            kind: NO_ANSWER.to_owned(),
-            message: format!("{machine} did not say what it runs"),
-        });
-    }
-    Ok(parse_look(&String::from_utf8_lossy(&looked.stdout)))
-}
-
-fn parse_look(printed: &str) -> Option<WindowsMachine> {
+pub(crate) fn parse_look(printed: &str) -> Option<WindowsMachine> {
     let mut lines = printed.lines().map(str::trim_end);
     lines.find(|line| *line == MARKER)?;
     let mut path = || {

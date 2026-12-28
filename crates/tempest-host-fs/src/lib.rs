@@ -4768,7 +4768,7 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         std::fs::write(folder.join("a.txt"), "one\n").unwrap();
         git(&folder, &["init", "-q", "-b", "main"]);
-        let windows = tempest_hc::windows::WindowsMachine {
+        let windows = tempest_hc::WindowsMachine {
             arch: "x86_64".into(),
             home: "C:/Users/me".into(),
             git_root: Some("C:/Program Files/Git".into()),

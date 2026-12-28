@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use windows::WindowsMachine;
+pub use windows::WindowsMachine;
 use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
 /// How long a call waits for its reply.
@@ -828,6 +828,27 @@ fn sessions_in(shared: Option<&Path>, state_base: &Path) -> Vec<(String, PathBuf
 /// seconds to start on a busy one.
 const LOOK_WITHIN: Duration = Duration::from_secs(30);
 
+/// Refuses what is not for Windows.
+fn not_on_windows(machine: &str) -> HcError {
+    HcError::Refused {
+        kind: windows::NOT_ON_WINDOWS.to_owned(),
+        message: format!("{machine} runs Windows, where Tempest cannot do this yet"),
+    }
+}
+
+/// What a machine said of itself to [`windows::LOOK_SCRIPT`], `None` if it is
+/// not Windows.
+fn read_look(machine: &str, looked: &ExecOutput) -> Result<Option<WindowsMachine>, HcError> {
+    // Half an answer would be one without Git.
+    if !looked.succeeded() || looked.truncated {
+        return Err(HcError::Refused {
+            kind: windows::NO_ANSWER.to_owned(),
+            message: format!("{machine} did not say what it runs"),
+        });
+    }
+    Ok(windows::parse_look(&String::from_utf8_lossy(&looked.stdout)))
+}
+
 /// Whether a program is not there. Also said of a working directory that is not.
 fn is_not_started<T>(result: &Result<T, HcError>) -> bool {
     matches!(result, Err(error) if error.kind() == Some("spawn_failed"))
@@ -1450,7 +1471,7 @@ impl HcClient {
         let known = self.inner.systems.lock().get(machine).map(|(_, system)| system.clone());
         match known.map_or_else(|| self.ask_system(machine), Ok)? {
             System::Posix => Ok(()),
-            System::Windows(_) => Err(windows::not_there(machine)),
+            System::Windows(_) => Err(not_on_windows(machine)),
         }
     }
 
@@ -1504,7 +1525,7 @@ impl HcClient {
         let system = if is_not_started(&shell) {
             let look = windows::powershell_argv(windows::LOOK_SCRIPT);
             let looked = ask(&look.iter().map(String::as_str).collect::<Vec<_>>());
-            match looked.and_then(|looked| windows::read_look(machine, &looked)) {
+            match looked.and_then(|looked| read_look(machine, &looked)) {
                 Ok(Some(found)) => Ok(System::Windows(found)),
                 Err(error) if error.kind() != Some("spawn_failed") => Err(error),
                 _ => shell,
@@ -1533,7 +1554,7 @@ impl HcClient {
     ) -> Result<ExecOutput, HcError> {
         let on_windows = |windows: &WindowsMachine| {
             if self.posix_only {
-                return Err(windows::not_there(machine));
+                return Err(not_on_windows(machine));
             }
             let (argv, env) = windows.instead_of(argv, env).ok_or_else(|| HcError::Refused {
                 kind: windows::NO_GIT_FOR_WINDOWS.to_owned(),
@@ -1802,6 +1823,7 @@ mod tests {
         Posix,
         /// Has `git`, `python3` and files too: only refusing keeps them unused.
         Windows,
+        WindowsWithoutGit,
         /// PowerShell stops before the end of its answer.
         WindowsCutOff,
         /// Has neither a `/bin/sh` nor a PowerShell.
@@ -1854,7 +1876,7 @@ mod tests {
             reached.push(program.to_owned());
             let is_there = match program {
                 "/bin/sh" => kind == Kind::Posix,
-                "powershell.exe" => matches!(kind, Kind::Windows | Kind::WindowsCutOff),
+                "powershell.exe" => !matches!(kind, Kind::Posix | Kind::Neither),
                 _ => true,
             };
             if !is_there {
@@ -1865,6 +1887,9 @@ mod tests {
             let said = match (program, kind) {
                 ("powershell.exe", Kind::Windows) => {
                     "TEMPEST_WINDOWS\nAMD64\nC:\\Users\\me\nC:\\Git\n"
+                }
+                ("powershell.exe", Kind::WindowsWithoutGit) => {
+                    "TEMPEST_WINDOWS\nAMD64\nC:\\Users\\me\n\n"
                 }
                 _ => "",
             };
@@ -1914,8 +1939,9 @@ mod tests {
     #[test]
     fn what_is_only_for_posix_systems_never_reaches_a_windows_machine() {
         // Each as the first thing done there on a connection, and then again.
-        for (name, attempt) in ATTEMPTS {
-            let core = StandIn::new(Kind::Windows);
+        let kinds = [Kind::Windows, Kind::WindowsWithoutGit];
+        for (kind, (name, attempt)) in kinds.iter().flat_map(|kind| ATTEMPTS.map(|a| (*kind, a))) {
+            let core = StandIn::new(kind);
             let client = core.client.posix_only();
             let refused = attempt(&client).unwrap_err();
             assert_eq!(refused.kind(), Some(windows::NOT_ON_WINDOWS), "{name}: {refused}");

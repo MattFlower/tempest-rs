@@ -770,7 +770,8 @@ impl AppView {
             .child(modes)
             .child(small(hint.to_owned()));
         if allowed.mode == AutomaticHostsMode::Selected {
-            let none_selected = match rows.is_empty() {
+            // Until herdr-core has said which there are, there may be some.
+            let none_selected = match rows.is_empty() && core.machines_verified {
                 true => "There is no SSH host to select, so Tempest keeps the work on this Mac.",
                 false => "No host is selected, so Tempest keeps the work on this Mac.",
             };

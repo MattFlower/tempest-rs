@@ -1127,6 +1127,10 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&workspaces).unwrap();
         sh(&repo, "jj --quiet git init .");
+        if !jj_records_roots(&repo) {
+            eprintln!("skipped: jj is too old to say where workspaces are");
+            return;
+        }
         sh(&repo, "jj --quiet workspace add '../else where' --name away");
 
         let jj = JjProvider::new(&repo, tool("jj"));

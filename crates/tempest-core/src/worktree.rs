@@ -1913,7 +1913,12 @@ impl WorktreeManager {
         }
         // In quotes and escaped, so that any name can be told, also one of spaces
         // or with a line break.
-        let inside: Vec<String> = inside.iter().map(|path| format!("{path:?}")).collect();
+        let shown = |path: &PathBuf| {
+            let name = path.display().to_string();
+            let hidden = without_secrets_in_output(&name);
+            if hidden == name { format!("{path:?}") } else { format!("{hidden:?}") }
+        };
+        let inside: Vec<String> = inside.iter().map(shown).collect();
         // The outer one's name only where it would not be shown as it is.
         let name = match &worktree.name {
             name if crate::issue::one_line(name) == *name => name.clone(),
@@ -3106,6 +3111,14 @@ mod tests {
             panic!("it is still there");
         };
         assert!(why.starts_with(r#"Kept "done ": it holds"#), "{why}");
+        // A folder can be named like an address with a sign-in in it.
+        let add = r"git worktree add -q --detach";
+        let folder = r"https:\/\/user:example-password@host/child";
+        sh(&library, &format!("{add} '{}/{folder}'", spaced.path));
+        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&spaced) else {
+            panic!("both are there");
+        };
+        assert!(why.contains("@host/child") && !why.contains("example-password"), "{why}");
     }
 
     #[test]
@@ -3121,6 +3134,10 @@ mod tests {
             &repo_path,
             "jj --quiet git init . && echo .claude/ > .gitignore && jj --quiet describe -m first && jj --quiet new",
         );
+        if !jj_records_roots(&repo_path) {
+            eprintln!("skipped: jj is too old to say where workspaces are");
+            return;
+        }
         let script = "mkdir -p .claude/worktrees \
                       && jj --quiet workspace add .claude/worktrees/child --name child \
                       && echo work > .claude/worktrees/child/work.txt";

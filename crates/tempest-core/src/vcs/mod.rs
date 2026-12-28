@@ -1100,6 +1100,14 @@ pub(crate) mod test_support {
         resolver().resolve(binary, None).is_ok()
     }
 
+    /// Whether the installed Jujutsu, 0.40 or newer, says where the workspaces
+    /// of `repo` are.
+    pub fn jj_records_roots(repo: &Path) -> bool {
+        let jj = resolver().resolve("jj", None).unwrap();
+        let list = ["workspace", "list", "--ignore-working-copy", "-T", "root"];
+        Command::new(jj).args(list).current_dir(repo).output().unwrap().status.success()
+    }
+
     /// Run a setup command, panicking with its output if it fails.
     pub fn sh(cwd: &Path, script: &str) {
         let output = Command::new("/bin/sh")

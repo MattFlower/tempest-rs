@@ -8508,6 +8508,7 @@ mod tests {
         };
         const BOX_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"box"}]}"#);
         const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
+        const EMPTY_NAME: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":""}]}"#);
         const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
         const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
         const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
@@ -8531,6 +8532,7 @@ mod tests {
             ([Some(BOX_UNREAD), None], not_said),
             ([None, Some(BOX_UNREAD)], not_said),
             ([Some(NAMELESS), None], not_said),
+            ([Some(EMPTY_NAME), None], not_said),
             // Another host can be read, but will not do.
             ([Some(MAC_AND_BOX_UNREAD); 2], not_said),
             // One that is not to take new worktrees is not the one it waits for.
@@ -8550,6 +8552,7 @@ mod tests {
             (Spoilt::Unreadable, false),
             (BOX_UNREAD, false),
             (NAMELESS, false),
+            (EMPTY_NAME, false),
             (VPS_UNREAD, true),
             (NOBODY, true),
         ] {

@@ -271,7 +271,8 @@ impl Machine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MachineList {
     pub machines: Vec<Machine>,
-    /// Those it cannot read: the name of each, unless that cannot be read either.
+    /// Those it cannot read: the name of each, unless that cannot be read either
+    /// or is empty, which is no machine's name.
     pub unread: Vec<Option<String>>,
 }
 
@@ -284,7 +285,10 @@ impl MachineList {
         for entry in entries {
             match HcClient::machine(entry.clone()) {
                 Ok(machine) => list.machines.push(machine),
-                Err(_) => list.unread.push(entry["name"].as_str().map(str::to_owned)),
+                Err(_) => {
+                    let name = entry["name"].as_str().filter(|name| !name.is_empty());
+                    list.unread.push(name.map(str::to_owned));
+                }
             }
         }
         Ok(list)
@@ -2118,7 +2122,12 @@ mod tests {
         assert_eq!(named(&list, "gone"), Ok(None));
         assert!(named(&list, "vps").is_err());
         // It may be any that is not there.
-        for nameless in [json!({ "target": "me@vps" }), json!({ "name": 7 }), json!(null)] {
+        for nameless in [
+            json!({ "target": "me@vps" }),
+            json!({ "name": 7 }),
+            json!({ "name": "", "state": "connected" }),
+            json!(null),
+        ] {
             let list = read(nameless);
             assert_eq!(list.unread, [None]);
             assert_eq!(named(&list, "box"), Ok(Some("me@box".to_owned())));

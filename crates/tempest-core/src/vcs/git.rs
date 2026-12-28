@@ -590,15 +590,16 @@ impl GitProvider {
         };
         let logs: Vec<String> = dirs.iter().map(|dir| read(dir.join("logs/HEAD"))).collect();
         let log = HeadLog::parse(&logs);
-        // The commits they are on without a branch.
-        let heads: Vec<String> = dirs.iter().map(|dir| read(dir.join("HEAD"))).collect();
-        let heads = heads.iter().map(|head| head.trim()).filter(|head| is_commit_id(head));
-        let heads: Vec<&str> = heads.collect();
+        // The commits they are on, which can be on no branch. The files do not
+        // say it in every format a repository can have.
+        let worktrees = run(&["worktree", "list", "--porcelain"])?;
+        let heads = worktrees.lines().filter_map(|line| line.strip_prefix("HEAD "));
+        let heads: Vec<&str> = heads.filter(|head| head.bytes().any(|byte| byte != b'0')).collect();
 
         // Its branches and its stash. Without a log from the start it cannot be
         // told where the commits it is on and the tagged ones came from, so
         // those count too.
-        let mut kept = vec!["rev-list", "--max-count=1", "--ignore-missing"];
+        let mut kept = vec!["rev-list", "--max-count=1"];
         kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
         if !log.is_whole {
             kept.push("--tags");
@@ -615,11 +616,19 @@ impl GitProvider {
         // without one, which the repository around it can still point to, and
         // tagged ones. Most of these came from the remote, as with a submodule
         // that is kept at a tag or was fetched by commit. The log tells.
-        let mut loose = vec!["rev-list", "--ignore-missing", "--tags"];
+        let made_here = |found: String| found.lines().any(|it| log.made_here.contains(it));
+        let mut loose = vec!["rev-list", "--tags"];
         loose.extend(&heads);
-        loose.extend(&log.left_loose);
         loose.extend(["--not", "--remotes"]);
-        Ok(run(&loose)?.lines().any(|commit| log.made_here.contains(commit)))
+        if made_here(run(&loose)?) {
+            return Ok(true);
+        }
+        // Git may have deleted these by now. Anything else that is missing is
+        // damage, and an error: what is left of it is not to be deleted.
+        let mut left = vec!["rev-list", "--ignore-missing"];
+        left.extend(&log.left_loose);
+        left.extend(["--not", "--remotes"]);
+        Ok(!log.left_loose.is_empty() && made_here(run(&left)?))
     }
 }
 
@@ -1433,6 +1442,42 @@ mod tests {
             sh(&path, script);
             assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(expected), "{what}");
         }
+
+        // Of a damaged branch or `HEAD` it cannot be told, which is no "no".
+        for (name, leave) in
+            [("branch", "git checkout -q v1"), ("head", "git checkout -q --detach")]
+        {
+            let path = root.join(format!("wt-damaged-{name}"));
+            let add = format!(
+                "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
+                path.display()
+            );
+            sh(&root.join("app"), &add);
+            let script = format!(
+                "cd tagged; git checkout -q -b own; new one; new two; lost=$(git rev-parse HEAD)
+                 {leave}; test {name} = branch || git branch -q -D own
+                 rm -f $(git rev-parse --absolute-git-dir)/objects/$(echo $lost | sed 's|^..|&/|')"
+            );
+            sh(&path, &script);
+            assert!(provider.has_commits_only_in_submodules(&path).is_err(), "{name}");
+        }
+
+        // Without files for `HEAD` and its log.
+        let path = root.join("app/reftable");
+        let git = std::process::Command::new("git").args(["init", "-h"]).output().unwrap();
+        let usage = [git.stdout, git.stderr].concat();
+        if !String::from_utf8_lossy(&usage).contains("--ref-format") {
+            eprintln!("skipped: git has no reftable");
+            return;
+        }
+        sh(
+            &root.join("app"),
+            "git clone -q --ref-format=reftable ../lib reftable; git -C reftable checkout -q --detach
+             git add reftable 2> /dev/null; new reftable",
+        );
+        assert_eq!(provider.has_commits_only_in_submodules(&root.join("app")), Ok(false));
+        sh(&path, "new own");
+        assert_eq!(provider.has_commits_only_in_submodules(&root.join("app")), Ok(true));
     }
 
     #[test]

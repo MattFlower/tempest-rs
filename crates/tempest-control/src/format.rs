@@ -121,13 +121,13 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         );
     }
     if let Some(error) = &result.prepare_script_error {
-        lines.push(format!("  warning: {error}"));
+        lines.push(format!("  warning: {}", sanitize_terminal_lines(error)));
     }
     if let Some(note) = &result.title_note {
         lines.push(format!("  note: {note}"));
     }
     for warning in &result.warnings {
-        lines.push(format!("  warning: {warning}"));
+        lines.push(format!("  warning: {}", sanitize_terminal_lines(warning)));
     }
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
@@ -338,6 +338,13 @@ fn sanitize_terminal_text(text: &str) -> String {
     out
 }
 
+/// [`sanitize_terminal_text`] for what a host or a program said, which can be
+/// of several lines: line breaks stay, and so do tabs, which git indents with.
+fn sanitize_terminal_lines(text: &str) -> String {
+    let line = |line: &str| line.split('\t').map(sanitize_terminal_text).collect::<Vec<_>>();
+    text.lines().map(|said| line(said).join("\t")).collect::<Vec<_>>().join("\n")
+}
+
 pub fn fan_out_run(run: &FanOutRun) -> String {
     let mut lines = vec![format!(
         "Fan-out run {} ({}) in {} from {} ({})",
@@ -352,9 +359,9 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
         .iter()
         .map(|c| {
             let status = if let Some(err) = &c.launch_error {
-                format!("launch error: {err}")
+                format!("launch error: {}", sanitize_terminal_lines(err))
             } else if let Some(err) = &c.prepare_error {
-                format!("running (prepare warning: {err})")
+                format!("running (prepare warning: {})", sanitize_terminal_lines(err))
             } else {
                 "launched".to_owned()
             };
@@ -902,6 +909,19 @@ mod tests {
             error.contains("list all agents and look for one with that worktreePath"),
             "{error}"
         );
+        // What a host said keeps its lines, and cannot write over the warning.
+        let told = CreateWorktreeResult {
+            launch_error: None,
+            prepare_script_error: Some("Prepare script failed (exit 1):\nno\x1b[2K\rfine".into()),
+            warnings: vec!["Fetching failed:\r\n\tnotes.txt\nfatal: \u{9b}2J403\x07\n".into()],
+            ..unsure
+        };
+        assert_eq!(
+            created_worktree(&told),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  \
+             warning: Prepare script failed (exit 1):\nno\\u{1b}[2K\\rfine\n  \
+             warning: Fetching failed:\n\tnotes.txt\nfatal: \\u{9b}2J403\\u{7}"
+        );
         let quiet = LaunchAgentResult { notify_on_complete: false, ..launched() };
         assert!(launched_agent(&quiet).contains("  notify:    off (turn completion suppressed)"));
         assert!(!launched_agent(&launched()).contains("notify:"));
@@ -1110,7 +1130,14 @@ mod tests {
             skipped_overflow: 0,
             limit_reached: None,
         });
+        tricky.contestants[0].prepare_error = Some("exit 1:\nno\x1b[2K\rfine".into());
+        tricky.contestants[1].launch_error = Some("box:\n\u{9b}2Jgone".into());
         let safe_text = fan_out_run(&tricky);
+        assert!(
+            safe_text.contains("running (prepare warning: exit 1:\nno\\u{1b}[2K\\rfine)\n"),
+            "{safe_text:?}"
+        );
+        assert!(safe_text.contains("launch error: box:\n\\u{9b}2Jgone\n"), "{safe_text:?}");
         assert!(
             !safe_text.contains('\x1b') && !safe_text.contains('\u{9b}'),
             "raw ANSI/C1 escape sequences must be neutralized in CLI text: {safe_text:?}"

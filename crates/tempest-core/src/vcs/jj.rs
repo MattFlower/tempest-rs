@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::diff_filter::{
-    LinguistAttrOverride, encode_nul_paths, parse_linguist_check_attr_z,
+    LinguistAttrOverride, encode_nul_paths, linguist_attrs_at, parse_linguist_check_attr_z,
     should_include_in_diff_stats,
 };
 use super::{
@@ -68,39 +68,20 @@ impl JjProvider {
             return None;
         };
         let git = Tool::new("git", None, self.jj.resolver.clone());
-        let run_check_attr = |extra_args: &[&str], stdin: &[u8]| -> Option<Vec<u8>> {
-            let (code, stdout, _) = match &external_git_dir {
-                None => {
-                    let mut args = vec!["check-attr"];
-                    args.extend_from_slice(extra_args);
-                    args.extend_from_slice(&[
-                        "--stdin",
-                        "-z",
-                        "linguist-generated",
-                        "linguist-vendored",
-                    ]);
-                    git.output_raw_with_stdin(&args, workspace_path, stdin).ok()?
-                }
-                Some(git_dir_path) => {
-                    let git_dir = git_dir_path.to_str()?;
-                    let work_tree = workspace_path.to_str()?;
-                    let mut args =
-                        vec!["--git-dir", git_dir, "--work-tree", work_tree, "check-attr"];
-                    args.extend_from_slice(extra_args);
-                    args.extend_from_slice(&[
-                        "--stdin",
-                        "-z",
-                        "linguist-generated",
-                        "linguist-vendored",
-                    ]);
-                    git.output_raw_with_stdin(&args, workspace_path, stdin).ok()?
-                }
-            };
-            (code == 0).then_some(stdout)
+        let options = match &external_git_dir {
+            None => Vec::new(),
+            Some(git_dir) => {
+                vec!["--git-dir", git_dir.to_str()?, "--work-tree", workspace_path.to_str()?]
+            }
         };
 
         let stdin = encode_nul_paths(paths.iter().copied());
-        let stdout = run_check_attr(&[], &stdin)?;
+        let ask = ["check-attr", "--stdin", "-z", "linguist-generated", "linguist-vendored"];
+        let args = [&options[..], &ask].concat();
+        let (code, stdout, _) = git.output_raw_with_stdin(&args, workspace_path, &stdin).ok()?;
+        if code != 0 {
+            return None;
+        }
         let mut map = parse_linguist_check_attr_z(&stdout);
 
         let missing_unspecified: Vec<&str> = paths
@@ -113,7 +94,9 @@ impl JjProvider {
             .collect();
         if !missing_unspecified.is_empty() {
             let base_stdin = encode_nul_paths(missing_unspecified);
-            if let Some(base_out) = run_check_attr(&["--source", from_commit], &base_stdin) {
+            if let Some(base_out) =
+                linguist_attrs_at(&git, &options, workspace_path, from_commit, &base_stdin)
+            {
                 for (path, val) in parse_linguist_check_attr_z(&base_out) {
                     map.entry(path).or_insert(val);
                 }
@@ -1589,12 +1572,14 @@ mod tests {
         std::fs::write(non_coloc.join(".gitattributes"), "gen.ts linguist-generated\n").unwrap();
         std::fs::write(non_coloc.join("gen.ts"), "g\n".repeat(1_000)).unwrap();
         std::fs::write(non_coloc.join("real.rs"), "pub fn ok() {}\n").unwrap();
-        let jj_nc = JjProvider::new(&non_coloc, tool("jj"));
         // Only `.gitattributes` (-1 line) and `real.rs` (+1 line) count; both
-        // `gen.ts` (+1,000) and deleted `retired.ts` (-500) are excluded!
-        assert_eq!(
-            jj_nc.diff_stats(&non_coloc).unwrap(),
-            DiffStats { additions: 1, deletions: 1, files_changed: 2 }
-        );
+        // `gen.ts` (+1,000) and deleted `retired.ts` (-500) are excluded, also
+        // with a git that has no `check-attr --source`.
+        for jj in [tool("jj"), Tool::new("jj", None, old_git_resolver(&root))] {
+            assert_eq!(
+                JjProvider::new(&non_coloc, jj).diff_stats(&non_coloc).unwrap(),
+                DiffStats { additions: 1, deletions: 1, files_changed: 2 }
+            );
+        }
     }
 }

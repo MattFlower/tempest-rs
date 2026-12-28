@@ -23,6 +23,12 @@ asked every three seconds). Tempest keeps only the folders the user added on
 them and the repositories those turned out to be, in `hosts.json` beside
 the settings.
 
+An answer without a list in it is an error, like no answer: it does not say that
+there are no machines. A machine in it that this version cannot read does not
+keep the others from being used, so `machines` leaves it out. Where it matters
+that a machine is not there, ask with `machine_list`, which says what was left
+out, and look it up with `MachineList::named`.
+
 ## A folder on a host is a worktree
 
 Its path is `ssh://<machine>/<absolute path there>` wherever a worktree
@@ -192,12 +198,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   what is left; a script that can `cd` leaves the option out (`GIT_DIR_SCRIPT`).
   Either way, look whether it printed back what it was asked for as well: one
   before 2.5 does with `--git-common-dir`. `git diff` refuses what it lacks, such
-  as `--no-relative` (2.28). Tests have such a git in `OldGit`. To try a real one,
-  build it and put it first on `PATH` for the `host_worktrees` and `move_to_host`
-  tests. What fails then is what needs a newer one: `git init -b` and
-  `GIT_CONFIG_COUNT` in the tests themselves, names with a line break in a list,
-  relative links between worktrees, and `check-attr --source`, without which a
-  deleted generated file is counted.
+  as `--no-relative` (2.28), and so does `git check-attr` with `--source` (2.40):
+  what `.gitattributes` said at a commit is then read from an index of that commit
+  (`linguist_attrs_at`, and the one in `vcs/diff_filter.rs` for this Mac's git).
+  Tests have such a git in `OldGit`. To try a real one, build it and put it first
+  on `PATH` for the `host_worktrees` and `move_to_host` tests. What fails then is
+  what needs a newer one: `git init -b` and `GIT_CONFIG_COUNT` in the tests
+  themselves, names with a line break in a list, and relative links between
+  worktrees.
   A path kept in `hosts.json` can come to go through a link later (the clone
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a
@@ -390,8 +398,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   repository that can have worktrees on hosts) carries a `PlaceState`:
   Automatic, This Mac, or a host.
   `measure_place` takes a `tempest_control::placement::snapshot` of this
-  Mac and every connected host, with the reservations on file counted, for
-  the hint. If the repository has no remote it leaves out the hosts that keep
+  Mac and every connected host, and keeps it twice (`Measured`): with the
+  reservations on file counted, for the hint, and without, for `place`, which
+  counts those on file by then (given the first, it would count them twice).
+  If the repository has no remote it leaves out the hosts that keep
   no clone of it, which could not make one. Submitting first calls
   `decide_place`, which runs `place` off the main thread against the hosts
   Automatic may choose at that moment (`AppView::may_take`: still connected,

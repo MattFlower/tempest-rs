@@ -2260,6 +2260,35 @@ for f do
   echo $((n + 1 - e))
 done | awk '{s+=$1} END {print s+0}'"#;
 
+/// `git check-attr --source "$1"` for the paths in the other arguments, with a git
+/// before 2.40, which does not have it: that one is given an index of the commit to
+/// read `.gitattributes` from.
+const ATTRS_AT_SCRIPT: &str = r#"d=$(mktemp -d "${TMPDIR:-/tmp}/tempest-attr.XXXXXX") || exit 1
+trap 'rm -rf "$d"' EXIT
+trap 'exit 1' HUP INT TERM
+export GIT_INDEX_FILE="$d/index"
+git read-tree "$1" || exit 1
+shift
+git check-attr --cached -z linguist-generated linguist-vendored -- "$@""#;
+
+/// What `.gitattributes` said of `paths` at the commit `base`.
+fn linguist_attrs_at(
+    runner: &dyn HostRunner,
+    worktree: &str,
+    base: &str,
+    paths: &[&str],
+) -> Result<RunOutput, String> {
+    let ask =
+        ["check-attr", "--source", base, "-z", "linguist-generated", "linguist-vendored", "--"];
+    let said = git(runner, worktree, &[&ask, paths].concat(), SLOW)?;
+    // An option it does not know.
+    if said.code != Some(129) {
+        return Ok(said);
+    }
+    let ask = ["/bin/sh", "-c", ATTRS_AT_SCRIPT, "sh", base];
+    runner.run(&[&ask, paths].concat(), Some(worktree), SLOW)
+}
+
 /// What the working copy whose top is `worktree` changed since `base`, committed
 /// or not, new files included, as the same counts are made for one here. At the
 /// top `diff.relative` leaves nothing out, so `--no-relative` is not given: a git
@@ -2345,17 +2374,7 @@ pub fn changes_since(
             .filter(|p| matches!(merged.get(*p), None | Some(LinguistAttrOverride::Unspecified)))
             .collect();
         for chunk in deleted_unspecified.chunks(200) {
-            let mut args = vec![
-                "check-attr",
-                "--source",
-                base,
-                "-z",
-                "linguist-generated",
-                "linguist-vendored",
-                "--",
-            ];
-            args.extend_from_slice(chunk);
-            if let Ok(base_attr) = git(runner, worktree, &args, SLOW)
+            if let Ok(base_attr) = linguist_attrs_at(runner, worktree, base, chunk)
                 && base_attr.succeeded()
             {
                 base_attr.require_complete_utf8("git check-attr")?;
@@ -2424,7 +2443,14 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 /// submodules have, also of those not checked out just now, and after it the logs
 /// of `HEAD` in it and in each of its own worktrees: `L` and what is in the file,
 /// or `R` and what git makes of one that is in no file. Each ends in a NUL, as
-/// does the `.` that comes last. `!` stands for what could not be looked at.
+/// does the `.` that comes last. `!` stands for what could not be looked at, and
+/// `S` comes before the commits of submodules that a repository around them points
+/// to, a line for each, in its index and in its last commit.
+///
+/// A submodule that was taken out of the index can still have its repository in its
+/// own directory, so those of the last commit are looked at too, and any repository
+/// that is untracked: of directories, `ls-files --others` lists no others. One of
+/// those with its repository elsewhere can be a worktree of another, which stays.
 ///
 /// A submodule can be told of twice: git keeps most in the worktree's `modules`,
 /// but one can have its repository in its own directory. The folders are written
@@ -2435,7 +2461,8 @@ head_log() {
     printf L; cat -- "$1/logs/HEAD"
   elif [ -d "$1/reftable" ]; then
     printf R
-    git --git-dir "$1" --work-tree . reflog show --no-show-signature --format=%H%x09%gs HEAD --
+    git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
+      --format=%H%x09%gd%x09%gs HEAD --
   else
     printf L
   fi
@@ -2445,7 +2472,7 @@ tell() (
   printf 'G%s\0' "$1"
   head_log "$1"
   for at in "$1"/worktrees/*; do
-    if [ -f "$at/HEAD" ] || [ -f "$at/gitdir" ]; then head_log "$at"; fi
+    if [ -d "$at" ]; then head_log "$at"; fi
   done
 )
 stored() (
@@ -2460,16 +2487,27 @@ stored() (
   done
 )
 tab=$(printf '\t')
+# Said outright, as one whose directory was renamed names the old one.
+in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
 checked_out() (
-  { git -C "$1" -c core.quotePath=false ls-files --stage || echo '160000 '; } |
-    sed -n 's/^160000 //p' |
-    while IFS= read -r link; do
-      at=${link#*"$tab"}
-      case $at in "$link" | \"*) printf '!\0'; continue ;; esac
+  links=$({
+    in_it "$1" -c core.quotePath=false ls-files --stage || echo '160000 "'
+    if in_it "$1" rev-parse --quiet --verify HEAD > /dev/null; then
+      in_it "$1" -c core.quotePath=false ls-tree -r HEAD || echo '160000 "'
+    fi
+  } | LC_ALL=C sed -n 's/^160000 //p' | LC_ALL=C sed 's/^commit //')
+  printf 'S%s\0' "$links"
+  {
+    printf '%s\n' "$links" | LC_ALL=C sed "s/^[^$tab]*$tab//"
+    { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
+      LC_ALL=C sed -n '/\/"\{0,1\}$/p'
+  } | LC_ALL=C sort -u |
+    while IFS= read -r at; do
+      case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       [ -e "$1/$at/.git" ] || continue
-      dir=$(git -C "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
-      tell "$dir"
-      checked_out "$1/$at"
+      dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" ;; *) tell "$dir" ;; esac
+      checked_out "$1/${at%/}"
     done
 )
 own=$(git rev-parse --absolute-git-dir) || exit 2
@@ -2488,12 +2526,21 @@ pub fn has_commits_only_in_submodules(
     let unsure = || "The host could not say what the submodules in it have".to_owned();
     let out = runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT], Some(worktree), SLOW)?;
     // What a commit is called in a log need not be UTF-8, which does not matter.
-    // Of a folder that is not, git finds nothing, and says so.
+    // A folder that is not cannot be asked about: with what stands for its bytes
+    // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
     let mut repositories: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut recorded = BTreeSet::new();
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
         let logs = repositories.last_mut().map(|(_, logs)| logs);
         match (record.get(..1), logs) {
+            (Some("G" | "S"), _) if out.stdout_lossy && record.contains('\u{fffd}') => {
+                return Err(unsure());
+            }
+            (Some("S"), _) => {
+                let ids = record[1..].lines().filter_map(|link| link.split([' ', '\t']).next());
+                recorded.extend(ids.map(str::to_owned));
+            }
             (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
             (Some("L"), Some(logs)) => logs.push(record[1..].to_owned()),
             (Some("R"), Some(logs)) => {
@@ -2511,7 +2558,7 @@ pub fn has_commits_only_in_submodules(
             let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
             git_ok_allow_lossy(runner, worktree, &args, SLOW)
         };
-        if crate::vcs::has_own_commits(run, logs)? {
+        if crate::vcs::has_own_commits(run, logs, &recorded)? {
             return Ok(true);
         }
     }
@@ -2855,6 +2902,7 @@ diff*)
   for arg; do
     [ "$arg" != --no-relative ] || { echo 'usage: git diff [<options>]' >&2; exit 129; }
   done ;;
+'check-attr --source') echo "error: unknown option \`source'" >&2; exit 129 ;;
 esac
 exec git "$@"
 "#;
@@ -3050,11 +3098,12 @@ mod tests {
         );
         let changed2 = changes_since(&runner, &made2.path, &gen_base).unwrap();
         // `.gitattributes` (-1 deletion), `a.txt` (-1 old deletion, +2 new untracked lines, 1 file);
-        // `retired.ts` (-3 deletions) is excluded via `--source <base>`.
+        // `retired.ts` (-3 deletions) is excluded by the rule at the base.
         assert_eq!(
             changed2.stats,
             crate::vcs::DiffStats { additions: 2, deletions: 2, files_changed: 2 }
         );
+        assert_eq!(changes_since(&old, &made2.path, &gen_base).as_ref(), Ok(&changed2));
         drop(dir);
     }
 
@@ -4861,6 +4910,37 @@ mod tests {
         let removal = HostRemoval::WithChanges;
         assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
         assert!(Path::new(&at).join("draft.txt").exists());
+    }
+
+    /// Not every filesystem has such names, so what a host with one says is made up.
+    #[test]
+    fn a_submodule_whose_folder_is_not_utf8_cannot_be_looked_at() {
+        struct Says(&'static [u8]);
+        impl HostRunner for Says {
+            fn run(
+                &self,
+                argv: &[&str],
+                _cwd: Option<&str>,
+                _within: Duration,
+            ) -> Result<RunOutput, String> {
+                let stdout = if argv[0] == "/bin/sh" { self.0 } else { b"" };
+                Ok(RunOutput {
+                    code: Some(0),
+                    stdout: String::from_utf8_lossy(stdout).into_owned(),
+                    stdout_lossy: std::str::from_utf8(stdout).is_err(),
+                    ..RunOutput::default()
+                })
+            }
+        }
+        let look = |says| has_commits_only_in_submodules(&Says(says), "/wt");
+        // Beside one that is called what the first looks like once decoded.
+        let both = b"G/wt/a\xff/.git\0L\0G/wt/a\xef\xbf\xbd/.git\0L\0.\0";
+        assert!(look(both).is_err());
+        // Its repository can be called something else than where it is checked out.
+        assert!(look(b"S1 0\ta\xff\0G/repo/modules/a\0L\0.\0").is_err());
+        assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0L\0.\0"), Ok(false));
+        // What a commit is called does not matter.
+        assert_eq!(look(b"G/wt/a/.git\0L0 1 t\tcommit: \xff\n\0.\0"), Ok(false));
     }
 
     #[test]

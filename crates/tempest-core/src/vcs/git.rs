@@ -1,11 +1,12 @@
 //! Git: worktrees are worktrees.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::diff_filter::{
-    LinguistAttrOverride, encode_nul_byte_paths, parse_linguist_check_attr_z_bytes,
-    parse_numstat_z_bytes, should_include_bytes_in_diff_stats,
+    LinguistAttrOverride, encode_nul_byte_paths, linguist_attrs_at,
+    parse_linguist_check_attr_z_bytes, parse_numstat_z_bytes, should_include_bytes_in_diff_stats,
 };
 use super::{
     BRANCH_MOVED_ERROR, BaseSpec, BranchAt, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR,
@@ -327,19 +328,9 @@ impl GitProvider {
             .collect();
         if !missing_unspecified.is_empty() {
             let base_stdin = encode_nul_byte_paths(missing_unspecified);
-            if let Ok((0, base_out, _)) = self.run_raw_with_stdin(
-                &[
-                    "check-attr",
-                    "--source",
-                    base_commit,
-                    "--stdin",
-                    "-z",
-                    "linguist-generated",
-                    "linguist-vendored",
-                ],
-                toplevel,
-                &base_stdin,
-            ) {
+            if let Some(base_out) =
+                linguist_attrs_at(&self.git, &[], toplevel, base_commit, &base_stdin)
+            {
                 for (path_b, val) in parse_linguist_check_attr_z_bytes(&base_out) {
                     map.entry(path_b).or_insert(val);
                 }
@@ -554,20 +545,45 @@ impl GitProvider {
 impl GitProvider {
     /// The repositories of the submodules checked out in `dir`, and in those.
     /// `.gitmodules` need not list them: one can be committed without it, and
-    /// has its repository in its own directory then.
-    fn checked_out_submodules(&self, dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), VcsError> {
-        let files = self.run(&["ls-files", "--stage", "-z"], dir)?;
-        for entry in files.split('\0').filter(|entry| entry.starts_with("160000 ")) {
-            let Some((_, path)) = entry.split_once('\t') else { continue };
+    /// has its repository in its own directory then. That one stays when the
+    /// submodule is taken out of the index, so what is checked out in the last
+    /// commit counts too, and any repository that is untracked.
+    fn checked_out_submodules(&self, dir: &Path, found: &mut Submodules) -> Result<(), VcsError> {
+        // Said outright, as one whose directory was renamed names the old one.
+        let run = |args: &[&str]| {
+            self.run(&[&["--git-dir", ".git", "--work-tree", "."], args].concat(), dir)
+        };
+        let mut links = run(&["ls-files", "--stage", "-z"])?;
+        // Before the first commit there is none.
+        if run(&["rev-parse", "--quiet", "--verify", "HEAD"]).is_ok() {
+            links.push_str(&run(&["ls-tree", "-r", "-z", "HEAD"])?);
+        }
+        let mut paths = BTreeSet::new();
+        for entry in links.split('\0') {
+            // `160000 <commit> <stage>` in the index, `160000 commit <commit>` in a tree.
+            let Some((entry, path)) = entry.split_once('\t') else { continue };
+            let Some(entry) = entry.strip_prefix("160000 ") else { continue };
+            let entry = entry.strip_prefix("commit ").unwrap_or(entry);
+            found.recorded.extend(entry.split(' ').next().map(str::to_owned));
+            paths.insert(path);
+        }
+        // Of directories, git lists only repositories this way.
+        let untracked = run(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        paths.extend(untracked.split('\0').filter(|path| path.ends_with('/')));
+        for path in paths {
             let submodule = dir.join(path);
             let dot_git = submodule.join(".git");
-            let git_dir = match std::fs::read_to_string(&dot_git) {
-                Ok(link) => submodule.join(link.trim_start_matches("gitdir:").trim()),
-                Err(_) => dot_git,
+            let link = std::fs::read_to_string(&dot_git).ok();
+            // An untracked one with its repository elsewhere can be a worktree of
+            // another, which stays. What is in `modules` is found there.
+            let is_elsewhere = path.ends_with('/') && link.is_some();
+            let git_dir = match link {
+                Some(link) => submodule.join(link.trim_start_matches("gitdir:").trim()),
+                None => dot_git,
             };
             let Ok(git_dir) = git_dir.canonicalize() else { continue };
-            if !found.contains(&git_dir) {
-                found.push(git_dir);
+            if !is_elsewhere && !found.git_dirs.contains(&git_dir) {
+                found.git_dirs.push(git_dir);
             }
             self.checked_out_submodules(&submodule, found)?;
         }
@@ -575,42 +591,60 @@ impl GitProvider {
     }
 
     /// Whether a submodule's repository has commits of its own ([`has_own_commits`]).
-    fn has_commits_on_no_remote(&self, git_dir: &Path) -> Result<bool, VcsError> {
+    fn has_commits_on_no_remote(
+        &self,
+        git_dir: &Path,
+        recorded: &BTreeSet<String>,
+    ) -> Result<bool, VcsError> {
         // Its own work tree can be gone, which is an error. Any other will do.
         let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
         let run = |args: &[&str]| self.run(&[&in_it[..], args].concat(), &self.repo_path);
         // It can have worktrees of its own, which keep their commits in it.
         let mut dirs = vec![git_dir.to_owned()];
         if let Ok(worktrees) = std::fs::read_dir(git_dir.join("worktrees")) {
-            // Not what else is put there, such as Finder's `.DS_Store`.
-            let is_worktree =
-                |dir: &PathBuf| ["HEAD", "gitdir"].iter().any(|it| dir.join(it).is_file());
-            dirs.extend(worktrees.flatten().map(|it| it.path()).filter(is_worktree));
+            // Not files, such as Finder's `.DS_Store`. A folder counts whatever is
+            // missing in it: its log can be all that tells of a commit.
+            dirs.extend(worktrees.flatten().map(|it| it.path()).filter(|it| it.is_dir()));
         }
         let logs = dirs.iter().map(|dir| match std::fs::read(dir.join("logs/HEAD")) {
             Ok(log) => String::from_utf8_lossy(&log).into_owned(),
             Err(_) if dir.join("reftable").is_dir() => self.reftable_log(dir, dir != git_dir),
             Err(_) => String::new(),
         });
-        has_own_commits(run, &logs.collect::<Vec<String>>())
+        has_own_commits(run, &logs.collect::<Vec<String>>(), recorded)
     }
 
     /// The log of `HEAD` where it is in no file ([`log_of_reflog`]). Empty if git
     /// cannot read it.
     fn reftable_log(&self, git_dir: &Path, is_linked: bool) -> String {
         let args = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
-        let show = ["reflog", "show", "--no-show-signature", "--format=%H%x09%gs", "HEAD", "--"];
-        let entries = self.run(&[&args[..], &show].concat(), &self.repo_path).unwrap_or_default();
+        let show = ["reflog", "show", "--no-show-signature", "--date=unix"];
+        let of_head = ["--format=%H%x09%gd%x09%gs", "HEAD", "--"];
+        let show = [&args[..], &show, &of_head].concat();
+        let entries = self.run(&show, &self.repo_path).unwrap_or_default();
         log_of_reflog(&entries, is_linked)
     }
+}
+
+/// The submodules found in a worktree.
+#[derive(Default)]
+struct Submodules {
+    git_dirs: Vec<PathBuf>,
+    /// The commits of submodules that the repositories around them point to. Not
+    /// whose each is: a path can have had another submodule before, or a worktree
+    /// of one, and asking once too often loses nothing.
+    recorded: BTreeSet<String>,
 }
 
 /// Whether a repository has commits or a stash that, as far as it knows, are on
 /// no branch of a remote. `run` is git in it, wherever it is, and `logs` are
 /// those of `HEAD` in it and in each of its worktrees, empty where there is none.
+/// `recorded` are the commits that repositories around it point to, which can be
+/// those of other submodules.
 pub(crate) fn has_own_commits<E>(
     run: impl Fn(&[&str]) -> Result<String, E>,
     logs: &[String],
+    recorded: &BTreeSet<String>,
 ) -> Result<bool, E> {
     let log = HeadLog::parse(logs);
     // The commits they are on, which can be on no branch. The files do not
@@ -632,7 +666,7 @@ pub(crate) fn has_own_commits<E>(
     if !run(&kept)?.trim().is_empty() {
         return Ok(true);
     }
-    if log.made_here.is_empty() {
+    if log.is_whole && log.made_here.is_empty() {
         return Ok(false);
     }
     // What is on no branch: the commits it is on, those that were left
@@ -646,29 +680,60 @@ pub(crate) fn has_own_commits<E>(
     if made_here(run(&loose)?) {
         return Ok(true);
     }
+    // One that was left with `git reset`, or whose branch was deleted, was
+    // thrown away, unless the repository around it still points to it. Where a
+    // log does not go back to the start, it cannot be told that it was fetched.
+    let counts = |it: &&str| !log.is_whole || log.made_here.contains(it);
+    let recorded: Vec<&str> = recorded.iter().map(String::as_str).filter(counts).collect();
+    if log.left_loose.is_empty() && recorded.is_empty() {
+        return Ok(false);
+    }
     // Git may have deleted these by now. Anything else that is missing is
     // damage, and an error: what is left of it is not to be deleted.
     let mut left = vec!["rev-list", "--ignore-missing"];
     left.extend(&log.left_loose);
+    left.extend(&recorded);
     left.extend(["--not", "--remotes"]);
-    Ok(!log.left_loose.is_empty() && made_here(run(&left)?))
+    let left = run(&left)?;
+    Ok(left.lines().any(|it| log.made_here.contains(it) || recorded.contains(&it)))
 }
 
-/// What `git reflog show --format=%H%x09%gs HEAD` printed, written as it would be
-/// in the file of that log.
+/// How old an entry of a log is before git drops it though newer and older ones
+/// stay (`gc.reflogExpireUnreachable`), unless it is told otherwise.
+const LOG_KEPT_WHOLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// What `git reflog show --date=unix --format=%H%x09%gd%x09%gs HEAD` printed,
+/// written as it would be in the file of that log.
+///
+/// Git does not print where `HEAD` was before an entry, so one that was dropped in
+/// between seldom shows. A log old enough for that is written as one whose start is
+/// missing.
 pub(crate) fn log_of_reflog(entries: &str, is_linked: bool) -> String {
     let mut log = String::new();
-    let mut from = None;
-    // The newest is first, and none says where `HEAD` was before.
-    for (to, message) in
-        entries.lines().rev().map(|line| line.split_once('\t').unwrap_or((line, "")))
-    {
-        let from = from.replace(to).unwrap_or_else(|| {
-            let is_first = message.starts_with("clone: ")
-                || message.starts_with("commit (initial)")
-                || (is_linked && message.is_empty());
-            if is_first { "0" } else { "dropped" }
-        });
+    let mut before = None;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    // The newest is first.
+    for line in entries.lines().rev() {
+        let mut parts = line.splitn(3, '\t');
+        let [to, at, message] = [(); 3].map(|()| parts.next().unwrap_or_default());
+        // `HEAD@{1798500531}`
+        let at = at.split(['{', '}']).nth(1).and_then(|at| at.parse().ok());
+        let is_recent =
+            at.is_some_and(|at| now.saturating_sub(Duration::from_secs(at)) < LOG_KEPT_WHOLE);
+        // This one does say it, if `HEAD` was on no branch.
+        let left =
+            message.strip_prefix("checkout: moving from ").and_then(|it| it.split(' ').next());
+        let left =
+            left.filter(|it| it.len() == to.len() && it.bytes().all(|b| b.is_ascii_hexdigit()));
+        let from = match before.replace(to) {
+            Some(before) => left.unwrap_or(before),
+            None => {
+                let is_first = message.starts_with("clone: ")
+                    || message.starts_with("commit (initial)")
+                    || (is_linked && message.is_empty());
+                if is_first && is_recent { "0" } else { "dropped" }
+            }
+        };
         // Without a message there is no tab, as when a worktree is made.
         let tab = if message.is_empty() { "" } else { "\t" };
         log.push_str(&format!("{from} {to} {tab}{message}\n"));
@@ -683,20 +748,29 @@ struct HeadLog<'a> {
     made_here: HashSet<&'a str>,
     /// Those it was on without a branch when it went to another.
     left_loose: Vec<&'a str>,
-    /// Whether all go back to when the worktree was made: git drops old entries.
+    /// Whether all go back to when the worktree was made, and each entry starts
+    /// where the one before it ended: git drops old entries, also from between.
     is_whole: bool,
 }
 
 impl<'a> HeadLog<'a> {
     fn parse(logs: &'a [String]) -> Self {
-        let starts_at_nothing = |log: &String| {
-            let first = log.split(' ').next().unwrap_or_default();
-            !first.is_empty() && first.bytes().all(|byte| byte == b'0')
+        let is_whole = |log: &'a String| {
+            let mut before = None;
+            let mut follows = |line: &'a str| {
+                let mut ids = line.split(' ');
+                let (from, to) = (ids.next().unwrap_or_default(), ids.next());
+                match before.replace(to) {
+                    Some(before) => before == Some(from),
+                    None => !from.is_empty() && from.bytes().all(|byte| byte == b'0'),
+                }
+            };
+            !log.is_empty() && log.lines().all(&mut follows)
         };
         let mut found = HeadLog {
             made_here: HashSet::new(),
             left_loose: Vec::new(),
-            is_whole: logs.iter().all(starts_at_nothing),
+            is_whole: logs.iter().all(is_whole),
         };
         for line in logs.iter().flat_map(|log| log.lines()) {
             let Some((ids, entry)) = line.split_once('\t') else { continue };
@@ -908,7 +982,7 @@ impl VcsProvider for GitProvider {
         if !is_commit_id(base_commit) {
             return Err(VcsError::new(format!("Invalid base commit: {base_commit}")));
         }
-        let mut files = std::collections::BTreeSet::new();
+        let mut files = BTreeSet::new();
         let (code, raw, stderr) =
             self.run_raw(&["diff", "--name-only", "-z", base_commit], worktree_path)?;
         if code != 0 {
@@ -1076,12 +1150,13 @@ impl VcsProvider for GitProvider {
 
     fn has_commits_only_in_submodules(&self, worktree_path: &Path) -> Result<bool, VcsError> {
         let own = self.run(&["rev-parse", "--absolute-git-dir"], worktree_path)?;
-        let mut git_dirs = Vec::new();
+        let mut found = Submodules::default();
         // Also those of submodules that are not checked out just now.
-        submodule_git_dirs(&Path::new(strip_trailing_newline(&own)).join("modules"), &mut git_dirs);
-        self.checked_out_submodules(worktree_path, &mut git_dirs)?;
-        for git_dir in git_dirs {
-            if self.has_commits_on_no_remote(&git_dir)? {
+        let modules = Path::new(strip_trailing_newline(&own)).join("modules");
+        submodule_git_dirs(&modules, &mut found.git_dirs);
+        self.checked_out_submodules(worktree_path, &mut found)?;
+        for git_dir in &found.git_dirs {
+            if self.has_commits_on_no_remote(git_dir, &found.recorded)? {
                 return Ok(true);
             }
         }
@@ -1937,18 +2012,22 @@ mod tests {
         let base = git.resolve_base(&BaseSpec::Trunk, None).unwrap();
 
         // 1. Retiring a generated file AND removing its `.gitattributes` rule in the same
-        // branch must still exclude the deleted generated file via `--source <base>`.
+        // branch must still exclude the deleted generated file by the rule at the base,
+        // also with a git that has no `check-attr --source`.
         let retire_wt = worktrees.join("retire");
         git.create_worktree_at("retire", &retire_wt, "retire", &base.commit).unwrap();
         sh(&retire_wt, "git rm -q legacy_gen.ts .gitattributes && git commit -q -m 'retire'");
-        assert_eq!(
-            git.diff_stats(&retire_wt).unwrap(),
-            DiffStats { additions: 0, deletions: 1, files_changed: 1 }
-        );
-        assert_eq!(
-            git.diff_stats_from(&retire_wt, &base.commit).unwrap(),
-            DiffStats { additions: 0, deletions: 1, files_changed: 1 }
-        );
+        let old_git = Tool::new("git", None, old_git_resolver(&root));
+        for git in [&git, &GitProvider::new(&repo, old_git)] {
+            assert_eq!(
+                git.diff_stats(&retire_wt).unwrap(),
+                DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+            );
+            assert_eq!(
+                git.diff_stats_from(&retire_wt, &base.commit).unwrap(),
+                DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+            );
+        }
 
         // 2. Staged deletion (`git rm replaced.txt`) plus a brand-new untracked file at
         // the exact same path must count both the old deletions and the new untracked

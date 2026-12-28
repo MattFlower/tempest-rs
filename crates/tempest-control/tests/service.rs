@@ -4201,7 +4201,7 @@ fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
     assert_eq!(started.len(), 1);
     assert!(error.message.contains(&format!("look for {} ", started[0])), "{error}");
 
-    for how in [Spoilt::Lost, Spoilt::Unreadable] {
+    for (number, how) in [Spoilt::Lost, Spoilt::Unreadable].into_iter().enumerate() {
         let socket = scratch._core.spoiling_launch_answers(how);
         let run = |line: &str| {
             let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
@@ -4218,7 +4218,6 @@ fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
             let id = error.split("look for ").nth(1).unwrap().split(' ').next().unwrap();
             assert!(running().iter().any(|agent| agent == id), "{error}");
         };
-        let number = how as u8;
 
         let (exit, out, err) = run("agent launch claude");
         assert_eq!((exit, out.as_str()), (1, ""));

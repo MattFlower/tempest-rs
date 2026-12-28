@@ -940,8 +940,12 @@ impl AppView {
                         if found.iter().any(|(known, _, _): &(String, _, _)| *known == main) {
                             continue;
                         }
+                        // The folder can be a worktree with a remote of its own.
+                        let Ok(origin) = host_worktrees::remote_of_clone(&runner, &main) else {
+                            continue;
+                        };
                         if let Ok(listed) = host_worktrees::list_worktrees(&runner, &main) {
-                            found.push((main, probe.origin, listed));
+                            found.push((main, origin, listed));
                         }
                     }
                     let origins = match (&manager, found.is_empty()) {
@@ -2214,23 +2218,44 @@ mod tests {
             })
         });
 
-        // 8. One on record as made by Tempest is not that any more once it is
-        //    found there without its remote.
-        let removed = std::process::Command::new("git")
-            .args(["remote", "remove", "origin"])
-            .current_dir(&clone)
-            .status()
-            .unwrap();
-        assert!(removed.success());
-        view.update_in(cx, |app, window, cx| {
+        // 8. One on record as made by Tempest stays that when the folder that
+        //    leads to it is a worktree with a remote of its own.
+        let far_one = format!("{far_home}/tempest/worktrees/repos-app/far-one");
+        let git = |dir: &str, args: &[&str]| {
+            let ran = std::process::Command::new("git").args(args).current_dir(dir).status();
+            assert!(ran.unwrap().success(), "{args:?}");
+        };
+        git(&clone, &["config", "extensions.worktreeConfig", "true"]);
+        git(&clone, &["config", "--unset", "remote.origin.url"]);
+        for (dir, url) in
+            [(&clone, "git@example.test:team/app.git"), (&far_one, "git@example.test:me/fork.git")]
+        {
+            git(dir, &["config", "--worktree", "remote.origin.url", url]);
+        }
+        let find_again = |app: &mut AppView, window: &mut Window, cx: &mut Context<AppView>| {
             app.core.update(cx, |core, _| {
                 core.host_folders.repos[0].managed = true;
                 core.host_folders.folders.clear();
-                core.host_folders
-                    .add("box", &format!("{far_home}/tempest/worktrees/repos-app/far-one"));
+                core.host_folders.add("box", &far_one);
             });
             app.sync_host_repos("box", true, window, cx);
+        };
+        view.update_in(cx, find_again);
+        eventually(cx, "the folder is found to be its worktree again", |cx| {
+            view.read_with(cx, |app, cx| {
+                let kept = &app.core.read(cx).host_folders;
+                kept.worktrees_of(kept.repo_at("box", &clone).unwrap()).len() == 2
+            })
         });
+        view.read_with(cx, |app, cx| {
+            let there = app.core.read(cx).host_folders.repo_at("box", &clone).unwrap();
+            assert!(there.managed);
+            assert_eq!(there.origin, RemoteId::of("git@example.test:team/app.git"));
+        });
+
+        // 9. It is not that any more once it is found there without its remote.
+        git(&clone, &["config", "--worktree", "--unset", "remote.origin.url"]);
+        view.update_in(cx, find_again);
         eventually(cx, "the clone is not taken for Tempest's", |cx| {
             view.read_with(cx, |app, cx| {
                 let there = app.core.read(cx).host_folders.repo_at("box", &clone);

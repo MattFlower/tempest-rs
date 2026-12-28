@@ -1148,12 +1148,13 @@ pub fn find_shared_remote(
 }
 
 /// Sanitize a worktree name for creation on the host, picking a free `-2`, `-3` suffix if
-/// another branch already occupies that destination path.
+/// another branch already occupies that destination path, or anything else is there (`taken`).
 fn pick_host_worktree_name(
     home: &str,
     host_repo: &str,
     preferred: &str,
     listed: &[ListedHostWorktree],
+    taken: &[String],
 ) -> (String, String) {
     let base: String = preferred
         .chars()
@@ -1166,7 +1167,7 @@ fn pick_host_worktree_name(
     let mut n = 2u32;
     loop {
         let dest = host_worktrees::worktree_dest(home, host_repo, &candidate);
-        if !listed.iter().any(|w| w.path == dest) {
+        if !listed.iter().any(|w| w.path == dest) && !taken.contains(&candidate) {
             return (candidate, dest);
         }
         candidate = format!("{base}-{n}");
@@ -1255,7 +1256,9 @@ pub fn inspect_host(
             .to_owned();
         (name, existing.path.clone())
     } else {
-        pick_host_worktree_name(&home, host_repo, local_worktree_name, &listed.worktrees)
+        // One of another repository there is not listed for this one.
+        let taken = host_worktrees::taken_names(runner, host_repo)?.worktrees;
+        pick_host_worktree_name(&home, host_repo, local_worktree_name, &listed.worktrees, &taken)
     };
 
     let python3_unavailable_reason = probe_host_python3(runner);
@@ -3972,6 +3975,32 @@ mod tests {
         let error =
             inspect_host(&fx.runner, linked, &fx.local_wt, "feat-linked", &local).unwrap_err();
         assert!(error.contains("not a Git repository's main checkout"), "{error}");
+    }
+
+    /// Another repository's worktree there is not listed for this one.
+    #[test]
+    fn a_worktree_moves_beside_what_is_already_in_its_folder_s_place() {
+        let fx = make_fixture("feat-taken");
+        let (_, host, _) = inspect_shared(&fx, "feat-taken");
+        assert_eq!(host.worktree_name, "feat-taken");
+        let there = &host.dest_path;
+        run_sh(
+            &fx.host_repo,
+            &format!("git worktree add -q -b old {there} && rm -rf {there}"),
+            None,
+        );
+        let other = fx.host_home.join("other");
+        run_sh(
+            &fx.host_home,
+            &format!(
+                "git clone -q {} other && git -C {} worktree add -q -b theirs {there}",
+                fx.bare.display(),
+                other.display()
+            ),
+            None,
+        );
+        let (_, host, _) = inspect_shared(&fx, "feat-taken");
+        assert_eq!((host.worktree_name.as_str(), host.existing_worktree), ("feat-taken-2", None));
     }
 
     fn inspect_shared(

@@ -110,6 +110,8 @@ pub trait HostRunner {
 
 /// For what answers at once.
 pub const QUICK: Duration = Duration::from_secs(20);
+/// For whose worktrees the listed ones are, which each listing waits for.
+const WHOSE: Duration = Duration::from_secs(5);
 /// For git on a working copy: a checkout of a large repository.
 pub const SLOW: Duration = Duration::from_secs(180);
 /// For what talks to the remote: a fetch, a clone. The longest
@@ -799,8 +801,10 @@ exit 0";
 /// repository, or another clone, by now. Git goes on listing a worktree whose
 /// folder was deleted when it is locked, and any whose path has a `.git` again,
 /// whoever made that. One whose folder is just gone stays: a locked one can be on
-/// a disk that is not connected. So does one the machine cannot tell about.
-/// `Err` when it did not answer: such a list would take over what is another's.
+/// a disk that is not connected. So does one the machine cannot tell about, or not
+/// in time, as on a network disk that hangs: git does not look there for a locked
+/// one, whose repository's other worktrees are to be listed all the same.
+/// `Err` when the machine was not reached.
 fn leave_out_others(
     runner: &dyn HostRunner,
     repo: &str,
@@ -813,22 +817,20 @@ fn leave_out_others(
     if linked.is_empty() {
         return Ok(());
     }
-    let ask = |argv: &[&str], cwd: &str| {
-        let out = runner.run(argv, Some(cwd), QUICK).map_err(|error| without_secrets(&error))?;
-        match out.code {
-            Some(_) => Ok(out),
-            None => Err("Finding out whose the worktrees are took too long".to_owned()),
-        }
-    };
     let mut argv = vec!["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_"];
     argv.extend(&linked);
-    let printed = ask(&argv, repo)?.stdout;
+    let out = runner.run(&argv, Some(repo), WHOSE).map_err(|error| without_secrets(&error))?;
     let mut others = BTreeSet::new();
-    for at in printed.lines().filter_map(|line| line.parse::<usize>().ok()) {
+    // What it printed before it ran out of time counts too, but not a number that
+    // was cut off.
+    let whole = out.stdout.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    for at in whole.lines().filter_map(|line| line.parse::<usize>().ok()) {
         // Not a copy of the folder of another one's worktree, which is no
         // worktree of that one either.
         if let Some(path) = linked.get(at)
-            && ask(&["/bin/sh", "-c", IS_OWN_SCRIPT], path)?.succeeded()
+            && runner
+                .run(&["/bin/sh", "-c", IS_OWN_SCRIPT], Some(path), WHOSE)
+                .is_ok_and(|out| out.succeeded())
         {
             others.insert((*path).to_owned());
         }
@@ -982,8 +984,9 @@ pub struct ListedAgain {
     /// is the path that one is kept under, if it is.
     pub others: Vec<(RepoProbe, HostListing)>,
     /// The paths where there is a worktree now that cannot be shown with its
-    /// repository: that one is bare, or at a path it cannot be kept by, or the
-    /// path leads to a main checkout through a link.
+    /// repository: that one is bare, or in a folder apart from its checkout, or
+    /// at a path it cannot be kept by, or the path leads to a main checkout
+    /// through a link.
     pub plain: Vec<String>,
     /// The paths of which the machine could not tell what is there.
     pub unsure: Vec<String>,
@@ -1120,7 +1123,9 @@ fn now_there(
     // One without a main checkout is asked from here.
     let mut listing = list_worktrees(runner, main.as_deref().unwrap_or(path))?;
     if !lists(&listing, &toplevel) {
-        return Ok(NowThere::NoOther);
+        // Git lists a clone whose repository is in a folder of its own
+        // (`--separate-git-dir`) by that folder. It is there all the same.
+        return Ok(NowThere::Plain);
     }
     Ok(match main {
         Some(main) if !is_linked_main && fits_host_path(&main) => {
@@ -3093,9 +3098,10 @@ mod tests {
             }
             // It is not this repository's to delete.
             assert!(remove_worktree(&runner, &b, &side, true, Some("old")).is_err());
-            // Not knowing whose it is must not give it to the wrong one.
+            // Not being told in time does not keep the others from being listed.
             for script in [OF_OTHERS_SCRIPT, IS_OWN_SCRIPT] {
-                assert!(list_worktrees(&Slow(&runner, script, false), &b).is_err());
+                let slow = Slow(&runner, script, false);
+                assert_eq!(branch_in(&slow, &b).as_deref(), Some("old"));
             }
             // A clone of its own there is another repository too.
             sh(
@@ -3104,10 +3110,21 @@ mod tests {
                 &format!("git -C c worktree remove ../w/side && git clone -q {remote} w/side"),
             );
             assert_eq!(branch_in(&runner, &b), None, "{lock}");
+            // Also one that git lists by the folder its repository is in. It
+            // is there, so what is open in it is not closed.
             sh(
                 &runner,
                 &home,
-                "rm -rf w/side && git -C c branch -D new && git -C b worktree unlock ../w/side; \
+                &format!("rm -rf w/side && git clone -q --separate-git-dir=sep {remote} w/side"),
+            );
+            assert_eq!(branch_in(&runner, &b), None, "{lock}");
+            let kept = std::slice::from_ref(&b);
+            let again = list_again(&runner, &b, std::slice::from_ref(&side), kept).unwrap();
+            assert_eq!((again.plain.as_slice(), again.others.len()), (&[side.clone()][..], 0));
+            sh(
+                &runner,
+                &home,
+                "rm -rf sep w/side && git -C c branch -D new && git -C b worktree unlock ../w/side; \
                  git -C b worktree prune && git -C b branch -D old",
             );
         }

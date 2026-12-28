@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -400,7 +401,8 @@ pub fn remote_fingerprint(url: &str) -> String {
 /// [`same_remote`] says their addresses are.
 ///
 /// Ids saved before TEM-148 of remotes on IPv6 servers match nothing now. They
-/// are not to be accepted: one stood for the same path on many servers.
+/// are not to be accepted: one stood for the same path on many servers. Where the
+/// clone can be asked for its remote instead, see [`Self::may_be_of`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteId(String);
 
@@ -409,6 +411,14 @@ impl RemoteId {
     pub fn of(url: &str) -> Option<RemoteId> {
         let name = normalize_remote_url(url)?.to_ascii_lowercase();
         Some(RemoteId(hex::encode(Sha256::digest(name.as_bytes()))))
+    }
+
+    /// Whether a clone with this on record is worth asking for its remote, to see
+    /// if it is `url`. That is not yet to say it is: on an IPv6 server the id can
+    /// be from before TEM-148, and is not gone by.
+    pub fn may_be_of(&self, url: &str) -> bool {
+        let is_on_ipv6 = || normalize_remote_url(url).is_some_and(|name| name.starts_with('['));
+        Self::of(url).as_ref() == Some(self) || is_on_ipv6()
     }
 
     /// What is saved of the remote a clone on a machine has. One that names
@@ -450,7 +460,12 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
     if host.is_empty() || path.is_empty() {
         return None;
     }
-    Some(format!("{}/{}", host.to_ascii_lowercase(), path))
+    // An IPv6 address can be written in many ways, with brackets or without.
+    let host = match host.trim_start_matches('[').trim_end_matches(']').parse::<Ipv6Addr>() {
+        Ok(address) => format!("[{address}]"),
+        Err(_) => host.to_ascii_lowercase(),
+    };
+    Some(format!("{host}/{path}"))
 }
 
 /// A server's name without its port. The colons of an IPv6 address are its own,
@@ -2599,6 +2614,10 @@ mod tests {
             "https://[2001:db8::1]:443/team/app.git",
             "git@[2001:db8::1]:team/app.git",
             "[2001:db8::1]:/team/app.git",
+            // The same address, written in other ways.
+            "ssh://git@[2001:db8:0:0::1]/team/app.git",
+            "git@[2001:0db8:0000:0000:0000:0000:0000:0001]:team/app.git",
+            "ssh://git@2001:db8::1/team/app.git",
         ] {
             let normalized = normalize_remote_url(url);
             assert_eq!(normalized.as_deref(), Some("[2001:db8::1]/team/app"), "{url}");
@@ -2616,6 +2635,11 @@ mod tests {
         }
         // git takes an address without its brackets too.
         assert!(!same_remote("ssh://2001:db8::1/team/app", "ssh://2001:db8::2/team/app"));
+        // A clone's own remote is asked for where the id on record can be an old one.
+        let id = RemoteId::of("git@forge.test:team/app.git").expect("a remote");
+        assert!(id.may_be_of("https://forge.test/team/app"));
+        assert!(!id.may_be_of("https://forge.test/team/other"));
+        assert!(id.may_be_of(ours));
         // Brackets in a path are no address.
         let odd = normalize_remote_url("git@forge.test:team/[a]:b.git");
         assert_eq!(odd.as_deref(), Some("forge.test/team/[a]:b"));

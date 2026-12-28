@@ -250,6 +250,25 @@ fn origins_of(git: &Tool, repos: Vec<String>) -> Vec<(String, String)> {
     repos.into_iter().filter_map(with_origin).collect()
 }
 
+/// The repository here, of those in `origins`, to link a clone to that is kept
+/// without a link and has `remote` on record. The clone is asked for the remote it
+/// has `now`, as another project may have been put there since, but only where
+/// what is on record leaves it possible: that goes to its machine.
+fn repo_to_link<'a>(
+    remote: &RemoteId,
+    origins: &'a [(String, String)],
+    now: impl FnOnce() -> Option<String>,
+) -> Option<&'a str> {
+    if !origins.iter().any(|(_, ours)| remote.may_be_of(ours)) {
+        return None;
+    }
+    let now = now()?;
+    let is_its = |(_, ours): &&(String, String)| {
+        remote.may_be_of(ours) && host_worktrees::same_remote(ours, &now)
+    };
+    origins.iter().find(is_its).map(|(local, _)| local.as_str())
+}
+
 /// A repository found on a machine, to be kept. It is linked to the one here
 /// that has its remote, going by `origins`: the paths and remotes of those here.
 fn found_repo(machine: &str, there: &RepoProbe, origins: &[(String, String)]) -> HostRepo {
@@ -1561,13 +1580,9 @@ impl AppView {
                     let to_link: Vec<(String, String)> = unlinked
                         .into_iter()
                         .filter_map(|(clone, remote)| {
-                            let same = |(_, ours): &&(String, String)| {
-                                RemoteId::of(ours).as_ref() == Some(&remote)
-                            };
-                            let (local, ours) = origins.iter().find(same)?;
-                            // Another project may have been put there since.
-                            let now = host_worktrees::remote_of_clone(&runner, &clone).ok()??;
-                            host_worktrees::same_remote(ours, &now).then(|| (clone, local.clone()))
+                            let now = || host_worktrees::remote_of_clone(&runner, &clone).ok()?;
+                            let local = repo_to_link(&remote, &origins, now)?.to_owned();
+                            Some((clone, local))
                         })
                         .collect();
                     (listed, found, origins, to_link)
@@ -1983,6 +1998,39 @@ mod tests {
         let folder = Some("/srv/https://a.test/x?account=me@s3cret.test");
         let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
         assert!(!error.contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn an_unlinked_clone_is_linked_if_its_remote_is_still_the_one_on_record() {
+        let here = |path: &str, url: &str| (path.to_owned(), url.to_owned());
+        let named = [here("/other", "git@a.test:team/other"), here("/app", "git@a.test:team/app")];
+        let id = RemoteId::of("https://a.test/team/app.git").unwrap();
+        let has = |url: &str| Some(url.to_owned());
+        assert_eq!(repo_to_link(&id, &named, || has("git@a.test:team/app")), Some("/app"));
+        assert_eq!(repo_to_link(&id, &named, || has("git@a.test:team/new")), None);
+        assert_eq!(repo_to_link(&id, &named, || None), None);
+        // Another project that is here too was put there.
+        assert_eq!(repo_to_link(&id, &named, || has("git@a.test:team/other")), None);
+        // Its machine is not asked where it cannot be any of them.
+        let unasked = || panic!("the machine was asked");
+        assert_eq!(repo_to_link(&id, &named[..1], unasked), None);
+
+        // As saved before TEM-148: the digest of `[2001/team/app`, whichever
+        // server it was.
+        let old = "fc1ad158f1bfcea3152d64c0e692166f77ece3ea838e3bb1d779da082c939cf5";
+        let old: RemoteId = serde_json::from_value(serde_json::json!(old)).unwrap();
+        let on_ipv6 = [
+            here("/one", "ssh://git@[2001:db8::1]/team/app.git"),
+            here("/two", "ssh://git@[2001:db8::2]/team/app.git"),
+        ];
+        let now = || has("git@[2001:db8:0::2]:team/app.git");
+        assert_eq!(repo_to_link(&old, &on_ipv6, now), Some("/two"));
+        let now = || has("ssh://git@[2001:db8::3]/team/app.git");
+        assert_eq!(repo_to_link(&old, &on_ipv6, now), None);
+        // That one here is on such a server changes nothing for the others.
+        let mixed = [named[1].clone(), on_ipv6[0].clone()];
+        let other = RemoteId::of("git@a.test:team/old").unwrap();
+        assert_eq!(repo_to_link(&other, &mixed, || has("git@a.test:team/app")), None);
     }
 
     #[test]

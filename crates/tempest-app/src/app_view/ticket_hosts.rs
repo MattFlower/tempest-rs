@@ -43,8 +43,11 @@ use tempest_core::move_to_host::same_endpoint;
 use tempest_core::placement::{self, PlacementConfig};
 use tempest_core::types::AgentKind;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
-use tempest_hc::HcClient;
 use tempest_hc::windows::needs_git;
+use tempest_hc::{HcClient, HcError};
+
+/// Why a ticket waits when herdr-core did not list the hosts.
+const HOSTS_NOT_LISTED: &str = "herdr-core did not say which hosts are connected";
 
 /// Whether a ticket that asks for `systems` can be worked on on this Mac.
 pub(super) fn runs_here(systems: &[HostOs]) -> bool {
@@ -312,10 +315,11 @@ impl TicketHosts {
         Ok((self.core()?.1)(machine))
     }
 
-    /// The machine a name leads to now.
-    fn identity(&self, client: &HcClient, name: &str) -> Option<Identity> {
-        let machines = client.machines().ok()?;
-        machines.into_iter().find(|machine| machine.name == name).map(|m| (m.target, m.id))
+    /// The machine a name leads to now, if it leads to one; `Err` if
+    /// herdr-core did not say.
+    fn identity(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, HcError> {
+        let mut machines = client.machines()?.into_iter();
+        Ok(machines.find(|machine| machine.name == name).map(|m| (m.target, m.id)))
     }
 
     /// Count worktrees with a launch on record as kept, each given with whether
@@ -374,25 +378,23 @@ impl TicketHosts {
     }
 
     /// What a host runs, asking it if that is not known yet of the machine
-    /// its name leads to now. None if that name leads nowhere by now, or if it
-    /// runs a system no ticket can ask for; `Err` if it did not say.
+    /// its name leads to `now`. None if no ticket can ask for that system;
+    /// `Err` if it did not say.
     fn system_of(
         &self,
         client: &HcClient,
         name: &str,
-    ) -> Result<Option<(Identity, HostOs)>, String> {
-        let Some(now) = self.identity(client, name) else {
-            return Ok(None);
-        };
-        if let Some(os) = self.known_system(name, &now) {
-            return Ok(Some((now, os)));
+        now: &Identity,
+    ) -> Result<Option<HostOs>, String> {
+        if let Some(os) = self.known_system(name, now) {
+            return Ok(Some(os));
         }
         let version = env!("CARGO_PKG_VERSION");
-        let Some(os) = tempest_host_fs::probe_host_helpers(client, name, version)?.os() else {
-            return Ok(None);
-        };
-        self.systems.borrow_mut().insert(name.to_owned(), (now.clone(), os));
-        Ok(Some((now, os)))
+        let os = tempest_host_fs::probe_host_helpers(client, name, version)?.os();
+        if let Some(os) = os {
+            self.systems.borrow_mut().insert(name.to_owned(), (now.clone(), os));
+        }
+        Ok(os)
     }
 
     /// What the machine that `name` leads to `now` runs, if that is known.
@@ -546,10 +548,21 @@ impl TicketHosts {
         let mut able: BTreeMap<String, (Identity, HostOs)> = BTreeMap::new();
         // Any of these may be the one the ticket needs.
         let mut did_not_say = Vec::new();
-        for machine in candidate_hosts(client, &self.folders, &self.allowed, &fit) {
-            match self.system_of(client, &machine) {
-                Ok(Some(known)) if asked.contains(&known.1) => {
-                    able.insert(machine, known);
+        let mut not_listed = None;
+        let candidates = candidate_hosts(client, &self.folders, &self.allowed, &fit)
+            .map_err(|_| HOSTS_NOT_LISTED)?;
+        for machine in candidates {
+            let now = match self.identity(client, &machine) {
+                Ok(Some(now)) => now,
+                Ok(None) => continue,
+                Err(_) => {
+                    not_listed = Some(HOSTS_NOT_LISTED.to_owned());
+                    continue;
+                }
+            };
+            match self.system_of(client, &machine, &now) {
+                Ok(Some(os)) if asked.contains(&os) => {
+                    able.insert(machine, (now, os));
                 }
                 Ok(_) => {}
                 Err(_) => did_not_say.push(machine),
@@ -564,8 +577,9 @@ impl TicketHosts {
             }
         });
         if able.is_empty() {
-            return Err(why_not.unwrap_or_else(|| match self.allowed.mode {
-                _ if !did_not_say.is_empty() => no_system_said(&did_not_say),
+            let unsure = (!did_not_say.is_empty()).then(|| no_system_said(&did_not_say));
+            let why = why_not.or(unsure).or(not_listed);
+            return Err(why.unwrap_or_else(|| match self.allowed.mode {
                 AutomaticHostsMode::Selected => format!(
                     "no {names} host allowed for this repository (Repository Settings) is \
                      connected and takes new worktrees (Settings → SSH Hosts)"
@@ -605,10 +619,13 @@ impl TicketHosts {
             !self.allowed.allows(machine)
                 && self
                     .identity(client, machine)
+                    .ok()
+                    .flatten()
                     .and_then(|now| self.known_system(machine, &now))
                     .is_some_and(|os| asked.contains(&os))
         };
-        let others = candidate_hosts(client, &self.folders, &AutomaticHosts::default(), &left_out);
+        let others = candidate_hosts(client, &self.folders, &AutomaticHosts::default(), &left_out)
+            .unwrap_or_default();
         let mut why = format!("{} busy, or did not answer", is_or_are(machines));
         if !others.is_empty() {
             let others: Vec<String> = others.iter().map(|machine| one_line(machine)).collect();
@@ -668,7 +685,8 @@ impl TicketHosts {
     /// Find or make the repository's clone on the host chosen.
     fn checkout_on(&self, place: &TicketPlace) -> Result<Checkout, String> {
         let machine = &place.machine;
-        if self.identity(&self.core()?.0, machine).is_some_and(|now| now != place.identity) {
+        let now = self.identity(&self.core()?.0, machine).ok().flatten();
+        if now.is_some_and(|now| now != place.identity) {
             return Err("that name now leads to another machine".to_owned());
         }
         let runner = self.runner(machine)?;
@@ -1248,11 +1266,29 @@ pub(super) fn hosts_that_say(program: &'static str, code: i32, stdout: &'static 
 
 /// A folder on a host, a path to one, or a host's name, to be shown in a
 /// message: on one line, and with what of an address in it can be a secret left
-/// out ([`host_worktrees::without_secrets`]). A folder's name can be anything.
+/// out ([`host_worktrees::without_secrets_in_output`]). A name can be anything.
 /// Hidden before and after it is put on one line, as that can make or undo
-/// what an address is told by.
+/// what an address is told by. An escape sequence can do both at once, as it
+/// takes the text in it along, an `@` too: then nothing of the address is shown.
 fn shown_path(path: &str) -> String {
-    host_worktrees::without_secrets(&one_line(&host_worktrees::without_secrets(path)))
+    use host_worktrees::without_secrets_in_output as hidden;
+
+    let shown = hidden(&one_line(&hidden(path)));
+    let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
+    match scheme_end(&shown) {
+        Some(end) if path.contains(starts_sequence) => format!("{}…", &shown[..end]),
+        _ => shown,
+    }
+}
+
+/// Where the `://` of the first address in `text` ends, its slashes escaped or
+/// not.
+fn scheme_end(text: &str) -> Option<usize> {
+    text.match_indices(':').find_map(|(at, _)| {
+        let after = text[at + 1..].trim_start_matches('\\').strip_prefix('/')?;
+        let after = after.trim_start_matches('\\').strip_prefix('/')?;
+        Some(text.len() - after.len())
+    })
 }
 
 #[cfg(test)]
@@ -1275,6 +1311,16 @@ mod tests {
         // Putting it on one line neither makes nor undoes an address.
         shown("/srv/https:/\x1b[0m/alice:s3cret@example.test/app");
         shown("/srv/https://alice:s3cret\x1b[@example.test/app");
+        // Nor does having its slashes escaped, as in JSON.
+        shown(r"/srv/https:\/\/alice:s3cret@example.test\/app");
+        shown("/srv/https:\\\x1b[0m/\\/alice:s3cret@example.test/app");
+        assert_eq!(shown(r"C:\srv\app"), r"C:\srv\app");
+        // Nor do both at once.
+        shown("/srv/https:/\x1b[0m/alice:s3cret\x1b[@example.test/app");
+        shown("/srv/https:\\\x1b[0m/\\/alice:s3cret\x1b[@example.test/app");
+        shown("/srv/https:/\u{9b}0m/alice:s3cret\x1b]0;@\x07example.test/app");
+        shown("/srv/https:/\x1b[0m/example.test/app\x1b[?token=t0k3n");
+        assert_eq!(shown("/srv/\x1b[1mapp"), "/srv/app");
         assert!(!shown("/srv/a\nb").contains('\n'));
     }
 
@@ -1287,8 +1333,9 @@ mod tests {
         let two = said(&["box", "https://alice:s3cret@example.test/app\nmore"]);
         assert!(two.starts_with("box and "), "{two}");
         assert!(two.ends_with(" did not say which operating systems they run"), "{two}");
+        let escaped = said(&[r"https:\/\/alice:s3cret@example.test"]);
         for hidden in ["alice", "s3cret", "\n"] {
-            assert!(!two.contains(hidden), "{two}");
+            assert!(!two.contains(hidden) && !escaped.contains(hidden), "{two} {escaped}");
         }
     }
 

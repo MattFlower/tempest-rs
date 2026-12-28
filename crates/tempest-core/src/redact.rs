@@ -146,10 +146,11 @@ fn without_query_and_tokens(address: &str) -> String {
     shown + asked
 }
 
-/// [`without_secrets`], for what a script printed: also of an address written
-/// with `https:\/\/`, as JSON may have it, which that would not know for one.
+/// [`without_secrets`], for what a script printed, or a name that can be
+/// anything: also of an address written with `https:\/\/`, as JSON may have it,
+/// which that would not know for one.
 /// One with nothing to hide stays as it was written.
-pub(crate) fn without_secrets_in_output(said: &str) -> String {
+pub fn without_secrets_in_output(said: &str) -> String {
     static ADDRESS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#":\\*/\\*/[^\s"<>`]*"#).expect("a valid pattern"));
     static SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+/").expect("a valid pattern"));

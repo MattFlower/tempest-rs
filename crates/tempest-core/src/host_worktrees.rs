@@ -24,11 +24,10 @@ use crate::hosts::{
     is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
-pub use crate::redact::without_secrets;
 use crate::redact::{
-    has_only_a_path, is_over_ssh, looks_like_token, mixed_runs, percent_decode,
-    without_secrets_in_output, without_sign_ins,
+    has_only_a_path, is_over_ssh, looks_like_token, mixed_runs, percent_decode, without_sign_ins,
 };
+pub use crate::redact::{without_secrets, without_secrets_in_output};
 use crate::types::VcsType;
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 

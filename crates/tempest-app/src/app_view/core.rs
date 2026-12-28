@@ -885,6 +885,28 @@ impl AppCore {
         let paths = self.paths.clone();
         cx.background_executor().spawn(async move { forget_links(&paths, &linked) }).detach();
     }
+
+    /// Forget what was known of worktrees that are gone from their hosts, where
+    /// another repository has one at the same path now, which stays open: their
+    /// issues and pull requests are not the new one's.
+    pub(super) fn forget_replaced_worktrees(
+        &mut self,
+        replaced: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        self.forget_host_issues(replaced, cx);
+        for path in replaced {
+            self.forget_pr_worktree_state(path);
+            self.unbind_pr_watches_for_worktree(path, cx);
+            // Kept with its tabs, which stay.
+            if let Some(session) = &mut self.session {
+                session.save_pr_state(path, None);
+            }
+        }
+        if !replaced.is_empty() {
+            self.schedule_save(cx);
+        }
+    }
 }
 
 impl AppCore {

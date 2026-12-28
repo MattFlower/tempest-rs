@@ -244,19 +244,62 @@ pub struct StartOnHost {
     /// there `name@remote`.
     pub branch: String,
     /// Whether the remote is known here to have it.
+    pub is_on_remote: bool,
+    /// Whether the remote is known here to have all that the bookmark has.
     pub is_pushed: bool,
 }
 
 impl StartOnHost {
-    pub fn of_bookmark(git: &Tool, repo_path: &str, bookmark: &str) -> Self {
-        let Ok(Some(remote)) = origin_name(git, repo_path) else {
-            return Self { branch: bookmark.to_owned(), is_pushed: false };
+    pub fn of_bookmark(tools: &crate::pr::Tools, repo_path: &str, bookmark: &str) -> Self {
+        let Ok(Some(remote)) = origin_name(&tools.git, repo_path) else {
+            return Self { branch: bookmark.to_owned(), is_on_remote: false, is_pushed: false };
         };
-        let branch = bookmark.strip_suffix(&format!("@{remote}")).unwrap_or(bookmark);
-        let full = format!("refs/remotes/{remote}/{branch}");
-        let shown = git.output(&["show-ref", "--verify", "--quiet", &full], Path::new(repo_path));
-        Self { branch: branch.to_owned(), is_pushed: shown.is_ok_and(|shown| shown.code == 0) }
+        let of_remote = bookmark.strip_suffix(&format!("@{remote}"));
+        let branch = of_remote.unwrap_or(bookmark);
+        let there = format!("refs/remotes/{remote}/{branch}");
+        let git = |args: &[&str]| {
+            tools.git.output(args, Path::new(repo_path)).is_ok_and(|said| said.code == 0)
+        };
+        let is_on_remote = git(&["show-ref", "--verify", "--quiet", &there]);
+        let has_all = || {
+            // One that cannot be asked about may have more.
+            bookmark_commits(&tools.jj, repo_path, branch).is_some_and(|commits| {
+                commits.iter().all(|commit| git(&["merge-base", "--is-ancestor", commit, &there]))
+            })
+        };
+        Self {
+            branch: branch.to_owned(),
+            is_on_remote,
+            is_pushed: is_on_remote && (of_remote.is_some() || has_all()),
+        }
     }
+}
+
+/// The commits the bookmark `name` is at here: none when only a remote has it,
+/// more than one when it is in conflict. `jj` is asked, as git's own branch
+/// stays behind when the bookmark is moved in another workspace. None when `jj`
+/// could not tell.
+fn bookmark_commits(jj: &Tool, repo_path: &str, name: &str) -> Option<Vec<String>> {
+    let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let revset = format!("bookmarks(exact:\"{name}\")");
+    let args = [
+        "--no-pager",
+        "--color=never",
+        "--ignore-working-copy",
+        "log",
+        "--no-graph",
+        "-r",
+        &revset,
+        "-T",
+        r#"commit_id ++ "\n""#,
+    ];
+    let said = jj.output(&args, Path::new(repo_path)).ok().filter(|said| said.code == 0)?;
+    Some(said.stdout.lines().map(str::to_owned).collect())
+}
+
+/// Whether there is a `.git` beside the `.jj` of a repository kept with `vcs`.
+fn is_colocated(vcs: VcsType, repo_path: &str) -> bool {
+    vcs == VcsType::Jj && Path::new(repo_path).join(".git").exists()
 }
 
 /// A repository in the sidebar.
@@ -818,8 +861,7 @@ impl WorktreeManager {
             name: repo_path.rsplit('/').next().unwrap_or(repo_path).to_owned(),
             is_expanded,
             vcs_type: provider.vcs_type(),
-            is_colocated: provider.vcs_type() == VcsType::Jj
-                && Path::new(repo_path).join(".git").exists(),
+            is_colocated: is_colocated(provider.vcs_type(), repo_path),
         };
         let worktrees = self.list_worktrees(&repo, provider.as_ref())?;
         self.repos.push(RepoEntry { repo: repo.clone(), provider, worktrees });
@@ -1835,11 +1877,14 @@ impl WorktreeManager {
         Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link })
     }
 
-    /// Ask the VCS again which worktrees a repository has.
+    /// Ask the VCS again which worktrees a repository has, and look again
+    /// whether it is colocated: that can be turned on and off.
     pub fn refresh_worktrees(&mut self, repo_id: &str) -> Vec<Worktree> {
         let Some(index) = self.repos.iter().position(|entry| entry.repo.id == repo_id) else {
             return Vec::new();
         };
+        let repo = &mut self.repos[index].repo;
+        repo.is_colocated = is_colocated(repo.vcs_type, &repo.path);
         let entry = &self.repos[index];
         if let Ok(worktrees) = self.list_worktrees(&entry.repo, entry.provider.as_ref()) {
             self.repos[index].worktrees = worktrees;
@@ -3430,25 +3475,44 @@ mod tests {
 
     #[test]
     fn a_bookmark_is_looked_for_on_the_remote_a_host_would_clone() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
         let fixture = Fixture::new();
         let repo = git_repo(&fixture.root, "app");
-        let git = Tool::new("git", None, resolver());
+        sh(&repo, "jj --quiet git init --colocate .");
+        let tools = crate::pr::Tools::new(&AppConfig::default(), &resolver());
         let start = |bookmark: &str| {
-            let start = StartOnHost::of_bookmark(&git, repo.to_str().unwrap(), bookmark);
-            (start.branch, start.is_pushed)
+            let start = StartOnHost::of_bookmark(&tools, repo.to_str().unwrap(), bookmark);
+            (start.branch, start.is_on_remote, start.is_pushed)
         };
-        let of = |branch: &str, is_pushed: bool| (branch.to_owned(), is_pushed);
-        assert_eq!(start("topic"), of("topic", false), "no remote");
+        let of =
+            |branch: &str, on_remote: bool, pushed: bool| (branch.to_owned(), on_remote, pushed);
+        assert_eq!(start("topic"), of("topic", false, false), "no remote");
         // The only remote, whatever it is called.
         sh(&repo, "git remote add upstream git@a.test:team/app.git");
         sh(&repo, "git update-ref refs/remotes/upstream/topic HEAD");
-        assert_eq!(start("topic"), of("topic", true));
-        assert_eq!(start("topic@upstream"), of("topic", true));
-        assert_eq!(start("mine"), of("mine", false));
+        assert_eq!(start("topic"), of("topic", true, true), "only the remote has it");
+        assert_eq!(start("topic@upstream"), of("topic", true, true));
+        assert_eq!(start("mine"), of("mine", false, false));
+
+        // It is here too, and then gets a commit in another workspace, which
+        // git's own branch does not follow.
+        sh(&repo, "jj --quiet bookmark set topic -r 'topic@upstream'");
+        assert_eq!(start("topic"), of("topic", true, true));
+        sh(&repo, "jj --quiet workspace add ../elsewhere");
+        let elsewhere = repo.parent().unwrap().join("elsewhere");
+        let user = "--config=user.name=t --config=user.email=t@example.com";
+        sh(&elsewhere, &format!("jj --quiet {user} new topic -m more"));
+        sh(&elsewhere, &format!("jj --quiet {user} bookmark set topic -r @"));
+        assert_eq!(start("topic"), of("topic", true, false), "it has more here");
+        assert_eq!(start("topic@upstream"), of("topic", true, true), "what was pushed is meant");
+
         // One of a remote that hosts do not clone.
         sh(&repo, "git remote add origin git@a.test:me/app.git");
-        assert_eq!(start("topic@upstream"), of("topic@upstream", false));
-        assert_eq!(start("topic"), of("topic", false));
+        assert_eq!(start("topic@upstream"), of("topic@upstream", false, false));
+        assert_eq!(start("topic"), of("topic", false, false));
     }
 
     #[test]
@@ -3494,6 +3558,12 @@ mod tests {
                 names.contains(&"default") && names.contains(&created.worktree.name.as_str()),
                 "{dir_name}: refreshed jj worktrees should include both default and new workspace: {names:?}"
             );
+
+            // Turned on or off since it was added.
+            let turn = if colocated { "disable" } else { "enable" };
+            sh(&repo_dir, &format!("jj --quiet git colocation {turn}"));
+            manager.refresh_worktrees(&repo.id);
+            assert_eq!(manager.repos().last().unwrap().can_have_host_worktrees(), !colocated);
         }
     }
 }

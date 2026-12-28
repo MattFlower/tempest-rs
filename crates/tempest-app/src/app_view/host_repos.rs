@@ -25,7 +25,6 @@ use tempest_core::host_worktrees::{
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
 use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
-use tempest_core::vcs::BranchOption;
 use tempest_core::worktree::{SourceRepo, StartOnHost, read_origin_url};
 use tempest_term::hosted::SessionHost;
 
@@ -289,17 +288,16 @@ fn place_of_choice(state: &PlaceState, chosen: &Placement, any_takes_work: bool)
     }
 }
 
-/// The bookmark chosen in New Worktree: where the worktree starts, on a host
-/// too, and not the branch it has out.
+/// The bookmark named in New Worktree: where the worktree starts, on a host
+/// too, and not the branch it has out. It need not be in the dialog's list,
+/// which may not have come yet and has those only a remote has as `name@remote`.
 fn bookmark_to_start_from(
     repo: &SourceRepo,
     typed: &Entity<InputState>,
-    branches: &[BranchOption],
     cx: &App,
 ) -> Option<String> {
     let typed = typed.read(cx).value().trim().to_owned();
-    let is_one = branches.iter().any(|option| option.name == typed);
-    (repo.vcs_type == VcsType::Jj && is_one).then_some(typed)
+    (repo.vcs_type == VcsType::Jj && !typed.is_empty()).then_some(typed)
 }
 
 impl AppView {
@@ -374,7 +372,7 @@ impl AppView {
         let Some(DialogState {
             id,
             busy: false,
-            dialog: Dialog::New { repo, branch, branches, from, .. },
+            dialog: Dialog::New { repo, branch, from, .. },
             ..
         }) = &self.dialog
         else {
@@ -391,10 +389,10 @@ impl AppView {
         }
         let dialog_id = *id;
         let want = state.place.want();
-        let bookmark = bookmark_to_start_from(repo, branch, branches, cx)
-            .filter(|_| state.place == Place::Auto);
+        let bookmark =
+            bookmark_to_start_from(repo, branch, cx).filter(|_| state.place == Place::Auto);
         let repo_path = repo.path.clone();
-        let git = self.core.read(cx).pr_tools().git;
+        let tools = self.core.read(cx).pr_tools();
         let mut snapshot = match &state.measured {
             Some(measured) => self.takers(measured, cx),
             None => Snapshot::default(),
@@ -411,7 +409,7 @@ impl AppView {
                 .spawn(async move {
                     // No host could start from one that was not pushed.
                     if let Some(bookmark) = bookmark
-                        && !StartOnHost::of_bookmark(&git, &repo_path, &bookmark).is_pushed
+                        && !StartOnHost::of_bookmark(&tools, &repo_path, &bookmark).is_pushed
                     {
                         snapshot.hosts.clear();
                     }
@@ -636,7 +634,7 @@ impl AppView {
                     };
                     let branch = branch_input.read(cx).value().trim().to_owned();
                     let existing = branches.iter().any(|option| option.name == branch);
-                    let start_from = bookmark_to_start_from(repo, branch_input, branches, cx);
+                    let start_from = bookmark_to_start_from(repo, branch_input, cx);
                     let (branch, existing) = match start_from {
                         Some(_) => (String::new(), false),
                         None => (branch, existing),
@@ -704,7 +702,7 @@ impl AppView {
         // The repository there, if one is kept for this one here.
         let core = self.core.read(cx);
         let manager = core.manager.clone();
-        let git = core.pr_tools().git;
+        let tools = core.pr_tools();
         let paths = core.paths.clone();
         let asked = request.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -789,7 +787,15 @@ impl AppView {
                 .spawn(async move {
                     let start_from = match (&asked.start_from, &asked.local_repo) {
                         (Some(bookmark), Some(local)) => {
-                            Some(StartOnHost::of_bookmark(&git, local, bookmark).branch)
+                            let start = StartOnHost::of_bookmark(&tools, local, bookmark);
+                            // Not cloned only to find that out.
+                            if repo.is_none() && !start.is_on_remote {
+                                return Err(format!(
+                                        "This Mac knows of no {} on the remote to start from. Push it first (or fetch, if it is there), or make the worktree on this Mac.",
+                                        start.branch
+                                    ));
+                            }
+                            Some(start.branch)
                         }
                         _ => None,
                     };
@@ -1115,7 +1121,10 @@ impl AppView {
                             let same = |(_, ours): &&(String, String)| {
                                 RemoteId::of(ours).as_ref() == Some(&remote)
                             };
-                            Some((clone, origins.iter().find(same)?.0.clone()))
+                            let (local, ours) = origins.iter().find(same)?;
+                            // Another project may have been put there since.
+                            let now = host_worktrees::remote_of_clone(&runner, &clone).ok()??;
+                            host_worktrees::same_remote(ours, &now).then(|| (clone, local.clone()))
                         })
                         .collect();
                     (listed, found, origins, to_link)
@@ -2500,7 +2509,12 @@ mod tests {
             git(&scratch.repo, &["update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"]);
         }
         let bare = scratch.repo.parent().unwrap().join("remote.git");
-        git(&bare, &["branch", "theirs", "main"]);
+        // A commit of its own, on the remote alone.
+        let other = scratch.repo.parent().unwrap().join("other");
+        git(&bare, &["worktree", "add", "-q", "-b", "theirs", other.to_str().unwrap(), "main"]);
+        std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
+        git(&other, &["add", "theirs.txt"]);
+        git(&other, &["-c", "user.name=t", "-c", "user.email=t@e.test", "commit", "-qm", "theirs"]);
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         assert_eq!(repo.vcs_type, VcsType::Jj);
         let place = new_worktree_place(&view, &repo, cx);
@@ -2511,15 +2525,33 @@ mod tests {
             let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog else {
                 panic!("the New Worktree dialog is open");
             };
-            branch.clone().update(cx, |input, cx| input.set_value("theirs@origin", window, cx));
+            branch.clone().update(cx, |input, cx| input.set_value("mine", window, cx));
         });
-        eventually(cx, "the bookmarks are listed", |cx| {
+        // Refused before the repository is cloned there for nothing.
+        cx.simulate_input("far");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "one that was not pushed is refused", |cx| {
             view.read_with(cx, |app, _| {
-                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
-                    if branches.iter().any(|option| option.name == "theirs@origin"))
+                app.dialog.as_ref().and_then(|state| state.error.as_ref()).is_some_and(|error| {
+                    error.to_string().contains("knows of no mine on the remote")
+                })
             })
         });
-        cx.simulate_input("far");
+        assert!(!std::path::Path::new(&home).join("tempest/repos").exists());
+
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            branch.clone().update(cx, |input, cx| input.set_value("theirs", window, cx));
+        });
+        // The list has it as `theirs@origin`: the name alone is it too.
+        view.update(cx, |app, _| {
+            if let Some(DialogState { dialog: Dialog::New { branches, .. }, .. }) = &mut app.dialog
+            {
+                branches.clear();
+            }
+        });
         cx.simulate_keystrokes("enter");
         let folder = format!("{home}/tempest/worktrees/repos-app/far");
         let path = format!("ssh://box{folder}");
@@ -2533,6 +2565,7 @@ mod tests {
         });
         let there = std::path::Path::new(&folder);
         assert!(there.join(".git").is_file() && !there.join(".jj").exists());
+        assert!(there.join("theirs.txt").exists(), "it starts from theirs");
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
             let clone = core.host_folders.repos_linked_to(&repo.path).next().expect("its clone");
@@ -2543,6 +2576,31 @@ mod tests {
             assert_eq!(app.worktree_vcs(&path, cx), VcsType::Git);
             assert_eq!(app.worktree_vcs(&repo.path, cx), VcsType::Jj);
         });
+
+        // One that is of another project by now is not linked, whatever is on
+        // record of it.
+        let clone =
+            view.read_with(cx, |app, cx| app.core.read(cx).host_folders.repos[0].path.clone());
+        let clone = std::path::PathBuf::from(clone);
+        let ours = std::process::Command::new("git")
+            .args(["config", "remote.origin.url"])
+            .current_dir(&clone)
+            .output()
+            .unwrap();
+        let ours = String::from_utf8(ours.stdout).unwrap().trim().to_owned();
+        git(&clone, &["remote", "set-url", "origin", "git@example.test:team/other.git"]);
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host_folders.repos[0].local_repo = None);
+            app.sync_host_repos("box", true, window, cx);
+        });
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).host_folders.repos_linked_to(&repo.path).count(), 0);
+        });
+        git(&clone, &["remote", "set-url", "origin", &ours]);
 
         // A clone kept without a link, as from before, is linked by its remote.
         view.update_in(cx, |app, window, cx| {

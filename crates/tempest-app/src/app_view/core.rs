@@ -3392,13 +3392,14 @@ impl AppCore {
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
                 let paths = refresh_paths.clone();
-                let (changes, infos, on_record, issue_links, pr_checkouts) = cx
+                let (changes, repos, infos, on_record, issue_links, pr_checkouts) = cx
                     .background_executor()
                     .spawn(async move {
                         trace.measure_sync("sidebar.refresh", None, || {
-                            let (changes, targets) = {
+                            let (changes, repos, targets) = {
                                 let mut manager = manager.lock();
-                                (manager.check_for_worktree_changes(), manager.sidebar_targets())
+                                let changes = manager.check_for_worktree_changes();
+                                (changes, manager.repos(), manager.sidebar_targets())
                             };
                             let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
                                 .into_iter()
@@ -3425,7 +3426,7 @@ impl AppCore {
                                 tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
                             let pr_checkouts =
                                 tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
-                            (changes, infos, on_record, issue_links, pr_checkouts)
+                            (changes, repos, infos, on_record, issue_links, pr_checkouts)
                         })
                     })
                     .await;
@@ -3433,6 +3434,7 @@ impl AppCore {
                     if !changes.is_empty() || this.windows.iter().any(|w| w.fan_out_view_open) {
                         this.reload_fan_out_runs(cx);
                     }
+                    this.apply_colocated(&repos);
                     this.apply_worktree_changes(changes, cx);
                     this.apply_sidebar_infos(scan_gen, infos);
                     // Runs end and survivors appear without the app's doing.
@@ -3761,23 +3763,37 @@ impl AppCore {
         self.save_scrollback(cx);
     }
 
+    /// Take over which repositories have a `.git` beside `.jj` now, from the
+    /// manager's list. The rest of what is here stays: it can have changed since.
+    fn apply_colocated(&mut self, now: &[SourceRepo]) {
+        for repo in &mut self.repos {
+            if let Some(found) = now.iter().find(|found| found.id == repo.id) {
+                repo.is_colocated = found.is_colocated;
+            }
+        }
+    }
+
     pub(super) fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
         let Some(manager) = self.manager.clone() else {
             return;
         };
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
-            let (changes, issue_links, pr_checkouts) = cx
+            let (changes, repos, issue_links, pr_checkouts) = cx
                 .background_executor()
                 .spawn(async move {
-                    let changes = manager.lock().check_for_worktree_changes();
+                    let (changes, repos) = {
+                        let mut manager = manager.lock();
+                        (manager.check_for_worktree_changes(), manager.repos())
+                    };
                     let links = tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
                     let pr_checkouts =
                         tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
-                    (changes, links, pr_checkouts)
+                    (changes, repos, links, pr_checkouts)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.apply_colocated(&repos);
                 let mut changed = !changes.is_empty();
                 let had_changes = changed;
                 let mut added_worktree = false;

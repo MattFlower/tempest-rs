@@ -2062,7 +2062,7 @@ impl AppCore {
                         title_line(&rec.issue_title),
                         outcome.repo_name
                     ));
-                    notices.extend(rec.warning);
+                    notices.extend(rec.warning.as_deref().map(title_line));
                 }
                 for item in outcome.picked {
                     let label = item.detail.label();
@@ -3222,7 +3222,7 @@ mod tests {
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
                             comments: 0,
                             images_of: None,
-                            images_warning: Some("An image is missing".into()),
+                            images_warning: Some("An image\nis missing".into()),
                             host_remote: None,
                             unstarted: None,
                         },

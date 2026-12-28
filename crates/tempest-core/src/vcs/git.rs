@@ -850,21 +850,22 @@ impl VcsProvider for GitProvider {
 
     fn list_worktrees(&self, _worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
         let list = ["worktree", "list", "--porcelain", "-z"];
-        let (code, stdout, stderr) = self.run_raw(&list, &self.repo_path)?;
-        match code {
-            0 => Ok(parse_worktree_list(&String::from_utf8_lossy(&stdout), '\0')),
-            // An option it does not know: a Git before 2.36 has no `-z`, and a
-            // path with a line break in it is then not told from other lines.
-            129 => {
-                let out = self.run(&list[..3], &self.repo_path)?;
-                Ok(parse_worktree_list(&out, '\n'))
-            }
-            _ => Err(VcsError::new(format!(
-                "git {} failed (exit {code}): {}",
-                list.join(" "),
-                stderr.trim()
-            ))),
+        let (mut asked, mut end) = (&list[..], b'\0');
+        let (mut code, mut stdout, mut stderr) = self.run_raw(asked, &self.repo_path)?;
+        // An option it does not know: a Git before 2.36 has no `-z`, and a
+        // path with a line break in it is then not told from other lines.
+        if code == 129 {
+            (asked, end) = (&list[..3], b'\n');
+            (code, stdout, stderr) = self.run_raw(asked, &self.repo_path)?;
         }
+        if code != 0 {
+            return Err(VcsError::new(format!(
+                "git {} failed (exit {code}): {}",
+                asked.join(" "),
+                stderr.trim()
+            )));
+        }
+        Ok(parse_worktree_list(&stdout, end))
     }
 
     fn is_worktree_at(&self, path: &Path) -> bool {
@@ -1145,24 +1146,24 @@ fn latest_dirty_mtime_ms(worktree_path: &Path, raw: &[u8]) -> Option<i64> {
 /// Parse `git worktree list --porcelain`, whose lines end in `end`. The first
 /// block is the main worktree, named "default". The rest are named after their
 /// directory, so worktree names do not depend on branch names.
-fn parse_worktree_list(output: &str, end: char) -> Vec<WorktreeEntry> {
-    output
-        .split(&format!("{end}{end}"))
-        .filter(|block| !block.trim().is_empty())
+fn parse_worktree_list(output: &[u8], end: u8) -> Vec<WorktreeEntry> {
+    let lines: Vec<&[u8]> = output.split(|&byte| byte == end).collect();
+    lines
+        .split(|line| line.is_empty())
+        .filter(|block| !block.is_empty())
         .enumerate()
         .filter_map(|(index, block)| {
-            let path = block.split(end).find_map(|line| line.strip_prefix("worktree "));
-            let path = path.unwrap_or("");
-            if index == 0 {
-                return Some(WorktreeEntry {
-                    name: "default".to_owned(),
-                    path: PathBuf::from(path),
-                });
-            }
-            (!path.is_empty()).then(|| WorktreeEntry {
-                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-                path: PathBuf::from(path),
-            })
+            let path = block.iter().find_map(|line| line.strip_prefix(b"worktree "));
+            let path = path.unwrap_or_default();
+            let name = if index == 0 {
+                "default".to_owned()
+            } else if path.is_empty() {
+                return None;
+            } else {
+                let folder = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+                String::from_utf8_lossy(folder).into_owned()
+            };
+            Some(WorktreeEntry { name, path: rel_path_from_bytes(path) })
         })
         .collect()
 }
@@ -1175,8 +1176,9 @@ mod tests {
     #[test]
     fn parses_the_worktree_list() {
         let output = "worktree /code/app\nHEAD abc\nbranch refs/heads/main\n\nworktree /ws/code-app/feature-x\nHEAD def\nbranch refs/heads/some/other-branch\n\nworktree /ws/code-app/detached\nHEAD 123\ndetached\n\n";
-        for end in ['\n', '\0'] {
-            let entries = parse_worktree_list(&output.replace('\n', &end.to_string()), end);
+        for end in *b"\n\0" {
+            let output = output.replace('\n', &char::from(end).to_string());
+            let entries = parse_worktree_list(output.as_bytes(), end);
             let summary: Vec<(&str, &str)> =
                 entries.iter().map(|e| (e.name.as_str(), e.path.to_str().unwrap())).collect();
             assert_eq!(
@@ -1187,7 +1189,20 @@ mod tests {
                     ("detached", "/ws/code-app/detached")
                 ]
             );
-            assert!(parse_worktree_list("", end).is_empty());
+            assert!(parse_worktree_list(b"", end).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_worktrees_path_is_kept_byte_for_byte() {
+        for end in *b"\n\0" {
+            let mut output =
+                b"worktree /app\n\nworktree /w/wt-\xff\n\nworktree /w/wt-\xef\xbf\xbd\n\n".to_vec();
+            output.iter_mut().filter(|byte| **byte == b'\n').for_each(|byte| *byte = end);
+            let entries = parse_worktree_list(&output, end);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[1].path, rel_path_from_bytes(b"/w/wt-\xff"));
+            assert_eq!(entries[2].path, Path::new("/w/wt-\u{fffd}"));
         }
     }
 

@@ -969,15 +969,17 @@ impl WorktreeManager {
         Ok(entries
             .into_iter()
             .filter(|entry| entry.path.exists())
-            .map(|entry| {
-                let path = entry.path.to_string_lossy().into_owned();
-                Worktree {
+            .filter_map(|entry| {
+                // One whose path is not valid UTF-8 is left out: a path is
+                // kept as text here, which could be another worktree's.
+                let path = entry.path.to_str()?.to_owned();
+                Some(Worktree {
                     id: stable_id(&path),
                     name: entry.name,
                     title: titles.remove(&path).map(|title| title.title),
                     path,
                     repo_path: repo.path.clone(),
-                }
+                })
             })
             .collect())
     }
@@ -988,7 +990,8 @@ impl WorktreeManager {
 
     /// All worktree paths associated with `repo_id`, including cached entries
     /// and any worktrees still registered in VCS metadata whose directories are
-    /// currently offline or missing on disk.
+    /// currently offline or missing on disk. Those whose path is not valid
+    /// UTF-8 are left out, as they are from [`Self::worktrees`].
     pub fn all_repo_worktree_paths(&self, repo_id: &str) -> Vec<String> {
         let Some(entry) = self.entry(repo_id) else {
             return Vec::new();
@@ -1000,9 +1003,9 @@ impl WorktreeManager {
         let root = self.worktree_root(&entry.repo.path);
         if let Ok(vcs_paths) = entry.provider.all_worktree_paths(&root) {
             for path in vcs_paths {
-                let path = path.to_string_lossy().into_owned();
-                if !paths.contains(&path) {
-                    paths.push(path);
+                let Some(path) = path.to_str() else { continue };
+                if !paths.iter().any(|known| known == path) {
+                    paths.push(path.to_owned());
                 }
             }
         }
@@ -3853,6 +3856,40 @@ mod tests {
             all_paths.contains(&offline_path),
             "all_repo_worktree_paths should still include offline linked worktree: {all_paths:?}"
         );
+    }
+
+    #[test]
+    fn a_worktree_whose_path_is_not_utf8_does_not_pass_for_another() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        // A Mac's disk takes no such name, so a stand-in for git lists them:
+        // byte FF, then the character that is put in place of such a byte, and
+        // the same for two whose folders are missing.
+        let real = fixture.root.join("wt-\u{fffd}");
+        std::fs::create_dir(&real).unwrap();
+        let git = fixture.root.join("listing-git");
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' worktree list '*) ;; *) exec git \"$@\" ;; esac\n\
+             printf 'worktree %s\\0\\0' '{app}'\n\
+             printf 'worktree {root}/wt-\\377\\0\\0worktree {root}/wt-\\357\\277\\275\\0\\0'\n\
+             printf 'worktree {root}/off-\\377\\0\\0worktree {root}/off\\0\\0'\n",
+            app = repo_path.display(),
+            root = fixture.root.display(),
+        );
+        std::fs::write(&git, script).unwrap();
+        std::fs::set_permissions(&git, PermissionsExt::from_mode(0o755)).unwrap();
+        let config = json!({ "worktreeRoot": fixture.root.join("worktrees"), "gitPath": git });
+        std::fs::write(fixture.paths.config_file(), config.to_string()).unwrap();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let listed: Vec<String> =
+            manager.worktrees(&repo.id).into_iter().map(|worktree| worktree.path).collect();
+        let [app, real, off] = [repo_path, real, fixture.root.join("off")]
+            .map(|path| path.to_str().unwrap().to_owned());
+        assert_eq!(listed, [app.clone(), real.clone()]);
+        assert_eq!(manager.all_repo_worktree_paths(&repo.id), [app, real, off]);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use tempest_core::archive_request::ArchiveReport;
 use tempest_core::attention::Attention;
 use tempest_core::commands::KeybindingOverrides;
 use tempest_core::config::{
-    AppConfig, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
+    AppConfig, AutomaticHosts, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
 };
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
@@ -475,8 +475,8 @@ pub(crate) struct AppCore {
     pub(super) titles_read: HashMap<String, String>,
     /// The last request to archive its worktree seen from each terminal.
     pub(super) archives_asked: HashMap<String, u64>,
-    /// What each of those terminals was last told is in the way of that,
-    /// which is all that its next request can confirm.
+    /// What each of those terminals has been told is in the way of that, as of
+    /// its last answer. If that was read, its next request can confirm this.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
     /// Worktrees being archived, and what each gets back if it is kept.
     pub(super) set_aside: HashMap<String, SetAside>,
@@ -820,12 +820,20 @@ impl AppCore {
             paths: self.paths.clone(),
             config: self.config.placement.clone().unwrap_or_default(),
             folders: self.host_folders.clone(),
+            allowed: self.automatic_hosts(&repo.path),
             repo: repo.clone(),
             agent,
             systems: systems.collect(),
             own: self.worktrees_on_hosts(&repo.path),
             made_clones: self.made_clones.clone(),
         })
+    }
+
+    /// The SSH hosts Tempest may choose by itself for the repository at
+    /// `repo_path`.
+    pub(super) fn automatic_hosts(&self, repo_path: &str) -> AutomaticHosts {
+        let settings = self.repo_settings.get(repo_path);
+        settings.and_then(|settings| settings.automatic_hosts.clone()).unwrap_or_default()
     }
 
     /// The worktrees on hosts of the repository at `repo_path` here.
@@ -865,6 +873,33 @@ impl AppCore {
         cx.notify();
     }
 
+    /// Choose the path that each worktree in a host's listing is kept by, when a
+    /// folder in the sidebar leads to it through a link: git's when anything goes
+    /// by that already, or it is that of `made`, which an agent is started in.
+    /// Before the listing is used. Returns whether anything changed.
+    pub(super) fn settle_linked_worktrees(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        listed: &tempest_core::hosts::HostListing,
+        made: Option<&str>,
+    ) -> bool {
+        let Self {
+            host_folders, trees, hosted, issue_links, windows, fan_out_runs, session, ..
+        } = self;
+        host_folders.settle_linked(machine, repo, listed, |path| {
+            made == Some(path)
+                || trees.contains_key(path)
+                || issue_links.contains_key(path)
+                || hosted.values().any(|hosted| hosted.worktree == path)
+                || windows.iter().any(|window| window.worktree.as_deref() == Some(path))
+                || session.as_ref().is_some_and(|session| session.pane_state(path).is_some())
+                || fan_out_runs
+                    .iter()
+                    .any(|run| run.contestants.iter().any(|one| one.worktree_path == path))
+        })
+    }
+
     /// List the worktree at `path`, made on a host, in the sidebar. The record
     /// of its launch goes once that is saved, so that quitting before then
     /// does not lose it, and stays if it is not among those listed. Working copies the host no longer has are left to
@@ -873,6 +908,7 @@ impl AppCore {
         let KeptOnHost { repo, clone_remote, listed, .. } = kept;
         self.host_folders.saw_remote(&repo.machine, &repo.path, clone_remote.as_ref());
         self.host_folders.add_repo(repo.clone());
+        self.settle_linked_worktrees(&repo.machine, &repo.path, listed, Some(path));
         self.host_folders.add_listed(&repo.machine, &repo.path, listed);
         // The same path can still be listed as another repository's.
         let found = self.host_folders.find(path);

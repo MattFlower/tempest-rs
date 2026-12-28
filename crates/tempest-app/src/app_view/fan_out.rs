@@ -12,10 +12,10 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_control::placement::{ContestantPlacer, ContestantWorktree};
-use tempest_control::service::{Caller, Control, busy_doing};
+use tempest_control::service::{Caller, Control, busy_doing, cut_short_message};
 use tempest_control::types::LaunchAgentParams;
 use tempest_core::archive_request::{
-    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, BusyTab, from_label, to_label,
+    ArchiveAnswer, ArchiveReport, ArchiveRequest, ArchiveVerdict, BusyTab, from_label, to_label,
 };
 use tempest_core::attention::Activity;
 use tempest_core::fan_out::{
@@ -495,7 +495,12 @@ impl AppCore {
                     Err(reason) => return refused(reason),
                 };
                 let busy = this.busy_tabs(&worktree.path, &terminal_id, &terminals, cx);
-                let told = this.archives_told.get(&terminal_id).cloned().unwrap_or_default();
+                // The tool takes an answer off the terminal once it has read
+                // it. While one is there, nobody was told what it says.
+                let told = match asking(labels::ARCHIVE_ANSWER) {
+                    None => this.archives_told.get(&terminal_id).cloned().unwrap_or_default(),
+                    Some(_) => ArchiveReport::default(),
+                };
                 let changes = changes.map_err(|error| error.0);
                 let now = now_ms();
                 let (verdict, report) = ArchiveVerdict::on(&request, &told, busy, changes, now);
@@ -537,15 +542,17 @@ impl AppCore {
                     answered && !request.has_lapsed(now_ms())
                 })
                 .await;
-            // Only what the agent got to read can be confirmed. One that has
-            // ended asks nothing more.
-            if let Some(report) = report.filter(|_| answered) {
-                let _ = this.update(cx, |this, _| {
-                    if this.archives_asked.contains_key(&terminal_id) {
-                        this.archives_told.insert(terminal_id, report);
-                    }
-                });
-            }
+            // Only the report of the last answer counts. This answer took the
+            // place of the one before, read or not, and a refusal has no
+            // report. An agent that has ended asks nothing more.
+            let _ = this.update(cx, |this, _| match report.filter(|_| answered) {
+                Some(report) if this.archives_asked.contains_key(&terminal_id) => {
+                    this.archives_told.insert(terminal_id, report);
+                }
+                _ => {
+                    this.archives_told.remove(&terminal_id);
+                }
+            });
         })
         .detach();
     }
@@ -1022,6 +1029,9 @@ impl AppView {
                     let mut created_tabs: Vec<(String, PaneTab, Option<AgentLaunchOverride>)> =
                         Vec::new();
                     let mut latest_runs: Option<Vec<FanOutRun>> = None;
+                    // What was said of each contestant that may be running
+                    // although its launch failed.
+                    let mut unsure: Vec<String> = Vec::new();
 
                     let mcp_binary = hook_binary
                         .as_deref()
@@ -1029,21 +1039,25 @@ impl AppView {
                         .filter(|p| p.is_file());
 
                     // Each contestant goes where there is room: this Mac
-                    // until it is busy, then a host with the base commit.
-                    let (placement_config, origin, prepare_script) = {
+                    // until it is busy, then a host with the base commit that
+                    // the repository's settings allow.
+                    let (placement_config, origin, settings) = {
                         let mgr = manager.lock();
                         (
                             mgr.config().placement.clone().unwrap_or_default(),
                             mgr.origin_url(&repo.path),
-                            mgr.repo_settings(&repo.path).prepare_script,
+                            mgr.repo_settings(&repo.path),
                         )
                     };
+                    let prepare_script = settings.prepare_script;
+                    let allowed_hosts = settings.automatic_hosts.unwrap_or_default();
                     let placed_by = host.as_ref().filter(|_| repo.can_have_host_worktrees());
                     let placer = placed_by.map(|session_host| {
                         ContestantPlacer::new(
                             session_host.client(),
                             &paths,
                             placement_config,
+                            allowed_hosts,
                             &repo.path,
                             origin,
                             &resolved_base.commit,
@@ -1082,7 +1096,7 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
-                                    result: Err(err),
+                                    result: Err(cut_short_message(err, &unsure)),
                                 };
                             }
                         };
@@ -1126,7 +1140,13 @@ impl AppView {
                                         reservation.consume_one();
                                         (Some(launched.id), None, true, None)
                                     }
-                                    Err(err) => (None, Some(err.message), false, None),
+                                    Err(err) => {
+                                        if err.agent_may_be_running {
+                                            let name = &created.worktree_name;
+                                            unsure.push(format!("{name}: {}", err.message));
+                                        }
+                                        (None, Some(err.message), false, None)
+                                    }
                                 }
                             } else {
                                 // Harness tests (`live_mode = false`): allocate the tab's
@@ -1184,7 +1204,10 @@ impl AppView {
                                     worktrees,
                                     all_runs: latest_runs,
                                     created_tabs,
-                                    result: Err(format!("Could not save run record: {err}")),
+                                    result: Err(cut_short_message(
+                                        format!("Could not save run record: {err}"),
+                                        &unsure,
+                                    )),
                                 };
                             }
                         }
@@ -1786,9 +1809,8 @@ impl AppView {
                         };
                         tempest_core::host_worktrees::list_worktrees(&runner, repo).is_ok_and(
                             |listed| {
-                                listed.worktrees.iter().any(|wt| {
-                                    wt.path == there && wt.branch.as_deref() == Some(branch)
-                                })
+                                tempest_core::host_worktrees::listed_at(&runner, &listed, there)
+                                    .is_some_and(|wt| wt.branch.as_deref() == Some(branch))
                             },
                         )
                     };
@@ -2527,6 +2549,79 @@ mod tests {
         // Persisted on disk in fan-out-runs.json.
         let reloaded = FanOutStore::load(&tempest_core::config::Paths::new(&scratch.config));
         assert_eq!(reloaded.runs.len(), 1);
+    }
+
+    /// herdr-core starts the first contestant's agent, but its answer makes no
+    /// sense, and the second worktree cannot be made. The dialog tells of both.
+    #[gpui_kit::test]
+    fn a_fan_out_that_ends_early_tells_of_an_agent_that_may_be_running(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc, labels};
+        use tempest_term::hosted::SessionHost;
+
+        let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let state = tempfile::Builder::new().prefix("fo").tempdir_in("/tmp").unwrap();
+        let session = format!("fan-out-unsure-{}", std::process::id());
+        let hosted = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        let spoiling = hosted.spoiling_launch_answers(Spoilt::Unreadable);
+        let client = HcClient::connect_socket(&spoiling).unwrap();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let agent = scratch.config.join("stand-in-agent");
+        std::fs::write(&agent, "#!/bin/sh\nsleep 600\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = agent.to_string_lossy().into_owned();
+        let worktrees_root = scratch.config.join("wt-root");
+        let slug = tempest_core::worktree::repo_slug(&scratch.worktree);
+        std::fs::create_dir_all(worktrees_root.join(slug).join("cut-codex/taken")).unwrap();
+        let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            cfg.claude_path = Some(agent.clone());
+            cfg.codex_path = Some(agent);
+            mgr.save_config(cfg).unwrap();
+        }
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host = Some(SessionHost::from_client(client)));
+            app.run_command("fan-out.start", window, cx);
+            let Some(DialogState {
+                dialog: Dialog::FanOut { prompt, name, contestants, .. }, ..
+            }) = &app.dialog
+            else {
+                panic!("expected Dialog::FanOut");
+            };
+            assert_eq!(contestants[0].agent, AgentKind::Claude);
+            assert_eq!(contestants[1].agent, AgentKind::Codex);
+            prompt.update(cx, |p, cx| p.set_value("go", window, cx));
+            name.update(cx, |n, cx| n.set_value("cut", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        let mut error = String::new();
+        eventually(cx, "the dialog says why the run ended", |cx| {
+            error = view.read_with(cx, |app, _| {
+                app.dialog.as_ref().and_then(|state| state.error.clone()).unwrap_or_default()
+            });
+            !error.is_empty()
+        });
+
+        let told = error.split_once("\ncut-claude: ");
+        let (why, unsure) = told.unwrap_or_else(|| panic!("no word of the first: {error}"));
+        assert!(why.contains("cut-codex"), "{error}");
+        let running = hosted.connect().unwrap().list(&Default::default()).unwrap();
+        assert_eq!(running.len(), 1);
+        let id = &running[0].labels[labels::TERMINAL];
+        assert!(unsure.contains(&format!("look for {id} ")), "{error}");
+        // The run has it too.
+        view.read_with(cx, |app, cx| {
+            let run = &app.core.read(cx).fan_out_runs[0];
+            assert_eq!(run.contestants.len(), 1);
+            assert_eq!(run.contestants[0].launch_error.as_deref(), Some(unsure));
+        });
     }
 
     #[gpui_kit::test]
@@ -5210,7 +5305,25 @@ mod archive_tests {
         });
     }
 
+    /// Read the answer as `archive_worktree` does, which takes it off then.
     fn answer(
+        host: &ScratchHost,
+        address: &str,
+        request: ArchiveRequest,
+        cx: &mut VisualTestContext,
+    ) -> ArchiveVerdict {
+        let verdict = unread_answer(host, address, request, cx);
+        take_off_answer(host, address);
+        verdict
+    }
+
+    fn take_off_answer(host: &ScratchHost, address: &str) {
+        let none = BTreeMap::from([(labels::ARCHIVE_ANSWER.to_owned(), String::new())]);
+        host.client.label(address, &none).unwrap();
+    }
+
+    /// The answer, left on the terminal: whoever asked never got to read it.
+    fn unread_answer(
         host: &ScratchHost,
         address: &str,
         request: ArchiveRequest,
@@ -5386,6 +5499,62 @@ mod archive_tests {
         eventually(cx, "the worktree is archived", |cx| {
             !Path::new(&agreed).exists() && !listed(&view, &agreed, cx)
         });
+    }
+
+    #[gpui_kit::test]
+    fn what_an_answer_nobody_read_says_cannot_be_confirmed(cx: &mut TestAppContext) {
+        let Some(host) = ScratchHost::start("archive-unread") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = add_second_worktree(&scratch, "unread", &view, cx);
+        connect(&host, &view, cx);
+        let asking =
+            terminal(&host.client, "asking", "claude", &worktree, agent_that_is("working"));
+        list(&host, &view, cx);
+        std::fs::write(Path::new(&worktree).join("notes.txt"), "not committed\n").unwrap();
+        let changes = ArchiveVerdict::Unconfirmed {
+            busy_tabs: Vec::new(),
+            more_busy_tabs: 0,
+            uncommitted_changes: true,
+            changes_unknown: None,
+        };
+        let ask = |sure, cx: &mut VisualTestContext| {
+            let request = ArchiveRequest::new(sure, sure, now_ms());
+            ask(&host, &asking, request, &view, cx);
+            request
+        };
+        let relist = |inner: &str, there, cx: &mut VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.refresh_worktrees(cx)));
+            eventually(cx, "the worktrees are listed again", |cx| {
+                listed(&view, inner, cx) == there
+            });
+        };
+
+        // The one that asked lost herdr-core before it had the answer.
+        let lost = ask(false, cx);
+        assert_eq!(unread_answer(&host, &asking, lost, cx), changes);
+        let again = ask(true, cx);
+        assert_eq!(unread_answer(&host, &asking, again, cx), changes);
+
+        // A refusal takes the place of that one, and is read. It says nothing
+        // of the changes.
+        let inner = Path::new(&worktree).join("inner").to_string_lossy().into_owned();
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "inner", &inner]);
+        relist(&inner, true, cx);
+        let refused = ask(true, cx);
+        let verdict = answer(&host, &asking, refused, cx);
+        assert!(matches!(verdict, ArchiveVerdict::Refused { .. }), "{verdict:?}");
+        git(&scratch.repo, &["worktree", "remove", &inner]);
+        relist(&inner, false, cx);
+        let told = ask(true, cx);
+        assert_eq!(answer(&host, &asking, told, cx), changes);
+        assert!(Path::new(&worktree).join("notes.txt").exists() && live(&host, &asking));
+
+        // That one was read.
+        ask(true, cx);
+        eventually(cx, "the worktree is archived", |_| !Path::new(&worktree).exists());
     }
 
     #[gpui_kit::test]
@@ -5614,6 +5783,7 @@ mod archive_tests {
         std::thread::sleep(Duration::from_millis(300));
         cx.run_until_parked();
         assert!(Path::new(&worktree).exists() && live(&host, &asking));
+        take_off_answer(&host, &asking);
 
         let request = ArchiveRequest::new(true, false, now_ms());
         ask(&host, &asking, request, &view, cx);

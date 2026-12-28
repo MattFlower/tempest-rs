@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use crate::types::AgentKind;
-use tempest_core::config::Paths;
+use tempest_core::config::{AutomaticHosts, Paths};
 use tempest_core::host_worktrees::{HostRunner, QUICK, RunOutput};
 use tempest_core::hosts::HostFolders;
 use tempest_core::placement::{
@@ -92,11 +92,13 @@ pub fn host_load(client: &HcClient, machine: &str) -> Option<MachineLoad> {
     placement::parse_load(&out.text())
 }
 
-/// The hosts that could take a new worktree: connected, and set to take
-/// work, and accepted by `eligible`.
+/// The hosts that could take a new worktree: connected, set to take work,
+/// allowed for the repository, and accepted by `eligible`, which is asked last
+/// (it may have to ask the host).
 pub fn candidate_hosts(
     client: &HcClient,
     host_folders: &HostFolders,
+    allowed: &AutomaticHosts,
     eligible: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
     client
@@ -105,7 +107,8 @@ pub fn candidate_hosts(
         .into_iter()
         .filter(|machine| machine.is_connected())
         .map(|machine| machine.name)
-        .filter(|machine| host_folders.takes_work(machine) && eligible(machine))
+        .filter(|machine| host_folders.takes_work(machine) && allowed.allows(machine))
+        .filter(|machine| eligible(machine))
         .collect()
 }
 
@@ -152,14 +155,17 @@ pub fn snapshot(
 }
 
 /// Decide where a new worktree goes and reserve its room, measuring the
-/// hosts only when this Mac turns out to be busy. `eligible` says which
-/// hosts could make this worktree at all (they keep a clone of its
-/// repository). Blocks: keep it off the main thread.
+/// hosts only when this Mac turns out to be busy. `allowed` is what the
+/// repository's settings say of the hosts, which a host asked for by name
+/// does not go by; `eligible` says which hosts could make this worktree at
+/// all (they keep a clone of its repository). Blocks: keep it off the main
+/// thread.
 pub fn place_new_worktree(
     client: &HcClient,
     paths: &Paths,
     config: &PlacementConfig,
     host_folders: &HostFolders,
+    allowed: &AutomaticHosts,
     want: &Want,
     eligible: &dyn Fn(&str) -> bool,
 ) -> Placed {
@@ -169,7 +175,7 @@ pub fn place_new_worktree(
     let here = snapshot(client, config, host_folders, &[]);
     let busy = matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) });
     let measured = if busy {
-        let hosts = candidate_hosts(client, host_folders, eligible);
+        let hosts = candidate_hosts(client, host_folders, allowed, eligible);
         snapshot(client, config, host_folders, &hosts)
     } else {
         here
@@ -228,9 +234,9 @@ pub struct PlaceRefusal {
 
 /// Places the contestants of one fan-out run one by one, each counting
 /// the ones before it: on this Mac until it is busy, then on the host
-/// with the most room that keeps a clone of the repository and has the
-/// run's base commit (fetched once per host if need be). Asked for this
-/// Mac or a named host instead ([`ContestantPlacer::wanting`]), every
+/// with the most room that the repository's settings allow, keeps a clone of
+/// it and has the run's base commit (fetched once per host if need be). Asked
+/// for this Mac or a named host instead ([`ContestantPlacer::wanting`]), every
 /// contestant goes there.
 pub struct ContestantPlacer<'a> {
     client: &'a HcClient,
@@ -238,6 +244,7 @@ pub struct ContestantPlacer<'a> {
     config: PlacementConfig,
     want: Want,
     host_folders: HostFolders,
+    allowed: AutomaticHosts,
     repo_path: String,
     origin: Option<String>,
     base_commit: String,
@@ -250,6 +257,7 @@ impl<'a> ContestantPlacer<'a> {
         client: &'a HcClient,
         paths: &'a Paths,
         config: PlacementConfig,
+        allowed: AutomaticHosts,
         repo_path: &str,
         origin: Option<String>,
         base_commit: &str,
@@ -259,6 +267,7 @@ impl<'a> ContestantPlacer<'a> {
             paths,
             config,
             host_folders: HostFolders::load(paths),
+            allowed,
             repo_path: repo_path.to_owned(),
             origin,
             base_commit: base_commit.to_owned(),
@@ -365,6 +374,7 @@ impl<'a> ContestantPlacer<'a> {
             self.paths,
             &self.config,
             &self.host_folders,
+            &self.allowed,
             &self.want,
             &|machine| self.clone_on(machine).is_some(),
         );

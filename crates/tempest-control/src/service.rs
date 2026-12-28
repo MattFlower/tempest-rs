@@ -24,12 +24,15 @@ use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
 };
 use tempest_core::companion::store::base64_encode;
-use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
+use tempest_core::config::{
+    AppConfig, AutomaticHosts, AutomaticHostsMode, McpToolConfig, PathResolver, Paths,
+};
 use tempest_core::fan_out::{
     FanOutContestant, FanOutError, FanOutRun, FanOutStore, plan_run, reserve_agent_slots,
 };
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
+use tempest_core::issue::one_line;
 use tempest_core::placement::{Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::VcsType;
@@ -817,12 +820,16 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
     ControlError { agent_may_be_running: true, ..failed(message) }
 }
 
-/// Why a fan-out run ended early. Whoever asked gets no run to look in, so this
-/// has to say of which contestants `unsure` told that they may be running.
+/// Why a fan-out run ended early (`message`), and of which contestants `unsure`
+/// told that they may be running: whoever asked is not shown the run.
+pub fn cut_short_message(message: String, unsure: &[String]) -> String {
+    std::iter::once(&message).chain(unsure).map(String::as_str).collect::<Vec<_>>().join("\n")
+}
+
+/// [`cut_short_message`] as an error.
 fn cut_short(status: u16, code: &str, message: String, unsure: &[String]) -> ControlError {
-    let message = std::iter::once(&message).chain(unsure).map(String::as_str);
-    let message = message.collect::<Vec<_>>().join("\n");
     let agent_may_be_running = !unsure.is_empty();
+    let message = cut_short_message(message, unsure);
     ControlError { agent_may_be_running, ..ControlError::new(status, code, message) }
 }
 
@@ -1662,7 +1669,8 @@ impl Control {
             }
             start_from = Some(start.branch);
         }
-        let (placed, host_repo) = self.place_worktree(&repo, &want)?;
+        let allowed = self.manager().repo_settings(&repo.path).automatic_hosts.unwrap_or_default();
+        let (placed, host_repo) = self.place_worktree(&repo, &want, &allowed)?;
         let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
         if let Placement::Host { machine, because } = placed.placement {
             let host_repo = host_repo.ok_or_else(|| {
@@ -1677,6 +1685,7 @@ impl Control {
                 &machine,
                 &host_repo,
                 because,
+                &allowed,
                 &name,
                 start_from,
                 params,
@@ -1684,10 +1693,20 @@ impl Control {
             );
         }
         let busy_note = match placed.placement {
-            Placement::Here { busy: Some(because) } => Some(format!(
-                "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
-                repo.name
-            )),
+            Placement::Here { busy: Some(because) } => Some(match allowed.mode {
+                AutomaticHostsMode::Any => format!(
+                    "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
+                    one_line(&repo.name)
+                ),
+                AutomaticHostsMode::Selected => format!(
+                    "This Mac is busy ({because}), but no SSH host that the settings of {} allow, that takes new worktrees and that keeps a clone of it has room, so it was made here.",
+                    one_line(&repo.name)
+                ),
+                AutomaticHostsMode::ThisMac => format!(
+                    "This Mac is busy ({because}), but the settings of {} keep its work on this Mac, so it was made here.",
+                    one_line(&repo.name)
+                ),
+            }),
             _ => None,
         };
 
@@ -1873,11 +1892,13 @@ impl Control {
 
     /// Decide which machine a new worktree of `repo` is made on, and
     /// reserve its room there. With a host, also the clone kept there that
-    /// it is to be a worktree of.
+    /// it is to be a worktree of. Only the hosts `allowed` are chosen; one
+    /// asked for by name need not be.
     fn place_worktree(
         &mut self,
         repo: &SourceRepo,
         want: &Want,
+        allowed: &AutomaticHosts,
     ) -> Result<(Placed, Option<hosts::HostRepo>), ControlError> {
         let host_folders = hosts::HostFolders::load(&self.paths);
         let config = self.manager().config().placement.clone().unwrap_or_default();
@@ -1904,6 +1925,7 @@ impl Control {
             &self.paths,
             &config,
             &host_folders,
+            allowed,
             want,
             &|machine| kept(machine).is_some(),
         );
@@ -1933,6 +1955,8 @@ impl Control {
 
     /// Make a new worktree in the clone of `repo` kept on `machine`, run
     /// the prepare script there, and start the agent asked for in it.
+    /// `because` is why this Mac was too busy for it, or `None` if the host was
+    /// asked for by name, which need not be one of those `allowed`.
     #[allow(clippy::too_many_arguments)]
     fn create_host_worktree(
         &mut self,
@@ -1940,6 +1964,7 @@ impl Control {
         machine: &str,
         host_repo: &hosts::HostRepo,
         because: Option<String>,
+        allowed: &AutomaticHosts,
         name: &str,
         start_from: Option<String>,
         params: CreateWorktreeParams,
@@ -2014,7 +2039,11 @@ impl Control {
         });
         let placement = Some(match &because {
             Some(because) => format!("This Mac is busy ({because}), so it was made on {machine}."),
-            None => format!("It was made on {machine}, as asked."),
+            None if allowed.allows(machine) => format!("It was made on {machine}, as asked."),
+            None => format!(
+                "It was made on {machine}, as asked, though the settings of {} keep automatic placement from using that host.",
+                one_line(&repo.name)
+            ),
         });
         let prompt = params
             .prompt
@@ -2206,14 +2235,16 @@ impl Control {
             std::thread::sleep(self.poll.min(Duration::from_millis(100)));
         };
         // Taken back, unless another call has asked since: that one is still
-        // waiting for its own.
+        // waiting for its own. An answer that came too late to be read stays,
+        // which tells the app that nobody was told what it says.
         if let Ok(now) = self.hc.get(&terminal.address) {
             let of = |name| now.labels.get(name).map(String::as_str).unwrap_or_default();
             if from_label::<ArchiveRequest>(of(labels::ARCHIVE)) == Some(request) {
                 let _ = label(labels::ARCHIVE, String::new());
             }
-            if from_label::<ArchiveAnswer>(of(labels::ARCHIVE_ANSWER))
-                .is_some_and(|answer| answer.id == request.id)
+            if verdict.is_some()
+                && from_label::<ArchiveAnswer>(of(labels::ARCHIVE_ANSWER))
+                    .is_some_and(|answer| answer.id == request.id)
             {
                 let _ = label(labels::ARCHIVE_ANSWER, String::new());
             }
@@ -2244,7 +2275,7 @@ impl Control {
                     needed.push(format!("Other tabs in this worktree are busy{more}."));
                     if confirm_busy {
                         needed.push(format!(
-                            "confirm_busy did not count for them: Tempest had not listed them for you in the last {minutes} minutes, or was started again since."
+                            "confirm_busy did not count for them: it counts only for tabs Tempest has listed for you and not found idle since, until {minutes} minutes after its last answer or until it is started again."
                         ));
                     }
                 }
@@ -2257,7 +2288,7 @@ impl Control {
                     });
                     if discard_changes {
                         needed.push(format!(
-                            "discard_changes did not count: Tempest had not told you so in the last {minutes} minutes, or was started again since."
+                            "discard_changes did not count: it counts only once Tempest has told you so and not found otherwise since, until {minutes} minutes after its last answer or until it is started again."
                         ));
                     }
                 }
@@ -2384,18 +2415,21 @@ impl Control {
             .map_err(|error| ControlError::new(400, "invalid_base", error.0))?;
 
         // Each contestant goes where there is room: this Mac until it is
-        // busy, then a host that has the base commit; or all of them where
-        // the caller asked. A host asked for is checked, and the names
-        // taken there avoided, before any agent's slot is held.
+        // busy, then a host that the repository's settings allow and that has
+        // the base commit; or all of them where the caller asked. A host asked
+        // for is checked, and the names taken there avoided, before any
+        // agent's slot is held.
         let hc = self.hc.clone();
         let paths = self.paths.clone();
         let placement_config = self.manager().config().placement.clone().unwrap_or_default();
         let origin = self.manager().origin_url(&repo.path);
-        let prepare_script = self.manager().repo_settings(&repo.path).prepare_script;
+        let settings = self.manager().repo_settings(&repo.path);
+        let prepare_script = settings.prepare_script;
         let placer = crate::placement::ContestantPlacer::new(
             &hc,
             &paths,
             placement_config,
+            settings.automatic_hosts.unwrap_or_default(),
             &repo.path,
             origin,
             &resolved_base.commit,

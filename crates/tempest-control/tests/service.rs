@@ -3,11 +3,9 @@
 //! Skipped when `hc` is not installed.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tempest_control::service::{Caller, Control};
@@ -19,7 +17,7 @@ use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
 };
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, ScratchCore, find_hc};
+use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc};
 
 /// Reads lines as prompts. Each is a short turn; one containing "ask"
 /// stops at a permission prompt until it is answered.
@@ -107,6 +105,10 @@ impl Scratch {
     /// A caller: an agent tab when `agent_id` is given, else a plain shell
     /// in the repository.
     fn control(&self, agent_id: Option<&str>) -> Control {
+        self.control_through(&self.socket, agent_id)
+    }
+
+    fn control_through(&self, socket: &Path, agent_id: Option<&str>) -> Control {
         let caller = Caller {
             agent_id: agent_id.map(str::to_owned),
             worktree_path: None,
@@ -114,7 +116,7 @@ impl Scratch {
             hc_terminal: None,
             host: None,
         };
-        let client = HcClient::connect_socket(&self.socket).unwrap();
+        let client = HcClient::connect_socket(socket).unwrap();
         let mut control = Control::new(client, Paths::new(self.dir.path().join("data")), caller);
         control.wait_slice = Duration::from_secs(2);
         control.poll = Duration::from_millis(15);
@@ -4134,78 +4136,6 @@ fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
     assert_eq!((exit, err.as_str()), (0, ""));
 }
 
-/// What becomes of herdr-core's answer to a launch on its way to who asked.
-#[derive(Clone, Copy)]
-enum Spoilt {
-    Lost,
-    Unreadable,
-}
-
-/// A socket that passes on all that is said to and by the scratch core, but for
-/// its answers to launches.
-fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
-    /// One frame: its header and what it carries.
-    fn frame(from: &mut impl Read) -> Option<([u8; 9], Vec<u8>)> {
-        let mut header = [0; 9];
-        from.read_exact(&mut header).ok()?;
-        let mut payload = vec![0; u32::from_le_bytes(header[5..].try_into().unwrap()) as usize];
-        from.read_exact(&mut payload).ok()?;
-        Some((header, payload))
-    }
-    let socket = scratch.dir.path().join(format!("spoilt-{}.sock", uuid::Uuid::new_v4()));
-    let listener = UnixListener::bind(&socket).unwrap();
-    let core = scratch.socket.clone();
-    std::thread::spawn(move || {
-        while let Ok((mut caller, _)) = listener.accept() {
-            let mut core = UnixStream::connect(&core).unwrap();
-            let mut from_caller = BufReader::new(caller.try_clone().unwrap());
-            let mut from_core = BufReader::new(core.try_clone().unwrap());
-            // One line each way, and frames from then on.
-            let mut hello = String::new();
-            from_caller.read_line(&mut hello).unwrap();
-            core.write_all(hello.as_bytes()).unwrap();
-            hello.clear();
-            from_core.read_line(&mut hello).unwrap();
-            caller.write_all(hello.as_bytes()).unwrap();
-
-            let launches = Arc::new(Mutex::new(Vec::new()));
-            let asked = launches.clone();
-            std::thread::spawn(move || {
-                while let Some((header, payload)) = frame(&mut from_caller) {
-                    if let Ok(call) = serde_json::from_slice::<serde_json::Value>(&payload)
-                        && call["method"] == "terminal.run"
-                    {
-                        asked.lock().unwrap().push(call["id"].clone());
-                    }
-                    if core.write_all(&[&header[..], &payload].concat()).is_err() {
-                        break;
-                    }
-                }
-                let _ = core.shutdown(std::net::Shutdown::Both);
-            });
-            std::thread::spawn(move || {
-                while let Some((mut header, mut payload)) = frame(&mut from_core) {
-                    if let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&payload)
-                        && launches.lock().unwrap().contains(&answer["id"])
-                    {
-                        if matches!(how, Spoilt::Lost) {
-                            break;
-                        }
-                        let answer = serde_json::json!({ "id": answer["id"], "result": {} });
-                        payload = answer.to_string().into_bytes();
-                        header[5..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-                    }
-                    if caller.write_all(&[&header[..], &payload].concat()).is_err() {
-                        break;
-                    }
-                }
-                let _ = caller.shutdown(std::net::Shutdown::Both);
-            });
-        }
-    });
-    socket
-}
-
 /// herdr-core starts the agent, but its answer is lost or makes no sense:
 /// whoever asked is told that it may be running, and as which agent.
 #[test]
@@ -4225,7 +4155,7 @@ fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
     };
 
     // A fan-out run keeps it with the contestant.
-    let mut control = through(&spoiling_launch_answers(&scratch, Spoilt::Unreadable));
+    let mut control = through(&scratch._core.spoiling_launch_answers(Spoilt::Unreadable));
     let spec = |agent| tempest_core::fan_out::ContestantSpec::new(agent, None, None);
     let run = control
         .fan_out(FanOutParams {
@@ -4259,7 +4189,7 @@ fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
     assert!(error.message.contains(&format!("look for {} ", started[0])), "{error}");
 
     for how in [Spoilt::Lost, Spoilt::Unreadable] {
-        let socket = spoiling_launch_answers(&scratch, how);
+        let socket = scratch._core.spoiling_launch_answers(how);
         let run = |line: &str| {
             let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             let (mut out, mut err, mut stdin) = (Vec::new(), Vec::new(), &b""[..]);
@@ -4330,6 +4260,72 @@ fn stand_in_app(
         }
         seen
     })
+}
+
+/// An answer still on the terminal tells the app that nobody read it, so it
+/// counts nothing in it as told.
+#[test]
+fn an_answer_to_an_archive_request_stays_until_it_is_read() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut shell = scratch.control(None);
+    let agent = launch(&mut shell, AgentKind::Claude, None);
+    let address = shell.sessions().unwrap()[0].address.clone();
+    let verdict = ArchiveVerdict::Unconfirmed {
+        busy_tabs: Vec::new(),
+        more_busy_tabs: 0,
+        uncommitted_changes: true,
+        changes_unknown: None,
+    };
+    let answered = || {
+        let labels = scratch.client.get(&address).unwrap().labels;
+        labels.contains_key(tempest_hc::labels::ARCHIVE_ANSWER)
+    };
+
+    // herdr-core is lost while waiting for the app.
+    let losing =
+        scratch._core.spoiling_answers(|method| (method == "terminal.get").then_some(Spoilt::Lost));
+    let app = stand_in_app(&scratch, &address, vec![verdict.clone(), verdict.clone()]);
+    let lost =
+        scratch.control_through(&losing, Some(&agent)).archive_worktree(false, false).unwrap_err();
+    assert_ne!(lost.code, "app_not_answering");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !answered() {
+        assert!(Instant::now() < deadline, "nobody read it, so it is there to stay");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The next one is read, and taken off.
+    assert!(!scratch.control(Some(&agent)).archive_worktree(false, false).unwrap().archiving);
+    app.join().unwrap();
+    assert!(!answered());
+
+    // The app answers after the last look for it: just before the look that
+    // finds what to take back.
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let (looks, there) = (Mutex::new(0), address.clone());
+    let late = scratch._core.spoiling_answers(move |method| {
+        if method == "terminal.get" {
+            let mut looks = looks.lock().unwrap();
+            *looks += 1;
+            if *looks == 2 {
+                let request = client.get(&there).unwrap().labels;
+                let request = from_label::<ArchiveRequest>(&request[tempest_hc::labels::ARCHIVE]);
+                let answer = ArchiveAnswer { id: request.unwrap().id, verdict: verdict.clone() };
+                let name = tempest_hc::labels::ARCHIVE_ANSWER.to_owned();
+                client.label(&there, &BTreeMap::from([(name, to_label(&answer))])).unwrap();
+            }
+        }
+        None
+    });
+    let mut inside = scratch.control_through(&late, Some(&agent));
+    inside.app_wait = Duration::ZERO;
+    assert_eq!(code(inside.archive_worktree(false, false).unwrap_err()), "app_not_answering");
+    assert!(answered(), "nobody read it");
+    let labels = scratch.client.get(&address).unwrap().labels;
+    assert!(!labels.contains_key(tempest_hc::labels::ARCHIVE), "the request is taken back");
 }
 
 #[test]

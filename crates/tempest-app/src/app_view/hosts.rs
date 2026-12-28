@@ -46,7 +46,7 @@ use super::agents;
 use super::chrome::tab_icon;
 use super::core::AppCore;
 use super::dialogs::Dialog;
-use super::host_repos::HcRunner;
+use super::host_repos::{BoundHcRunner, HcRunner};
 use super::{AppView, TerminalView, TerminalViewEvent};
 use crate::{host_fs, theme};
 
@@ -2461,6 +2461,11 @@ impl AppView {
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);
         };
+        // The other paths kept there are for the machine they are on alone.
+        let bound = BoundHcRunner::new(
+            HcRunner { host: host.clone(), machine: machine.clone() },
+            &self.core.read(cx).machines,
+        );
         let folders = &self.core.read(cx).host_folders;
         let alike = folders.alike(&machine, &path);
         let kept: HashSet<String> = folders.of(&machine).map(|f| f.path.clone()).collect();
@@ -2494,18 +2499,24 @@ impl AppView {
                         return Err(format!("{asked} has no folder {looked}"));
                     }
                     let found = hosts::found_folder(&looked, &ran.text());
-                    if kept.contains(&found) {
-                        return Ok(found);
+                    if kept.contains(&found) || mains.is_empty() {
+                        return Ok((found.clone(), found));
                     }
                     // A main checkout that is there by the path of a link to it.
-                    let runner = HcRunner { host, machine: asked };
-                    host_worktrees::kept_main(&runner, &mains, &found)
+                    let main = host_worktrees::kept_main(&bound?, &mains, &found)?;
+                    Ok((found, main))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
-                Ok(path) => {
+                Ok((found, main)) => {
                     let added = this.core.update(cx, |core, cx| {
-                        let worktree = core.host_folders.add(&machine, &path)?;
+                        // Another window can have taken it out meanwhile.
+                        let is_kept = |folder: &HostFolder| folder.path == main;
+                        let path = match core.host_folders.of(&machine).any(is_kept) {
+                            true => &main,
+                            false => &found,
+                        };
+                        let worktree = core.host_folders.add(&machine, path)?;
                         core.save_host_folders(cx);
                         cx.notify();
                         Some(worktree)

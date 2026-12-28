@@ -814,14 +814,13 @@ impl LinearClient {
     /// such as the identifier of an issue a worktree was linked to then.
     /// Also where it was put in small letters, as the workspace of an address
     /// is. Reads the sign-in as kept, never refreshing it. When it cannot be
-    /// read, nothing of `text` is left but an identifier alone (`TEM-9`), as
-    /// the key could be in anything else.
+    /// read, or there is none any more, nothing of `text` is left but an
+    /// identifier alone (`TEM-9`), as the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
-        let Ok(kept) = self.auth.kept() else {
+        let Ok(Some(kept)) = self.auth.kept() else {
             return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
         };
-        let authorization = kept.map(|credentials| credentials.authorization());
-        match authorization.as_deref().and_then(secret_of) {
+        match secret_of(&kept.authorization()) {
             Some(secret) => redact(text, [secret, &secret.to_lowercase()]),
             None => text.to_owned(),
         }
@@ -830,15 +829,15 @@ impl LinearClient {
     /// Whether a worktree's name has the key kept for this tracker in it, or a
     /// piece of it: a name can be made from an issue's identifier and title
     /// ([`IssueDetail::worktree_name`]), in small letters and cut off. Also when
-    /// the sign-in cannot be read.
+    /// the sign-in cannot be read, or there is none any more.
     pub(crate) fn is_secret_in_name(&self, name: &str) -> bool {
         /// How much of the key gives it away. Its start is the same for all.
         const PIECE: usize = 12;
-        let Ok(kept) = self.auth.kept() else {
+        let Ok(Some(kept)) = self.auth.kept() else {
             return true;
         };
-        let authorization = kept.map(|credentials| credentials.authorization());
-        let secret = authorization.as_deref().and_then(secret_of).unwrap_or_default();
+        let authorization = kept.authorization();
+        let secret = secret_of(&authorization).unwrap_or_default();
         let (name, secret) = (issue_slug(name, usize::MAX), issue_slug(secret, usize::MAX));
         // Both are ASCII alone.
         let mut pieces = secret.as_bytes().windows(PIECE.min(secret.len()).max(1));
@@ -1628,11 +1627,12 @@ impl LinearClient {
                     IssueTracker::Linear => "Linear workspace",
                     IssueTracker::Ptrack => "ptrack server",
                 };
-                // From the address in the same link.
+                // From the address in the same link, and from the tracker's
+                // answer, which was cleaned of the key as it is written alone.
                 let expected = client.without_secret(expected);
+                let actual = client.without_secret(&actual.unwrap_or_default());
                 return Err(client.api_error(format!(
-                    "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {shown} is a different issue.",
-                    actual.unwrap_or_default()
+                    "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{actual}\", where {shown} is a different issue."
                 )));
             }
         }

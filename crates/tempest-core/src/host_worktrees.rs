@@ -66,11 +66,20 @@ impl RunOutput {
     /// ([`without_secrets`]). Nothing is repeated of what was cut off, as half an address
     /// does not show where its sign-in is.
     pub fn reason(&self) -> String {
+        self.reason_without(str::to_owned)
+    }
+
+    /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
+    /// the text with the spaces around it: they can be a part of a secret.
+    fn reason_without(&self, hide: impl FnOnce(&str) -> String) -> String {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
         let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
-        without_secrets(said.trim())
+        if said.trim().is_empty() {
+            return String::new();
+        }
+        hide(&without_secrets(said.trim_matches(['\n', '\r']))).trim().to_owned()
     }
 }
 
@@ -282,15 +291,26 @@ fn looks_like_token(part: &str) -> bool {
     part.len() >= 16 && mixed_runs(&percent_decode(part)).next().is_some()
 }
 
-/// The address git on the machine goes to for `remote`, a remote's name or an
-/// address, after its own settings (`url.*.insteadOf`) have had their say:
-/// what it may name when that fails. Git contacts nothing to tell it. None
-/// when it cannot.
-pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) -> Option<String> {
-    if remote.starts_with('-') {
-        return None;
-    }
-    let out = runner.run(&["git", "ls-remote", "--get-url", remote], Some(cwd), QUICK).ok()?;
+/// What git on a machine was told to talk to. Git takes either in the same
+/// place, and a remote it does not know for an address.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// A remote of the repository, by its name.
+    Remote(&'a str),
+    Address(&'a str),
+}
+
+/// The address git on the machine goes to for `source`, after its own settings
+/// (`url.*.insteadOf`) have had their say: what it may name when that fails.
+/// Git contacts nothing to tell it. None when it cannot, or has no remote of
+/// that name (any more).
+fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<String> {
+    let ask = match source {
+        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => return None,
+        Source::Remote(name) => ["git", "remote", "get-url", name],
+        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
+    };
+    let out = runner.run(&ask, Some(cwd), QUICK).ok()?;
     if !out.succeeded() || !out.is_complete_utf8() {
         return None;
     }
@@ -298,26 +318,28 @@ pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) ->
     (!url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
 }
 
-/// What git said when talking to `remote` failed, to be shown: without what
-/// may be secret in the address it went to, however git or the server wrote it.
-/// [`RunOutput::reason`] hides that only where it finds an address. When the
+/// What git said when talking to `source` failed, to be shown: without what
+/// may be secret in the address it went to, and in one that is given, however
+/// git or the server wrote it. [`RunOutput::reason`] hides that only where it finds an address. When the
 /// address cannot be had, without every word that looks like a token.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
-    remote: &str,
+    source: Source,
     out: &RunOutput,
 ) -> String {
-    let reason = out.reason();
-    if reason.is_empty() {
-        return reason;
-    }
-    // One that was stopped is not asked about: the machine may be gone.
-    match out.code.and_then(|_| address_there(runner, cwd, remote)) {
-        // Its last part too: the repository's name is not told from a token.
-        Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), &reason),
-        None => without_token_like_words(&reason),
-    }
+    out.reason_without(|said| {
+        // One that was stopped is not asked about: the machine may be gone.
+        let said = match out.code.and_then(|_| address_there(runner, cwd, source)) {
+            // Its last part too: the repository's name is not told from a token.
+            Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), said),
+            None => without_token_like_words(said),
+        };
+        match source {
+            Source::Remote(_) => said,
+            Source::Address(url) => without_tokens_of(url, &said),
+        }
+    })
 }
 
 /// `said` with `…` for each word that looks like a token. A commit's name and
@@ -338,25 +360,40 @@ fn without_token_like_words(said: &str) -> String {
 
 /// What may be secret in an address besides its path: the password, the user
 /// name if it is not a plain word (a token can stand in its place), and what is
-/// given in the query and the fragment.
-fn secret_values(url: &str) -> Vec<&str> {
+/// given in the query and the fragment. That also with a space for each `+`,
+/// which is how a server reads one there.
+fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return Vec::new();
     };
-    // A password can have a `?` in it, and a query an `@`: both are guesses.
-    let authority = rest.split('/').next().unwrap_or_default();
+    // A password can have a `?` in it, and a query an `@`: where the query
+    // starts is a guess, so what each of them would give is looked for.
+    let to_path = rest.split('/').next().unwrap_or_default();
+    let queries = to_path.match_indices(['?', '#']).map(|(at, _)| at);
+    let sign_ins: BTreeSet<&str> = queries
+        .chain([to_path.len()])
+        .filter_map(|end| Some(to_path[..end].rsplit_once('@')?.0))
+        .collect();
     let mut values = Vec::new();
-    if let Some((sign_in, _)) = authority.rsplit_once('@') {
+    for sign_in in sign_ins {
         let (user, password) = sign_in.split_once(':').unwrap_or((sign_in, ""));
         let is_word = user.len() < 16 && user.chars().all(|c| c.is_ascii_alphabetic());
         if !is_word && !is_over_ssh(scheme) {
-            values.push(user);
+            values.push(Cow::Borrowed(user));
         }
-        values.push(password);
+        values.push(Cow::Borrowed(password));
     }
     if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme)) {
         let given = rest[at..].split(['?', '#', '&', ';']);
-        values.extend(given.map(|given| given.split_once('=').map_or(given, |(_, value)| value)));
+        for given in given {
+            let value = given.split_once('=').map_or(given, |(_, value)| value);
+            values.push(Cow::Borrowed(value));
+            let read = value.replace('+', " ");
+            // Nothing but spaces would be found in any message.
+            if read != value && !percent_decode(&read).trim().is_empty() {
+                values.push(Cow::Owned(read));
+            }
+        }
     }
     values.retain(|value| !value.is_empty());
     values
@@ -378,7 +415,7 @@ fn without_tokens_of(url: &str, said: &str) -> String {
 }
 
 /// [`without_tokens_of`] for these parts of an address's path, and these values.
-fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
+fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
     if parts.is_empty() && values.is_empty() {
         return said.to_owned();
     }
@@ -388,10 +425,8 @@ fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
         format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
-    let read = |texts: &[&str]| -> BTreeSet<String> {
-        texts.iter().map(|text| percent_decode(text)).collect()
-    };
-    let (read_parts, read_values) = (read(parts), read(values));
+    let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
+    let read_values: BTreeSet<String> = values.iter().map(|value| percent_decode(value)).collect();
     // A short value can be in a word that has nothing to do with it.
     let alone = |value: &str, pattern: String| {
         let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
@@ -1013,7 +1048,7 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
                 Ok(Cloned::New)
             } else {
                 // The machine's own settings can have sent git elsewhere.
-                let reason = without_tokens_of(url, &failed_with(runner, parent, url, &out));
+                let reason = failed_with(runner, parent, Source::Address(url), &out);
                 let own_access = if url == given {
                     ""
                 } else {
@@ -1146,7 +1181,7 @@ pub fn create_worktree(
         if !fetched.succeeded() {
             warnings.push(format!(
                 "The remote could not be fetched there, so the worktree starts from what that machine already had:\n{}",
-                failed_with(runner, new.repo, "origin", &fetched)
+                failed_with(runner, new.repo, Source::Remote("origin"), &fetched)
             ));
         }
     }
@@ -2317,6 +2352,12 @@ mod tests {
             ("token=s3cret", "no s3crets here", "no s3crets here"),
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
+            ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
+            ("token=+abcdefg", "no  abcdefgXYZ", "…"),
+            ("token=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("token=+", "no token here", "no token here"),
+            ("token=%20+", "no-token", "no-token"),
+            ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
             ("token=", "no token", "no token"),
         ] {
             let url = format!("https://forge.test/app.git?{asks}");
@@ -2560,16 +2601,27 @@ mod tests {
         }
         let shown = |went: Option<&'static str>, code: Option<i32>, said: &str| {
             let out = RunOutput { code, stderr: said.to_owned(), ..Default::default() };
-            failed_with(&Went(went), "/r", "origin", &out)
+            failed_with(&Went(went), "/r", Source::Remote("origin"), &out)
         };
         for (url, said, expected) in [
             // The password, however short or common, and what may be one.
             ("https://me:pw@forge.test/app.git", "remote: pw is wrong\n403", "…\n403"),
             ("https://me:p%40w@forge.test/app.git", "remote: 'p@w' is wrong\n403", "…\n403"),
             ("https://me:p?w@forge.test/app.git", "remote: p?w is wrong\n403", "…\n403"),
+            ("https://me:pw@forge.test?to=me@b.test", "remote: pw is wrong\n403", "…\n403"),
+            ("https://me:p?w@forge.test?to=a@b.test", "remote: p?w is wrong\n403", "…\n403"),
+            ("https://me:p#w@forge.test?to=a@b.test#c", "remote: p#w is wrong\n403", "…\n403"),
             ("https://s3cret:x@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("https://s3cret@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("ssh://git:pw@forge.test/app.git", "git: pw is wrong", "…"),
+            // One with a space at its end, where the message has its own.
+            ("https://a.test/x?t=private+", "fatal: 403\nno private \n", "fatal: 403\n…"),
+            ("https://a.test/x?t=+private", "\n private expired\n403\n", "…\n403"),
+            ("https://a.test/x?t=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
+            // A `+` is one in a password.
+            ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),
+            ("https://me:not+found@forge.test/app", "remote: no not+found", "…"),
             // A name is shown, and so is what only has the password in a word.
             (
                 "https://git:pw@forge.test/app.git",
@@ -2589,6 +2641,31 @@ mod tests {
                         fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
         assert_eq!(shown(None, Some(128), said), expected);
         assert_eq!(shown(Some("https://forge.test/app.git"), None, said), expected);
+        // Nor is it when the remote was removed since: git can then take its
+        // name for an address, and settings can have another for that.
+        let (_dir, runner, _) = fixture();
+        let out = RunOutput { code: Some(128), stderr: said.to_owned(), ..Default::default() };
+        let seed = format!("{}/seed", runner.home);
+        let origin = Source::Remote("origin");
+        assert_eq!(failed_with(&runner, &seed, origin, &out), expected);
+        sh(&runner, &seed, "git config url.https://other.test/.insteadOf origin");
+        assert_eq!(failed_with(&runner, &seed, origin, &out), expected);
+        sh(&runner, &seed, "git remote add origin https://forge.test/app.git");
+        sh(&runner, &seed, "git config url.https://went.test/.insteadOf https://forge.test/");
+        let went = address_there(&runner, &seed, origin);
+        assert_eq!(went.as_deref(), Some("https://went.test/app.git"));
+        let went = address_there(&runner, &seed, Source::Address("https://forge.test/app.git"));
+        assert_eq!(went.as_deref(), Some("https://went.test/app.git"));
+        // An address can look like a name.
+        for address in ["git@forge.test:app.git", "/srv/app.git", "../mirror.git", "mirror"] {
+            let went = address_there(&runner, &seed, Source::Address(address));
+            assert_eq!(went.as_deref(), Some(address));
+        }
+        // An address that was given is known, if not where that led.
+        let given = Source::Address("https://forge.test/app.git?t=private+");
+        let out = RunOutput { code: Some(1), stderr: "no private \n".into(), ..Default::default() };
+        assert_eq!(failed_with(&Went(None), "/r", given, &out), "…");
+        assert_eq!(failed_with(&Went(None), "/r", origin, &out), "no private");
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";

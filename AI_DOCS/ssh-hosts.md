@@ -141,7 +141,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   paths. Going from a path git gave to a folder in the sidebar, use
   `HostFolders::kept_path_of`. Add a Folder by git's path goes to
   the main checkout that is there: it asks the host with `kept_main`, as the
-  link can lead elsewhere since the last listing. An agent moved into such a checkout still starts
+  link can lead elsewhere since the last listing. It asks through
+  `BoundHcRunner`, as the paths it sends are for that machine alone, and adds
+  the folder itself if the main checkout was taken out of the sidebar
+  meanwhile. An agent moved into such a checkout still starts
   by git's path (its tab's `shell_cwd`): its transcript was copied for that
   path, and that is the checkout that was checked.
 - **Linking to a repository here.** A host repository whose remote is a
@@ -213,12 +216,16 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   - A server can name a token in other ways, such as `token 'a1b2…' was
     revoked`. Where the address is known, `without_tokens_of` hides those lines
     as well, and those with its password, a value from its query, or its user
-    name unless that is a plain word such as `git` (`secret_values`). One of
+    name unless that is a plain word such as `git` (`secret_values`, which
+    looks for the sign-in before the path and before each `?` and `#` there,
+    as a password can have one and a query an `@`). A `+` in the query counts as a space too, so look for them before the text is
+    trimmed (`failed_with` does). One of
     under 8 characters counts only where it stands alone. After a failed fetch
     or clone, `failed_with` asks the host's Git
-    for the address it went to (`git ls-remote --get-url`, which contacts
-    nothing and applies `insteadOf`), and its last part counts too. If it cannot
-    say, or the command was stopped, every word that looks like a token is
+    for the address it went to (`git remote get-url` for a remote's name,
+    `git ls-remote --get-url` for an address: both contact nothing and apply
+    `insteadOf`, but the second takes the name of a remote that was removed since
+    for an address), and its last part counts too. If it cannot say, or the command was stopped, every word that looks like a token is
     hidden, a commit's name too; a password that does not look like one is then
     still shown. It is used for
     `create_worktree`'s fetch warning, the

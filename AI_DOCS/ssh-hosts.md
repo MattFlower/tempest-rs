@@ -382,7 +382,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   since the measurement is as old as the dialog, set to take work, and
   allowed) and stores the result
   in `PlaceState::decided`, then submits again; `host_worktree_request`
-  follows `decided`. A failed creation lets the reservation go
+  follows `decided`. If Automatic may no longer choose the host it chose by the
+  time `place` answers (`AppView::still_stands`: it disconnected meanwhile),
+  nothing is stored: `decide_place_without` lets that reservation go and
+  decides again without the host, which is not chosen again for that submission
+  even if it is back (hosts that come and go could otherwise keep it from ever
+  being decided). A host chosen by name is not replaced, and
+  `start_host_worktree` says it is out of reach. A failed creation lets the reservation go
   (`fail_dialog` → `forget_dialog_placement`), so submitting again decides
   afresh.
 - **Tickets.** Automatic pickup makes worktrees on hosts too

@@ -258,6 +258,12 @@ impl DraftManager {
         }
     }
 
+    /// Have `drafts` be the drafts of `worktree_path`.
+    fn restore(&mut self, worktree_path: &str, drafts: Vec<PrDraft>) {
+        self.clear(worktree_path);
+        self.drafts.extend(drafts);
+    }
+
     pub fn clear(&mut self, worktree_path: &str) -> bool {
         let before = self.drafts.len();
         self.drafts.retain(|d| d.worktree_path != worktree_path);
@@ -519,6 +525,19 @@ struct MonitorState {
     last_poll: Option<String>,
 }
 
+/// A monitor of a worktree that was stopped and may be wanted again.
+#[derive(Clone, Debug)]
+pub struct PausedMonitor {
+    state: MonitorState,
+    drafts: Vec<PrDraft>,
+}
+
+impl PausedMonitor {
+    pub fn config(&self) -> &PrMonitorConfig {
+        &self.state.config
+    }
+}
+
 /// Pure in-memory orchestrator for all active PR monitors and their drafts.
 #[derive(Clone, Debug, Default)]
 pub struct PrMonitorStore {
@@ -554,6 +573,21 @@ impl PrMonitorStore {
         let removed = self.monitors.remove(worktree_path).is_some();
         self.drafts.clear(worktree_path);
         removed
+    }
+
+    /// What [`Self::resume_monitor`] needs to go on with the monitor of
+    /// `worktree_path` after it was stopped: what it has seen, and its drafts.
+    pub fn paused_monitor(&self, worktree_path: &str) -> Option<PausedMonitor> {
+        let state = self.monitors.get(worktree_path)?.clone();
+        Some(PausedMonitor { state, drafts: self.drafts.get_drafts(worktree_path) })
+    }
+
+    /// Go on with a monitor where it was, in place of the one that
+    /// [`Self::start_monitor`] has just started.
+    pub fn resume_monitor(&mut self, paused: PausedMonitor) {
+        let path = paused.state.config.worktree_path.clone();
+        self.drafts.restore(&path, paused.drafts);
+        self.monitors.insert(path, paused.state);
     }
 
     pub fn is_empty(&self) -> bool {

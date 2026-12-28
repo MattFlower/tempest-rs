@@ -146,6 +146,15 @@ pub enum VcsType {
     Jj,
 }
 
+/// Asks Git for everything in a worktree that is not committed, also what the
+/// user's settings leave out of `git status`: untracked files, and changes in
+/// submodules.
+pub(crate) const UNCOMMITTED_STATUS: [&str; 4] =
+    ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
+
+/// Why a worktree with changes that are not committed is not archived.
+pub const UNCOMMITTED_CHANGES: &str = "it has uncommitted changes";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ScriptRunMode {

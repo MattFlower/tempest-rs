@@ -1788,3 +1788,47 @@ fn a_secret_claude_prints_broken_up_is_not_shown() {
         "bad key: [REDACTED]\r\nnot found"
     );
 }
+
+/// A connector may leave out the ID of the status an issue has, or give the
+/// one to move it to. Either way there is no earlier status to go back to, but
+/// only the first has been moved.
+#[test]
+fn a_claim_says_whether_it_moved_an_issue_it_cannot_move_back() {
+    for (state_id, is_moved) in [("", true), ("st-started", false)] {
+        let updates = Arc::new(AtomicUsize::new(0));
+        let updates_seen = updates.clone();
+        let runner = Arc::new(ScriptedClaudeRunner::new(move |inv| {
+            let prompt = &inv.stdin;
+            let mut reply = json!({ "ok": true, "error": null });
+            if prompt.contains("Read-only lookup: fetch the Linear issue") {
+                reply["found"] = json!(true);
+                reply["issue"] = wire_issue_core("TEM-43", "Task", "Todo", "unstarted");
+                reply["issue"]["summary"]["state"]["id"] = json!(state_id);
+                reply["teamStates"] = team_states_json();
+                reply["attachments"] = json!([]);
+            } else if prompt.contains("Create or replace a Linear attachment") {
+                reply["supported"] = json!(false);
+                reply["attachmentId"] = json!(null);
+            } else if prompt.contains("Update the Linear issue identified by `issueId`") {
+                updates_seen.fetch_add(1, Ordering::SeqCst);
+                reply["issue"] = wire_issue_core("TEM-43", "Task", "In Progress", "started");
+            } else if prompt.contains("Fetch the comments on the Linear issue") {
+                reply["comments"] = json!([]);
+                reply["truncated"] = json!(false);
+            } else {
+                panic!("unexpected prompt: {prompt}");
+            }
+            Ok(ScriptedClaudeRunner::structured_ok(reply))
+        }));
+        let (_auth, client) = claude_client(None, Some(matt_account()), runner);
+        let target = Some("In Progress");
+        let claimed = client
+            .claim_issue_for_worktree("TEM-43", "Todo", target, "mac", "c-1", Duration::ZERO)
+            .unwrap();
+        let ClaimOutcome::Claimed { moved, previous_state_id, .. } = claimed else {
+            panic!("expected Claimed, got {claimed:?}");
+        };
+        assert_eq!((moved, previous_state_id), (is_moved, None), "{state_id:?}");
+        assert_eq!(updates.load(Ordering::SeqCst), usize::from(is_moved), "{state_id:?}");
+    }
+}

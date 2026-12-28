@@ -229,6 +229,9 @@ pub enum ClaimOutcome {
     /// Verified available and moved (or kept if moving to In Progress is disabled).
     Claimed {
         issue: Box<Issue>,
+        /// Whether a mutation moved the issue. One that was moved without a
+        /// `previous_state_id` cannot be moved back.
+        moved: bool,
         /// The previous state ID, set when a mutation moved the issue so the
         /// caller can roll back if local worktree creation fails before making anything.
         previous_state_id: Option<String>,
@@ -1736,6 +1739,7 @@ impl LinearClient {
             issue.comments_truncated = comments_truncated;
             return Ok(ClaimOutcome::Claimed {
                 issue: Box::new(issue),
+                moved: false,
                 previous_state_id: None,
                 claim_attachment_id: None,
                 comments_warning,
@@ -1866,6 +1870,7 @@ impl LinearClient {
 
         Ok(ClaimOutcome::Claimed {
             issue: Box::new(updated),
+            moved: !in_place,
             previous_state_id,
             claim_attachment_id: attachment_id,
             comments_warning,

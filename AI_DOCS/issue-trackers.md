@@ -204,17 +204,43 @@ only: a worktree someone asks for is made where they asked.
 
 ## What went wrong in a check
 
-`RepoPickupStatus::last_errors` has the check's own error first, if it has one,
-and then one for each ticket that failed. If two things go wrong with a ticket,
-as when something is left on a host and the tracker does not take the ticket
-back, they are one error (`errors_in_giving_way`). Settings and the title bar's
-tooltip have them all, until the next check.
+A check has its own error, if something ended it (`check_error`), and one for
+each ticket that failed. If two things go wrong with a ticket, as when something
+is left on a host and the tracker does not take the ticket back, they are one
+error (`failed_in_giving_way`).
 
-The notice has the first three and names the other tickets that failed: every one
-is named, since a launch that is given up is not heard of again. It stays until
-it is dismissed or another takes its place, so it is only shown when an error is
-new or something was picked up. A launch that cannot be resumed is tried in every
-check, and would otherwise put a notice about itself alone over one that has more.
+**What is shown** is `RepoPickupStatus::error_text`: what ended the last check,
+and why each ticket in `skipped` is. A ticket that failed is skipped for
+`FAILURE_COOLDOWN`, five minutes, and its error stays for exactly as long: the
+list that says which tickets to pass over is the one that is shown. Settings and
+the title bar's tooltip have all of it, and the title bar and the sidebar are red
+while there is any (`has_errors`), so they never point to a page with no error on
+it, and a ticket that keeps failing does not have them change color every minute.
+
+A ticket is skipped no longer, and its error goes, before the time is up when
+
+- its agent runs after all, or the worktree that waited for one is gone
+  (`PollOutcome::settled`). A launch that is given up is neither: its error stays;
+- the repository has a worktree for it other than the one it failed with
+  (`is_begun_in`): someone began it by hand;
+- it was available and a later check does not find it so (`note_available`):
+  someone took or changed it in the tracker. It was if it failed before anything
+  was changed there, if it was given back and its status put back
+  (`FailedTicket::available`), or if a check found it since. Otherwise that it is
+  not available says nothing, as it may still be claimed, and that is just what
+  the error is about. A tracker that does not give the ID of a ticket's status
+  leaves nothing to put back, and that is no error in the rollback
+  (`restorable`);
+- someone chooses Check Now or changes the repository's settings.
+
+**The notice** has the first three and names the other tickets that failed: every
+one is named, since a launch that is given up is not heard of again. It stays
+until it is dismissed or another takes its place, so it is only shown when an
+error is new or something was picked up. A launch that cannot be resumed is tried
+in every check, and would otherwise put a notice about itself alone over one that
+has more. New is what the check before did not have (`last_errors`), and not what
+is not shown yet: a ticket that fails again once its five minutes are over is told
+of again, though its error can have been the same all along.
 
 ## What differs in ptrack
 

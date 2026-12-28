@@ -311,11 +311,13 @@ fn lists_teams_finds_available_tickets_and_transitions_states() {
     match claimed {
         ClaimOutcome::Claimed {
             issue,
+            moved,
             previous_state_id,
             claim_attachment_id,
             comments_warning,
         } => {
             assert_eq!(issue.summary.state.name, "In Progress");
+            assert!(moved);
             assert_eq!(previous_state_id.as_deref(), Some("state-tem-todo"));
             assert!(claim_attachment_id.is_some());
             assert!(comments_warning.is_none());
@@ -324,6 +326,17 @@ fn lists_teams_finds_available_tickets_and_transitions_states() {
     }
     assert_eq!(fake.issue_state("TEM-12").as_deref(), Some("In Progress"));
     assert_eq!(fake.attachment_claim_id("TEM-12").as_deref(), Some("claim-1"));
+
+    // One that already has the status it is to get is claimed where it is.
+    for target in [None, Some("Todo")] {
+        let kept = client
+            .claim_issue_for_worktree("TEM-13", "Todo", target, "inst-a", "c", Duration::ZERO)
+            .unwrap();
+        assert!(
+            matches!(kept, ClaimOutcome::Claimed { moved: false, previous_state_id: None, .. }),
+            "{target:?}: {kept:?}"
+        );
+    }
 
     // Claiming the same ticket again reports NoLongerAvailable.
     let second = client

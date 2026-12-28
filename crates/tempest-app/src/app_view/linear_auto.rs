@@ -694,10 +694,9 @@ impl LaunchesOnRecord {
         Self { launches: launches.collect(), as_of: Some(Instant::now()) }
     }
 
-    /// The worktrees of the repository at `repo_path` here among them.
-    pub fn worktrees_of(&self, repo_path: &str) -> Vec<String> {
-        let own = self.launches.iter().filter(|launch| launch.repo_path == repo_path);
-        own.map(|launch| launch.worktree_path.clone()).collect()
+    /// The worktrees they are for, of whichever repository.
+    pub fn worktrees(&self) -> Vec<String> {
+        self.launches.iter().map(|launch| launch.worktree_path.clone()).collect()
     }
 }
 
@@ -5948,11 +5947,31 @@ mod tests {
         assert!(error.starts_with("TEM-2: box: ") && error.contains(&kept), "{error}");
         assert!(!Path::new(&clone).exists() && is_saved(&paths, &path));
 
-        // 4. With that worktree gone too it is made again, for every ticket of
-        //    the poll, though it was kept by another name and another repository
-        //    here has a clone there with the same remote.
+        // 4. With that worktree gone too, nothing is cloned where another
+        //    repository here with the same remote had its clone.
         std::fs::remove_dir_all(folder).unwrap();
         let another = far("code/app").display().to_string();
+        let link_to = |local: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    let mut kept = core.host_folders.repo_at("box", &clone).unwrap().clone();
+                    kept.local_repo = Some(local.to_owned());
+                    let path = far("tempest/repos/older").display().to_string();
+                    let ours = Some(repo.path.clone());
+                    core.host_folders.add_repo(HostRepo { path, local_repo: ours, ..kept.clone() });
+                    core.host_folders.add_repo(kept);
+                })
+            })
+        };
+        link_to("/another", cx);
+        let (error, _) = poll_for_error(&view, &repo, 4, cx);
+        let error = error.expect("the user is told");
+        assert!(error.contains("belongs to another repository"), "{error}");
+        assert!(!Path::new(&clone).exists());
+        link_to(&repo.path, cx);
+
+        // 5. It is made again, for every ticket of the poll, though it was kept
+        //    by another name and another repository has a clone elsewhere.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 let made = core.host_folders.repo_at("box", &clone).unwrap().clone();

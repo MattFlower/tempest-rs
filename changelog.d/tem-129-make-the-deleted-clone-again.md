@@ -4,8 +4,10 @@
   again.** Automatic pickup and New Worktree could use another clone on the host
   in its place, even one that belongs to another repository in the sidebar with
   the same remote.
-- When automatic pickup makes a deleted clone again under another name, a second
-  ticket picked up at the same time goes there too. It used to fail, with a
-  message to delete the first ticket's worktree.
-- New Worktree does not make a deleted clone again while a ticket's worktree is
-  there that the sidebar does not list yet.
+- **Before it clones to an SSH host, Tempest looks at which clone each worktree
+  there belongs to.** It clones nothing where a worktree still needs the clone
+  that was there, whichever repository it is of and even if the sidebar does not
+  list it yet. It no longer tells you to delete a worktree of a clone that is
+  fine.
+- Automatic pickup no longer clones to a place on an SSH host where another
+  repository in the sidebar has its clone.

@@ -6,7 +6,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempest_hc::{AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, find_hc};
+use tempest_hc::{
+    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, find_hc, skipped_for_old_hc,
+};
 
 /// A core of its own, with its state in a scratch directory, stopped at the end.
 struct Scratch {
@@ -588,6 +590,10 @@ fn a_machine_with_a_shell_of_its_own_is_not_taken_for_a_windows_one() {
 
 #[test]
 fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
+    // Older ones also tell a subscriber of documents it did not ask for.
+    if skipped_for_old_hc([0, 1, 22]) {
+        return;
+    }
     let Some(scratch) = Scratch::start("doc-remote") else {
         return;
     };

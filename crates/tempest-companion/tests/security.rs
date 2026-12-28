@@ -802,6 +802,10 @@ async fn a_shell_takes_no_input_unless_the_mac_allows_it() {
 /// and an agent that drops to a shell is refused from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_takes_typing_but_what_became_a_shell_does_not() {
+    // With older ones, typing changes the terminal's size.
+    if tempest_hc::skipped_for_old_hc([0, 1, 21]) {
+        return;
+    }
     let Some(rig) = rig().await else { return };
     let id = rig.launch().await;
     let address = rig.scratch.address_of(&id);

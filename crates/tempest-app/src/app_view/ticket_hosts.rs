@@ -377,15 +377,19 @@ impl TicketHosts {
     /// its name leads to now.
     fn system_of(&self, client: &HcClient, name: &str) -> Option<(Identity, HostOs)> {
         let now = self.identity(client, name)?;
-        if let Some((known, os)) = self.systems.borrow().get(name)
-            && *known == now
-        {
-            return Some((now, *os));
+        if let Some(os) = self.known_system(name, &now) {
+            return Some((now, os));
         }
         let version = env!("CARGO_PKG_VERSION");
         let os = tempest_host_fs::probe_host_helpers(client, name, version).ok()?.os()?;
         self.systems.borrow_mut().insert(name.to_owned(), (now.clone(), os));
         Some((now, os))
+    }
+
+    /// What the machine that `name` leads to `now` runs, if that is known.
+    fn known_system(&self, name: &str, now: &Identity) -> Option<HostOs> {
+        let systems = self.systems.borrow();
+        systems.get(name).filter(|(known, _)| known == now).map(|(_, os)| *os)
     }
 
     /// Whether a host has the agent the tickets are given to; `Err` if it does
@@ -570,11 +574,33 @@ impl TicketHosts {
         }
         let measured = snapshot(client, &self.config, &self.folders, &machines);
         let placed = placement::place_on_host(&self.paths, &measured)
-            .ok_or_else(|| format!("{} busy, or did not answer", is_or_are(&machines)))?;
+            .ok_or_else(|| self.why_no_room(client, &machines, &asked))?;
         let reservation = ReservationGuard::new(&self.paths, placed.reservation);
         let machine = placed.placement.machine().unwrap_or_default().to_owned();
         let (identity, os) = able.remove(&machine).ok_or("no host was chosen")?;
         Ok(TicketPlace { machine, identity, os, reservation })
+    }
+
+    /// Why a ticket that `machines` would suit has to wait for them. A host
+    /// known to run one of the systems `asked` for, but that the repository's
+    /// settings leave out, is named: it may well have room. None is asked
+    /// anything for it, as the ticket may not wait for this at all
+    /// ([`Self::place_or_here`]).
+    fn why_no_room(&self, client: &HcClient, machines: &[String], asked: &[HostOs]) -> String {
+        let left_out = |machine: &str| {
+            !self.allowed.allows(machine)
+                && self
+                    .identity(client, machine)
+                    .and_then(|now| self.known_system(machine, &now))
+                    .is_some_and(|os| asked.contains(&os))
+        };
+        let others = candidate_hosts(client, &self.folders, &AutomaticHosts::default(), &left_out);
+        let mut why = format!("{} busy, or did not answer", is_or_are(machines));
+        if !others.is_empty() {
+            let others: Vec<String> = others.iter().map(|machine| one_line(machine)).collect();
+            why.push_str(&format!(", and Repository Settings leave out {}", others.join(" and ")));
+        }
+        why
     }
 
     /// Make the worktree for a ticket that asks for `systems`, on the host

@@ -340,8 +340,10 @@ fn without_token_like_words(said: &str) -> String {
 
 /// What may be secret in an address besides its path: the password, the user
 /// name if it is not a plain word (a token can stand in its place), and what is
-/// given in the query and the fragment.
-fn secret_values(url: &str) -> Vec<&str> {
+/// given in the query and the fragment. That also with a space for each `+`,
+/// which is how a server reads one there, without those it starts or ends in:
+/// [`RunOutput::reason`] trims what was said.
+fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return Vec::new();
     };
@@ -358,13 +360,21 @@ fn secret_values(url: &str) -> Vec<&str> {
         let (user, password) = sign_in.split_once(':').unwrap_or((sign_in, ""));
         let is_word = user.len() < 16 && user.chars().all(|c| c.is_ascii_alphabetic());
         if !is_word && !is_over_ssh(scheme) {
-            values.push(user);
+            values.push(Cow::Borrowed(user));
         }
-        values.push(password);
+        values.push(Cow::Borrowed(password));
     }
     if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme)) {
         let given = rest[at..].split(['?', '#', '&', ';']);
-        values.extend(given.map(|given| given.split_once('=').map_or(given, |(_, value)| value)));
+        for given in given {
+            let value = given.split_once('=').map_or(given, |(_, value)| value);
+            values.push(Cow::Borrowed(value));
+            let read = value.replace('+', " ").trim().to_owned();
+            // Nothing but spaces would be found in any message.
+            if read != value && !percent_decode(&read).trim().is_empty() {
+                values.push(Cow::Owned(read));
+            }
+        }
     }
     values.retain(|value| !value.is_empty());
     values
@@ -386,7 +396,7 @@ fn without_tokens_of(url: &str, said: &str) -> String {
 }
 
 /// [`without_tokens_of`] for these parts of an address's path, and these values.
-fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
+fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
     if parts.is_empty() && values.is_empty() {
         return said.to_owned();
     }
@@ -397,12 +407,7 @@ fn without_these(parts: &[&str], values: &[&str], said: &str) -> String {
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
     let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
-    // A server reads a `+` in a query as a space.
-    let read_values: BTreeSet<String> = values
-        .iter()
-        .flat_map(|value| [percent_decode(value), percent_decode(&value.replace('+', " "))])
-        .filter(|value| !value.trim().is_empty())
-        .collect();
+    let read_values: BTreeSet<String> = values.iter().map(|value| percent_decode(value)).collect();
     // A short value can be in a word that has nothing to do with it.
     let alone = |value: &str, pattern: String| {
         let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
@@ -2329,7 +2334,11 @@ mod tests {
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
             ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
+            ("token=private+", "fatal: 403\nremote: no private", "fatal: 403\n…"),
+            ("token=++private", "private expired\nfatal: 403", "…\nfatal: 403"),
             ("token=+", "no token here", "no token here"),
+            ("token=%20+", "no-token", "no-token"),
+            ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
             ("token=", "no token", "no token"),
         ] {
             let url = format!("https://forge.test/app.git?{asks}");
@@ -2586,6 +2595,9 @@ mod tests {
             ("https://s3cret:x@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("https://s3cret@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("ssh://git:pw@forge.test/app.git", "git: pw is wrong", "…"),
+            // A `+` is one in a password.
+            ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),
+            ("https://me:not+found@forge.test/app", "remote: no not+found", "…"),
             // A name is shown, and so is what only has the password in a word.
             (
                 "https://git:pw@forge.test/app.git",

@@ -1106,19 +1106,30 @@ fn archive_warning(auth: &Auth, identifier: &str, url: &str, name: &str) -> Stri
 }
 
 #[test]
-fn an_archive_warning_does_not_show_a_key_that_cannot_be_read() {
+fn an_archive_warning_does_not_show_a_key_that_cannot_be_read_or_is_gone() {
     let fake = FakeLinear::start();
-    let auth = Auth::new(Arc::new(Unreadable), fake.endpoints.clone());
-    let failed = "to \"Done\": Could not keep the Linear sign-in: it is locked";
-    // Whatever is not an identifier alone may have the key in it.
-    assert_eq!(
-        archive_warning(&auth, "TEM-83 lin_api_example12345", "", "tem-83-lin-api-example12345"),
-        format!("Archived the worktree, but could not move Linear issue [REDACTED] {failed}")
-    );
-    assert_eq!(
-        archive_warning(&auth, "TEM-83", "", "tem-83"),
-        format!("Archived the worktree, but could not move Linear issue TEM-83 {failed}")
-    );
+    let stores: [(Arc<dyn CredentialStore>, &str); 2] = [
+        (Arc::new(Unreadable), "Could not keep the Linear sign-in: it is locked"),
+        (
+            Arc::new(MemoryStore::default()),
+            "Tempest is not connected to Linear. Connect it in Settings → Linear.",
+        ),
+    ];
+    for (store, why) in stores {
+        let auth = Auth::new(store, fake.endpoints.clone());
+        // Whatever is not an identifier alone may have the key in it.
+        let (identifier, name) = ("TEM-83 lin_api_example12345", "tem-83-lin-api-example12345");
+        for (identifier, shown, name) in
+            [(identifier, "[REDACTED]", name), ("TEM-83", "TEM-83", "tem-83")]
+        {
+            assert_eq!(
+                archive_warning(&auth, identifier, "", name),
+                format!(
+                    "Archived the worktree, but could not move Linear issue {shown} to \"Done\": {why}"
+                )
+            );
+        }
+    }
 }
 
 #[test]

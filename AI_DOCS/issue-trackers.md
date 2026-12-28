@@ -261,8 +261,8 @@ What Tempest saved itself before answers were cleaned (a worktree's
 names an issue from a saved link goes through `LinearClient::without_secret`,
 which takes out the key kept now, without refreshing it: `finish_issue` and
 `update_issue_state_to_done` do, for the workspace in the link's address too. If
-the sign-in cannot be read (a locked Keychain), it leaves nothing but an
-identifier alone, such as `TEM-9`. A worktree can be named after such an
+the sign-in cannot be read (a locked Keychain), or there is none any more, it
+leaves nothing but an identifier alone, such as `TEM-9`. A worktree can be named after such an
 identifier, in small letters and cut off, so `finish_issue` leaves its name out
 if a piece of the key is in it (`is_secret_in_name`), or if that cannot be told.
 

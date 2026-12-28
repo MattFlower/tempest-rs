@@ -172,9 +172,25 @@ unsaved changes, and because archiving takes what it shows with it.
 - **Nothing is archived until what is in the way is confirmed.** Busy tabs need
   `confirm_busy`: an agent working, waiting for an answer or reporting nothing
   (`service::busy_doing`), a program or a script in a shell, a running script, an
-  editor with unsaved changes. Uncommitted changes need `discard_changes`. One
-  answer names both, and confirming one says nothing of the other. The asking
-  terminal is never counted.
+  editor with unsaved changes. Uncommitted changes need `discard_changes`, and so
+  does a worktree whose changes could not be looked up (`changes_unknown` in the
+  answer says why). One answer names both, and confirming one says nothing of the
+  other. The asking terminal is never counted.
+- **A confirmation counts only for what an answer told the same terminal**
+  (`ArchiveReport`, kept in `AppCore::archives_told`). Given on a first call it
+  counts for nothing: the answer names what is in the way, as it does without. With
+  nothing in the way there is nothing to confirm, and the worktree is archived.
+  - Busy tabs are told apart by the ID of their terminal (an editor's by its tab),
+    not by what they are doing, which changes all the time. One that got busy since
+    was never told of, so it is asked about, alone. Those an answer had no room for
+    (it lists 20) come in the next. Changes are not told apart: more of them, once
+    it was told that there are some, are covered.
+  - It lasts 5 minutes (`REPORT_LIFETIME`) from the last answer. What was confirmed
+    in time counts for the next call too, though the answer in between left it out:
+    were each to age on its own, a user slow to answer could be asked about one after
+    the other for ever.
+  - It is remembered only once the answer is on the terminal, in time for the agent
+    to have read it. The app forgets it when it quits, and then tells once more.
 - **A label outlives an app that never saw it.** A request therefore lapses after 15
   seconds, less than its asker waits: once the agent has been told that nothing was
   archived, nothing will be. It is also ignored when the label no longer holds it by

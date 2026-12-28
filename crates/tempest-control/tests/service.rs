@@ -4352,11 +4352,19 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 2,
                 uncommitted_changes: true,
+                changes_unknown: None,
             },
             ArchiveVerdict::Unconfirmed {
                 busy_tabs: vec![busy.clone()],
                 more_busy_tabs: 0,
                 uncommitted_changes: false,
+                changes_unknown: None,
+            },
+            ArchiveVerdict::Unconfirmed {
+                busy_tabs: vec![busy.clone()],
+                more_busy_tabs: 0,
+                uncommitted_changes: true,
+                changes_unknown: Some("fatal: bad index".into()),
             },
             ArchiveVerdict::Refused { reason: "it is the repository's own folder.".into() },
             ArchiveVerdict::Archiving,
@@ -4367,6 +4375,8 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     assert_eq!(both.busy_tabs, [busy]);
     assert!(both.note.contains("2 more are not listed"), "{}", both.note);
     assert!(both.note.contains("confirm_busy=true and discard_changes=true"), "{}", both.note);
+    assert!(both.note.contains("within 5 minutes"), "{}", both.note);
+    assert!(!both.note.contains("did not count"), "{}", both.note);
     assert!(asked_nothing());
     // Only what is still in the way is asked about, but what was confirmed
     // has to be given again.
@@ -4374,6 +4384,12 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
     assert!(!one.archiving && !one.uncommitted_changes);
     assert!(!one.note.contains("not committed"), "{}", one.note);
     assert!(one.note.contains("confirm_busy=true and discard_changes=true"), "{}", one.note);
+    // A confirmation of what it had not been told of is said not to count.
+    let early = inside.archive_worktree(true, true).unwrap();
+    assert!(!early.archiving && early.uncommitted_changes);
+    assert!(early.note.contains("confirm_busy did not count for them"), "{}", early.note);
+    assert!(early.note.contains("could not be told (fatal: bad index)"), "{}", early.note);
+    assert!(early.note.contains("discard_changes did not count"), "{}", early.note);
 
     let refused = inside.archive_worktree(true, false).unwrap_err();
     assert_eq!(refused.code, "cannot_archive");
@@ -4386,7 +4402,7 @@ fn an_agent_asks_the_app_to_archive_its_worktree() {
         .into_iter()
         .map(|request| (request.confirm_busy, request.discard_changes))
         .collect();
-    assert_eq!(flags, [(false, false), (false, true), (true, false), (true, true)]);
+    assert_eq!(flags, [(false, false), (false, true), (true, true), (true, false), (true, true)]);
 
     // Its own terminal ending is an answer too: that is how archiving ends.
     let client = HcClient::connect_socket(&scratch.socket).unwrap();

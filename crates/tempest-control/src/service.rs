@@ -21,7 +21,7 @@ use tempest_core::agents::{
     HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
 use tempest_core::archive_request::{
-    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
+    ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
 };
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
@@ -2111,8 +2111,9 @@ impl Control {
 
     /// Ask the app to archive the worktree the caller works in. Nothing is
     /// archived while other tabs there are busy or it has changes that are
-    /// not committed, until asked again with those confirmed. The app
-    /// decides (see `tempest_core::archive_request`): this asks and waits.
+    /// not committed, until asked again with those confirmed, once an answer
+    /// has named them. The app decides (see `tempest_core::archive_request`):
+    /// this asks and waits.
     pub fn archive_worktree(
         &mut self,
         confirm_busy: bool,
@@ -2178,20 +2179,34 @@ impl Control {
                 busy_tabs,
                 more_busy_tabs,
                 uncommitted_changes,
+                changes_unknown,
             }) => {
+                let minutes = REPORT_LIFETIME.as_secs() / 60;
                 let mut needed = Vec::new();
                 if !busy_tabs.is_empty() {
                     let more = match more_busy_tabs {
                         0 => String::new(),
-                        more => format!(" ({more} more are not listed)"),
+                        more => format!(" ({more} more are not listed: the next call lists them)"),
                     };
                     needed.push(format!("Other tabs in this worktree are busy{more}."));
+                    if confirm_busy {
+                        needed.push(format!(
+                            "confirm_busy did not count for them: Tempest had not listed them for you in the last {minutes} minutes, or was started again since."
+                        ));
+                    }
                 }
                 if uncommitted_changes {
-                    needed.push(
-                        "This worktree has changes that are not committed, which archiving deletes."
-                            .to_owned(),
-                    );
+                    needed.push(match changes_unknown {
+                        None => "This worktree has changes that are not committed, which archiving deletes.".to_owned(),
+                        Some(error) => format!(
+                            "Whether this worktree has changes that are not committed could not be told ({error}). Archiving deletes any it has."
+                        ),
+                    });
+                    if discard_changes {
+                        needed.push(format!(
+                            "discard_changes did not count: Tempest had not told you so in the last {minutes} minutes, or was started again since."
+                        ));
+                    }
                 }
                 // Those given already are needed again.
                 let flags: Vec<&str> = [
@@ -2202,7 +2217,7 @@ impl Control {
                 .filter_map(|(needed, flag)| needed.then_some(flag))
                 .collect();
                 let note = format!(
-                    "Nothing was archived. {} Unless the user has already agreed to that, ask them. Then call archive_worktree again with {}.",
+                    "Nothing was archived. {} Unless the user has already agreed to that, ask them. Then call archive_worktree again with {}, within {minutes} minutes: later, or for anything else that gets in the way, you are told again first.",
                     needed.join(" "),
                     flags.join(" and "),
                 );

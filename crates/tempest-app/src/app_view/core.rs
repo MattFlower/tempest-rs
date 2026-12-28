@@ -2228,6 +2228,13 @@ impl AppCore {
         }
         let mut states: Vec<WindowSessionState> =
             self.windows.iter().map(WindowRecord::to_session_state).collect();
+        // A worktree being archived may yet be kept, or the app quit before that
+        // is decided: its windows are saved with the tabs they would get back.
+        for state in states.iter_mut().filter(|state| state.detached && state.pane_tree.is_none()) {
+            let aside = state.worktree_path.as_ref().and_then(|path| self.set_aside.get(path));
+            let tabs = aside.and_then(|it| it.detached.iter().find(|(id, _)| *id == state.id));
+            state.pane_tree = tabs.map(|(_, tabs)| tabs.clone());
+        }
         states.extend(self.unopened_restored_windows.iter().cloned());
         Some(states)
     }

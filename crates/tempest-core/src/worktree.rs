@@ -26,7 +26,7 @@ use crate::config::{
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
 use crate::redact::{without_secrets_in_output, without_sign_ins};
-use crate::types::{UNCOMMITTED_CHANGES, VcsType};
+use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
     detect_vcs_type, path_created_ms,
@@ -592,6 +592,8 @@ pub struct ArchivedWorktree {
     pub issue_link_error: Option<String>,
     /// The issue that was linked to this worktree before archiving, if any.
     pub removed_issue_link: Option<crate::issue::LinkedIssue>,
+    /// Part of its directory could not be deleted. It is no worktree any more.
+    pub leftover: Option<String>,
 }
 
 /// What archiving does about work in the worktree that would be lost.
@@ -637,11 +639,12 @@ pub enum NotArchived {
 
 impl NotArchived {
     pub fn new(error: VcsError, script_ran: bool) -> NotArchived {
-        if error.0 == crate::vcs::DIRTY_WORKTREE_ERROR {
-            NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran }
-        } else {
-            NotArchived::Failed(error)
-        }
+        let why = match error.0.as_str() {
+            crate::vcs::DIRTY_WORKTREE_ERROR => UNCOMMITTED_CHANGES,
+            crate::vcs::SUBMODULE_COMMITS_ERROR => SUBMODULE_COMMITS,
+            _ => return NotArchived::Failed(error),
+        };
+        NotArchived::WouldLoseWork { why, script_ran }
     }
 
     /// That the archive script may be behind what keeps a worktree, to be said
@@ -779,6 +782,9 @@ fn work_to_lose(
     // what it has not taken into any commit.
     if provider.vcs_type() == VcsType::Jj && provider.has_changes_in_no_commit(path)? {
         return Ok(Some(UNCOMMITTED_CHANGES));
+    }
+    if provider.has_commits_only_in_submodules(path)? {
+        return Ok(Some(SUBMODULE_COMMITS));
     }
     // Last, as every look at a Jujutsu worktree takes the files as they are
     // into its commit: this is the one that is checked.
@@ -1945,7 +1951,27 @@ impl WorktreeManager {
                 }
             }
         };
-        provider.archive_worktree_checked(&worktree.name, path, allow_dirty)?;
+        let is_listed = || {
+            let listed = self.list_worktrees(&entry.repo, provider.as_ref());
+            listed.map(|listed| listed.iter().any(|it| it.path == worktree.path))
+        };
+        let was_listed = matches!(is_listed(), Ok(true));
+        let mut leftover = None;
+        if let Err(error) = provider.archive_worktree_checked(&worktree.name, path, allow_dirty) {
+            // The VCS drops a worktree also when it cannot delete all of its
+            // directory. What is left is no worktree to go on working in.
+            if !was_listed || !matches!(is_listed(), Ok(false)) {
+                return Err(error);
+            }
+            leftover = (!is_gone(path)).then(|| {
+                format!(
+                    "Archived {}, but part of its folder could not be deleted. It is still at {}: {}",
+                    worktree.name,
+                    worktree.path,
+                    error.0.trim()
+                )
+            });
+        }
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
         let mut removed_issue_link = None;
         let issue_link_error =
@@ -1977,7 +2003,7 @@ impl WorktreeManager {
             }),
             None => stale_notice,
         };
-        Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link })
+        Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link, leftover })
     }
 
     /// Ask the VCS again which worktrees a repository has, and look again
@@ -2411,6 +2437,7 @@ mod tests {
                 branch_delete_error: None,
                 issue_link_error: None,
                 removed_issue_link: None,
+                leftover: None,
             }
         );
         assert!(!Path::new(&renamed.new_path).exists());
@@ -2555,10 +2582,65 @@ mod tests {
         assert_eq!(archive(), Err(kept));
         assert!(path.join("lib/new.txt").exists());
 
-        // Git removes no worktree with a submodule in it unless forced.
+        // Nor of a commit on a branch of its own, or a stash.
         std::fs::remove_file(path.join("lib/new.txt")).unwrap();
+        let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
+        let lib = path.join("lib");
+        for (make, drop) in [
+            (
+                "git checkout -q -b own && git commit -q --allow-empty -m own && git checkout -q -",
+                "git branch -q -D own",
+            ),
+            ("echo more >> file.txt && git stash -q", "git stash drop -q"),
+        ] {
+            sh(&lib, make);
+            sh(path, "test -z \"$(git status --porcelain --ignore-submodules=none)\"");
+            assert_eq!(archive(), Err(kept.clone()), "{make}");
+            assert!(lib.join(".git").exists());
+            sh(&lib, drop);
+        }
+
+        // Git removes no worktree with a submodule in it unless forced.
         archive().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_worktree_git_removes_only_in_part_is_archived() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
+        let path = Path::new(&worktree.path);
+        // A file in a directory that may not be written to cannot be deleted.
+        sh(path, "mkdir stuck && echo x > stuck/file && git add . && git commit -q -m stuck");
+        sh(path, "chmod 555 stuck");
+        let archived = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            Some("done"),
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        sh(path, "chmod 755 stuck");
+        let archived = archived.unwrap();
+        let leftover = archived.leftover.expect("the user is told");
+        assert!(leftover.contains(&worktree.path), "{leftover}");
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(path.join("stuck/file").exists());
+        let repo_id = stable_id(&worktree.repo_path);
+        assert_eq!(names(&manager.worktrees(&repo_id)), ["default"]);
+        assert_eq!(names(&manager.refresh_worktrees(&repo_id)), ["default"]);
+
+        // One that could not be removed at all is still there, and kept.
+        let locked = manager.create_worktree(&repo_id, "locked", None, false).unwrap().worktree;
+        sh(Path::new(&locked.path), "git worktree lock .");
+        let kept = manager.archive_worktree_deleting_branch(
+            &locked.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert!(matches!(kept, Err(NotArchived::Failed(_))), "{kept:?}");
+        assert_eq!(names(&manager.worktrees(&repo_id)), ["default", "locked"]);
     }
 
     #[test]

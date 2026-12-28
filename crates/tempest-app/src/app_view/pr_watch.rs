@@ -3063,6 +3063,11 @@ impl AppCore {
                 if let Some(why) = blocker {
                     return this.put_off_archive(&url, number, &worktree.name, why, cx);
                 }
+                // Its tabs are ended, and what is only in an editor with them.
+                if this.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                    let why = "a file in it has unsaved changes in the editor";
+                    return this.put_off_archive(&url, number, &worktree.name, why, cx);
+                }
                 // The pull request's branch, and no other.
                 let branch = deletable.filter(|branch| delete_branch && *branch == head_branch);
                 let put_off = this.pr_work.archive_put_off.get(&url);
@@ -3288,7 +3293,7 @@ impl AppView {
 mod tests {
     use super::PrWork;
     use crate::app_view::test_support::{
-        add_second_worktree, app_on_repo, eventually, git, set_archive_script,
+        add_second_worktree, app_on_repo, edit_unsaved, eventually, git, set_archive_script,
     };
     use gpui_kit::TestAppContext;
     use tempest_core::config::PrDefaultsConfig;
@@ -3382,6 +3387,33 @@ mod tests {
             let branch_ref = format!("refs/heads/{branch}");
             git(&scratch.repo, &["rev-parse", "--verify", "--quiet", &branch_ref]);
         }
+    }
+
+    #[gpui_kit::test]
+    fn auto_archive_waits_for_unsaved_edits_in_an_editor(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let folder = add_second_worktree(&scratch, "typed", &view, cx);
+        let detail = merged(1, "typed", &folder, &core, cx);
+        let editor = edit_unsaved(&view, &folder, cx);
+        poll(&detail, &core, cx);
+        core.read_with(cx, |core, _| {
+            let notice = core.notice.clone_text().unwrap_or_default();
+            assert!(notice.contains("unsaved changes in the editor"), "{notice}");
+            assert!(!core.pr_watch.get(&detail.url).finished);
+        });
+        assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
+
+        // Closed without saving, there is nothing to wait for.
+        core.update(cx, |core, cx| {
+            core.editors.clear();
+            cx.notify();
+        });
+        poll(&detail, &core, cx);
+        assert!(!std::path::Path::new(&folder).exists());
     }
 
     #[gpui_kit::test]

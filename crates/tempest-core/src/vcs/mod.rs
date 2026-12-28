@@ -27,6 +27,10 @@ use crate::types::VcsType;
 /// uncommitted changes, so the UI can re-prompt with explicit confirmation.
 pub const DIRTY_WORKTREE_ERROR: &str = "Worktree has uncommitted changes";
 
+/// As [`DIRTY_WORKTREE_ERROR`], for commits that only a submodule in the
+/// worktree has.
+pub const SUBMODULE_COMMITS_ERROR: &str = "Worktree has a submodule with commits of its own";
+
 /// A failed VCS or worktree operation, with a message fit to show the user.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{0}")]
@@ -254,9 +258,15 @@ pub trait VcsProvider: Send + Sync {
 
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
+    /// Whether removing the worktree would delete the only copy of commits or
+    /// stashes made in a submodule. No status tells of them.
+    fn has_commits_only_in_submodules(&self, _worktree_path: &Path) -> Result<bool, VcsError> {
+        Ok(false)
+    }
+
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
     /// refuses with [`DIRTY_WORKTREE_ERROR`] if the worktree has uncommitted
-    /// changes and avoids forced removal.
+    /// changes, or with [`SUBMODULE_COMMITS_ERROR`], and avoids forced removal.
     fn archive_worktree_checked(
         &self,
         name: &str,

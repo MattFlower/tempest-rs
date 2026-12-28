@@ -266,11 +266,24 @@ impl AppCore {
 
             let _ = this.update(cx, |core, cx| {
                 core.pr_monitor.approving.remove(&draft_id);
-                core.pr_monitor.store.finish_approve_draft(&draft_id, posted);
+                core.finish_pr_monitor_draft(&draft_id, posted);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Note how posting a reply ended, also while the worktree it is for is
+    /// being archived and may yet be kept.
+    pub(super) fn finish_pr_monitor_draft(&mut self, draft_id: &str, posted: Result<(), String>) {
+        for aside in self.set_aside.values_mut() {
+            if let Some(paused) = &mut aside.pr_monitor
+                && paused.finish_approve_draft(draft_id, &posted)
+            {
+                return;
+            }
+        }
+        self.pr_monitor.store.finish_approve_draft(draft_id, posted);
     }
 
     /// Edit a draft's reply text in place.
@@ -474,6 +487,41 @@ mod tests {
     use tempest_core::pr::socket_server::percent_encode_segment;
 
     use super::super::test_support::{app_on_repo, eventually};
+
+    #[gpui_kit::test]
+    fn a_reply_that_could_not_be_posted_while_its_worktree_was_archived_can_be_sent_again(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let path = scratch.worktree.clone();
+        core.update(cx, |core, cx| {
+            let store = &mut core.pr_monitor.store;
+            store.start_monitor(PrMonitorConfig {
+                worktree_path: path.clone(),
+                pr_number: 42,
+                pr_url: "https://github.com/owner/repo/pull/42".into(),
+                owner: "owner".into(),
+                repo: "repo".into(),
+            });
+            let body = DraftPostBody {
+                node_id: "PRRC_501".into(),
+                reply_text: "Done".into(),
+                has_code_change: false,
+                commit_description: None,
+                commit_ref: None,
+            };
+            let at = "2026-04-01T10:06:30Z".to_owned();
+            let (_, draft, _) = store.receive_draft(&path, body, at).unwrap();
+            core.set_worktree_aside(&path, cx);
+            core.finish_pr_monitor_draft(&draft.id, Err("no network".into()));
+            core.put_worktree_back(&path, cx);
+            let drafts = core.pr_monitor.store.get_drafts(&path);
+            assert_eq!(drafts.len(), 1);
+            assert_eq!(drafts[0].status, DraftStatus::Failed);
+            assert_eq!(drafts[0].failure_message.as_deref(), Some("no network"));
+        });
+    }
 
     fn make_own_pr_detail(worktree: String) -> Detail {
         Detail {

@@ -25,7 +25,7 @@ use tempest_core::repo_sources::{self, CloneRequest, GithubRepo};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::{AgentKind, ScriptOutputBehavior, VcsType};
+use tempest_core::types::{AgentKind, ScriptOutputBehavior, UNCOMMITTED_CHANGES, VcsType};
 use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{
     ArchiveScript, NotArchived, SourceRepo, UnsavedWork, Worktree, holds,
@@ -200,6 +200,14 @@ fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
         ),
         NotArchived::Failed(error) => error.0.clone(),
     }
+}
+
+/// Why a worktree with unsaved edits in the built-in editor is not removed.
+fn unsaved_editors_error(deleting: bool) -> String {
+    let remove = if deleting { "delete" } else { "archive" };
+    format!(
+        "Cannot {remove} this worktree while it has unsaved editor changes. Save or close them first."
+    )
 }
 
 /// How archiving a worktree ended. Nothing comes of it (`Canceled`) if it was
@@ -1983,13 +1991,11 @@ impl AppView {
                 if dirty_warning.is_some() && !*dirty_confirmed {
                     let doing = if *deleting { "deleting" } else { "archiving" };
                     return self.fail_dialog(
-                        format!(
-                            "Confirm discarding uncommitted changes before {doing} this worktree."
-                        ),
+                        format!("Confirm discarding these changes before {doing} this worktree."),
                         cx,
                     );
                 }
-                let (from_keep, script) = (*from_keep, *script);
+                let (from_keep, script, deleting) = (*from_keep, *script, *deleting);
                 // Confirmed, or said by the dialog before it was submitted.
                 let agreed = dirty_warning.is_some() || (!from_keep && *uncommitted != Some(false));
                 let work = if agreed { UnsavedWork::Discard } else { UnsavedWork::Keep };
@@ -2037,11 +2043,9 @@ impl AppView {
                             cx,
                         );
                     }
-                    if from_keep && core.has_unsaved_editors_in_worktree(&worktree.path, cx) {
-                        return self.fail_dialog(
-                            "Cannot delete this worktree while it has unsaved editor changes. Save or close them first.",
-                            cx,
-                        );
+                    // Its editors go with its tabs, and cannot be given back.
+                    if core.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                        return self.fail_dialog(unsaved_editors_error(deleting), cx);
                     }
                 }
                 if let Some(state) = &mut self.dialog {
@@ -2753,9 +2757,7 @@ impl AppView {
                                 .small()
                                 .checked(*dirty_confirmed)
                                 .disabled(state.busy)
-                                .label(format!(
-                                    "Discard uncommitted changes and {action} this worktree"
-                                ))
+                                .label(format!("Discard these changes and {action} this worktree"))
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         dialog: Dialog::Archive { dirty_confirmed, .. },
@@ -6981,9 +6983,19 @@ impl AppCore {
                 Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
+            // Typed in while it was looked for changes.
+            let unsaved = this.update(cx, |this, cx| {
+                if this.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                    return Some((worktree, dialog));
+                }
                 drop(this.remove_worktree_now(worktree, expected_branch, work, script, dialog, cx));
+                None
             });
+            if let Ok(Some((worktree, dialog))) = unsaved {
+                let kept = Err(NotArchived::Failed(VcsError::new(unsaved_editors_error(false))));
+                let epochs = std::collections::HashMap::new();
+                Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
+            }
         })
         .detach();
     }
@@ -7129,6 +7141,7 @@ impl AppCore {
                         let mut warnings: Vec<String> = [
                             archived.branch_delete_error,
                             archived.issue_link_error,
+                            archived.leftover,
                             ticket_warning,
                         ]
                         .into_iter()
@@ -7322,7 +7335,7 @@ impl AppCore {
                         cx.notify();
                         return None;
                     };
-                    if let NotArchived::WouldLoseWork { script_ran, .. } = &reason
+                    if let NotArchived::WouldLoseWork { why, script_ran } = &reason
                         && let Dialog::Archive {
                             dirty_warning, dirty_confirmed, script, deleting, ..
                         } = &mut state.dialog
@@ -7334,15 +7347,23 @@ impl AppCore {
                             true => ("deleted", "delete"),
                             false => ("archived", "archive"),
                         };
+                        let (found, now) = match *why {
+                            UNCOMMITTED_CHANGES => (
+                                format!("Uncommitted changes appeared in this worktree before it was {removed}."),
+                                "Worktree now has uncommitted changes".to_owned(),
+                            ),
+                            why => (
+                                format!("This worktree was not {removed}: {why}."),
+                                format!("Worktree was not {removed}"),
+                            ),
+                        };
                         *dirty_warning = Some(format!(
-                            "Uncommitted changes appeared in this worktree before it was {removed}.{} Confirm below to discard them.",
+                            "{found}{} Confirm below to discard them.",
                             reason.script_hint(),
                         ));
                         *dirty_confirmed = false;
                         state.busy = false;
-                        state.error = Some(format!(
-                            "Worktree now has uncommitted changes; confirm below to {remove}."
-                        ));
+                        state.error = Some(format!("{now}; confirm below to {remove}."));
                         cx.notify();
                         return Some(app.window_id.clone());
                     }
@@ -8135,8 +8156,8 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        Scratch, add_second_worktree, app_on_repo, app_on_repo_in_root, eventually, git,
-        set_archive_script,
+        Scratch, add_second_worktree, app_on_repo, app_on_repo_in_root, edit_unsaved, eventually,
+        git, set_archive_script,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -9675,6 +9696,12 @@ mod tests {
         // Its tabs were ended for the script, and wait for the answer. Were the
         // app quit now, it would still be known where the worktree was moved to.
         assert!(!has_tabs(cx) && detached_tabs(cx).is_none());
+        // So would what its other window had open.
+        core.read_with(cx, |core, _| {
+            let saved = core.snapshot_windows_for_persistence().unwrap();
+            let other = saved.iter().find(|window| window.detached).unwrap();
+            assert!(other.pane_tree.is_some());
+        });
         core.read_with(cx, |core, _| assert!(core.moved_worktrees.get(&path).is_some()));
 
         // Kept: the windows get its tabs back, and it is what it was.
@@ -9701,6 +9728,25 @@ mod tests {
             assert!(core.moved_worktrees.get(&path).is_none() && core.set_aside.is_empty());
             assert_eq!(core.logins_deleted, [path.as_str()]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_with_unsaved_edits_in_an_editor_is_not_archived(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        let editor = edit_unsaved(&view, &path, cx);
+
+        ask_to_archive(&view, &path, cx);
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            let state = app.dialog.as_ref().unwrap();
+            let error = state.error.as_deref().unwrap();
+            assert!(!state.busy && error.contains("unsaved editor changes"), "{error}");
+        });
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
+        assert!(!Path::new(&path).join("handoff.txt").exists(), "nothing was begun");
     }
 
     #[gpui_kit::test]

@@ -241,7 +241,16 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   after the app was quit while the dialog asked, is not dropped until the worktree is
   gone (`forget_for_good`): the sign-ins of its agents' browser, and where it was
   moved to.
-  Its pull request monitor is resumed with the drafts that were not sent.
+  Its pull request monitor is resumed with the drafts that were not sent. How posting
+  one ended is noted on the paused monitor (`finish_pr_monitor_draft`).
+- **Unsaved edits in the built-in editor are the one thing that cannot be given back**,
+  so nothing is begun while there are any: the dialogs refuse, and automatic archiving
+  is put off. An agent can confirm the tab as busy (`confirm_busy`), which ends it.
+- The tabs of its detached windows are only in `set_aside` meanwhile, so
+  `snapshot_windows_for_persistence` takes them from there: the app can be quit.
+- **A removal that fails may still have removed the worktree**: Git and Jujutsu drop it
+  even if its directory cannot be deleted. If it was listed before and is not after, it
+  is archived, with a warning about what is left (`ArchivedWorktree::leftover`).
 - With a dialog open, the changes are looked for once more before the tabs are ended:
   the user may have had it open for long.
 - **The script runs once per archive** (`ArchiveScript::Skip`). Confirming in the
@@ -262,7 +271,9 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   Jujutsu to take in, are looked for besides, but first: each look takes the files as
   they are into the working-copy commit, so the last one has to be the one checked.
 - Git removes no worktree with submodules in it unless forced. `GitProvider` forces
-  it only after that has failed and a second look has found nothing changed.
+  it only after that has failed and a second look has found nothing changed, and no
+  submodule with commits or stashes of its own (`has_commits_only_in_submodules`): its
+  repository is deleted with the worktree, and `git status` says nothing of them.
 - `git status` is asked with `UNCOMMITTED_STATUS`, which overrides settings that hide
   untracked files or changes in submodules.
 

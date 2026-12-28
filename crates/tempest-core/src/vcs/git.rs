@@ -8,9 +8,9 @@ use super::diff_filter::{
     parse_numstat_z_bytes, should_include_bytes_in_diff_stats,
 };
 use super::{
-    BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
-    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms,
-    symlink_modified_ms,
+    BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase,
+    SUBMODULE_COMMITS_ERROR, Tool, VcsError, VcsProvider, WorktreeEntry, is_commit_id,
+    max_timestamp, path_modified_ms, symlink_modified_ms,
 };
 use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
@@ -524,6 +524,23 @@ impl GitProvider {
     }
 }
 
+/// The repositories of submodules below `dir`, a `modules` directory of git's.
+/// A submodule's name can have slashes, and it can have submodules itself.
+fn submodule_git_dirs(dir: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().filter(|it| it.file_type().is_ok_and(|kind| kind.is_dir())) {
+        let path = entry.path();
+        if path.join("HEAD").is_file() && path.join("objects").is_dir() {
+            submodule_git_dirs(&path.join("modules"), found);
+            found.push(path);
+        } else {
+            submodule_git_dirs(&path, found);
+        }
+    }
+}
+
 fn strip_trailing_newline(text: &str) -> &str {
     text.strip_suffix('\n').map(|s| s.strip_suffix('\r').unwrap_or(s)).unwrap_or(text)
 }
@@ -852,6 +869,37 @@ impl VcsProvider for GitProvider {
             && ask("--show-toplevel", path) == path.canonicalize().ok()
     }
 
+    fn has_commits_only_in_submodules(&self, worktree_path: &Path) -> Result<bool, VcsError> {
+        let own = self.run(&["rev-parse", "--absolute-git-dir"], worktree_path)?;
+        let mut git_dirs = Vec::new();
+        // Also those of submodules that are not checked out just now.
+        submodule_git_dirs(&Path::new(strip_trailing_newline(&own)).join("modules"), &mut git_dirs);
+        if worktree_path.join(".gitmodules").exists() {
+            // One can have its repository in its own directory.
+            let ask = ["submodule", "--quiet", "foreach", "--recursive"];
+            let ask = [&ask[..], &["git rev-parse --absolute-git-dir"]].concat();
+            let inside = self.run(&ask, worktree_path)?;
+            git_dirs.extend(inside.lines().map(PathBuf::from));
+        }
+        git_dirs.sort();
+        git_dirs.dedup();
+        for git_dir in git_dirs {
+            // Its branches, stash and `HEAD`, without what came from a remote. A
+            // commit that was fetched by its name, as for a shallow submodule,
+            // is on no branch.
+            let mut args = vec!["--git-dir", path_str(&git_dir), "rev-list", "--max-count=1"];
+            args.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--all"]);
+            args.extend(["--not", "--remotes", "--tags"]);
+            let fetched = std::fs::read_to_string(git_dir.join("FETCH_HEAD")).unwrap_or_default();
+            let fetched = fetched.lines().filter_map(|line| line.split_whitespace().next());
+            args.extend(fetched.filter(|commit| is_commit_id(commit)));
+            if !self.run(&args, &self.repo_path)?.trim().is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn archive_worktree(&self, _name: &str, path: &Path) -> Result<(), VcsError> {
         if path == self.repo_path {
             return Err(VcsError::new("Cannot archive main worktree"));
@@ -878,6 +926,9 @@ impl VcsProvider for GitProvider {
         };
         match self.has_uncommitted_changes(path) {
             Ok(true) => Err(VcsError::new(DIRTY_WORKTREE_ERROR)),
+            Ok(false) if self.has_commits_only_in_submodules(path)? => {
+                Err(VcsError::new(SUBMODULE_COMMITS_ERROR))
+            }
             // Git never removes a worktree with submodules in it unforced.
             // All that `--force` skips besides is the check just made again.
             Ok(false) => self.archive_worktree(name, path),

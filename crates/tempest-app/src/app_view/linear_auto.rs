@@ -330,7 +330,12 @@ impl PendingLinearLaunch {
             issue_title: v["issueTitle"].as_str()?.to_owned(),
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
-            unprepared: v["unprepared"] == true,
+            // Older versions did not say. What cannot be read is not taken for
+            // prepared.
+            unprepared: !matches!(
+                v["unprepared"],
+                serde_json::Value::Null | serde_json::Value::Bool(false)
+            ),
             prepare_warning: v["prepareWarning"].as_str().map(str::to_owned),
             comments: v["comments"].as_u64().unwrap_or_default() as usize,
             images_of: serde_json::from_value(v["imagesOf"].clone()).unwrap_or_default(),
@@ -2665,6 +2670,11 @@ mod tests {
             read(&kept),
             (IssueTracker::Linear, MadeFrom::default(), None, no_images, prepared)
         );
+        // Anything but a plain no is not taken for prepared.
+        for (said, is) in [(json!(false), false), (json!("true"), true), (json!(1), true)] {
+            kept["unprepared"] = said;
+            assert_eq!(read(&kept).4.0, is);
+        }
         // It names a file, and nothing outside its folder.
         kept["unstarted"] = json!("../../hosts.json");
         assert_eq!(read(&kept).2, None);

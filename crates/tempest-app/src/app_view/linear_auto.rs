@@ -42,8 +42,8 @@ use tempest_linear::{ClaimOutcome, Error as LinearError, TeamWithStates};
 
 use super::core::AppCore;
 use super::ticket_hosts::{
-    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, host_env, is_on_host, listed_errors,
-    runs_here,
+    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, TicketHosts, host_env, is_on_host,
+    listed_errors, runs_here,
 };
 
 /// How often the loop checks whether any repository is due for a Linear poll.
@@ -409,10 +409,16 @@ const NOT_THE_WORKTREE: &str = "not_the_worktree";
 
 /// Drop a launch that is not to be carried out any more. Returns what the user
 /// is told.
-fn give_up(paths: &Paths, launch: &PendingLinearLaunch, why: &str) -> (String, String) {
+fn give_up(
+    paths: &Paths,
+    hosts: &TicketHosts,
+    launch: &PendingLinearLaunch,
+    why: &str,
+) -> (String, String) {
     update_pending_launches(paths, |map| {
         map.remove(&launch.worktree_path);
     });
+    hosts.forget_launch(&launch.worktree_path);
     (launch.issue_label.to_ascii_uppercase(), format!("Its agent was not started: {why}."))
 }
 
@@ -1173,9 +1179,38 @@ impl AppCore {
         let host = self.host.clone();
         let paths = self.paths.clone();
         let hook_binary = self.hook_binary.clone();
-        let ticket_hosts = self.ticket_hosts(&repo, manager.clone(), agent_kind);
 
         cx.spawn(async move |this, cx| {
+            // Read before the hosts' worktrees are: a record goes once its
+            // worktree is among those, so it is in one or the other.
+            let from = paths.clone();
+            let launches = cx
+                .background_executor()
+                .spawn(async move {
+                    let launches = load_pending_launches(&from).into_values();
+                    let with_state = launches.map(|launch| (launch.is_started(&from), launch));
+                    with_state.collect::<Vec<_>>()
+                })
+                .await;
+            let Ok(ticket_hosts) = this.update(cx, |this, _| {
+                let hosts = this.ticket_hosts(&repo, manager.clone(), agent_kind);
+                // Without its repository, or with only an agent to start and
+                // pickup off, nothing finds out that a worktree is gone.
+                let is_seen_to = |started: Option<bool>, launch: &PendingLinearLaunch| {
+                    this.repos.iter().any(|repo| repo.path == launch.repo_path)
+                        && (started != Some(false)
+                            || this.auto_pickup_config(&launch.repo_path).is_some())
+                };
+                let counted = launches.iter().filter(|(started, launch)| {
+                    is_on_host(&launch.worktree_path) && is_seen_to(*started, launch)
+                });
+                hosts.count_launches(counted.map(|(_, launch)| {
+                    (launch.worktree_path.clone(), launch.repo_path == repo.path)
+                }));
+                hosts
+            }) else {
+                return;
+            };
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
@@ -1196,10 +1231,10 @@ impl AppCore {
 
                     // Recover any worktrees created before a crash/restart whose
                     // agent launch never completed (`linear-pending-launches.json`).
-                    let pending_for_repo: Vec<PendingLinearLaunch> = load_pending_launches(&paths)
-                        .into_values()
-                        .filter(|entry| entry.repo_path == repo.path)
-                        .collect();
+                    let pending_for_repo = launches
+                        .into_iter()
+                        .map(|(_, entry)| entry)
+                        .filter(|entry| entry.repo_path == repo.path);
                     for entry in pending_for_repo {
                         match entry.is_started(&paths) {
                             Some(false) => {}
@@ -1216,7 +1251,8 @@ impl AppCore {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
                                 Ok(Found::NotOurs(why)) => {
-                                    failed_issues.push(give_up(&paths, &entry, &why));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
@@ -1235,6 +1271,7 @@ impl AppCore {
                             update_pending_launches(&paths, |map| {
                                 map.remove(&entry.worktree_path);
                             });
+                            ticket_hosts.forget_launch(&entry.worktree_path);
                             continue;
                         }
                         if let Some(session_host) = &host {
@@ -1284,7 +1321,8 @@ impl AppCore {
                             match refused {
                                 Ok(None) => {}
                                 Ok(Some(why)) => {
-                                    failed_issues.push(give_up(&paths, &entry, &why));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
@@ -1375,7 +1413,8 @@ impl AppCore {
                                     });
                                 }
                                 Err(err) if err.code == NOT_THE_WORKTREE => {
-                                    failed_issues.push(give_up(&paths, &entry, &err.message));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &err.message);
+                                    failed_issues.push(told);
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
@@ -5044,6 +5083,175 @@ mod tests {
         assert_eq!(agents(), 1);
         // An agent that runs there keeps its worktree.
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
+    }
+
+    /// Put launches of earlier runs on record, each with its worktree, ticket,
+    /// repository, and whether its agent was started, and link the tickets.
+    fn leave_launches(
+        paths: &super::Paths,
+        launches: &[(&str, &str, &SourceRepo, bool)],
+        made_from: &MadeFrom,
+    ) {
+        let mut left = serde_json::Map::new();
+        for (path, id, repo, started) in launches {
+            let mark = super::mark_unstarted(paths).unwrap();
+            if *started {
+                std::fs::remove_file(super::unstarted_mark(paths, &mark)).unwrap();
+            }
+            let launch = json!({
+                "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+                "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
+                "agentKind": "claude", "prompt": "Go on with it",
+                "hostRemote": made_from.remote, "hostCommit": made_from.commit,
+                "unstarted": mark.to_string(),
+            });
+            left.insert((*path).to_owned(), launch);
+            let linked = ticket(id, "me/task").to_linked();
+            IssueLinkStore::update(paths, |links| links.set(path, linked)).unwrap();
+        }
+        let left = serde_json::Value::Object(left).to_string();
+        std::fs::write(super::pending_launches_path(paths), left).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_of_an_earlier_run_counts_before_its_worktree_is_listed(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        for id in ["TEM-1", "TEM-2", "TEM-3"] {
+            add_issue(&fake, id, "Fix it", &[]);
+        }
+        // Nothing in the tracker says that a ticket was taken.
+        let poll = |max: usize, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    let config = LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        max_concurrent: Some(max),
+                        move_to_in_progress: Some(false),
+                        ..Default::default()
+                    };
+                    core.repo_settings.entry(repo.path.clone()).or_default().linear = Some(config);
+                    core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+                });
+            });
+            wait_for_poll(&view, &repo, cx);
+            view.read_with(cx, |app, cx| {
+                let mut taken: Vec<_> =
+                    app.core.read(cx).active_ticket_identifiers(&repo.id).into_iter().collect();
+                taken.sort();
+                taken
+            })
+        };
+        let none: [&str; 0] = [];
+
+        // 1. Its agent was started, or that cannot be found out: it takes up the
+        //    only place.
+        let path = "ssh://box/home/me/task";
+        for started in [true, false] {
+            leave_launches(&paths, &[(path, "TEM-1", &repo, started)], &MadeFrom::default());
+            assert_eq!(poll(1, cx), none, "started: {started}");
+        }
+        // 2. Another repository's takes no place here, but its ticket is taken.
+        let another = SourceRepo { id: "another".into(), path: "/another".into(), ..repo.clone() };
+        let core = |change: &dyn Fn(&mut super::AppCore), cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
+        };
+        core(&|core| core.repos.push(another.clone()), cx);
+        leave_launches(&paths, &[(path, "TEM-1", &another, true)], &MadeFrom::default());
+        assert_eq!(poll(1, cx), ["TEM-2"]);
+        // 3. With one more place, one more ticket is taken, and not the same.
+        leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+        assert_eq!(poll(2, cx), ["TEM-2"]);
+        assert_eq!(poll(3, cx), ["TEM-2", "TEM-3"]);
+        // 4. One that waits for another repository's pickup to start its agent
+        //    counts while that is on. Off, nothing sees to it.
+        let pickup = |on: bool, cx: &mut gpui_kit::VisualTestContext| {
+            let config = LinearRepoConfig { auto_pickup: Some(on), ..Default::default() };
+            let set = |core: &mut super::AppCore| {
+                let settings = core.repo_settings.entry(another.path.clone()).or_default();
+                settings.linear = Some(config.clone());
+            };
+            core(&set, cx);
+        };
+        leave_launches(&paths, &[(path, "TEM-1", &another, false)], &MadeFrom::default());
+        pickup(true, cx);
+        assert_eq!(poll(5, cx), ["TEM-2", "TEM-3"]);
+        pickup(false, cx);
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        // 5. Nor does anything see to one whose repository was removed.
+        add_issue(&fake, "TEM-4", "Fix it", &[]);
+        let path = "ssh://box/home/me/another";
+        leave_launches(&paths, &[(path, "TEM-4", &another, true)], &MadeFrom::default());
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        core(&|core| core.repos.retain(|repo| repo.path != another.path), cx);
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3", "TEM-4"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_of_an_earlier_run_counts_until_it_is_given_up(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, _home)) = linux_host("tl", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (hosts, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                // The host has room for more than the repository may have.
+                core.config.placement.as_mut().unwrap().max_working_agents = Some(5);
+                let manager = core.manager.clone().unwrap();
+                (core.ticket_hosts(&repo, manager, AgentKind::Claude), core.paths.clone())
+            })
+        });
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        add_issue(&fake, "TEM-2", "Fix it", &["linux"]);
+
+        // 1. The poll that starts its agent takes no other ticket for its place,
+        //    and neither does one that finds it at work.
+        for resumed in [true, false] {
+            leave_launches(&paths, &[(&made.path, "TEM-1", &repo, false)], &made.made_from);
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.folders.clear();
+                    core.host_folders.repos.clear();
+                    core.linear_auto.recovered_on_startup.clear();
+                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.notice.clear();
+                });
+            });
+            poll(&view, &repo, 1, cx);
+            assert_eq!(state(&fake, "TEM-2"), "Todo", "resumed: {resumed}");
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let told = core.notice.as_deref().unwrap_or_default();
+                assert_eq!(told.starts_with("Resumed agent for Linear issue TEM-1 "), resumed);
+                assert!(core.active_ticket_identifiers(&repo.id).contains("TEM-1"));
+            });
+            let file = super::pending_launches_path(&paths);
+            eventually(cx, "it is listed for good", |_| !file.exists());
+        }
+
+        // 2. One whose worktree is gone, or is another's by now, takes no place:
+        //    the other ticket is taken in the same poll.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.folders.clear();
+                core.issue_links.clear();
+            });
+        });
+        let _ = IssueLinkStore::update(&paths, |links| links.remove(&made.path)).unwrap();
+        let folder = made.path.strip_prefix("ssh://box").unwrap();
+        let (gone, plain) = (format!("{}-gone", made.path), format!("{}-plain", made.path));
+        std::fs::create_dir_all(format!("{folder}-plain")).unwrap();
+        let left = [(&*gone, "TEM-3", &repo, false), (&*plain, "TEM-4", &repo, false)];
+        leave_launches(&paths, &left, &made.made_from);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("one is given up");
+        assert!(error.starts_with("TEM-4: Its agent was not started: "), "{error}");
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
     }
 
     #[gpui_kit::test]

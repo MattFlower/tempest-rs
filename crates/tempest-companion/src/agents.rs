@@ -660,12 +660,15 @@ impl Agents {
                      typed there",
                 ))
             }
+            // A core that typed it just before it heard of this may not say
+            // so, neither here nor on a host.
             Err(_) if withdrawn.load(Ordering::Acquire) => Err(delivery_unknown(
-                "The message stopped being allowed while it waited to be typed, so it was withdrawn",
+                "The message stopped being allowed while it waited to be typed, so it was \
+                 withdrawn. It may or may not have been typed before that",
             )),
             Err(error) if error.code == "withdrawn" => Err(delivery_unknown(
                 "The agent's machine heard nothing from the Mac while the message waited to be \
-                 typed, so it was withdrawn",
+                 typed, so it was withdrawn. It may or may not have been typed before that",
             )),
             Err(error) => Err(control_failure(error)),
         }

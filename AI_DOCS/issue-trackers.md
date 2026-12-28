@@ -187,8 +187,10 @@ place that makes a prompt from an issue does three things:
   there, and `imagesOf` says whose they are. The next run reads the ticket again
   (the addresses can have expired), saves them in a new folder, since the host
   can still be writing in the old one, and makes the prompt anew. If the ticket
-  or its comments cannot be read, the agent starts with the prompt on record and
-  the user is told.
+  cannot be read, or fewer of its comments than the prompt on record has
+  (`comments`), the agent starts with that prompt and the user is told. What the
+  user is to hear of the images is on record too (`imagesWarning`), for when
+  Tempest ends once more before the agent is started.
 
 ## Testing
 

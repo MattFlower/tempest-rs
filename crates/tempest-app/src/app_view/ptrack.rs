@@ -899,11 +899,12 @@ mod tests {
         let file = paths.root().join("linear-pending-launches.json");
         assert!(!file.exists(), "its agent was started");
 
-        let leave = || {
+        let leave = |comments: usize| {
             let left = serde_json::json!({ &made: {
                 "tracker": "ptrack", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": made, "issueLabel": "PTR-1", "issueTitle": "With an image",
-                "agentKind": "claude", "prompt": "As it was on record", "imagesOf": linked,
+                "agentKind": "claude", "prompt": "As it was on record", "comments": comments,
+                "imagesOf": linked,
             }});
             std::fs::write(&file, left.to_string()).unwrap();
         };
@@ -913,7 +914,7 @@ mod tests {
             ptrack: pickup("PTR", "For ptrack"),
             ..Default::default()
         };
-        leave();
+        leave(0);
         let (prompt, told) = poll(in_linear_now(), cx);
         assert!(!file.exists());
         // What was saved before is not touched.
@@ -926,7 +927,7 @@ mod tests {
 
         // The prompt on record has all the comments, and is not given up for
         // one that would lack some.
-        leave();
+        leave(0);
         ptrack.set_comments_error(Some("busy"));
         let (prompt, told) = poll(in_linear_now(), cx);
         assert!(!file.exists());
@@ -937,13 +938,29 @@ mod tests {
 
         // The ticket is as it is now, and an image that cannot be had is no
         // reason not to start it.
-        leave();
+        leave(0);
         let comment = comment_json("c1", "Matt", "![gone](/images/20)", "2026-12-27T10:00:00.000Z");
         ptrack.add_comment("PTR-1", comment);
         let (prompt, told) = poll(in_linear_now(), cx);
         assert!(prompt.contains("/issue-images-3/image-1.png (image.png, "), "{prompt}");
         assert!(prompt.contains("\n- gone, shown as /images/20: ptrack: HTTP 404"), "{prompt}");
         assert!(told.contains("did not get 1 image of ptrack issue PTR-1"), "{told}");
+
+        // Fewer comments than before are fine if those are all there are now,
+        // and not if the server stopped before the end.
+        for (all, on_record) in [(true, false), (false, true)] {
+            leave(300);
+            if !all {
+                ptrack.set_comments_repeat_cursor(true);
+                for n in 0..120 {
+                    let (id, when) = (format!("more-{n}"), "2026-12-27T11:00:00.000Z");
+                    ptrack.add_comment("PTR-1", comment_json(&id, "Matt", "More", when));
+                }
+            }
+            let (prompt, told) = poll(in_linear_now(), cx);
+            assert_eq!(prompt == "As it was on record", on_record, "{prompt}");
+            assert_eq!(told.contains("not all of its comments could be read"), on_record, "{told}");
+        }
     }
 
     /// What keeps a ticket from being picked up is work on that ticket, or on

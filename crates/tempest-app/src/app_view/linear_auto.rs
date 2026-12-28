@@ -238,9 +238,13 @@ struct PendingLinearLaunch {
     issue_title: String,
     agent_kind: AgentKind,
     prompt: String,
+    /// How many of the ticket's comments `prompt` was made from.
+    comments: usize,
     /// The ticket, while its images are not all saved in the worktree. `prompt`
     /// says so until they are, and the next run gets them again.
     images_of: Option<LinkedIssue>,
+    /// What the user is to be told about them once the agent is started.
+    images_warning: Option<String>,
     /// The fingerprint of the remote of the clone a worktree on a host was
     /// made in.
     host_remote: Option<String>,
@@ -261,7 +265,9 @@ impl PendingLinearLaunch {
             "issueTitle": self.issue_title,
             "agentKind": self.agent_kind,
             "prompt": self.prompt,
+            "comments": self.comments,
             "imagesOf": self.images_of,
+            "imagesWarning": self.images_warning,
             "hostRemote": self.host_remote,
             "unstarted": self.unstarted.map(|mark| mark.to_string()),
         })
@@ -281,7 +287,9 @@ impl PendingLinearLaunch {
             issue_title: v["issueTitle"].as_str()?.to_owned(),
             agent_kind: serde_json::from_value(v["agentKind"].clone()).ok()?,
             prompt: v["prompt"].as_str()?.to_owned(),
+            comments: v["comments"].as_u64().unwrap_or_default() as usize,
             images_of: serde_json::from_value(v["imagesOf"].clone()).unwrap_or_default(),
+            images_warning: v["imagesWarning"].as_str().map(str::to_owned),
             host_remote: v["hostRemote"].as_str().map(str::to_owned),
             unstarted: match v["unstarted"].as_str() {
                 Some(mark) => mark.parse().ok(),
@@ -309,8 +317,7 @@ impl PendingLinearLaunch {
 
     /// Put it on record with its prompt, and only then save the ticket's
     /// images with `save`. On a host that can take minutes, and an agent has to
-    /// be started even if Tempest ends meanwhile. Returns what the user is to
-    /// be told about the images.
+    /// be started even if Tempest ends meanwhile.
     fn record_with_images(
         &mut self,
         paths: &Paths,
@@ -318,44 +325,58 @@ impl PendingLinearLaunch {
         images: DownloadedImages,
         settings: &PromptSettings,
         save: impl FnOnce(DownloadedImages) -> SavedImages,
-    ) -> Option<String> {
+    ) {
         let unsaved = images.unsaved("Tempest ended before it was saved");
         self.prompt = settings.prompt(issue, &unsaved);
+        self.comments = issue.comments.len();
         self.images_of = (!images.is_empty()).then(|| issue.to_linked());
+        self.images_warning = None;
         self.record(paths);
-        self.images_of.as_ref()?;
+        if self.images_of.is_none() {
+            return;
+        }
         let saved = save(images);
         self.prompt = settings.prompt(issue, &saved);
         self.images_of = None;
+        self.images_warning = saved.warning(self.tracker.name(), &issue.label());
         self.record(paths);
-        saved.warning(self.tracker.name(), &issue.label())
     }
 
     /// Get the images that the run which made the worktree did not get to
     /// saving. If the ticket cannot be read again its agent does without: the
-    /// prompt says how else to see them. Returns what the user is to be told.
+    /// prompt says how else to see them.
     fn get_images_again(
         &mut self,
         paths: &Paths,
         trackers: &Providers,
         settings: &PerTracker<PromptSettings>,
         save: impl FnOnce(DownloadedImages) -> SavedImages,
-    ) -> Option<String> {
-        let reference = self.images_of.as_ref()?.reference();
+    ) {
+        let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
+            return;
+        };
         let tracker = self.tracker;
         let read = trackers[tracker].fetch_with_warning(&reference);
         // The prompt on record has the comments there were. One without them
         // would be worse than one without images.
-        let read = read.and_then(|(issue, warning)| warning.map_or(Ok(issue), Err));
+        let read = read.and_then(|(issue, warning)| match warning {
+            Some(warning) => Err(warning),
+            None if issue.comments_truncated && issue.comments.len() < self.comments => {
+                Err("not all of its comments could be read".to_owned())
+            }
+            None => Ok(issue),
+        });
         match read {
             Ok(issue) => {
                 let images = trackers[tracker].client().download_images(&issue);
                 self.record_with_images(paths, &issue, images, &settings[tracker], save)
             }
-            Err(error) => Some(format!(
-                "The agent did not get the images of {tracker} issue {}: {error}",
-                self.issue_label
-            )),
+            Err(error) => {
+                self.images_warning = Some(format!(
+                    "The agent did not get the images of {tracker} issue {}: {error}",
+                    self.issue_label
+                ));
+            }
         }
     }
 }
@@ -1297,7 +1318,7 @@ impl AppCore {
                                 has_remaining_pending = true;
                                 continue;
                             };
-                            let warning = get_images(&mut entry);
+                            get_images(&mut entry);
                             match control.launch(LaunchAgentParams {
                                 agent: Some(entry.agent_kind),
                                 prompt: Some(entry.prompt.clone()),
@@ -1328,7 +1349,7 @@ impl AppCore {
                                         issue_title: entry.issue_title,
                                         tab,
                                         first_prompt: None,
-                                        warning,
+                                        warning: entry.images_warning,
                                     });
                                 }
                                 Err(err) => {
@@ -1342,7 +1363,7 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
-                            let warning = get_images(&mut entry);
+                            get_images(&mut entry);
                             update_pending_launches(&paths, |map| {
                                 map.remove(&entry.worktree_path);
                             });
@@ -1356,7 +1377,7 @@ impl AppCore {
                                 issue_title: entry.issue_title,
                                 tab,
                                 first_prompt: Some(entry.prompt),
-                                warning,
+                                warning: entry.images_warning,
                             });
                         }
                     }
@@ -1838,20 +1859,22 @@ impl AppCore {
                             issue_title: detail.title.clone(),
                             agent_kind,
                             prompt: String::new(),
+                            comments: 0,
                             images_of: None,
+                            images_warning: None,
                             host_remote: created.host_remote(),
                             unstarted: is_on_host(&worktree_path)
                                 .then(|| mark_unstarted(&paths))
                                 .flatten(),
                         };
-                        let images_warning = pending.record_with_images(
+                        pending.record_with_images(
                             &paths,
                             &detail,
                             images,
                             &prompt_settings[tracker],
                             |images| save_images(&worktree_path, agent_kind, images),
                         );
-                        let prompt = pending.prompt;
+                        let (prompt, images_warning) = (pending.prompt, pending.images_warning);
 
                         let (tab, first_prompt, launch_warning) = if let Some(session_host) = &host
                         {
@@ -2251,14 +2274,17 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
+            comments: 3,
             images_of: Some(ticket("TEM-9", "me/task").to_linked()),
+            images_warning: Some("One is missing".into()),
             host_remote: Some("a1b2".into()),
             unstarted: Some(uuid::Uuid::from_u128(7)),
         };
         let read = |value: &serde_json::Value| {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
             let images_of = launch.images_of.map(|issue| issue.label());
-            (launch.tracker, launch.host_remote, launch.unstarted, images_of)
+            let images = (launch.comments, images_of, launch.images_warning);
+            (launch.tracker, launch.host_remote, launch.unstarted, images)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
         assert_eq!(
@@ -2267,13 +2293,14 @@ mod tests {
                 IssueTracker::Ptrack,
                 Some("a1b2".to_owned()),
                 Some(uuid::Uuid::from_u128(7)),
-                Some("TEM-9".to_owned())
+                (3, Some("TEM-9".to_owned()), Some("One is missing".to_owned()))
             )
         );
-        for later in ["tracker", "hostRemote", "unstarted", "imagesOf"] {
+        let added = ["tracker", "hostRemote", "unstarted", "comments", "imagesOf", "imagesWarning"];
+        for later in added {
             kept.as_object_mut().unwrap().remove(later).expect(later);
         }
-        assert_eq!(read(&kept), (IssueTracker::Linear, None, None, None));
+        assert_eq!(read(&kept), (IssueTracker::Linear, None, None, (0, None, None)));
         // It names a file, and nothing outside its folder.
         kept["unstarted"] = json!("../../hosts.json");
         assert_eq!(read(&kept).2, None);
@@ -2296,22 +2323,26 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: AgentKind::Claude,
             prompt: String::new(),
+            comments: 0,
             images_of: None,
+            images_warning: None,
             host_remote: None,
             unstarted: None,
         };
         let issue = ticket("TEM-9", "me/task");
         let settings =
             super::PromptSettings { here: Some("Be brief".into()), ..Default::default() };
-        let image =
-            tempest_core::issue::images::IssueImage { name: "shot".into(), url: "/files/1".into() };
+        let image = |name: &str, url: &str| {
+            let (name, url) = (name.to_owned(), url.to_owned());
+            (url.clone(), tempest_core::issue::images::IssueImage { name, url })
+        };
         let images = super::DownloadedImages::fetch(
             std::time::Instant::now(),
-            [("/files/1".to_owned(), image)],
-            |_| Ok(PNG.to_vec()),
+            [image("shot", "/files/1"), image("lost", "/files/2")],
+            |address| if address == "/files/1" { Ok(PNG.to_vec()) } else { Err("gone".into()) },
         );
         // What the next run finds if this one ends while saving them.
-        let warning = launch.record_with_images(&paths, &issue, images, &settings, |images| {
+        launch.record_with_images(&paths, &issue, images, &settings, |images| {
             let left = on_record();
             assert_eq!(left.images_of, Some(issue.to_linked()));
             let why = "- shot, shown as /files/1: Tempest ended before it was saved";
@@ -2319,9 +2350,13 @@ mod tests {
             assert!(left.prompt.ends_with("Be brief"), "{}", left.prompt);
             images.save(&worktree, None)
         });
-        assert_eq!(warning, None);
+        // And if it ends before the agent is started.
         let done = on_record();
         assert_eq!((&done.images_of, &done.prompt), (&None, &launch.prompt));
+        assert_eq!(
+            done.images_warning.as_deref(),
+            Some("The agent did not get 1 image of Linear issue TEM-9: gone")
+        );
         let saved = format!("- @{path}/.tempest/issue-images/image-1.png (shot");
         assert!(done.prompt.contains(&saved), "{}", done.prompt);
         assert!(!done.prompt.contains("Tempest ended"), "{}", done.prompt);
@@ -2329,7 +2364,7 @@ mod tests {
         // Without images there is nothing left to get.
         let none = super::DownloadedImages::default();
         launch.record_with_images(&paths, &issue, none, &settings, |_| panic!("nothing to save"));
-        assert_eq!(on_record().images_of, None);
+        assert_eq!((on_record().images_of, on_record().images_warning), (None, None));
         assert!(!on_record().prompt.contains("images"), "{}", on_record().prompt);
     }
 
@@ -2346,7 +2381,9 @@ mod tests {
             issue_title: "Task".into(),
             agent_kind: tempest_core::types::AgentKind::Claude,
             prompt: "Do it".into(),
+            comments: 0,
             images_of: None,
+            images_warning: None,
             host_remote: None,
             unstarted: mark,
         };
@@ -3183,7 +3220,9 @@ mod tests {
                             issue_title: "Second repo\nticket".into(),
                             agent_kind: tempest_core::types::AgentKind::Claude,
                             prompt: "RECOVERED_PROMPT_FOR_OPS_7".into(),
+                            comments: 0,
                             images_of: None,
+                            images_warning: Some("An image is missing".into()),
                             host_remote: None,
                             unstarted: None,
                         },
@@ -3215,7 +3254,8 @@ mod tests {
         assert_eq!(
             notice(cx),
             Some(format!(
-                "Resumed agent for Linear issue OPS-7 (Second repo ticket) in {}.",
+                "Resumed agent for Linear issue OPS-7 (Second repo ticket) in {}.\n\
+                 An image is missing",
                 repo2.name
             ))
         );

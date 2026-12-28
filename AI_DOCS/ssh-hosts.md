@@ -387,9 +387,16 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `AppCore::MACHINES_RECENT_FOR` (`machines_recent`): one failed or slow look
   changes nothing, but a call that hangs may wait for longer than that. After
   it the hint says that Tempest cannot tell (`Takers::Unknown`), and the
-  worktree is made here. A host asked for by name does not go by this. A failed
-  creation lets the reservation go (`fail_dialog` → `forget_dialog_placement`),
-  so submitting again decides afresh.
+  worktree is made here. A host asked for by name does not go by this. If
+  Automatic may no longer choose the host it chose by the time `place` answers
+  (`AppView::still_stands`: it disconnected meanwhile, or herdr-core has not
+  answered for too long), nothing is stored: `decide_place_without` lets that
+  reservation go and decides again without the host, which is not chosen again
+  for that submission even if it is back (hosts that come and go could otherwise
+  keep it from ever being decided). A host chosen by name is not replaced, and
+  `start_host_worktree` says it is out of reach. A failed creation lets the
+  reservation go (`fail_dialog` → `forget_dialog_placement`), so submitting again
+  decides afresh.
 - **Tickets.** Automatic pickup makes worktrees on hosts too
   (`app_view/ticket_hosts.rs`; see "Tickets for one operating system" in
   `issue-trackers.md`): always for tickets labelled with a system this Mac does

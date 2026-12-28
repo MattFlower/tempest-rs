@@ -21,7 +21,8 @@ use tempest_core::agents::AgentCommand;
 use tempest_core::config::AppConfig;
 use tempest_core::host_os::HostOs;
 use tempest_core::issue::ImageFolder;
-use tempest_hc::{HcClient, RunParams};
+use tempest_hc::windows::NOT_ON_WINDOWS;
+use tempest_hc::{HcClient, HcError, RunParams};
 
 const WITHIN: Duration = Duration::from_secs(120);
 
@@ -297,7 +298,33 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     assert_eq!(saved, format!("{prompt}.\n"));
     client.kill(&terminal).unwrap();
 
-    // 5. Neither its images nor its prompt are changes to commit.
+    // 5. What was not written for Windows is refused, as the first thing done
+    // there on a connection too, though all of it would run.
+    let (there, new) = (format!("{folder}/a.txt"), format!("{folder}/new.txt"));
+    assert_eq!(client.file_read(Some(&machine), &there, None).unwrap().text.trim(), "one");
+    let on = Some(machine.as_str());
+    let run = |client: &HcClient, program: &str| {
+        let argv = [program, "--version"];
+        client.exec_argv(on, &argv, None, &BTreeMap::new(), None, WITHIN).map(drop)
+    };
+    type Attempt<'a> = &'a dyn Fn(&HcClient) -> Result<(), HcError>;
+    let attempts: [(&str, Attempt); 5] = [
+        ("a script", &|client| client.exec(on, ":", None, WITHIN).map(drop)),
+        ("git", &|client| run(client, "git")),
+        ("node", &|client| run(client, "node")),
+        ("reading", &|client| client.file_read(on, &there, None).map(drop)),
+        ("writing", &|client| client.file_write(on, &new, None, b"x").map(drop)),
+    ];
+    for (what, attempt) in attempts {
+        let another = HcClient::connect_socket(&tempest_hc::socket_path("")).unwrap();
+        for _ in 0..2 {
+            let refused = attempt(&another.posix_only()).unwrap_err();
+            assert_eq!(refused.kind(), Some(NOT_ON_WINDOWS), "{what}: {refused}");
+        }
+    }
+    assert_eq!(windows.sh("[ -e \"$1\" ] || echo none", &[&new]).trim(), "none");
+
+    // 6. Neither its images nor its prompt are changes to commit.
     let changed = windows.sh("cd -- \"$1\" && git status --porcelain", &[folder]);
     let mut changed: Vec<&str> = changed.lines().collect();
     changed.sort();

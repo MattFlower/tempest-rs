@@ -2235,6 +2235,9 @@ fn host_canonical_dir(runner: &dyn HostRunner, dir: &str) -> Result<String, Stri
     Ok(resolved)
 }
 
+/// The folder git names for `flag` in `dir`, links resolved. Git is not asked for
+/// a full path: one before 2.31 prints that option back, and does not fail. What
+/// it gives leads there from `dir`, unless `CDPATH` has `cd` look elsewhere first.
 fn host_canonical_git_dir(
     runner: &dyn HostRunner,
     dir: &str,
@@ -2244,7 +2247,7 @@ fn host_canonical_git_dir(
         &[
             "/bin/sh",
             "-c",
-            "p=$(git rev-parse --path-format=absolute \"$1\" 2>/dev/null) || p=$(git rev-parse \"$1\") && cd -P -- \"$p\" && pwd -P",
+            "p=$(git rev-parse \"$1\") && CDPATH= cd -P -- \"$p\" && pwd -P",
             "_",
             flag,
         ],
@@ -4689,6 +4692,32 @@ mod tests {
         let trunc_err =
             host_worktrees::list_worktrees(&fx.runner, fx.host_repo.to_str().unwrap()).unwrap_err();
         assert!(trunc_err.contains("truncated"), "{trunc_err}");
+    }
+
+    #[test]
+    fn a_hand_off_is_checked_by_a_git_that_gives_no_full_paths() {
+        let fx = make_fixture("feat-old-git");
+        let old = host_worktrees::OldGit::new(&fx.runner, &fx.runner.home);
+        let repo = fx.host_repo.to_string_lossy().into_owned();
+        let worktree = fx.host_home.join("side").to_string_lossy().into_owned();
+        run_local_git_ok(&fx.host_repo, &["worktree", "add", "-q", "-b", "side", &worktree])
+            .unwrap();
+        let commit = run_local_git_ok(&fx.host_repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let id = host_git_common_dir_identity(&old, &repo).unwrap();
+        assert_eq!(host_git_common_dir_identity(&fx.runner, &repo), Ok(id.clone()));
+        for (folder, branch) in [(&repo, "main"), (&worktree, "side")] {
+            for flag in ["--show-toplevel", "--git-common-dir", "--git-dir"] {
+                let named = host_canonical_git_dir(&old, folder, flag);
+                assert_eq!(named, host_canonical_git_dir(&fx.runner, folder, flag));
+            }
+            let check = |id: &str| {
+                verify_host_worktree_for_fallback(&old, &repo, folder, id, branch, commit.trim())
+            };
+            assert_eq!(check(&id), Ok(()), "{folder}");
+            let error = check("1:1").unwrap_err();
+            assert!(error.contains("was replaced"), "{error}");
+        }
     }
 
     #[test]

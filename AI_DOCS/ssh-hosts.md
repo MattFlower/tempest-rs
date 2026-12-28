@@ -132,11 +132,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `list_worktrees` says which one is the main checkout (`HostListing::moved`,
   the first git lists), and `sync_worktrees` keeps that entry by the kept path.
   So too when the host could not say where that path leads, or there would be
-  two folders for one checkout; not when it is known to lead to another
-  worktree (`MovedMain::leads_elsewhere`). A main checkout kept by git's path,
-  by an older Tempest, stays; ask `HostFolders::is_main_checkout`, not the
-  folder's own, which only compares paths. Going from a path git gave to a
-  folder in the sidebar, use `HostFolders::kept_path_of`.
+  two folders for one checkout; not when it is known to lead elsewhere, to
+  another worktree or a folder in one (`MovedMain::leads_elsewhere`). A main
+  checkout kept by git's path, by an older Tempest, stays; ask
+  `HostFolders::is_main_checkout`, not the folder's own, which only compares
+  paths. Going from a path git gave to a folder in the sidebar, use
+  `HostFolders::kept_path_of`. An agent moved into such a checkout still starts
+  by git's path (its tab's `shell_cwd`): its transcript was copied for that
+  path, and that is the checkout that was checked.
 - **Linking to a repository here.** A host repository whose remote is a
   local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
   of the scp, `ssh://` and `https://` forms each side has, read from

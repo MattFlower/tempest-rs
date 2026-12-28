@@ -608,7 +608,7 @@ pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing
             Some(MovedMain {
                 kept: repo.to_owned(),
                 path: main.to_owned(),
-                leads_elsewhere: leads_to.is_some_and(|real| real != main && is_listed(&real)),
+                leads_elsewhere: leads_to.is_some_and(|real| real != main),
             })
         }
         None => None,
@@ -2876,6 +2876,9 @@ mod tests {
         // Kept under a link to a worktree, it is not that one that is spared.
         let task = format!("{home}/task");
         assert_eq!(list_worktrees(&runner, &task).unwrap().moved, main(&task, true));
+        // Nor is a folder in the checkout the checkout.
+        let sub = format!("{home}/sub");
+        assert_eq!(list_worktrees(&runner, &sub).unwrap().moved, main(&sub, true));
         let refused = remove_worktree(&runner, &task, &moved, false, None).unwrap_err();
         assert!(refused.contains("main checkout is not removed"), "{refused}");
         assert_eq!(remove_worktree(&runner, &task, &started.created.path, false, None), Ok(None));

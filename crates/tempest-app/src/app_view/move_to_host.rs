@@ -618,6 +618,14 @@ fn inspect_local_agent(
     }
 }
 
+/// Where the agent of a move is to start, when that is not the path its folder is kept by in
+/// the sidebar: in the checkout git was asked about, by git's own path. An exact session is
+/// looked for by that path, and a link at the other could lead elsewhere by now.
+fn start_folder(host_worktree: &str, host_checkout_path: &str) -> Option<String> {
+    let (_, kept_path) = hosts::parse_host_path(host_worktree)?;
+    (kept_path != host_checkout_path).then(|| host_checkout_path.to_owned())
+}
+
 struct MoveExecutionOutcome {
     move_id: String,
     binding: HostTargetBinding,
@@ -895,6 +903,7 @@ impl AppCore {
             };
             let mut tab = PaneTab::new(kind, tab_label);
             tab.terminal_id = Some(host_term_id.clone());
+            tab.shell_cwd = start_folder(&host_wt_path, &outcome.setup.host_worktree_path);
             tab.use_omlx = outcome.use_omlx;
             let carry_description = if let Some(exact_sid) = &outcome.exact_session_id {
                 tab.resume = true;
@@ -2741,6 +2750,8 @@ impl AppView {
                 let host_term_id = uuid::Uuid::new_v4().to_string();
                 let mut tab = PaneTab::new(consumed_fb.agent_kind, consumed_fb.agent_name);
                 tab.terminal_id = Some(host_term_id.clone());
+                tab.shell_cwd =
+                    start_folder(&consumed_fb.host_worktree, &consumed_fb.host_checkout_path);
                 tab.resume = false;
                 tab.session_id = None;
                 let carry_description =
@@ -3013,6 +3024,7 @@ impl AppView {
                 let host_term_id = uuid::Uuid::new_v4().to_string();
                 let mut tab = PaneTab::new(fb.agent_kind, fb.agent_name);
                 tab.terminal_id = Some(host_term_id.clone());
+                tab.shell_cwd = start_folder(&fb.host_worktree, &fb.host_checkout_path);
                 tab.use_omlx = false;
                 let carry_description = if let Some(exact_sid) = &fb.exact_session_id {
                     tab.resume = true;
@@ -5730,11 +5742,11 @@ mod tests {
                 listed,
             },
             copied_transcript_dest: None,
-            agent_kind: None,
+            agent_kind: Some(PaneTabKind::Claude),
             local_agent_terminal_id: None,
             local_agent_session: None,
             local_agent_turn: None,
-            exact_session_id: None,
+            exact_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
             expected_session_sha256: None,
             handoff_prompt: None,
             fallback_handoff_prompt: None,
@@ -5751,8 +5763,14 @@ mod tests {
                     origin: None,
                     managed: false,
                 });
-                let moved = core.complete_move_execution(&local_wt, &local_wt, outcome, cx);
-                assert_eq!(moved, Ok(("ssh://devbox/srv/app".to_owned(), None)));
+                let (folder, terminal) =
+                    core.complete_move_execution(&local_wt, &local_wt, outcome, cx).unwrap();
+                assert_eq!(folder, "ssh://devbox/srv/app");
+                // The agent starts by git's path, which its transcript was copied for.
+                let tab = core.trees[&folder].all_panes()[0].tabs.last().cloned().unwrap();
+                assert_eq!(tab.terminal_id, terminal);
+                assert_eq!(tab.shell_cwd.as_deref(), Some("/data/app"));
+                assert_eq!(start_folder("ssh://devbox/data/app", "/data/app"), None);
                 assert!(core.host_folders.find("ssh://devbox/srv/app").is_some());
                 assert!(core.host_folders.find("ssh://devbox/data/app").is_none());
             });

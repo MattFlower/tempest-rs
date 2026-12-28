@@ -1064,8 +1064,8 @@ pub struct MovedMain {
     pub kept: String,
     /// The path git lists the main checkout by.
     pub path: String,
-    /// Whether the first is known to lead to another of the worktrees, not to
-    /// the main checkout.
+    /// Whether the first is known not to lead to the second, but to another of
+    /// the worktrees, or to a folder in one.
     pub leads_elsewhere: bool,
 }
 
@@ -1092,7 +1092,7 @@ impl HostListing {
     /// kept by: the main checkout by the path the repository is kept under,
     /// even when git lists it by where a link leads. Also when the machine
     /// could not say where it leads, or there would be a second folder for the
-    /// main checkout. Not when it is known to lead to another worktree.
+    /// main checkout. Not when it is known to lead elsewhere.
     pub fn kept_path<'a>(&self, repo_path: &'a str, listed: &'a str) -> &'a str {
         let moved = self.moved.as_ref().filter(|moved| moved.kept == repo_path);
         match moved.filter(|moved| !moved.leads_elsewhere && moved.path == listed) {

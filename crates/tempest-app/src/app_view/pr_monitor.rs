@@ -791,6 +791,9 @@ esac
         // Archiving the worktree stops the monitor. If it is kept after all, the
         // monitor goes on, and the draft that was not sent is still there. So is
         // a comment that came while no agent was connected.
+        // Closed for every copy of it: a program another test is starting just
+        // now has one for a moment, and would pass for the agent.
+        reader.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
         drop(reader);
         core.read_with(cx, |c, _| {
             let socket = c.pr_monitor.socket.as_ref().unwrap();

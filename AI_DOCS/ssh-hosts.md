@@ -350,13 +350,21 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   travel in the variable `TEMPEST_SH`: as arguments they would be quoted for
   Windows and read back by MSYS' rules, which lose a `'`, expand `*` and turn
   `/c/x` into `C:/x`. Windows takes at most 32,767 characters of either, so send
-  what may be long as input. `RunParams` (terminals) is **not** translated.
+  what may be long as input. `RunParams` (terminals) is **not** translated. No
+  locale is set there, so a script that looks at letters outside ASCII sets
+  `LC_ALL=C.UTF-8` first.
 - **Paths are `C:/Users/me`**, as git prints them: `ssh://box/C:/Users/me/app`.
   `hosts::is_full_path_there` is the check for "absolute there"; never
   `starts_with('/')`. The shell itself would say `/c/Users/me`, which nothing
   else there understands, so scripts get a `$HOME` and a `pwd` that say `C:/…`.
   A repository's prepare script runs in a login shell of its own (Git Bash),
   where `pwd` is the usual one.
+- **Capitals**: a folder there usually answers to its name in any, but that is
+  set per folder, so never compare paths without regard to them. Add a Folder
+  asks the host (`find_folder_line`), which prints the path in the capitals the
+  folders really have. The path is the folder's identity, so one kept in other
+  capitals is not renamed: `HostFolders::alike` finds those, and the host says
+  whether one of them is the same folder.
 - **Helpers**: there are none; `probe_host_helpers` answers
   `Unsupported { os: "Windows", … }`, which is also how tickets know the host.
 - **Agents** (`tempest-control/src/windows_agent.rs`): there is no login shell to

@@ -488,64 +488,108 @@ async fn no_message_is_left_with_a_core_that_would_not_withdraw_it() {
     wait("the key to arrive", || rig.logged("line ") == 1).await;
 }
 
-/// An agent on another machine, reached by a command instead of ssh.
+/// Another machine, `far`: a second core, reached by a command instead of ssh.
+struct Far {
+    core: ScratchCore,
+    /// Somebody at that machine, whatever becomes of the connection to it.
+    there: tempest_hc::HcClient,
+    link: PathBuf,
+    root: tempfile::TempDir,
+}
+
+impl Far {
+    async fn start(rig: &Rig) -> Far {
+        Far::start_with(rig, |_| None).await
+    }
+
+    /// With the directory `first` gives, if any, before all others on the
+    /// `PATH` of what runs there.
+    async fn start_with(rig: &Rig, first: impl FnOnce(&Path) -> Option<PathBuf>) -> Far {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let hc = find_hc(&path).unwrap();
+        let root = tempfile::Builder::new().prefix("tqf").tempdir_in("/tmp").unwrap();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("tqf-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let core = ScratchCore::watch_far(&hc, &name, root.path(), &rig.scratch._core);
+        let socket = core.socket();
+        let first = first(root.path());
+        let started = std::process::Command::new(&hc)
+            .args(["server", "start"])
+            .env("HC_SESSION", &name)
+            .env("XDG_STATE_HOME", root.path())
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("HC_SOCKET", &socket)
+            .env("PATH", first.map_or(path.clone(), |dir| format!("{}:{path}", dir.display())))
+            .output()
+            .unwrap();
+        assert!(started.status.success());
+        let link = root.path().join("link.sh");
+        std::fs::write(
+            &link,
+            format!(
+                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
+                root.path().display(),
+                socket.display()
+            ),
+        )
+        .unwrap();
+        let client = &rig.scratch.client;
+        client.add_machine_via(&format!("sh {}", link.display()), "far", Some(&name)).unwrap();
+        wait("connected", || {
+            client
+                .machines()
+                .is_ok_and(|all| all.iter().any(|m| m.name == "far" && m.is_connected()))
+        })
+        .await;
+        let there = core.connect().unwrap();
+        Far { core, there, link, root }
+    }
+
+    /// Start an agent there with this id.
+    async fn launch(&self, rig: &Rig, id: &str) {
+        let agent = rig.scratch.dir.path().join("fake-agent");
+        let run = RunParams {
+            argv: vec!["/bin/sh".into(), "-lic".into(), format!("exec '{}'", agent.display())],
+            cwd: Some("/tmp".into()),
+            labels: BTreeMap::from([
+                (labels::OWNER.to_owned(), "1".to_owned()),
+                (labels::TERMINAL.to_owned(), id.to_owned()),
+                (labels::KIND.to_owned(), "claude".to_owned()),
+                (labels::WORKTREE.to_owned(), "ssh://far/tmp".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some("far".into()),
+            ..Default::default()
+        };
+        rig.scratch.client.run(run).unwrap();
+        rig.until(id, "ready", |screen| {
+            text(screen).contains("ready") && screen["inputRefused"].is_null()
+        })
+        .await;
+    }
+
+    /// Type into an agent at that machine itself.
+    fn typist(&self, rig: &Rig, id: &str) -> tempest_hc::Attachment {
+        let address = rig.scratch.address_of(id);
+        let address = address.strip_prefix("far/").unwrap();
+        self.there.attach(address, 80, 24, 0, Box::new(Nothing)).unwrap()
+    }
+}
+
+/// An agent on another machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agents_on_hosts_are_read_and_answered_too() {
+    if skipped_for_old_hc(WITHDRAWS) {
+        return;
+    }
     let Some(rig) = Rig::start().await else {
         eprintln!("skipped: hc is not installed");
         return;
     };
-    let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
-    let root = tempfile::Builder::new().prefix("tqf").tempdir_in("/tmp").unwrap();
-    let name = format!("tqf-{}", std::process::id());
-    let _far = ScratchCore::watch_far(&hc, &name, root.path(), &rig.scratch._core);
-    let socket = tempest_hc::scratch_socket(root.path(), &name);
-    let started = std::process::Command::new(&hc)
-        .args(["server", "start"])
-        .env("HC_SESSION", &name)
-        .env("XDG_STATE_HOME", root.path())
-        .env_remove("XDG_RUNTIME_DIR")
-        .env("HC_SOCKET", &socket)
-        .output()
-        .unwrap();
-    assert!(started.status.success());
-    let link = root.path().join("link.sh");
-    std::fs::write(
-        &link,
-        format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
-            root.path().display(),
-            socket.display()
-        ),
-    )
-    .unwrap();
-    let client = &rig.scratch.client;
-    client.add_machine_via(&format!("sh {}", link.display()), "far", Some(&name)).unwrap();
-    wait("connected", || {
-        client.machines().is_ok_and(|all| all.iter().any(|m| m.name == "far" && m.is_connected()))
-    })
-    .await;
-    let agent = rig.scratch.dir.path().join("fake-agent");
+    let far = Far::start(&rig).await;
     let id = "far-agent-1";
-    let run = RunParams {
-        argv: vec!["/bin/sh".into(), "-lic".into(), format!("exec '{}'", agent.display())],
-        cwd: Some("/tmp".into()),
-        labels: BTreeMap::from([
-            (labels::OWNER.to_owned(), "1".to_owned()),
-            (labels::TERMINAL.to_owned(), id.to_owned()),
-            (labels::KIND.to_owned(), "claude".to_owned()),
-            (labels::WORKTREE.to_owned(), "ssh://far/tmp".to_owned()),
-        ]),
-        cols: 80,
-        rows: 24,
-        on: Some("far".into()),
-        ..Default::default()
-    };
-    client.run(run).unwrap();
-    rig.until(id, "ready", |screen| {
-        text(screen).contains("ready") && screen["inputRefused"].is_null()
-    })
-    .await;
+    far.launch(&rig, id).await;
     let (status, reply) = rig.send(id, "ask").await;
     assert_eq!(status, 200, "{reply}");
     let asks = rig
@@ -562,32 +606,13 @@ async fn agents_on_hosts_are_read_and_answered_too() {
     assert_eq!((status, reply["stopped"].as_bool()), (200, Some(true)), "{reply}");
     let (status, _) = rig.say(id, "seen", &json!({ "turn": 1 })).await;
     assert_eq!(status, 200);
-    // A message that waits there while it becomes a shell cannot be taken
-    // back from here, and the phone is not told that it was.
-    typed(rig.send(id, "soon-a-shell").await);
-    let address = rig.scratch.address_of(id);
-    let draft = client.attach(&address, 80, 24, 0, Box::new(Nothing)).unwrap();
-    draft.write(b"half a thought");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (status, reply) = rig.send(id, "echo late").await;
-    assert_eq!((status, kind(&reply)), (409, "delivery_unknown"), "{reply}");
-    let message = reply["error"]["message"].as_str().unwrap();
-    assert!(message.contains("may still be typed there"), "{message}");
-    drop(draft);
+    typed(rig.send(id, "become-a-shell").await);
     rig.until(id, "a shell", |screen| screen["inputRefused"] == "shell_input_off").await;
     rig.nothing_can_be_typed(id, 403, "shell_input_off").await;
 
     // Out of reach, it says so.
-    std::fs::write(&link, "exit 1\n").unwrap();
-    let stopped = std::process::Command::new(&hc)
-        .args(["server", "stop"])
-        .env("HC_SESSION", &name)
-        .env("XDG_STATE_HOME", root.path())
-        .env_remove("XDG_RUNTIME_DIR")
-        .env("HC_SOCKET", &socket)
-        .output()
-        .unwrap();
-    assert!(stopped.status.success());
+    std::fs::write(&far.link, "exit 1\n").unwrap();
+    far.core.stop();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (status, reply) = rig.send(id, "anyone?").await;
@@ -597,6 +622,154 @@ async fn agents_on_hosts_are_read_and_answered_too() {
         assert!(Instant::now() < deadline, "{status} {reply}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A message that waits on another machine for a draft there is withdrawn
+/// there if the agent turns into a shell meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_waiting_on_a_host_is_not_typed_into_what_became_a_shell() {
+    if skipped_for_old_hc(WITHDRAWS) {
+        return;
+    }
+    let Some(rig) = Rig::start().await else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let far = Far::start(&rig).await;
+    let id = "far-agent-2";
+    far.launch(&rig, id).await;
+    let draft = far.typist(&rig, id);
+    typed(rig.send(id, "soon-a-shell").await);
+    draft.write(b"half a thought");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pwned = far.root.path().join("pwned");
+    let (status, reply) = rig.send(id, &format!("touch {}", pwned.display())).await;
+    assert_eq!((status, kind(&reply)), (409, "delivery_unknown"), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("so it was withdrawn"), "{message}");
+    // With the draft out of the way, nothing is left to be typed.
+    draft.write(b"\x15\r");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = rig.screen(id).await;
+    assert_eq!(after["inputRefused"], "shell_input_off");
+    assert!(!text(&after).contains("pwned"), "{after:#}");
+    assert!(!pwned.exists());
+}
+
+/// So is one whose phone is removed meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_waiting_on_a_host_goes_with_its_phone() {
+    if skipped_for_old_hc(WITHDRAWS) {
+        return;
+    }
+    let Some(rig) = Rig::start().await else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let far = Far::start(&rig).await;
+    let id = "far-agent-3";
+    far.launch(&rig, id).await;
+    let draft = far.typist(&rig, id);
+    draft.write(b"half a thought");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let body = rig.body(json!({ "text": "from a removed phone" }));
+    let path = format!("/v1/agents/{id}/send");
+    // Its connection may be closed before there is an answer.
+    let asked = rig.daemon.try_say(&path, &rig.token, body);
+    let remove = async {
+        // It is waiting by then.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(rig.daemon.files.remove_phone(&rig.phone.id).unwrap());
+    };
+    let (answer, ()) = tokio::join!(asked, remove);
+    assert!(answer.is_none_or(|(status, _)| status != 200));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    draft.write(b"\x15\r");
+    wait("the draft to be cleared", || rig.logged("line ") == 1).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.log(), ["line "]);
+}
+
+/// And one on a machine that cannot be told any more: it withdraws the
+/// message by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_waiting_on_a_host_goes_with_the_connection() {
+    if skipped_for_old_hc(WITHDRAWS) {
+        return;
+    }
+    let Some(rig) = Rig::start().await else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let far = Far::start(&rig).await;
+    let id = "far-agent-4";
+    far.launch(&rig, id).await;
+    let draft = far.typist(&rig, id);
+    draft.write(b"half a thought");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lose = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        std::fs::write(&far.link, "exit 1\n").unwrap();
+        rig.scratch.client.remove_machine("far").unwrap();
+    };
+    let ((status, reply), ()) = tokio::join!(rig.send(id, "from nowhere"), lose);
+    assert_eq!((status, kind(&reply)), (409, "delivery_unknown"), "{reply}");
+    // It waits ten seconds to hear from here.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    draft.write(b"\x15\r");
+    wait("the draft to be cleared", || rig.logged("line ") == 1).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.log(), ["line "]);
+}
+
+/// A machine whose herdr-core would type a message after it was withdrawn is
+/// sent none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_message_is_left_on_a_host_that_would_not_withdraw_it() {
+    let Some(rig) = Rig::start().await else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // What runs there finds an `hc` that says so of the core.
+    let far = Far::start_with(&rig, |root| {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys
+core = subprocess.Popen(["{}"] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+for line in sys.stdin.buffer:
+    core.stdin.write(line)
+    answer = json.loads(core.stdout.readline())
+    if "version" in answer.get("result", {{}}):
+        answer["result"]["version"] = "0.1.19"
+    print(json.dumps(answer), flush=True)
+"#,
+            hc.display()
+        );
+        std::fs::write(bin.join("hc"), script).unwrap();
+        std::fs::set_permissions(bin.join("hc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(bin)
+    })
+    .await;
+    let id = "far-agent-5";
+    far.launch(&rig, id).await;
+    // Nor when shells may be typed into: a removed phone's is withdrawn too.
+    for shells in [false, true] {
+        rig.daemon.allow_shells(shells);
+        let (status, reply) = rig.send(id, "touch pwned").await;
+        assert_eq!((status, kind(&reply)), (409, "herdr_core_too_old"), "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        let command = format!("HC_SESSION={} hc machine update far`", rig.scratch._core.session());
+        assert!(message.contains("0.1.20 or later on far,"), "{message}");
+        assert!(message.contains(&command), "{message}");
+    }
+    // Longer than a message waits for nobody to be typing.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(rig.log().is_empty(), "{:?}", rig.log());
 }
 
 /// Write the fixtures with what changes from run to run made fixed.

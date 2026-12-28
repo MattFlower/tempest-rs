@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tempest_control::service::{Caller, Control};
+use tempest_control::service::{Caller, Control, Withdrawal};
 use tempest_control::text::sanitize_message;
 use tempest_control::types::{AgentKind, ControlError, SendMessageParams};
 use tempest_core::companion::Files;
@@ -44,6 +44,9 @@ const KEY_TIMEOUT: Duration = Duration::from_secs(20);
 const REDRAW: Duration = Duration::from_millis(300);
 /// How often a message that waits is looked after.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How long another machine has to take a message back before the connection
+/// is given up. It then does so by itself, for want of a word from here.
+const TAKES_BACK_WITHIN: Duration = Duration::from_secs(5);
 /// How long an agent has to stop after each Esc.
 const STOPS_WITHIN: Duration = Duration::from_millis(1500);
 
@@ -106,19 +109,42 @@ fn needs_input() -> Failure {
     )
 }
 
-/// The core at `socket` would type a message after it was withdrawn. Names
-/// its session: a plain `hc update` restarts only the core of `hc`'s own
-/// default session, and leaves this one as old as it was.
+/// The core at `socket` would type a message after it was withdrawn.
 fn core_too_old(socket: &Path) -> Failure {
-    let session = socket.file_stem().unwrap_or_default().to_string_lossy();
+    too_old_to_send("", &update_command(socket))
+}
+
+/// The core on `machine` would. The core at `socket`, which reaches it, copies
+/// its own `hc` there, so that one must be new enough first.
+fn host_core_too_old(socket: &Path, itself_too_old: bool, machine: &str) -> Failure {
+    let session = session_of(socket);
+    let first =
+        if itself_too_old { format!("{} && ", update_command(socket)) } else { String::new() };
+    too_old_to_send(
+        &format!(" on {machine}"),
+        &format!("{first}HC_SESSION={session} hc machine update {machine}"),
+    )
+}
+
+fn too_old_to_send(on: &str, command: &str) -> Failure {
     failure(
         StatusCode::CONFLICT,
         "herdr_core_too_old",
         format!(
-            "Sending messages needs herdr-core 0.1.20 or later, so nothing was typed. \
-             Run `HC_SESSION={session} hc update` on the Mac"
+            "Sending messages needs herdr-core 0.1.20 or later{on}, so nothing was typed. \
+             Run `{command}` on the Mac"
         ),
     )
+}
+
+/// Names the core's session: a plain `hc update` restarts only the core of
+/// `hc`'s own default session, and leaves this one as old as it was.
+fn update_command(socket: &Path) -> String {
+    format!("HC_SESSION={} hc update", session_of(socket))
+}
+
+fn session_of(socket: &Path) -> std::borrow::Cow<'_, str> {
+    socket.file_stem().unwrap_or_default().to_string_lossy()
 }
 
 fn delivery_unknown(message: &str) -> Failure {
@@ -552,8 +578,9 @@ impl Agents {
         }
         // It may have to wait for a draft, which cannot be told from here,
         // and an older core types it even after it is withdrawn. (On another
-        // machine that machine's core does the waiting, and none withdraws.)
-        if !address.contains('/') && !client.withdraws_on_hang_up() {
+        // machine that machine's core does the waiting, and is asked there.)
+        let host = address.split_once('/').map(|(machine, _)| machine);
+        if host.is_none() && !client.withdraws_on_hang_up() {
             return Err(core_too_old(&self.core.socket));
         }
         if cut_off(ended) {
@@ -575,6 +602,8 @@ impl Agents {
         // Nobody in particular: the user, not an agent.
         let caller = Caller { cwd: "/".into(), ..Caller::default() };
         let mut control = Control::new(client.clone(), self.paths.clone(), caller);
+        let withdrawal = Withdrawal::default();
+        control.withdrawal = Some(withdrawal.clone());
         self.note_typing(id);
         let done = AtomicBool::new(false);
         let withdrawn = AtomicBool::new(false);
@@ -593,6 +622,14 @@ impl Agents {
                             && (needs_shells || became_a_shell(&watcher, &address, kind)))
                     {
                         withdrawn.store(true, Ordering::Release);
+                        if host.is_some() {
+                            // Not heard of there if this hung up at once.
+                            withdrawal.withdraw();
+                            let until = Instant::now() + TAKES_BACK_WITHIN;
+                            while !done.load(Ordering::Acquire) && Instant::now() < until {
+                                std::thread::park_timeout(LOOK_AGAIN);
+                            }
+                        }
                         client.hang_up();
                         return;
                     }
@@ -605,15 +642,30 @@ impl Agents {
         });
         match sent {
             Ok(_) => Ok(()),
-            // The waiting is done on the host, which does not hear of it.
-            Err(_) if withdrawn.load(Ordering::Acquire) && address.contains('/') => {
+            Err(error) if error.code == "herdr_core_too_old" => Err(host_core_too_old(
+                &self.core.socket,
+                !client.withdraws_on_hang_up(),
+                host.unwrap_or_default(),
+            )),
+            // The waiting is done on the host, which did not say that it
+            // heard of it.
+            Err(error)
+                if withdrawn.load(Ordering::Acquire)
+                    && host.is_some()
+                    && error.code != "withdrawn" =>
+            {
                 Err(delivery_unknown(
                     "The message stopped being allowed while it waited to be typed. The \
-                     agent is on another machine, so it may still be typed there",
+                     agent's machine did not confirm that it was withdrawn, so it may still be \
+                     typed there",
                 ))
             }
             Err(_) if withdrawn.load(Ordering::Acquire) => Err(delivery_unknown(
                 "The message stopped being allowed while it waited to be typed, so it was withdrawn",
+            )),
+            Err(error) if error.code == "withdrawn" => Err(delivery_unknown(
+                "The agent's machine heard nothing from the Mac while the message waited to be \
+                 typed, so it was withdrawn",
             )),
             Err(error) => Err(control_failure(error)),
         }

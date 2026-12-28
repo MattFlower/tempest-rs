@@ -425,7 +425,7 @@ fn companion(args: &[String]) -> i32 {
     // whatever TEMPEST_CONFIG_DIR says (Tempest sets it in its terminals).
     let report = tempest_core::companion::Report::gather(&tempest_core::companion::launchd_paths());
     if json {
-        println!("{}", serde_json::to_string_pretty(&report.json()).unwrap_or_default());
+        println!("{}", cli::terminal_json(&report.json()));
     } else {
         print!("{}", report.text());
     }

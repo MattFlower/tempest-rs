@@ -295,6 +295,17 @@ impl Daemon {
         token: Option<&str>,
         body: Option<&Value>,
     ) -> (u16, Value) {
+        parse(&self.exchange(method, path, token, body).await)
+    }
+
+    /// What is answered, as it comes; nothing if the connection is closed first.
+    async fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> Vec<u8> {
         let mut stream = self.connect().await;
         let auth =
             token.map(|token| format!("Authorization: Bearer {token}\r\n")).unwrap_or_default();
@@ -310,7 +321,7 @@ impl Daemon {
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut reply = Vec::new();
         let _ = stream.read_to_end(&mut reply).await;
-        parse(&reply)
+        reply
     }
 
     pub async fn get(&self, path: &str, token: Option<&str>) -> (u16, Value) {
@@ -324,6 +335,12 @@ impl Daemon {
     /// A post by a phone with a session.
     pub async fn say(&self, path: &str, token: &str, body: Value) -> (u16, Value) {
         self.request("POST", path, Some(token), Some(&body)).await
+    }
+
+    /// [`Self::say`], for a phone that may be cut off before it is answered.
+    pub async fn try_say(&self, path: &str, token: &str, body: Value) -> Option<(u16, Value)> {
+        let reply = self.exchange("POST", path, Some(token), Some(&body)).await;
+        (!reply.is_empty()).then(|| parse(&reply))
     }
 
     /// Pair `phone` with a fresh code, allowed on the Mac.

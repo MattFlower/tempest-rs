@@ -79,6 +79,13 @@ const ROWS: u16 = 36;
 /// Self-expires in 5 s if never attached (`rm: true`), and exits immediately on
 /// `ABORT` over its bound stdin channel — so the Mac never has to call `hc.kill`
 /// by mutable `alias/tN` address.
+///
+/// `ABORT` also withdraws a message that still waits for a person's draft: the
+/// helper kills its `hc connect`, and this host's core (from 0.1.20; `READY`
+/// says which runs) then never types it. The helper answers `withdrawn`, or
+/// with the core's own answer if that came first. Nothing tells the helper
+/// that the Mac is gone, so with `quiet_limit` in the metadata it withdraws
+/// the message as well after that many seconds without a word (`KEEP`).
 const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import base64, errno, json, os, re, select, shutil, stat, subprocess, sys, time, tty, uuid
 
 nonce = sys.argv[1]
@@ -341,7 +348,11 @@ try:
         emit("ACK:ERR:remote_send_failed:hello failed;")
         sys.exit(0)
     core_id = (hello.get("result") or {}).get("core", {}).get("id") or ""
-    emit(f"READY:{core_id}:{nonce};")
+    # Not to be repaired: one that is not clearly a version is none.
+    version = str((hello.get("result") or {}).get("version") or "")
+    if not re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", version):
+        version = ""
+    emit(f"READY:{core_id}:{nonce}:{version};")
 
     # Phase 1: receive metadata ONLY (`VERIFY:<b64_meta>\n`) — ZERO body bytes —
     # and prove both `core_id` and the exact live target terminal identity on
@@ -367,6 +378,7 @@ try:
     sender_label_key = payload.get("sender_label_key") or ""
     label_only = bool(payload.get("label_only", False))
     force = bool(payload.get("force", False))
+    quiet_limit = payload.get("quiet_limit")
 
     if not expected_core_id or core_id != expected_core_id:
         emit("ACK:ERR:target_changed:remote core id mismatch;")
@@ -424,6 +436,7 @@ try:
         sys.exit(0)
     if not line2 or not line2.startswith(b"BODY:"):
         sys.exit(0)
+    heard = time.monotonic()
     text_bytes = base64.b64decode(line2[5:])
     if len(text_bytes) > MAX_MSG_BYTES:
         emit("ACK:ERR:invalid_request:message exceeds maximum size;")
@@ -448,6 +461,56 @@ try:
         emit("ACK:ERR:multiline_unsafe:refusing to send raw newlines to remote terminal;")
         sys.exit(0)
 
+    def answered(line):
+        global msg_fname
+        sent = json.loads(line.decode("utf-8"))
+        if "error" in sent:
+            cleanup_written()
+            kind = (sent["error"].get("data") or {}).get("kind")
+            if kind == "blocked":
+                emit("ACK:ERR:agent_needs_input:blocked;")
+            elif kind in ("not_found", "finished"):
+                emit("ACK:ERR:agent_not_running:not running;")
+            else:
+                msg = str(sent["error"].get("message", "send failed")).replace(";", " ").replace("\n", " ")
+                emit(f"ACK:ERR:remote_send_failed:{msg};")
+        else:
+            if sender_id and sender_label_key:
+                try:
+                    rpc_line(
+                        send_proc,
+                        4,
+                        "terminal.label",
+                        {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
+                    )
+                except Exception:
+                    pass
+            if msg_dir_fd is not None and msg_fname is not None:
+                prune_messages_dir(msg_dir_fd, msg_fname)
+                msg_fname = None
+            emit("ACK:OK;")
+        sys.exit(0)
+
+    # What the Mac says from here on. It may have come with the body's end, and
+    # in pieces.
+    ctrl = in_buf
+
+    def told_to_stop():
+        global heard
+        chunk = os.read(0, 4096)
+        heard = time.monotonic()
+        ctrl.extend(chunk)
+        stop = not chunk or b"ABORT" in ctrl
+        del ctrl[:-8]
+        return stop
+
+    stop = b"ABORT" in ctrl or (select.select([0], [], [], 0)[0] and told_to_stop())
+    # Putting the message in a file may have taken long.
+    if stop or (quiet_limit is not None and time.monotonic() - heard >= quiet_limit):
+        cleanup_written()
+        emit("ACK:ERR:withdrawn:;")
+        sys.exit(0)
+
     # Issue real `terminal.send` on `send_proc` (preserving `draft_wait` and
     # `blocked`) while also watching stdin (fd 0) for bound-channel `ABORT`.
     # Once `terminal.send` has been written to `send_proc`, only a definite
@@ -467,14 +530,17 @@ try:
     send_buf = bytearray()
     send_deadline = time.monotonic() + 85.0
     while True:
-        rem = send_deadline - time.monotonic()
+        now = time.monotonic()
+        rem = send_deadline - now
         if rem <= 0:
             emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
             sys.exit(0)
+        stop = False
+        if quiet_limit is not None:
+            quiet_rem = heard + quiet_limit - now
+            stop = quiet_rem <= 0
+            rem = max(0, min(rem, quiet_rem))
         r, _, _ = select.select([send_fd, 0], [], [], rem)
-        if not r:
-            emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
-            sys.exit(0)
         if send_fd in r:
             chunk = os.read(send_fd, 65536)
             if not chunk:
@@ -483,38 +549,19 @@ try:
             send_buf.extend(chunk)
             nl = send_buf.find(b"\n")
             if nl != -1:
-                sent = json.loads(bytes(send_buf[:nl]).decode("utf-8"))
-                if "error" in sent:
-                    cleanup_written()
-                    kind = (sent["error"].get("data") or {}).get("kind")
-                    if kind == "blocked":
-                        emit("ACK:ERR:agent_needs_input:blocked;")
-                    elif kind in ("not_found", "finished"):
-                        emit("ACK:ERR:agent_not_running:not running;")
-                    else:
-                        msg = str(sent["error"].get("message", "send failed")).replace(";", " ").replace("\n", " ")
-                        emit(f"ACK:ERR:remote_send_failed:{msg};")
-                else:
-                    if sender_id and sender_label_key:
-                        try:
-                            rpc_line(
-                                send_proc,
-                                4,
-                                "terminal.label",
-                                {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
-                            )
-                        except Exception:
-                            pass
-                    if msg_dir_fd is not None and msg_fname is not None:
-                        prune_messages_dir(msg_dir_fd, msg_fname)
-                        msg_fname = None
-                    emit("ACK:OK;")
-                sys.exit(0)
+                answered(bytes(send_buf[:nl]))
         if 0 in r:
-            ctrl_chunk = os.read(0, 4096)
-            if not ctrl_chunk or b"ABORT" in ctrl_chunk:
-                send_proc.kill()
-                sys.exit(0)
+            stop = told_to_stop()
+        if stop:
+            # Hanging up withdraws it, unless the core has answered already.
+            send_proc.kill()
+            send_proc.wait(timeout=2)
+            send_buf.extend(send_proc.stdout.read())
+            nl = send_buf.find(b"\n")
+            if nl != -1:
+                answered(bytes(send_buf[:nl]))
+            emit("ACK:ERR:withdrawn:;")
+            sys.exit(0)
 except Exception as e:
     if not dispatched:
         cleanup_written()
@@ -556,10 +603,18 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 enum HelperEvent {
-    Ready { core_id: String, nonce: String },
+    /// `version` is that of the core running there; empty if it did not say.
+    Ready {
+        core_id: String,
+        nonce: String,
+        version: String,
+    },
     Verified,
     AckOk,
-    AckErr { code: String, message: String },
+    AckErr {
+        code: String,
+        message: String,
+    },
     Closed,
 }
 
@@ -593,11 +648,13 @@ impl HelperSink {
             && let Some(end) = clean[pos..].find(';')
         {
             let body = &clean[pos + 6..pos + end];
-            if let Some((core_id, nonce)) = body.split_once(':') {
+            if let Some((core_id, rest)) = body.split_once(':') {
+                let (nonce, version) = rest.split_once(':').unwrap_or((rest, ""));
                 self.sent_ready = true;
                 let _ = self.tx.send(HelperEvent::Ready {
                     core_id: core_id.trim().to_owned(),
                     nonce: nonce.trim().to_owned(),
+                    version: version.trim().to_owned(),
                 });
             }
         }
@@ -649,6 +706,34 @@ fn machine_id_for_address(hc: &HcClient, address: &str) -> Option<String> {
 /// `terminal.send` waits out a person's unfinished draft for up to a
 /// minute before it gives its answer.
 const SEND_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Takes back a message that [`Control::send`] is having typed on an SSH host
+/// (see [`Control::withdrawal`]). Copies are one and the same.
+#[derive(Clone, Debug, Default)]
+pub struct Withdrawal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Withdrawal {
+    /// The message is not to be typed any more, if it has not been yet. The
+    /// `send` under way then ends, with the code `withdrawn` once the host has
+    /// said that it will not be.
+    pub fn withdraw(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_withdrawn(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// How often a send that can be withdrawn looks whether it was.
+const WITHDRAWN_POLL: Duration = Duration::from_millis(50);
+/// How long the helper on a host has to say what became of a message that was
+/// withdrawn.
+const WITHDRAWN_WITHIN: Duration = Duration::from_secs(3);
+/// How often the helper is told that a message that can be withdrawn is still
+/// wanted, and how many seconds it waits for that before it withdraws it.
+const KEEP_EVERY: Duration = Duration::from_secs(1);
+const QUIET_LIMIT_SECS: u64 = 10;
 
 /// Context present when `tempest` / `tempest mcp` runs inside an SSH host
 /// terminal managed by Tempest on another machine.
@@ -957,6 +1042,12 @@ pub struct Control {
     /// Optional binary resolver override for host launches (used in tests so
     /// host launches never invoke the real system agent CLIs).
     pub host_path_resolver: Option<PathResolver>,
+    /// Set for a message to an agent on an SSH host that must not be typed
+    /// once it is withdrawn, or once that host cannot hear from here. It is
+    /// refused with `herdr_core_too_old`, before it is sent there, if the core
+    /// running there would type it all the same. (On this machine,
+    /// [`HcClient::hang_up`] withdraws one.)
+    pub withdrawal: Option<Withdrawal>,
     manager: Option<WorktreeManager>,
     /// Optional test hook invoked immediately before launching the remote
     /// handshake helper, allowing integration tests to deterministically
@@ -996,6 +1087,7 @@ impl Control {
             host_change_review: ChangeReviewMode::Off,
             host_env: BTreeMap::new(),
             host_path_resolver: None,
+            withdrawal: None,
             manager: None,
             before_remote_send_hook: None,
             before_machine_id_lookup_hook: None,
@@ -3978,7 +4070,7 @@ impl Control {
                 // Wait for our verified helper to report its local `core.id`
                 // BEFORE releasing a single byte of the message payload.
                 let handshake_deadline = Instant::now() + Duration::from_secs(10);
-                let verified = loop {
+                let (verified, core_version) = loop {
                     let Some(rem) = handshake_deadline.checked_duration_since(Instant::now())
                     else {
                         let _ = stream.write_checked(b"ABORT\n");
@@ -3990,8 +4082,8 @@ impl Control {
                         ));
                     };
                     match events.recv_timeout(rem) {
-                        Ok(HelperEvent::Ready { core_id, nonce: got_nonce }) => {
-                            break got_nonce == nonce && core_id == expected_core_id;
+                        Ok(HelperEvent::Ready { core_id, nonce: got_nonce, version }) => {
+                            break (got_nonce == nonce && core_id == expected_core_id, version);
                         }
                         Ok(HelperEvent::AckErr { code, message }) => {
                             stream.detach();
@@ -4020,11 +4112,34 @@ impl Control {
                         format!("SSH target for {machine_name} changed; send refused."),
                     ));
                 }
+                if self.withdrawal.is_some()
+                    && !tempest_hc::version_withdraws_on_hang_up(&core_version)
+                {
+                    let _ = stream.write_checked(b"ABORT\n");
+                    stream.detach();
+                    return Err(ControlError::new(
+                        409,
+                        "herdr_core_too_old",
+                        format!(
+                            "The herdr-core running on {machine_name} is too old to withdraw a message, so nothing was typed."
+                        ),
+                    ));
+                }
+                let is_withdrawn =
+                    || self.withdrawal.as_ref().is_some_and(Withdrawal::is_withdrawn);
+                let withdrawn = || {
+                    ControlError::new(
+                        409,
+                        "withdrawn",
+                        format!("The message to {} was withdrawn.", target.id),
+                    )
+                };
 
                 // Helper error mapper shared across Phase 1 (VERIFY) and Phase 2 (BODY).
                 let map_ack_err = |code: String, message: String| -> ControlError {
                     match code.as_str() {
                         "agent_needs_input" => blocked(),
+                        "withdrawn" => withdrawn(),
                         "agent_not_running" => ControlError::new(
                             409,
                             "agent_not_running",
@@ -4078,6 +4193,7 @@ impl Control {
                     "sender_id": sender.as_ref().map(|s| s.id.as_str()),
                     "sender_label_key": labels::SENDER,
                     "force": params.now,
+                    "quiet_limit": self.withdrawal.is_some().then_some(QUIET_LIMIT_SECS),
                 })
                 .to_string();
                 let verify_line = format!("VERIFY:{}\n", base64_encode(meta_json.as_bytes()));
@@ -4138,14 +4254,27 @@ impl Control {
                     ));
                 }
                 for chunk in body_line.as_bytes().chunks(4096) {
+                    // The helper types nothing until the line has ended, and
+                    // soon gives up waiting for that.
+                    if is_withdrawn() {
+                        stream.detach();
+                        return Err(withdrawn());
+                    }
                     if let Err(err) = stream.write_checked(chunk) {
                         stream.detach();
                         return Err(hc_error(err));
                     }
                 }
 
-                let ack_deadline = Instant::now() + SEND_TIMEOUT;
+                let mut ack_deadline = Instant::now() + SEND_TIMEOUT;
+                let mut aborted = false;
+                let mut last_word = Instant::now();
                 let ack = loop {
+                    if !aborted && is_withdrawn() {
+                        aborted = true;
+                        let _ = stream.write_checked(b"ABORT\n");
+                        ack_deadline = Instant::now() + WITHDRAWN_WITHIN;
+                    }
                     let Some(rem) = ack_deadline.checked_duration_since(Instant::now()) else {
                         let _ = stream.write_checked(b"ABORT\n");
                         stream.detach();
@@ -4158,7 +4287,18 @@ impl Control {
                             ),
                         ));
                     };
-                    match events.recv_timeout(rem) {
+                    let wait = if self.withdrawal.is_some() && !aborted {
+                        if last_word.elapsed() >= KEEP_EVERY {
+                            last_word = Instant::now();
+                            let _ = stream.write_checked(b"KEEP\n");
+                        }
+                        rem.min(WITHDRAWN_POLL)
+                    } else {
+                        rem
+                    };
+                    match events.recv_timeout(wait) {
+                        // Looked at again above, or out of time there.
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(HelperEvent::AckOk) => break Ok(()),
                         Ok(HelperEvent::AckErr { code, message }) => {
                             break Err(map_ack_err(code, message));
@@ -4310,7 +4450,7 @@ impl Control {
                 break false;
             };
             match events.recv_timeout(rem) {
-                Ok(HelperEvent::Ready { core_id, nonce: got_nonce }) => {
+                Ok(HelperEvent::Ready { core_id, nonce: got_nonce, .. }) => {
                     break got_nonce == nonce && !core_id.is_empty() && core_id == expected_core_id;
                 }
                 Ok(HelperEvent::AckErr { .. } | HelperEvent::Closed) | Err(_) => break false,
@@ -4817,7 +4957,194 @@ mod tests {
 
     use tempest_hc::{Foreground, HcError, HcTerminal, Status, labels};
 
-    use super::{Caller, bracketed_paste_setting, busy_doing, run_error};
+    use super::{
+        Caller, REMOTE_HANDSHAKE_SEND_PYTHON, base64_encode, bracketed_paste_setting, busy_doing,
+        run_error,
+    };
+
+    /// A stand-in for `hc connect` on a host. It logs what is asked of it, and
+    /// answers a message only once there is a file `typed` beside it.
+    const HOST_HC: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+for line in sys.stdin:
+    asked = json.loads(line)
+    with open(here + "/log", "a") as log:
+        log.write(asked["method"] + "\n")
+    if asked["method"] == "terminal.send":
+        while not os.path.exists(here + "/typed"):
+            time.sleep(0.02)
+    result = {
+        "hello": {"core": {"id": "core"}, "version": os.environ["HOST_VERSION"]},
+        "terminal.get": {
+            "address": "t1", "state": "live", "created_ms": 1,
+            "labels": {"tempest": "1", "tempest.terminal": "a1"},
+        },
+    }.get(asked["method"], {})
+    print(json.dumps({"id": asked["id"], "result": result}), flush=True)
+"#;
+
+    /// Has the helper take a second and a half to put a message in a file, once
+    /// there is a file `slow` beside this one.
+    const SLOW_DISK: &str = r#"
+import os, time
+fsync = os.fsync
+def slow(fd):
+    if os.path.exists(os.path.dirname(os.path.abspath(__file__)) + "/slow"):
+        time.sleep(1.5)
+    fsync(fd)
+os.fsync = slow
+"#;
+
+    /// The helper that types a message on a host, run here.
+    struct Helper {
+        dir: tempfile::TempDir,
+        child: std::process::Child,
+        said: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    impl Helper {
+        /// One on a host whose herdr-core says it is of `version`, and what it
+        /// says first.
+        fn on(version: &str) -> (Helper, String) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let hc = dir.path().join("hc");
+            std::fs::write(&hc, HOST_HC).unwrap();
+            std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.path().join("sitecustomize.py"), SLOW_DISK).unwrap();
+            let path = std::env::var("PATH").unwrap_or_default();
+            let mut child = std::process::Command::new("python3")
+                .args(["-c", REMOTE_HANDSHAKE_SEND_PYTHON, "nonce"])
+                .env("PATH", format!("{}:{path}", dir.path().display()))
+                .env("PYTHONPATH", dir.path())
+                .env("HOME", dir.path())
+                .env("HOST_VERSION", version)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let said = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut helper = Helper { dir, child, said };
+            let ready = helper.says();
+            (helper, ready)
+        }
+
+        /// One that has been told whom the message is for.
+        fn start(quiet_limit: Option<f32>) -> Helper {
+            let (mut helper, ready) = Helper::on("0.1.22");
+            assert_eq!(ready, "READY:core:nonce:0.1.22;");
+            let meta = serde_json::json!({
+                "expected_core_id": "core", "short_addr": "t1", "target_id": "a1",
+                "quiet_limit": quiet_limit,
+            });
+            helper.tell(&format!("VERIFY:{}\n", base64_encode(meta.to_string().as_bytes())));
+            assert_eq!(helper.says(), "VERIFIED:;");
+            helper
+        }
+
+        fn tell(&mut self, what: &str) {
+            use std::io::Write as _;
+            self.child.stdin.as_mut().unwrap().write_all(what.as_bytes()).unwrap();
+        }
+
+        fn says(&mut self) -> String {
+            use std::io::BufRead as _;
+            let mut line = String::new();
+            self.said.read_line(&mut line).unwrap();
+            line.trim_end().to_owned()
+        }
+
+        /// Whether the message has been handed to the host's herdr-core.
+        fn has_sent(&self) -> bool {
+            let log = std::fs::read_to_string(self.dir.path().join("log")).unwrap();
+            log.lines().any(|method| method == "terminal.send")
+        }
+
+        fn wait_until_sent(&self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !self.has_sent() {
+                assert!(std::time::Instant::now() < deadline, "the message was never sent");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn body(text: &str) -> String {
+        format!("BODY:{}\n", base64_encode(text.as_bytes()))
+    }
+
+    #[test]
+    fn a_message_withdrawn_as_it_arrives_on_a_host_is_not_sent_there() {
+        let mut helper = Helper::start(Some(10.0));
+        helper.tell(&format!("{}ABORT\n", body("one\ntwo")));
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+        assert!(!helper.has_sent());
+        // Nor is the file it was put in left there.
+        let messages = helper.dir.path().join(".local/share/tempest/messages");
+        assert_eq!(std::fs::read_dir(messages).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_message_that_waits_on_a_host_is_withdrawn_when_told_to() {
+        let mut helper = Helper::start(Some(10.0));
+        helper.tell(&body("hello"));
+        helper.wait_until_sent();
+        for part in ["KEEP\n", "KEEP\nAB", "ORT\n"] {
+            helper.tell(part);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+    }
+
+    #[test]
+    fn a_message_that_waits_on_a_host_is_withdrawn_when_nothing_is_heard() {
+        let mut helper = Helper::start(Some(1.0));
+        helper.tell(&body("hello"));
+        // It waits on for as long as it is told that it is wanted.
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            helper.tell("KEEP\n");
+        }
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+        assert!(started.elapsed() > std::time::Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn silence_counts_while_a_message_is_put_in_a_file_on_a_host() {
+        let mut helper = Helper::start(Some(1.0));
+        std::fs::write(helper.dir.path().join("slow"), "").unwrap();
+        helper.tell(&body("one\ntwo"));
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+        assert!(!helper.has_sent());
+    }
+
+    #[test]
+    fn a_host_that_does_not_clearly_say_its_version_says_none() {
+        assert_eq!(Helper::on("0.2.0-beta.1").1, "READY:core:nonce:0.2.0-beta.1;");
+        for unclear in ["0.1.19 2", "0.1.19;2", "0.1.1:92", "0.1.192\n", ""] {
+            assert_eq!(Helper::on(unclear).1, "READY:core:nonce:;", "{unclear:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_withdrawn_waits_without_a_word() {
+        let mut helper = Helper::start(None);
+        helper.tell(&body("hello"));
+        helper.wait_until_sent();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::fs::write(helper.dir.path().join("typed"), "").unwrap();
+        assert_eq!(helper.says(), "ACK:OK;");
+    }
 
     #[test]
     fn an_agent_that_may_have_started_is_told_of_with_its_id() {

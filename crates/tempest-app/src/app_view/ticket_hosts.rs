@@ -170,12 +170,24 @@ pub(super) struct MadeFrom {
     /// The commit the worktree was made at, if it had no remote it could be
     /// known by.
     pub commit: Option<String>,
+    /// Where the clone is, if Tempest made it for the worktree.
+    pub new_clone: Option<String>,
 }
 
 impl MadeFrom {
     /// A clone of the remote at `url`.
     pub fn remote(url: &str) -> MadeFrom {
-        MadeFrom { remote: Some(host_worktrees::remote_fingerprint(url)), commit: None }
+        MadeFrom { remote: Some(host_worktrees::remote_fingerprint(url)), ..Default::default() }
+    }
+
+    /// Whether the clone at `path`, whose remote is at `remote`, is the one
+    /// Tempest made for the worktree. By now it can be another, put there or
+    /// elsewhere by the user, and that one is not Tempest's.
+    fn is_new_clone(&self, path: &str, remote: Option<&str>) -> bool {
+        self.new_clone.as_deref() == Some(path)
+            && remote.is_some_and(|remote| {
+                self.remote.as_ref() == Some(&host_worktrees::remote_fingerprint(remote))
+            })
     }
 }
 
@@ -578,14 +590,16 @@ impl TicketHosts {
         };
         reservation.attach(&path);
         self.own.borrow_mut().push(path.clone());
-        let made_from = match &started.origin {
+        let is_new_clone = cloned == Some(Cloned::New);
+        let mut made_from = match &started.origin {
             Some(origin) => MadeFrom::remote(origin),
             // Without its commit, no agent is started there by a later run.
             None => MadeFrom {
-                remote: None,
                 commit: host_worktrees::head_commit(&*runner, &folder).ok(),
+                ..Default::default()
             },
         };
+        made_from.new_clone = is_new_clone.then(|| started.repo.clone());
         let prepare_error = host_worktrees::prepare_worktree(&*runner, &prepare_script, &folder);
 
         let mut notes = Vec::new();
@@ -602,7 +616,7 @@ impl TicketHosts {
                 HostListing::of_one_made(&folder, started.listed.answered, prepared)
             }
         };
-        if cloned == Some(Cloned::New) {
+        if is_new_clone {
             let clone = one_line(&started.repo);
             notes.push(format!("The repository was cloned to {clone} on {host_name}."));
         }
@@ -617,7 +631,7 @@ impl TicketHosts {
             path: started.repo,
             local_repo: Some(self.repo.path.clone()),
             origin: started.origin.as_deref().map(RemoteId::of_clone),
-            managed: cloned == Some(Cloned::New),
+            managed: is_new_clone,
         };
         Ok(HostTicketWorktree {
             path,
@@ -716,6 +730,9 @@ impl TicketHosts {
         let mut there = host_worktrees::probe_repo(runner, folder)
             .map_err(|error| format!("{host_name}: {error}"))?
             .filter(|probe| probe.toplevel == folder);
+        let is_new_clone = there
+            .as_ref()
+            .is_some_and(|probe| made_from.is_new_clone(&probe.main, probe.origin.as_deref()));
         // The clone it was made in can be kept by a path that goes through a
         // link. It stays the one repository, not a second by git's path.
         if let Some(probe) = &mut there
@@ -757,7 +774,7 @@ impl TicketHosts {
             // A linked clone keeps the one on record: finding it does not say
             // that the clone is still the same (`check_is_same_clone`).
             origin: probe.origin.as_deref().filter(|_| !is_linked).map(RemoteId::of_clone),
-            managed: false,
+            managed: is_new_clone,
         };
         Ok(Found::Kept((repo, probe.origin)))
     }
@@ -919,6 +936,19 @@ pub(super) fn hosts_that_say(program: &'static str, code: i32, stdout: &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clone_is_the_one_tempest_made_only_where_and_as_it_was_made() {
+        let (path, remote) = ("/home/me/tempest/repos/app", "git@example.test:team/app.git");
+        let made = MadeFrom { new_clone: Some(path.to_owned()), ..MadeFrom::remote(remote) };
+        assert!(made.is_new_clone(path, Some(remote)));
+        assert!(!made.is_new_clone("/home/me/src/app", Some(remote)), "moved, or another");
+        assert!(!made.is_new_clone(path, Some("git@example.test:team/another.git")));
+        assert!(!made.is_new_clone(path, None));
+        // One that was there before the ticket, or a record of an older version.
+        assert!(!MadeFrom::remote(remote).is_new_clone(path, Some(remote)));
+        assert!(!MadeFrom::default().is_new_clone(path, None));
+    }
 
     #[test]
     fn a_link_is_forgotten_only_while_it_is_for_the_same_issue() {

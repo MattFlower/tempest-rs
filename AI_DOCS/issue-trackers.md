@@ -124,7 +124,10 @@ only: a worktree someone asks for is made where they asked.
   once the worktree and its clone are in the saved `hosts.json`
   (`AppCore::keep_on_host`). A Tempest that ended before then lists them from the
   record, whether or not pickup is still on (`list_started_launches`), and starts
-  no second agent. That the agent was started is noted by taking a file away
+  no second agent. A clone made for the ticket is on the record by its path
+  (`hostNewClone`), so that it is still saved as Tempest's own (`managed`): only
+  while it is there with the remote it had, as the user can have moved it or put
+  another there. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
   written again.
 - **A worktree on record counts before it is listed**, in the first poll after

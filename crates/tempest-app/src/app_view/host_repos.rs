@@ -3354,9 +3354,17 @@ mod tests {
 
     /// Submit the New Worktree dialog that is open: the worktree is made on this
     /// Mac.
-    fn is_made_here(view: &gpui_kit::Entity<AppView>, cx: &mut gpui_kit::VisualTestContext) {
+    fn submitted_it_is_made_here(
+        view: &gpui_kit::Entity<AppView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
         cx.simulate_input("stays");
         cx.simulate_keystrokes("enter");
+        is_made_here(view, cx);
+    }
+
+    /// The worktree `stays`, which was asked for, is made on this Mac.
+    fn is_made_here(view: &gpui_kit::Entity<AppView>, cx: &mut gpui_kit::VisualTestContext) {
         super::super::test_support::eventually(cx, "the worktree is made on this Mac", |cx| {
             view.read_with(cx, |app, _| {
                 if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
@@ -3401,7 +3409,7 @@ mod tests {
         assert_eq!(chosen(AutomaticHostsMode::ThisMac, &[], cx), None);
 
         // Submitted like that, it is made here though this Mac is busy.
-        is_made_here(&view, cx);
+        submitted_it_is_made_here(&view, cx);
     }
 
     /// The hosts are measured when New Worktree opens. One that disconnects
@@ -3440,7 +3448,7 @@ mod tests {
         assert!(hint.contains("None of the hosts above is connected and takes"), "{hint}");
 
         // Submitted like that, it is made here though this Mac is busy.
-        is_made_here(&view, cx);
+        submitted_it_is_made_here(&view, cx);
     }
 
     /// A herdr-core that hung up: whatever it is asked fails at once.
@@ -3530,7 +3538,7 @@ mod tests {
         assert!(hint.contains(unknown), "{hint}");
 
         // Submitted like that, it is made here though this Mac is busy.
-        is_made_here(&view, cx);
+        submitted_it_is_made_here(&view, cx);
     }
 
     /// Say of each of these machines whether there is a line to it.
@@ -3615,6 +3623,28 @@ mod tests {
         assert_eq!(reservations(&view, cx), expected, "none is left for the host");
         // The tests' worktrees are made outside the scratch folder.
         std::fs::remove_dir_all(&made).unwrap();
+    }
+
+    /// The same goes for a host that Automatic chose when herdr-core has not
+    /// answered for too long by the time that is decided.
+    #[gpui_kit::test]
+    fn automatic_decides_again_when_herdr_core_stops_answering_meanwhile(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::app_on_repo_in_root;
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        open_measured(&view, measured(load(40.0, 4), load(0.1, 4)), cx);
+        assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
+        cx.simulate_input("stays");
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            // What decides runs in the background, which the test has yet to run.
+            assert!(app.dialog.as_ref().is_some_and(|state| state.busy));
+            app.core.update(cx, |core, _| core.machines_recent = None);
+        });
+        is_made_here(&view, cx);
     }
 
     /// Two hosts that take turns being connected do not keep it from being

@@ -40,8 +40,11 @@ and ptrack can hold issues imported from Linear with the same UUIDs.
   (`ClaimOutcome::Stopped`): right before each request that could be the first
   to change the ticket is sent, so after its lookups, after a sign-in had to be
   renewed, and after Claude's connector turned out unable to add the claim's
-  attachment. It also checks at once what may be picked up again. A ticket already claimed still gets its
-  worktree and agent, with the switch off also after a restart
+  attachment. Through Claude, that is right before `claude` is started, and
+  again before it is started without a flag it refused; what Claude has been
+  asked cannot be taken back. It also checks at once what may be picked up
+  again. A ticket already claimed still gets its worktree and agent, with the
+  switch off also after a restart
   (`may_have_pending_launches`), and agents at work are left to it.
 - A repository does not take a ticket whose identifier it is already working
   on, from either tracker: after a move from one to the other it is most
@@ -287,7 +290,7 @@ place that makes a prompt from an issue does three things:
 - **On a host** the images are sent over herdr-core instead
   (`tempest-control::host_images`), into the same folder of the worktree there.
 - **Automatic pickup records the launch before it saves them**
-  (`PendingLinearLaunch::record_with_images`): on a host they take several calls
+  (`PendingLinearLaunch::record_new`, then `save_images`): on a host they take several calls
   each, and a Tempest that ends meanwhile must not leave a ticket In Progress
   with no agent. The prompt on record says the images are missing until they are
   there, and `imagesOf` says whose they are. The next run reads the ticket again
@@ -299,6 +302,14 @@ place that makes a prompt from an issue does three things:
   (`comments`), the agent starts with that prompt and the user is told. What the
   user is to hear of the images is on record too (`imagesWarning`), for when
   Tempest ends once more before the agent is started.
+- **A launch that cannot be recorded is not begun**, on a full disk say: nothing
+  would start its agent if Tempest ended. Its worktree is taken back and its
+  ticket given back before an image is copied, and the poll takes no other
+  ticket, whose launch could not be recorded either. If the worktree cannot be
+  taken back, the agent is started at once without the images, and both it and
+  the user are told. On a host the launch is only recorded with its mark in
+  `linear-unstarted-launches/`. Later writes may fail: what is on record then
+  still says that the images are to be got.
 
 ## Testing
 

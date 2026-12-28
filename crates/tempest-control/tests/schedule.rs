@@ -181,8 +181,12 @@ fn run_cli(
     (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 }
 
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
+/// Wait for something that is going to happen, such as a stand-in reporting
+/// `idle`. The deadline is long because an agent is started through the
+/// user's login shell: it runs, and reads what was typed to it meanwhile,
+/// only once their start-up files are done, which can take several seconds.
+fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if pred() {
             return true;
@@ -518,7 +522,7 @@ fn schedule_run_launches_agent_enforces_overlap_cap_catchup_and_new_worktree() {
     let agent1_id = r1.record.agent_id.clone().unwrap();
 
     // Wait until stand-in reports working.
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         scratch.control().sessions().unwrap().iter().any(|t| {
             t.labels.get(labels::TERMINAL).map(String::as_str) == Some(agent1_id.as_str())
                 && t.reported_state() == Some("working")
@@ -566,7 +570,7 @@ fn schedule_run_launches_agent_enforces_overlap_cap_catchup_and_new_worktree() {
             ..Default::default()
         })
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         scratch
             .control()
             .sessions()
@@ -611,7 +615,7 @@ fn schedule_run_launches_agent_enforces_overlap_cap_catchup_and_new_worktree() {
             ..Default::default()
         })
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         scratch
             .control()
             .sessions()
@@ -1027,10 +1031,7 @@ fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
 
     let mut t1_guard = ReleaseGuard { release_marker: release_marker.clone(), worker: Some(t1) };
 
-    assert!(
-        wait_until(Duration::from_secs(5), || started_marker.is_file()),
-        "s1 prepare script should have started"
-    );
+    assert!(wait_until(|| started_marker.is_file()), "s1 prepare script should have started");
 
     // While s1 is STILL blocked in its prepare script (holding 1 reservation, NOT the gate),
     // s2 launches immediately without waiting or falsely hitting cap!
@@ -1129,7 +1130,7 @@ fn handoff_deduplicates_both_sides_of_publication_and_propagates_reservation_err
             })
             .unwrap();
     }
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         let sessions = scratch.control().sessions().unwrap();
         [&agent_a, &agent_b].iter().all(|id| {
             sessions
@@ -1275,7 +1276,7 @@ fn prelaunch_claim_prevents_duplicate_on_crash_reconciles_ambiguous_launch_and_f
             ..Default::default()
         })
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         scratch
             .control()
             .sessions()
@@ -1331,7 +1332,7 @@ fn prelaunch_claim_prevents_duplicate_on_crash_reconciles_ambiguous_launch_and_f
         })
         .unwrap();
         // Wait until the terminal has exited (no longer returned by live `sessions()`!).
-        assert!(wait_until(Duration::from_secs(5), || {
+        assert!(wait_until(|| {
             !ctrl.sessions().unwrap().iter().any(|t| {
                 t.labels.get(labels::TERMINAL).map(String::as_str) == Some(agent.id.as_str())
             })
@@ -1646,7 +1647,7 @@ fn two_cores_sharing_one_store_enforce_cap_and_use_persisted_routing() {
             ..Default::default()
         })
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         core_a
             .control()
             .sessions()
@@ -1680,7 +1681,7 @@ fn two_cores_sharing_one_store_enforce_cap_and_use_persisted_routing() {
             ..Default::default()
         })
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         core_b
             .control()
             .sessions()
@@ -1719,7 +1720,7 @@ fn two_cores_sharing_one_store_enforce_cap_and_use_persisted_routing() {
             ..Default::default()
         })
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         core_a
             .control()
             .sessions()
@@ -1744,7 +1745,7 @@ fn two_cores_sharing_one_store_enforce_cap_and_use_persisted_routing() {
             ..Default::default()
         })
         .unwrap();
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(|| {
         core_b
             .control()
             .sessions()

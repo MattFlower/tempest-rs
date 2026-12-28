@@ -174,13 +174,21 @@ fn address_that_may_ask(word: &str) -> Option<&str> {
         let scheme = scheme_at_end(&word[..at]);
         (!has_only_a_path(scheme)).then(|| &word[at + "://".len()..])
     };
-    if let Some(first) = more_than_a_path(word.find("://")?) {
-        return Some(first);
-    }
-    let ended = word.rfind(ends_address).unwrap_or(0);
-    let mut open = word[ended..].match_indices("://");
-    open.find_map(|(at, _)| more_than_a_path(ended + at))
-        .filter(|address| address.contains(['?', '#']))
+    let with_open_query = |at: usize| {
+        let address = more_than_a_path(at)?;
+        // A `?` after the next `://` is not known to be this one's.
+        let own = address.split("://").next().unwrap_or_default();
+        // In JSON, the quote it began with ends it. One in its query is escaped,
+        // or has more of that after it.
+        let before = word[..at].strip_suffix(scheme_at_end(&word[..at]))?;
+        let has_ended = before.ends_with('"')
+            && address.split_once('"').is_some_and(|(own, rest)| {
+                !own.ends_with('\\') && rest.starts_with([',', ':', '}', ']'])
+            });
+        (own.contains(['?', '#']) && !has_ended).then_some(address)
+    };
+    more_than_a_path(word.find("://")?)
+        .or_else(|| word.match_indices("://").find_map(|(at, _)| with_open_query(at)))
         .or_else(|| more_than_a_path(word.rfind("://")?))
 }
 
@@ -3018,6 +3026,16 @@ mod tests {
             // One in the query of another is a part of that.
             (r#""https://a.test/?args=["b","ssh://git@s3cret"]""#, r#""https://…@…"]""#),
             ("ssh://a.test,https://b.test/?next=ssh://git@s3cret", "ssh://…@…"),
+            (r#"ssh://a.test,https://b.test/?args=["b","ssh://git@s3cret"]"#, r#"ssh://…@…"]"#),
+            (
+                r#"["ssh://a.test","https://b.test/?args=[\"b\",\"ssh://git@s3cret\"]"]"#,
+                r#"["ssh://…@…"]"]"#,
+            ),
+            // A `?` in the path of one over ssh is not a query of the one before.
+            (
+                "ssh://a.test,https://b.test,ssh://c.test/build?linux@release.git",
+                "ssh://…@release.git",
+            ),
             (
                 r#"{"a":"ssh://a.test","b":"https://b.test/?next=ssh://git@s3cret"}"#,
                 r#"{"a":"ssh://…@…"}"#,

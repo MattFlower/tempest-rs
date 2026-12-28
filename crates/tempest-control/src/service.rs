@@ -820,12 +820,16 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
     ControlError { agent_may_be_running: true, ..failed(message) }
 }
 
-/// Why a fan-out run ended early. Whoever asked gets no run to look in, so this
-/// has to say of which contestants `unsure` told that they may be running.
+/// Why a fan-out run ended early (`message`), and of which contestants `unsure`
+/// told that they may be running: whoever asked is not shown the run.
+pub fn cut_short_message(message: String, unsure: &[String]) -> String {
+    std::iter::once(&message).chain(unsure).map(String::as_str).collect::<Vec<_>>().join("\n")
+}
+
+/// [`cut_short_message`] as an error.
 fn cut_short(status: u16, code: &str, message: String, unsure: &[String]) -> ControlError {
-    let message = std::iter::once(&message).chain(unsure).map(String::as_str);
-    let message = message.collect::<Vec<_>>().join("\n");
     let agent_may_be_running = !unsure.is_empty();
+    let message = cut_short_message(message, unsure);
     ControlError { agent_may_be_running, ..ControlError::new(status, code, message) }
 }
 

@@ -3,11 +3,8 @@
 //! Skipped when `hc` is not installed.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tempest_control::service::{Caller, Control};
@@ -19,7 +16,7 @@ use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, from_label, to_label,
 };
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, ScratchCore, find_hc};
+use tempest_hc::{HcClient, ScratchCore, Spoilt, find_hc};
 
 /// Reads lines as prompts. Each is a short turn; one containing "ask"
 /// stops at a permission prompt until it is answered.
@@ -4134,78 +4131,6 @@ fn a_worktree_whose_agent_cannot_be_started_is_told_of_with_the_reason() {
     assert_eq!((exit, err.as_str()), (0, ""));
 }
 
-/// What becomes of herdr-core's answer to a launch on its way to who asked.
-#[derive(Clone, Copy)]
-enum Spoilt {
-    Lost,
-    Unreadable,
-}
-
-/// A socket that passes on all that is said to and by the scratch core, but for
-/// its answers to launches.
-fn spoiling_launch_answers(scratch: &Scratch, how: Spoilt) -> PathBuf {
-    /// One frame: its header and what it carries.
-    fn frame(from: &mut impl Read) -> Option<([u8; 9], Vec<u8>)> {
-        let mut header = [0; 9];
-        from.read_exact(&mut header).ok()?;
-        let mut payload = vec![0; u32::from_le_bytes(header[5..].try_into().unwrap()) as usize];
-        from.read_exact(&mut payload).ok()?;
-        Some((header, payload))
-    }
-    let socket = scratch.dir.path().join(format!("spoilt-{}.sock", uuid::Uuid::new_v4()));
-    let listener = UnixListener::bind(&socket).unwrap();
-    let core = scratch.socket.clone();
-    std::thread::spawn(move || {
-        while let Ok((mut caller, _)) = listener.accept() {
-            let mut core = UnixStream::connect(&core).unwrap();
-            let mut from_caller = BufReader::new(caller.try_clone().unwrap());
-            let mut from_core = BufReader::new(core.try_clone().unwrap());
-            // One line each way, and frames from then on.
-            let mut hello = String::new();
-            from_caller.read_line(&mut hello).unwrap();
-            core.write_all(hello.as_bytes()).unwrap();
-            hello.clear();
-            from_core.read_line(&mut hello).unwrap();
-            caller.write_all(hello.as_bytes()).unwrap();
-
-            let launches = Arc::new(Mutex::new(Vec::new()));
-            let asked = launches.clone();
-            std::thread::spawn(move || {
-                while let Some((header, payload)) = frame(&mut from_caller) {
-                    if let Ok(call) = serde_json::from_slice::<serde_json::Value>(&payload)
-                        && call["method"] == "terminal.run"
-                    {
-                        asked.lock().unwrap().push(call["id"].clone());
-                    }
-                    if core.write_all(&[&header[..], &payload].concat()).is_err() {
-                        break;
-                    }
-                }
-                let _ = core.shutdown(std::net::Shutdown::Both);
-            });
-            std::thread::spawn(move || {
-                while let Some((mut header, mut payload)) = frame(&mut from_core) {
-                    if let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&payload)
-                        && launches.lock().unwrap().contains(&answer["id"])
-                    {
-                        if matches!(how, Spoilt::Lost) {
-                            break;
-                        }
-                        let answer = serde_json::json!({ "id": answer["id"], "result": {} });
-                        payload = answer.to_string().into_bytes();
-                        header[5..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-                    }
-                    if caller.write_all(&[&header[..], &payload].concat()).is_err() {
-                        break;
-                    }
-                }
-                let _ = caller.shutdown(std::net::Shutdown::Both);
-            });
-        }
-    });
-    socket
-}
-
 /// herdr-core starts the agent, but its answer is lost or makes no sense:
 /// whoever asked is told that it may be running, and as which agent.
 #[test]
@@ -4225,7 +4150,7 @@ fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
     };
 
     // A fan-out run keeps it with the contestant.
-    let mut control = through(&spoiling_launch_answers(&scratch, Spoilt::Unreadable));
+    let mut control = through(&scratch._core.spoiling_launch_answers(Spoilt::Unreadable));
     let spec = |agent| tempest_core::fan_out::ContestantSpec::new(agent, None, None);
     let run = control
         .fan_out(FanOutParams {
@@ -4259,7 +4184,7 @@ fn an_agent_whose_launch_was_not_confirmed_is_said_to_maybe_run() {
     assert!(error.message.contains(&format!("look for {} ", started[0])), "{error}");
 
     for how in [Spoilt::Lost, Spoilt::Unreadable] {
-        let socket = spoiling_launch_answers(&scratch, how);
+        let socket = scratch._core.spoiling_launch_answers(how);
         let run = |line: &str| {
             let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             let (mut out, mut err, mut stdin) = (Vec::new(), Vec::new(), &b""[..]);

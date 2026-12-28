@@ -9,6 +9,7 @@
 
 pub mod labels;
 mod process;
+mod spoilt;
 pub mod windows;
 mod wire;
 
@@ -27,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub use process::{ancestry, is_shell_name};
+pub use spoilt::Spoilt;
 pub use windows::WindowsMachine;
 use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
@@ -737,6 +739,16 @@ impl ScratchCore {
 
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    /// A socket that passes on all that is said to and by this core, but for
+    /// its answers to launches. The terminals are started all the same.
+    pub fn spoiling_launch_answers(&self, how: Spoilt) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let socket = self.state_home.join(format!("spoilt-{number}.sock"));
+        spoilt::listen(&socket, self.socket(), how);
+        socket
     }
 
     /// Stop the core and every terminal in it now; nothing if it is not

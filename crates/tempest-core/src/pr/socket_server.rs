@@ -336,6 +336,32 @@ impl SseRegistry {
         }
         queue.push_back((event, data));
     }
+
+    /// Put events that a subscriber did not get back in front of those that
+    /// were queued since.
+    fn requeue_unsent(&mut self, workspace: &str, mut unsent: VecDeque<(String, String)>) {
+        let queue = self.pending.entry(workspace.to_owned()).or_default();
+        unsent.append(queue);
+        while unsent.len() > MAX_PENDING_EVENTS_PER_WORKSPACE {
+            unsent.pop_front();
+        }
+        *queue = unsent;
+    }
+
+    fn remove_clients(&mut self, workspace: &str, ids: &[u64]) {
+        if let Some(list) = self.clients.get_mut(workspace) {
+            list.retain(|client| {
+                let keep = !ids.contains(&client.id);
+                if !keep {
+                    let _ = client.stream.shutdown(std::net::Shutdown::Both);
+                }
+                keep
+            });
+            if list.is_empty() {
+                self.clients.remove(workspace);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -483,57 +509,55 @@ impl PrSocketServer {
 
     /// Push a Server-Sent Event to all connected clients for `workspace`.
     /// Never holds the SSE registry mutex across socket writes. If no live
-    /// client receives the event, buffers it for replay when the next client
-    /// subscribes for `workspace`.
+    /// client receives the event, buffers it for replay to the next client that
+    /// subscribes for `workspace`, or to one that is subscribing just now.
     pub fn send_event(&self, workspace: &str, event: &str, data: &str) {
         #[cfg(unix)]
         {
             let message = format_sse(event, data);
             let bytes = message.as_bytes();
 
-            // Clone streams under the lock so no lock is held during blocking writes.
-            let targets: Vec<(u64, std::os::unix::net::UnixStream)> = {
-                let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
-                guard.reap_closed();
-                match guard.clients.get(workspace) {
-                    Some(list) => list
-                        .iter()
+            let mut failed_ids: Vec<u64> = Vec::new();
+            loop {
+                // Clone streams under the lock so no lock is held during blocking writes.
+                let targets: Vec<(u64, std::os::unix::net::UnixStream)> = {
+                    let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove_clients(workspace, &failed_ids);
+                    guard.reap_closed();
+                    let targets: Vec<_> = guard
+                        .clients
+                        .get(workspace)
+                        .into_iter()
+                        .flatten()
                         .filter_map(|c| c.stream.try_clone().ok().map(|s| (c.id, s)))
-                        .collect(),
-                    None => Vec::new(),
-                }
-            };
+                        .collect();
+                    if targets.is_empty() {
+                        // Under the lock that found no client: one that registers
+                        // after this looks at what is queued first.
+                        guard.push_pending(workspace, event.to_owned(), data.to_owned());
+                        return;
+                    }
+                    targets
+                };
 
-            let mut delivered = false;
-            let mut failed_ids = Vec::new();
-            for (id, mut stream) in targets {
-                if stream.write_all(bytes).is_ok() && stream.flush().is_ok() {
-                    delivered = true;
-                } else {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                    failed_ids.push(id);
-                }
-            }
-
-            if !failed_ids.is_empty() || !delivered {
-                let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
-                if !failed_ids.is_empty()
-                    && let Some(list) = guard.clients.get_mut(workspace)
-                {
-                    list.retain(|c| {
-                        let keep = !failed_ids.contains(&c.id);
-                        if !keep {
-                            let _ = c.stream.shutdown(std::net::Shutdown::Both);
-                        }
-                        keep
-                    });
-                    if list.is_empty() {
-                        guard.clients.remove(workspace);
+                failed_ids.clear();
+                let mut delivered = false;
+                for (id, mut stream) in targets {
+                    if stream.write_all(bytes).is_ok() && stream.flush().is_ok() {
+                        delivered = true;
+                    } else {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        failed_ids.push(id);
                     }
                 }
-                if !delivered {
-                    guard.push_pending(workspace, event.to_owned(), data.to_owned());
+                if delivered {
+                    if !failed_ids.is_empty() {
+                        let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.remove_clients(workspace, &failed_ids);
+                    }
+                    return;
                 }
+                // Nobody got it. Look again, for a client that registered meanwhile.
             }
         }
         #[cfg(not(unix))]
@@ -763,61 +787,49 @@ fn handle_connection(
     match req.method.as_str() {
         "GET" if route_action(&req.path).is_none_or(|a| a == "events") => {
             // Reap dead descriptors and enforce subscriber caps before registering.
-            let pending_to_replay: Option<VecDeque<(String, String)>> = {
+            let has_room = {
                 let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
                 guard.reap_closed();
                 let ws_count = guard.clients.get(&workspace).map_or(0, Vec::len);
-                if ws_count >= MAX_SSE_CLIENTS_PER_WORKSPACE
-                    || guard.total_clients() >= MAX_TOTAL_SSE_CLIENTS
-                {
-                    None
-                } else {
-                    Some(guard.pending.remove(&workspace).unwrap_or_default())
-                }
+                ws_count < MAX_SSE_CLIENTS_PER_WORKSPACE
+                    && guard.total_clients() < MAX_TOTAL_SSE_CLIENTS
             };
-
-            let Some(mut pending) = pending_to_replay else {
+            if !has_room {
                 let _ = stream.write_all(&service_unavailable_response());
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
-            };
+            }
 
             if stream.write_all(&sse_headers_response()).is_err() || stream.flush().is_err() {
-                if !pending.is_empty() {
-                    let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
-                    let queue = guard.pending.entry(workspace).or_default();
-                    while let Some(item) = pending.pop_back() {
-                        queue.push_front(item);
-                    }
-                    while queue.len() > MAX_PENDING_EVENTS_PER_WORKSPACE {
-                        queue.pop_front();
-                    }
-                }
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
 
-            // Replay any review comments that arrived before this subscriber connected.
-            while let Some((ev, data)) = pending.pop_front() {
-                let frame = format_sse(&ev, &data);
-                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                    // Put the unsent event and remaining ones back for the next subscriber.
+            // Replay any review comments that arrived before this subscriber
+            // connected. More may be queued during the replay, so it is
+            // registered only under a lock that finds none left.
+            loop {
+                let mut queued = {
                     let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
-                    let queue = guard.pending.entry(workspace).or_default();
-                    while let Some(item) = pending.pop_back() {
-                        queue.push_front(item);
+                    let Some(queued) = guard.pending.remove(&workspace) else {
+                        let client = SseClient { id: client_id, stream };
+                        guard.clients.entry(workspace).or_default().push(client);
+                        return;
+                    };
+                    queued
+                };
+                while let Some((ev, data)) = queued.pop_front() {
+                    let frame = format_sse(&ev, &data);
+                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                        // Put the unsent event and remaining ones back for the next subscriber.
+                        queued.push_front((ev, data));
+                        let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.requeue_unsent(&workspace, queued);
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return;
                     }
-                    queue.push_front((ev, data));
-                    while queue.len() > MAX_PENDING_EVENTS_PER_WORKSPACE {
-                        queue.pop_front();
-                    }
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                    return;
                 }
             }
-
-            let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clients.entry(workspace).or_default().push(SseClient { id: client_id, stream });
         }
         "POST" if route_action(&req.path).is_none_or(|a| a == "draft") => {
             let Some(body) = req.body else {
@@ -1118,6 +1130,141 @@ mod tests {
 
         server.stop_and_wait();
         assert!(!sock_path.exists());
+    }
+
+    /// Larger than a Unix socket's buffers, so that writing it blocks until the
+    /// other end reads. That holds a writer in place while a test does
+    /// something else.
+    const TOO_LARGE_TO_BUFFER: usize = 4 * 1024 * 1024;
+
+    /// Longer than the server waits for a subscriber that does not read.
+    const PATIENCE: Duration = Duration::from_secs(2 * SSE_WRITE_TIMEOUT.as_secs());
+
+    fn subscribe(sock_path: &Path, workspace: &str) -> BufReader<UnixStream> {
+        let mut stream = UnixStream::connect(sock_path).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let encoded = percent_encode_segment(workspace);
+        write!(stream, "GET /workspace/{encoded}/events HTTP/1.1\r\n\r\n").unwrap();
+        BufReader::new(stream)
+    }
+
+    fn read_headers(reader: &mut BufReader<UnixStream>) {
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "closed before the headers ended");
+        }
+    }
+
+    /// The data of the next event, or an error if none comes.
+    fn next_event(reader: &mut BufReader<UnixStream>) -> std::io::Result<String> {
+        let mut lines = [const { String::new() }; 3];
+        for line in &mut lines {
+            reader.read_line(line)?;
+        }
+        let [event, data, blank] = lines;
+        assert_eq!((event.as_str(), blank.as_str()), ("event: new_comment\n", "\n"));
+        Ok(data.trim_start_matches("data: ").trim_end().to_owned())
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_event_sent_while_queued_ones_are_replayed_reaches_the_same_subscriber() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        let first = "1".repeat(TOO_LARGE_TO_BUFFER);
+        server.send_event(workspace, "new_comment", &first);
+        let mut reader = subscribe(&sock_path, workspace);
+        // The replay has begun, and cannot end before the first event is read.
+        wait_until("the queued event is taken", || {
+            !server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+        assert!(!server.has_clients(workspace));
+        server.send_event(workspace, "new_comment", "second");
+        server.send_event(workspace, "new_comment", "third");
+
+        read_headers(&mut reader);
+        assert!(next_event(&mut reader).unwrap() == first);
+        assert_eq!(next_event(&mut reader).unwrap(), "second");
+        assert_eq!(next_event(&mut reader).unwrap(), "third");
+
+        // From here on it is sent events as they come.
+        wait_until("the subscriber is registered", || server.has_clients(workspace));
+        server.send_event(workspace, "new_comment", "fourth");
+        assert_eq!(next_event(&mut reader).unwrap(), "fourth");
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn an_event_whose_subscriber_goes_away_reaches_one_that_connected_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        let mut leaving = subscribe(&sock_path, workspace);
+        read_headers(&mut leaving);
+        wait_until("the first subscriber is registered", || server.has_clients(workspace));
+
+        let event = "1".repeat(TOO_LARGE_TO_BUFFER);
+        std::thread::scope(|scope| {
+            let sending = scope.spawn(|| server.send_event(workspace, "new_comment", &event));
+            // Part of the event has come, so whom to send it to is settled.
+            let mut line = String::new();
+            leaving.read_line(&mut line).unwrap();
+            assert_eq!(line, "event: new_comment\n");
+
+            let mut staying = subscribe(&sock_path, workspace);
+            read_headers(&mut staying);
+            wait_until("the second subscriber is registered", || {
+                server.sse.lock().unwrap().clients[workspace].len() == 2
+            });
+            // Closed, not shut down: that would not wake a write under way.
+            drop(leaving);
+
+            assert!(next_event(&mut staying).unwrap() == event);
+            sending.join().unwrap();
+        });
+        assert!(server.sse.lock().unwrap().pending.is_empty());
+        server.stop_and_wait();
+    }
+
+    #[test]
+    fn events_a_subscriber_did_not_stay_for_wait_in_order_for_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::config::Paths::new(dir.path()).pr_channel_socket();
+        let server = PrSocketServer::start(sock_path.clone(), |_, _| true).unwrap();
+        let workspace = "/Users/alice/repo/ws";
+
+        let first = "1".repeat(TOO_LARGE_TO_BUFFER);
+        server.send_event(workspace, "new_comment", &first);
+        server.send_event(workspace, "new_comment", "second");
+        let leaving = subscribe(&sock_path, workspace);
+        wait_until("the queued events are taken", || {
+            !server.sse.lock().unwrap().pending.contains_key(workspace)
+        });
+        server.send_event(workspace, "new_comment", "third");
+        drop(leaving);
+        wait_until("the unsent events are queued again", || {
+            server.sse.lock().unwrap().pending.get(workspace).is_some_and(|queue| queue.len() == 3)
+        });
+
+        let mut reader = subscribe(&sock_path, workspace);
+        read_headers(&mut reader);
+        assert!(next_event(&mut reader).unwrap() == first);
+        assert_eq!(next_event(&mut reader).unwrap(), "second");
+        assert_eq!(next_event(&mut reader).unwrap(), "third");
+        server.stop_and_wait();
     }
 
     #[test]

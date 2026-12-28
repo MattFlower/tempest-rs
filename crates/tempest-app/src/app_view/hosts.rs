@@ -3882,7 +3882,7 @@ mod tests {
         // What stands in for Windows: Git's shell there, which finds `C:/` in a
         // scratch folder.
         let there = tempfile::tempdir().unwrap();
-        for folder in ["C:/Users/Me/App", "C:/Users/Me/Old", "git/bin"] {
+        for folder in ["C:/Users/Me/App", "C:/Users/Me/Old", "Shared/App", "git/bin"] {
             std::fs::create_dir_all(there.path().join(folder)).unwrap();
         }
         if !there.path().join("C:/users").exists() {
@@ -3938,6 +3938,14 @@ mod tests {
             assert_eq!(add(typed, cx), (vec![old.into(), app.into()], app.into()), "{typed}");
         }
         assert_eq!(add("C:\\Users\\Me\\Old", cx), (vec![old.into(), app.into()], old.into()));
+        // On a network share: `//` is `/` on this Mac.
+        let share = format!("/{}", there.path().display());
+        let shared = format!("{share}/Shared/App");
+        for typed in ["shared/app", "Shared/App/", "SHARED/APP"] {
+            let (listed, gone_to) = add(&format!("{share}/{typed}"), cx);
+            assert_eq!(listed, [old, app, &shared], "{typed}");
+            assert_eq!(gone_to, shared, "{typed}");
+        }
     }
 
     #[gpui_kit::test]

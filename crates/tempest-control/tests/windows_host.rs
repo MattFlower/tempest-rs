@@ -3,8 +3,9 @@
 //!
 //! `TEMPEST_TEST_WINDOWS_HOST` is what the herdr-core at `HC_SOCKET` calls that
 //! machine; without it this is skipped. `.github/workflows/windows-host.yml`
-//! runs it. It needs Git for Windows and Node.js there, and leaves files in the
-//! account's home folder: use one made for it.
+//! runs it. It needs Git for Windows and Node.js there, and a share that the
+//! account may write to, [`SHARE`]. It leaves files in both and in the account's
+//! home folder: use ones made for it.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -26,6 +27,8 @@ use tempest_hc::windows::NOT_ON_WINDOWS;
 use tempest_hc::{HcClient, HcError, RunParams};
 
 const WITHIN: Duration = Duration::from_secs(120);
+/// A network share, on the machine itself.
+const SHARE: &str = "//localhost/Tempest";
 
 /// A repository with one commit where `git@example.test:team/app.git` leads,
 /// and stand-ins for agents, installed as npm installs them: two as Codex and Pi
@@ -253,6 +256,32 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     assert_eq!(find(&one, &[&two]), Some(one.clone()));
     assert_eq!(find(&two, &[&one]), Some(two.clone()));
     assert_eq!(find(&format!("{home}/set-up/exact/APP"), &[&one, &two]), None);
+    // Also where the shell takes them for one, as it does on WSL's share, which
+    // the account has none of: what it says of them there is put in its place.
+    let confused = |path: &str, alike: &str| {
+        let line = hosts::find_folder_line(path, &[alike.to_owned()]);
+        let asked = r#"[ "$kept" -ef "$folder" ]"#;
+        assert!(line.contains(asked), "{line}");
+        hosts::found_folder(path, &windows.sh(&line.replace(asked, "true"), &[]))
+    };
+    assert_eq!(confused(&one, &two), one);
+    assert_eq!(confused(&two, &one), two);
+
+    // The same on a network share, whose own name and server are left as typed.
+    windows.sh("mkdir -p \"$1/Src/My App\" \"$1/Src/Zoë\"", &[SHARE]);
+    let app = format!("{SHARE}/Src/My App");
+    for typed in ["Src/My App", "src/my app", "SRC//MY APP/"] {
+        assert_eq!(find(&format!("{SHARE}/{typed}"), &[]), Some(app.clone()), "{typed}");
+    }
+    assert_eq!(find(&format!("{SHARE}/src/ZOË"), &[]), Some(format!("{SHARE}/Src/Zoë")));
+    assert_eq!(find(&format!("{SHARE}/src/none"), &[]), None);
+    assert_eq!(find(&format!("{SHARE}/"), &[]).as_deref(), Some(SHARE));
+    let shouted = app.to_uppercase();
+    assert_eq!(find(&shouted, &[]), Some(format!("{}/Src/My App", SHARE.to_uppercase())));
+    let other = format!("{SHARE}/Src/Zoë");
+    for typed in [&app, &app.to_lowercase()] {
+        assert_eq!(find(typed, &[&other, &shouted]), Some(shouted.clone()), "{typed}");
+    }
 
     // 3. The ticket's images are put in it.
     let images = HostImageFolder { client: &client, machine: &machine, worktree: folder };

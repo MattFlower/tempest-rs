@@ -463,7 +463,12 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   asks the host (`find_folder_line`), which prints the path in the capitals the
   folders really have. The path is the folder's identity, so one kept in other
   capitals is not renamed: `HostFolders::alike` finds those, and the host says
-  whether one of them is the same folder.
+  whether one of them is the same folder. The same goes for a network share
+  (`//server/share/…`), but for the names of the server and the share, which stay
+  as typed: git prints those as they were first connected to. Do not go by `-ef`
+  alone there: on WSL's share (`//wsl$/…`), and others without Windows
+  permissions, Git's shell compares the paths in capitals, and says that `App`
+  and `app` are one folder where there are both.
 - **Helpers**: there are none; `probe_host_helpers` answers
   `Unsupported { os: "Windows", … }`, which is also how tickets know the host.
 - **Agents** (`tempest-control/src/windows_agent.rs`): there is no login shell to

@@ -101,6 +101,10 @@ pub enum ArchiveVerdict {
         /// `uncommitted_changes` is set too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changes_unknown: Option<String>,
+        /// Commits or stashes in a submodule that may be nowhere else, unless
+        /// their confirmation counted.
+        #[serde(default)]
+        submodule_commits: bool,
     },
     /// Nothing was done, and confirming would not change that.
     Refused { reason: String },
@@ -118,6 +122,7 @@ pub struct ArchiveReport {
     /// all the time, and asking again for that might never end.
     busy_tabs: HashSet<String>,
     uncommitted_changes: bool,
+    submodule_commits: bool,
 }
 
 impl ArchiveReport {
@@ -134,6 +139,11 @@ impl ArchiveReport {
     pub fn confirms_loss(&self, request: &ArchiveRequest, now_ms: u64) -> bool {
         self.stands(now_ms) && request.discard_changes && self.uncommitted_changes
     }
+
+    /// As [`Self::confirms_loss`], for commits in a submodule.
+    pub fn confirms_submodules(&self, request: &ArchiveRequest, now_ms: u64) -> bool {
+        self.stands(now_ms) && request.discard_changes && self.submodule_commits
+    }
 }
 
 impl ArchiveVerdict {
@@ -148,6 +158,7 @@ impl ArchiveVerdict {
         told: &ArchiveReport,
         busy_tabs: Vec<(String, BusyTab)>,
         uncommitted_changes: Result<bool, String>,
+        submodule_commits: bool,
         now_ms: u64,
     ) -> (ArchiveVerdict, ArchiveReport) {
         let stands = told.stands(now_ms);
@@ -164,9 +175,11 @@ impl ArchiveVerdict {
             at: now_ms,
             busy_tabs: confirmed.iter().chain(&unconfirmed).map(|(id, _)| id.clone()).collect(),
             uncommitted_changes: may_lose,
+            submodule_commits,
         };
         let loses = may_lose && !told.confirms_loss(request, now_ms);
-        if unconfirmed.is_empty() && !loses {
+        let submodule_commits = submodule_commits && !told.confirms_submodules(request, now_ms);
+        if unconfirmed.is_empty() && !loses && !submodule_commits {
             return (ArchiveVerdict::Archiving, report);
         }
         let changes_unknown = uncommitted_changes
@@ -178,6 +191,7 @@ impl ArchiveVerdict {
             more_busy_tabs,
             uncommitted_changes: loses,
             changes_unknown,
+            submodule_commits,
         };
         (verdict, report)
     }
@@ -224,6 +238,7 @@ mod tests {
             more_busy_tabs: 0,
             uncommitted_changes,
             changes_unknown: None,
+            submodule_commits: false,
         }
     }
 
@@ -235,7 +250,7 @@ mod tests {
         {
             let request = ask(confirm_busy, discard_changes);
             let first = |ids: &[&str], changes| {
-                ArchiveVerdict::on(&request, &nothing, busy(ids), Ok(changes), NOW).0
+                ArchiveVerdict::on(&request, &nothing, busy(ids), Ok(changes), false, NOW).0
             };
             // With nothing in the way there is nothing to confirm.
             assert_eq!(first(&[], false), ArchiveVerdict::Archiving);
@@ -245,8 +260,10 @@ mod tests {
             assert_eq!(first(&[], true), unconfirmed(&[], true));
         }
 
-        let (_, told) = ArchiveVerdict::on(&ask(true, true), &nothing, busy(&["a"]), Ok(true), NOW);
-        let second = |request| ArchiveVerdict::on(&request, &told, busy(&["a"]), Ok(true), NOW + 1);
+        let (_, told) =
+            ArchiveVerdict::on(&ask(true, true), &nothing, busy(&["a"]), Ok(true), false, NOW);
+        let second =
+            |request| ArchiveVerdict::on(&request, &told, busy(&["a"]), Ok(true), false, NOW + 1);
         assert_eq!(second(ask(true, true)).0, ArchiveVerdict::Archiving);
         // Confirming one says nothing of the other.
         assert_eq!(second(ask(false, false)).0, unconfirmed(&["a"], true));
@@ -254,20 +271,40 @@ mod tests {
         let (verdict, told) = second(ask(true, false));
         assert_eq!(verdict, unconfirmed(&[], true));
         // That answer did not name the tab, but the next request confirms it again.
-        let third = ArchiveVerdict::on(&ask(true, true), &told, busy(&["a"]), Ok(true), NOW + 2);
+        let third =
+            ArchiveVerdict::on(&ask(true, true), &told, busy(&["a"]), Ok(true), false, NOW + 2);
         assert_eq!(third.0, ArchiveVerdict::Archiving);
 
         // Changes made since the worktree was told to have none.
         let (_, told) =
-            ArchiveVerdict::on(&ask(true, true), &nothing, busy(&["a"]), Ok(false), NOW);
-        let second = ArchiveVerdict::on(&ask(true, true), &told, busy(&["a"]), Ok(true), NOW);
+            ArchiveVerdict::on(&ask(true, true), &nothing, busy(&["a"]), Ok(false), false, NOW);
+        let second =
+            ArchiveVerdict::on(&ask(true, true), &told, busy(&["a"]), Ok(true), false, NOW);
         assert_eq!(second.0, unconfirmed(&[], true));
+    }
+
+    #[test]
+    fn commits_in_a_submodule_are_confirmed_apart_from_changes() {
+        let sure = ask(false, true);
+        let on = |told: &ArchiveReport, changes, commits| {
+            ArchiveVerdict::on(&sure, told, vec![], Ok(changes), commits, NOW)
+        };
+        let (_, told) = on(&ArchiveReport::default(), true, false);
+        let (verdict, told) = on(&told, true, true);
+        let ArchiveVerdict::Unconfirmed { uncommitted_changes, submodule_commits, .. } = verdict
+        else {
+            panic!("it was not told of the commits");
+        };
+        assert!(submodule_commits && !uncommitted_changes);
+        assert_eq!(on(&told, true, true).0, ArchiveVerdict::Archiving);
     }
 
     #[test]
     fn only_tabs_that_got_busy_since_are_asked_about_again() {
         let sure = ask(true, false);
-        let on = |told: &ArchiveReport, tabs| ArchiveVerdict::on(&sure, told, tabs, Ok(false), NOW);
+        let on = |told: &ArchiveReport, tabs| {
+            ArchiveVerdict::on(&sure, told, tabs, Ok(false), false, NOW)
+        };
         let (_, told) = on(&ArchiveReport::default(), busy(&["a", "b"]));
 
         // The same tab at something else, and one that is done.
@@ -283,7 +320,7 @@ mod tests {
     fn what_was_told_can_be_confirmed_for_a_few_minutes() {
         let sure = ask(true, true);
         let on = |told: &ArchiveReport, now| {
-            ArchiveVerdict::on(&sure, told, busy(&["a"]), Ok(true), now)
+            ArchiveVerdict::on(&sure, told, busy(&["a"]), Ok(true), false, now)
         };
         let (_, told) = on(&ArchiveReport::default(), NOW);
         assert_eq!(on(&told, NOW + LIFETIME).0, ArchiveVerdict::Archiving);
@@ -296,9 +333,11 @@ mod tests {
         // A tab confirmed in time is not asked about again for having been
         // told of before the others.
         let late = NOW + LIFETIME - 1;
-        let (verdict, told) = ArchiveVerdict::on(&sure, &told, busy(&["a", "b"]), Ok(true), late);
+        let (verdict, told) =
+            ArchiveVerdict::on(&sure, &told, busy(&["a", "b"]), Ok(true), false, late);
         assert_eq!(verdict, unconfirmed(&["b"], false));
-        let third = ArchiveVerdict::on(&sure, &told, busy(&["a", "b"]), Ok(true), late + LIFETIME);
+        let third =
+            ArchiveVerdict::on(&sure, &told, busy(&["a", "b"]), Ok(true), false, late + LIFETIME);
         assert_eq!(third.0, ArchiveVerdict::Archiving);
     }
 
@@ -306,7 +345,7 @@ mod tests {
     fn changes_that_cannot_be_told_of_may_be_there() {
         let unknown = || Err(format!("fatal: {}\n", "é".repeat(500)));
         let on = |request, told: &ArchiveReport, changes| {
-            ArchiveVerdict::on(&request, told, vec![], changes, NOW)
+            ArchiveVerdict::on(&request, told, vec![], changes, false, NOW)
         };
         let (verdict, told) = on(ask(false, true), &ArchiveReport::default(), unknown());
         let ArchiveVerdict::Unconfirmed { uncommitted_changes: true, changes_unknown, .. } =
@@ -329,8 +368,9 @@ mod tests {
         let mut tabs = busy(&ids);
         tabs[0].1 = BusyTab::new(&"é".repeat(500), Some("a-1".into()), "working");
         let sure = ask(true, false);
-        let on =
-            |told: &ArchiveReport| ArchiveVerdict::on(&sure, told, tabs.clone(), Ok(false), NOW);
+        let on = |told: &ArchiveReport| {
+            ArchiveVerdict::on(&sure, told, tabs.clone(), Ok(false), false, NOW)
+        };
         let (verdict, told) = on(&ArchiveReport::default());
         let ArchiveVerdict::Unconfirmed { busy_tabs, more_busy_tabs, .. } = &verdict else {
             panic!("busy tabs are in the way");

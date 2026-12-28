@@ -9,8 +9,8 @@ use super::diff_filter::{
 };
 use super::{
     BRANCH_MOVED_ERROR, BaseSpec, BranchAt, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR,
-    DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, WorktreeEntry, is_commit_id,
-    max_timestamp, path_modified_ms, symlink_modified_ms,
+    DiffStats, ResolvedBase, SUBMODULE_COMMITS_ERROR, Tool, VcsError, VcsProvider, WorktreeEntry,
+    is_commit_id, max_timestamp, path_modified_ms, symlink_modified_ms,
 };
 use crate::types::{UNCOMMITTED_STATUS, VcsType};
 
@@ -551,6 +551,123 @@ impl GitProvider {
     }
 }
 
+impl GitProvider {
+    /// The repositories of the submodules checked out in `dir`, and in those.
+    /// `.gitmodules` need not list them: one can be committed without it, and
+    /// has its repository in its own directory then.
+    fn checked_out_submodules(&self, dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), VcsError> {
+        let files = self.run(&["ls-files", "--stage", "-z"], dir)?;
+        for entry in files.split('\0').filter(|entry| entry.starts_with("160000 ")) {
+            let Some((_, path)) = entry.split_once('\t') else { continue };
+            let submodule = dir.join(path);
+            let dot_git = submodule.join(".git");
+            let git_dir = match std::fs::read_to_string(&dot_git) {
+                Ok(link) => submodule.join(link.trim_start_matches("gitdir:").trim()),
+                Err(_) => dot_git,
+            };
+            let Ok(git_dir) = git_dir.canonicalize() else { continue };
+            if !found.contains(&git_dir) {
+                found.push(git_dir);
+            }
+            self.checked_out_submodules(&submodule, found)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a submodule's repository has commits or a stash that, as far as
+    /// it knows, are on no branch of a remote.
+    fn has_commits_on_no_remote(&self, git_dir: &Path) -> Result<bool, VcsError> {
+        // Its own work tree can be gone, which is an error. Any other will do.
+        let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
+        let run = |args: &[&str]| self.run(&[&in_it[..], args].concat(), &self.repo_path);
+        let log = std::fs::read(git_dir.join("logs/HEAD")).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        let log = HeadLog::parse(&log);
+
+        // Its branches and its stash. Without a log from the start it cannot be
+        // told where the commit it is on came from either.
+        let mut kept = vec!["rev-list", "--max-count=1"];
+        kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
+        let has_head = run(&["rev-parse", "--quiet", "--verify", "HEAD^{commit}"]).is_ok();
+        let head = has_head.then_some("HEAD");
+        kept.extend(head.filter(|_| !log.is_whole));
+        kept.extend(["--not", "--remotes"]);
+        if !run(&kept)?.trim().is_empty() {
+            return Ok(true);
+        }
+        if log.made_here.is_empty() {
+            return Ok(false);
+        }
+        // What is on no branch: the commit it is on, those that were left
+        // without one, which the repository around it can still point to, and
+        // tagged ones. Most of these came from the remote, as with a submodule
+        // that is kept at a tag or was fetched by commit. The log tells.
+        let mut loose = vec!["rev-list", "--ignore-missing", "--tags"];
+        loose.extend(head);
+        loose.extend(&log.left_loose);
+        loose.extend(["--not", "--remotes"]);
+        Ok(run(&loose)?.lines().any(|commit| log.made_here.contains(commit)))
+    }
+}
+
+/// What a repository's log of its `HEAD` tells of where commits came from.
+struct HeadLog<'a> {
+    /// The commits made in it, and not fetched into it.
+    made_here: HashSet<&'a str>,
+    /// Those it was on without a branch when it went to another.
+    left_loose: Vec<&'a str>,
+    /// Whether it goes back to when the repository was made: git drops old entries.
+    is_whole: bool,
+}
+
+impl<'a> HeadLog<'a> {
+    fn parse(log: &'a str) -> Self {
+        let mut found =
+            HeadLog { made_here: HashSet::new(), left_loose: Vec::new(), is_whole: false };
+        for (number, line) in log.lines().enumerate() {
+            let Some((ids, action)) = line.split_once('\t') else { continue };
+            let mut ids = ids.split(' ');
+            let (Some(from), Some(to)) = (ids.next(), ids.next()) else { continue };
+            if number == 0 {
+                found.is_whole = from.bytes().all(|byte| byte == b'0');
+            }
+            if let Some(moved) = action.strip_prefix("checkout: moving from ")
+                && moved.split(' ').next() == Some(from)
+                && !found.left_loose.contains(&from)
+            {
+                found.left_loose.push(from);
+            }
+            // Everything else makes one: `commit`, `cherry-pick`, `revert`, `am`,
+            // a merge that is one, a step of a rebase.
+            let only_moves = ["clone", "checkout", "reset"].iter().any(|it| action.starts_with(it))
+                || action.contains("(start)")
+                || action.ends_with("Fast-forward")
+                || action.ends_with("fast-forward");
+            if !only_moves {
+                found.made_here.insert(to);
+            }
+        }
+        found
+    }
+}
+
+/// The repositories of submodules below `dir`, a `modules` directory of git's.
+/// A submodule's name can have slashes, and it can have submodules itself.
+fn submodule_git_dirs(dir: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().filter(|it| it.file_type().is_ok_and(|kind| kind.is_dir())) {
+        let path = entry.path();
+        if path.join("HEAD").is_file() && path.join("objects").is_dir() {
+            submodule_git_dirs(&path.join("modules"), found);
+            found.push(path.canonicalize().unwrap_or(path));
+        } else {
+            submodule_git_dirs(&path, found);
+        }
+    }
+}
+
 fn strip_trailing_newline(text: &str) -> &str {
     text.strip_suffix('\n').map(|s| s.strip_suffix('\r').unwrap_or(s)).unwrap_or(text)
 }
@@ -879,6 +996,20 @@ impl VcsProvider for GitProvider {
             && ask("--show-toplevel", path) == path.canonicalize().ok()
     }
 
+    fn has_commits_only_in_submodules(&self, worktree_path: &Path) -> Result<bool, VcsError> {
+        let own = self.run(&["rev-parse", "--absolute-git-dir"], worktree_path)?;
+        let mut git_dirs = Vec::new();
+        // Also those of submodules that are not checked out just now.
+        submodule_git_dirs(&Path::new(strip_trailing_newline(&own)).join("modules"), &mut git_dirs);
+        self.checked_out_submodules(worktree_path, &mut git_dirs)?;
+        for git_dir in git_dirs {
+            if self.has_commits_on_no_remote(&git_dir)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn archive_worktree(&self, _name: &str, path: &Path) -> Result<(), VcsError> {
         if path == self.repo_path {
             return Err(VcsError::new("Cannot archive main worktree"));
@@ -912,6 +1043,9 @@ impl VcsProvider for GitProvider {
             // Git never removes a worktree with submodules in it unforced.
             // All that `--force` skips besides is the check just made again.
             Err(_) if matches!(self.has_uncommitted_changes(path), Ok(false)) => {
+                if self.has_commits_only_in_submodules(path)? {
+                    return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+                }
                 self.archive_worktree(name, path)
             }
             removed => removed,
@@ -1178,6 +1312,75 @@ fn parse_worktree_list(output: &[u8], end: u8) -> Vec<WorktreeEntry> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    #[test]
+    fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sh = |dir: &Path, script: &str| {
+            let script = format!(
+                "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+                 GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=t \
+                 GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=t@e.test \
+                 GIT_CONFIG_KEY_2=protocol.file.allow GIT_CONFIG_VALUE_2=always \
+                 GIT_CONFIG_KEY_3=commit.gpgsign GIT_CONFIG_VALUE_3=false\n\
+                 new() {{ git commit -q --allow-empty -m \"$1\"; }}\n{script}"
+            );
+            let mut shell = std::process::Command::new("sh");
+            let out = shell.args(["-c", &script]).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        // One submodule at a tag that is on no branch, and a shallow one at a
+        // commit that is not the last of its branch.
+        sh(
+            &root,
+            "git init -q -b main lib; cd lib; new a; new b; new c
+             echo x > x; git add x; git checkout -q -b topic; new topic; git commit -q --amend -m x
+             git checkout -q main 2> /dev/null; git checkout -q --detach; new release; git tag v1
+             git checkout -q main; cd ..
+             git init -q -b main app; cd app; new first
+             for name in tagged shallow; do git submodule --quiet add file://$PWD/../lib $name; done
+             git -C tagged checkout -q v1; git -C shallow checkout -q HEAD~1
+             git config -f .gitmodules submodule.shallow.shallow true; git add -A; new submodules",
+        );
+        let provider = GitProvider::new(&root.join("app"), tool("git"));
+        let cases = [
+            ("as it was cloned", "true", false),
+            ("fetched since", "git -C shallow fetch -q; git -C tagged fetch -q", false),
+            ("a commit left without a branch", "cd tagged; new own; git checkout -q v1", true),
+            ("still on it", "cd shallow; new own", true),
+            (
+                "a tagged cherry-pick",
+                "cd tagged; git checkout -q -b own; git cherry-pick --allow-empty origin/topic
+                 git tag own; git checkout -q v1; git branch -q -D own",
+                true,
+            ),
+            (
+                "one that was thrown away",
+                "cd tagged; git checkout -q -b own; new own; git checkout -q v1; git branch -q -D own",
+                false,
+            ),
+            ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
+            ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
+            (
+                "in a repository inside a submodule",
+                "cd tagged; git init -q inner; cd inner; new own; cd ..
+                 git -c advice.addEmbeddedRepo=false add inner; new inner
+                 git push -q origin HEAD:refs/heads/inner",
+                true,
+            ),
+        ];
+        for (number, (what, script, expected)) in cases.into_iter().enumerate() {
+            let path = root.join(format!("wt-{number}"));
+            let add = format!(
+                "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
+                path.display()
+            );
+            sh(&root.join("app"), &add);
+            sh(&path, script);
+            assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(expected), "{what}");
+        }
+    }
 
     #[test]
     fn parses_the_worktree_list() {

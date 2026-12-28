@@ -174,7 +174,7 @@ unsaved changes, and because archiving takes what it shows with it.
   (`service::busy_doing`), a program or a script in a shell, a running script, an
   editor with unsaved changes. Uncommitted changes need `discard_changes`, and so
   does a worktree whose changes could not be looked up (`changes_unknown` in the
-  answer says why). One answer names both, and confirming one says nothing of the
+  answer says why) and one with a submodule's commits (`submodule_commits`). One answer names them all, and confirming one says nothing of the
   other. The asking terminal is never counted.
 - **A confirmation counts only for what an answer told the same terminal**
   (`ArchiveReport`, kept in `AppCore::archives_told`). Given on a first call it
@@ -230,8 +230,10 @@ The repository's archive script runs after the look for uncommitted changes, and
 or a program that is still ending can write files. So every way in (the dialogs,
 `archive_worktree`, automatic archiving) says what may be lost with an `UnsavedWork`
 (`tempest_core::worktree`), and `archive_worktree_deleting_branch` goes by it **after
-the script, right before the removal**. `Discard` is only for changes somebody was
-told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
+the script, right before the removal**. `Discard` is only for what somebody was told
+of (the dialog's warning, its checkbox, a confirmed `discard_changes`), and says
+separately whether that was uncommitted changes and a submodule's commits. All of them
+look for both before anything is ended.
 
 - **The tabs are ended before the script runs**, so that nothing is at work in the
   folder during the last look. A worktree that is then kept gets them back from the
@@ -241,7 +243,16 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   after the app was quit while the dialog asked, is not dropped until the worktree is
   gone (`forget_for_good`): the sign-ins of its agents' browser, where it was moved
   to, and pull request comments that wait for an agent to connect.
-  Its pull request monitor is resumed with the drafts that were not sent.
+  Its pull request monitor is resumed with the drafts that were not sent. How posting
+  one ended is noted on the paused monitor (`finish_pr_monitor_draft`).
+- **Unsaved edits in the built-in editor are the one thing that cannot be given back**,
+  so nothing is begun while there are any: the dialogs refuse, and automatic archiving
+  is put off. An agent can confirm the tab as busy (`confirm_busy`), which ends it.
+- The tabs of its detached windows are only in `set_aside` meanwhile, so
+  `snapshot_windows_for_persistence` takes them from there: the app can be quit.
+- **A removal that fails may still have removed the worktree**: Git and Jujutsu drop it
+  even if its directory cannot be deleted. If it was listed before and is not after, it
+  is archived, with a warning about what is left (`ArchivedWorktree::leftover`).
 - With a dialog open, the changes are looked for once more before the tabs are ended:
   the user may have had it open for long.
 - **The script runs once per archive** (`ArchiveScript::Skip`). Confirming in the
@@ -262,9 +273,15 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   Jujutsu to take in, are looked for besides, but first: each look takes the files as
   they are into the working-copy commit, so the last one has to be the one checked.
 - Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
-  forces it only after that has failed and a second look has found nothing changed.
-  "Keep this one" leaves such a worktree alone (`Removal::Unforced`): a stash or a branch
-  in a submodule may be nowhere else, and `git status` says nothing of it.
+  forces it only after that has failed and a second look has found nothing changed, and
+  no submodule with commits or stashes of its own (`has_commits_only_in_submodules`): its repository is deleted with the
+  worktree, and `git status` says nothing of them.
+  A commit on no remote branch may still have come from the remote, as with a
+  submodule kept at a tag. The submodule's log of its `HEAD` tells (`HeadLog`): only
+  what was made there counts, and without a whole log the commit it is on does.
+  "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
+  losing its uncommitted changes was confirmed, which forces it. A submodule's commits
+  are then asked about too.
 - **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):
   a commit made after the look is on the branch and nowhere else. From a dialog that is
   where it was when the dialog opened. With `UnsavedWork::KeepIf` it is read again

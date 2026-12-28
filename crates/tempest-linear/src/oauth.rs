@@ -23,7 +23,7 @@ use tempest_core::config::IssueTracker::Linear;
 
 use crate::credentials::{Credentials, now_secs};
 use crate::http::{self, Endpoints};
-use crate::redact::redact;
+use crate::redact::redact_sent_in_form;
 use crate::{Error, Result};
 
 /// Tempest's OAuth application in Linear (public: any workspace can connect).
@@ -325,14 +325,14 @@ fn respond(stream: &mut TcpStream, status: &str, message: &str) {
 }
 
 /// Read a token endpoint answer into credentials. `sent` is what must not be
-/// shown should the answer repeat it.
+/// shown should the answer repeat it, as it is or as the form had it.
 fn read_tokens(reply: http::Reply, sent: &[&str]) -> Result<Credentials> {
     let json = reply.json();
     if reply.status != 200 {
         let detail = json
             .as_ref()
             .and_then(|j| j["error_description"].as_str().or_else(|| j["error"].as_str()))
-            .map(|detail| redact(detail, sent.iter().copied()))
+            .map(|detail| redact_sent_in_form(detail, sent))
             .unwrap_or_else(|| format!("HTTP {}", reply.status));
         let invalid_grant =
             json.as_ref().and_then(|j| j["error"].as_str()) == Some("invalid_grant");

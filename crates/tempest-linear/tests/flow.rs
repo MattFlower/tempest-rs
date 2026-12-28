@@ -1027,6 +1027,15 @@ fn what_a_sign_in_sends_is_not_shown_when_it_is_refused() {
         refused(exchange_code(&fake.endpoints, CLIENT_ID, code, verifier, &redirect_uri()));
     assert!(detail.contains("&code=[REDACTED]&"), "{detail}");
     assert!(detail.ends_with("&code_verifier=[REDACTED]"), "{detail}");
+
+    // Repeated as the form had them, encoded.
+    let detail = refused(refresh(&fake.endpoints, CLIENT_ID, "demo+token/42="));
+    assert!(detail.contains("&refresh_token=[REDACTED]&"), "{detail}");
+    let (code, verifier) = ("demo+code/42=", "demo~verifier/42=");
+    let detail =
+        refused(exchange_code(&fake.endpoints, CLIENT_ID, code, verifier, &redirect_uri()));
+    assert!(detail.contains("&code=[REDACTED]&redirect_uri=http%3A%2F%2F"), "{detail}");
+    assert!(detail.ends_with("&code_verifier=[REDACTED]"), "{detail}");
 }
 
 #[test]

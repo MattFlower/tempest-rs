@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::HcRunner;
+use tempest_control::placement::host_worktrees::{self, HostRunner};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams};
 use tempest_core::config::Paths;
-use tempest_core::host_worktrees::{self, HostRunner};
 use tempest_core::issue::ImageFolder;
 use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
 

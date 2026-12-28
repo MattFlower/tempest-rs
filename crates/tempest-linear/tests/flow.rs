@@ -10,7 +10,7 @@ use tempest_core::config::{IssueTracker, LinearRepoConfig, LinearTicketScope};
 use tempest_core::issue::{IssueProvider, IssueSource};
 use tempest_linear::credentials::{CredentialStore, MemoryStore, Saved};
 use tempest_linear::fake::{FakeLinear, browser_get, comment_json, issue_json};
-use tempest_linear::oauth::{CLIENT_ID, SignIn};
+use tempest_linear::oauth::{CLIENT_ID, SignIn, exchange_code, redirect_uri, refresh};
 use tempest_linear::{
     Auth, ClaimOutcome, Connection, Credentials, Error, LinearClient, LinearIssueProvider,
     StateTransition,
@@ -995,4 +995,23 @@ fn a_key_the_tracker_repeats_in_an_issue_is_not_shown() {
     let error = client.issue("TEM-84").unwrap_err().to_string();
     assert!(error.contains("could not read") && error.contains("[REDACTED]"), "{error}");
     assert!(!error.contains(KEY), "{error}");
+}
+
+#[test]
+fn what_a_sign_in_sends_is_not_shown_when_it_is_refused() {
+    let fake = FakeLinear::start();
+    let refused = |result: tempest_linear::Result<Credentials>| match result {
+        Err(Error::SignInExpired(IssueTracker::Linear, detail)) => detail,
+        other => panic!("{other:?}"),
+    };
+
+    let detail = refused(refresh(&fake.endpoints, CLIENT_ID, "lin_refresh_example"));
+    assert!(detail.starts_with("grant is not valid: "), "{detail}");
+    assert!(detail.contains("&refresh_token=[REDACTED]&"), "{detail}");
+
+    let (code, verifier) = ("code-example-1", "verifier-example-1");
+    let detail =
+        refused(exchange_code(&fake.endpoints, CLIENT_ID, code, verifier, &redirect_uri()));
+    assert!(detail.contains("&code=[REDACTED]&"), "{detail}");
+    assert!(detail.ends_with("&code_verifier=[REDACTED]"), "{detail}");
 }

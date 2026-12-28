@@ -28,6 +28,7 @@ mod http;
 pub mod oauth;
 pub mod provider;
 pub mod ptrack;
+mod redact;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;

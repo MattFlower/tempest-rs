@@ -358,6 +358,7 @@ fn a_worktree_whose_host_is_lost_before_its_agent_starts_is_told_of() {
     assert!(made.agent.is_none());
     let reason = made.launch_error.as_deref().expect("why there is no agent");
     assert!(reason.contains("box"), "{reason}");
+    assert!(!made.agent_may_be_running, "{reason}");
     assert!(!folder.join(".claude-args").exists());
 }
 

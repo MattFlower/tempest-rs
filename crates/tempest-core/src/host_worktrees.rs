@@ -1629,7 +1629,7 @@ pub fn remove_worktree(
 
 /// Run a repository's prepare script in a new worktree, through the
 /// account's login shell so that its start-up files have set `PATH`.
-/// `Some` is what went wrong.
+/// `Some` is what went wrong, to be shown ([`without_secrets`]).
 pub fn run_prepare_script(
     runner: &dyn HostRunner,
     script: &str,
@@ -1640,7 +1640,14 @@ pub fn run_prepare_script(
     if out.succeeded() {
         return Ok(None);
     }
-    let said = format!("{}{}", out.stdout, out.stderr);
+    // Half an address does not show where its sign-in is, so of output that was
+    // cut off only whole lines are repeated.
+    let whole = |said: &str| match said.rfind('\n') {
+        _ if !out.truncated => said.to_owned(),
+        Some(end) => said[..=end].to_owned(),
+        None => String::new(),
+    };
+    let said = without_secrets(&format!("{}{}", whole(&out.stdout), whole(&out.stderr)));
     Ok(Some(match out.code {
         Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
         None => "Prepare script did not finish in time".to_owned(),
@@ -2924,6 +2931,37 @@ mod tests {
         assert_eq!(wrote.trim(), repo);
         let failed = run_prepare_script(&runner, "echo no; exit 3", &repo).unwrap().unwrap();
         assert!(failed.contains("exit 3") && failed.contains("no"), "{failed}");
+    }
+
+    #[test]
+    fn a_failed_prepare_script_shows_no_sign_in_from_what_it_said() {
+        let (_dir, runner, _remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let script = "echo installing; \
+                      echo \"no access to 'https://build:s3cret@forge.test/app.git/'\" >&2; exit 1";
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\ninstalling\n\
+             no access to 'https://…@forge.test/app.git/'"
+        );
+
+        /// A machine that kept only the start of what the script wrote.
+        struct CutOff;
+        impl HostRunner for CutOff {
+            fn run(&self, _: &[&str], _: Option<&str>, _: Duration) -> Result<RunOutput, String> {
+                Ok(RunOutput {
+                    code: Some(1),
+                    stdout: "installing\nfrom https://build:s3cr".into(),
+                    stderr: "https://build:s3".into(),
+                    truncated: true,
+                    ..Default::default()
+                })
+            }
+        }
+        assert_eq!(
+            run_prepare_script(&CutOff, "make", &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\ninstalling"
+        );
     }
 
     #[test]

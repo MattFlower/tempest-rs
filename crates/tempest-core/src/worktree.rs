@@ -567,8 +567,10 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
     }
 }
 
+/// That a script failed and what it said, to be shown ([`without_sign_ins`]).
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    format!("{kind} script failed (exit {}):\n{}", result.exit_code, result.output)
+    let said = without_sign_ins(&result.output);
+    format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
 }
 
 struct RepoEntry {
@@ -2200,14 +2202,15 @@ mod tests {
         let repo_path = repo_path.to_str().unwrap();
         let mut manager = fixture.manager();
         let repo = manager.add_repo(repo_path).unwrap();
-        let settings =
-            RepoSettings { prepare_script: "echo broken >&2; exit 7".into(), ..Default::default() };
+        let script = "echo broken: https://build:s3cret@forge.test/app.git >&2; exit 7";
+        let settings = RepoSettings { prepare_script: script.into(), ..Default::default() };
         manager.save_repo_settings(repo_path, &settings).unwrap();
 
         let created = manager.create_worktree(&repo.id, "w", None, false).unwrap();
+        // Agents are told too, so not of a sign-in it named.
         assert_eq!(
             created.prepare_error.as_deref(),
-            Some("Prepare script failed (exit 7):\nbroken")
+            Some("Prepare script failed (exit 7):\nbroken: https://…@forge.test/app.git")
         );
         assert!(Path::new(&created.worktree.path).exists());
     }

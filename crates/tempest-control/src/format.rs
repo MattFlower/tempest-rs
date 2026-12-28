@@ -1,6 +1,5 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
-use tempest_core::browser::snapshot::strip_terminal_escapes;
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
 use tempest_core::issue::one_line;
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
@@ -90,6 +89,8 @@ fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// A new worktree. That its agent could not be started is not in it: it is an
+/// error, [`CreateWorktreeResult::launch_failure`].
 pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     let worktree = &result.worktree;
     let mut lines = vec![
@@ -112,7 +113,7 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         lines.push(format!("  pr:   {url}"));
     }
     if let Some(summary) = result.worktree_include.as_ref().and_then(|r| r.summary()) {
-        lines.push(format!("  .worktreeinclude: {summary}"));
+        lines.push(format!("  .worktreeinclude: {}", sanitize_terminal_text(&summary)));
     }
     if result.prepare_script_skipped {
         lines.push(
@@ -132,23 +133,6 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
         lines.extend(activity_notes(agent, "  activity note: "));
-    }
-    if let Some(error) = &result.launch_error {
-        let (what, next) = if result.agent_may_be_running {
-            (
-                "it is not known whether the agent started in it",
-                "Before starting another there, look for one with that worktreePath in `tempest agent list --all --json`.",
-            )
-        } else {
-            (
-                "the agent could not be started in it",
-                "Start one there with `tempest agent launch` and --worktree.",
-            )
-        };
-        // A host's own words can be in it.
-        let error = strip_terminal_escapes(error);
-        lines.push(format!("Error: The worktree was created, but {what}: {error}"));
-        lines.push(next.to_owned());
     }
     lines.join("\n")
 }
@@ -693,10 +677,10 @@ pub fn schedule_run(result: &RunScheduleResult) -> String {
         lines.push(format!("  agent:    {agent_id}"));
     }
     if let Some(warning) = &r.warning {
-        lines.push(format!("  warning:  {warning}"));
+        lines.push(format!("  warning:  {}", sanitize_terminal_lines(warning)));
     }
     if let Some(error) = &r.error {
-        lines.push(format!("  detail:   {error}"));
+        lines.push(format!("  detail:   {}", sanitize_terminal_lines(error)));
     }
     lines.join("\n")
 }
@@ -708,6 +692,7 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
     let rows: Vec<Vec<String>> = records
         .iter()
         .map(|r| {
+            let detail = r.error.as_deref().or(r.warning.as_deref()).unwrap_or("-");
             vec![
                 r.started_at.clone(),
                 r.schedule_name.clone(),
@@ -715,7 +700,7 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
                 r.outcome.label().to_owned(),
                 r.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
                 r.worktree_path.clone().unwrap_or_else(|| "-".to_owned()),
-                r.error.clone().or_else(|| r.warning.clone()).unwrap_or_else(|| "-".to_owned()),
+                sanitize_terminal_lines(detail),
             ]
         })
         .collect();
@@ -776,6 +761,8 @@ pub fn browser_forwards(resp: &tempest_core::browser::protocol::ForwardsResponse
 
 #[cfg(test)]
 mod tests {
+    use tempest_core::worktree_include::{SkippedEntry, WorktreeIncludeReport};
+
     use super::*;
     use crate::types::{
         ActivityCapabilities, ActivityLabel, AgentKind, ExitCode, InboxMessage, InboxStatus,
@@ -816,6 +803,23 @@ mod tests {
             reason: None,
             limitations: None,
         }
+    }
+
+    #[test]
+    fn what_a_scheduled_runs_script_said_cannot_act_on_the_terminal() {
+        let record: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": "r1", "scheduleId": "s1", "scheduleName": "Nightly", "startedAt": "now",
+            "trigger": "manual", "outcome": "launched", "warning": "exit 1:\nno\u{1b}]0;x",
+            "agentId": "a1",
+        }))
+        .unwrap();
+        let history = schedule_history(&[record.clone(), record.clone()]);
+        assert_eq!(history.matches("exit 1:\nno\\u{1b}]0;x").count(), 2, "{history}");
+        let failed = RunRecord { error: record.warning.clone(), ..record };
+        let run = RunScheduleResult { record: failed, agent: None, prepare_script_error: None };
+        let shown = schedule_run(&run);
+        assert!(shown.contains("  warning:  exit 1:\nno\\u{1b}]0;x\n"), "{shown}");
+        assert!(shown.ends_with("  detail:   exit 1:\nno\\u{1b}]0;x"), "{shown}");
     }
 
     #[test]
@@ -882,32 +886,45 @@ mod tests {
             "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  issue: OPS-7 Fix login   \
              host: staging (https://example.test/OPS-7)"
         );
+        // That no agent could be started is an error of its own.
         let alone = CreateWorktreeResult {
             issue: None,
-            launch_error: Some("box is \x1b[31mout of reach.".into()),
+            launch_error: Some("box is out of reach.".into()),
             ..linked
         };
         assert_eq!(
             created_worktree(&alone),
-            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n\
-             Error: The worktree was created, but the agent could not be started in it: box is \
-             out of reach.\n\
-             Start one there with `tempest agent launch` and --worktree."
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix"
         );
-        let error = alone.to_json()["error"].as_str().unwrap().to_owned();
-        assert!(error.contains("could not be started") && error.contains("launch an agent"));
-        // It may be running: nobody is told to start another without looking.
+        assert_eq!(
+            alone.launch_failure().unwrap().message,
+            "The worktree was created at /ws/fix, but the agent could not be started in it. Do \
+             not create it again: launch an agent in that worktree instead. The agent's error: \
+             box is out of reach."
+        );
+        // It may be running: nobody is told to start another.
         let unsure = CreateWorktreeResult { agent_may_be_running: true, ..alone };
-        let shown = created_worktree(&unsure);
-        assert!(shown.contains("it is not known whether the agent started in it"), "{shown}");
-        assert!(shown.ends_with("worktreePath in `tempest agent list --all --json`."), "{shown}");
         let answer = unsure.to_json();
         assert_eq!(answer["agentMayBeRunning"], true);
-        let error = answer["error"].as_str().unwrap();
-        assert!(!error.contains("could not be started"), "{error}");
+        assert_eq!(
+            answer["error"],
+            "The worktree was created at /ws/fix, but it is not known whether the agent started \
+             in it. Do not create it again. The agent's error: box is out of reach."
+        );
+        // A name in the repository cannot act on the terminal.
+        let include = WorktreeIncludeReport {
+            skipped: vec![SkippedEntry {
+                path: "../\x1b[32mup\n".into(),
+                reason: "'..' pattern refused".into(),
+            }],
+            ..Default::default()
+        };
+        let skipped = CreateWorktreeResult { worktree_include: Some(include), ..unsure.clone() };
         assert!(
-            error.contains("list all agents and look for one with that worktreePath"),
-            "{error}"
+            created_worktree(&skipped)
+                .ends_with("skipped 1 (../\\u{1b}[32mup\\n: '..' pattern refused)"),
+            "{}",
+            created_worktree(&skipped)
         );
         // What a host said keeps its lines, and cannot write over the warning.
         let told = CreateWorktreeResult {

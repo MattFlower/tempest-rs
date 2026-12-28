@@ -57,7 +57,7 @@ pub(crate) fn redact_with_bearer_tokens<'a>(
     let known = merged(find_all(&views, secrets));
     let mut found = known.clone();
     for view in &views {
-        for ends in [ENDS, ENDS_OR_CANCELS] {
+        for ends in ENDS {
             let tokens = find_bearer_tokens(view, &known, ends);
             found.extend(tokens.into_iter().map(|range| view.origin(range)));
         }
@@ -380,13 +380,16 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// What ends an escape sequence with text in it.
-const ENDS: &[&str] = &["\x07", "\u{9c}", "\x1b\\"];
-
-/// As [`ENDS`], and CAN and SUB, which cancel one. Not everything that strips
-/// sequences goes by these, and what is a token can depend on it, so tokens are
-/// looked for both ways.
-const ENDS_OR_CANCELS: &[&str] = &["\x07", "\u{9c}", "\x1b\\", "\x18", "\x1a"];
+/// What ends an escape sequence with text in it. What strips them does not
+/// agree on that, and what is a token can depend on it, so tokens are looked for
+/// in each of these ways.
+const ENDS: [&[&str]; 3] = [
+    &["\x07", "\u{9c}", "\x1b\\"],
+    // CAN and SUB cancel one.
+    &["\x07", "\u{9c}", "\x1b\\", "\x18", "\x1a"],
+    // `strip_terminal_escapes` takes U+009C for part of the text.
+    &["\x07", "\x1b\\", "\x18", "\x1a"],
+];
 
 /// Where the tokens of `Bearer` headers are in `view`, going by `ends` for what
 /// ends an escape sequence with text in it. A secret in `known` (see
@@ -680,6 +683,8 @@ mod tests {
             ("Bearer abc\x1b]x\x18 y\x07def no", "Bearer [REDACTED] no"),
             ("Bearer abc\x1b]x\x18def y\x07 no", "Bearer [REDACTED] y\x07 no"),
             ("Bearer\x1b]a\x18b\x07 demo-token no", "Bearer\x1b]a\x18b\x07 [REDACTED] no"),
+            ("Bearer\x1b]a\u{9c}b\x18 demo-token no", "Bearer\x1b]a\u{9c}b\x18 [REDACTED] no"),
+            ("Bearer abc\x1b]x\u{9c} y\x18def no", "Bearer [REDACTED] no"),
             // Taken for the end of a code, the first letter is still the token's.
             ("Bearer \x1b[abcdef no", "Bearer [REDACTED] no"),
             // One of more than one line.

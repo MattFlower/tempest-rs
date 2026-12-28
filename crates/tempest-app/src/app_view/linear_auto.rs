@@ -5736,6 +5736,22 @@ mod tests {
             let clone = &app.core.read(cx).host_folders.repos[0];
             assert_eq!((&clone.origin, clone.managed), (&on_record, false));
         });
+
+        // 5. It is the clone's own remote that tells, not one that only the
+        //    worktree has.
+        git(clone, &["config", "extensions.worktreeConfig", "true"]);
+        git(clone, &["config", "--unset", "remote.origin.url"]);
+        for (of_clone, of_worktree, managed) in [(another, own, false), (own, another, true)] {
+            for (dir, url) in [(clone, of_clone), (Path::new(&folder), of_worktree)] {
+                git(dir, &["config", "--worktree", "remote.origin.url", url]);
+            }
+            let Ok(Found::Kept(kept)) = ticket_hosts(cx).find(&made.path, &made.made_from) else {
+                panic!("the link says that it is the repository's");
+            };
+            let remote = kept.remote.expect("the worktree's remote");
+            assert_eq!(MadeFrom::remote(&remote), MadeFrom::remote(of_worktree));
+            assert_eq!(kept.repo.managed, managed, "{of_clone}");
+        }
     }
 
     #[gpui_kit::test]

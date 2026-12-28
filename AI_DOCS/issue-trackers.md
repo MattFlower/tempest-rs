@@ -191,7 +191,7 @@ only: a worktree someone asks for is made where they asked.
 A check has its own error, if something ended it (`check_error`), and one for
 each ticket that failed. If two things go wrong with a ticket, as when something
 is left on a host and the tracker does not take the ticket back, they are one
-error (`errors_in_giving_way`).
+error (`failed_in_giving_way`).
 
 **What is shown** is `RepoPickupStatus::error_text`: what ended the last check,
 and why each ticket in `skipped` is. A ticket that failed is skipped for
@@ -207,10 +207,12 @@ A ticket is skipped no longer, and its error goes, before the time is up when
   (`PollOutcome::settled`). A launch that is given up is neither: its error stays;
 - the repository has a worktree for it other than the one it failed with
   (`is_begun_in`): someone began it by hand;
-- one check found it available and a later one does not (`note_available`):
-  someone took or changed it in the tracker. That it is not available says
-  nothing by itself, as the tracker may not have taken it back, and that is just
-  what the error is about;
+- it was available and a later check does not find it so (`note_available`):
+  someone took or changed it in the tracker. It was if it failed before anything
+  was changed there, if it was given back without an error
+  (`FailedTicket::available`), or if a check found it since. Otherwise that it is
+  not available says nothing, as the tracker may not have taken it back, and that
+  is just what the error is about;
 - someone chooses Check Now or changes the repository's settings.
 
 **The notice** has the first three and names the other tickets that failed: every

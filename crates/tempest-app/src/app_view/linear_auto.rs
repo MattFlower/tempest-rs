@@ -109,11 +109,24 @@ pub(super) struct FailedTicket {
     pub why: String,
     /// Its worktree, when it has one and only its agent could not be started.
     pub worktree: Option<String>,
+    /// Whether it was left available in the tracker, or is again.
+    pub available: bool,
 }
 
 impl FailedTicket {
-    fn new(id: String, why: String) -> Self {
-        Self { id, why, worktree: None }
+    fn new(id: String, why: String, available: bool) -> Self {
+        Self { id, why, worktree: None, available }
+    }
+
+    /// One that was claimed, and given back but for `rollback_errors`.
+    fn given_back(
+        id: String,
+        tracker: IssueTracker,
+        why: String,
+        rollback_errors: Vec<String>,
+    ) -> Self {
+        let available = rollback_errors.is_empty();
+        Self::new(id, append_rollback_errors(tracker, why, rollback_errors), available)
     }
 
     fn error(&self) -> String {
@@ -126,9 +139,9 @@ impl FailedTicket {
 pub(super) struct SkippedTicket {
     pub ticket: FailedTicket,
     pub since: Instant,
-    /// Whether a check has found it available since. If a later one does not,
-    /// it was taken or changed elsewhere. If none has, the tracker may not have
-    /// taken it back.
+    /// Whether it was available when it failed, or a check has found it so
+    /// since. If a later one does not, it was taken or changed elsewhere.
+    /// Otherwise the tracker may not have taken it back.
     pub seen_available: bool,
 }
 
@@ -158,7 +171,8 @@ impl RepoPickupStatus {
         self.check_error = check_error;
         let since = Instant::now();
         for ticket in failed {
-            let skipped = SkippedTicket { ticket, since, seen_available: false };
+            let seen_available = ticket.available;
+            let skipped = SkippedTicket { ticket, since, seen_available };
             let same = |had: &&mut SkippedTicket| {
                 let (had, new) = (&had.ticket, &skipped.ticket);
                 had.id == new.id && had.worktree == new.worktree
@@ -179,8 +193,8 @@ impl RepoPickupStatus {
         self.skipped.len() != before
     }
 
-    /// Stop skipping the tickets that a check did not find `available` though
-    /// one before it did: they are no longer pickup's to take.
+    /// Stop skipping the tickets that were available before and that a check
+    /// did not find `available`: they are no longer pickup's to take.
     fn note_available(&mut self, available: &HashSet<String>) {
         self.stop_skipping(|skipped| {
             skipped.seen_available && !available.contains(&skipped.ticket.id)
@@ -448,6 +462,7 @@ impl PendingLinearLaunch {
             id: self.issue_label.to_ascii_uppercase(),
             why,
             worktree: Some(self.worktree_path.clone()),
+            available: false,
         }
     }
 
@@ -793,16 +808,18 @@ fn append_rollback_errors(
 /// What went wrong with a ticket that is given back because `what` came in its
 /// way, if anything did: what is `left` on the host that was at work on it, and
 /// that the tracker did not take it back.
-fn errors_in_giving_way(
+fn failed_in_giving_way(
+    id: String,
     tracker: IssueTracker,
     what: String,
     left: Option<String>,
     rollback_errors: Vec<String>,
-) -> Option<String> {
+) -> Option<FailedTicket> {
+    let available = rollback_errors.is_empty();
     let not_given_back = (!rollback_errors.is_empty())
         .then(|| append_rollback_errors(tracker, what, rollback_errors));
     let errors: Vec<String> = left.into_iter().chain(not_given_back).collect();
-    (!errors.is_empty()).then(|| errors.join("\n"))
+    (!errors.is_empty()).then(|| FailedTicket::new(id, errors.join("\n"), available))
 }
 
 /// A tracker's settings for a repository with automatic pickup turned on or off.
@@ -2187,8 +2204,10 @@ impl AppCore {
                             Err(err @ LinearError::MissingWorkflowState { .. }) => {
                                 // Only this team lacks the configured status; record
                                 // it and continue checking tickets from other teams.
+                                // Nothing was changed: the ticket is still available.
                                 bad_teams.insert(team_upper);
-                                failed_issues.push(FailedTicket::new(id_upper, err.to_string()));
+                                let why = err.to_string();
+                                failed_issues.push(FailedTicket::new(id_upper, why, true));
                                 continue;
                             }
                             Err(err) => {
@@ -2218,16 +2237,10 @@ impl AppCore {
                                 claim_attachment_id.as_deref(),
                             );
                             if !rb_errs.is_empty() {
-                                failed_issues.push(FailedTicket::new(
-                                    id_upper,
-                                    append_rollback_errors(
-                                        tracker,
-                                        format!(
-                                            "It was labelled for {} meanwhile",
-                                            HostOs::names(&systems)
-                                        ),
-                                        rb_errs,
-                                    ),
+                                let systems = HostOs::names(&systems);
+                                let why = format!("It was labelled for {systems} meanwhile");
+                                failed_issues.push(FailedTicket::given_back(
+                                    id_upper, tracker, why, rb_errs,
                                 ));
                             }
                             continue;
@@ -2346,8 +2359,9 @@ impl AppCore {
                             CreateAttempt::Created(created) => created,
                             CreateAttempt::AlreadyLinked => {
                                 failed_issues.extend(
-                                    left_there
-                                        .map(|left| FailedTicket::new(id_upper.clone(), left)),
+                                    left_there.map(|left| {
+                                        FailedTicket::new(id_upper.clone(), left, false)
+                                    }),
                                 );
                                 known_ids.insert(id_upper);
                                 continue;
@@ -2364,11 +2378,13 @@ impl AppCore {
                                     "This repository began work on another {} before worktree creation",
                                     one_line(&id_upper)
                                 );
-                                let error =
-                                    errors_in_giving_way(tracker, what, left_there, rb_errs);
-                                failed_issues.extend(
-                                    error.map(|error| FailedTicket::new(id_upper.clone(), error)),
-                                );
+                                failed_issues.extend(failed_in_giving_way(
+                                    id_upper.clone(),
+                                    tracker,
+                                    what,
+                                    left_there,
+                                    rb_errs,
+                                ));
                                 known_ids.insert(id_upper);
                                 continue;
                             }
@@ -2380,14 +2396,13 @@ impl AppCore {
                                     claim_attachment_id.as_deref(),
                                 );
                                 let what = "Repository reached its concurrent ticket limit before worktree creation";
-                                let error = errors_in_giving_way(
+                                failed_issues.extend(failed_in_giving_way(
+                                    id_upper,
                                     tracker,
                                     what.to_owned(),
                                     left_there,
                                     rb_errs,
-                                );
-                                failed_issues
-                                    .extend(error.map(|error| FailedTicket::new(id_upper, error)));
+                                ));
                                 break;
                             }
                             CreateAttempt::Failed(err_msg) => {
@@ -2397,9 +2412,8 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
-                                failed_issues.push(FailedTicket::new(
-                                    id_upper,
-                                    append_rollback_errors(tracker, err_msg, rb_errs),
+                                failed_issues.push(FailedTicket::given_back(
+                                    id_upper, tracker, err_msg, rb_errs,
                                 ));
                                 continue;
                             }
@@ -2465,10 +2479,8 @@ impl AppCore {
                                 claim_attachment_id.as_deref(),
                             );
                             let why = format!("Could not start agent: {why}");
-                            failed_issues.push(FailedTicket::new(
-                                id_upper,
-                                append_rollback_errors(tracker, why, rb_errs),
-                            ));
+                            failed_issues
+                                .push(FailedTicket::given_back(id_upper, tracker, why, rb_errs));
                             continue;
                         }
                         // One here was prepared as it was made. One that is not
@@ -2548,13 +2560,10 @@ impl AppCore {
                                             previous_state_id.as_deref(),
                                             claim_attachment_id.as_deref(),
                                         );
-                                        failed_issues.push(FailedTicket::new(
-                                            id_upper,
-                                            append_rollback_errors(
-                                                tracker,
-                                                format!("Could not start agent: {}", err.message),
-                                                rb_errs,
-                                            ),
+                                        let why =
+                                            format!("Could not start agent: {}", err.message);
+                                        failed_issues.push(FailedTicket::given_back(
+                                            id_upper, tracker, why, rb_errs,
                                         ));
                                         continue;
                                     }
@@ -3357,7 +3366,7 @@ mod tests {
 
     fn failed(id: &str, why: &str, worktree: Option<&str>) -> super::FailedTicket {
         let worktree = worktree.map(str::to_owned);
-        super::FailedTicket { id: id.into(), why: why.into(), worktree }
+        super::FailedTicket { id: id.into(), why: why.into(), worktree, available: false }
     }
 
     #[test]
@@ -3390,6 +3399,30 @@ mod tests {
         assert!(!status.stop_skipping(|ticket| ticket.is_due(almost)));
         assert!(status.stop_skipping(|ticket| ticket.is_due(since + super::FAILURE_COOLDOWN)));
         assert!(!status.has_errors());
+    }
+
+    #[test]
+    fn a_ticket_that_was_given_back_can_be_taken_before_a_check_has_seen_it() {
+        let given_back = |id: &str, errors: &[&str]| {
+            let errors = errors.iter().map(|error| (*error).to_owned()).collect();
+            super::FailedTicket::given_back(id.into(), IssueTracker::Linear, "no".into(), errors)
+        };
+        let gave_way = |id: &str, errors: &[&str]| {
+            let errors = errors.iter().map(|error| (*error).to_owned()).collect();
+            let (tracker, left) = (IssueTracker::Linear, Some("a branch is left".into()));
+            super::failed_in_giving_way(id.into(), tracker, "no room".into(), left, errors).unwrap()
+        };
+        let mut status = super::RepoPickupStatus::default();
+        let tickets = vec![
+            given_back("TEM-1", &[]),
+            given_back("TEM-2", &["denied"]),
+            gave_way("TEM-3", &[]),
+            gave_way("TEM-4", &["denied"]),
+        ];
+        status.note_errors(None, tickets);
+        status.note_available(&Default::default());
+        let kept: Vec<&str> = status.skipped.iter().map(|it| it.ticket.id.as_str()).collect();
+        assert_eq!(kept, ["TEM-2", "TEM-4"], "the tracker did not take these back");
     }
 
     #[test]
@@ -3513,6 +3546,12 @@ mod tests {
         assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&both));
         fake.set_issue_state("API-1", "Done");
         assert_eq!(check_again(&view, &repo, cx).as_deref(), Some(web));
+
+        // Nor if that is before any check has looked for it again.
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        assert_eq!(error.as_deref(), Some(web));
+        fake.set_issue_state("WEB-1", "Done");
+        assert_eq!(check_again(&view, &repo, cx), None);
     }
 
     #[gpui_kit::test]

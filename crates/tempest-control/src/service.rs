@@ -2186,7 +2186,9 @@ impl Control {
                 if !busy_tabs.is_empty() {
                     let more = match more_busy_tabs {
                         0 => String::new(),
-                        more => format!(" ({more} more are not listed: the next call lists them)"),
+                        more => format!(
+                            " ({more} more are not listed: later answers list them, once these are confirmed)"
+                        ),
                     };
                     needed.push(format!("Other tabs in this worktree are busy{more}."));
                     if confirm_busy {

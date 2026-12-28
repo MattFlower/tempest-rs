@@ -183,7 +183,7 @@ unsaved changes, and because archiving takes what it shows with it.
   - Busy tabs are told apart by the ID of their terminal (an editor's by its tab),
     not by what they are doing, which changes all the time. One that got busy since
     was never told of, so it is asked about, alone. Those an answer had no room for
-    (it lists 20) come in the next. Changes are not told apart: more of them, once
+    (it lists 20) come in later ones. Changes are not told apart: more of them, once
     it was told that there are some, are covered.
   - It lasts 5 minutes (`REPORT_LIFETIME`) from the last answer. What was confirmed
     in time counts for the next call too, though the answer in between left it out:

@@ -97,10 +97,11 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   since. `HostFolders::as_of` keeps when the answer that each worktree follows
   was asked for, or when the user took it out (`remove`), also for those that
   are gone; `synced` keeps the same for each repository's whole list, for
-  worktrees that came and went between two answers. Neither is saved. The order
-  is that of asking, not of answering, so that a worktree Tempest just made,
-  which it lists after making it, is always shown. Of two that git was at
-  together the later one can be wrong; the next listing puts that right.
+  worktrees that came to a repository and left it between two answers. Neither
+  is saved. The order is that of asking, not of answering, so that a sync git
+  is still at does not hold back a worktree Tempest just made, which it lists
+  after making it. Of two that git was at together the later one can be wrong;
+  the next listing puts that right.
 - **Paths are git's.** `probe_repo` reports the main checkout as git names
   it (`--git-common-dir` without `/.git`), and `create_worktree` and
   `start_worktree` return paths with links resolved (`pwd -P`), because

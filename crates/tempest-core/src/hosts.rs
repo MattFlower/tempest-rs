@@ -1558,8 +1558,9 @@ impl HostFolders {
     ///
     /// Listings are not always used in the order they were asked for. Of two,
     /// the one asked for later says what branch and repository a worktree has,
-    /// and whether one that is not kept is there. A worktree that was just made
-    /// is thus listed: git was asked after that.
+    /// and whether one that is not kept is there. Not the one answered later:
+    /// a sync that git is still at must not hold back a worktree that was just
+    /// made, which is listed after that.
     pub fn add_listed(&mut self, machine: &str, repo_path: &str, listing: &HostListing) -> bool {
         if self.repo_at(machine, repo_path).is_none() {
             return false;
@@ -1576,8 +1577,10 @@ impl HostFolders {
                 .folders
                 .iter()
                 .position(|folder| folder.machine == machine && folder.path == worktree.path);
-            // One that is not kept was gone by the time of that newer list.
-            let is_old = is_newer(self.as_of.get(&path)) || (at.is_none() && newer_synced);
+            // One that is not kept as this repository's was not among its
+            // worktrees any more by the time of that newer list.
+            let is_ours = at.is_some_and(|at| self.folders[at].repo.as_deref() == Some(repo_path));
+            let is_old = is_newer(self.as_of.get(&path)) || (!is_ours && newer_synced);
             if at.is_some() || !is_old {
                 let seen = self.seen.entry(path.clone()).or_insert(listing.answered);
                 *seen = listing.answered.max(*seen);
@@ -3764,6 +3767,14 @@ mod tests {
         // It goes back to the first one once a newer answer says so.
         assert!(kept.add_listed("box", "/r", &listing(start, 6..7, &on("old"))));
         assert_eq!(task(&kept), is("/r", "old"));
+
+        // It was the first one's for a while, which was over by the time of
+        // that one's newest list: an answer from then does not take it back.
+        let mut kept = first();
+        kept.sync_worktrees("box", "/other", &listing(start, 2..3, &others));
+        kept.sync_worktrees("box", "/r", &listing(start, 6..7, &[("/r", Some("main"))]));
+        assert!(!kept.add_listed("box", "/r", &listing(start, 4..5, &on("old"))));
+        assert_eq!(task(&kept), is("/other", "theirs"));
     }
 
     #[test]

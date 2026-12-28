@@ -469,6 +469,19 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   each host and connection, and none before a `/bin/sh` script, which says as
   much by starting. A host that has no `/bin/sh` and is not known to be Windows is
   left alone too, and asked again the next time.
+  - **The answer is the machine's, not the name's.** Any connection can give a
+    name to another machine, and herdr-core announces nothing when one does. So
+    before each operation the id the answer was kept with is compared to the one
+    `machine.list` gives now, and a machine not asked yet is asked. That call is
+    answered from the local core's memory (about 60 µs, against 260 µs for a
+    `file.write` to a machine with no network in between), so it is not cached.
+    What remains is a name given away between that call and the operation.
+  - **Asking is on the caller's time.** All of it comes out of the timeout given
+    to `exec_argv` or `call_within` (20 s for the rest), and a program is given
+    what is left. With nothing left the operation is not sent: it would be
+    carried out after its caller was told that it was not. A plain connection
+    waits for the answer beyond its timeout, since there it is needed to run a
+    script at all, not only to refuse it.
 
 Nothing on a Mac can stand in for such a host.
 `crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real

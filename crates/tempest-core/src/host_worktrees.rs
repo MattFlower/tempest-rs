@@ -285,7 +285,7 @@ fn looks_like_token(part: &str) -> bool {
 /// The address git on the machine goes to for `remote`, a remote's name or an
 /// address, after its own settings (`url.*.insteadOf`) have had their say:
 /// what it may name when that fails. Git contacts nothing to tell it. None
-/// when it cannot.
+/// when it cannot, or has no remote of that name (any more).
 pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) -> Option<String> {
     if remote.starts_with('-') {
         return None;
@@ -295,7 +295,9 @@ pub(crate) fn address_there(runner: &dyn HostRunner, cwd: &str, remote: &str) ->
         return None;
     }
     let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    (!url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
+    // Git prints the name itself for a remote it does not know.
+    let is_name = url == remote && !remote.contains(':') && !remote.starts_with('/');
+    (!is_name && !url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
 }
 
 /// What git said when talking to `remote` failed, to be shown: without what
@@ -2597,6 +2599,17 @@ mod tests {
                         fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403";
         assert_eq!(shown(None, Some(128), said), expected);
         assert_eq!(shown(Some("https://forge.test/app.git"), None, said), expected);
+        // Nor is it when the remote was removed since: git then prints its name.
+        let (_dir, runner, _) = fixture();
+        let out = RunOutput { code: Some(128), stderr: said.to_owned(), ..Default::default() };
+        let seed = format!("{}/seed", runner.home);
+        assert_eq!(failed_with(&runner, &seed, "origin", &out), expected);
+        sh(&runner, &seed, "git remote add origin https://forge.test/app.git");
+        let went = address_there(&runner, &seed, "origin");
+        assert_eq!(went.as_deref(), Some("https://forge.test/app.git"));
+        for address in ["https://forge.test/app.git", "git@forge.test:app.git", "/srv/app.git"] {
+            assert_eq!(address_there(&runner, &seed, address).as_deref(), Some(address));
+        }
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";

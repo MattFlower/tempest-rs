@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use tempest_control::host_images::HostImageFolder;
@@ -590,6 +591,7 @@ impl TicketHosts {
         let mut notes = Vec::new();
         let (host_name, shown_path) = (one_line(&machine), one_line(&path));
         // The script can have taken a while, or changed the branch.
+        let prepared = Instant::now();
         let listed = match host_worktrees::list_worktrees(&*runner, &started.repo) {
             Ok(listed) => listed,
             Err(error) => {
@@ -597,13 +599,7 @@ impl TicketHosts {
                     "The branch of {shown_path} is not shown for now, as {host_name} could not \
                      list its worktrees: {error}"
                 ));
-                let mut listed = started.listed;
-                for worktree in &mut listed.worktrees {
-                    if worktree.path == folder {
-                        worktree.branch = None;
-                    }
-                }
-                listed
+                HostListing::of_one_made(&folder, started.listed.answered, prepared)
             }
         };
         if cloned == Some(Cloned::New) {

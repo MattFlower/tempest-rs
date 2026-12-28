@@ -81,12 +81,20 @@ pub(super) struct BoundHcRunner {
 }
 
 impl BoundHcRunner {
-    /// Bind to the machine `machine` is a name for in `machines`.
+    /// Bind to the machine `runner`'s name leads to in `machines`. `Err` when
+    /// that does not say which one it is.
     pub fn new(runner: HcRunner, machines: &[tempest_hc::Machine]) -> Result<Self, String> {
         let known = machines
             .iter()
             .find(|known| known.name == runner.machine)
             .ok_or_else(|| format!("{} is no longer one of the hosts.", runner.machine))?;
+        // Two that did not say are not known to be the same.
+        if known.id.is_empty() {
+            return Err(format!(
+                "herdr-core did not say which machine {} is, so nothing was sent to it.",
+                runner.machine
+            ));
+        }
         Ok(Self { target: known.target.clone(), id: known.id.clone(), runner })
     }
 
@@ -1396,6 +1404,14 @@ mod tests {
         // No machine of that name.
         let nowhere = HcRunner { machine: "nowhere".into(), ..runner() };
         assert!(BoundHcRunner::new(nowhere, &machines).is_err());
+
+        // One that did not say which it is could be any other that does not.
+        let unnamed: Vec<_> = machines
+            .into_iter()
+            .map(|machine| tempest_hc::Machine { id: String::new(), ..machine })
+            .collect();
+        let error = BoundHcRunner::new(runner(), &unnamed).err().unwrap();
+        assert!(error.contains("did not say which machine"), "{error}");
     }
 
     #[test]

@@ -1370,6 +1370,11 @@ impl LinearClient {
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<Issue>> {
         if let Some(mcp_server) = self.claude_mode()? {
+            // Asked again once Claude is about to be started. An error in getting
+            // ready for that would have the claim rolled back.
+            if stopped() {
+                return Ok(None);
+            }
             return claude::update_issue_state_unless(
                 &*self.claude,
                 mcp_server.as_deref(),
@@ -1412,6 +1417,10 @@ impl LinearClient {
         if let Some(snapshot) = self.auth.claude_connection_snapshot()? {
             if self.is_claude_claim_attachments_unsupported(&snapshot) {
                 return Ok(ClaimAttachmentWrite::Unsupported);
+            }
+            // Asked again once Claude is about to be started, as for the status.
+            if stopped() {
+                return Ok(ClaimAttachmentWrite::Stopped);
             }
             return match claude::upsert_claim_attachment(
                 &*self.claude,

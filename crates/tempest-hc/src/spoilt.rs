@@ -1,5 +1,5 @@
-//! For tests: a way to a scratch core on which its answers to launches do not
-//! come through.
+//! For tests: a way to a scratch core on which some of its answers do not come
+//! through.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-/// What becomes of herdr-core's answer to a launch on its way to who asked.
+/// What becomes of an answer of herdr-core's on its way to who asked.
 #[derive(Clone, Copy, Debug)]
 pub enum Spoilt {
     /// The connection ends in its place.
@@ -20,17 +20,26 @@ pub enum Spoilt {
 }
 
 /// Listen at `socket`, and pass on all that is said to and by the core at
-/// `core`, but for its answers to launches.
-pub(crate) fn listen(socket: &Path, core: PathBuf, how: Spoilt) {
+/// `core`, but for the answers `spoils` picks.
+pub(crate) fn listen(
+    socket: &Path,
+    core: PathBuf,
+    spoils: impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static,
+) {
     let listener = UnixListener::bind(socket).unwrap();
+    let spoils = Arc::new(spoils);
     std::thread::spawn(move || {
         while let Ok((caller, _)) = listener.accept() {
-            pass_on(caller, UnixStream::connect(&core).unwrap(), how);
+            pass_on(caller, UnixStream::connect(&core).unwrap(), spoils.clone());
         }
     });
 }
 
-fn pass_on(mut caller: UnixStream, mut core: UnixStream, how: Spoilt) {
+fn pass_on(
+    mut caller: UnixStream,
+    mut core: UnixStream,
+    spoils: Arc<impl Fn(&str) -> Option<Spoilt> + Send + Sync + 'static>,
+) {
     let mut from_caller = BufReader::new(caller.try_clone().unwrap());
     let mut from_core = BufReader::new(core.try_clone().unwrap());
     // One line each way, and frames from then on.
@@ -41,14 +50,14 @@ fn pass_on(mut caller: UnixStream, mut core: UnixStream, how: Spoilt) {
     from_core.read_line(&mut hello).unwrap();
     caller.write_all(hello.as_bytes()).unwrap();
 
-    let launches = Arc::new(Mutex::new(Vec::new()));
-    let asked = launches.clone();
+    let spoilt = Arc::new(Mutex::new(Vec::new()));
+    let asked = spoilt.clone();
     std::thread::spawn(move || {
         while let Some((header, payload)) = frame(&mut from_caller) {
             if let Ok(call) = serde_json::from_slice::<Value>(&payload)
-                && call["method"] == "terminal.run"
+                && let Some(how) = call["method"].as_str().and_then(|it| spoils(it))
             {
-                asked.lock().push(call["id"].clone());
+                asked.lock().push((call["id"].clone(), how));
             }
             if core.write_all(&[&header[..], &payload].concat()).is_err() {
                 break;
@@ -58,8 +67,12 @@ fn pass_on(mut caller: UnixStream, mut core: UnixStream, how: Spoilt) {
     });
     std::thread::spawn(move || {
         while let Some((mut header, mut payload)) = frame(&mut from_core) {
+            let how = |answer: &Value| {
+                let spoilt = spoilt.lock();
+                spoilt.iter().find(|(id, _)| *id == answer["id"]).map(|(_, how)| *how)
+            };
             if let Ok(answer) = serde_json::from_slice::<Value>(&payload)
-                && launches.lock().contains(&answer["id"])
+                && let Some(how) = how(&answer)
             {
                 if matches!(how, Spoilt::Lost) {
                     break;

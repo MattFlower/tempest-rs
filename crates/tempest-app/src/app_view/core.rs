@@ -464,8 +464,8 @@ pub(crate) struct AppCore {
     pub(super) titles_read: HashMap<String, String>,
     /// The last request to archive its worktree seen from each terminal.
     pub(super) archives_asked: HashMap<String, u64>,
-    /// What each of those terminals was last told is in the way of that,
-    /// which is all that its next request can confirm.
+    /// What each of those terminals has been told is in the way of that, as of
+    /// its last answer. If that was read, its next request can confirm this.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
     /// Primary pane tree per worktree path.
     pub(super) trees: HashMap<String, PaneNode>,

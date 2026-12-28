@@ -2235,14 +2235,16 @@ impl Control {
             std::thread::sleep(self.poll.min(Duration::from_millis(100)));
         };
         // Taken back, unless another call has asked since: that one is still
-        // waiting for its own.
+        // waiting for its own. An answer that came too late to be read stays,
+        // which tells the app that nobody was told what it says.
         if let Ok(now) = self.hc.get(&terminal.address) {
             let of = |name| now.labels.get(name).map(String::as_str).unwrap_or_default();
             if from_label::<ArchiveRequest>(of(labels::ARCHIVE)) == Some(request) {
                 let _ = label(labels::ARCHIVE, String::new());
             }
-            if from_label::<ArchiveAnswer>(of(labels::ARCHIVE_ANSWER))
-                .is_some_and(|answer| answer.id == request.id)
+            if verdict.is_some()
+                && from_label::<ArchiveAnswer>(of(labels::ARCHIVE_ANSWER))
+                    .is_some_and(|answer| answer.id == request.id)
             {
                 let _ = label(labels::ARCHIVE_ANSWER, String::new());
             }
@@ -2273,7 +2275,7 @@ impl Control {
                     needed.push(format!("Other tabs in this worktree are busy{more}."));
                     if confirm_busy {
                         needed.push(format!(
-                            "confirm_busy did not count for them: Tempest had not listed them for you in the last {minutes} minutes, or was started again since."
+                            "confirm_busy did not count for them: it counts only for tabs Tempest has listed for you and not found idle since, until {minutes} minutes after its last answer or until it is started again."
                         ));
                     }
                 }
@@ -2286,7 +2288,7 @@ impl Control {
                     });
                     if discard_changes {
                         needed.push(format!(
-                            "discard_changes did not count: Tempest had not told you so in the last {minutes} minutes, or was started again since."
+                            "discard_changes did not count: it counts only once Tempest has told you so and not found otherwise since, until {minutes} minutes after its last answer or until it is started again."
                         ));
                     }
                 }

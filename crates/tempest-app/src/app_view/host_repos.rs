@@ -2343,6 +2343,7 @@ mod tests {
             busy: Some(BusyHere {
                 because: "7 agents working".into(),
                 unread: unread.iter().map(|host| (*host).to_owned()).collect(),
+                unlisted: false,
             }),
         };
         let (stuck, unread) = (busy(&[]), busy(&["box"]));

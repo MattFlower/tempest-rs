@@ -171,14 +171,17 @@ pub fn place_new_worktree(
         return placement::place(paths, &Snapshot::default(), want);
     }
     let here = snapshot(client, config, host_folders, &[]);
-    let busy = matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) });
-    let measured = if busy {
-        let hosts = candidate_hosts(client, host_folders, allowed, eligible).unwrap_or_default();
-        snapshot(client, config, host_folders, &hosts)
-    } else {
-        here
-    };
-    placement::place(paths, &measured, want)
+    if !matches!(placement::preview(paths, &here), Placement::Here { busy: Some(_) }) {
+        return placement::place(paths, &here, want);
+    }
+    let listed = candidate_hosts(client, host_folders, allowed, eligible);
+    let unlisted = listed.is_err();
+    let measured = snapshot(client, config, host_folders, &listed.unwrap_or_default());
+    let mut placed = placement::place(paths, &measured, want);
+    if let Placement::Here { busy: Some(busy) } = &mut placed.placement {
+        busy.unlisted = unlisted;
+    }
+    placed
 }
 
 /// A fan-out contestant's worktree, wherever it was made.

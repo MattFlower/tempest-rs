@@ -20,7 +20,7 @@ struct Scratch {
     // Stopped first, however the test ends: the far core (and, before it,
     // the local core whose link reaches it), then the local core.
     _far_core: ScratchCore,
-    _core: ScratchCore,
+    core: ScratchCore,
     socket: PathBuf,
     client: HcClient,
     dir: tempfile::TempDir,
@@ -119,7 +119,7 @@ impl Scratch {
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
         let scratch = Scratch {
             _far_core: far_core,
-            _core: core,
+            core,
             socket,
             client,
             dir,
@@ -296,6 +296,33 @@ fn a_busy_mac_says_which_hosts_load_it_could_not_read() {
     std::fs::remove_file(&uptime).unwrap();
     let there = scratch.control().create_worktree(worktree("two")).unwrap();
     assert_eq!(there.machine.as_deref(), Some("box"));
+}
+
+/// Nor is any host said to have none when herdr-core does not say which there
+/// are.
+#[test]
+fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let make = |name: &str, socket: &Path| {
+        scratch.busy_here();
+        let mut control = scratch.control_through(HcClient::connect_socket(socket).unwrap());
+        let params = CreateWorktreeParams { name: name.into(), ..Default::default() };
+        let made = control.create_worktree(params).unwrap();
+        (made.machine, made.placement.unwrap())
+    };
+    let lost = scratch
+        .core
+        .spoiling_answers(|method| (method == "machine.list").then_some(tempest_hc::Spoilt::Lost));
+    let (machine, why) = make("one", &lost);
+    assert_eq!(machine, None);
+    assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
+    assert!(why.contains("known to have room (the hosts could not be listed), so"), "{why}");
+
+    // Once they can be, the host is chosen.
+    assert_eq!(make("two", &scratch.socket).0.as_deref(), Some("box"));
 }
 
 fn jj(dir: &Path, args: &[&str]) {

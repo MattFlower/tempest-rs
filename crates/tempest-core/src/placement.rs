@@ -254,11 +254,17 @@ pub struct BusyHere {
     /// The hosts that take work but whose load could not be read. They may
     /// well have room; the other hosts have none.
     pub unread: Vec<String>,
+    /// Which hosts there are could not be found out, so none was measured.
+    /// Whoever asked for them says so: [`choose`] is only given those found.
+    pub unlisted: bool,
 }
 
 impl BusyHere {
     /// What is wrong with the hosts, to follow "no host that …".
     pub fn no_room(&self) -> String {
+        if self.unlisted {
+            return "is known to have room (the hosts could not be listed)".to_owned();
+        }
         let Some((last, others)) = self.unread.split_last() else {
             return "has room".to_owned();
         };
@@ -304,7 +310,7 @@ pub fn choose(
         None => {
             let unread = candidates.iter().filter(|candidate| candidate.load.is_none());
             let unread = unread.map(|candidate| candidate.machine.clone()).collect();
-            Placement::Here { busy: Some(BusyHere { because, unread }) }
+            Placement::Here { busy: Some(BusyHere { because, unread, unlisted: false }) }
         }
     }
 }
@@ -689,6 +695,7 @@ mod tests {
             busy: Some(BusyHere {
                 because: because.into(),
                 unread: unread.iter().map(|machine| (*machine).to_owned()).collect(),
+                unlisted: false,
             }),
         };
         assert_eq!(
@@ -703,15 +710,20 @@ mod tests {
     }
 
     #[test]
-    fn a_host_whose_load_could_not_be_read_is_not_said_to_be_full() {
-        let no_room = |unread: &[&str]| {
+    fn a_host_that_could_not_be_measured_is_not_said_to_be_full() {
+        let busy = |unread: &[&str], unlisted| {
             let unread = unread.iter().map(|machine| (*machine).to_owned()).collect();
-            BusyHere { because: "5 agents working".into(), unread }.no_room()
+            BusyHere { because: "5 agents working".into(), unread, unlisted }
         };
+        let no_room = |unread: &[&str]| busy(unread, false).no_room();
         assert_eq!(no_room(&[]), "has room");
         assert_eq!(no_room(&["box"]), "is known to have room (the load of box could not be read)");
         assert!(no_room(&["box", "vps"]).contains("the load of box and vps could"));
         assert!(no_room(&["a", "b", "c"]).contains("the load of a, b and c could"));
+        assert_eq!(
+            busy(&[], true).no_room(),
+            "is known to have room (the hosts could not be listed)"
+        );
     }
 
     #[test]

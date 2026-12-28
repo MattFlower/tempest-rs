@@ -8,8 +8,9 @@
 //! when this Mac is busy, a connected host that takes new worktrees, runs
 //! an allowed system (this Mac's when unlabelled, or any labelled system),
 //! has the agent and has room takes it, falling back to this Mac if none
-//! can. What a host runs is what checking its helpers says; nobody
-//! configures it. One that runs Windows needs Git for Windows as well
+//! can. A repository's settings can keep its tickets to some of those hosts,
+//! or off them all ([`AutomaticHosts`]). What a host runs is what checking its
+//! helpers says; nobody configures it. One that runs Windows needs Git for Windows as well
 //! ([`tempest_hc::windows`]).
 //!
 //! [`TicketHosts`] is made on the main thread for one poll and used off it.
@@ -27,7 +28,7 @@ use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::{ReservationGuard, candidate_hosts, snapshot};
 use tempest_control::service::Control;
 use tempest_control::windows_agent;
-use tempest_core::config::Paths;
+use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, Paths};
 use tempest_core::host_helpers::HostHelperPaths;
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees::{
@@ -105,6 +106,8 @@ pub(super) struct TicketHostsParts {
     pub paths: Paths,
     pub config: PlacementConfig,
     pub folders: HostFolders,
+    /// The hosts the repository's settings let tickets go to.
+    pub allowed: AutomaticHosts,
     pub repo: SourceRepo,
     /// The agent the tickets are given to.
     pub agent: AgentKind,
@@ -123,6 +126,7 @@ pub(super) struct TicketHosts {
     paths: Paths,
     config: PlacementConfig,
     folders: HostFolders,
+    allowed: AutomaticHosts,
     repo: SourceRepo,
     agent: AgentKind,
     /// Whether each host asked so far has that agent, or why that is not known.
@@ -275,6 +279,7 @@ impl TicketHosts {
             paths,
             config,
             folders,
+            allowed,
             repo,
             agent,
             systems,
@@ -287,6 +292,7 @@ impl TicketHosts {
             paths,
             config,
             folders,
+            allowed,
             repo,
             agent,
             has_agent: RefCell::default(),
@@ -472,10 +478,11 @@ impl TicketHosts {
     /// Choose where a ticket that can run here goes, holding its machine's
     /// room until the worktree is made or this is dropped.
     ///
-    /// While this Mac is under its placement limits (or for a
-    /// repository that cannot have worktrees on hosts), it stays here and no host is measured. When this Mac is
-    /// busy, a connected host that takes work, runs an allowed system, has
-    /// the agent and has room takes it; if none can, it stays here.
+    /// While this Mac is under its placement limits (or for a repository that
+    /// cannot have worktrees on hosts), it stays here and no host is measured.
+    /// When this Mac is busy, a connected host that takes work, that the
+    /// repository may use, that runs an allowed system, has the agent and has
+    /// room takes it; if none can, it stays here.
     pub fn place_or_here(&self, systems: &[HostOs]) -> TicketTarget {
         let Some((client, _)) = &self.core else {
             return TicketTarget::Here(ReservationGuard::new(&self.paths, None));
@@ -507,13 +514,16 @@ impl TicketHosts {
                     .to_owned(),
             );
         }
+        if self.allowed.mode == AutomaticHostsMode::ThisMac {
+            return Err("Repository Settings keep this repository's work on this Mac".to_owned());
+        }
         let origin = self.manager.lock().origin_url(&self.repo.path);
         if origin.is_none() && self.folders.repos_linked_to(&self.repo.path).next().is_none() {
             return Err("this repository has no remote for a host to clone it from".to_owned());
         }
         let fit = |machine: &str| !self.unfit.borrow().contains(machine);
         let mut able: BTreeMap<String, (Identity, HostOs)> =
-            candidate_hosts(client, &self.folders, &fit)
+            candidate_hosts(client, &self.folders, &self.allowed, &fit)
                 .into_iter()
                 .filter_map(|machine| {
                     let known = self.system_of(client, &machine)?;
@@ -529,8 +539,14 @@ impl TicketHosts {
             }
         });
         if able.is_empty() {
-            return Err(why_not.unwrap_or_else(|| {
-                format!("no connected {names} host takes new worktrees (Settings → SSH Hosts)")
+            return Err(why_not.unwrap_or_else(|| match self.allowed.mode {
+                AutomaticHostsMode::Selected => format!(
+                    "no {names} host allowed for this repository (Repository Settings) is \
+                     connected and takes new worktrees (Settings → SSH Hosts)"
+                ),
+                _ => {
+                    format!("no connected {names} host takes new worktrees (Settings → SSH Hosts)")
+                }
             }));
         }
         let mut machines: Vec<String> = able.keys().cloned().collect();

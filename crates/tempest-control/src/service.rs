@@ -24,7 +24,9 @@ use tempest_core::archive_request::{
     ArchiveAnswer, ArchiveRequest, ArchiveVerdict, REPORT_LIFETIME, from_label, to_label,
 };
 use tempest_core::companion::store::base64_encode;
-use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
+use tempest_core::config::{
+    AppConfig, AutomaticHosts, AutomaticHostsMode, McpToolConfig, PathResolver, Paths,
+};
 use tempest_core::fan_out::{
     FanOutContestant, FanOutError, FanOutRun, FanOutStore, plan_run, reserve_agent_slots,
 };
@@ -1662,7 +1664,8 @@ impl Control {
             }
             start_from = Some(start.branch);
         }
-        let (placed, host_repo) = self.place_worktree(&repo, &want)?;
+        let allowed = self.manager().repo_settings(&repo.path).automatic_hosts.unwrap_or_default();
+        let (placed, host_repo) = self.place_worktree(&repo, &want, &allowed)?;
         let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
         if let Placement::Host { machine, because } = placed.placement {
             let host_repo = host_repo.ok_or_else(|| {
@@ -1672,11 +1675,23 @@ impl Control {
                     format!("No clone of {} is kept on {machine}", repo.name),
                 )
             })?;
+            let placement = match because {
+                Some(because) => {
+                    format!("This Mac is busy ({because}), so it was made on {machine}.")
+                }
+                None if allowed.allows(&machine) => {
+                    format!("It was made on {machine}, as asked.")
+                }
+                None => format!(
+                    "It was made on {machine}, as asked, though the settings of {} keep automatic placement from using that host.",
+                    repo.name
+                ),
+            };
             return self.create_host_worktree(
                 &repo,
                 &machine,
                 &host_repo,
-                because,
+                placement,
                 &name,
                 start_from,
                 params,
@@ -1684,10 +1699,20 @@ impl Control {
             );
         }
         let busy_note = match placed.placement {
-            Placement::Here { busy: Some(because) } => Some(format!(
-                "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
-                repo.name
-            )),
+            Placement::Here { busy: Some(because) } => Some(match allowed.mode {
+                AutomaticHostsMode::Any => format!(
+                    "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
+                    repo.name
+                ),
+                AutomaticHostsMode::Selected => format!(
+                    "This Mac is busy ({because}), but no SSH host that the settings of {} allow, that takes new worktrees and that keeps a clone of it has room, so it was made here.",
+                    repo.name
+                ),
+                AutomaticHostsMode::ThisMac => format!(
+                    "This Mac is busy ({because}), but the settings of {} keep its work on this Mac, so it was made here.",
+                    repo.name
+                ),
+            }),
             _ => None,
         };
 
@@ -1873,11 +1898,13 @@ impl Control {
 
     /// Decide which machine a new worktree of `repo` is made on, and
     /// reserve its room there. With a host, also the clone kept there that
-    /// it is to be a worktree of.
+    /// it is to be a worktree of. Only the hosts `allowed` are chosen; one
+    /// asked for by name need not be.
     fn place_worktree(
         &mut self,
         repo: &SourceRepo,
         want: &Want,
+        allowed: &AutomaticHosts,
     ) -> Result<(Placed, Option<hosts::HostRepo>), ControlError> {
         let host_folders = hosts::HostFolders::load(&self.paths);
         let config = self.manager().config().placement.clone().unwrap_or_default();
@@ -1904,6 +1931,7 @@ impl Control {
             &self.paths,
             &config,
             &host_folders,
+            allowed,
             want,
             &|machine| kept(machine).is_some(),
         );
@@ -1933,13 +1961,14 @@ impl Control {
 
     /// Make a new worktree in the clone of `repo` kept on `machine`, run
     /// the prepare script there, and start the agent asked for in it.
+    /// `placement` says why it is there.
     #[allow(clippy::too_many_arguments)]
     fn create_host_worktree(
         &mut self,
         repo: &SourceRepo,
         machine: &str,
         host_repo: &hosts::HostRepo,
-        because: Option<String>,
+        placement: String,
         name: &str,
         start_from: Option<String>,
         params: CreateWorktreeParams,
@@ -2012,10 +2041,6 @@ impl Control {
             "Titles are not kept for worktrees on SSH hosts yet; it is listed by its name."
                 .to_owned()
         });
-        let placement = Some(match &because {
-            Some(because) => format!("This Mac is busy ({because}), so it was made on {machine}."),
-            None => format!("It was made on {machine}, as asked."),
-        });
         let prompt = params
             .prompt
             .filter(|prompt| !prompt.trim().is_empty())
@@ -2068,7 +2093,7 @@ impl Control {
             launch_error,
             agent_may_be_running,
             machine: Some(machine.to_owned()),
-            placement,
+            placement: Some(placement),
         })
     }
 
@@ -2384,18 +2409,21 @@ impl Control {
             .map_err(|error| ControlError::new(400, "invalid_base", error.0))?;
 
         // Each contestant goes where there is room: this Mac until it is
-        // busy, then a host that has the base commit; or all of them where
-        // the caller asked. A host asked for is checked, and the names
-        // taken there avoided, before any agent's slot is held.
+        // busy, then a host that the repository's settings allow and that has
+        // the base commit; or all of them where the caller asked. A host asked
+        // for is checked, and the names taken there avoided, before any
+        // agent's slot is held.
         let hc = self.hc.clone();
         let paths = self.paths.clone();
         let placement_config = self.manager().config().placement.clone().unwrap_or_default();
         let origin = self.manager().origin_url(&repo.path);
-        let prepare_script = self.manager().repo_settings(&repo.path).prepare_script;
+        let settings = self.manager().repo_settings(&repo.path);
+        let prepare_script = settings.prepare_script;
         let placer = crate::placement::ContestantPlacer::new(
             &hc,
             &paths,
             placement_config,
+            settings.automatic_hosts.unwrap_or_default(),
             &repo.path,
             origin,
             &resolved_base.commit,

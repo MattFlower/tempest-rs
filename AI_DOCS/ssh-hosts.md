@@ -289,6 +289,19 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `maxWorkingAgents`, or live + starting at `maxLiveAgents`. Hosts are
   ranked by `utilization` (the fullest of those three as a share of the
   host's own limits), then fewest committed sessions, then name.
+  A repository's settings can narrow which hosts are chosen for it
+  (`RepoSettings::automatic_hosts`, `automaticHosts` in
+  `repo-settings.json`: `mode` is `selected`, with the machine names in
+  `hosts`, or `thisMac`; absent for any host). It never adds a host: one has
+  to take work (`takesWork`) as well. `AutomaticHosts::allows` is asked
+  wherever Tempest picks the host: in `candidate_hosts` (tickets,
+  `create_worktree`, fan-out), before anything that has to ask the host, and
+  in `AppView::takers` (the dialog). With no host left the work stays here as
+  it does when none has room. A host asked for by name is used whatever the
+  setting says; the dialog's hint and `create_worktree`'s `placement` then
+  mention it. The names are herdr-core's, and are kept when such a host is out
+  of reach or removed: Repository Settings lists those too
+  (`automatic_host_rows`), so that they can be cleared.
   The New Worktree dialog (Blank mode, a connected host, and a
   repository that can have worktrees on hosts) carries a `PlaceState`:
   Automatic, This Mac, or a host.
@@ -310,7 +323,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   system; falling back to this Mac if no host can take the ticket before
   worktree creation begins, and holding a reservation either way so several
   tickets in one poll count each other). It clones as the dialog does, chooses
-  among the eligible hosts with `place_on_host`, and its agent is started by
+  among the eligible hosts with `place_on_host` (those the repository's
+  settings allow, `TicketHostsParts::allowed`), and its agent is started by
   `Control::launch` with `Control::host_env`, which carries the forwarded
   ssh-agent's address.
 - **Jujutsu repositories.** One with a `.git` folder beside `.jj` is a Git
@@ -342,10 +356,11 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **From the command line.** `Control::create_worktree` places plain new
   worktrees of Git repositories, and of Jujutsu ones with a `.git` folder (`place`: auto, here, or a host's name)
   with `place_new_worktree`, which measures the hosts only when this Mac is
-  busy. A host is a candidate only if it is connected, takes work, and
-  keeps a clone of the repository (`HostFolders::repo_for`: linked to it,
-  or with the same remote) — the command line reads `hosts.json` but never
-  writes it, since the app holds it in memory and would overwrite it, so
+  busy. A host is a candidate only if it is connected, takes work, is allowed
+  by the repository's settings, and keeps a clone of the repository
+  (`HostFolders::repo_for`: linked to it, or with the same remote) — the
+  command line reads `hosts.json` but never writes it, since the app holds it
+  in memory and would overwrite it, so
   it clones nothing. The worktree is made with `start_worktree` through
   `HcRunner`; the app finds it on its next `sync_host_repos` of that
   repository, and adopts the agent's terminal when it appears
@@ -364,8 +379,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   before starting another.
 - **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
   with a reservation, so a run spreads over this Mac and the hosts. A host
-  qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,
-  the run's base commit (`ensure_commit`, memoized per host); the
+  qualifies only if the repository's settings allow it and it keeps a clone
+  (`repo_for`) that has, or can fetch, the run's base commit
+  (`ensure_commit`, memoized per host); the
   contestant is then made by `create_worktree_at_commit` (a new branch at
   that exact commit, `--no-track`), and its prepare script runs there.
   Otherwise it stays here. Both the dialog and `fan_out_agents` use it.

@@ -7439,6 +7439,7 @@ mod tests {
                     // However busy the machine that runs the tests is.
                     config: PlacementConfig { max_load_per_core: Some(64.0), ..Default::default() },
                     folders,
+                    allowed: Default::default(),
                     repo: SourceRepo { vcs_type: VcsType::Git, ..core.repos[0].clone() },
                     agent: AgentKind::Claude,
                     systems: std::collections::HashMap::from([(
@@ -8215,6 +8216,108 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn tickets_only_go_to_the_hosts_their_repository_allows(cx: &mut TestAppContext) {
+        use tempest_core::config::{AutomaticHosts, AutomaticHostsMode};
+        use tempest_core::placement::{Snapshot, Want, place};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("ah", &scratch, &view, cx) else {
+            return;
+        };
+        let _vps = host.add_machine("vps");
+        let (fake, repo) = connect(&view, cx);
+        use_stub_claude(&scratch, &home, &view, cx);
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines = host.client.machines().unwrap();
+                for machine in ["box", "vps"] {
+                    core.pretend_local(machine, &home);
+                    core.host_folders.set_takes_work(machine, true);
+                    let room =
+                        PlacementConfig { max_working_agents: Some(9), ..Default::default() };
+                    core.host_folders.set_placement(machine, room);
+                }
+                core.paths.clone()
+            })
+        });
+        let hold = |want: Want| {
+            let placed = place(&paths, &Snapshot::default(), &want);
+            tempest_control::placement::ReservationGuard::new(&paths, placed.reservation)
+        };
+        // This Mac is full, and `vps` has less room than `box`.
+        let vps = || Want::Host("vps".into());
+        let _held = [hold(Want::Here), hold(vps()), hold(vps())];
+        let allow = |mode, hosts: &[&str], cx: &mut gpui_kit::VisualTestContext| {
+            let hosts = hosts.iter().map(|host| (*host).to_owned()).collect();
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.repo_settings.entry(repo.path.clone()).or_default().automatic_hosts =
+                        Some(AutomaticHosts { mode, hosts });
+                });
+            });
+        };
+        let path_of = |id: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let links = &app.core.read(cx).issue_links;
+                let mut linked =
+                    links.iter().filter(|(_, link)| link.identifier.as_deref() == Some(id));
+                linked.next().map(|(path, _)| path.clone())
+            })
+        };
+
+        // 1. The one selected takes the ticket, though the other has more room
+        //    and would without a word of it in the settings.
+        add_issue(&fake, "TEM-9", "For any", &[]);
+        assert_eq!(poll(&view, &repo, 9, cx), None);
+        let path = path_of("TEM-9", cx).expect("picked up");
+        assert!(path.starts_with("ssh://box/"), "{path}");
+        allow(AutomaticHostsMode::Selected, &["gone", "vps"], cx);
+        add_issue(&fake, "TEM-1", "For vps", &[]);
+        assert_eq!(poll(&view, &repo, 9, cx), None);
+        let path = path_of("TEM-1", cx).expect("picked up");
+        assert!(path.starts_with("ssh://vps/"), "{path}");
+
+        // 2. With none that is there, it stays on this Mac, however busy. One
+        //    for another system waits, and says why.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.pretend_linux("box", &home));
+        });
+        allow(AutomaticHostsMode::Selected, &["gone"], cx);
+        add_issue(&fake, "TEM-2", "For here", &[]);
+        add_issue(&fake, "TEM-3", "For Linux", &["linux"]);
+        assert_eq!(
+            poll(&view, &repo, 9, cx).as_deref(),
+            Some(
+                "TEM-3 is only for Linux: no Linux host allowed for this repository (Repository \
+                 Settings) is connected and takes new worktrees (Settings → SSH Hosts)."
+            )
+        );
+        let path = path_of("TEM-2", cx).expect("picked up");
+        assert!(!super::is_on_host(&path), "{path}");
+
+        // 3. So it is with This Mac only.
+        allow(AutomaticHostsMode::ThisMac, &[], cx);
+        add_issue(&fake, "TEM-4", "For here too", &[]);
+        assert_eq!(
+            poll(&view, &repo, 9, cx).as_deref(),
+            Some(
+                "TEM-3 is only for Linux: Repository Settings keep this repository's work on this \
+                 Mac."
+            )
+        );
+        let path = path_of("TEM-4", cx).expect("picked up");
+        assert!(!super::is_on_host(&path), "{path}");
+        assert_eq!((state(&fake, "TEM-3").as_str(), path_of("TEM-3", cx)), ("Todo", None));
+        assert_eq!(fake.attachment_claim_id("TEM-3"), None);
+
+        // 4. Once any host may be used, the ticket that waited is taken there.
+        allow(AutomaticHostsMode::Any, &[], cx);
+        assert_eq!(poll(&view, &repo, 9, cx), None);
+        let path = path_of("TEM-3", cx).expect("picked up");
+        assert!(path.starts_with("ssh://box/"), "{path}");
+    }
+
+    #[gpui_kit::test]
     fn a_busy_mac_keeps_an_unlabelled_ticket_here_when_no_same_system_host_has_room(
         cx: &mut TestAppContext,
     ) {
@@ -8385,6 +8488,7 @@ mod tests {
                 paths: core.paths.clone(),
                 config: core.config.placement.clone().unwrap_or_default(),
                 folders: core.host_folders.clone(),
+                allowed: Default::default(),
                 repo: repo.clone(),
                 agent: AgentKind::Claude,
                 systems: std::collections::HashMap::new(),

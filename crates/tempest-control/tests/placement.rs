@@ -450,6 +450,80 @@ fn a_busy_mac_makes_no_worktree_in_a_clone_that_has_another_remote_now() {
     assert_eq!(make(Some("box")).unwrap().machine.as_deref(), Some("box"));
 }
 
+/// What Repository Settings say of the hosts narrows what is chosen, for
+/// `create_worktree` and fan-out runs alike, and not what is asked for by name.
+#[test]
+fn a_repository_says_which_hosts_are_chosen_for_it() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let allow = |hosts: serde_json::Value| {
+        let settings = serde_json::json!({ scratch.repo(): { "automaticHosts": hosts } });
+        let file = scratch.dir.path().join("data").join("repo-settings.json");
+        std::fs::write(file, settings.to_string()).unwrap();
+    };
+    let make = |name: &str, place: Option<&str>| {
+        let params = CreateWorktreeParams {
+            name: name.to_owned(),
+            place: place.map(str::to_owned),
+            ..Default::default()
+        };
+        let made = scratch.control().create_worktree(params).unwrap();
+        (made.machine, made.placement.unwrap_or_default())
+    };
+    let fan_out = |name: &str| {
+        let contestant = |model: &str| {
+            tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, Some(model.into()), None)
+        };
+        let run = scratch.control().fan_out(tempest_control::types::FanOutParams {
+            prompt: "Fix it".into(),
+            contestants: vec![contestant("opus"), contestant("sonnet")],
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: Some(name.into()),
+            repo: None,
+            from_agent_id: None,
+            no_header: true,
+            place: None,
+        });
+        let paths = run.unwrap().contestants.into_iter().map(|made| made.worktree_path);
+        paths.map(|path| path.starts_with("ssh://box/")).collect::<Vec<_>>()
+    };
+    // This Mac is full, and `box`, which takes work, has room for all of it.
+    let hosts_file = scratch.dir.path().join("data").join("hosts.json");
+    let mut hosts: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts_file).unwrap()).unwrap();
+    hosts["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 9.into();
+    std::fs::write(&hosts_file, hosts.to_string()).unwrap();
+    scratch.busy_here();
+
+    // 1. Kept on this Mac, unless a host is asked for by name.
+    allow(serde_json::json!({ "mode": "thisMac" }));
+    let (machine, why) = make("one", None);
+    assert_eq!(machine, None);
+    assert!(why.contains("the settings of repo keep its work on this Mac"), "{why}");
+    assert_eq!(fan_out("kept"), [false, false]);
+    let (machine, why) = make("two", Some("box"));
+    assert_eq!(machine.as_deref(), Some("box"));
+    assert!(why.contains("as asked, though the settings of repo keep"), "{why}");
+
+    // 2. Only a host that is gone is selected: `box` is not used for it.
+    allow(serde_json::json!({ "mode": "selected", "hosts": ["gone"] }));
+    let (machine, why) = make("three", None);
+    assert_eq!(machine, None);
+    assert!(why.contains("no SSH host that the settings of repo allow"), "{why}");
+    assert_eq!(fan_out("lost"), [false, false]);
+
+    // 3. Selected, it is.
+    allow(serde_json::json!({ "mode": "selected", "hosts": ["gone", "box"] }));
+    let (machine, why) = make("four", None);
+    assert_eq!(machine.as_deref(), Some("box"));
+    assert!(why.starts_with("This Mac is busy (") && why.ends_with("made on box."), "{why}");
+    assert_eq!(fan_out("sent"), [true, true]);
+    let (_, why) = make("five", Some("box"));
+    assert_eq!(why, "It was made on box, as asked.");
+}
+
 /// The host stops answering for its repository just as a worktree is there: it
 /// is made all the same, and whoever asked for it is told.
 #[test]

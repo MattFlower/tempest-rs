@@ -14,7 +14,7 @@ use gpui_kit::{
     prelude::*, px,
 };
 use tempest_core::config::{
-    IssueTracker, LinearRepoConfig, LinearTicketScope, PerTracker, RepoSettings,
+    AutomaticHosts, IssueTracker, LinearRepoConfig, LinearTicketScope, PerTracker, RepoSettings,
 };
 use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
@@ -1571,6 +1571,8 @@ impl AppView {
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
                 if !*scripts {
+                    settings.automatic_hosts =
+                        settings.automatic_hosts.and_then(AutomaticHosts::normalized);
                     let chosen = *tracker;
                     for each in IssueTracker::ALL {
                         let config = settings.tracker_config_mut(each);
@@ -3884,6 +3886,9 @@ impl AppView {
                     }
                     section
                 });
+                let automatic_hosts = (!*scripts)
+                    .then(|| self.render_automatic_hosts(repo, draft, busy, cx))
+                    .flatten();
                 let body = body
                     .when(!*scripts, |body| {
                         body.child(label("Worktree setup"))
@@ -3913,6 +3918,7 @@ impl AppView {
                                     ),
                                 )
                             })
+                            .children(automatic_hosts)
                             .child(label("Language servers"))
                             .child(toggle(
                                 "repo-lsp",

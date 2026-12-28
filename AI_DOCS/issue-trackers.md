@@ -72,7 +72,9 @@ only: a worktree someone asks for is made where they asked.
   git (`PromptSettings::prompt`; "Jujutsu repositories" in `ssh-hosts.md`). Once this
   Mac is over its limits—and always for tickets whose labels exclude this Mac's
   system—pickup looks for a host that is connected, takes new worktrees
-  (`takesWork`, the user's consent to clone and work there), runs an allowed
+  (`takesWork`, the user's consent to clone and work there), is not ruled out by
+  the repository's settings (`RepoSettings::automatic_hosts`; "Placement" in
+  `ssh-hosts.md`), runs an allowed
   system (this Mac's own system when the ticket has no system label, or any
   system its labels name), has the agent where a launch would find it
   (`host_agent_probe_argv`: starting one that is missing would succeed and
@@ -112,7 +114,9 @@ only: a worktree someone asks for is made where they asked.
 - **Otherwise nothing is claimed** (for tickets whose labels exclude this Mac's
   system). The ticket stays as it is for another Tempest
   or a later poll, the tickets after it are still taken, and
-  `RepoPickupStatus::waiting` says why in Settings. The label is checked again on
+  `RepoPickupStatus::waiting` says why in Settings, also when it is the
+  repository's settings that leave no host: they are set to **This Mac only**, or
+  none of the hosts selected there will do. The label is checked again on
   the claimed issue (`TicketTarget::suits`, which accepts a ticket without
   system labels placed on a host), which is given back if it changed.
 - **A worktree on a host is a ticket's like any other**: its `ssh://` path is the

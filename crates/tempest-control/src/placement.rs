@@ -32,7 +32,10 @@ impl HostRunner for HcRunner {
         let out = self
             .client
             .exec_argv(Some(&self.machine), argv, cwd, &BTreeMap::new(), None, within)
-            .map_err(|error| format!("{}: {error}", self.machine))?;
+            // It can name the folder, whose path can have an address in it.
+            .map_err(|error| {
+                host_worktrees::without_secrets(&format!("{}: {error}", self.machine))
+            })?;
         let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
             code: if out.timed_out { None } else { out.code },

@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tempest_control::host_images::HostImageFolder;
+use tempest_control::placement::HcRunner;
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams};
 use tempest_core::config::Paths;
+use tempest_core::host_worktrees::{self, HostRunner};
 use tempest_core::issue::ImageFolder;
 use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
 
@@ -299,6 +301,21 @@ fn a_worktree_its_host_cannot_list_is_made_with_a_warning() {
     );
     let shown = tempest_control::format::created_worktree(&made);
     assert!(shown.contains(&format!("  warning: {}", told[0])), "{shown}");
+}
+
+/// What herdr-core says when it could not run a program there names the folder,
+/// which can have an address in it.
+#[test]
+fn a_host_that_cannot_run_a_program_does_not_show_a_sign_in() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let runner = HcRunner { client: scratch.client.clone(), machine: "box".to_owned() };
+    let folder = Some("/srv/https://me:s3cret@a.test/x");
+    let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
+    assert!(error.starts_with("box: ") && error.contains("a.test/x"), "{error}");
+    assert!(!error.contains("s3cret"), "{error}");
 }
 
 /// The host is lost once the worktree is there, before the agent is started:

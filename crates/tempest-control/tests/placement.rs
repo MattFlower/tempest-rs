@@ -127,12 +127,18 @@ impl Scratch {
             _far_state: far_state,
         };
         let repo_path = scratch.repo();
+        // Agents started on this side are a stand-in too, never an installed
+        // one. (A host's are found on its own PATH.)
+        let agent_here = scratch.dir.path().join("agent-here");
+        std::fs::write(&agent_here, "#!/bin/sh\ntouch .agent-here\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&agent_here, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Only agents decide here: no load average is over 64 per core.
         std::fs::write(
             data.join("config.json"),
             serde_json::json!({
                 "worktreeRoot": scratch.dir.path().join("worktrees"),
                 "placement": { "maxLoadPerCore": 64.0, "maxWorkingAgents": 1 },
+                "claudePath": agent_here,
             })
             .to_string(),
         )
@@ -487,7 +493,16 @@ fn a_repository_says_which_hosts_are_chosen_for_it() {
             place: None,
         });
         let paths = run.unwrap().contestants.into_iter().map(|made| made.worktree_path);
-        paths.map(|path| path.starts_with("ssh://box/")).collect::<Vec<_>>()
+        let on_box = |path: String| {
+            let there = path.starts_with("ssh://box/");
+            if !there {
+                eventually("the stand-in runs here", || {
+                    Path::new(&path).join(".agent-here").exists()
+                });
+            }
+            there
+        };
+        paths.map(on_box).collect::<Vec<_>>()
     };
     // This Mac is full, and `box`, which takes work, has room for all of it.
     let hosts_file = scratch.dir.path().join("data").join("hosts.json");

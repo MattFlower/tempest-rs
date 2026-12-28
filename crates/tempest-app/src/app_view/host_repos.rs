@@ -26,7 +26,6 @@ use tempest_core::host_worktrees::{
     StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostListing, HostRepo, SyncedWorktrees};
-use tempest_core::issue::one_line;
 use tempest_core::placement::{self, Candidate, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
@@ -35,7 +34,6 @@ use tempest_term::hosted::SessionHost;
 
 use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
-use super::core::AppCore;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
 use super::linear_auto::LaunchesOnRecord;
 use super::ticket_hosts::{forget_links, place_to_clone, usable_clone};
@@ -383,10 +381,16 @@ struct AutomaticHostRow {
 
 /// The hosts to select from: those there are, then those selected that are not
 /// among them, so that they can be cleared.
-fn automatic_host_rows(core: &AppCore, allowed: &AutomaticHosts) -> Vec<AutomaticHostRow> {
-    let known = core.machines.iter().map(|machine| AutomaticHostRow {
+/// `verified` is whether `machines` is what herdr-core said last.
+fn automatic_host_rows(
+    machines: &[tempest_hc::Machine],
+    verified: bool,
+    folders: &hosts::HostFolders,
+    allowed: &AutomaticHosts,
+) -> Vec<AutomaticHostRow> {
+    let known = machines.iter().map(|machine| AutomaticHostRow {
         machine: machine.name.clone(),
-        note: if !core.host_folders.takes_work(&machine.name) {
+        note: if !folders.takes_work(&machine.name) {
             Some("does not take new worktrees (Settings → SSH Hosts)")
         } else if !machine.is_connected() {
             Some("not connected")
@@ -395,11 +399,11 @@ fn automatic_host_rows(core: &AppCore, allowed: &AutomaticHosts) -> Vec<Automati
         },
     });
     // Until herdr-core has said which machines it has, none is known to be gone.
-    let note = match core.machines_verified {
+    let note = match verified {
         true => "no longer one of your SSH hosts",
         false => "not connected",
     };
-    let is_known = |name: &String| core.machines.iter().any(|machine| machine.name == *name);
+    let is_known = |name: &String| machines.iter().any(|machine| machine.name == *name);
     let lost = allowed
         .hosts
         .iter()
@@ -717,7 +721,12 @@ impl AppView {
             return None;
         }
         let allowed = draft.automatic_hosts.clone().unwrap_or_default();
-        let rows = automatic_host_rows(core, &allowed);
+        let rows = automatic_host_rows(
+            &core.machines,
+            core.machines_verified,
+            &core.host_folders,
+            &allowed,
+        );
         let small = |text: String| {
             div().text_size(px(11.)).text_color(theme::overlay()).child(SharedString::from(text))
         };
@@ -765,7 +774,7 @@ impl AppView {
             for AutomaticHostRow { machine, note } in rows {
                 let id = format!("repo-automatic-host-{machine}");
                 let selector = id.clone();
-                let shown = one_line(&machine);
+                let shown = machine.clone();
                 section = section.child(
                     div()
                         .pl_2()
@@ -2826,8 +2835,12 @@ mod tests {
                 let allowed = settings.automatic_hosts.unwrap();
                 let row = |machine: &str, note| AutomaticHostRow { machine: machine.into(), note };
                 let removed = Some("no longer one of your SSH hosts");
+                let rows = |core: &super::super::AppCore, verified| {
+                    let folders = &core.host_folders;
+                    automatic_host_rows(&core.machines, verified, folders, &allowed)
+                };
                 assert_eq!(
-                    automatic_host_rows(core, &allowed),
+                    rows(core, true),
                     [
                         row("box", None),
                         row("vps", Some("not connected")),
@@ -2835,11 +2848,10 @@ mod tests {
                         row("lost", removed),
                     ]
                 );
-                core.machines_verified = false;
-                let rows = automatic_host_rows(core, &allowed);
-                assert_eq!(rows[2], row("gone", Some("not connected")), "nobody knows yet");
+                let unsure = rows(core, false);
+                assert_eq!(unsure[2], row("gone", Some("not connected")), "nobody knows yet");
                 core.host_folders.set_takes_work("box", false);
-                let note = automatic_host_rows(core, &allowed)[0].note.unwrap();
+                let note = rows(core, true)[0].note.unwrap();
                 assert!(note.contains("does not take new worktrees"), "{note}");
             });
         });

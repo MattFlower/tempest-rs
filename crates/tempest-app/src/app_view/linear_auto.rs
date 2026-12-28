@@ -5850,6 +5850,20 @@ mod tests {
             assert_eq!(state(&fake, id), expected, "{id}");
         }
         assert_eq!(fake.attachment_claim_id("TEM-2"), None);
+
+        // Starting herdr-core would not help a repository kept on this Mac.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.repo_settings.entry(repo.path.clone()).or_default().automatic_hosts =
+                    Some(tempest_core::config::AutomaticHosts {
+                        mode: tempest_core::config::AutomaticHostsMode::ThisMac,
+                        hosts: Vec::new(),
+                    });
+            });
+        });
+        let waiting = poll(&view, &repo, 5, cx).expect("tickets wait");
+        let why = "TEM-1 is only for Windows: Repository Settings keep this repository's work on";
+        assert!(waiting.starts_with(why), "{waiting}");
     }
 
     #[gpui_kit::test]

@@ -506,6 +506,10 @@ impl TicketHosts {
     pub fn place(&self, systems: &[HostOs]) -> Result<TicketPlace, String> {
         let asked = host_systems(systems);
         let names = HostOs::names(&asked);
+        // First: no host would be used, whatever else is in the way.
+        if self.allowed.mode == AutomaticHostsMode::ThisMac {
+            return Err("Repository Settings keep this repository's work on this Mac".to_owned());
+        }
         let (client, _) = self.core()?;
         if !self.repo.can_have_host_worktrees() {
             return Err(
@@ -513,9 +517,6 @@ impl TicketHosts {
                         hosts"
                     .to_owned(),
             );
-        }
-        if self.allowed.mode == AutomaticHostsMode::ThisMac {
-            return Err("Repository Settings keep this repository's work on this Mac".to_owned());
         }
         let origin = self.manager.lock().origin_url(&self.repo.path);
         if origin.is_none() && self.folders.repos_linked_to(&self.repo.path).next().is_none() {

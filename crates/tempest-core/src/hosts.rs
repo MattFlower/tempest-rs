@@ -997,7 +997,9 @@ impl HostFolder {
     }
 
     /// Whether this is the main checkout of its repository, which is
-    /// never removed from the machine by Tempest.
+    /// never removed from the machine by Tempest, by the path the repository
+    /// is kept under. [`HostFolders::is_main_checkout`] also knows it by the
+    /// path git gives it.
     pub fn is_main_checkout(&self) -> bool {
         self.repo.as_deref() == Some(self.path.as_str())
     }
@@ -1049,6 +1051,17 @@ pub struct HostListing {
     /// Once it had answered.
     pub answered: Instant,
     pub worktrees: Vec<ListedHostWorktree>,
+    /// The path git was asked about, when it goes through a link to one of
+    /// the worktrees: git lists that one by where the link leads.
+    pub linked: Option<LinkedPath>,
+}
+
+/// A path that leads to another through a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedPath {
+    pub path: String,
+    /// Where it leads, links resolved.
+    pub leads_to: String,
 }
 
 impl HostListing {
@@ -1059,7 +1072,22 @@ impl HostListing {
     /// [`HostFolders::add_listed`] only, as the others are not gone.
     pub fn of_one_made(path: &str, made: Instant, prepared: Instant) -> HostListing {
         let worktree = ListedHostWorktree { path: path.to_owned(), branch: None };
-        HostListing { asked: prepared, answered: made, worktrees: vec![worktree] }
+        HostListing { asked: prepared, answered: made, worktrees: vec![worktree], linked: None }
+    }
+
+    /// Where `repo_path`, the path a repository is kept under, leads, if git
+    /// lists its main checkout by another path: the clone was moved, and a
+    /// link left in its place.
+    pub fn moved_main(&self, repo_path: &str) -> Option<&str> {
+        let linked = self.linked.as_ref().filter(|linked| linked.path == repo_path)?;
+        Some(linked.leads_to.as_str())
+    }
+
+    /// The path a listed worktree of the repository kept under `repo_path` is
+    /// kept by: the main checkout by the path the repository is kept under,
+    /// even when git lists it by where a link leads.
+    pub fn kept_path<'a>(&self, repo_path: &'a str, listed: &'a str) -> &'a str {
+        if self.moved_main(repo_path) == Some(listed) { repo_path } else { listed }
     }
 }
 
@@ -1154,6 +1182,12 @@ pub struct HostFolders {
     /// does not list what was not in it.
     #[serde(skip)]
     pub synced: HashMap<String, Instant>,
+    /// Where git last said the main checkout of each repository is, when that
+    /// is not the path it is kept under but where a link at that path leads.
+    /// By the worktree path of the main checkout. Not saved: it is listed
+    /// again at every start.
+    #[serde(skip)]
+    pub moved_mains: HashMap<String, String>,
 }
 
 fn file(paths: &Paths) -> PathBuf {
@@ -1521,8 +1555,21 @@ impl HostFolders {
                 folder.machine == repo.machine && folder.repo.as_deref() == Some(&repo.path)
             })
             .collect();
-        found.sort_by_key(|folder| !folder.is_main_checkout());
+        found.sort_by_key(|folder| !self.is_main_checkout(folder));
         found
+    }
+
+    /// Whether a folder is the main checkout of its repository, by the path
+    /// the repository is kept under or by the one git gave it, when a link at
+    /// the first leads to the second. One kept by git's path can be from
+    /// before Tempest told the two apart.
+    pub fn is_main_checkout(&self, folder: &HostFolder) -> bool {
+        if folder.is_main_checkout() {
+            return true;
+        }
+        let main = folder.repo.as_deref().and_then(|repo| host_path(&folder.machine, repo));
+        let moved = main.and_then(|main| self.moved_mains.get(&main));
+        moved.is_some_and(|moved| *moved == folder.path)
     }
 
     /// Make the folders kept for a repository those its machine's git
@@ -1552,9 +1599,16 @@ impl HostFolders {
             return synced;
         };
         let seen = &mut self.seen;
+        // The main checkout of a clone that was moved is listed by where the
+        // link left in its place leads. It is there by both paths.
+        let listed = |path: &str| {
+            listing.worktrees.iter().any(|worktree| {
+                worktree.path == path || listing.kept_path(repo_path, &worktree.path) == path
+            })
+        };
         self.folders.retain(|folder| {
             let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
-            if !ours || listing.worktrees.iter().any(|worktree| worktree.path == folder.path) {
+            if !ours || listed(&folder.path) {
                 return true;
             }
             let path = folder.worktree_path();
@@ -1594,14 +1648,28 @@ impl HostFolders {
         let main = host_path(machine, repo_path);
         let newer_synced = is_newer(main.and_then(|main| self.synced.get(&main)));
         let mut changed = false;
+        // Only a listing that has the main checkout says where it is: not the
+        // one made of a single new worktree.
+        if let Some(main) = &main {
+            if let Some(moved) = listing.moved_main(repo_path) {
+                self.moved_mains.insert(main.clone(), moved.to_owned());
+            } else if listing.worktrees.iter().any(|worktree| worktree.path == repo_path) {
+                self.moved_mains.remove(main);
+            }
+        }
         for worktree in &listing.worktrees {
-            let Some(path) = host_path(machine, &worktree.path) else {
+            // The main checkout of a clone that was moved is kept by the path
+            // the repository is, not by where the link left there leads. Unless
+            // it already is by that one.
+            let kept_path = listing.kept_path(repo_path, &worktree.path);
+            let at_path = |path: &str| {
+                self.folders.iter().position(|f| f.machine == machine && f.path == path)
+            };
+            let at = at_path(kept_path).or_else(|| at_path(&worktree.path));
+            let kept_path = at.map_or(kept_path, |at| self.folders[at].path.as_str()).to_owned();
+            let Some(path) = host_path(machine, &kept_path) else {
                 continue;
             };
-            let at = self
-                .folders
-                .iter()
-                .position(|folder| folder.machine == machine && folder.path == worktree.path);
             // One that is not kept as this repository's was not among its
             // worktrees any more by the time of that newer list.
             let is_ours = at.is_some_and(|at| self.folders[at].repo.as_deref() == Some(repo_path));
@@ -1625,15 +1693,11 @@ impl HostFolders {
                     }
                 }
                 None => {
-                    let name = worktree
-                        .path
-                        .rsplit('/')
-                        .find(|part| !part.is_empty())
-                        .unwrap_or("/")
-                        .to_owned();
+                    let name = kept_path.rsplit('/').find(|part| !part.is_empty());
+                    let name = name.unwrap_or("/").to_owned();
                     self.folders.push(HostFolder {
                         machine: machine.to_owned(),
-                        path: worktree.path.clone(),
+                        path: kept_path,
                         name,
                         repo: Some(repo_path.to_owned()),
                         branch: worktree.branch.clone(),
@@ -3687,6 +3751,7 @@ mod tests {
             asked: at(seconds.start),
             answered: at(seconds.end),
             worktrees: worktrees.collect(),
+            linked: None,
         }
     }
 
@@ -3941,6 +4006,74 @@ mod tests {
         kept.remove("ssh://box/task");
         assert!(kept.add_listed("box", "/r", &just_after(listing(start, 0..1, &with_task))));
         assert!(is_there(&kept));
+    }
+
+    #[test]
+    fn a_moved_clone_keeps_its_main_checkout_by_the_path_it_is_kept_under() {
+        let start = Instant::now();
+        let repo = |path: &str| HostRepo {
+            machine: "box".into(),
+            path: path.into(),
+            name: "app".into(),
+            local_repo: None,
+            origin: None,
+            managed: false,
+        };
+        // `/srv/app` was moved to `/data/app`, and a link left in its place.
+        // Git lists the main checkout by where the link leads.
+        let moved = |seconds| HostListing {
+            linked: Some(LinkedPath { path: "/srv/app".into(), leads_to: "/data/app".into() }),
+            ..listing(start, seconds, &[("/data/app", Some("main")), ("/data/wt/fix", None)])
+        };
+        let main_of = |kept: &HostFolders| -> Vec<(String, bool)> {
+            let repo = kept.repo_at("box", "/srv/app").unwrap();
+            let folders = kept.worktrees_of(repo);
+            folders.iter().map(|f| (f.path.clone(), kept.is_main_checkout(f))).collect()
+        };
+
+        // Kept from before it was moved: it is not gone, and stays the main
+        // checkout, with no second one by git's path.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/srv/app"));
+        kept.sync_worktrees("box", "/srv/app", &listing(start, 0..1, &[("/srv/app", None)]), &[]);
+        let said_gone = ["ssh://box/srv/app".to_owned()];
+        let synced = kept.sync_worktrees("box", "/srv/app", &moved(2..3), &said_gone);
+        assert!(synced.gone.is_empty() && synced.in_doubt.is_empty(), "{synced:?}");
+        let expected = vec![("/srv/app".to_owned(), true), ("/data/wt/fix".to_owned(), false)];
+        assert_eq!(main_of(&kept), expected);
+        assert_eq!(kept.find("ssh://box/srv/app").unwrap().branch.as_deref(), Some("main"));
+        assert!(kept.find("ssh://box/data/app").is_none());
+
+        // First listed after it was moved: it is kept by the same path.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/srv/app"));
+        kept.sync_worktrees("box", "/srv/app", &moved(0..1), &[]);
+        assert_eq!(main_of(&kept), expected);
+        assert_eq!(kept.find("ssh://box/srv/app").unwrap().name, "app");
+
+        // One kept by git's path, by a Tempest that did not tell the two apart,
+        // is the main checkout too, and stays without a second.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/srv/app"));
+        kept.add_listed("box", "/srv/app", &HostListing { linked: None, ..moved(0..1) });
+        let synced = kept.sync_worktrees("box", "/srv/app", &moved(2..3), &said_gone);
+        assert!(synced.gone.is_empty() && synced.in_doubt.is_empty(), "{synced:?}");
+        assert_eq!(
+            main_of(&kept),
+            vec![("/data/app".to_owned(), true), ("/data/wt/fix".to_owned(), false)]
+        );
+        // Not when git no longer says the link leads there.
+        kept.sync_worktrees("box", "/srv/app", &listing(start, 4..5, &[("/srv/app", None)]), &[]);
+        let legacy = kept.find("ssh://box/data/app").unwrap();
+        assert!(!kept.is_main_checkout(legacy));
+
+        // A repository kept by git's path is not changed by the link to it.
+        let mut kept = HostFolders::default();
+        kept.add_repo(repo("/data/app"));
+        kept.sync_worktrees("box", "/data/app", &moved(0..1), &[]);
+        let paths: Vec<&str> = kept.folders.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["/data/app", "/data/wt/fix"]);
+        assert!(kept.is_main_checkout(&kept.folders[0]));
     }
 
     #[test]

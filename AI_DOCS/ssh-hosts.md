@@ -127,7 +127,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   A path kept in `hosts.json` can come to go through a link later (the clone
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a
-  repository stays known by the path it was kept under.
+  repository stays known by the path it was kept under, and so does its main
+  checkout in the sidebar: `list_worktrees` says where the path it was asked
+  about leads when git lists it otherwise (`HostListing::linked`), and
+  `sync_worktrees` keeps that entry by the kept path. A main checkout kept by
+  git's path, by an older Tempest, stays; ask `HostFolders::is_main_checkout`,
+  not the folder's own, which only compares paths.
 - **Linking to a repository here.** A host repository whose remote is a
   local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
   of the scp, `ssh://` and `https://` forms each side has, read from

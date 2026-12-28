@@ -8362,6 +8362,56 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_waiting_ticket_names_the_hosts_that_did_not_say_what_they_run(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("ns", &scratch, &view, cx) else {
+            return;
+        };
+        let _vps = host.add_machine("vps");
+        let (fake, repo) = connect(&view, cx);
+        // Asked for its version, it ends the shell that asks what the host runs.
+        let helper = Path::new(&home).join(".local/share/tempest/bin/tempest");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "#!/bin/sh\nkill -9 $(ps -o ppid= -p $PPID)\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&helper, mode).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines = host.client.machines().unwrap();
+                core.host_helpers.remove("box");
+                core.host_folders.set_takes_work("box", true);
+            });
+        });
+        add_issue(&fake, "TEM-1", "Fix it", &["linux"]);
+        assert_eq!(
+            poll(&view, &repo, 1, cx).as_deref(),
+            Some("TEM-1 is only for Linux: box did not say which operating system it runs.")
+        );
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.set_takes_work("vps", true));
+        });
+        assert_eq!(
+            poll(&view, &repo, 1, cx).as_deref(),
+            Some(
+                "TEM-1 is only for Linux: box and vps did not say which operating systems they \
+                 run."
+            )
+        );
+        assert_eq!(state(&fake, "TEM-1"), "Todo");
+
+        // They answer, and run what this machine does.
+        std::fs::remove_file(&helper).unwrap();
+        assert_eq!(
+            poll(&view, &repo, 1, cx).as_deref(),
+            Some(
+                "TEM-1 is only for Linux: no connected Linux host takes new worktrees (Settings → \
+                 SSH Hosts)."
+            )
+        );
+    }
+
+    #[gpui_kit::test]
     fn a_busy_mac_keeps_an_unlabelled_ticket_here_when_no_same_system_host_has_room(
         cx: &mut TestAppContext,
     ) {

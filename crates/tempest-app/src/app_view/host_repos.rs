@@ -1770,8 +1770,8 @@ impl AppView {
                         .to_owned(),
                 ),
                 None => detail.push(
-                    "Whether a submodule in it has commits that are on no remote branch could not \
-                     be checked; any there are lost."
+                    "Whether a submodule in it has commits or stashes that are on no remote branch \
+                     could not be checked; any there are lost."
                         .to_owned(),
                 ),
             }

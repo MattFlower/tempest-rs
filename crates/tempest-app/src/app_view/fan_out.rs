@@ -156,7 +156,7 @@ fn keep_dirty_warning(has_uncommitted: Option<bool>, submodules: Option<bool>) -
             " A submodule in it has commits or stashes that are on no remote branch, which will be deleted."
         }
         None => {
-            " Whether a submodule in it has commits that are on no remote branch could not be told. Any will be deleted."
+            " Whether a submodule in it has commits or stashes that are on no remote branch could not be told. Any will be deleted."
         }
     };
     let confirm = match (has_uncommitted, submodules) {
@@ -2975,6 +2975,18 @@ mod tests {
         assert!(!Path::new(&dirty_wt).exists(), "confirmed worktree removed");
         assert!(Path::new(&winner).exists(), "kept contestant preserved");
         assert!(Path::new(&busy_wt).exists(), "busy contestant never deleted");
+    }
+
+    /// Confirming either agrees to lose stashes too, so both have to name them.
+    #[test]
+    fn the_warning_names_stashes_also_where_it_could_not_be_told_if_there_are_any() {
+        for submodules in [Some(true), None] {
+            for has_uncommitted in [Some(true), None] {
+                let said = super::keep_dirty_warning(has_uncommitted, submodules).unwrap();
+                assert!(said.contains("commits or stashes"), "{said}");
+            }
+        }
+        assert_eq!(super::keep_dirty_warning(Some(false), Some(false)), None);
     }
 
     #[test]

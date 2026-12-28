@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tempest_control::host_images::HostImageFolder;
 use tempest_control::placement::HcRunner;
-use tempest_control::placement::host_worktrees::{self, HostRunner};
+use tempest_control::placement::host_worktrees::{self, HostRemoval, HostRunner};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams};
 use tempest_core::config::Paths;
@@ -621,6 +621,33 @@ fn a_host_that_cannot_run_a_program_does_not_show_a_sign_in() {
     let error = runner.run(&["git", "status"], folder, host_worktrees::QUICK).unwrap_err();
     assert!(error.starts_with("box: ") && error.contains("a.test/x"), "{error}");
     assert!(!error.contains("s3cret"), "{error}");
+}
+
+#[test]
+fn a_submodules_stash_is_found_on_a_host_and_keeps_its_worktree() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let runner = HcRunner { client: scratch.client.clone(), machine: "box".to_owned() };
+    let repo = scratch.far_home.join("repos/app");
+    let (repo, at) = (repo.display().to_string(), scratch.far_home.join("task"));
+    git(Path::new(&repo), &["worktree", "add", "-q", &at.display().to_string()]);
+    let remote = scratch.dir.path().join("remote.git").display().to_string();
+    let add = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &remote, "lib"];
+    git(&at, &add);
+    let there = at.display().to_string();
+    let found = || host_worktrees::has_commits_only_in_submodules(&runner, &there);
+    assert_eq!(found(), Ok(false));
+
+    std::fs::write(at.join("lib/notes.txt"), "stashed\n").unwrap();
+    git(&at.join("lib"), &["stash", "-q"]);
+    assert_eq!(found(), Ok(true));
+    let remove = |removal| host_worktrees::remove_worktree(&runner, &repo, &there, removal, None);
+    let kept = remove(HostRemoval::WithChanges).unwrap_err();
+    assert!(kept.contains("submodule") && at.join("lib/.git").exists(), "{kept}");
+    assert_eq!(remove(HostRemoval::Forced), Ok(None));
+    assert!(!at.exists());
 }
 
 /// The host is lost once the worktree is there, before the agent is started:

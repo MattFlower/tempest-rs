@@ -374,16 +374,25 @@ impl TicketHosts {
     }
 
     /// What a host runs, asking it if that is not known yet of the machine
-    /// its name leads to now.
-    fn system_of(&self, client: &HcClient, name: &str) -> Option<(Identity, HostOs)> {
-        let now = self.identity(client, name)?;
+    /// its name leads to now. None if that name leads nowhere by now, or if it
+    /// runs a system no ticket can ask for; `Err` if it did not say.
+    fn system_of(
+        &self,
+        client: &HcClient,
+        name: &str,
+    ) -> Result<Option<(Identity, HostOs)>, String> {
+        let Some(now) = self.identity(client, name) else {
+            return Ok(None);
+        };
         if let Some(os) = self.known_system(name, &now) {
-            return Some((now, os));
+            return Ok(Some((now, os)));
         }
         let version = env!("CARGO_PKG_VERSION");
-        let os = tempest_host_fs::probe_host_helpers(client, name, version).ok()?.os()?;
+        let Some(os) = tempest_host_fs::probe_host_helpers(client, name, version)?.os() else {
+            return Ok(None);
+        };
         self.systems.borrow_mut().insert(name.to_owned(), (now.clone(), os));
-        Some((now, os))
+        Ok(Some((now, os)))
     }
 
     /// What the machine that `name` leads to `now` runs, if that is known.
@@ -534,14 +543,18 @@ impl TicketHosts {
             return Err("this repository has no remote for a host to clone it from".to_owned());
         }
         let fit = |machine: &str| !self.unfit.borrow().contains(machine);
-        let mut able: BTreeMap<String, (Identity, HostOs)> =
-            candidate_hosts(client, &self.folders, &self.allowed, &fit)
-                .into_iter()
-                .filter_map(|machine| {
-                    let known = self.system_of(client, &machine)?;
-                    asked.contains(&known.1).then_some((machine, known))
-                })
-                .collect();
+        let mut able: BTreeMap<String, (Identity, HostOs)> = BTreeMap::new();
+        // Any of these may be the one the ticket needs.
+        let mut did_not_say = Vec::new();
+        for machine in candidate_hosts(client, &self.folders, &self.allowed, &fit) {
+            match self.system_of(client, &machine) {
+                Ok(Some(known)) if asked.contains(&known.1) => {
+                    able.insert(machine, known);
+                }
+                Ok(_) => {}
+                Err(_) => did_not_say.push(one_line(&machine)),
+            }
+        }
         let mut why_not = None;
         able.retain(|machine, _| match self.clone_on(machine, origin.as_deref()) {
             Ok(_) => true,
@@ -552,6 +565,7 @@ impl TicketHosts {
         });
         if able.is_empty() {
             return Err(why_not.unwrap_or_else(|| match self.allowed.mode {
+                _ if !did_not_say.is_empty() => no_system_said(&did_not_say),
                 AutomaticHostsMode::Selected => format!(
                     "no {names} host allowed for this repository (Repository Settings) is \
                      connected and takes new worktrees (Settings → SSH Hosts)"
@@ -1192,6 +1206,14 @@ fn is_or_are(machines: &[String]) -> String {
     match machines {
         [one] => format!("{one} is"),
         _ => format!("{} are", machines.join(" and ")),
+    }
+}
+
+/// That `machines` did not say what they run.
+fn no_system_said(machines: &[String]) -> String {
+    match machines {
+        [one] => format!("{one} did not say which operating system it runs"),
+        _ => format!("{} did not say which operating systems they run", machines.join(" and ")),
     }
 }
 

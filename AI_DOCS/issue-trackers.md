@@ -118,7 +118,9 @@ only: a worktree someone asks for is made where they asked.
   repository's settings that leave no host: they are set to **This Mac only**, or
   none of the hosts selected there will do. When those are only full, it names the
   hosts of the right system that the settings leave out
-  (`TicketHosts::why_no_room`). The label is checked again on
+  (`TicketHosts::why_no_room`). A host that takes new worktrees but did not
+  answer when asked what it runs may be the one that is needed, so it is named
+  for that, before it is said that no host will do. The label is checked again on
   the claimed issue (`TicketTarget::suits`, which accepts a ticket without
   system labels placed on a host), which is given back if it changed.
 - **A worktree on a host is a ticket's like any other**: its `ssh://` path is the

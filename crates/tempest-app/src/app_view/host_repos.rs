@@ -769,7 +769,7 @@ impl AppView {
                 .background_executor()
                 .spawn(async move { host_worktrees::list_worktrees(&runner, &main) })
                 .await;
-            // Also when it did not answer, or this window was closed meanwhile.
+            // Also when it did not answer.
             core.update(cx, |core, _| {
                 for path in &in_doubt {
                     core.host_worktrees_in_doubt.remove(path);
@@ -779,11 +779,18 @@ impl AppView {
             let Ok(listed) = listed else {
                 return;
             };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let used = this.update_in(cx, |this, window, cx| {
                 if this.apply_listed_worktrees(&machine, &repo, &listed, &in_doubt, window, cx) {
                     this.synced_worktrees_changed(cx);
                 }
             });
+            // This window was closed meanwhile: another one is to ask.
+            if used.is_err() {
+                core.update(cx, |core, cx| {
+                    core.pending_host_syncs.entry(machine).or_insert(false);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -1576,7 +1583,9 @@ mod tests {
         let times_listed = || {
             let asked = std::fs::read_to_string(&asked).unwrap();
             let is_list = |line: &&str| {
-                line.contains(r#""event":"start""#) && line.contains(r#""worktree","list""#)
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                let argv = &event["argv"];
+                event["event"] == "start" && argv[1] == "worktree" && argv[2] == "list"
             };
             asked.lines().filter(is_list).count()
         };
@@ -1689,11 +1698,20 @@ mod tests {
         assert_eq!(terminals(cx), opened);
         assert_eq!(times_listed() - before, 1);
 
-        // Gone for good: git is asked again, and it is closed.
+        // Gone for good: git is asked again, and it is closed. That is up to
+        // another window if the one that asked is closed before the answer.
+        view.update_in(cx, |app, window, cx| app.run_command("window.new", window, cx));
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "a second window opened", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
         let gone = is_deleted_there();
-        use_answer(&gone, cx);
+        view.update_in(cx, |app, window, cx| {
+            app.apply_listed_worktrees("box", &main, &gone, &[], window, cx);
+            window.remove_window();
+        });
         eventually(cx, "it leaves the sidebar", |cx| {
-            view.read_with(cx, |app, cx| app.core.read(cx).host_folders.find(&task).is_none())
+            core.read_with(cx, |core, _| core.host_folders.find(&task).is_none())
         });
         assert_eq!(terminals(cx), Vec::<String>::new());
     }

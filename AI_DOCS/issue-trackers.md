@@ -131,6 +131,20 @@ only: a worktree someone asks for is made where they asked.
   with Archive). A merged pull request does not delete it, as it does a local one
   with that option on.
 
+## What went wrong in a check
+
+`RepoPickupStatus::last_errors` has the check's own error first, if it has one,
+and then one for each ticket that failed. If two things go wrong with a ticket,
+as when something is left on a host and the tracker does not take the ticket
+back, they are one error (`errors_in_giving_way`). Settings and the title bar's
+tooltip have them all, until the next check.
+
+The notice has the first three and names the other tickets that failed: every one
+is named, since a launch that is given up is not heard of again. It stays until
+it is dismissed or another takes its place, so it is only shown when an error is
+new or something was picked up. A launch that cannot be resumed is tried in every
+check, and would otherwise put a notice about itself alone over one that has more.
+
 ## What differs in ptrack
 
 - **The address is part of the sign-in** (`Credentials::Ptrack`), http or

@@ -1996,11 +1996,15 @@ pub fn setup_host_worktree(
     let fetched = runner
         .run(&["git", "fetch", "--prune", "--", host_remote], Some(host_repo), NETWORK)
         .map_err(|e| {
+            let e = crate::host_worktrees::without_secrets(&e);
             make_err(format!("Could not reach host to fetch '{host_remote}': {e}"), None, false)
         })?;
     if !fetched.succeeded() {
         return Err(make_err(
-            format!("Host failed to fetch '{host_remote}':\n{}", fetched.reason()),
+            format!(
+                "Host failed to fetch '{host_remote}':\n{}",
+                crate::host_worktrees::failed_with(runner, host_repo, host_remote, &fetched)
+            ),
             None,
             false,
         ));

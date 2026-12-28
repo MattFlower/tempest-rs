@@ -184,9 +184,25 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     `probe_repo` returns the address without its sign-in, to be compared and
     then dropped.
   - *What a host's Git says of a failure* can name an address from its
-    settings. Show it with `RunOutput::reason()`, which leaves out sign-ins and
-    drops text that was cut off, never from `stderr` directly. An address
-    itself is shown with `shown_address`.
+    settings, such as one `url.*.insteadOf` sent it to. Show it with
+    `RunOutput::reason()`, never from `stderr` directly: it drops text that was
+    cut off and passes the rest through `without_secrets`, which leaves out the
+    sign-in, the query and fragment, and every part of the path that looks like
+    a token (the last one too) of each `scheme://` address it finds; over ssh
+    and in `file:` addresses all after the sign-in is kept, as there the path
+    is a path. An error from herdr-core itself
+    does not go through `reason()`, so `probe_repo` passes its own through
+    `without_secrets` too.
+  - A server can name a token in other ways, such as `token 'a1b2…' was
+    revoked`. Where the address is known, `without_tokens_of` hides those lines
+    as well. After a failed fetch or clone, `failed_with` asks the host's Git
+    for the address it went to (`git ls-remote --get-url`, which contacts
+    nothing and applies `insteadOf`), and its last part counts too:
+    `create_worktree`'s fetch warning, the
+    "Host failed to fetch" error of moving a session, and `ensure_clone`, which
+    also hides the tokens of the address it was given. An error from
+    herdr-core about running a fetch or clone goes through `without_secrets`
+    as well. An address itself is shown with `shown_address`.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.

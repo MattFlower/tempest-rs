@@ -320,15 +320,17 @@ pub(crate) fn failed_with(
     }
 }
 
-/// `said` with `…` for each word that looks like a token, addresses apart. A
-/// commit's name and many a path look like one too.
+/// `said` with `…` for each word that looks like a token. A commit's name and
+/// many a path look like one too. An address has been seen to
+/// ([`without_secrets`]), but not what stands before it in one word with it.
 fn without_token_like_words(said: &str) -> String {
     let is_between = |c: char| c.is_whitespace() || "'\"<>`()[]{},;".contains(c);
     let shown = |word: &str| {
         let (word, end) = word.split_at(word.trim_end_matches(is_between).len());
-        match looks_like_token(word) && !word.contains("://") {
-            true => format!("…{end}"),
-            false => format!("{word}{end}"),
+        let (word, address) = word.split_at(word.find("://").unwrap_or(word.len()));
+        match looks_like_token(word) {
+            true => format!("…{address}{end}"),
+            false => format!("{word}{address}{end}"),
         }
     };
     said.split_inclusive(is_between).map(shown).collect()
@@ -2553,6 +2555,8 @@ mod tests {
         assert_eq!(shown(Some("https://forge.test/app.git"), None, said), expected);
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
+        let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
+        assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
     }
 
     #[test]

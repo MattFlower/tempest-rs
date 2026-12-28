@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use futures::channel::oneshot;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -26,7 +27,9 @@ use tempest_core::scripts::{
 };
 use tempest_core::types::{AgentKind, ScriptOutputBehavior, VcsType};
 use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
-use tempest_core::worktree::{SourceRepo, Worktree, holds};
+use tempest_core::worktree::{
+    ArchiveScript, NotArchived, SourceRepo, UnsavedWork, Worktree, holds,
+};
 use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
@@ -186,6 +189,23 @@ impl NewWorktreeFrom {
     }
 }
 
+/// What the user is told of a worktree that is kept after all, where no
+/// dialog is there to ask.
+fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
+    match reason {
+        NotArchived::WouldLoseWork { why, .. } => format!(
+            "{} was not archived after all: {why}.{} Look through it, then archive it from the sidebar.",
+            worktree.label(),
+            reason.script_hint(),
+        ),
+        NotArchived::Failed(error) => error.0.clone(),
+    }
+}
+
+/// How archiving a worktree ended. Nothing comes of it (`Canceled`) if it was
+/// not begun.
+pub(super) type ArchiveEnd = oneshot::Receiver<Result<(), NotArchived>>;
+
 struct ArchiveOutcome {
     repo_id: String,
     worktrees: Vec<Worktree>,
@@ -278,6 +298,11 @@ pub(super) enum Dialog {
         branch: ArchiveBranchState,
         /// Checked by default; only takes effect when `branch` is `Ready(Some(_))`.
         delete_branch: bool,
+        /// Whether it has uncommitted changes, found together with `branch`.
+        /// `None` when that could not be told, and for "Keep this one", which
+        /// looks before it asks. The dialog says what was found, so archiving
+        /// from it agrees to lose that, and nothing that turns up later.
+        uncommitted: Option<bool>,
         /// Asked from the Worktree Manager or Compare Agent Runs, which calls it deleting.
         deleting: bool,
         /// True when opened by "Keep this one" from Compare Agent Runs, so
@@ -291,10 +316,14 @@ pub(super) enum Dialog {
         /// so stale queues never cross run switches or outlive a missing winner.
         keep_context: Option<KeepContext>,
         /// Shown when "Keep this one" offers to delete a worktree with uncommitted
-        /// changes (or whose clean state could not be checked). Requires explicit confirmation.
+        /// changes (or whose clean state could not be checked), and when changes
+        /// turned up after archiving began. Requires explicit confirmation.
         dirty_warning: Option<String>,
         /// Must be checked before deleting when `dirty_warning` is `Some`.
         dirty_confirmed: bool,
+        /// `Skip` once the archive was stopped after its script had run:
+        /// confirming goes on from there.
+        script: ArchiveScript,
         /// Remaining sibling worktrees queued by "Keep this one" after this dialog.
         keep_queue: Vec<KeepDeleteCandidate>,
     },
@@ -521,6 +550,7 @@ impl AppView {
             None => {}
         }
         self.context_menu = None;
+        self.keep_worktree_of_dialog(cx);
         self.dialog = Some(DialogState {
             id: NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed),
             focus,
@@ -546,6 +576,17 @@ impl AppView {
         .detach();
     }
 
+    /// The dialog goes away. If it had begun to archive a worktree and was
+    /// stopped, the worktree stays, and gets its tabs back.
+    fn keep_worktree_of_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(DialogState { busy: false, dialog: Dialog::Archive { worktree, .. }, .. }) =
+            &self.dialog
+        {
+            let path = worktree.path.clone();
+            self.core.update(cx, |core, cx| core.put_worktree_back(&path, cx));
+        }
+    }
+
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep destructive teardown modal while busy so the user cannot dismiss
         // it and edit the sibling worktree while its archive/removal is running.
@@ -555,7 +596,9 @@ impl AppView {
         ) {
             return;
         }
-        if self.dialog.take().is_some() {
+        if self.dialog.is_some() {
+            self.keep_worktree_of_dialog(cx);
+            self.dialog = None;
             if self.settings_open {
                 self.focus.focus(window, cx);
             } else {
@@ -975,12 +1018,14 @@ impl AppView {
                     vcs,
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
+                    uncommitted: None,
                     deleting,
                     from_keep,
                     expected_identity,
                     keep_context,
                     dirty_warning,
                     dirty_confirmed: false,
+                    script: ArchiveScript::Run,
                     keep_queue,
                 },
                 window,
@@ -994,12 +1039,14 @@ impl AppView {
                 vcs,
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
+                uncommitted: None,
                 deleting,
                 from_keep,
                 expected_identity,
                 keep_context,
                 dirty_warning,
                 dirty_confirmed: false,
+                script: ArchiveScript::Run,
                 keep_queue,
             },
             window,
@@ -1008,16 +1055,28 @@ impl AppView {
         let dialog_id = self.dialog.as_ref().expect("archive dialog was just opened").id;
 
         cx.spawn(async move |this, cx| {
-            let deletable = cx
+            let (deletable, changed) = cx
                 .background_executor()
-                .spawn(async move { manager.lock().deletable_branch(&worktree_path) })
+                .spawn(async move {
+                    let (deletable, target) = {
+                        let manager = manager.lock();
+                        let target = manager.sidebar_target(&worktree_path).filter(|_| !from_keep);
+                        (manager.deletable_branch(&worktree_path), target)
+                    };
+                    let changed = target.and_then(|it| it.has_uncommitted_changes().ok());
+                    (deletable, changed)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(DialogState { id, dialog: Dialog::Archive { branch, .. }, .. }) =
-                    &mut this.dialog
+                if let Some(DialogState {
+                    id,
+                    dialog: Dialog::Archive { branch, uncommitted, .. },
+                    ..
+                }) = &mut this.dialog
                     && *id == dialog_id
                 {
                     *branch = ArchiveBranchState::Ready(deletable);
+                    *uncommitted = changed;
                     cx.notify();
                 }
             });
@@ -1906,11 +1965,14 @@ impl AppView {
                 worktree,
                 branch,
                 delete_branch,
+                uncommitted,
+                deleting,
                 from_keep,
                 expected_identity,
                 keep_context,
                 dirty_warning,
                 dirty_confirmed,
+                script,
                 ..
             } => {
                 let ArchiveBranchState::Ready(branch) = branch else {
@@ -1919,13 +1981,18 @@ impl AppView {
                     return;
                 };
                 if dirty_warning.is_some() && !*dirty_confirmed {
+                    let doing = if *deleting { "deleting" } else { "archiving" };
                     return self.fail_dialog(
-                        "Confirm discarding uncommitted changes before deleting this worktree.",
+                        format!(
+                            "Confirm discarding uncommitted changes before {doing} this worktree."
+                        ),
                         cx,
                     );
                 }
-                let from_keep = *from_keep;
-                let allow_dirty = !from_keep || (dirty_warning.is_some() && *dirty_confirmed);
+                let (from_keep, script) = (*from_keep, *script);
+                // Confirmed, or said by the dialog before it was submitted.
+                let agreed = dirty_warning.is_some() || (!from_keep && *uncommitted != Some(false));
+                let work = if agreed { UnsavedWork::Discard } else { UnsavedWork::Keep };
                 let expected_identity = expected_identity.clone();
                 let keep_context = keep_context.clone();
                 let worktree = worktree.clone();
@@ -1986,7 +2053,8 @@ impl AppView {
                     expected_branch,
                     Some(dialog_id),
                     from_keep,
-                    allow_dirty,
+                    work,
+                    script,
                     expected_identity,
                     keep_context,
                     window,
@@ -2010,7 +2078,8 @@ impl AppView {
         expected_branch: Option<String>,
         dialog_id: Option<u64>,
         from_keep: bool,
-        allow_dirty: bool,
+        work: UnsavedWork,
+        script: ArchiveScript,
         expected_identity: Option<WorktreeIdentity>,
         keep_context: Option<KeepContext>,
         _window: &mut Window,
@@ -2023,7 +2092,8 @@ impl AppView {
                 expected_branch,
                 dialog,
                 from_keep,
-                allow_dirty,
+                work,
+                script,
                 expected_identity,
                 keep_context,
                 cx,
@@ -2597,11 +2667,35 @@ impl AppView {
                 vcs,
                 branch,
                 delete_branch,
+                uncommitted,
                 deleting,
+                from_keep,
                 dirty_warning,
                 dirty_confirmed,
                 ..
             } => {
+                let (verb, confirm, action) = match *deleting {
+                    true => ("Delete", "Delete", "delete"),
+                    false => ("Archive", "Archive", "archive"),
+                };
+                // What was found when it opened. What turned up since has to
+                // be confirmed (`dirty_warning`).
+                let looked = matches!(branch, ArchiveBranchState::Ready(_)) && !*from_keep;
+                let changes = match uncommitted {
+                    _ if !looked || dirty_warning.is_some() => None,
+                    Some(false) => None,
+                    Some(true) => Some("It has uncommitted changes, which will be deleted."),
+                    None => Some(
+                        "Whether it has uncommitted changes could not be told. Any will be deleted.",
+                    ),
+                };
+                let changes = changes.map(|changes| {
+                    div()
+                        .debug_selector(|| "archive-uncommitted".to_owned())
+                        .text_size(px(12.))
+                        .text_color(theme::yellow())
+                        .child(changes)
+                });
                 let branch_row = match branch {
                     ArchiveBranchState::Pending => Some(
                         div()
@@ -2659,7 +2753,9 @@ impl AppView {
                                 .small()
                                 .checked(*dirty_confirmed)
                                 .disabled(state.busy)
-                                .label("Discard uncommitted changes and delete this worktree")
+                                .label(format!(
+                                    "Discard uncommitted changes and {action} this worktree"
+                                ))
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     if let Some(DialogState {
                                         dialog: Dialog::Archive { dirty_confirmed, .. },
@@ -2682,14 +2778,13 @@ impl AppView {
                     .flex_col()
                     .gap_3()
                     .child(div().text_size(px(13.)).text_color(theme::subtext()).child(format!(
-                        "This removes the worktree and its directory, including uncommitted changes:\n{}",
+                        "This removes the worktree and its directory:\n{}",
                         worktree.path
                     )))
+                    .children(changes)
                     .children(dirty_block)
                     .children(branch_row)
                     .into_any_element();
-                let (verb, confirm) =
-                    if *deleting { ("Delete", "Delete") } else { ("Archive", "Archive") };
                 (format!("{verb} {}?", worktree.label()).into(), body, confirm)
             }
             Dialog::RepoSettings {
@@ -6393,46 +6488,40 @@ impl AppCore {
         cx.notify();
     }
 
-    /// Archive a worktree: stop its terminals, remove it, and delete
-    /// `expected_branch` if given. A dialog that asked for it (by view + id) is
-    /// closed, or shows what went wrong.
+    /// Archive a worktree without asking: stop its terminals, remove it, and
+    /// delete `expected_branch` if given. `work` says what of the worktree may
+    /// be lost; a notice tells of one that is kept for it.
     pub(super) fn archive_worktree_now(
         &mut self,
         worktree: Worktree,
         expected_branch: Option<String>,
-        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+        work: UnsavedWork,
         cx: &mut Context<Self>,
     ) {
-        self.archive_worktree_now_checked(
-            worktree,
-            expected_branch,
-            dialog,
-            false,
-            true,
-            None,
-            None,
-            cx,
-        );
+        drop(self.try_archive_worktree(worktree, expected_branch, work, ArchiveScript::Run, cx));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn archive_worktree_now_checked(
+    /// As [`Self::archive_worktree_now`], for a caller that goes by how it ends.
+    pub(super) fn try_archive_worktree(
         &mut self,
         worktree: Worktree,
         expected_branch: Option<String>,
-        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
-        from_keep: bool,
-        allow_dirty: bool,
-        expected_identity: Option<WorktreeIdentity>,
-        keep_context: Option<KeepContext>,
+        work: UnsavedWork,
+        script: ArchiveScript,
         cx: &mut Context<Self>,
-    ) {
-        let Some(manager) = self.manager.clone() else {
-            return;
-        };
-        // Asked first by the dialogs; checked again here for every other way
-        // in (the pull request watch archives on its own). Removing the
-        // directory would remove the worktrees inside it with their work.
+    ) -> ArchiveEnd {
+        if let Some(error) = self.kept_for_nested(&worktree) {
+            self.show_notice(error, cx);
+            return oneshot::channel().1;
+        }
+        self.remove_worktree_now(worktree, expected_branch, work, script, None, cx)
+    }
+
+    /// Why a worktree is kept if it holds others. Asked first by the dialogs;
+    /// checked again for every other way in (the pull request watch archives
+    /// on its own). Removing the directory would remove the worktrees inside
+    /// it with their work.
+    fn kept_for_nested(&self, worktree: &Worktree) -> Option<String> {
         let nested: Vec<String> = self
             .worktrees
             .values()
@@ -6440,12 +6529,30 @@ impl AppCore {
             .filter(|other| holds(&worktree.path, &other.path))
             .map(|other| other.name.clone())
             .collect();
-        if !nested.is_empty() {
-            let error = format!(
-                "Kept {}: it holds other worktrees ({}).",
-                worktree.name,
-                nested.join(", ")
-            );
+        (!nested.is_empty()).then(|| {
+            format!("Kept {}: it holds other worktrees ({}).", worktree.name, nested.join(", "))
+        })
+    }
+
+    /// As [`Self::archive_worktree_now`]. A dialog that asked for it (by view +
+    /// id) is closed, or shows what went wrong.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn archive_worktree_now_checked(
+        &mut self,
+        worktree: Worktree,
+        expected_branch: Option<String>,
+        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+        from_keep: bool,
+        work: UnsavedWork,
+        script: ArchiveScript,
+        expected_identity: Option<WorktreeIdentity>,
+        keep_context: Option<KeepContext>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        if let Some(error) = self.kept_for_nested(&worktree) {
             if let Some((view, _)) = dialog {
                 cx.defer(move |cx| {
                     let _ = view.update(cx, |app, cx| app.fail_dialog(error, cx));
@@ -6476,6 +6583,7 @@ impl AppCore {
                 }
                 return;
             };
+            let allow_dirty = matches!(work, UnsavedWork::Discard);
             let host = self.host.clone();
             let paths = self.paths.clone();
             let live_mode = self.live;
@@ -6505,9 +6613,14 @@ impl AppCore {
                                     keep_context.winner_name
                                 )));
                             }
-                            manager
-                                .lock()
-                                .prepare_archive_worktree_checked(&worktree.id, &expected_identity)?;
+                            let script_ran = {
+                                let manager = manager.lock();
+                                manager.prepare_archive_worktree_checked(
+                                    &worktree.id,
+                                    &expected_identity,
+                                    script,
+                                )?
+                            };
                             if !keep_context
                                 .winner_identity
                                 .matches(std::path::Path::new(&keep_context.winner_path))
@@ -6542,7 +6655,7 @@ impl AppCore {
                             } else {
                                 false
                             };
-                            Ok::<bool, VcsError>(hc_busy)
+                            Ok::<_, VcsError>((hc_busy, script_ran))
                         })
                         .await
                 };
@@ -6563,8 +6676,8 @@ impl AppCore {
                     }
                 };
 
-                let hc_busy = match phase1 {
-                    Ok(busy) => busy,
+                let (hc_busy, script_ran) = match phase1 {
+                    Ok(looked) => looked,
                     Err(error) => {
                         fail_gate(error.0, cx);
                         return;
@@ -6829,7 +6942,7 @@ impl AppCore {
                 Self::finish_archive_worktree(
                     this,
                     worktree,
-                    archived,
+                    archived.map_err(|error| NotArchived::new(error, script_ran)),
                     dialog,
                     true,
                     baseline_editor_epochs,
@@ -6841,14 +6954,63 @@ impl AppCore {
             return;
         }
 
+        // Changes made since the dialog looked are found here while the
+        // worktree still has its tabs. Without a dialog, the caller has just
+        // looked, and nothing may come between that and the tabs being ended.
+        if dialog.is_none() || !matches!(work, UnsavedWork::Keep) {
+            drop(self.remove_worktree_now(worktree, expected_branch, work, script, dialog, cx));
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let path = worktree.path.clone();
+            let changed = cx
+                .background_executor()
+                .spawn(async move {
+                    let target = manager.lock().sidebar_target(&path);
+                    target.map_or(Ok(false), |target| target.has_uncommitted_changes())
+                })
+                .await;
+            let in_the_way = match changed {
+                Ok(false) => None,
+                Ok(true) => Some(VcsError::new(DIRTY_WORKTREE_ERROR)),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = in_the_way {
+                let kept = Err(NotArchived::new(error, false));
+                let epochs = std::collections::HashMap::new();
+                Self::finish_archive_worktree(this, worktree, kept, dialog, false, epochs, cx);
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                drop(this.remove_worktree_now(worktree, expected_branch, work, script, dialog, cx));
+            });
+        })
+        .detach();
+    }
+
+    /// The end of [`Self::archive_worktree_now_checked`], except for "Keep this
+    /// one". Tells how it ended, once that has been dealt with.
+    fn remove_worktree_now(
+        &mut self,
+        worktree: Worktree,
+        expected_branch: Option<String>,
+        work: UnsavedWork,
+        script: ArchiveScript,
+        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+        cx: &mut Context<Self>,
+    ) -> ArchiveEnd {
+        let (tell_end, end) = oneshot::channel();
+        let Some(manager) = self.manager.clone() else {
+            return end;
+        };
         // Capture the linked issue BEFORE `forget_worktree`
         // clears `self.issue_links` in memory.
         let trackers = self.trackers.clone();
         let fallback_linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         // Its terminals go first, so nothing is running inside the
-        // directory while it is removed.
-        self.forget_worktree(&worktree.path, cx);
+        // directory while its script runs and it is removed.
+        self.set_worktree_aside(&worktree.path, cx);
         cx.spawn(async move |this, cx| {
             let archived = {
                 let worktree = worktree.clone();
@@ -6859,6 +7021,8 @@ impl AppCore {
                             let archived = manager.archive_worktree_deleting_branch(
                                 &worktree.id,
                                 expected_branch.as_deref(),
+                                &work,
+                                script,
                             )?;
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
                             (repo_id, archived, manager.repo_settings(&worktree.repo_path))
@@ -6874,7 +7038,7 @@ impl AppCore {
                         // worktrees added in the meantime are never overwritten by a
                         // pre-request snapshot.
                         let worktrees = manager.lock().worktrees(&repo_id);
-                        Ok::<_, VcsError>(ArchiveOutcome {
+                        Ok::<_, NotArchived>(ArchiveOutcome {
                             repo_id,
                             worktrees,
                             archived,
@@ -6884,6 +7048,7 @@ impl AppCore {
                     })
                     .await
             };
+            let ended = archived.as_ref().map(|_| ()).map_err(Clone::clone);
             Self::finish_archive_worktree(
                 this,
                 worktree,
@@ -6893,15 +7058,17 @@ impl AppCore {
                 std::collections::HashMap::new(),
                 cx,
             );
+            let _ = tell_end.send(ended);
         })
         .detach();
         cx.notify();
+        end
     }
 
     fn finish_archive_worktree(
         this: gpui_kit::WeakEntity<Self>,
         worktree: Worktree,
-        archived: Result<ArchiveOutcome, VcsError>,
+        archived: Result<ArchiveOutcome, NotArchived>,
         dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
         forget_on_ok: bool,
         baseline_editor_epochs: std::collections::HashMap<String, u64>,
@@ -6918,7 +7085,7 @@ impl AppCore {
             },
             Err {
                 dialog_owner: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
-                error: String,
+                reason: NotArchived,
             },
         }
         let follow_up = this
@@ -6932,6 +7099,7 @@ impl AppCore {
                         ticket_warning,
                         done_ticket,
                     }) => {
+                        this.set_aside.remove(&worktree.path);
                         let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
                             this.forget_worktree_preserving_dirty(
                                 &worktree.path,
@@ -6939,6 +7107,8 @@ impl AppCore {
                                 cx,
                             )
                         } else {
+                            // The rest went before its script ran (`release_worktree`).
+                            this.forget_for_good(&worktree.path, cx);
                             (std::collections::HashSet::new(), false)
                         };
                         this.unbind_pr_watches_for_worktree(&worktree.path, cx);
@@ -7014,11 +7184,12 @@ impl AppCore {
                             warning,
                         }
                     }
-                    Err(error) => {
+                    Err(reason) => {
                         if dialog.is_none() {
-                            this.show_notice(error.0.clone(), cx);
+                            this.put_worktree_back(&worktree.path, cx);
+                            this.show_notice(kept_notice(&worktree, &reason), cx);
                         }
-                        ArchiveFollowUp::Err { dialog_owner: dialog, error: error.0 }
+                        ArchiveFollowUp::Err { dialog_owner: dialog, reason }
                     }
                 }
             })
@@ -7143,37 +7314,113 @@ impl AppCore {
                     });
                 }
             }
-            Some(ArchiveFollowUp::Err { dialog_owner: Some((view, dialog_id)), error }) => {
-                let _ = view.update(cx, |app, cx| {
-                    if let Some(state) = &mut app.dialog
-                        && state.id == dialog_id
-                    {
-                        if error == DIRTY_WORKTREE_ERROR
-                            && let Dialog::Archive { dirty_warning, dirty_confirmed, .. } =
-                                &mut state.dialog
-                        {
-                            *dirty_warning = Some(
-                                "Uncommitted changes appeared in this worktree before it was deleted. Confirm below to discard them."
-                                    .to_owned(),
-                            );
-                            *dirty_confirmed = false;
-                            state.busy = false;
-                            state.error = Some(
-                                "Worktree now has uncommitted changes; confirm below to delete."
-                                    .to_owned(),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        app.fail_dialog(error, cx);
-                    } else {
-                        app.notice.set(error);
+            Some(ArchiveFollowUp::Err { dialog_owner: Some((view, dialog_id)), reason }) => {
+                let told = view.update(cx, |app, cx| {
+                    let Some(state) = app.dialog.as_mut().filter(|state| state.id == dialog_id)
+                    else {
+                        app.notice.set(kept_notice(&worktree, &reason));
                         cx.notify();
+                        return None;
+                    };
+                    if let NotArchived::WouldLoseWork { script_ran, .. } = &reason
+                        && let Dialog::Archive {
+                            dirty_warning, dirty_confirmed, script, deleting, ..
+                        } = &mut state.dialog
+                    {
+                        if *script_ran {
+                            *script = ArchiveScript::Skip;
+                        }
+                        let (removed, remove) = match *deleting {
+                            true => ("deleted", "delete"),
+                            false => ("archived", "archive"),
+                        };
+                        *dirty_warning = Some(format!(
+                            "Uncommitted changes appeared in this worktree before it was {removed}.{} Confirm below to discard them.",
+                            reason.script_hint(),
+                        ));
+                        *dirty_confirmed = false;
+                        state.busy = false;
+                        state.error = Some(format!(
+                            "Worktree now has uncommitted changes; confirm below to {remove}."
+                        ));
+                        cx.notify();
+                        return Some(app.window_id.clone());
+                    }
+                    app.fail_dialog(kept_notice(&worktree, &reason), cx);
+                    Some(app.window_id.clone())
+                });
+                // While the dialog asks, the worktree may yet be removed, so its
+                // tabs wait for the answer (`keep_worktree_of_dialog`), or for
+                // the window to be closed without one (`unregister_window`).
+                let asked_in = told.ok().flatten();
+                let _ = this.update(cx, |core, cx| {
+                    match asked_in.filter(|id| core.windows.iter().any(|window| window.id == *id)) {
+                        Some(window) => {
+                            if let Some(aside) = core.set_aside.get_mut(&worktree.path) {
+                                aside.asked_in = Some(window);
+                            }
+                        }
+                        None => core.put_worktree_back(&worktree.path, cx),
                     }
                 });
             }
             Some(ArchiveFollowUp::Err { dialog_owner: None, .. }) | None => {}
         }
+    }
+
+    /// Drop everything held for a worktree that is about to be removed. What
+    /// it would miss if it is kept after all is held on to.
+    pub(super) fn set_worktree_aside(&mut self, path: &str, cx: &mut Context<Self>) {
+        let pr_monitor = self.pr_monitor.store.paused_monitor(path);
+        let detached: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|window| window.detached && window.worktree.as_deref() == Some(path))
+            .filter_map(|window| {
+                Some((window.id.clone(), window.detached_tree.as_ref()?.to_state()))
+            })
+            .collect();
+        self.release_worktree(path, cx);
+        // Archived again after it was stopped, it has nothing left to drop.
+        let aside = self.set_aside.entry(path.to_owned()).or_default();
+        aside.asked_in = None;
+        aside.pr_monitor = pr_monitor.or(aside.pr_monitor.take());
+        aside.detached.extend(detached);
+    }
+
+    /// A worktree that was being archived is kept: the windows that show it
+    /// get its tabs back, started afresh as after a restart of the app.
+    pub(super) fn put_worktree_back(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(aside) = self.set_aside.remove(path) else {
+            return;
+        };
+        if let Some(paused) = aside.pr_monitor {
+            self.resume_pr_monitor(paused, cx);
+        }
+        for (window_id, tabs) in aside.detached {
+            let is_empty = |window: &&mut super::core::WindowRecord| {
+                window.detached
+                    && window.detached_tree.is_none()
+                    && window.worktree.as_deref() == Some(path)
+            };
+            if self.window_by_id_mut(&window_id).filter(is_empty).is_some() {
+                let tree = self.hydrate_saved_tree(&tabs, path, false);
+                if let Some(window) = self.window_by_id_mut(&window_id) {
+                    window.detached_tree = Some(tree);
+                }
+            }
+        }
+        self.drop_closed_terminals(cx);
+        self.sync_session_windows(cx);
+        if self.primary_window_for(path).is_some() {
+            self.ensure_worktree_tree(path, cx);
+        }
+        // What is not kept is read again: its ticket, its branch, and its pull
+        // requests with the agents they belong to.
+        self.refresh_worktrees(cx);
+        self.refresh_sidebar_info(cx);
+        self.nudge_branch_pr_discovery();
+        cx.notify();
     }
 
     /// Drop everything held for a worktree while preserving any built-in editor
@@ -7286,13 +7533,39 @@ impl AppCore {
             }
         });
         // Views for this worktree have been dropped above, so identifier removal is safe.
-        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+        self.delete_agent_logins(path);
         self.drop_closed_terminals(cx);
         (preserved_detached, preserved_any)
     }
 
     /// Drop everything held for a worktree, ending its terminals.
     pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.release_worktree(path, cx);
+        self.forget_for_good(path, cx);
+    }
+
+    /// The rest of [`Self::forget_worktree`] after `release_worktree`, once the
+    /// worktree is gone: what it could not be given back, or not after the app
+    /// had been quit while a dialog asked about it.
+    fn forget_for_good(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.moved_worktrees.remove(path) {
+            self.save_moved_worktrees(cx);
+        }
+        // Views for this worktree have been dropped, so identifier removal is safe.
+        self.delete_agent_logins(path);
+    }
+
+    /// Delete the website data of a worktree's agent browser. Only once nothing
+    /// shows a page of it, and the worktree is gone: it cannot be given back.
+    fn delete_agent_logins(&mut self, path: &str) {
+        #[cfg(test)]
+        self.logins_deleted.push(path.to_owned());
+        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+    }
+
+    /// [`Self::forget_worktree`] for one that may yet be kept: what it could
+    /// not get back is left alone (`forget_for_good`).
+    fn release_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         self.replace_undos.remove(path);
         if let Some(tree) = self.trees.remove(path) {
             for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
@@ -7319,9 +7592,6 @@ impl AppCore {
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
-        if self.moved_worktrees.remove(path) {
-            self.save_moved_worktrees(cx);
-        }
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);
@@ -7339,8 +7609,6 @@ impl AppCore {
                 });
             }
         });
-        // Views for this worktree have been dropped above, so identifier removal is safe.
-        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
         self.drop_closed_terminals(cx);
     }
 }
@@ -7866,7 +8134,10 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{Scratch, app_on_repo, app_on_repo_in_root, eventually, git};
+    use super::super::test_support::{
+        Scratch, add_second_worktree, app_on_repo, app_on_repo_in_root, eventually, git,
+        set_archive_script,
+    };
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -9291,6 +9562,217 @@ mod tests {
             assert!(notice.contains("shared"), "{notice}");
             assert!(!core.worktrees[&repo.id].iter().any(|ws| ws.name == "shared-a"));
         });
+    }
+
+    /// Open the archive dialog of the worktree at `path` and wait until it has
+    /// looked: whether it has found uncommitted changes.
+    fn ask_to_archive(
+        view: &Entity<AppView>,
+        path: &str,
+        cx: &mut VisualTestContext,
+    ) -> Option<bool> {
+        view.update_in(cx, |app, window, cx| {
+            let all = app.core.read(cx).worktrees.values().flatten();
+            let worktree = all.clone().find(|worktree| worktree.path == path).unwrap().clone();
+            app.open_archive_worktree(worktree, window, cx);
+        });
+        let mut found = None;
+        eventually(cx, "the dialog has looked", |cx| {
+            view.read_with(cx, |app, _| match &app.dialog.as_ref().unwrap().dialog {
+                Dialog::Archive { branch: ArchiveBranchState::Ready(_), uncommitted, .. } => {
+                    found = *uncommitted;
+                    true
+                }
+                _ => false,
+            })
+        });
+        found
+    }
+
+    /// Wait until the dialog says that changes turned up, and return how.
+    fn changes_turned_up(view: &Entity<AppView>, cx: &mut VisualTestContext) -> String {
+        let mut said = None;
+        eventually(cx, "the dialog asks again", |cx| {
+            said = view.read_with(cx, |app, _| match app.dialog.as_ref() {
+                Some(DialogState {
+                    busy: false,
+                    dialog: Dialog::Archive { dirty_warning, dirty_confirmed: false, .. },
+                    ..
+                }) => dirty_warning.clone(),
+                _ => None,
+            });
+            said.is_some()
+        });
+        said.unwrap()
+    }
+
+    fn confirm_discarding(view: &Entity<AppView>, cx: &mut VisualTestContext) {
+        view.update_in(cx, |app, window, cx| {
+            // Not without the box being ticked.
+            app.submit_dialog(window, cx);
+            let state = app.dialog.as_mut().unwrap();
+            assert!(!state.busy && state.error.as_deref().unwrap().contains("before archiving"));
+            let Dialog::Archive { dirty_confirmed, .. } = &mut state.dialog else {
+                panic!("the archive dialog is open");
+            };
+            *dirty_confirmed = true;
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+    }
+
+    #[gpui_kit::test]
+    fn changes_the_archive_script_makes_are_asked_about(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        let runs = scratch.config.join("script-runs");
+        let script = format!("echo hello > handoff.txt; echo ran >> '{}'", runs.display());
+        set_archive_script(&scratch, &script, &view, cx);
+        let runs = || std::fs::read_to_string(&runs).unwrap_or_default().lines().count();
+        view.update_in(cx, |app, window, cx| app.select_worktree(&path, window, cx));
+        cx.run_until_parked();
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let has_tabs = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| app.current_pane(cx).is_some_and(|it| !it.tabs.is_empty()))
+        };
+        assert!(has_tabs(cx));
+        // One of its tabs in a window of its own.
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::Shell, false, false, window, cx);
+            let pane = app.current_pane(cx).unwrap();
+            let (pane, tab) = (pane.id.clone(), pane.tabs[0].id.clone());
+            app.move_tab_to_new_window(&pane, &tab, None, cx);
+        });
+        let detached_tabs = |cx: &mut VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                let window = core.windows.iter().find(|window| window.detached)?;
+                let tree = window.detached_tree.as_ref()?;
+                Some(tree.all_panes().iter().map(|pane| pane.tabs.len()).sum::<usize>())
+            })
+        };
+        eventually(cx, "the tab has its own window", |cx| detached_tabs(cx) == Some(1));
+        core.update(cx, |core, _| {
+            core.moved_worktrees.set(tempest_core::move_to_host::MovedWorktreeRecord {
+                local_path: path.clone(),
+                machine: "box".to_owned(),
+                host_path: "/home/me/app".to_owned(),
+                branch: "done".to_owned(),
+                commit: "0".repeat(40),
+                remote: "origin".to_owned(),
+                moved_at: String::new(),
+                agent_carry: None,
+            });
+        });
+
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let said = changes_turned_up(&view, cx);
+        assert!(said.contains("archive script may have written them"), "{said}");
+        let handoff = Path::new(&path).join("handoff.txt");
+        assert!(handoff.exists());
+        // Its tabs were ended for the script, and wait for the answer. Were the
+        // app quit now, it would still be known where the worktree was moved to.
+        assert!(!has_tabs(cx) && detached_tabs(cx).is_none());
+        core.read_with(cx, |core, _| assert!(core.moved_worktrees.get(&path).is_some()));
+
+        // Kept: the windows get its tabs back, and it is what it was.
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        cx.run_until_parked();
+        assert!(has_tabs(cx) && handoff.exists());
+        assert_eq!(detached_tabs(cx), Some(1));
+        core.read_with(cx, |core, _| {
+            assert!(core.moved_worktrees.get(&path).is_some() && core.set_aside.is_empty());
+            assert!(core.logins_deleted.is_empty(), "its browser is still signed in");
+        });
+
+        // Archived after all, now that the file is known of. That is another
+        // archive, so the script runs again, but not once more to go on with it.
+        assert_eq!(runs(), 1);
+        std::fs::remove_file(&handoff).unwrap();
+        assert_eq!(ask_to_archive(&view, &path, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        changes_turned_up(&view, cx);
+        assert_eq!(runs(), 2);
+        confirm_discarding(&view, cx);
+        assert!(!Path::new(&path).exists() && runs() == 2);
+        core.read_with(cx, |core, _| {
+            assert!(core.moved_worktrees.get(&path).is_none() && core.set_aside.is_empty());
+            assert_eq!(core.logins_deleted, [path.as_str()]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_of_a_dialog_that_asks_keeps_the_worktree(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = add_second_worktree(&scratch, "done", &view, cx);
+        set_archive_script(&scratch, "echo hello > handoff.txt", &view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&path, window, cx);
+            app.open_tab_of_kind(PaneTabKind::Shell, false, false, window, cx);
+            let pane = app.current_pane(cx).unwrap();
+            let (pane, tab) = (pane.id.clone(), pane.tabs[0].id.clone());
+            app.move_tab_to_new_window(&pane, &tab, None, cx);
+        });
+        let other_has_tabs = |cx: &mut VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                core.windows.iter().any(|window| window.detached && window.detached_tree.is_some())
+            })
+        };
+        eventually(cx, "the tab has its own window", |cx| other_has_tabs(cx));
+
+        ask_to_archive(&view, &path, cx);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        changes_turned_up(&view, cx);
+        assert!(!other_has_tabs(cx));
+        view.update_in(cx, |app, window, cx| {
+            assert!(app.handle_window_should_close(window, cx));
+            window.remove_window();
+        });
+        eventually(cx, "the other window has its tab back", |cx| other_has_tabs(cx));
+        core.read_with(cx, |core, _| assert!(core.set_aside.is_empty()));
+        assert!(Path::new(&path).join("handoff.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    fn the_archive_dialog_says_what_is_lost_and_asks_about_what_came_later(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let known = add_second_worktree(&scratch, "known", &view, cx);
+        let later = add_second_worktree(&scratch, "later", &view, cx);
+        let ran = scratch.config.join("script-ran");
+        set_archive_script(&scratch, &format!("touch '{}'", ran.display()), &view, cx);
+
+        // Said when it opens: archiving from it is agreeing.
+        std::fs::write(Path::new(&known).join("notes.txt"), "changed\n").unwrap();
+        assert_eq!(ask_to_archive(&view, &known, cx), Some(true));
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds("archive-uncommitted").is_some());
+        }
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!Path::new(&known).exists());
+
+        // Made while it is open: nothing has been ended yet when it asks.
+        std::fs::remove_file(&ran).unwrap();
+        view.update_in(cx, |app, window, cx| app.select_worktree(&later, window, cx));
+        assert_eq!(ask_to_archive(&view, &later, cx), Some(false));
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds("archive-uncommitted").is_none());
+        }
+        std::fs::write(Path::new(&later).join("notes.txt"), "changed\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let said = changes_turned_up(&view, cx);
+        assert!(!said.contains("script"), "it has not run: {said}");
+        assert!(!ran.exists());
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).trees.contains_key(&later)));
+        confirm_discarding(&view, cx);
+        assert!(!Path::new(&later).exists() && ran.exists());
     }
 
     /// Right-click the worktree's row in the sidebar.

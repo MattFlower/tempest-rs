@@ -258,6 +258,21 @@ pub(super) fn add_second_worktree(
     wt_path
 }
 
+/// Give the scratch repository an archive script.
+pub(super) fn set_archive_script(
+    scratch: &Scratch,
+    script: &str,
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+) {
+    let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
+    let mut manager = manager.lock();
+    let repo = scratch.repo.to_string_lossy();
+    let mut settings = manager.repo_settings(&repo);
+    settings.archive_script = script.to_owned();
+    manager.save_repo_settings(&repo, &settings).unwrap();
+}
+
 /// A host that says it runs Linux, with a stand-in `claude` that writes
 /// down what it was started with, and the repository's remote.
 pub(super) fn linux_host(

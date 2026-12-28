@@ -206,6 +206,12 @@ pub trait VcsProvider: Send + Sync {
     /// Whether `worktree_path` currently has uncommitted working-tree changes.
     fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError>;
 
+    /// Whether `worktree_path` has changes that no commit holds, not even
+    /// the working-copy commit of Jujutsu.
+    fn has_changes_in_no_commit(&self, worktree_path: &Path) -> Result<bool, VcsError> {
+        self.has_uncommitted_changes(worktree_path)
+    }
+
     /// Create a worktree at `at_path` with a fresh branch named `name`,
     /// starting from `base_branch` (or the repository's current HEAD when `None`).
     fn create_worktree_from_base(

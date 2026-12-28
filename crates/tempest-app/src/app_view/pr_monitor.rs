@@ -11,6 +11,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui_kit::{Context, Task};
+pub(super) use tempest_core::pr::monitor::PausedMonitor;
 use tempest_core::pr::monitor::{
     DEFAULT_POLL_INTERVAL_SECS, DraftPostBody, PrMonitorConfig, PrMonitorStore,
     fetch_poll_snapshot, new_comment_event_json, post_reply_to_github,
@@ -169,6 +170,13 @@ impl AppCore {
             });
         })
         .detach();
+    }
+
+    /// Go on with a monitor that [`Self::stop_pr_monitor`] ended, with what it
+    /// had seen and its drafts.
+    pub(super) fn resume_pr_monitor(&mut self, paused: PausedMonitor, cx: &mut Context<Self>) {
+        self.start_pr_monitor(paused.config().clone(), cx);
+        self.pr_monitor.store.resume_monitor(paused);
     }
 
     /// Stop monitoring `worktree_path`, clear its drafts, and stop
@@ -712,6 +720,25 @@ esac
         core.update(cx, |c, cx| c.dismiss_pr_monitor_draft(d2_id.clone(), false, cx));
         cx.run_until_parked();
         assert_eq!(core.read_with(cx, |c, _| c.pr_monitor.store.get_drafts(&worktree).len()), 1);
+
+        // Archiving the worktree stops the monitor. If it is kept after all, the
+        // monitor goes on, and the draft that was not sent is still there.
+        core.update(cx, |c, cx| c.set_worktree_aside(&worktree, cx));
+        cx.run_until_parked();
+        core.read_with(cx, |c, _| {
+            assert!(c.pr_monitor.store.is_empty());
+            assert!(c.pr_monitor.store.get_drafts(&worktree).is_empty());
+        });
+        core.update(cx, |c, cx| c.put_worktree_back(&worktree, cx));
+        eventually(cx, "the monitor goes on", |cx| {
+            core.read_with(cx, |c, _| c.pr_monitor.socket.is_some() && c.pr_monitor.busy.is_empty())
+        });
+        core.read_with(cx, |c, _| {
+            assert!(c.pr_monitor.store.is_monitoring(&worktree));
+            assert!(c.pr_monitor.store.get_last_poll(&worktree).is_some());
+            let drafts = c.pr_monitor.store.get_drafts(&worktree);
+            assert_eq!(drafts.iter().map(|draft| &draft.id).collect::<Vec<_>>(), [&d1_id]);
+        });
 
         // Forgetting the worktree stops the monitor and closes the socket cleanly.
         core.update(cx, |c, cx| c.forget_worktree(&worktree, cx));

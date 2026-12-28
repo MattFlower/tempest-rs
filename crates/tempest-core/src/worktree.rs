@@ -26,7 +26,7 @@ use crate::config::{
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
 use crate::redact::{without_secrets_in_output, without_sign_ins};
-use crate::types::VcsType;
+use crate::types::{UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
     detect_vcs_type, path_created_ms,
@@ -497,6 +497,12 @@ impl SidebarTarget {
         })
     }
 
+    /// What would stop archiving the worktree with [`UnsavedWork::KeepIf`], as
+    /// it is now, without holding the manager's lock.
+    pub fn work_to_lose(&self, would_lose: &WouldLose) -> Result<Option<&'static str>, VcsError> {
+        work_to_lose(self.provider.as_ref(), Path::new(&self.worktree_path), would_lose)
+    }
+
     /// Diff stats against a specific base commit, without holding the manager's lock.
     pub fn diff_stats_from(&self, base_commit: &str) -> Result<DiffStats, VcsError> {
         self.provider.diff_stats_from(Path::new(&self.worktree_path), base_commit)
@@ -586,6 +592,77 @@ pub struct ArchivedWorktree {
     pub issue_link_error: Option<String>,
     /// The issue that was linked to this worktree before archiving, if any.
     pub removed_issue_link: Option<crate::issue::LinkedIssue>,
+}
+
+/// What archiving does about work in the worktree that would be lost.
+#[derive(Default)]
+pub enum UnsavedWork {
+    /// It was agreed to lose it.
+    Discard,
+    /// Nobody agreed to lose it: uncommitted changes stop the archive, also
+    /// ones that turn up while the archive script runs.
+    #[default]
+    Keep,
+    /// As `Keep`, but what would be lost is for this to say: in Jujutsu the
+    /// uncommitted changes can be the pull request that is done
+    /// ([`crate::pr::watch::archive_blocker`]).
+    KeepIf(WouldLose),
+}
+
+/// Why removing the worktree at a path would lose work, if it would.
+pub type WouldLose = Box<dyn Fn(&Path) -> Option<&'static str> + Send>;
+
+/// Whether archiving runs the repository's archive script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveScript {
+    #[default]
+    Run,
+    /// The archive was stopped after it and now goes on. Run again, it would
+    /// do its work twice, or write once more what stopped the archive.
+    Skip,
+}
+
+/// Why a worktree was not archived. It is still there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotArchived {
+    /// It has work that would be lost, and nobody agreed to lose it.
+    WouldLoseWork {
+        /// What is in the way, such as [`UNCOMMITTED_CHANGES`].
+        why: &'static str,
+        /// The archive script ran before this was found, and may be behind it.
+        script_ran: bool,
+    },
+    Failed(VcsError),
+}
+
+impl NotArchived {
+    pub fn new(error: VcsError, script_ran: bool) -> NotArchived {
+        if error.0 == crate::vcs::DIRTY_WORKTREE_ERROR {
+            NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran }
+        } else {
+            NotArchived::Failed(error)
+        }
+    }
+
+    /// That the archive script may be behind what keeps a worktree, to be said
+    /// after it: one that leaves files there on purpose does so every time.
+    pub fn script_hint(&self) -> &'static str {
+        match self {
+            NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true } => {
+                " Its archive script may have written them."
+            }
+            NotArchived::WouldLoseWork { script_ran: true, .. } => {
+                " Its archive script may be the reason."
+            }
+            _ => "",
+        }
+    }
+}
+
+impl From<VcsError> for NotArchived {
+    fn from(error: VcsError) -> NotArchived {
+        NotArchived::Failed(error)
+    }
 }
 
 enum ArchiveBranch {
@@ -687,6 +764,30 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
         },
         Err(error) => ScriptResult { exit_code: 1, output: error.to_string() },
     }
+}
+
+/// Why archiving a worktree would lose work, going by [`UnsavedWork::KeepIf`].
+fn work_to_lose(
+    provider: &dyn VcsProvider,
+    path: &Path,
+    would_lose: &WouldLose,
+) -> Result<Option<&'static str>, VcsError> {
+    if is_gone(path) {
+        return Ok(None);
+    }
+    // What Jujutsu calls changed can be the pull request itself, except for
+    // what it has not taken into any commit.
+    if provider.vcs_type() == VcsType::Jj && provider.has_changes_in_no_commit(path)? {
+        return Ok(Some(UNCOMMITTED_CHANGES));
+    }
+    // Last, as every look at a Jujutsu worktree takes the files as they are
+    // into its commit: this is the one that is checked.
+    Ok(would_lose(path))
+}
+
+/// Whether nothing is at `path` any more, as after a script that removed it.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
 }
 
 /// That a script failed and what it said, to be shown ([`without_secrets_in_output`]).
@@ -1618,17 +1719,60 @@ impl WorktreeManager {
     /// the worktree is still exclusively on that exact deletable branch or
     /// bookmark immediately before removal. If the worktree switched refs (or
     /// the ref became protected), both refs are kept and a notice is returned
-    /// on [`ArchivedWorktree::branch_delete_error`].
+    /// on [`ArchivedWorktree::branch_delete_error`]. `work` says whether the
+    /// worktree may be removed with uncommitted changes in it; that is looked
+    /// at after the archive script, right before the removal.
     pub fn archive_worktree_deleting_branch(
         &mut self,
         worktree_id: &str,
         expected_branch: Option<&str>,
-    ) -> Result<ArchivedWorktree, VcsError> {
+        work: &UnsavedWork,
+        script: ArchiveScript,
+    ) -> Result<ArchivedWorktree, NotArchived> {
         let policy = match expected_branch {
             Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
             None => ArchiveBranch::Keep,
         };
-        self.archive_worktree_with_policy(worktree_id, policy, true, None)
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        let worktree = &entry.worktrees[index];
+        let script_ran = self.run_archive_script(worktree, script)?;
+        let allow_dirty = match work {
+            UnsavedWork::Discard => true,
+            UnsavedWork::Keep => false,
+            UnsavedWork::KeepIf(would_lose) => {
+                let provider = entry.provider.as_ref();
+                let path = Path::new(&worktree.path);
+                if let Some(why) = work_to_lose(provider, path, would_lose)? {
+                    return Err(NotArchived::WouldLoseWork { why, script_ran });
+                }
+                provider.vcs_type() == VcsType::Jj
+            }
+        };
+        self.commit_archive_worktree_with_policy(worktree_id, policy, allow_dirty, None)
+            .map_err(|error| NotArchived::new(error, script_ran))
+    }
+
+    /// Run the repository's archive script in a worktree of it, if it has
+    /// one. Returns whether it has run, now or before.
+    fn run_archive_script(
+        &self,
+        worktree: &Worktree,
+        script: ArchiveScript,
+    ) -> Result<bool, VcsError> {
+        let command = self.repo_settings.get(&worktree.repo_path).archive_script;
+        if command.trim().is_empty() {
+            return Ok(false);
+        }
+        if script == ArchiveScript::Skip {
+            return Ok(true);
+        }
+        let result = run_script(&command, Path::new(&worktree.path));
+        if result.exit_code != 0 {
+            return Err(VcsError::new(script_failure("Archive", &result)));
+        }
+        Ok(true)
     }
 
     /// Return whether `worktree_id` currently has uncommitted changes according
@@ -1645,11 +1789,13 @@ impl WorktreeManager {
     /// repository's archive script (if configured), and re-verifies identity
     /// afterwards WITHOUT removing the worktree yet. This lets the caller
     /// re-establish agent/editor quiescence before Phase 2 commits removal.
+    /// Returns whether an archive script has run, now or before.
     pub fn prepare_archive_worktree_checked(
         &self,
         worktree_id: &str,
         expected_identity: &crate::fan_out::WorktreeIdentity,
-    ) -> Result<(), VcsError> {
+        script: ArchiveScript,
+    ) -> Result<bool, VcsError> {
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let worktree = &self.repos[repo_index].worktrees[index];
@@ -1660,20 +1806,14 @@ impl WorktreeManager {
                 worktree.name
             )));
         }
-        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
-        if !archive.trim().is_empty() {
-            let result = run_script(&archive, path);
-            if result.exit_code != 0 {
-                return Err(VcsError::new(script_failure("Archive", &result)));
-            }
-        }
+        let script_ran = self.run_archive_script(worktree, script)?;
         if !expected_identity.matches(path) {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
                 worktree.name
             )));
         }
-        Ok(())
+        Ok(script_ran)
     }
 
     /// Phase 2 of checked Keep deletion: re-verifies `expected_identity`, checks
@@ -1739,13 +1879,7 @@ impl WorktreeManager {
             )));
         }
 
-        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
-        if !archive.trim().is_empty() {
-            let result = run_script(&archive, path);
-            if result.exit_code != 0 {
-                return Err(VcsError::new(script_failure("Archive", &result)));
-            }
-        }
+        self.run_archive_script(&worktree, ArchiveScript::Run)?;
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
@@ -1779,6 +1913,9 @@ impl WorktreeManager {
                 worktree.name
             )));
         }
+        // Nothing is left to lose of a directory that is gone, and nothing
+        // can be asked about it.
+        let allow_dirty = allow_dirty || is_gone(path);
         if !allow_dirty && provider.has_uncommitted_changes(path)? {
             return Err(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR));
         }
@@ -1953,6 +2090,13 @@ impl WorktreeManager {
     pub fn branch_name(&self, worktree_path: &str) -> Option<String> {
         let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
         entry.provider.bookmark_name(Path::new(&worktree.path)).ok()?
+    }
+
+    /// One worktree, to ask its VCS about without the manager's lock.
+    pub fn sidebar_target(&self, worktree_path: &str) -> Option<SidebarTarget> {
+        let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
+        let provider = entry.provider.clone();
+        Some(SidebarTarget { worktree_path: worktree.path.clone(), provider })
     }
 
     /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
@@ -2275,6 +2419,199 @@ mod tests {
         assert_eq!(names(&manager.worktrees(&repo.id)), ["default"]);
     }
 
+    /// A manager on a new repository whose archive script is `script`, and a
+    /// worktree of it.
+    fn to_archive(
+        fixture: &Fixture,
+        repo_path: &Path,
+        script: &str,
+    ) -> (WorktreeManager, Worktree) {
+        let mut manager = fixture.manager();
+        let repo_path = repo_path.to_str().unwrap();
+        let repo = manager.add_repo(repo_path).unwrap();
+        let settings = RepoSettings { archive_script: script.into(), ..Default::default() };
+        manager.save_repo_settings(repo_path, &settings).unwrap();
+        let worktree = manager.create_worktree(&repo.id, "done", None, false).unwrap().worktree;
+        (manager, worktree)
+    }
+
+    #[test]
+    fn what_turns_up_while_the_archive_script_runs_is_not_deleted_unasked() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "echo hello > handoff.txt");
+        let handoff = Path::new(&worktree.path).join("handoff.txt");
+        let would_lose = |why, script_ran| Err(NotArchived::WouldLoseWork { why, script_ran });
+
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            Some("done"),
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert_eq!(kept, would_lose(UNCOMMITTED_CHANGES, true));
+        assert_eq!(std::fs::read_to_string(&handoff).unwrap(), "hello\n");
+        assert_eq!(names(&manager.worktrees(&stable_id(&worktree.repo_path))), ["default", "done"]);
+        assert_eq!(manager.deletable_branch(&worktree.path).as_deref(), Some("done"));
+
+        // What only the caller knows of stops it just as late.
+        let written = handoff.clone();
+        let ask = UnsavedWork::KeepIf(Box::new(move |_| written.exists().then_some("it is not")));
+        std::fs::remove_file(&handoff).unwrap();
+        let kept =
+            manager.archive_worktree_deleting_branch(&worktree.id, None, &ask, ArchiveScript::Run);
+        assert_eq!(kept, would_lose("it is not", true));
+        let content = UnsavedWork::KeepIf(Box::new(|_| None));
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &content,
+            ArchiveScript::Run,
+        );
+        assert_eq!(kept, would_lose(UNCOMMITTED_CHANGES, true), "git's changes always count");
+
+        // Going on after that, the script is not run again.
+        std::fs::write(&handoff, "looked at\n").unwrap();
+        let on = ArchiveScript::Skip;
+        let kept =
+            manager.archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, on);
+        assert_eq!(kept, would_lose(UNCOMMITTED_CHANGES, true));
+        assert_eq!(std::fs::read_to_string(&handoff).unwrap(), "looked at\n");
+        std::fs::remove_file(&handoff).unwrap();
+        manager
+            .archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, on)
+            .unwrap();
+        assert!(!Path::new(&worktree.path).exists());
+    }
+
+    #[test]
+    fn a_worktree_with_nothing_to_lose_is_archived_without_asking() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        // One that removes the directory itself leaves nothing to look at.
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "rm -rf \"$PWD\"");
+        manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert_eq!(names(&manager.worktrees(&stable_id(&worktree.repo_path))), ["default"]);
+
+        // Without a script, what is found was there before.
+        let settings = RepoSettings::default();
+        manager.save_repo_settings(&worktree.repo_path, &settings).unwrap();
+        let repo_id = stable_id(&worktree.repo_path);
+        let mut make = |name: &str| manager.create_worktree(&repo_id, name, None, false).unwrap();
+        let (clean, changed) = (make("clean").worktree, make("changed").worktree);
+        std::fs::write(Path::new(&changed.path).join("new.txt"), "new").unwrap();
+        let mut archive = |id: &str| {
+            manager.archive_worktree_deleting_branch(
+                id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+        };
+        archive(&clean.id).unwrap();
+        assert!(!Path::new(&clean.path).exists());
+        let kept = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        assert_eq!(archive(&changed.id), Err(kept));
+        assert!(Path::new(&changed.path).join("new.txt").exists());
+    }
+
+    #[test]
+    fn a_worktree_with_submodules_is_archived_unless_one_has_changes() {
+        let fixture = Fixture::new();
+        let library = git_repo(&fixture.root, "library");
+        let repo_path = git_repo(&fixture.root, "app");
+        let allow = "git -c protocol.file.allow=always submodule --quiet";
+        sh(
+            &repo_path,
+            &format!(
+                "{allow} add '{}' lib && git config -f .gitmodules submodule.lib.ignore all \
+                 && git add .gitmodules && git commit -q -m lib",
+                library.display()
+            ),
+        );
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
+        let path = Path::new(&worktree.path);
+        sh(path, &format!("{allow} update --init"));
+        let mut archive = || {
+            manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
+        };
+
+        // `git status` says nothing of it: the repository has it ignored.
+        std::fs::write(path.join("lib/new.txt"), "new").unwrap();
+        let kept = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        assert_eq!(archive(), Err(kept));
+        assert!(path.join("lib/new.txt").exists());
+
+        // Git removes no worktree with a submodule in it unless forced.
+        std::fs::remove_file(path.join("lib/new.txt")).unwrap();
+        archive().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_jj_worktree_that_is_the_pull_request_is_archived_unless_more_turns_up() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo one > file.txt && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        // Larger than Jujutsu takes in by itself, so no commit has it.
+        let script = "head -c 2000000 /dev/zero > large.bin";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, script);
+        let path = Path::new(&worktree.path);
+        std::fs::write(path.join("work.txt"), "in the pull request\n").unwrap();
+        assert!(manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let in_the_pull_request = UnsavedWork::KeepIf(Box::new(|_| None));
+
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &in_the_pull_request,
+            ArchiveScript::Run,
+        );
+        let late = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: true };
+        assert_eq!(kept, Err(late));
+        assert!(path.join("large.bin").exists());
+        // It is found before the next attempt as well.
+        let would_lose = |manager: &WorktreeManager| {
+            let target = manager.sidebar_target(&worktree.path).unwrap();
+            target.work_to_lose(&(Box::new(|_: &Path| None) as WouldLose)).unwrap()
+        };
+        assert_eq!(would_lose(&manager), Some(UNCOMMITTED_CHANGES));
+
+        manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
+        std::fs::remove_file(path.join("large.bin")).unwrap();
+        assert_eq!(would_lose(&manager), None);
+        manager
+            .archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &in_the_pull_request,
+                ArchiveScript::Run,
+            )
+            .unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn a_failing_prepare_script_still_leaves_the_worktree() {
         let fixture = Fixture::new();
@@ -2496,7 +2833,12 @@ mod tests {
             manager.create_worktree(&repo.id, "switch-ws", Some("branch-a"), false).unwrap();
         sh(Path::new(&ws_switched.worktree.path), "git checkout -q -b branch-b");
         let archived = manager
-            .archive_worktree_deleting_branch(&ws_switched.worktree.id, Some("branch-a"))
+            .archive_worktree_deleting_branch(
+                &ws_switched.worktree.id,
+                Some("branch-a"),
+                &UnsavedWork::Keep,
+                ArchiveScript::Run,
+            )
             .unwrap();
         assert!(!Path::new(&ws_switched.worktree.path).exists());
         assert!(git_branch_exists(&repo_path, "branch-a"), "confirmed branch was kept");

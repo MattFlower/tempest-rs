@@ -423,6 +423,17 @@ pub(super) enum NoticeActionKind {
     PrAutoFix { url: String, worktree_path: Option<String>, agent_id: Option<String> },
 }
 
+/// What a worktree gets back when it is kept although archiving it had begun.
+#[derive(Default)]
+pub(super) struct SetAside {
+    pub(super) pr_monitor: Option<super::pr_monitor::PausedMonitor>,
+    /// The tabs of its detached windows, by window. The others are in the
+    /// saved session.
+    pub(super) detached: Vec<(String, tempest_core::pane::PaneNodeState)>,
+    /// The window whose dialog asks whether to remove it after all.
+    pub(super) asked_in: Option<String>,
+}
+
 pub(crate) struct AppCore {
     pub(super) manager: Option<Arc<Mutex<WorktreeManager>>>,
     pub(super) session: Option<SessionStateStore>,
@@ -467,6 +478,11 @@ pub(crate) struct AppCore {
     /// What each of those terminals has been told is in the way of that, as of
     /// its last answer. If that was read, its next request can confirm this.
     pub(super) archives_told: HashMap<String, ArchiveReport>,
+    /// Worktrees being archived, and what each gets back if it is kept.
+    pub(super) set_aside: HashMap<String, SetAside>,
+    /// The worktrees whose agent browser has lost its sign-ins for good.
+    #[cfg(test)]
+    pub(super) logins_deleted: Vec<String>,
     /// Primary pane tree per worktree path.
     pub(super) trees: HashMap<String, PaneNode>,
     /// Terminals by `(worktree_path, terminal_id)`.
@@ -1094,6 +1110,9 @@ impl AppCore {
             titles_read: HashMap::new(),
             archives_asked: HashMap::new(),
             archives_told: HashMap::new(),
+            set_aside: HashMap::new(),
+            #[cfg(test)]
+            logins_deleted: Vec::new(),
             trees: HashMap::new(),
             terminals: HashMap::new(),
             save_scheduled: false,
@@ -1381,6 +1400,16 @@ impl AppCore {
         self.recompute_visibility(cx);
         if !self.quitting {
             self.sync_session_windows(cx);
+            // Its dialog went unanswered, so the worktree it asked about stays.
+            let unanswered: Vec<_> = self
+                .set_aside
+                .iter()
+                .filter(|(_, aside)| aside.asked_in.as_deref() == Some(window_id))
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in unanswered {
+                self.put_worktree_back(&path, cx);
+            }
         }
         cx.notify();
     }

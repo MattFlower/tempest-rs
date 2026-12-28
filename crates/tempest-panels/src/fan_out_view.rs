@@ -47,6 +47,12 @@ pub struct ContestantLive {
     pub checks_summary: Option<String>,
     /// True if the worktree is currently known to exist in Tempest.
     pub worktree_exists: bool,
+    /// Whether it is in the sidebar.
+    pub listed: bool,
+    /// The clone it is of there, for one on a host.
+    pub host_repo: Option<String>,
+    /// The branch it has there, as last listed.
+    pub host_branch: Option<String>,
 }
 
 /// Events emitted from [`FanOutView`] back to [`AppView`].
@@ -86,6 +92,9 @@ struct ContestantMetrics {
     /// False if the directory at `worktree_path` no longer matches the
     /// contestant's recorded filesystem identity (deleted or replaced).
     identity_matches: bool,
+    /// Its host could not tell whether it is the contestant's. Keep asks again, and
+    /// nothing else is to be done with it.
+    not_told: bool,
     error: Option<String>,
 }
 
@@ -96,6 +105,7 @@ impl Default for ContestantMetrics {
             changed_files: Vec::new(),
             has_uncommitted: None,
             identity_matches: true,
+            not_told: false,
             error: None,
         }
     }
@@ -139,6 +149,7 @@ impl FanOutView {
         selected_run_id: Option<String>,
         live: HashMap<String, ContestantLive>,
         manager: Arc<Mutex<WorktreeManager>>,
+        host_client: Option<tempest_hc::HcClient>,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_selected = selected_run_id
@@ -150,7 +161,7 @@ impl FanOutView {
             live,
             metrics: HashMap::new(),
             manager,
-            host_client: None,
+            host_client,
             generation: 0,
             shared_diff: None,
             diff_request: 0,
@@ -213,8 +224,26 @@ impl FanOutView {
     ) {
         let runs_changed = self.runs != runs;
         let live_changed = self.live != live;
+        let mut reload = false;
         if !runs_changed && !live_changed {
             return;
+        }
+        if live_changed {
+            // If a worktree was deleted or listed since last sync, drop stale metrics for it.
+            let was = std::mem::replace(&mut self.live, live);
+            let is_there = |live: &HashMap<String, ContestantLive>, path: &str| {
+                live.get(path).map(|state| {
+                    (
+                        state.worktree_exists,
+                        state.listed,
+                        state.host_repo.clone(),
+                        state.host_branch.clone(),
+                    )
+                })
+            };
+            let changed = |path: &str| is_there(&was, path) != is_there(&self.live, path);
+            reload = was.keys().chain(self.live.keys()).any(|path| changed(path));
+            self.metrics.retain(|(_, path), _| !changed(path));
         }
         if runs_changed {
             self.runs = runs.to_vec();
@@ -229,14 +258,12 @@ impl FanOutView {
             }
             let known_ids: HashSet<&str> = self.runs.iter().map(|r| r.id.as_str()).collect();
             self.metrics.retain(|(rid, _), _| known_ids.contains(rid.as_str()));
-            self.load_selected_run_metrics(cx);
+            reload = true;
         }
-        if live_changed {
-            // If a worktree was deleted since last sync, drop stale metrics for it.
-            self.metrics.retain(|(_, wt_path), _| {
-                live.get(wt_path).is_none_or(|state| state.worktree_exists)
-            });
-            self.live = live;
+        if reload {
+            // What is being loaded can be from before.
+            self.generation += 1;
+            self.load_selected_run_metrics(cx);
         }
         cx.notify();
     }
@@ -253,11 +280,6 @@ impl FanOutView {
         self.load_selected_run_metrics(cx);
         cx.emit(FanOutViewEvent::RefreshRuns);
         cx.notify();
-    }
-
-    /// Reach contestants on SSH hosts through herdr-core.
-    pub fn set_host_client(&mut self, client: Option<tempest_hc::HcClient>) {
-        self.host_client = client;
     }
 
     fn selected_run(&self) -> Option<&FanOutRun> {
@@ -283,6 +305,7 @@ impl FanOutView {
             })
             .cloned()
             .collect();
+        let live = self.live.clone();
         if contestants_to_load.is_empty() {
             return;
         }
@@ -299,16 +322,82 @@ impl FanOutView {
                         {
                             // Counted by the host's own git.
                             let counted = match &host_client {
-                                Some(client) => tempest_core::host_worktrees::changes_since(
-                                    &tempest_control::placement::HcRunner {
+                                Some(client) => {
+                                    let runner = tempest_control::placement::HcRunner {
                                         client: client.clone(),
                                         machine: machine.to_owned(),
-                                    },
-                                    there,
-                                    &base_commit,
-                                ),
+                                    };
+                                    let is_there =
+                                        tempest_core::host_worktrees::is_there(&runner, there);
+                                    if is_there == Ok(Some(false)) {
+                                        let gone = ContestantMetrics {
+                                            identity_matches: false,
+                                            ..Default::default()
+                                        };
+                                        out.push((wt_path, gone));
+                                        continue;
+                                    }
+                                    // Not what another clone has there by now.
+                                    // One from before runs said which clone is
+                                    // checked by the sidebar's, as Keep does.
+                                    let listed_for =
+                                        live.get(&wt_path).and_then(|l| l.host_repo.as_ref());
+                                    let repo = contestant.host_repo.as_ref().or(listed_for);
+                                    let found = match repo {
+                                        Some(repo) => {
+                                            tempest_core::host_worktrees::kept_contestant_at(
+                                                &runner,
+                                                repo,
+                                                &contestant.branch_name,
+                                                there,
+                                            )
+                                        }
+                                        None => Ok(None),
+                                    };
+                                    if found == Ok(None) {
+                                        let branch = &contestant.branch_name;
+                                        let error = match repo {
+                                            Some(_) => format!(
+                                                "What is there now is another worktree, or does \
+                                                 not have {branch} out."
+                                            ),
+                                            None => "It is not in the sidebar, and its run does \
+                                                     not say which repository it is of."
+                                                .to_owned(),
+                                        };
+                                        let other = ContestantMetrics {
+                                            identity_matches: false,
+                                            error: Some(error),
+                                            ..Default::default()
+                                        };
+                                        out.push((wt_path, other));
+                                        continue;
+                                    }
+                                    if let Err(error) = found {
+                                        let not_told = ContestantMetrics {
+                                            not_told: true,
+                                            error: Some(error),
+                                            ..Default::default()
+                                        };
+                                        out.push((wt_path, not_told));
+                                        continue;
+                                    }
+                                    tempest_core::host_worktrees::changes_since(
+                                        &runner,
+                                        there,
+                                        &base_commit,
+                                    )
+                                }
                                 None => {
-                                    Err(format!("{machine} cannot be reached without herdr-core"))
+                                    let error =
+                                        format!("{machine} cannot be reached without herdr-core");
+                                    let not_told = ContestantMetrics {
+                                        not_told: true,
+                                        error: Some(error),
+                                        ..Default::default()
+                                    };
+                                    out.push((wt_path, not_told));
+                                    continue;
                                 }
                             };
                             let metrics = match counted {
@@ -317,6 +406,7 @@ impl FanOutView {
                                     changed_files: changes.changed_files,
                                     has_uncommitted: Some(changes.uncommitted),
                                     identity_matches: true,
+                                    not_told: false,
                                     error: None,
                                 },
                                 Err(error) => ContestantMetrics {
@@ -348,6 +438,7 @@ impl FanOutView {
                                 changed_files,
                                 has_uncommitted: uncommitted,
                                 identity_matches: true,
+                                not_told: false,
                                 error: None,
                             },
                             (Err(err), _) | (_, Err(err)) => ContestantMetrics {
@@ -355,6 +446,7 @@ impl FanOutView {
                                 changed_files: Vec::new(),
                                 has_uncommitted: uncommitted,
                                 identity_matches: true,
+                                not_told: false,
                                 error: Some(err.0),
                             },
                         };
@@ -580,6 +672,10 @@ impl FanOutView {
         let verified_exists =
             live.is_none_or(|l| l.worktree_exists) && metrics.is_some_and(|m| m.identity_matches);
         let on_host = tempest_core::hosts::is_host_path(&contestant.worktree_path);
+        // One on a host is opened by its folder in the sidebar.
+        let can_open = verified_exists
+            && metrics.is_some_and(|m| !m.not_told)
+            && (!on_host || live.is_none_or(|l| l.listed));
         // One on a host is checked against its host's git when kept.
         let verified_for_keep =
             verified_exists && (contestant.worktree_identity.is_some() || on_host);
@@ -598,11 +694,14 @@ impl FanOutView {
         let wt_path_keep = contestant.worktree_path.clone();
         let run_id_keep = run.id.clone();
 
+        // Something is there, but it is not to be taken for the contestant's.
+        let not_it = metrics.filter(|m| !m.identity_matches).and_then(|m| m.error.clone());
+        let gone_label = if not_it.is_some() { "Not found" } else { "Deleted" };
         let stats_block = if !exists {
             div()
                 .text_size(px(12.))
                 .text_color(theme::overlay())
-                .child("Worktree was deleted.")
+                .child(not_it.unwrap_or_else(|| "Worktree was deleted.".to_owned()))
                 .into_any_element()
         } else if let Some(metrics) = metrics {
             if let Some(error) = &metrics.error {
@@ -841,7 +940,7 @@ impl FanOutView {
                             .gap_1()
                             .flex_none()
                             .when(kept, |row| row.child(pill("Kept", theme::green())))
-                            .when(!exists, |row| row.child(pill("Deleted", theme::overlay())))
+                            .when(!exists, |row| row.child(pill(gone_label, theme::overlay())))
                             .when(exists, |row| row.child(status_pill(status_label, status_color))),
                     ),
             )
@@ -908,7 +1007,7 @@ impl FanOutView {
                             .small()
                             .icon(IconName::Bot)
                             .label("Agent")
-                            .disabled(!verified_exists)
+                            .disabled(!can_open)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(FanOutViewEvent::GoToAgent {
                                     worktree_path: wt_path_agent.clone(),
@@ -924,7 +1023,7 @@ impl FanOutView {
                             .small()
                             .icon(IconName::FileDiff)
                             .label("Diff")
-                            .disabled(!verified_exists)
+                            .disabled(!can_open)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(FanOutViewEvent::OpenDiff {
                                     worktree_path: wt_path_diff.clone(),

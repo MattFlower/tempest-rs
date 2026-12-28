@@ -855,7 +855,7 @@ fn parse_worktree_list(text: &str, end: char) -> Vec<ListedHostWorktree> {
 const OF_OTHERS_SCRIPT: &str = "\
 nl='
 '
-ours=$(git rev-parse --path-format=absolute --git-common-dir && echo .) || exit 0
+ours=$(git rev-parse --path-format=absolute --git-common-dir && echo .) || exit 2
 ours=${ours%\"$nl.\"}
 [ -d \"$ours\" ] || exit 0
 is_others() {
@@ -901,7 +901,7 @@ fn others_among(
     let mut argv = vec!["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_"];
     argv.extend(paths);
     let out = ask(&argv)?;
-    // A git that is too old to be asked: the script ends without a word.
+    // A git that is too old to be asked names no folder, and does not fail.
     if out.succeeded() && out.stdout.is_empty() {
         return Ok((others, unsure));
     }
@@ -1142,6 +1142,62 @@ const IS_THERE_SCRIPT: &str = "\
 said=$(LC_ALL=C ls -d -- \"$1/.\" 2>&1) && exit 0
 case $said in *': No such file or directory' | *': Not a directory') exit 1 ;; esac
 exit 2";
+
+/// Whether the machine says that neither a worktree's folder nor its repository is
+/// there. Not the folder alone: it can be on a disk that is not connected, and git
+/// not have answered for another reason.
+pub fn is_gone_with_repo(runner: &dyn HostRunner, repo: &str, folder: &str) -> bool {
+    [folder, repo].iter().all(|path| is_there(runner, path) == Ok(Some(false)))
+}
+
+/// The path git has for a fan-out contestant's worktree at `folder`: the one that
+/// `repo`, which it was made from, has there on its `branch`. `Ok(None)` when it is
+/// gone or something else is there, `Err` when the machine could not tell.
+pub fn contestant_at(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+    folder: &str,
+) -> Result<Option<String>, String> {
+    match worktree_at(runner, repo, folder) {
+        Ok(FoundAt::Worktree(found)) => {
+            Ok((found.branch.as_deref() == Some(branch)).then_some(found.path))
+        }
+        Ok(FoundAt::Nothing) => Ok(None),
+        // One from before can have the clone's sign-in in its own path.
+        Ok(FoundAt::Unsure) => Err(without_sign_ins_of_path(repo, &not_told(folder))),
+        // Its repository can be gone too, and then lists nothing.
+        Err(_) if is_gone_with_repo(runner, repo, folder) => Ok(None),
+        Err(error) => Err(without_sign_ins_of_path(repo, &error)),
+    }
+}
+
+/// [`contestant_at`] for the one to keep, which has to be there: git goes on listing
+/// a locked worktree without its folder, or with another folder in its place.
+pub fn kept_contestant_at(
+    runner: &dyn HostRunner,
+    repo: &str,
+    branch: &str,
+    folder: &str,
+) -> Result<Option<String>, String> {
+    let Some(found) = contestant_at(runner, repo, branch, folder)? else {
+        return Ok(None);
+    };
+    if is_there(runner, &found)? == Some(false) {
+        return Ok(None);
+    }
+    let look = ["/bin/sh", "-c", "[ -d \"$1\" ] || exit 2; [ -e \"$1/.git\" ]", "_", &found];
+    match runner.run(&look, None, QUICK)?.code {
+        Some(0) => {}
+        Some(1) => return Ok(None),
+        _ => return Err(without_sign_ins_of_path(repo, &not_told(folder))),
+    }
+    // By git there, not by the record alone: a `.git` can be left that is no use.
+    let head = git_ok(runner, &found, &["symbolic-ref", "HEAD"], QUICK)
+        .map_err(|error| without_sign_ins_of_path(repo, &error))?;
+    // In full: the short name is another when a tag is called the same.
+    Ok((head.trim().strip_prefix("refs/heads/") == Some(branch)).then_some(found))
+}
 
 /// Whether a folder is there; none when the machine cannot tell. Ask before a
 /// program is run in one that may be gone: that it could not be started there
@@ -1535,7 +1591,7 @@ pub fn home_dir(runner: &dyn HostRunner) -> Result<String, String> {
 pub fn worktree_dest(home: &str, repo_path: &str, name: &str) -> String {
     // A repository at the top of a drive (`C:/app`) has the drive in its slug,
     // and no folder can be called that there.
-    let slug = repo_slug(repo_path);
+    let slug = repo_slug(&without_sign_in_parts(repo_path));
     let slug = if is_drive_path(repo_path) { slug.replace(':', "") } else { slug };
     join_remote_path(&join_remote_path(&join_remote_path(home, "tempest/worktrees"), &slug), name)
 }
@@ -1564,6 +1620,70 @@ pub fn clone_to_use<'a>(
         }
     }
     Ok(None)
+}
+
+/// The path of a clone without the sign-in in the name of a folder that is called as
+/// an address is: a worktree's path is shown in more places than its clone's. For
+/// new worktrees on machines only. Here, Jujutsu's are found by the name of the
+/// folder they are in ([`repo_slug`]), so that one has to stay the same.
+fn without_sign_in_parts(repo_path: &str) -> String {
+    let mut before = "";
+    let parts = repo_path.split('/').filter_map(|whole| {
+        // What is asked for first: it can have an `@` in it.
+        let part = &whole[..whole.len() - query_of_part(whole).map_or(0, str::len)];
+        let sign_in = sign_in_of_part(before, part);
+        before = if part.is_empty() { before } else { part };
+        (whole.is_empty() || !part.is_empty()).then(|| &part[sign_in.map_or(0, str::len)..])
+    });
+    parts.collect::<Vec<_>>().join("/")
+}
+
+/// Whether a folder is called as an address starts, unlike the drive in `C:/app@2`.
+fn is_scheme(part: &str) -> bool {
+    let scheme = part.strip_suffix(':').unwrap_or_default().to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https" | "ssh" | "git" | "git+ssh" | "ftp" | "ftps")
+}
+
+/// What an address asks for (`?access_token=…`), at the end of a folder's name.
+fn query_of_part(part: &str) -> Option<&str> {
+    let at = part.find('?').filter(|at| part[*at..].contains('='))?;
+    Some(&part[at..])
+}
+
+/// The sign-in at the start of a folder's name, with its `@`, where `before` is the
+/// name of the folder it is in. Right after an address's `https:`, or with a
+/// password, it is one whatever follows. Otherwise not the user everyone has
+/// (`git@`), nor a name with a version (`app@2.0`).
+fn sign_in_of_part<'a>(before: &str, part: &'a str) -> Option<&'a str> {
+    let (user, host) = part.rsplit_once('@')?;
+    // What is left has to be a name of a folder.
+    if user.is_empty() || host.chars().all(|c| c == '.') {
+        return None;
+    }
+    let is_after_scheme = is_scheme(before);
+    let numbers = host.strip_prefix('v').unwrap_or(host);
+    let is_version = numbers.starts_with(|c: char| c.is_ascii_digit())
+        && numbers.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && numbers.split('.').count() != 4;
+    let is_one = is_after_scheme || user.contains(':') || !(user == "git" || is_version);
+    is_one.then(|| &part[..=user.len()])
+}
+
+/// What was said of a clone on a machine, without the sign-ins in its path. Git can
+/// give that path with links resolved, so each is looked for alone.
+pub fn without_sign_ins_of_path(repo_path: &str, said: &str) -> String {
+    let mut before = "";
+    let mut sign_ins: Vec<&str> = Vec::new();
+    for part in repo_path.split('/').filter(|part| !part.is_empty()) {
+        let query = query_of_part(part);
+        sign_ins.extend(query);
+        let part = &part[..part.len() - query.map_or(0, str::len)];
+        sign_ins.extend(sign_in_of_part(before, part));
+        before = part;
+    }
+    // One can be the end of a longer one.
+    sign_ins.sort_by_key(|sign_in| std::cmp::Reverse(sign_in.len()));
+    sign_ins.iter().fold(said.to_owned(), |said, sign_in| said.replace(sign_in, ""))
 }
 
 /// Where Tempest clones a repository it was not shown a checkout of.
@@ -2428,6 +2548,20 @@ impl HostRemoval {
 /// `removal` does not allow for keeps it. A branch that could not be deleted is
 /// reported, the worktree being gone all the same.
 pub fn remove_worktree(
+    runner: &dyn HostRunner,
+    repo: &str,
+    worktree: &str,
+    removal: HostRemoval,
+    delete_branch: Option<&str>,
+) -> Result<Option<String>, String> {
+    // Git can name the clone in what it says, also of a branch.
+    let shown = |said: String| without_sign_ins_of_path(repo, &said);
+    remove_worktree_and_say(runner, repo, worktree, removal, delete_branch)
+        .map(|branch_error| branch_error.map(shown))
+        .map_err(shown)
+}
+
+fn remove_worktree_and_say(
     runner: &dyn HostRunner,
     repo: &str,
     worktree: &str,
@@ -3654,6 +3788,9 @@ mod tests {
             // Nor is one untold when the script ends early.
             let listed = list_worktrees(&Short(&runner), &b).unwrap();
             assert_eq!(listed.unsure.len(), 2, "{listed:?}");
+            let ask = ["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_", &side];
+            let no_git = runner.run(&ask, Some(&home), QUICK).unwrap();
+            assert_eq!((no_git.code, no_git.stdout.as_str()), (Some(2), ""), "git failed");
             // What is done with one of them asks about it alone.
             for (path, is_ours) in [(&kept, true), (&side, false)] {
                 let found = worktree_at(&Hangs(&runner, path), &b, path).unwrap();
@@ -3890,6 +4027,36 @@ mod tests {
         );
         // Elsewhere a colon is part of a name like any other.
         assert_eq!(worktree_dest("/h", "/srv/a:b", "fix"), "/h/tempest/worktrees/srv-a:b/fix");
+        // The sign-in of a clone that is called as its address is goes no further.
+        for (repo, slug) in [
+            ("/srv/https:/me:s3cret@git.example/app", "git.example-app"),
+            ("/srv/https://me:s3cret@git.example/app", "git.example-app"),
+            ("/srv/s3cret@localhost/app", "localhost-app"),
+            ("/srv/s3cret@git.example:8443/app", "git.example:8443-app"),
+            ("/srv/s3cret@10.0.0.5/app", "10.0.0.5-app"),
+            ("/srv/https:/s3cret@127.1/app", "127.1-app"),
+            ("/srv/https:/s3cret@v2/app", "v2-app"),
+            ("/srv/https:/git.example/app?access_token=s3cret", "git.example-app"),
+            ("/srv/https:/git.example/app?access_token=a@s3cret", "git.example-app"),
+            ("/srv/https:/git.example/app/?access_token=s3cret", "git.example-app"),
+            ("/srv/releases:/app@v2/web", "app@v2-web"),
+            ("/project@..", "project@.."),
+            ("/srv/me:s3@cret@git.example/app", "git.example-app"),
+            ("/srv/s3cret@git.example/app", "git.example-app"),
+            ("/srv/app@2/web", "app@2-web"),
+            ("/srv/app@2.0/web", "app@2.0-web"),
+            ("/srv/git@git.example/app", "git@git.example-app"),
+        ] {
+            let dest = format!("/h/tempest/worktrees/{slug}/fix");
+            assert_eq!(worktree_dest("/h", repo, "fix"), dest);
+        }
+        // Git names the clone by another path when that one goes through a link.
+        let said = "dubious ownership in '/srv/me:s3cret@git.example/app'";
+        let shown = without_sign_ins_of_path("/srv/me:s3cret@git.example/current", said);
+        assert_eq!(shown, "dubious ownership in '/srv/git.example/app'");
+        let nested = "/srv/x@mirror/me:s3cret@x@git.example/app";
+        assert_eq!(without_sign_ins_of_path(nested, nested), "/srv/mirror/git.example/app");
+        assert!(worktree_dest(home, "C:/app@2", "fix").ends_with("/C-app@2/fix"));
     }
 
     #[test]

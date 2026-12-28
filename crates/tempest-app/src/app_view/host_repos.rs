@@ -1911,7 +1911,7 @@ impl AppView {
                 (HcRunner { host, machine: machine.clone() }, repo.clone(), by_git.clone());
             let removal = HostRemoval::agreed(dirty.ok().map(|count| count > 0), submodules);
             let (gone, name) = (path.clone(), folder.name.clone());
-            let (removed, listed, (ticket_warning, done_ticket)) = cx
+            let (removed, listed, is_gone, (ticket_warning, done_ticket)) = cx
                 .background_executor()
                 .spawn(async move {
                     let removed = host_worktrees::remove_worktree(
@@ -1930,7 +1930,12 @@ impl AppView {
                     } else {
                         (None, None)
                     };
-                    (removed, host_worktrees::list_worktrees(&runner, &main), finished)
+                    let listed = host_worktrees::list_worktrees(&runner, &main);
+                    // Its repository can be gone too, and then lists nothing.
+                    let is_gone = removed.is_err()
+                        && listed.is_err()
+                        && host_worktrees::is_gone_with_repo(&runner, &main, &there);
+                    (removed, listed, is_gone, finished)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1959,8 +1964,9 @@ impl AppView {
                         ));
                         // The listing below may fail, or not tell about it. It
                         // finds out if the worktree is gone after all.
-                        this.core.update(cx, |core, _| {
-                            core.host_folders.put_back(folder.clone(), &by_git)
+                        this.core.update(cx, |core, cx| match is_gone {
+                            true => core.forget_host_issues(std::slice::from_ref(&path), cx),
+                            false => core.host_folders.put_back(folder.clone(), &by_git),
                         });
                     }
                 }
@@ -3919,7 +3925,7 @@ mod tests {
     fn worktrees_of_a_local_repository_are_made_listed_and_deleted_on_a_host(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use super::super::test_support::{app_on_repo, eventually, git};
+        use super::super::test_support::{add_second_worktree, app_on_repo, eventually, git};
         use crate::host_fs::test_support::ScratchHost;
         use tempest_term::hosted::SessionHost;
 
@@ -4111,6 +4117,146 @@ mod tests {
             .output()
             .unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+
+        //    One that is gone together with its repository leaves the sidebar,
+        //    one that is still there does not.
+        git(
+            std::path::Path::new(&clone),
+            &["worktree", "add", "-q", "-b", "lost", &format!("{far_home}/lost")],
+        );
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        let lost = format!("ssh://box{far_home}/lost");
+        let is_kept =
+            |app: &AppView, cx: &App| app.core.read(cx).host_folders.find(&lost).is_some();
+        eventually(cx, "the worktree is listed", |cx| view.read_with(cx, is_kept));
+        let away = format!("{clone}-away");
+        std::fs::rename(&clone, &away).unwrap();
+        let issue = serde_json::json!({ "source": "github", "number": 1, "title": "", "url": "" });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.issue_links.insert(lost.clone(), serde_json::from_value(issue).unwrap())
+            })
+        });
+        for is_there in [true, false] {
+            if !is_there {
+                std::fs::remove_dir_all(format!("{far_home}/lost")).unwrap();
+            }
+            view.update_in(cx, |app, window, cx| {
+                app.notice.set(String::new());
+                app.remove_host_folder(&lost, window, cx);
+            });
+            eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+            cx.simulate_prompt_answer("Delete Worktree");
+            eventually(cx, "it says that it was not deleted", |cx| {
+                view.read_with(cx, |app, _| {
+                    let said = app.notice.clone_text().unwrap_or_default();
+                    said.contains("could not be deleted")
+                })
+            });
+            assert_eq!(view.read_with(cx, is_kept), is_there);
+            // What is made at its path later is not for its issue.
+            let has_issue =
+                view.read_with(cx, |app, cx| app.core.read(cx).issue_links.contains_key(&lost));
+            assert_eq!(has_issue, is_there);
+        }
+        std::fs::rename(&away, &clone).unwrap();
+
+        //    Keep asks the clone that a run's worktrees were made from, also about
+        //    those that are not in the sidebar, and only keeps one that is there.
+        let add = |name: &str| {
+            let at = format!("{far_home}/{name}");
+            git(std::path::Path::new(&clone), &["worktree", "add", "-q", "-b", name, &at]);
+            at
+        };
+        add("run-a");
+        // A tag called as its branch is makes no difference.
+        git(std::path::Path::new(&clone), &["tag", "run-a"]);
+        let locked = add("run-b");
+        git(std::path::Path::new(&clone), &["worktree", "lock", &locked]);
+        std::fs::remove_dir_all(&locked).unwrap();
+        let here = add_second_worktree(&scratch, "run-c", &view, cx);
+        let contestant = |name: &str| {
+            let path = match name {
+                "run-c" => here.clone(),
+                _ => format!("ssh://box{far_home}/{name}"),
+            };
+            serde_json::json!({
+                "id": name, "agent": "claude", "worktreeId": path, "worktreeName": name,
+                "worktreePath": path, "branchName": name, "hostRepo": clone,
+            })
+        };
+        let run = serde_json::json!({
+            "id": "run", "name": "run", "repoId": "app", "repoPath": "/app", "repoName": "app",
+            "prompt": "", "baseLabel": "main", "baseCommit": "c0", "createdAtMs": 1,
+            "contestants": [contestant("run-a"), contestant("run-b"), contestant("run-c")],
+        });
+        view.update(cx, |app, cx| app.core.update(cx, |core, _| core.record_run(run)));
+        let kept = |app: &AppView, cx: &App| app.core.read(cx).kept_of_run("run");
+        let refused = [("run-b", false); 3];
+        for (name, is_kept) in refused.into_iter().chain([("run-a", true)]) {
+            let path = format!("ssh://box{far_home}/{name}");
+            view.update_in(cx, |app, window, cx| {
+                assert!(app.core.read(cx).host_folders.find(&path).is_none());
+                app.notice.set(String::new());
+                app.keep_contestant("run".into(), path.clone(), window, cx);
+            });
+            eventually(cx, "Keep has an answer", |cx| {
+                let said = view.read_with(cx, |app, _| app.notice.clone_text());
+                view.read_with(cx, kept).is_some()
+                    || said.is_some_and(|said| {
+                        said.contains("is missing") || said.contains("Cannot keep")
+                    })
+            });
+            assert_eq!(view.read_with(cx, kept), is_kept.then_some(path));
+            // Nor when only an empty folder is there, or one with a `.git` of no use.
+            match std::path::Path::new(&locked).exists() {
+                false => std::fs::create_dir_all(&locked).unwrap(),
+                true => std::fs::write(format!("{locked}/.git"), "").unwrap(),
+            }
+        }
+        let (run_a, away) = (format!("{far_home}/run-a"), format!("{far_home}/run-a-away"));
+        // Those on hosts are asked about first, then those on this Mac.
+        eventually(cx, "the locked one is asked about", |cx| cx.has_pending_prompt());
+        // None is deleted while the one that is kept is missing.
+        std::fs::rename(&run_a, &away).unwrap();
+        view.update(cx, |app, _| app.notice.set(String::new()));
+        cx.simulate_prompt_answer("Delete with Branches");
+        eventually(cx, "it is refused", |cx| {
+            let said = view.read_with(cx, |app, _| app.notice.clone_text());
+            said.is_some_and(|said| said.contains("run-a is missing"))
+        });
+        std::fs::rename(&away, &run_a).unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.keep_contestant("run".into(), format!("ssh://box{run_a}"), window, cx)
+        });
+        eventually(cx, "the locked one is asked about again", |cx| cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Keep Them");
+        eventually(cx, "the one on this Mac is asked about", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_some())
+        });
+        // Not while the one that is kept is missing on its host.
+        std::fs::rename(&run_a, &away).unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "it is refused", |cx| {
+            view.read_with(cx, |app, _| {
+                let error = app.dialog.as_ref().and_then(|state| state.error.as_ref());
+                error.is_some_and(|error| error.contains("run-a is missing"))
+            })
+        });
+        assert!(std::path::Path::new(&here).exists());
+        std::fs::rename(&away, &run_a).unwrap();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "it is deleted", |cx| {
+            let error = view
+                .read_with(cx, |app, _| app.dialog.as_ref().and_then(|state| state.error.clone()));
+            assert_eq!(error, None);
+            !std::path::Path::new(&here).exists()
+                && view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        std::fs::remove_dir_all(&locked).unwrap();
+        git(std::path::Path::new(&clone), &["worktree", "unlock", &locked]);
+        git(std::path::Path::new(&clone), &["worktree", "prune"]);
+        git(std::path::Path::new(&clone), &["worktree", "remove", "--force", &run_a]);
 
         // 6. The main checkout's button takes the repository out of the
         //    sidebar and leaves the host as it is.

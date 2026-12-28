@@ -23,7 +23,7 @@ use tempest_core::fan_out::{
     FanOutStore, MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, plan_keep_cleanup, plan_run,
     reserve_agent_slots,
 };
-use tempest_core::host_worktrees::{self, FoundAt, HostRemoval};
+use tempest_core::host_worktrees::{self, HostRemoval};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
@@ -71,21 +71,59 @@ pub(super) struct KeepContext {
     pub run_generation: u64,
 }
 
+impl KeepContext {
+    /// Whether the worktree that is kept is still among those here, which one on a
+    /// host is not.
+    pub fn winner_is_listed(&self, core: &AppCore) -> bool {
+        matches!(self.winner_identity, WinnerIdentity::Host { .. })
+            || core.worktrees.values().flatten().any(|wt| wt.path == self.winner_path)
+    }
+
+    /// Fails unless the worktree that is kept is still there, for before another one
+    /// is deleted. Asks its host, so not on the main thread.
+    pub fn check_winner(&self, client: Option<&tempest_hc::HcClient>) -> Result<(), String> {
+        let is_there = match &self.winner_identity {
+            WinnerIdentity::Local(identity) => Ok(identity.matches(Path::new(&self.winner_path))),
+            WinnerIdentity::Host { machine, repo, branch, there } => match client {
+                Some(client) => {
+                    let (client, machine) = (client.clone(), machine.clone());
+                    let runner = tempest_control::placement::HcRunner { client, machine };
+                    host_worktrees::kept_contestant_at(&runner, repo, branch, there)
+                        .map(|found| found.is_some())
+                }
+                None => Err("herdr-core is not running".to_owned()),
+            },
+        };
+        let name = &self.winner_name;
+        match is_there {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                Err(format!("Stopped cleanup: kept worktree {name} is missing or was replaced."))
+            }
+            Err(error) => {
+                Err(format!("Stopped cleanup: kept worktree {name} could not be checked: {error}"))
+            }
+        }
+    }
+}
+
 /// How the kept contestant is known to still be the one kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WinnerIdentity {
     /// A worktree here, by the identity recorded when it was made.
     Local(WorktreeIdentity),
     /// A worktree on a host: found there, at its path and on its branch,
-    /// when Keep began. Nothing here can replace it meanwhile.
-    Host,
+    /// when Keep began. Its host is asked again before another one is deleted
+    /// ([`KeepContext::check_winner`]).
+    Host { machine: String, repo: String, branch: String, there: String },
 }
 
 impl WinnerIdentity {
     pub(super) fn matches(&self, path: &Path) -> bool {
         match self {
             WinnerIdentity::Local(identity) => identity.matches(path),
-            WinnerIdentity::Host => true,
+            // Not known without its host.
+            WinnerIdentity::Host { .. } => true,
         }
     }
 }
@@ -317,15 +355,27 @@ impl AppCore {
                 if out.contains_key(&contestant.worktree_path) {
                     continue;
                 }
-                let exists =
-                    self.worktrees.values().flatten().any(|wt| wt.path == contestant.worktree_path)
-                        || self.host_folders.find(&contestant.worktree_path).is_some();
+                let path = &contestant.worktree_path;
+                let is_here = self.worktrees.values().flatten().any(|wt| wt.path == *path);
+                let folder = self.host_folders.find(path);
+                let listed = is_here || folder.is_some();
+                let host_branch = folder.and_then(|folder| folder.branch.clone());
+                let host_repo = self.host_folders.repo_of(path).map(|repo| repo.path.clone());
+                // One on a host may not be listed yet: the host is asked.
+                let exists = listed || tempest_core::hosts::is_host_path(&contestant.worktree_path);
                 let status = self
                     .contestant_status(&contestant.worktree_path, contestant.agent_id.as_deref());
                 let checks_summary = self.cheap_checks_summary(&contestant.worktree_path);
                 out.insert(
                     contestant.worktree_path.clone(),
-                    ContestantLive { status, checks_summary, worktree_exists: exists },
+                    ContestantLive {
+                        status,
+                        checks_summary,
+                        worktree_exists: exists,
+                        host_branch,
+                        listed,
+                        host_repo,
+                    },
                 );
             }
         }
@@ -1226,6 +1276,7 @@ impl AppView {
 
                         let is_initial = run.contestants.is_empty();
                         run.contestants.push(FanOutContestant {
+                            host_repo: created.host_repo,
                             id: uuid::Uuid::new_v4().to_string(),
                             agent: planned.spec.agent,
                             model: planned.spec.model,
@@ -1403,11 +1454,8 @@ impl AppView {
         }
 
         let host_client = self.core.read(cx).host.as_ref().map(|host| host.client().clone());
-        let view = cx.new(|cx| {
-            let mut view = FanOutView::new(runs, select_run_id.clone(), live, manager, cx);
-            view.set_host_client(host_client);
-            view
-        });
+        let view = cx
+            .new(|cx| FanOutView::new(runs, select_run_id.clone(), live, manager, host_client, cx));
         cx.subscribe_in(
             &view,
             window,
@@ -1799,11 +1847,11 @@ impl AppView {
                     let unsaved = core.has_unsaved_editors_in_worktree(&c.worktree_path, cx);
                     let on_host = tempest_core::hosts::parse_host_path(&c.worktree_path).map(
                         |(machine, _)| {
-                            let repo = core
-                                .host_folders
-                                .repo_of(&c.worktree_path)
-                                .map(|repo| repo.path.clone())
-                                .unwrap_or_default();
+                            // Not another one that has something at its path now.
+                            let repo = c.host_repo.clone().or_else(|| {
+                                Some(core.host_folders.repo_of(&c.worktree_path)?.path.clone())
+                            });
+                            let repo = repo.unwrap_or_default();
                             (machine.to_owned(), repo, c.branch_name.clone())
                         },
                     );
@@ -1842,28 +1890,23 @@ impl AppView {
                     // its host's git lists it at its path, on its branch.
                     // `Err` when the host could not tell.
                     let found_on_host = |snap: &SiblingSnapshot| -> Result<Option<String>, String> {
-                        let (Some((machine, repo, branch)), Some(client), Some((_, there))) = (
-                            &snap.on_host,
-                            &client,
-                            tempest_core::hosts::parse_host_path(&snap.path),
-                        ) else {
+                        let (Some((machine, repo, branch)), Some((_, there))) =
+                            (&snap.on_host, tempest_core::hosts::parse_host_path(&snap.path))
+                        else {
                             return Ok(None);
                         };
+                        let Some(client) = client.clone() else {
+                            return Err("herdr-core is not running".to_owned());
+                        };
+                        let machine = machine.clone();
+                        let runner = tempest_control::placement::HcRunner { client, machine };
                         if repo.is_empty() {
-                            return Ok(None);
+                            return Err("Tempest does not know its repository there".to_owned());
                         }
-                        let runner = tempest_control::placement::HcRunner {
-                            client: client.clone(),
-                            machine: machine.clone(),
-                        };
                         // By git's path, which is the one to delete.
-                        match host_worktrees::worktree_at(&runner, repo, there)? {
-                            FoundAt::Worktree(found) => {
-                                let is_it = found.branch.as_deref() == Some(branch.as_str());
-                                Ok(is_it.then_some(found.path))
-                            }
-                            FoundAt::Nothing => Ok(None),
-                            FoundAt::Unsure => Err(host_worktrees::not_told(there)),
+                        match snap.path == kept_path_bg {
+                            true => host_worktrees::kept_contestant_at(&runner, repo, branch, there),
+                            false => host_worktrees::contestant_at(&runner, repo, branch, there),
                         }
                     };
                     let mut untold = None;
@@ -1871,10 +1914,10 @@ impl AppView {
                         .iter()
                         .find(|s| s.path == kept_path_bg)
                         .and_then(|winner| {
-                            if winner.on_host.is_some() {
+                            if let Some((machine, repo, branch)) = winner.on_host.clone() {
                                 let found = found_on_host(winner);
                                 let found = found.map_err(|error| untold = Some(error)).ok()?;
-                                return found.map(|_| WinnerIdentity::Host);
+                                return found.map(|there| WinnerIdentity::Host { machine, repo, branch, there });
                             }
                             let path = Path::new(&winner.path);
                             if winner.worktree.is_none() || !path.exists() {
@@ -2188,6 +2231,19 @@ impl AppView {
                     return;
                 }
             };
+            // Not once the one that is kept is gone, which can be since they were asked.
+            let (checked, client) = (keep_ctx.clone(), host.client().clone());
+            let winner = cx
+                .background_executor()
+                .spawn(async move { checked.check_winner(Some(&client)) })
+                .await;
+            if let Err(error) = winner {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.notice.set(error);
+                    cx.notify();
+                });
+                return;
+            }
             // Their tabs first, which ends what runs in them.
             let mut folders = HashMap::new();
             let _ = this.update_in(cx, |this, window, cx| {
@@ -2197,7 +2253,7 @@ impl AppView {
                     this.forget_host_folder(&loser.path, window, cx);
                 }
             });
-            let removing = losers.clone();
+            let (removing, checked) = (losers.clone(), keep_ctx.clone());
             let results = cx
                 .background_executor()
                 .spawn(async move {
@@ -2208,23 +2264,38 @@ impl AppView {
                                 client: host.client().clone(),
                                 machine: loser.machine.clone(),
                             };
-                            let removed = tempest_core::host_worktrees::remove_worktree(
-                                &runner,
-                                &loser.repo,
-                                &loser.there,
-                                HostRemoval::agreed(loser.has_uncommitted, loser.submodules),
-                                with_branches.then_some(loser.branch.as_str()),
-                            );
+                            // Again for each: the ones before can take a while.
+                            let removed =
+                                checked.check_winner(Some(host.client())).and_then(|()| {
+                                    tempest_core::host_worktrees::remove_worktree(
+                                        &runner,
+                                        &loser.repo,
+                                        &loser.there,
+                                        HostRemoval::agreed(
+                                            loser.has_uncommitted,
+                                            loser.submodules,
+                                        ),
+                                        with_branches.then_some(loser.branch.as_str()),
+                                    )
+                                });
                             let listed =
                                 tempest_core::host_worktrees::list_worktrees(&runner, &loser.repo);
-                            (loser, removed, listed)
+                            // Its repository can be gone too, and then lists nothing.
+                            let is_gone = removed.is_err()
+                                && listed.is_err()
+                                && host_worktrees::is_gone_with_repo(
+                                    &runner,
+                                    &loser.repo,
+                                    &loser.there,
+                                );
+                            (loser, removed, listed, is_gone)
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut problems = Vec::new();
-                for (loser, removed, listed) in results {
+                for (loser, removed, listed, is_gone) in results {
                     let deleted = removed.is_ok().then(|| loser.path.clone());
                     match removed {
                         Ok(None) => {}
@@ -2238,11 +2309,14 @@ impl AppView {
                                 loser.name, loser.machine
                             ));
                             // By the path the run has it by, not git's.
-                            if let Some(folder) = folders.remove(&loser.path) {
-                                this.core.update(cx, |core, _| {
-                                    core.host_folders.put_back(folder, &loser.there)
-                                });
-                            }
+                            let folder = folders.remove(&loser.path);
+                            this.core.update(cx, |core, cx| match folder {
+                                _ if is_gone => {
+                                    core.forget_host_issues(std::slice::from_ref(&loser.path), cx)
+                                }
+                                Some(folder) => core.host_folders.put_back(folder, &loser.there),
+                                None => {}
+                            });
                         }
                     }
                     if let Ok(listed) = listed {
@@ -2329,20 +2403,20 @@ impl AppView {
 
             let next_path = next.worktree.path.clone();
             let expected_identity = next.expected_identity.clone();
-            let winner_path = keep_ctx.winner_path.clone();
-            let winner_identity = keep_ctx.winner_identity.clone();
+            let checked = keep_ctx.clone();
+            let client = self.core.read(cx).host.as_ref().map(|host| host.client().clone());
             cx.spawn_in(window, async move |this, cx| {
                 let (winner_ok, still_matches, has_uncommitted, submodules) = cx
                     .background_executor()
                     .spawn(async move {
-                        let winner_ok = winner_identity.matches(Path::new(&winner_path));
-                        if !winner_ok {
-                            return (false, false, Some(false), Some(false));
+                        let winner_ok = checked.check_winner(client.as_ref());
+                        if winner_ok.is_err() {
+                            return (winner_ok, false, Some(false), Some(false));
                         }
                         let path = Path::new(&next_path);
                         let matches = path.exists() && expected_identity.matches(path);
                         if !matches {
-                            return (true, false, Some(false), Some(false));
+                            return (Ok(()), false, Some(false), Some(false));
                         }
                         let targets = manager.lock().sidebar_targets();
                         let target = targets.iter().find(|t| t.worktree_path == next_path);
@@ -2351,7 +2425,7 @@ impl AppView {
                             Some(false) => Some(false),
                             _ => target.and_then(|t| t.has_commits_only_in_submodules().ok()),
                         };
-                        (true, true, dirty, submodules)
+                        (Ok(()), true, dirty, submodules)
                     })
                     .await;
 
@@ -2377,10 +2451,7 @@ impl AppView {
                     let (winner_present, present, busy, unsaved) = {
                         let core = this.core.read(cx);
                         (
-                            core.worktrees
-                                .values()
-                                .flatten()
-                                .any(|wt| wt.path == keep_ctx.winner_path),
+                            keep_ctx.winner_is_listed(core),
                             core.worktrees
                                 .values()
                                 .flatten()
@@ -2389,11 +2460,15 @@ impl AppView {
                             core.has_unsaved_editors_in_worktree(&next.worktree.path, cx),
                         )
                     };
-                    if !winner_ok || !winner_present {
-                        this.notice.set(format!(
+                    let winner_ok = winner_ok.and_then(|()| match winner_present {
+                        true => Ok(()),
+                        false => Err(format!(
                             "Stopped cleanup: kept worktree {} is missing or was replaced.",
                             keep_ctx.winner_name
-                        ));
+                        )),
+                    });
+                    if let Err(error) = winner_ok {
+                        this.notice.set(error);
                         cx.notify();
                         return;
                     }
@@ -2480,6 +2555,26 @@ impl AppView {
                 .child(div().truncate().child(label))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+impl AppCore {
+    /// Record a run, given as JSON, on disk and in the app.
+    pub(super) fn record_run(&mut self, run: serde_json::Value) {
+        let mut run: FanOutRun = serde_json::from_value(run).unwrap();
+        for contestant in &mut run.contestants {
+            // Of those on this Mac.
+            contestant.worktree_identity =
+                WorktreeIdentity::capture(Path::new(&contestant.worktree_path));
+        }
+        FanOutStore::append_run(&self.paths, run.clone()).unwrap();
+        self.fan_out_runs = vec![run];
+    }
+
+    /// The worktree that was kept of a run on disk.
+    pub(super) fn kept_of_run(&self, id: &str) -> Option<String> {
+        FanOutStore::load(&self.paths).find(id)?.kept_worktree_path.clone()
     }
 }
 
@@ -3176,7 +3271,20 @@ mod tests {
                 assert!(!core.is_worktree_agent_busy("/home/me/tempest/worktrees/app/a"));
             });
         });
-        assert!(super::WinnerIdentity::Host.matches(Path::new(there)));
+        let kept = super::KeepContext {
+            run_id: "r".into(),
+            winner_path: there.into(),
+            winner_name: "a".into(),
+            winner_identity: super::WinnerIdentity::Host {
+                machine: "box".into(),
+                repo: "/app".into(),
+                branch: "a".into(),
+                there: "/home/me/tempest/worktrees/app/a".into(),
+            },
+            generation: 0,
+            run_generation: 0,
+        };
+        assert!(kept.check_winner(None).unwrap_err().contains("could not be checked"));
     }
 
     #[gpui_kit::test]
@@ -4046,6 +4154,7 @@ mod tests {
             kept_worktree_path: None,
             contestants: vec![
                 FanOutContestant {
+                    host_repo: None,
                     id: "la".into(),
                     agent: AgentKind::Claude,
                     model: None,
@@ -4061,6 +4170,7 @@ mod tests {
                     worktree_include: None,
                 },
                 FanOutContestant {
+                    host_repo: None,
                     id: "lb".into(),
                     agent: AgentKind::Codex,
                     model: None,

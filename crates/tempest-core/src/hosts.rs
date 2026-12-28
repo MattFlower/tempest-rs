@@ -1163,6 +1163,12 @@ impl HostListing {
         }
     }
 
+    /// Whether git lists a worktree at `path`, also if the machine did not tell
+    /// whose it is by now.
+    fn has(&self, path: &str) -> bool {
+        self.worktrees.iter().chain(&self.unsure).any(|worktree| worktree.path == path)
+    }
+
     /// Take the worktree at `path` for this repository's, as Tempest just made it.
     pub fn is_known(&mut self, path: &str) {
         if let Some(at) = self.unsure.iter().position(|worktree| worktree.path == path) {
@@ -1215,7 +1221,7 @@ fn leads_to(
     match listing.linked.iter().find(|link| link.kept == path) {
         Some(link) => link.path.as_deref() == Some(listed),
         // It is a worktree of its own by now, not a link to that one.
-        None if listing.worktrees.iter().any(|worktree| worktree.path == path) => false,
+        None if listing.has(path) => false,
         None => {
             let there = host_path(machine, path).and_then(|path| known.get(&path));
             there.is_some() && there == host_path(machine, listed).as_ref()
@@ -2004,10 +2010,10 @@ impl HostFolders {
             // which leads to where it lists it as well.
             let is_old_record = listing.linked.iter().any(|link| {
                 link.kept == worktree.path
-                    && link.path.as_ref().is_some_and(|there| {
-                        *there != worktree.path
-                            && listing.worktrees.iter().any(|other| other.path == *there)
-                    })
+                    && link
+                        .path
+                        .as_ref()
+                        .is_some_and(|there| *there != worktree.path && listing.has(there))
             });
             if is_old_record {
                 continue;
@@ -4467,6 +4473,26 @@ mod tests {
             assert!(!kept.add_listed("box", "/r", &unsure(4..5)));
             assert_eq!(kept_as(&kept), before);
         }
+        // One that was a link to another before does not get that one's branch.
+        let main_only = listing(start, 0..1, &ours[..1]);
+        let mut kept = two_repos(&main_only, &listing(start, 0..1, &theirs[..1]));
+        let link = LinkedFolder { kept: "/task".into(), path: Some("/w/q".into()) };
+        let was_link = HostListing {
+            linked: vec![link],
+            ..listing(start, 1..2, &[("/r", None), ("/w/q", Some("q"))])
+        };
+        kept.add("box", "/task");
+        kept.sync_worktrees("box", "/r", &was_link, &[]);
+        let before = (Some("/r".to_owned()), Some("q".to_owned()));
+        assert_eq!(kept_as(&kept), Some(before.clone()));
+        let both = HostListing {
+            unsure: vec![task()],
+            ..listing(start, 3..4, &[("/r", None), ("/w/q", Some("q2"))])
+        };
+        kept.sync_worktrees("box", "/r", &both, &[]);
+        assert_eq!(kept_as(&kept), Some(before));
+        let q = kept.find("ssh://box/w/q").expect("it is another one by now");
+        assert_eq!(q.branch.as_deref(), Some("q2"));
         // Tempest knows of one it just made.
         let mut made = unsure(2..3);
         made.is_known("/task");

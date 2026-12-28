@@ -195,7 +195,10 @@ fn without_tokens_of(url: &str, said: &str) -> String {
     let mut ways = Vec::new();
     for token in token_parts(url) {
         let read = percent_decode(token);
-        let values = read.split('=').filter(|value| mixed_runs(value).next().is_some());
+        // A value can have a `=` of its own.
+        let to_the_end = read.match_indices('=').map(|(at, _)| &read[at + 1..]);
+        let values = read.split('=').chain(to_the_end);
+        let values = values.filter(|value| mixed_runs(value).next().is_some());
         ways.extend(values.chain(mixed_runs(&read)).chain([read.as_str()]).map(way));
         ways.push((read.len(), regex::escape(token)));
     }
@@ -649,7 +652,7 @@ pub fn clone_dest(home: &str, name: &str) -> String {
 pub fn clone_name(url: &str) -> Option<String> {
     let normalized = normalize_remote_url(url)?;
     let is_web = url.split_once("://").is_some_and(|(scheme, _)| !is_over_ssh(scheme));
-    if is_web && normalized.contains('?') {
+    if is_web && without_sign_in(url).contains('?') {
         return None;
     }
     let name = normalized.rsplit('/').next()?.to_owned();
@@ -1955,6 +1958,7 @@ mod tests {
         assert_eq!(clone_name(asks), None);
         for asks in ["token=s3cret/route", "token=s3cret&next=/app.git", "ref=refs/heads/main"] {
             assert_eq!(clone_name(&format!("https://forge.test/team/app.git?{asks}")), None);
+            assert_eq!(clone_name(&format!("https://forge.test:443?{asks}")), None);
         }
         assert_eq!(clone_name("https://me:p?w@forge.test/app.git").as_deref(), Some("app"));
         assert_eq!(clone_name("ssh://git@forge.test/what?/app.git").as_deref(), Some("app"));
@@ -1962,6 +1966,7 @@ mod tests {
         for (part, said, shown) in [
             ("token=a1b2c3d4e5f6a7b8", "bad token 'a1b2c3d4e5f6a7b8'", "bad token '…'"),
             ("token%3Dabcdefgh-a1b2c3d4", "no abcdefgh-a1b2c3d4", "no …"),
+            ("token=a1b2c3d4=private", "no a1b2c3d4=private", "no …"),
             ("glpat-a1b2c3d4e5f6a7b8", "no a1b2c3d4%65%35f6a7b8", "no …"),
             ("token=a1b2c3d4e5f6a7b8", "no /token=a1b2c3d4e5f6a7b8/app", "no /…/app"),
         ] {

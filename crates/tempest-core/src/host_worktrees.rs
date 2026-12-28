@@ -1235,22 +1235,25 @@ pub fn create_worktree(
     Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
 }
 
-/// What to start a new branch from for one that starts from `branch`: the
-/// remote's, as it is now, or else the clone's own.
+/// What to start a new branch from for one that starts from the remote's
+/// `branch`. A branch only the clone has is another worktree's, whatever its
+/// name. `create_worktree` has fetched `origin`; a remote by another name is
+/// fetched here.
 fn base_named(runner: &dyn HostRunner, repo: &str, branch: &str) -> Result<String, String> {
     if !is_branch_name(branch) {
         return Err("That is not a branch's name".to_owned());
     }
-    for (full, short) in [
-        (format!("refs/remotes/origin/{branch}"), format!("origin/{branch}")),
-        (format!("refs/heads/{branch}"), branch.to_owned()),
-    ] {
-        if git(runner, repo, &["show-ref", "--verify", "--quiet", &full], QUICK)?.succeeded() {
-            return Ok(short);
+    if let Some(remote) = tracked_remote(runner, repo)? {
+        if remote != "origin" {
+            // One that fails leaves the answer at what is there already.
+            let _ = git(runner, repo, &["fetch", "--quiet", "--end-of-options", &remote], NETWORK)?;
+        }
+        if ref_exists(runner, repo, &format!("refs/remotes/{remote}/{branch}"))? {
+            return Ok(format!("{remote}/{branch}"));
         }
     }
     Err(format!(
-        "There is no {branch} there to start from. Push it first, or make the worktree on this Mac."
+        "The remote has no {branch} to start from. Push it first, or make the worktree on this Mac."
     ))
 }
 
@@ -3118,11 +3121,15 @@ mod tests {
         assert_eq!(at("one"), at("origin/topic"));
         // One the clone itself has out can be started from too.
         assert_eq!(make("two", "main").unwrap().base.as_deref(), Some("origin/main"));
-        // One only the clone has.
+        // One only the clone has is not what was asked for.
         sh(&runner, &repo, "git branch kept origin/topic");
-        assert_eq!(make("three", "kept").unwrap().base.as_deref(), Some("kept"));
-        assert!(make("four", "unpushed").unwrap_err().contains("Push it first"));
+        for name in ["kept", "unpushed"] {
+            assert!(make("four", name).unwrap_err().contains("Push it first"), "{name}");
+        }
         assert!(make("five", "--all").is_err());
+        // A clone made by hand can call the remote something else.
+        sh(&runner, &repo, "git remote rename origin upstream");
+        assert_eq!(make("six", "topic").unwrap().base.as_deref(), Some("upstream/topic"));
         let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
         assert_eq!(listed.len(), 4, "{listed:?}");
     }

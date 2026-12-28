@@ -287,6 +287,8 @@ fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
         return;
     }
     let Some(scratch) = Scratch::start_on(|repo| {
+        git(repo, &["fetch", "-q", "origin"]);
+        git(repo, &["branch", "mine", "main"]);
         jj(repo, &["--quiet", "git", "init", "--colocate", "."]);
     }) else {
         eprintln!("skipped: hc is not installed");
@@ -298,7 +300,19 @@ fn a_colocated_jujutsu_repository_goes_to_a_host_as_a_git_one() {
     assert_eq!(here.machine, None);
     assert!(Path::new(&here.worktree.path).join(".jj").exists());
 
-    // 2. It has none left. The bookmark given is where it starts, though the
+    // 2. It has none left, but no host has a bookmark that was not pushed.
+    let unpushed = |name: &str, place: Option<&str>| CreateWorktreeParams {
+        branch: Some("mine".into()),
+        use_existing_branch: true,
+        place: place.map(str::to_owned),
+        ..worktree(name)
+    };
+    let mine = scratch.control().create_worktree(unpushed("mine", None)).unwrap();
+    assert_eq!(mine.machine, None);
+    let refused = scratch.control().create_worktree(unpushed("far", Some("box"))).unwrap_err();
+    assert!(refused.message.contains("Push it first"), "{}", refused.message);
+
+    // The bookmark given is where it starts, though the
     //    clone there has that branch out.
     let there = scratch
         .control()

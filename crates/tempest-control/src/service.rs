@@ -33,7 +33,7 @@ use tempest_core::hosts;
 use tempest_core::placement::{Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::VcsType;
-use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
+use tempest_core::worktree::{SourceRepo, StartOnHost, Worktree, WorktreeManager};
 use tempest_core::worktree_titles::{TitleOutcome, TitleSource};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
 
@@ -1623,7 +1623,25 @@ impl Control {
                 "Only a plain new worktree of a Git repository can be made on {machine}: not one from a pull request or an issue."
             )));
         }
-        let want = if can_go_to_host { want } else { Want::Here };
+        let mut want = if can_go_to_host { want } else { Want::Here };
+        // An existing bookmark is where a jj workspace starts, not what it has
+        // out, and so it is on a host.
+        let bookmark = params.branch.as_deref().map(str::trim).filter(|branch| {
+            params.use_existing_branch && repo.vcs_type == VcsType::Jj && !branch.is_empty()
+        });
+        let mut start_from = None;
+        if let Some(bookmark) = bookmark.filter(|_| want != Want::Here) {
+            let git = {
+                let manager = self.manager();
+                tempest_core::pr::Tools::new(manager.config(), manager.resolver()).git
+            };
+            let start = StartOnHost::of_bookmark(&git, &repo.path, bookmark);
+            // No host could start from one that was not pushed.
+            if want == Want::Auto && !start.is_pushed {
+                want = Want::Here;
+            }
+            start_from = Some(start.branch);
+        }
         let (placed, host_repo) = self.place_worktree(&repo, &want)?;
         let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
         if let Placement::Host { machine, because } = placed.placement {
@@ -1640,6 +1658,7 @@ impl Control {
                 &host_repo,
                 because,
                 &name,
+                start_from,
                 params,
                 reservation,
             );
@@ -1903,6 +1922,7 @@ impl Control {
         host_repo: &hosts::HostRepo,
         because: Option<String>,
         name: &str,
+        start_from: Option<String>,
         params: CreateWorktreeParams,
         reservation: crate::placement::ReservationGuard,
     ) -> Result<CreateWorktreeResult, ControlError> {
@@ -1911,8 +1931,6 @@ impl Control {
         }
         let prepare = self.manager().repo_settings(&repo.path).prepare_script;
         let branch = params.branch.clone().filter(|branch| !branch.trim().is_empty());
-        // An existing bookmark is where a jj workspace starts, not what it has
-        // out, and so it is there.
         let is_jj = repo.vcs_type == VcsType::Jj;
         let runner =
             crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
@@ -1922,9 +1940,9 @@ impl Control {
                 repo: Some(host_repo.path.clone()),
                 origin: None,
                 name: name.to_owned(),
-                branch: branch.clone().filter(|_| !(params.use_existing_branch && is_jj)),
-                use_existing_branch: params.use_existing_branch && !is_jj,
-                start_from: branch.filter(|_| params.use_existing_branch && is_jj),
+                branch: branch.filter(|_| start_from.is_none()),
+                use_existing_branch: params.use_existing_branch && start_from.is_none(),
+                start_from,
                 prepare_script: Some(prepare),
             },
         )

@@ -291,8 +291,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   - A worktree starts from the remote's default branch, a `jj` one here from
     local commits. The dialog says so once a host is chosen (`place_hint`).
   - An existing bookmark given for it is where it starts, as here, and not the
-    branch it has out: `start_from`, taken from the remote. One that was not
-    pushed is refused.
+    branch it has out: `start_from`, taken from the remote (`StartOnHost`
+    turns `jj`'s `name@origin` into the branch). Automatic placement stays here
+    for one that was not pushed; a host asked for by name refuses it, also when
+    its clone has a branch of that name, which is another worktree's.
   - `jj` commands in the prepare script fail there, and are reported as any
     failure of it is. An agent Tempest starts there with a prompt is told to use git
     (`prompt_on_host`), as instructions can name `jj`; a prompt that is a slash

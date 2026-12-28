@@ -202,6 +202,62 @@ impl PrCheckoutStore {
     }
 }
 
+/// The remote a repository here is known by: `origin`, or the only one it has.
+fn origin_name(git: &Tool, repo_path: &str) -> Result<Option<String>, String> {
+    let names = git.output(&["remote"], Path::new(repo_path)).map_err(|error| error.to_string())?;
+    if names.code != 0 {
+        return Err(format!("git remote failed: {}", without_sign_ins(names.stderr.trim())));
+    }
+    let names: Vec<&str> =
+        names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
+    Ok(match names[..] {
+        _ if names.contains(&"origin") => Some("origin".to_owned()),
+        [only] => Some(only.to_owned()),
+        _ => None,
+    })
+}
+
+/// [`WorktreeManager::read_origin_url`] without the manager, whose lock is
+/// held for as long as a worktree is being made.
+pub fn read_origin_url(git: &Tool, repo_path: &str) -> Result<Option<String>, String> {
+    let Some(remote) = origin_name(git, repo_path)? else {
+        return Ok(None);
+    };
+    // As configured, not as `insteadOf` rewrites it.
+    let key = format!("remote.{remote}.url");
+    let url = git
+        .output(&["config", "--null", "--get-all", &key], Path::new(repo_path))
+        .map_err(|error| error.to_string())?;
+    // 1 is for one that is not set.
+    if !matches!(url.code, 0 | 1) {
+        return Err(format!("git config failed: {}", without_sign_ins(url.stderr.trim())));
+    }
+    let url = printed_remote_url(&url.stdout).map(|url| url.trim().to_owned());
+    Ok(url.filter(|url| !url.is_empty()))
+}
+
+/// Where a worktree on a host starts for one that starts from a bookmark here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartOnHost {
+    /// The branch of the remote's that it is. `jj` calls one that is only
+    /// there `name@remote`.
+    pub branch: String,
+    /// Whether the remote is known here to have it.
+    pub is_pushed: bool,
+}
+
+impl StartOnHost {
+    pub fn of_bookmark(git: &Tool, repo_path: &str, bookmark: &str) -> Self {
+        let Ok(Some(remote)) = origin_name(git, repo_path) else {
+            return Self { branch: bookmark.to_owned(), is_pushed: false };
+        };
+        let branch = bookmark.strip_suffix(&format!("@{remote}")).unwrap_or(bookmark);
+        let full = format!("refs/remotes/{remote}/{branch}");
+        let shown = git.output(&["show-ref", "--verify", "--quiet", &full], Path::new(repo_path));
+        Self { branch: branch.to_owned(), is_pushed: shown.is_ok_and(|shown| shown.code == 0) }
+    }
+}
+
 /// A repository in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1839,44 +1895,7 @@ impl WorktreeManager {
     /// [`Self::origin_url`], or why git could not tell.
     pub fn read_origin_url(&self, repo_path: &str) -> Result<Option<String>, String> {
         let git = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
-        let ask = |args: &[&str]| {
-            git.output(args, Path::new(repo_path)).map_err(|error| error.to_string())
-        };
-        let failed = |args: &str, said: &str| {
-            Err(format!("git {args} failed: {}", without_sign_ins(said.trim())))
-        };
-        let names = ask(&["remote"])?;
-        if names.code != 0 {
-            return failed("remote", &names.stderr);
-        }
-        let names: Vec<&str> =
-            names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
-        let remote = if names.contains(&"origin") {
-            "origin"
-        } else if names.len() == 1 {
-            names[0]
-        } else {
-            return Ok(None);
-        };
-        // As configured, not as `insteadOf` rewrites it.
-        let key = format!("remote.{remote}.url");
-        let url = ask(&["config", "--null", "--get-all", &key])?;
-        // 1 is for one that is not set.
-        if !matches!(url.code, 0 | 1) {
-            return failed("config", &url.stderr);
-        }
-        let url = printed_remote_url(&url.stdout).map(|url| url.trim().to_owned());
-        Ok(url.filter(|url| !url.is_empty()))
-    }
-
-    /// [`Self::origin_url`] for every repository that can have worktrees on
-    /// hosts, by its path.
-    pub fn origin_urls(&self) -> Vec<(String, String)> {
-        self.repos
-            .iter()
-            .filter(|entry| entry.repo.can_have_host_worktrees())
-            .filter_map(|entry| Some((entry.repo.path.clone(), self.origin_url(&entry.repo.path)?)))
-            .collect()
+        read_origin_url(&git, repo_path)
     }
 
     fn provider_for_worktree(&self, worktree_path: &str) -> Option<(&Worktree, &RepoEntry)> {
@@ -3356,6 +3375,29 @@ mod tests {
     }
 
     #[test]
+    fn a_bookmark_is_looked_for_on_the_remote_a_host_would_clone() {
+        let fixture = Fixture::new();
+        let repo = git_repo(&fixture.root, "app");
+        let git = Tool::new("git", None, resolver());
+        let start = |bookmark: &str| {
+            let start = StartOnHost::of_bookmark(&git, repo.to_str().unwrap(), bookmark);
+            (start.branch, start.is_pushed)
+        };
+        let of = |branch: &str, is_pushed: bool| (branch.to_owned(), is_pushed);
+        assert_eq!(start("topic"), of("topic", false), "no remote");
+        // The only remote, whatever it is called.
+        sh(&repo, "git remote add upstream git@a.test:team/app.git");
+        sh(&repo, "git update-ref refs/remotes/upstream/topic HEAD");
+        assert_eq!(start("topic"), of("topic", true));
+        assert_eq!(start("topic@upstream"), of("topic", true));
+        assert_eq!(start("mine"), of("mine", false));
+        // One of a remote that hosts do not clone.
+        sh(&repo, "git remote add origin git@a.test:me/app.git");
+        assert_eq!(start("topic@upstream"), of("topic@upstream", false));
+        assert_eq!(start("topic"), of("topic", false));
+    }
+
+    #[test]
     fn add_repo_on_jj_repo_includes_default_worktree() {
         if !has("jj") {
             eprintln!("skipped: jj is not installed");
@@ -3379,8 +3421,7 @@ mod tests {
             let colocated = dir_name == "jj-colocated";
             assert_eq!(repo.can_have_host_worktrees(), colocated, "{dir_name}");
             sh(&repo_dir, "jj --quiet git remote add origin git@a.test:team/app.git");
-            let origins = manager.origin_urls();
-            assert_eq!(origins.iter().any(|(path, _)| path == repo_path), colocated, "{dir_name}");
+            assert_eq!(manager.origin_url(repo_path).is_some(), colocated, "{dir_name}");
 
             let initial = manager.worktrees(&repo.id);
             let initial_summary: Vec<(&str, &str)> =

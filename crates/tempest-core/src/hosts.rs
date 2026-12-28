@@ -1556,6 +1556,16 @@ impl HostFolders {
         self.repos.get(at)
     }
 
+    /// Link a repository kept on a machine, that is linked to none, to the one
+    /// at `local_repo` here. Returns whether it was.
+    pub fn link_repo(&mut self, machine: &str, path: &str, local_repo: &str) -> bool {
+        let unlinked = self
+            .repos
+            .iter_mut()
+            .find(|kept| kept.machine == machine && kept.path == path && kept.local_repo.is_none());
+        unlinked.map(|kept| kept.local_repo = Some(local_repo.to_owned())).is_some()
+    }
+
     /// Take note of the remote a clone was found to have, none if it has none
     /// it can be known by. When that is not the one on record, the clone is not
     /// the one Tempest made any more: the user has put another project at its

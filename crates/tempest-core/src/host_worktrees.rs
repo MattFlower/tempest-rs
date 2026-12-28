@@ -913,9 +913,10 @@ enum NowThere {
 
 /// Run in a worktree: whether it is the one that git keeps for its `.git` file,
 /// which names a folder of the repository that in turn names the worktree. 1 for
-/// a copy of its folder, whose file is the same. A main checkout, whose `.git`
-/// is the repository's own, has no such record. As git does, this leaves out
-/// spaces and line ends after the path. The `.` keeps the line breaks that a
+/// a copy of its folder, whose file is the same, and 2 when that cannot be told,
+/// as when the folder it names may not be looked into. A main checkout, whose
+/// `.git` is the repository's own, has no such record. As git does, this leaves
+/// out spaces and line ends after the path. The `.` keeps the line breaks that a
 /// folder's name ends in.
 const IS_OWN_SCRIPT: &str = "\
 here=$(pwd -P && echo .) && kept=$(git rev-parse --path-format=absolute --git-dir) || exit 2
@@ -923,7 +924,15 @@ common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 2
 [ \"$kept\" != \"$common\" ] && [ -e \"$kept/gitdir\" ] || exit 0
 own=$(cat -- \"$kept/gitdir\") && cd -- \"$kept\" || exit 2
 own=${own%\"${own##*[![:space:]]}\"}
-cd -P -- \"${own%/.git}\" 2>/dev/null && [ \"$(pwd -P && echo .)\" = \"$here\" ] || exit 1";
+own=${own%/.git}
+cd -P -- \"$own\" 2>/dev/null || {
+  case $(LC_ALL=C ls -d -- \"$own/.\" 2>&1) in
+    *': No such file or directory' | *': Not a directory') exit 1 ;;
+  esac
+  exit 2
+}
+own=$(pwd -P && echo .) || exit 2
+[ \"$own\" = \"$here\" ] || exit 1";
 
 /// Ask git once more for the worktrees of `repo`, some of which, at `paths`,
 /// were not in a listing. Another can have been made at such a path from
@@ -2488,6 +2497,15 @@ mod tests {
         std::fs::write(&record, recorded.replace('\n', "\r\n")).unwrap();
         assert!(lists(&list_worktrees(&runner, &b).unwrap(), &task));
         assert_eq!(others(&again(&[&a])), [b.as_str()], "a record that ends in \\r\\n");
+        // One that names it by a way that may not be looked into tells nothing,
+        // and one that names a folder which is gone is not its record.
+        sh(&runner, &home, "mkdir shut && ln -s ../w shut/w && chmod 000 shut");
+        std::fs::write(&record, format!("{home}/shut/w/task/.git\n")).unwrap();
+        let shut = again(&[&a]);
+        sh(&runner, &home, "chmod 755 shut");
+        assert_eq!((shut.unsure.as_slice(), shut.others.len()), (&[task.clone()][..], 0));
+        std::fs::write(&record, format!("{home}/w/gone/.git\n")).unwrap();
+        assert!(is_nowhere(&again(&[&a])));
         std::fs::write(&record, recorded).unwrap();
         // It has both that are missing: it is one repository.
         let side = format!("{home}/w/side");

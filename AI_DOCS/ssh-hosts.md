@@ -157,12 +157,12 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   what is left; a script that can `cd` leaves the option out (`GIT_DIR_SCRIPT`).
   Either way, look whether it printed back what it was asked for as well: one
   before 2.5 does with `--git-common-dir`. `git diff` refuses what it lacks, such
-  as `--no-relative` (2.28). Tests have such a
-  git in `OldGit`. To try a real one, build it and put it first on `PATH` for the
-  `host_worktrees` and `move_to_host` tests. What fails then is what needs a newer
-  one: `git init -b` and `GIT_CONFIG_COUNT` in the tests themselves, names with a
-  line break in a list, relative links between worktrees, and
-  `check-attr --source`, without which a deleted generated file is counted.
+  as `--no-relative` (2.28). Tests have such a git in `OldGit`. To try a real one,
+  build it and put it first on `PATH` for the `host_worktrees` and `move_to_host`
+  tests. What fails then is what needs a newer one: `git init -b` and
+  `GIT_CONFIG_COUNT` in the tests themselves, names with a line break in a list,
+  relative links between worktrees, and `check-attr --source`, without which a
+  deleted generated file is counted.
   A path kept in `hosts.json` can come to go through a link later (the clone
   was moved, and a link left in its place), so do not compare it with git's
   as text: `probe_main_checkout` and `leads_to` resolve it first. Such a

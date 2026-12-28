@@ -2149,7 +2149,12 @@ exec git "$@"
         std::fs::write(&git, GIT).unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("PATH={bin}:{}", std::env::var("PATH").unwrap());
-        OldGit { runner, path, cdpath: format!("CDPATH={bin}"), unknown: "UNKNOWN=" }
+        OldGit {
+            runner,
+            path,
+            cdpath: format!("CDPATH={bin}"),
+            unknown: "UNKNOWN=--path-format=absolute",
+        }
     }
 
     /// One before 2.5.

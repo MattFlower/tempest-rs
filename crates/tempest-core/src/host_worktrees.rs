@@ -911,8 +911,8 @@ pub fn head_commit(runner: &dyn HostRunner, dir: &str) -> Result<String, String>
     is_full.then(|| head.to_owned()).ok_or_else(|| "git rev-parse gave no commit".to_owned())
 }
 
-/// Whether the repository at `repo` has `commit`, asking no remote for it.
-/// `Err` when git could not tell.
+/// Whether the repository at `repo` has `commit`, given by its full name, asking
+/// no remote for it. `Err` when git could not tell.
 pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
     if !crate::vcs::is_commit_id(commit) {
         return Ok(false);
@@ -921,7 +921,11 @@ pub fn has_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<b
     let ask = ["rev-parse", "--quiet", "--verify", "--end-of-options", &object];
     let out = git(runner, repo, &ask, QUICK)?;
     match out.code {
-        Some(0) => Ok(true),
+        // Less than a full name can be a branch's, of any commit.
+        Some(0) => {
+            out.require_complete_utf8("git rev-parse")?;
+            Ok(out.stdout.trim().eq_ignore_ascii_case(commit))
+        }
         Some(1) => Ok(false),
         Some(_) => Err(out.reason()),
         None => Err("git rev-parse took too long".to_owned()),
@@ -2106,6 +2110,9 @@ mod tests {
         std::fs::write(format!("{another}/.git/config"), "[remote").unwrap();
         assert!(has_commit(&runner, &another, &commit).unwrap_err().contains("bad config"));
         assert_eq!(has_commit(&runner, &repo, "--all"), Ok(false));
+        // A branch can be called what a commit's name could start with.
+        sh(&runner, &repo, "git branch deadbee");
+        assert_eq!(has_commit(&runner, &repo, "deadbee"), Ok(false));
 
         /// A git that says more than the commit it is asked for.
         struct Prints(String);

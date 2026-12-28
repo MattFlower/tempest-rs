@@ -66,11 +66,20 @@ impl RunOutput {
     /// ([`without_secrets`]). Nothing is repeated of what was cut off, as half an address
     /// does not show where its sign-in is.
     pub fn reason(&self) -> String {
+        self.reason_without(str::to_owned)
+    }
+
+    /// [`RunOutput::reason`], with more left out of it by `hide`. That is given
+    /// the text with the spaces around it: they can be a part of a secret.
+    fn reason_without(&self, hide: impl FnOnce(&str) -> String) -> String {
         if self.truncated {
             return "what it said was cut off".to_owned();
         }
         let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
-        without_secrets(said.trim())
+        if said.trim().is_empty() {
+            return String::new();
+        }
+        hide(&without_secrets(said.trim_matches(['\n', '\r']))).trim().to_owned()
     }
 }
 
@@ -310,8 +319,8 @@ fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<S
 }
 
 /// What git said when talking to `source` failed, to be shown: without what
-/// may be secret in the address it went to, however git or the server wrote it.
-/// [`RunOutput::reason`] hides that only where it finds an address. When the
+/// may be secret in the address it went to, and in one that is given, however
+/// git or the server wrote it. [`RunOutput::reason`] hides that only where it finds an address. When the
 /// address cannot be had, without every word that looks like a token.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
@@ -319,16 +328,18 @@ pub(crate) fn failed_with(
     source: Source,
     out: &RunOutput,
 ) -> String {
-    let reason = out.reason();
-    if reason.is_empty() {
-        return reason;
-    }
-    // One that was stopped is not asked about: the machine may be gone.
-    match out.code.and_then(|_| address_there(runner, cwd, source)) {
-        // Its last part too: the repository's name is not told from a token.
-        Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), &reason),
-        None => without_token_like_words(&reason),
-    }
+    out.reason_without(|said| {
+        // One that was stopped is not asked about: the machine may be gone.
+        let said = match out.code.and_then(|_| address_there(runner, cwd, source)) {
+            // Its last part too: the repository's name is not told from a token.
+            Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), said),
+            None => without_token_like_words(said),
+        };
+        match source {
+            Source::Remote(_) => said,
+            Source::Address(url) => without_tokens_of(url, &said),
+        }
+    })
 }
 
 /// `said` with `…` for each word that looks like a token. A commit's name and
@@ -350,8 +361,7 @@ fn without_token_like_words(said: &str) -> String {
 /// What may be secret in an address besides its path: the password, the user
 /// name if it is not a plain word (a token can stand in its place), and what is
 /// given in the query and the fragment. That also with a space for each `+`,
-/// which is how a server reads one there, without those it starts or ends in:
-/// [`RunOutput::reason`] trims what was said.
+/// which is how a server reads one there.
 fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return Vec::new();
@@ -378,7 +388,7 @@ fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
         for given in given {
             let value = given.split_once('=').map_or(given, |(_, value)| value);
             values.push(Cow::Borrowed(value));
-            let read = value.replace('+', " ").trim().to_owned();
+            let read = value.replace('+', " ");
             // Nothing but spaces would be found in any message.
             if read != value && !percent_decode(&read).trim().is_empty() {
                 values.push(Cow::Owned(read));
@@ -1038,10 +1048,7 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
                 Ok(Cloned::New)
             } else {
                 // The machine's own settings can have sent git elsewhere.
-                let reason = without_tokens_of(
-                    url,
-                    &failed_with(runner, parent, Source::Address(url), &out),
-                );
+                let reason = failed_with(runner, parent, Source::Address(url), &out);
                 let own_access = if url == given {
                     ""
                 } else {
@@ -2346,8 +2353,8 @@ mod tests {
             ("token=%2Bs3+cret=", "no x+s3+cret=y", "…"),
             ("token=its-s3cret", "no xits-s3cretx", "…"),
             ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
-            ("token=private+", "fatal: 403\nremote: no private", "fatal: 403\n…"),
-            ("token=++private", "private expired\nfatal: 403", "…\nfatal: 403"),
+            ("token=+abcdefg", "no  abcdefgXYZ", "…"),
+            ("token=+1+", "helper returned exit(1)", "helper returned exit(1)"),
             ("token=+", "no token here", "no token here"),
             ("token=%20+", "no-token", "no-token"),
             ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
@@ -2607,6 +2614,11 @@ mod tests {
             ("https://s3cret:x@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("https://s3cret@forge.test/app.git", "remote: no s3cret\n403", "…\n403"),
             ("ssh://git:pw@forge.test/app.git", "git: pw is wrong", "…"),
+            // One with a space at its end, where the message has its own.
+            ("https://a.test/x?t=private+", "fatal: 403\nno private \n", "fatal: 403\n…"),
+            ("https://a.test/x?t=+private", "\n private expired\n403\n", "…\n403"),
+            ("https://a.test/x?t=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
             // A `+` is one in a password.
             ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),
             ("https://me:not+found@forge.test/app", "remote: no not+found", "…"),
@@ -2649,6 +2661,11 @@ mod tests {
             let went = address_there(&runner, &seed, Source::Address(address));
             assert_eq!(went.as_deref(), Some(address));
         }
+        // An address that was given is known, if not where that led.
+        let given = Source::Address("https://forge.test/app.git?t=private+");
+        let out = RunOutput { code: Some(1), stderr: "no private \n".into(), ..Default::default() };
+        assert_eq!(failed_with(&Went(None), "/r", given, &out), "…");
+        assert_eq!(failed_with(&Went(None), "/r", origin, &out), "no private");
         let said = "fatal: token=glpat-a1b2c3d4e5f6/x, (a1b2c3d4e5f6a7b8c9d0)";
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";

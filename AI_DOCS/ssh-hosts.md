@@ -218,7 +218,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     as well, and those with its password, a value from its query, or its user
     name unless that is a plain word such as `git` (`secret_values`, which
     looks for the sign-in before the path and before each `?` and `#` there,
-    as a password can have one and a query an `@`). A `+` in the query counts as a space too. One of
+    as a password can have one and a query an `@`). A `+` in the query counts as a space too, so look for them before the text is
+    trimmed (`failed_with` does). One of
     under 8 characters counts only where it stands alone. After a failed fetch
     or clone, `failed_with` asks the host's Git
     for the address it went to (`git remote get-url` for a remote's name,

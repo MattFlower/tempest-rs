@@ -166,22 +166,14 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
     }
 }
 
-/// The first address in `word`, from after its `://`, that is more than a path.
-/// In JSON each has quotes of its own. If `word` ends in the sign-in of one, only
-/// that counts: what another asks says nothing of where this one leads.
+/// The first address in `word`, from after its `://`. If that is only a path, the
+/// last one, which `word` ends in; none if that is only a path as well.
 fn address_that_may_ask(word: &str) -> Option<&str> {
-    // What follows the first `://`, if a quote is before its scheme.
-    fn quoted(text: &str) -> Option<&str> {
-        let (before, address) = text.split_once("://")?;
-        before.strip_suffix(scheme_at_end(before))?.ends_with('"').then_some(address)
-    }
-    let last = word.rfind("\":\"").max(word.rfind("\",\"")).map(|at| &word[at + 2..]);
-    let is_sign_in =
-        |last: &&str| quoted(last).is_some_and(|address| !address.contains(['/', '?', '#']));
-    let word = last.filter(is_sign_in).filter(|_| quoted(word).is_some()).unwrap_or(word);
-    word.match_indices("://")
-        .find(|(at, _)| !has_only_a_path(scheme_at_end(&word[..*at])))
-        .map(|(at, found)| &word[at + found.len()..])
+    let more_than_a_path = |at: usize| {
+        let scheme = scheme_at_end(&word[..at]);
+        (!has_only_a_path(scheme)).then(|| &word[at + "://".len()..])
+    };
+    more_than_a_path(word.find("://")?).or_else(|| more_than_a_path(word.rfind("://")?))
 }
 
 /// An address, from after its `://` or its sign-in, without its query and
@@ -2994,8 +2986,8 @@ mod tests {
              {\"url\":\"https://…@forge.test/app.git\"}"
         );
 
-        // An address over ssh before it does not keep a query from being hidden,
-        // nor does another's query hide where one over ssh leads.
+        // An address over ssh before it does not keep a query from being hidden.
+        // After one, another's query does not hide where the last leads.
         for (said, shown) in [
             (
                 r#"{"a":"ssh:\/\/a.test","b":"https://b.test/?key=a@s3cret"}"#,
@@ -3014,12 +3006,15 @@ mod tests {
                 r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"ssh://git@c.test/app"}"#,
                 r#"{"a":"ssh://…@c.test/app"}"#,
             ),
-            (r#"["https://b.test/?v=1","ssh://git@c.test/app"]"#, r#"["https://…@c.test/app"]"#),
+            ("ssh://a.test,https://b.test,ssh://deploy1234@c.test/app", "ssh://…@c.test/app"),
+            // One in the query of another is a part of that.
+            (r#""https://a.test/?args=["b","ssh://git@s3cret"]""#, r#""https://…@…"]""#),
             ("ssh://a.test,https://b.test/abc12345678901234@s3cret/t", "ssh://…@…/t"),
             // However short it is.
             (r"ssh://a.test https:\/\/b.test/abc12345678901234@s3/t", "ssh://…@…/t"),
             (r"https://a.test https:\/\/b.test/?pin=@123", "https://…@…"),
             (r"https://a.test https:\/\/b.test/?pin=@1", "https://…@…"),
+            (r"https://a.test https:\/\/b.test/?pin=@……", "https://…@…"),
             ("https://a.test/?b=\"x://c@s3cret", "https://…@…"),
             ("https://a.test/?b=<ssh://c@s3cret", "https://…@…"),
         ] {

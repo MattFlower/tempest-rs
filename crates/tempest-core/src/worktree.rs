@@ -598,7 +598,7 @@ pub(crate) fn hiding_in_escaped_too(said: &str, hide: impl Fn(&str) -> String) -
         let written = hide(line);
         let plain = read(&written);
         let (hidden, read_first) = (hide(&plain), hide(&read(line)));
-        let left = |text: &str| text.chars().filter(|c| *c != '…').count();
+        let left = |text: &str| (text.chars().filter(|c| *c != '…').count(), text.chars().count());
         let hidden = if left(&read_first) < left(&hidden) { read_first } else { hidden };
         if hidden == plain { written } else { hidden }
     };

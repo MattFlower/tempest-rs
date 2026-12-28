@@ -198,6 +198,7 @@ fn kept_notice(worktree: &Worktree, reason: &NotArchived) -> String {
             worktree.label(),
             reason.script_hint(),
         ),
+        NotArchived::HoldsOthers(why) => why.clone(),
         NotArchived::Failed(error) => error.0.clone(),
     }
 }
@@ -6676,10 +6677,18 @@ impl AppCore {
                     }
                 };
 
-                let (hc_busy, script_ran) = match phase1 {
+                let (hc_busy, script_ran) = match phase1.map_err(|e| NotArchived::new(e, true)) {
                     Ok(looked) => looked,
-                    Err(error) => {
-                        fail_gate(error.0, cx);
+                    Err(kept @ NotArchived::HoldsOthers(_)) => {
+                        let epochs = std::collections::HashMap::new();
+                        let kept = Err(kept);
+                        Self::finish_archive_worktree(
+                            this, worktree, kept, dialog, true, epochs, cx,
+                        );
+                        return;
+                    }
+                    Err(kept) => {
+                        fail_gate(kept_notice(&worktree, &kept), cx);
                         return;
                     }
                 };
@@ -7345,6 +7354,12 @@ impl AppCore {
                         ));
                         cx.notify();
                         return Some(app.window_id.clone());
+                    }
+                    if let NotArchived::HoldsOthers(_) = &reason
+                        && let Dialog::Archive { script, .. } = &mut state.dialog
+                    {
+                        // Run again, it could make them again.
+                        *script = ArchiveScript::Skip;
                     }
                     app.fail_dialog(kept_notice(&worktree, &reason), cx);
                     Some(app.window_id.clone())
@@ -9702,6 +9717,77 @@ mod tests {
             assert!(core.moved_worktrees.get(&path).is_none() && core.set_aside.is_empty());
             assert_eq!(core.logins_deleted, [path.as_str()]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_the_archive_script_makes_inside_keeps_the_outer_one(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let asked = add_second_worktree(&scratch, "asked", &view, cx);
+        let unasked = add_second_worktree(&scratch, "unasked", &view, cx);
+        std::fs::write(scratch.repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+        let runs = scratch.config.join("script-runs");
+        let script = format!(
+            "echo ran >> '{}'; git worktree add -q --detach .claude/worktrees/child \
+             && echo work > .claude/worktrees/child/work.txt",
+            runs.display()
+        );
+        set_archive_script(&scratch, &script, &view, cx);
+        let runs = || std::fs::read_to_string(&runs).unwrap().lines().count();
+        let work = |path: &str| Path::new(path).join(".claude/worktrees/child/work.txt");
+        let has_tabs = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| app.current_pane(cx).is_some_and(|it| !it.tabs.is_empty()))
+        };
+
+        // From the dialog, which says why, and has nothing to be confirmed.
+        assert_eq!(ask_to_archive(&view, &asked, cx), Some(false));
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        let mut said = None;
+        eventually(cx, "the dialog says why it is kept", |cx| {
+            said = view.read_with(cx, |app, _| {
+                let state = app.dialog.as_ref().unwrap();
+                let Dialog::Archive { dirty_warning: None, .. } = &state.dialog else {
+                    panic!("it is not taken for uncommitted changes");
+                };
+                state.error.clone()
+            });
+            said.is_some()
+        });
+        assert_eq!(
+            said.unwrap(),
+            "Kept wt-asked: it holds other worktrees (.claude/worktrees/child)."
+        );
+        assert!(work(&asked).exists());
+        // Once that is dealt with, trying again goes on from there. Run again,
+        // the script would make another.
+        let child = Path::new(&asked).join(".claude/worktrees/child");
+        git(&scratch.repo, &["worktree", "remove", "--force", &child.to_string_lossy()]);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!Path::new(&asked).exists() && runs() == 1);
+
+        // Without one, as when an agent asked or a pull request is done. That it
+        // was agreed to lose changes does not go for a worktree.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        view.update_in(cx, |app, window, cx| app.select_worktree(&unasked, window, cx));
+        cx.run_until_parked();
+        assert!(has_tabs(cx));
+        core.update(cx, |core, cx| {
+            let worktree = core.worktrees.values().flatten().find(|it| it.path == unasked);
+            let worktree = worktree.unwrap().clone();
+            core.archive_worktree_now(worktree, None, UnsavedWork::Discard, cx);
+        });
+        eventually(cx, "the user is told", |cx| {
+            core.read_with(cx, |core, _| {
+                core.notice.clone_text().is_some_and(|notice| {
+                    notice.contains("Kept wt-unasked: it holds other worktrees")
+                })
+            })
+        });
+        assert!(work(&unasked).exists());
+        assert!(has_tabs(cx), "it has its tabs back");
+        core.read_with(cx, |core, _| assert!(core.set_aside.is_empty()));
     }
 
     #[gpui_kit::test]

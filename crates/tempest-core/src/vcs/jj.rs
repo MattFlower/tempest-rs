@@ -15,6 +15,8 @@ use super::{
 use crate::types::VcsType;
 
 const WORKSPACE_NAME_TEMPLATE: &str = r#"name ++ "\n""#;
+/// Where each workspace was made. Unknown to Jujutsu before 0.40.
+const WORKSPACE_ROOT_TEMPLATE: &str = r#"root ++ "\0""#;
 
 fn is_direct_child_name(name: &str) -> bool {
     if name.contains('\\') {
@@ -392,6 +394,36 @@ impl JjProvider {
         names.next().is_none().then_some(only)
     }
 
+    /// Where Jujutsu has it recorded that workspaces were made, which can be
+    /// anywhere. Empty if it is too old to say.
+    fn recorded_roots(&self) -> Result<Vec<PathBuf>, VcsError> {
+        let listed = self.jj.run(
+            &[
+                "--no-pager",
+                "--color=never",
+                "workspace",
+                "list",
+                "--ignore-working-copy",
+                "-T",
+                WORKSPACE_ROOT_TEMPLATE,
+            ],
+            &self.repo_path,
+        );
+        match listed {
+            // Of one that was made before roots were recorded, it prints an error.
+            Ok(roots) => {
+                Ok(roots.split('\0').map(PathBuf::from).filter(|root| root.is_absolute()).collect())
+            }
+            Err(error)
+                if super::jj_changes::is_unsupported_template_flag(&error)
+                    || error.0.contains("Failed to parse template") =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve every workspace entry: the repository's own workspace is named
     /// `"default"` and lives at `self.repo_path`; the rest live under
     /// `worktree_root`.
@@ -689,19 +721,23 @@ impl VcsProvider for JjProvider {
     }
 
     fn all_worktree_paths(&self, worktree_root: &Path) -> Result<Vec<PathBuf>, VcsError> {
-        Ok(self
+        // Include existing workspaces belonging to this repository plus
+        // missing/offline paths, while skipping existing directories belonging
+        // to something else.
+        let may_be_own = |path: &Path| !path.exists() || self.is_own_workspace(path);
+        let mut paths: Vec<PathBuf> = self
             .workspace_entries(worktree_root)?
             .into_iter()
-            // Include existing workspaces belonging to this repository plus
-            // missing/offline paths under this repo's worktree root, while
-            // skipping existing directories belonging to something else.
-            .filter(|entry| {
-                entry.name == "default"
-                    || !entry.path.exists()
-                    || self.is_own_workspace(&entry.path)
-            })
+            .filter(|entry| entry.name == "default" || may_be_own(&entry.path))
             .map(|entry| entry.path)
-            .collect())
+            .collect();
+        // Those made elsewhere than under this repo's worktree root.
+        for root in self.recorded_roots()? {
+            if !paths.contains(&root) && may_be_own(&root) {
+                paths.push(root);
+            }
+        }
+        Ok(paths)
     }
 
     fn is_worktree_at(&self, path: &Path) -> bool {
@@ -1047,6 +1083,8 @@ mod tests {
         let fallback_summary: Vec<(&str, &Path)> =
             fallback_entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
         assert_eq!(fallback_summary, [("default", repo.as_path()), ("feature", feature.as_path())]);
+        let expected = vec![repo.clone(), feature.clone()];
+        assert_eq!(old_jj.all_worktree_paths(&workspaces).unwrap(), expected);
 
         // Renaming the main workspace away from `default` still exposes the
         // repository checkout as `default` in both `list_worktrees` and
@@ -1075,6 +1113,48 @@ mod tests {
         let forgotten_summary: Vec<(&str, &Path)> =
             forgotten_entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
         assert_eq!(forgotten_summary, [("feature", feature.as_path())]);
+    }
+
+    #[test]
+    fn a_workspace_made_elsewhere_is_among_all_paths_where_jj_says_where_it_is() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let (_guard, root) = scratch();
+        let (repo, workspaces) = (root.join("app"), root.join("workspaces"));
+        let elsewhere = root.join("else where");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&workspaces).unwrap();
+        sh(&repo, "jj --quiet git init .");
+        sh(&repo, "jj --quiet workspace add '../else where' --name away");
+
+        let jj = JjProvider::new(&repo, tool("jj"));
+        let listed = jj.list_worktrees(&workspaces).unwrap();
+        assert_eq!(listed, [WorktreeEntry { name: "default".to_owned(), path: repo.clone() }]);
+        let all = jj.all_worktree_paths(&workspaces).unwrap();
+        assert!(all.contains(&repo) && all.contains(&elsewhere), "{all:?}");
+
+        // What is there now is not of this repository.
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert!(!jj.all_worktree_paths(&workspaces).unwrap().contains(&elsewhere));
+
+        // One that takes templates and has no `root` yet, and one that fails.
+        let shim = |name: &str, says: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = root.join(name);
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in *root*) echo \"{says}\" >&2; exit 1;; esac\necho default\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            JjProvider::new(&repo, tool(&path.to_string_lossy()))
+        };
+        let old = shim("jj-0.39.sh", "Error: Failed to parse template: Keyword root doesn't exist");
+        assert_eq!(old.all_worktree_paths(&workspaces).unwrap(), std::slice::from_ref(&repo));
+        let failing = shim("jj-failing.sh", "Error: The repository is broken");
+        assert!(failing.all_worktree_paths(&workspaces).is_err());
     }
 
     #[test]

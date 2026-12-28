@@ -632,13 +632,21 @@ pub enum NotArchived {
         /// The archive script ran before this was found, and may be behind it.
         script_ran: bool,
     },
+    /// Other worktrees are in its folder, as this says to the user. That is
+    /// looked for once the archive script has run, which may have made them.
+    HoldsOthers(String),
     Failed(VcsError),
 }
+
+/// What an error says, among other things, that is [`NotArchived::HoldsOthers`].
+const HOLDS_OTHERS_ERROR: &str = "it holds other worktrees";
 
 impl NotArchived {
     pub fn new(error: VcsError, script_ran: bool) -> NotArchived {
         if error.0 == crate::vcs::DIRTY_WORKTREE_ERROR {
             NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran }
+        } else if error.0.contains(HOLDS_OTHERS_ERROR) {
+            NotArchived::HoldsOthers(error.0)
         } else {
             NotArchived::Failed(error)
         }
@@ -1756,6 +1764,10 @@ impl WorktreeManager {
         let entry = &self.repos[repo_index];
         let worktree = &entry.worktrees[index];
         let script_ran = self.run_archive_script(worktree, script)?;
+        // Before changes are looked for: where Git does not ignore the folder
+        // it is in, a worktree counts as one, and could be agreed to be lost.
+        self.refuse_if_it_holds_others(worktree)
+            .map_err(|error| NotArchived::new(error, script_ran))?;
         let removal = match work {
             UnsavedWork::Discard => Removal::Forced,
             UnsavedWork::Keep => Removal::Clean,
@@ -1804,6 +1816,42 @@ impl WorktreeManager {
         Ok(true)
     }
 
+    /// Refuse to remove a worktree that others are in the folder of: they would
+    /// go with it, and their uncommitted work. Goes by what Git and Jujutsu list
+    /// now, as the archive script or a command still running can have made one.
+    fn refuse_if_it_holds_others(&self, worktree: &Worktree) -> Result<(), VcsError> {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let folder = real(Path::new(&worktree.path));
+        let mut inside = std::collections::BTreeSet::new();
+        for entry in &self.repos {
+            let listed = entry.provider.all_worktree_paths(&self.worktree_root(&entry.repo.path));
+            let paths = match listed {
+                Ok(paths) => paths,
+                Err(error) if entry.repo.path == worktree.repo_path => return Err(error),
+                // Another repository that cannot be read does not keep this
+                // one's worktrees from being archived. What it had still counts.
+                Err(_) => entry.worktrees.iter().map(|it| PathBuf::from(&it.path)).collect(),
+            };
+            for path in paths.iter().filter(|path| !is_gone(path)) {
+                if let Ok(within) = real(path).strip_prefix(&folder)
+                    && within != Path::new("")
+                {
+                    inside.insert(within.to_owned());
+                }
+            }
+        }
+        if inside.is_empty() {
+            return Ok(());
+        }
+        let name = |path: &PathBuf| crate::issue::one_line(&path.display().to_string());
+        let inside: Vec<String> = inside.iter().map(name).collect();
+        Err(VcsError::new(format!(
+            "Kept {}: {HOLDS_OTHERS_ERROR} ({}).",
+            worktree.name,
+            inside.join(", ")
+        )))
+    }
+
     /// Return whether `worktree_id` currently has uncommitted changes according
     /// to its VCS provider.
     pub fn worktree_has_uncommitted_changes(&self, worktree_id: &str) -> Result<bool, VcsError> {
@@ -1836,6 +1884,7 @@ impl WorktreeManager {
             )));
         }
         let script_ran = self.run_archive_script(worktree, script)?;
+        self.refuse_if_it_holds_others(worktree)?;
         if !expected_identity.matches(path) {
             return Err(VcsError::new(format!(
                 "Refused to remove {}: directory identity changed before removal.",
@@ -1970,6 +2019,8 @@ impl WorktreeManager {
                 }
             }
         };
+        // The last check, as one can be made at any time until the removal.
+        self.refuse_if_it_holds_others(&worktree)?;
         match removal {
             Removal::Clean => provider.archive_clean_worktree(&worktree.name, path)?,
             Removal::Forced | Removal::Unforced => {
@@ -2723,6 +2774,120 @@ mod tests {
             .unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(!jj_local_bookmarks(&repo_path).contains(&"topic".to_owned()));
+        assert!(!path.exists());
+    }
+
+    /// Why a worktree is kept that holds the one at `inner`.
+    fn holds_another(worktree: &Worktree, inner: &str) -> NotArchived {
+        NotArchived::HoldsOthers(format!(
+            "Kept {}: it holds other worktrees ({inner}).",
+            worktree.name
+        ))
+    }
+
+    #[test]
+    fn a_worktree_made_inside_while_the_archive_script_runs_is_not_deleted_with_it() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        std::fs::write(repo_path.join(".gitignore"), ".claude/\n").unwrap();
+        sh(&repo_path, "git add .gitignore && git commit -q -m ignore");
+        let script = "git worktree add -q .claude/worktrees/child \
+                      && echo work > .claude/worktrees/child/work.txt";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, script);
+        let path = Path::new(&worktree.path);
+        let work = path.join(".claude/worktrees/child/work.txt");
+        let kept = holds_another(&worktree, ".claude/worktrees/child");
+        let (run, skip) = (ArchiveScript::Run, ArchiveScript::Skip);
+        let done = manager.deletable_branch(&worktree.path).unwrap();
+
+        // Git says nothing of it: it is in a folder that is ignored.
+        let mut archive = |work: &UnsavedWork, script| {
+            manager.archive_worktree_deleting_branch(&worktree.id, Some(&done), work, script)
+        };
+        assert_eq!(archive(&UnsavedWork::Keep, run), Err(kept.clone()));
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), "work\n");
+        // Agreeing to lose changes is not agreeing to lose a worktree.
+        let mut archive = |work: &UnsavedWork, script| {
+            manager.archive_worktree_deleting_branch(&worktree.id, Some(&done), work, script)
+        };
+        assert_eq!(archive(&UnsavedWork::Discard, skip), Err(kept.clone()));
+        let nothing_lost = UnsavedWork::KeepIf(Box::new(|_| None));
+        assert_eq!(archive(&nothing_lost, skip), Err(kept.clone()));
+        let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
+        let checked = manager.prepare_archive_worktree_checked(&worktree.id, &identity, skip);
+        assert_eq!(checked.map_err(|error| NotArchived::new(error, true)), Err(kept.clone()));
+        let checked = manager.commit_archive_worktree_checked(&worktree.id, None, true, &identity);
+        assert_eq!(checked.map_err(|error| NotArchived::new(error, true)), Err(kept));
+        assert!(work.exists());
+        assert_eq!(manager.deletable_branch(&worktree.path), Some(done));
+
+        // Git still lists one whose folder is gone. Nothing of it can be lost.
+        std::fs::remove_dir_all(path.join(".claude/worktrees/child")).unwrap();
+        manager
+            .archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, skip)
+            .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_worktree_made_inside_is_named_and_not_taken_for_changes() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let library = git_repo(&fixture.root, "library");
+        // Not ignored, so `git status` calls the folder it is in untracked. Its
+        // name has a line break in it, which is not to be one in what is said.
+        let script = format!(
+            "git -C '{}' worktree add -q --detach \"$PWD/deps/library\n2\"",
+            library.display()
+        );
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, &script);
+        manager.add_repo(library.to_str().unwrap()).unwrap();
+
+        let kept = manager.archive_worktree_deleting_branch(
+            &worktree.id,
+            None,
+            &UnsavedWork::Keep,
+            ArchiveScript::Run,
+        );
+        assert_eq!(kept, Err(holds_another(&worktree, "deps/library 2")));
+        assert!(Path::new(&worktree.path).join("deps/library\n2").exists());
+        // The script fails the second time, as the folder is there.
+        manager.save_repo_settings(&worktree.repo_path, &RepoSettings::default()).unwrap();
+        let kept = manager.archive_worktree(&worktree.id, false).unwrap_err();
+        assert_eq!(NotArchived::new(kept, false), holds_another(&worktree, "deps/library 2"));
+        assert!(Path::new(&worktree.path).join("deps/library\n2").exists());
+    }
+
+    #[test]
+    fn a_jj_workspace_made_inside_while_the_archive_script_runs_is_not_deleted_with_it() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo .claude/ > .gitignore && jj --quiet describe -m first && jj --quiet new",
+        );
+        let script = "mkdir -p .claude/worktrees \
+                      && jj --quiet workspace add .claude/worktrees/child --name child \
+                      && echo work > .claude/worktrees/child/work.txt";
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, script);
+        let path = Path::new(&worktree.path);
+        let mut archive = |script| {
+            manager.archive_worktree_deleting_branch(&worktree.id, None, &UnsavedWork::Keep, script)
+        };
+
+        let kept = Err(holds_another(&worktree, ".claude/worktrees/child"));
+        assert_eq!(archive(ArchiveScript::Run), kept);
+        assert!(path.join(".claude/worktrees/child/work.txt").exists());
+
+        // Jujutsu no longer knows of it, so it is a folder that is ignored.
+        sh(&repo_path, "jj --quiet workspace forget child");
+        archive(ArchiveScript::Skip).unwrap();
         assert!(!path.exists());
     }
 

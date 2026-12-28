@@ -473,6 +473,8 @@ async fn no_message_is_left_with_a_core_that_would_not_withdraw_it() {
     let id = rig.launch().await;
     let (status, reply) = rig.send(&id, "touch pwned").await;
     assert_eq!((status, kind(&reply)), (409, "herdr_core_too_old"), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`HC_SESSION=spoilt-"), "names the core's session: {message}");
     // Nor when shells may be typed into: a removed phone's is withdrawn too.
     rig.daemon.allow_shells(true);
     let (status, reply) = rig.send(&id, "touch pwned").await;

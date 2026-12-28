@@ -611,7 +611,8 @@ fn an_agent_that_could_not_review_is_not_left_to_check() {
 /// Named alone, Codex reviews twice and Claude is first asked to check.
 #[test]
 fn a_checker_that_was_not_a_reviewer_and_does_not_answer_is_replaced() {
-    let agents = Agents::new();
+    let mut agents = Agents::new();
+    agents.config.set_review_telemetry_enabled(true);
     agents.install("claude", &json!("Not logged in"), &NO_PAIRS(), 1);
     let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
     let paired = json!({ "pairs": [{ "a": "A1", "b": "B1" }] });
@@ -625,6 +626,13 @@ fn a_checker_that_was_not_a_reviewer_and_does_not_answer_is_replaced() {
     assert_eq!(one.checker.as_deref(), Some("Codex"));
     assert_eq!(one.findings[0].check.as_ref().unwrap().holds, Holds::Yes);
     assert!(one.notes.iter().any(|note| note == said), "{:?}", one.notes);
+    // The attempt that failed is in the statistics, as its time is.
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let events = crate::review_stats::read_events(&paths.review_telemetry_file());
+    let ReviewTelemetryEvent::ChangeReviewCompleted(counted) = &events[0] else {
+        panic!("{events:?}");
+    };
+    assert_eq!((counted.check_batches, counted.check_batch_failures), (2, 1));
 
     // Nor does it leave the earlier findings unanswered for.
     edit_after_review(repo.path());

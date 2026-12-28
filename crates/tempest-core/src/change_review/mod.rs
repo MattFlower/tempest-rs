@@ -1659,6 +1659,14 @@ fn run_review_inner(
     if !asked_about.is_empty() {
         check_cancelled()?;
         let mut agent = checker_agent;
+        let verifying = |agent: ReviewAgentKind| {
+            format!(
+                "{} verifying {} candidate {}",
+                agent.display_name(),
+                asked_about.len(),
+                if asked_about.len() == 1 { "finding" } else { "findings" }
+            )
+        };
         let batches: Vec<&[&Finding]> =
             to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
         let prompts: Vec<String> = batches
@@ -1670,12 +1678,7 @@ fn run_review_inner(
             p.findings_so_far = asked_about.len();
             p.check_total = prompts.len();
             p.check_completed = 0;
-            p.detail = Some(format!(
-                "{} verifying {} candidate {}",
-                agent.display_name(),
-                asked_about.len(),
-                if asked_about.len() == 1 { "finding" } else { "findings" }
-            ));
+            p.detail = Some(verifying(agent));
         });
         report_stage(&format!(
             "Verifying {} candidate {}",
@@ -1703,11 +1706,17 @@ fn run_review_inner(
             check_cancelled()?;
             other_checker_because = Some(checked_instead(other, agent, false));
             (agent, checker_agent) = (other, other);
-            update_tracker(&|p| p.check_completed = 0);
+            update_tracker(&|p| {
+                p.check_completed = 0;
+                p.detail = Some(verifying(agent));
+            });
+            // Both attempts count: the time taken is that of both.
+            check_batches += prompts.len();
+            check_batch_failures += answers.len();
             answers = ask(agent);
         }
         check_duration_ms = check_started.elapsed().as_millis() as u64;
-        check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
+        check_batch_failures += answers.iter().filter(|a| a.is_err()).count();
         // What may be a follow-up is offered only once checked: say so when
         // that check did not finish, rather than let the report look complete.
         if answers.iter().skip(to_check.chunks(CHECK_BATCH).len()).any(|a| a.is_err()) {

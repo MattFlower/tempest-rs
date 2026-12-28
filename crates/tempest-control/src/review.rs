@@ -579,10 +579,11 @@ impl Reviews {
             .map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len())))
         {
             Some((machine, path)) if self.host.as_deref() == Some(machine) => Some(path.to_owned()),
-            Some((machine, _)) => {
-                return Err(ControlError::bad_request(format!(
-                    "A review runs on the machine its worktree is on, and {machine} is not this one"
-                )));
+            // Not repeated back: an address can have a password in it.
+            Some(_) => {
+                return Err(ControlError::bad_request(
+                    "A review runs on the machine its worktree is on, and that is not this one",
+                ));
             }
             None => worktree,
         };
@@ -916,8 +917,11 @@ mod tests {
         // Here, no path with a machine in it is one of ours.
         assert!(reviews.call(START_TOOL, &on("box")).is_err());
         reviews.host = Some("box".to_owned());
-        let error = reviews.call(START_TOOL, &on("other")).unwrap_err();
-        assert!(error.message.contains("other is not this one"), "{}", error.message);
+        for elsewhere in ["other", "me:s3cret@box"] {
+            let error = reviews.call(START_TOOL, &on(elsewhere)).unwrap_err();
+            assert!(error.message.contains("that is not this one"), "{}", error.message);
+            assert!(!error.message.contains("s3cret"), "{}", error.message);
+        }
         reviews.call(START_TOOL, &on("box")).unwrap();
         assert_eq!(asks.recv().unwrap().worktree, folder);
         release.send(Ok(())).unwrap();

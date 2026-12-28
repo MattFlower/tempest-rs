@@ -113,13 +113,16 @@ prepare_cache_disk() {
   local disk="$1"
   if [ ! -e "$disk" ]; then
     echo "==> Creating cache disk $disk (up to ${CACHE_DISK_GB} GB, takes space as it fills)..."
-    local new="$disk.new" dev="" status=0
+    # Of this process alone, so that a second runner started on the same slot
+    # cannot swap the file while it is being formatted.
+    local new="$disk.$$.new" dev="" status=0
     rm -f "$new"
     mkfile -n "${CACHE_DISK_GB}g" "$new" || return 1
     dev="$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$new" |
       awk 'NR == 1 { print $1 }')"
     if [ -z "$dev" ]; then
       echo "error: could not attach $new to format it" >&2
+      rm -f "$new"
       return 1
     fi
     # 501:20 is the image's user, who has to be able to write to the volume.
@@ -127,11 +130,17 @@ prepare_cache_disk() {
     hdiutil detach "$dev" >/dev/null || status=$?
     if [ "$status" -ne 0 ]; then
       echo "error: could not format $new" >&2
+      rm -f "$new"
       return 1
     fi
     # Every job changes it, so each backup would hold a whole copy.
     tmutil addexclusion "$new" || true
-    mv "$new" "$disk" || return 1
+    # ln, unlike mv, never replaces a disk another runner has put there since.
+    ln "$new" "$disk" || status=$?
+    rm -f "$new"
+    if [ "$status" -ne 0 ] && [ ! -e "$disk" ]; then
+      return 1
+    fi
   fi
 
   # A runner stopped a moment ago leaves its VM to the reaper, and `tart run`

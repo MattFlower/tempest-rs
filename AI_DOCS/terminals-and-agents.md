@@ -261,8 +261,10 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   are not in the pull request. Files that no commit has, such as ones too large for
   Jujutsu to take in, are looked for besides, but first: each look takes the files as
   they are into the working-copy commit, so the last one has to be the one checked.
-- Git removes no worktree with submodules in it unless forced. `GitProvider` forces
-  it only after that has failed and a second look has found nothing changed.
+- Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
+  forces it only after that has failed and a second look has found nothing changed.
+  "Keep this one" leaves such a worktree alone (`Removal::Unforced`): a stash or a branch
+  in a submodule may be nowhere else, and `git status` says nothing of it.
 - `git status` is asked with `UNCOMMITTED_STATUS`, which overrides settings that hide
   untracked files or changes in submodules.
 

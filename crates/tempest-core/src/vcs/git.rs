@@ -872,16 +872,22 @@ impl VcsProvider for GitProvider {
             return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
         }
         // Clean-only approval: omit `--force` so Git itself refuses if the tree became dirty.
+        // It also refuses one with submodules, whose stashes and branches may be nowhere else.
         let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
-        let Err(refused) = removed else {
-            return Ok(());
-        };
-        match self.has_uncommitted_changes(path) {
-            Ok(true) => Err(VcsError::new(DIRTY_WORKTREE_ERROR)),
+        removed.map(drop).map_err(|refused| match self.has_uncommitted_changes(path) {
+            Ok(true) => VcsError::new(DIRTY_WORKTREE_ERROR),
+            _ => refused,
+        })
+    }
+
+    fn archive_clean_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+        match self.archive_worktree_checked(name, path, false) {
             // Git never removes a worktree with submodules in it unforced.
             // All that `--force` skips besides is the check just made again.
-            Ok(false) => self.archive_worktree(name, path),
-            Err(_) => Err(refused),
+            Err(_) if matches!(self.has_uncommitted_changes(path), Ok(false)) => {
+                self.archive_worktree(name, path)
+            }
+            removed => removed,
         }
     }
 

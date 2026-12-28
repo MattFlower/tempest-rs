@@ -651,7 +651,8 @@ What this does not catch:
   named key can press). What is sent goes into the editor.
 - A change in the few milliseconds between looking and typing. On an SSH
   host, a change while a message waits there for text being typed: the
-  waiting is done on that machine, and cannot be withdrawn from here.
+  waiting is done on that machine, and cannot be withdrawn from here. The
+  `delivery_unknown` then says that the message may still be typed.
 - What the agent does. Asked to run a command, and allowed to, it will.
 
 ### Never twice

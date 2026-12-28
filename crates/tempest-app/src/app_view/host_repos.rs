@@ -32,7 +32,6 @@ use tempest_term::hosted::SessionHost;
 
 use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
-use super::core::AppCore;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
 use super::ticket_hosts::{forget_links, usable_clone};
 use crate::{host_fs, theme};
@@ -228,9 +227,9 @@ fn last_part(path: &str) -> String {
     path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
 }
 
-/// The repositories here that can have worktrees on hosts.
-fn repos_for_hosts(core: &AppCore) -> Vec<String> {
-    let repos = core.repos.iter().filter(|repo| repo.can_have_host_worktrees());
+/// Those of the repositories here that can have worktrees on hosts.
+fn repos_for_hosts(repos: &[SourceRepo]) -> Vec<String> {
+    let repos = repos.iter().filter(|repo| repo.can_have_host_worktrees());
     repos.map(|repo| repo.path.clone()).collect()
 }
 
@@ -986,7 +985,7 @@ impl AppView {
         let runner = HcRunner { host, machine: machine.to_owned() };
         let (machine, repo) = (machine.to_owned(), repo.to_owned());
         let core = self.core.clone();
-        let (ours, git) = (repos_for_hosts(core.read(cx)), core.read(cx).pr_tools().git);
+        let (ours, git) = (repos_for_hosts(&core.read(cx).repos), core.read(cx).pr_tools().git);
         let repos = &core.read(cx).host_folders.repos;
         let repos = repos.iter().filter(|kept| kept.machine == machine);
         let kept: Vec<String> = repos.map(|kept| kept.path.clone()).collect();
@@ -1144,7 +1143,7 @@ impl AppView {
             .filter(|repo| probe && repo.machine == machine && repo.local_repo.is_none())
             .filter_map(|repo| Some((repo.path.clone(), repo.origin.clone()?)))
             .collect();
-        let ours = repos_for_hosts(core);
+        let ours = repos_for_hosts(&core.repos);
         let git = core.pr_tools().git;
         let machine = machine.to_owned();
         cx.spawn_in(window, async move |this, cx| {
@@ -2361,17 +2360,27 @@ mod tests {
                 watch.auto_archive = true;
                 watch.worktree_path = Some(task.clone());
             });
+            // Saved with its tabs as well, once those are.
+            eventually(cx, "its pull request is saved with its tabs", |cx| {
+                core.update(cx, |core, cx| {
+                    let open = serde_json::json!({ "prURL": pull });
+                    core.remember_pr(&task, serde_json::from_value(open).unwrap(), cx);
+                    core.session.as_ref().is_some_and(|session| session.pr_state(&task).is_some())
+                })
+            });
         };
         // Whether they still are what the one there now is for: all or none.
         let is_still_for = |cx: &mut gpui_kit::VisualTestContext| {
-            let (issue, found, watch) = core.read_with(cx, |core, _| {
+            let (issue, found, open, watch) = core.read_with(cx, |core, _| {
                 (
                     core.issue_links.contains_key(&task),
                     core.discovered_branch_heads.contains_key(&task),
+                    core.worktree_pr_state(&task).is_some(),
                     core.pr_watch.get(pull),
                 )
             });
-            assert_eq!([found, watch.auto_archive, watch.worktree_path.is_some()], [issue; 3]);
+            let watched = [watch.auto_archive, watch.worktree_path.is_some()];
+            assert_eq!((found, open, watched), (issue, issue, [issue; 2]));
             eventually(cx, "the same is saved", |_| {
                 let saved = std::fs::read_to_string(paths.issue_links_file()).unwrap();
                 saved.contains(&format!("{task:?}")) == issue

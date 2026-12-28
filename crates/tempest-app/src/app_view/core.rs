@@ -894,6 +894,13 @@ impl AppCore {
         for path in replaced {
             self.forget_pr_worktree_state(path);
             self.unbind_pr_watches_for_worktree(path, cx);
+            // Kept with its tabs, which stay.
+            if let Some(session) = &mut self.session {
+                session.save_pr_state(path, None);
+            }
+        }
+        if !replaced.is_empty() {
+            self.schedule_save(cx);
         }
     }
 }

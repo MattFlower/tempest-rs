@@ -193,6 +193,15 @@ pub struct ContestantWorktree {
 }
 
 impl ContestantWorktree {
+    /// The run's prompt for the agent in it, whose repository is kept with
+    /// `vcs` here.
+    pub fn prompt(&self, vcs: tempest_core::types::VcsType, prompt: &str) -> String {
+        match self.machine {
+            Some(_) => host_worktrees::prompt_on_host(vcs, prompt.to_owned()),
+            None => prompt.to_owned(),
+        }
+    }
+
     /// One made on this Mac.
     pub fn here(created: tempest_core::worktree::CreatedWorktree) -> ContestantWorktree {
         ContestantWorktree {

@@ -211,6 +211,21 @@ pub struct SourceRepo {
     pub name: String,
     pub is_expanded: bool,
     pub vcs_type: VcsType,
+    /// Whether there is a `.git` beside a Jujutsu repository's `.jj`.
+    #[serde(default)]
+    pub is_colocated: bool,
+}
+
+impl SourceRepo {
+    /// Whether it can have worktrees on SSH hosts, where all is plain Git: a
+    /// host clones it from its remote. A Jujutsu repository without a `.git`
+    /// folder has nothing git here could read that remote from.
+    pub fn can_have_host_worktrees(&self) -> bool {
+        match self.vcs_type {
+            VcsType::Git => true,
+            VcsType::Jj => self.is_colocated,
+        }
+    }
 }
 
 /// A working copy of a repository: the repository itself ("default"), or a
@@ -713,6 +728,8 @@ impl WorktreeManager {
             name: repo_path.rsplit('/').next().unwrap_or(repo_path).to_owned(),
             is_expanded,
             vcs_type: provider.vcs_type(),
+            is_colocated: provider.vcs_type() == VcsType::Jj
+                && Path::new(repo_path).join(".git").exists(),
         };
         let worktrees = self.list_worktrees(&repo, provider.as_ref())?;
         self.repos.push(RepoEntry { repo: repo.clone(), provider, worktrees });
@@ -1852,11 +1869,12 @@ impl WorktreeManager {
         Ok(url.filter(|url| !url.is_empty()))
     }
 
-    /// [`Self::origin_url`] for every Git repository, by its path.
+    /// [`Self::origin_url`] for every repository that can have worktrees on
+    /// hosts, by its path.
     pub fn origin_urls(&self) -> Vec<(String, String)> {
         self.repos
             .iter()
-            .filter(|entry| entry.repo.vcs_type == VcsType::Git)
+            .filter(|entry| entry.repo.can_have_host_worktrees())
             .filter_map(|entry| Some((entry.repo.path.clone(), self.origin_url(&entry.repo.path)?)))
             .collect()
     }
@@ -3357,6 +3375,12 @@ mod tests {
             let repo_path = repo_dir.to_str().unwrap();
             let repo = manager.add_repo(repo_path).unwrap();
             assert_eq!(repo.vcs_type, VcsType::Jj);
+            // Only one that git can read has a remote for a host to clone.
+            let colocated = dir_name == "jj-colocated";
+            assert_eq!(repo.can_have_host_worktrees(), colocated, "{dir_name}");
+            sh(&repo_dir, "jj --quiet git remote add origin git@a.test:team/app.git");
+            let origins = manager.origin_urls();
+            assert_eq!(origins.iter().any(|(path, _)| path == repo_path), colocated, "{dir_name}");
 
             let initial = manager.worktrees(&repo.id);
             let initial_summary: Vec<(&str, &str)> =
@@ -3368,6 +3392,7 @@ mod tests {
             );
 
             let created = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+            assert!(Path::new(&created.worktree.path).join(".jj").exists(), "{dir_name}");
             let refreshed = manager.refresh_worktrees(&repo.id);
             let names: Vec<&str> = refreshed.iter().map(|w| w.name.as_str()).collect();
             assert!(

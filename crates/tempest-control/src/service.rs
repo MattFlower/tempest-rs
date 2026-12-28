@@ -32,6 +32,7 @@ use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
 use tempest_core::placement::{Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
+use tempest_core::types::VcsType;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_core::worktree_titles::{TitleOutcome, TitleSource};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
@@ -775,6 +776,14 @@ pub fn busy_doing(terminal: &HcTerminal) -> Option<String> {
     }
     let program = terminal.foreground.as_ref()?;
     (!program.is_shell_at_prompt()).then(|| format!("running {}", program.name))
+}
+
+/// Why a repository that cannot have worktrees on hosts gets none on `machine`.
+fn not_on_host(repo: &SourceRepo, machine: &str) -> ControlError {
+    ControlError::bad_request(format!(
+        "No worktree of {} can be made on {machine}: a Jujutsu repository needs a .git folder beside .jj for that.",
+        repo.name
+    ))
 }
 
 fn hc_error(error: HcError) -> ControlError {
@@ -1600,14 +1609,16 @@ impl Control {
             .unwrap_or_else(|| self.caller.context_path().to_owned());
         let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
 
-        // Which machine: only a plain new worktree of a Git repository can
-        // go to a host, where it is made by that machine's own git.
+        // Which machine: only a plain new worktree of a repository git can
+        // clone can go to a host, where it is made by that machine's own git.
         let plain = from_pr.is_none() && from_issue.is_none();
-        let can_go_to_host =
-            plain && !params.omlx && repo.vcs_type == tempest_core::types::VcsType::Git;
+        let can_go_to_host = plain && !params.omlx && repo.can_have_host_worktrees();
         if let Want::Host(machine) = &want
             && !can_go_to_host
         {
+            if !repo.can_have_host_worktrees() {
+                return Err(not_on_host(&repo, machine));
+            }
             return Err(ControlError::bad_request(format!(
                 "Only a plain new worktree of a Git repository can be made on {machine}: not one from a pull request or an issue."
             )));
@@ -1899,6 +1910,10 @@ impl Control {
             return Err(ControlError::bad_request("Worktree name contains invalid characters"));
         }
         let prepare = self.manager().repo_settings(&repo.path).prepare_script;
+        let branch = params.branch.clone().filter(|branch| !branch.trim().is_empty());
+        // An existing bookmark is where a jj workspace starts, not what it has
+        // out, and so it is there.
+        let is_jj = repo.vcs_type == VcsType::Jj;
         let runner =
             crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
         let started = tempest_core::host_worktrees::start_worktree(
@@ -1907,8 +1922,9 @@ impl Control {
                 repo: Some(host_repo.path.clone()),
                 origin: None,
                 name: name.to_owned(),
-                branch: params.branch.clone().filter(|branch| !branch.trim().is_empty()),
-                use_existing_branch: params.use_existing_branch,
+                branch: branch.clone().filter(|_| !(params.use_existing_branch && is_jj)),
+                use_existing_branch: params.use_existing_branch && !is_jj,
+                start_from: branch.filter(|_| params.use_existing_branch && is_jj),
                 prepare_script: Some(prepare),
             },
         )
@@ -1931,6 +1947,11 @@ impl Control {
                 "It starts from {base} on {machine}: commits not pushed from this Mac are not in it."
             ));
         }
+        if is_jj {
+            warnings.push(format!(
+                "It is a plain Git worktree on {machine}, not a jj workspace: use git in it."
+            ));
+        }
         if let Some(error) = &started.list_error {
             warnings.push(format!(
                 "It was made, but {machine} could not list its worktrees afterwards: {error}"
@@ -1944,7 +1965,10 @@ impl Control {
             Some(because) => format!("This Mac is busy ({because}), so it was made on {machine}."),
             None => format!("It was made on {machine}, as asked."),
         });
-        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let prompt = params
+            .prompt
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map(|prompt| tempest_core::host_worktrees::prompt_on_host(repo.vcs_type, prompt));
         let launched = match params.agent {
             Some(agent) => self
                 .launch(LaunchAgentParams {
@@ -2242,18 +2266,15 @@ impl Control {
             resolve::repo(&repos, &all_worktrees, params.repo.as_deref(), Some(&context))?.clone();
 
         // Which machines: automatic, this Mac, or one host by name. Only a
-        // Git repository's contestants can go to a host.
+        // repository git can clone can have contestants on a host.
         let want = crate::placement::parse_want(params.place.as_deref());
         if let Want::Host(machine) = &want {
-            if repo.vcs_type != tempest_core::types::VcsType::Git {
-                return Err(ControlError::bad_request(format!(
-                    "Only a Git repository's contestants can be made on {machine}."
-                )));
+            if !repo.can_have_host_worktrees() {
+                return Err(not_on_host(&repo, machine));
             }
             self.check_host_reachable(machine)?;
         }
-        let want =
-            if repo.vcs_type == tempest_core::types::VcsType::Git { want } else { Want::Here };
+        let want = if repo.can_have_host_worktrees() { want } else { Want::Here };
 
         let max_concurrent_agents = self.manager().config().max_concurrent_agents;
         let mut existing_worktrees: Vec<String> =
@@ -2388,9 +2409,10 @@ impl Control {
                 }
             };
 
+            let prompt = created.prompt(repo.vcs_type, &plan.prompt);
             let launched = self.launch(LaunchAgentParams {
                 agent: Some(planned.spec.agent),
-                prompt: Some(plan.prompt.clone()),
+                prompt: Some(prompt),
                 worktree: Some(created.worktree_path.clone()),
                 cwd_fallback: None,
                 model: planned.spec.model.clone(),

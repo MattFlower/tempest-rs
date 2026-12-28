@@ -5413,6 +5413,7 @@ esac
                 name: "jj-repo".into(),
                 is_expanded: true,
                 vcs_type: tempest_core::types::VcsType::Jj,
+                is_colocated: false,
             }];
             core.worktrees.clear();
             core.worktrees.insert(

@@ -259,12 +259,15 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   `maxWorkingAgents`, or live + starting at `maxLiveAgents`. Hosts are
   ranked by `utilization` (the fullest of those three as a share of the
   host's own limits), then fewest committed sessions, then name.
-  The New Worktree dialog (Blank mode, Git repositories, a
-  connected host) carries a `PlaceState`: Automatic, This Mac, or a host.
+  The New Worktree dialog (Blank mode, a connected host, and a
+  repository that can have worktrees on hosts) carries a `PlaceState`:
+  Automatic, This Mac, or a host.
   `measure_place` takes a `tempest_control::placement::snapshot` of this
   Mac and every connected host, with the reservations on file counted, for
-  the hint. Submitting first calls `decide_place`, which runs `place` off
-  the main thread against the hosts that take work and stores the result
+  the hint. If the repository has no remote it leaves out the hosts that keep
+  no clone of it, which could not make one. Submitting first calls
+  `decide_place`, which runs `place` off the main thread against the hosts
+  that take work and stores the result
   in `PlaceState::decided`, then submits again; `host_worktree_request`
   follows `decided`. A failed creation lets the reservation go
   (`fail_dialog` → `forget_dialog_placement`), so submitting again decides
@@ -272,7 +275,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Tickets.** Automatic pickup makes worktrees on hosts too
   (`app_view/ticket_hosts.rs`; see "Tickets for one operating system" in
   `issue-trackers.md`): always for tickets labelled with a system this Mac does
-  not run, and when this Mac is over its `placement` limits for Git tickets
+  not run, and when this Mac is over its `placement` limits for tickets
   that could run here (same-system hosts when unlabelled, or any labelled
   system; falling back to this Mac if no host can take the ticket before
   worktree creation begins, and holding a reservation either way so several
@@ -280,8 +283,25 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   among the eligible hosts with `place_on_host`, and its agent is started by
   `Control::launch` with `Control::host_env`, which carries the forwarded
   ssh-agent's address.
+- **Jujutsu repositories.** One with a `.git` folder beside `.jj` is a Git
+  repository on a host: a clone and ordinary worktrees, without `jj`, listed
+  under the repository here, whose own worktrees stay `jj` workspaces. All
+  that places work asks `SourceRepo::can_have_host_worktrees`, not the
+  `VcsType`; one without `.git` stays here. What differs there:
+  - A worktree starts from the remote's default branch, a `jj` one here from
+    local commits. The dialog says so once a host is chosen (`place_hint`).
+  - An existing bookmark given for it is where it starts, as here, and not the
+    branch it has out: `start_from`, taken from the remote. One that was not
+    pushed is refused.
+  - `jj` commands in the prepare script fail there, and are reported as any
+    failure of it is. An agent Tempest starts there with a prompt is told to use git
+    (`prompt_on_host`), as instructions can name `jj`; a prompt that is a slash
+    command is left alone.
+  - A fan-out run's base is often a commit that was not pushed. No host has it,
+    so its contestants stay here (`ensure_commit`).
+  - Move Worktree to Host is for Git worktrees only.
 - **From the command line.** `Control::create_worktree` places plain new
-  worktrees of Git repositories (`place`: auto, here, or a host's name)
+  worktrees of Git repositories, and of Jujutsu ones with a `.git` folder (`place`: auto, here, or a host's name)
   with `place_new_worktree`, which measures the hosts only when this Mac is
   busy. A host is a candidate only if it is connected, takes work, and
   keeps a clone of the repository (`HostFolders::repo_for`: linked to it,
@@ -661,7 +681,8 @@ deferred pull requests for hosts, so this split is Tempest 3's own:
   uncommitted files could not be counted, rather than show none.
 - A host out of reach, or no herdr-core, is said as such (also by Open
   Repo in Browser), not as "no origin".
-- Jujutsu is not offered: a host folder is taken as Git.
+- Jujutsu is not offered: a host folder is taken as Git, also when it is a
+  worktree of a repository that is a Jujutsu one here.
 - Still local-only: **Check Out Pull Request for Review…** (`pr.review`;
   it makes a worktree on this Mac), the Session panel (so the PR panel,
   its watch options and the PR detail it asks for are not shown for a
@@ -1039,7 +1060,9 @@ not list host worktrees, the command line does not clone a repository onto
 a host, and From Issue, From PR and Scheduled Work make worktrees on this
 Mac only; `.worktreeinclude`
 and archive scripts are not run on a host; titles, hiding and the Worktree
-Manager do not cover host worktrees; Jujutsu repositories are not placed.
+Manager do not cover host worktrees; `jj` itself (workspaces, bookmarks, the jj
+view) is not used on hosts, and Jujutsu repositories without a `.git` folder are
+not placed.
 Fan-out contestants on hosts cannot open a pull request from Agent Runs
 (the worktree identity that guards it is checked on local paths only;
 selecting the host folder and using Create Pull Request works),

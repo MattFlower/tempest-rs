@@ -40,7 +40,7 @@ use tempest_core::issue::{
 };
 use tempest_core::move_to_host::same_endpoint;
 use tempest_core::placement::{self, PlacementConfig};
-use tempest_core::types::{AgentKind, VcsType};
+use tempest_core::types::AgentKind;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::HcClient;
 use tempest_hc::windows::needs_git;
@@ -468,15 +468,15 @@ impl TicketHosts {
     /// Choose where a ticket that can run here goes, holding its machine's
     /// room until the worktree is made or this is dropped.
     ///
-    /// While this Mac is under its placement limits (or for a non-Git
-    /// repository), it stays here and no host is measured. When this Mac is
+    /// While this Mac is under its placement limits (or for a
+    /// repository that cannot have worktrees on hosts), it stays here and no host is measured. When this Mac is
     /// busy, a connected host that takes work, runs an allowed system, has
     /// the agent and has room takes it; if none can, it stays here.
     pub fn place_or_here(&self, systems: &[HostOs]) -> TicketTarget {
         let Some((client, _)) = &self.core else {
             return TicketTarget::Here(ReservationGuard::new(&self.paths, None));
         };
-        if self.repo.vcs_type != VcsType::Git {
+        if !self.repo.can_have_host_worktrees() {
             return TicketTarget::Here(self.reserve_here());
         }
         let here = snapshot(client, &self.config, &self.folders, &[]);
@@ -496,8 +496,12 @@ impl TicketHosts {
         let asked = host_systems(systems);
         let names = HostOs::names(&asked);
         let (client, _) = self.core()?;
-        if self.repo.vcs_type != VcsType::Git {
-            return Err("only Git repositories can have worktrees on hosts".to_owned());
+        if !self.repo.can_have_host_worktrees() {
+            return Err(
+                "a Jujutsu repository needs a .git folder beside .jj to have worktrees on \
+                        hosts"
+                    .to_owned(),
+            );
         }
         let origin = self.manager.lock().origin_url(&self.repo.path);
         if origin.is_none() && self.folders.repos_linked_to(&self.repo.path).next().is_none() {
@@ -667,6 +671,7 @@ impl TicketHosts {
                 name,
                 branch: Some(branch),
                 use_existing_branch: false,
+                start_from: None,
                 // Run once the agent is on record.
                 prepare_script: None,
             },

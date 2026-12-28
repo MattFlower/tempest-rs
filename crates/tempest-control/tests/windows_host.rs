@@ -195,6 +195,7 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
             name: name.to_owned(),
             branch: Some(format!("me/{name}")),
             use_existing_branch: false,
+            start_from: None,
             prepare_script: Some(prepare_script.to_owned()),
         };
         host_worktrees::start_worktree(runner, &start).unwrap()

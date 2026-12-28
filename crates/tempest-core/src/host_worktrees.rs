@@ -22,6 +22,7 @@ use crate::hosts::{
     HostListing, ListedHostWorktree, MovedMain, is_drive_path, is_full_path_there,
     join_remote_path, whole_drive,
 };
+use crate::types::VcsType;
 use crate::url_utils::percent_decode;
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug, without_sign_ins};
 
@@ -1154,6 +1155,8 @@ pub struct NewHostWorktree<'a> {
     /// Whether the branch is one that exists, there or on the remote,
     /// rather than a new one.
     pub use_existing_branch: bool,
+    /// The branch a new one starts from, when not the remote's default.
+    pub start_from: Option<&'a str>,
 }
 
 /// A worktree made on a machine.
@@ -1217,7 +1220,10 @@ pub fn create_worktree(
         git_ok(runner, new.repo, &["worktree", "add", "--", &dest, branch], SLOW)?;
         None
     } else {
-        let base = default_base(runner, new.repo)?;
+        let base = match new.start_from {
+            Some(start) => base_named(runner, new.repo, start)?,
+            None => default_base(runner, new.repo)?,
+        };
         git_ok(
             runner,
             new.repo,
@@ -1227,6 +1233,42 @@ pub fn create_worktree(
         Some(base)
     };
     Ok(CreatedHostWorktree { path: dest, branch: branch.to_owned(), base, warnings })
+}
+
+/// What to start a new branch from for one that starts from `branch`: the
+/// remote's, as it is now, or else the clone's own.
+fn base_named(runner: &dyn HostRunner, repo: &str, branch: &str) -> Result<String, String> {
+    if !is_branch_name(branch) {
+        return Err("That is not a branch's name".to_owned());
+    }
+    for (full, short) in [
+        (format!("refs/remotes/origin/{branch}"), format!("origin/{branch}")),
+        (format!("refs/heads/{branch}"), branch.to_owned()),
+    ] {
+        if git(runner, repo, &["show-ref", "--verify", "--quiet", &full], QUICK)?.succeeded() {
+            return Ok(short);
+        }
+    }
+    Err(format!(
+        "There is no {branch} there to start from. Push it first, or make the worktree on this Mac."
+    ))
+}
+
+/// Said to an agent that starts in a worktree on a host while its repository
+/// is a Jujutsu one here: what it is told, or finds in the repository, can
+/// name `jj`.
+const GIT_NOT_JJ: &str = "This worktree is on an SSH host, where the repository is a plain Git \
+     clone, not a Jujutsu one. Use git here, even where instructions say to use jj.";
+
+/// `prompt` for an agent in a worktree on a host, of a repository kept with
+/// `vcs` here. A slash command stays as it is: what follows one is its
+/// arguments.
+pub fn prompt_on_host(vcs: VcsType, prompt: String) -> String {
+    let is_command = prompt.trim_start().starts_with('/');
+    if vcs == VcsType::Git || is_command || prompt.trim().is_empty() {
+        return prompt;
+    }
+    format!("{prompt}\n\n{GIT_NOT_JJ}")
 }
 
 /// Whether the clone at `repo` has `commit`, fetching from its remote
@@ -1728,6 +1770,8 @@ pub struct StartHostWorktree {
     pub name: String,
     pub branch: Option<String>,
     pub use_existing_branch: bool,
+    /// The branch a new one starts from, when not the remote's default.
+    pub start_from: Option<String>,
     /// Run in the new worktree, through the login shell.
     pub prepare_script: Option<String>,
 }
@@ -1793,6 +1837,7 @@ pub fn start_worktree(
             name: &start.name,
             branch: start.branch.as_deref(),
             use_existing_branch: start.use_existing_branch,
+            start_from: start.start_from.as_deref(),
         },
     )?;
     let made = Instant::now();
@@ -2452,8 +2497,13 @@ mod tests {
                  fatal: unable to access 'https://…@mirror.test/…/team/app.git/': error: 403"
                 .to_owned())
         );
-        let new =
-            NewHostWorktree { repo: &repo, name: "fix", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(warnings.contains("'https://…@mirror.test/': error: 403"), "{warnings}");
         assert!(!warnings.contains("s3cret"), "{warnings}");
@@ -2604,8 +2654,13 @@ mod tests {
             ensure_checkout(&runner, Some("https://forge.test/team/app.git")),
             Err("Cloning https://forge.test/team/app.git failed:\n…\nfatal: 403".to_owned())
         );
-        let new =
-            NewHostWorktree { repo: &repo, name: "fix", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(warnings.ends_with(":\n…\nfatal: 403"), "{warnings}");
         assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
@@ -2613,8 +2668,13 @@ mod tests {
         // A token can be the last part of the address there, too.
         let last = "https://mirror.test/team/a1b2c3d4e5f6a7b8c9d0";
         sh(&runner.0, &repo, &format!("git remote set-url origin {last}"));
-        let new =
-            NewHostWorktree { repo: &repo, name: "fix2", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix2",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let warnings = create_worktree(&runner, &new).unwrap().warnings.join("\n");
         assert!(!warnings.contains("a1b2c3d4e5f6a7b8c9d0"), "{warnings}");
     }
@@ -2908,6 +2968,7 @@ mod tests {
                 name: "feature",
                 branch: None,
                 use_existing_branch: false,
+                start_from: None,
             },
         )
         .unwrap();
@@ -2925,6 +2986,7 @@ mod tests {
                 name: "review",
                 branch: Some("topic"),
                 use_existing_branch: true,
+                start_from: None,
             },
         )
         .unwrap();
@@ -2938,12 +3000,18 @@ mod tests {
                 name: "feature",
                 branch: None,
                 use_existing_branch: false,
+                start_from: None,
             },
         );
         assert!(again.unwrap_err().contains("already something"));
         for name in ["", "a/b", "-x", "a b"] {
-            let bad =
-                NewHostWorktree { repo: &repo, name, branch: None, use_existing_branch: false };
+            let bad = NewHostWorktree {
+                repo: &repo,
+                name,
+                branch: None,
+                use_existing_branch: false,
+                start_from: None,
+            };
             assert!(create_worktree(&runner, &bad).is_err(), "{name:?}");
         }
 
@@ -2992,8 +3060,13 @@ mod tests {
         let others = worktree_dest(&home, &clone_dest(&home, "app"), "task");
         let beside = Path::new(&others).parent().unwrap();
         std::fs::create_dir_all(beside).unwrap();
-        let new =
-            NewHostWorktree { repo: &repo, name: "task", branch: None, use_existing_branch: false };
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "task",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
         let made = create_worktree(&runner, &new).unwrap();
         assert_eq!(made.path, worktree_dest(&home, &repo, "task"));
         assert!(Path::new(&made.path).join("a.txt").exists() && !Path::new(&others).exists());
@@ -3014,11 +3087,53 @@ mod tests {
                 name: "offline",
                 branch: None,
                 use_existing_branch: false,
+                start_from: None,
             },
         )
         .unwrap();
         assert_eq!(made.warnings.len(), 1);
         assert!(Path::new(&made.path).join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_new_branch_starts_from_the_one_named_as_the_remote_has_it() {
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        let make = |name: &str, start_from: &str| {
+            create_worktree(
+                &runner,
+                &NewHostWorktree {
+                    repo: &repo,
+                    name,
+                    branch: None,
+                    use_existing_branch: false,
+                    start_from: Some(start_from),
+                },
+            )
+        };
+        let at = |rev: &str| git_ok(&runner, &repo, &["rev-parse", rev], QUICK).unwrap();
+        let made = make("one", "topic").unwrap();
+        assert_eq!((made.branch.as_str(), made.base.as_deref()), ("one", Some("origin/topic")));
+        assert_eq!(at("one"), at("origin/topic"));
+        // One the clone itself has out can be started from too.
+        assert_eq!(make("two", "main").unwrap().base.as_deref(), Some("origin/main"));
+        // One only the clone has.
+        sh(&runner, &repo, "git branch kept origin/topic");
+        assert_eq!(make("three", "kept").unwrap().base.as_deref(), Some("kept"));
+        assert!(make("four", "unpushed").unwrap_err().contains("Push it first"));
+        assert!(make("five", "--all").is_err());
+        let listed = list_worktrees(&runner, &repo).unwrap().worktrees;
+        assert_eq!(listed.len(), 4, "{listed:?}");
+    }
+
+    #[test]
+    fn an_agent_on_a_host_is_told_that_a_jujutsu_repository_is_a_git_one_there() {
+        let said = |vcs, prompt: &str| prompt_on_host(vcs, prompt.to_owned());
+        assert_eq!(said(VcsType::Git, "Fix it"), "Fix it");
+        assert_eq!(said(VcsType::Jj, "Fix it"), format!("Fix it\n\n{GIT_NOT_JJ}"));
+        assert_eq!(said(VcsType::Jj, "/review 12"), "/review 12");
+        assert_eq!(said(VcsType::Jj, " "), " ");
     }
 
     #[test]

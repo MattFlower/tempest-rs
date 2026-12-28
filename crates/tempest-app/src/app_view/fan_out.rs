@@ -1020,7 +1020,8 @@ impl AppView {
                             mgr.repo_settings(&repo.path).prepare_script,
                         )
                     };
-                    let placer = host.as_ref().map(|session_host| {
+                    let placed_by = host.as_ref().filter(|_| repo.can_have_host_worktrees());
+                    let placer = placed_by.map(|session_host| {
                         ContestantPlacer::new(
                             session_host.client(),
                             &paths,
@@ -1091,7 +1092,7 @@ impl AppView {
                                 control.mcp_hint = mcp_binary.is_some();
                                 match control.launch(LaunchAgentParams {
                                     agent: Some(planned.spec.agent),
-                                    prompt: Some(plan.prompt.clone()),
+                                    prompt: Some(created.prompt(repo.vcs_type, &plan.prompt)),
                                     worktree: Some(created.worktree_path.clone()),
                                     cwd_fallback: None,
                                     model: planned.spec.model.clone(),

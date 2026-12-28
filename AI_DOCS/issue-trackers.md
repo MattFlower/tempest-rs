@@ -76,8 +76,10 @@ only: a worktree someone asks for is made where they asked.
   record its link is taken at its word, and the first ticket records its remote.
   Only making a worktree there changes that record, by New Worktree or for a
   ticket: finding a worktree does not say that the clone is the same
-  (`HostFolders::add_repo`, `find_clone`). So one worktree made by hand in a
-  clone whose remote was changed is how the user says it is still the right one.
+  (`HostFolders::add_repo`, `find_clone`). So one worktree made on a host the
+  user chose, in a clone whose remote was changed, is how they say it is still
+  the right one. Where Tempest chose the host, as this Mac is busy, nobody said
+  so, and what is on record stays (`host_worktree_started`).
   If the ticket gets no worktree, the error has what went wrong on each host
   tried, not only the last: the first one's is often what someone has to fix.
   Further lines of an error are indented (`listed_errors`), as what a program

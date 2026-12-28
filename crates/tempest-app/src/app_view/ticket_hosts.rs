@@ -844,9 +844,9 @@ impl TicketHosts {
 /// `Err` when a new ticket is not to be given to `clone`, whose remote is at
 /// `now`, as another project can have been put at its path since. Its remote
 /// has to be the repository's, `ours`, or the one on record. That is another
-/// one where the user linked the clone on purpose, or has made a worktree in it
-/// since its remote changed. With none on record, the link is all there is to
-/// go by.
+/// one where the user linked the clone on purpose, or has chosen its host for a
+/// worktree since its remote changed. With none on record, the link is all there
+/// is to go by.
 fn check_is_same_clone(
     clone: &HostRepo,
     now: Option<&str>,
@@ -858,11 +858,12 @@ fn check_is_same_clone(
     }
     // Its address is not said: it can have that machine's token in it.
     let path = one_line(&clone.path);
+    let host_name = one_line(&clone.machine);
     Err(match now {
         Some(_) => format!(
             "{path} has another remote than it had, and may be another project now. If it is \
-             still the right clone, make one worktree in it with New Worktree, and it gets \
-             tickets again"
+             still the right clone, choose {host_name} in New Worktree and make one worktree \
+             there, and it gets tickets again"
         ),
         None => format!(
             "{path} no longer has a remote it can be known by, and may be another project now. It \

@@ -657,7 +657,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let machine = &request.machine;
-        let kept = HostRepo {
+        let mut kept = HostRepo {
             machine: machine.clone(),
             path: started.repo.clone(),
             name: last_part(&started.repo),
@@ -666,6 +666,17 @@ impl AppView {
             managed: started.cloned == Some(Cloned::New),
         };
         self.core.update(cx, |core, _| {
+            let known = core.host_folders.repo_at(machine, &started.repo);
+            if let Some(on_record) = known.and_then(|known| known.origin.clone())
+                && request.because.is_some()
+                && started.cloned.is_none()
+            {
+                // Tempest chose the host, and did not look at the clone's
+                // remote: another project can have been put at its path, and
+                // tickets must not follow there. Only a user who chose the
+                // host says that it is still the right clone.
+                kept.origin = Some(on_record);
+            }
             core.host_folders.add_repo(kept);
         });
         if started.list_error.is_none() {
@@ -1300,14 +1311,8 @@ mod tests {
         app.apply_listed_worktrees("box", "/r", listed, window, cx);
     }
 
-    /// `/w/task` was asked for in the New Worktree dialog, and made.
-    fn task_is_made(
-        app: &mut AppView,
-        listed: HostListing,
-        list_error: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<AppView>,
-    ) {
+    /// `/w/task`, as asked for in the New Worktree dialog, and as made.
+    fn task(listed: HostListing) -> (HostWorktreeRequest, StartedHostWorktree) {
         let request = HostWorktreeRequest {
             machine: "box".into(),
             repo: Some("/r".into()),
@@ -1329,10 +1334,70 @@ mod tests {
                 warnings: Vec::new(),
             },
             listed,
-            list_error: list_error.map(str::to_owned),
+            list_error: None,
             prepare_error: None,
         };
+        (request, started)
+    }
+
+    fn task_is_made(
+        app: &mut AppView,
+        listed: HostListing,
+        list_error: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<AppView>,
+    ) {
+        let (request, mut started) = task(listed);
+        started.list_error = list_error.map(str::to_owned);
         app.host_worktree_started(&request, started, window, cx);
+    }
+
+    /// A clone's remote was changed on the host, or another project was put at
+    /// its path. A user who chooses the host says that it is the right clone;
+    /// Tempest, choosing it as this Mac is busy, does not.
+    #[gpui_kit::test]
+    fn a_changed_remote_goes_on_record_when_the_user_chose_the_host(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_scratch, view, cx) = super::super::test_support::app_on_repo(cx);
+        let start = std::time::Instant::now();
+        let (had, now) = ("git@example.test:team/app.git", "git@example.test:team/moved.git");
+        let busy = Some("load 20.0 on 8 cores");
+        view.update_in(cx, |app, window, cx| {
+            for (because, cloned, on_record, then) in [
+                (None, None, Some(had), now),
+                (busy, None, Some(had), had),
+                // With none on record there is nothing to go against, as for
+                // a ticket.
+                (busy, None, None, now),
+                // One found where Tempest would clone has the right remote.
+                (busy, Some(Cloned::Found), Some(had), now),
+            ] {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.repos.clear();
+                    core.host_folders.add_repo(HostRepo {
+                        machine: "box".into(),
+                        path: "/r".into(),
+                        name: "r".into(),
+                        local_repo: Some("/here".into()),
+                        origin: on_record.map(RemoteId::of_clone),
+                        managed: false,
+                    });
+                });
+                let (mut request, mut started) = task(listing(start, 0, &["/r", "/w/task"]));
+                request.local_repo = Some("/here".into());
+                request.because = because.map(str::to_owned);
+                started.origin = Some(now.into());
+                started.cloned = cloned;
+                app.host_worktree_started(&request, started, window, cx);
+                let there = app.core.read(cx).host_folders.repo_at("box", "/r").unwrap();
+                assert_eq!(
+                    there.origin,
+                    Some(RemoteId::of_clone(then)),
+                    "{because:?}, {cloned:?}, {on_record:?}"
+                );
+            }
+        });
     }
 
     /// The host is lost once a worktree is made there: only that one is known
@@ -1533,8 +1598,8 @@ mod tests {
 
         // 3. Because this Mac is busy: a host that takes work and has room
         //    gets it, in the clone that is already there. Its remote was
-        //    changed since: that a worktree is made in it all the same says
-        //    that it is still the right one, for tickets too.
+        //    changed since, and stays on record as it was, for tickets not to
+        //    go there: nobody said that it is still the right clone.
         let set_remote = |url: &str| {
             git(std::path::Path::new(&clone), &["remote", "set-url", "origin", url]);
         };
@@ -1564,7 +1629,7 @@ mod tests {
         });
         view.read_with(cx, |app, cx| {
             let [there] = &app.core.read(cx).host_folders.repos[..] else { panic!("one clone") };
-            assert_eq!(there.origin, RemoteId::of("git@example.test:team/moved.git"));
+            assert_eq!(there.origin, RemoteId::of("git@example.test:team/app.git"));
             let said = app.notice.clone_text().unwrap_or_default();
             assert!(said.contains("This Mac is busy (load 40.0 on 4 cores)"), "{said}");
             assert!(!said.contains("cloned"), "{said}");

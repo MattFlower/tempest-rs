@@ -6393,8 +6393,8 @@ mod tests {
             refusal(Some("https://example.test/t0ken/team/other.git")),
             format!(
                 "box: {clone} has another remote than it had, and may be another project now. If \
-                 it is still the right clone, make one worktree in it with New Worktree, and it \
-                 gets tickets again"
+                 it is still the right clone, choose box in New Worktree and make one worktree \
+                 there, and it gets tickets again"
             )
         );
         let why = refusal(None);

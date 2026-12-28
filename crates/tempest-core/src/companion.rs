@@ -558,8 +558,10 @@ mod tests {
     fn nothing_listening_is_said_plainly() {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::of(&Paths::new(dir.path()));
-        // Bind and drop, to find a port nothing listens on.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // The discard port, which the system never hands out. A port that was
+        // bound and dropped may answer still: another program can be given it,
+        // and a child that another test starts holds the socket until it execs.
+        let port = 9;
         // With no certificate there is no daemon to know.
         let error = probe_hello(&files, port, Duration::from_millis(300)).unwrap_err();
         assert!(error.contains("certificate"), "{error}");

@@ -167,13 +167,18 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
 }
 
 /// The first address in `word`, from after its `://`, that is more than a path.
-/// None if both the first of all and the one that `word` ends in are only that.
+/// In JSON each has quotes of its own. If `word` ends in the sign-in of one, only
+/// that counts: what another asks says nothing of where this one leads.
 fn address_that_may_ask(word: &str) -> Option<&str> {
-    let is_path =
-        |text: &str| text.find("://").is_some_and(|at| has_only_a_path(scheme_at_end(&text[..at])));
-    if is_path(word) && word.rsplit(ends_address).next().is_some_and(is_path) {
-        return None;
+    // What follows the first `://`, if a quote is before its scheme.
+    fn quoted(text: &str) -> Option<&str> {
+        let (before, address) = text.split_once("://")?;
+        before.strip_suffix(scheme_at_end(before))?.ends_with('"').then_some(address)
     }
+    let last = word.rfind("\":\"").max(word.rfind("\",\"")).map(|at| &word[at + 2..]);
+    let is_sign_in =
+        |last: &&str| quoted(last).is_some_and(|address| !address.contains(['/', '?', '#']));
+    let word = last.filter(is_sign_in).filter(|_| quoted(word).is_some()).unwrap_or(word);
     word.match_indices("://")
         .find(|(at, _)| !has_only_a_path(scheme_at_end(&word[..*at])))
         .map(|(at, found)| &word[at + found.len()..])
@@ -3003,12 +3008,18 @@ mod tests {
             (r"ssh:\/\/a.test or https://git@b.test/?key=s3cret", "ssh://…@b.test/?…"),
             (
                 r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"https://git@c.test/?k=s3cret"}"#,
-                r#"{"a":"ssh://…@…"}"#,
+                r#"{"a":"ssh://…@c.test/?…"}"#,
             ),
             (
                 r#"{"a":"ssh://a.test","b":"https://b.test/?v=1","c":"ssh://git@c.test/app"}"#,
                 r#"{"a":"ssh://…@c.test/app"}"#,
             ),
+            (r#"["https://b.test/?v=1","ssh://git@c.test/app"]"#, r#"["https://…@c.test/app"]"#),
+            ("ssh://a.test,https://b.test/abc12345678901234@s3cret/t", "ssh://…@…/t"),
+            // However short it is.
+            (r"ssh://a.test https:\/\/b.test/abc12345678901234@s3/t", "ssh://…@…/t"),
+            (r"https://a.test https:\/\/b.test/?pin=@123", "https://…@…"),
+            (r"https://a.test https:\/\/b.test/?pin=@1", "https://…@…"),
             ("https://a.test/?b=\"x://c@s3cret", "https://…@…"),
             ("https://a.test/?b=<ssh://c@s3cret", "https://…@…"),
         ] {

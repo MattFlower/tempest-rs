@@ -148,7 +148,14 @@ impl HostKeys {
         KEPT_HOST_KEYS.get().cloned().unwrap_or_default()
     }
 
+    /// Have `config` ask for these for the agent they were given to, and for
+    /// nothing for any other: what a configuration on the host lists must not
+    /// bring another agent this one's.
     fn name_in(&self, config: &mut AppConfig) {
+        config.claude_env_var_names = None;
+        config.codex_env_var_names = None;
+        config.antigravity_env_var_names = None;
+        config.vibe_env_var_names = None;
         let names = Some(self.values.keys().cloned().collect());
         match self.agent {
             Some(ReviewAgentKind::Claude) => config.claude_env_var_names = names,
@@ -565,9 +572,12 @@ impl Reviews {
     }
 
     fn start(&mut self, args: &Map<String, Value>) -> Result<Value, ControlError> {
-        let worktree = optional_text(args, "worktree")?;
         // Tempest's other tools name a folder on a host with the machine in it.
-        let worktree = match worktree.as_deref().and_then(tempest_core::hosts::parse_host_path) {
+        let worktree = optional_text(args, "worktree")?;
+        let on_machine = worktree.as_deref().and_then(|path| path.strip_prefix("ssh://"));
+        let worktree = match on_machine
+            .map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len())))
+        {
             Some((machine, path)) if self.host.as_deref() == Some(machine) => Some(path.to_owned()),
             Some((machine, _)) => {
                 return Err(ControlError::bad_request(format!(
@@ -956,7 +966,13 @@ mod tests {
         assert_eq!((keys.get("GONE").unwrap(), keys.get("PATH").unwrap()), (None, None));
         assert!(!format!("{keys:?}").contains("s3cret"), "{keys:?}");
         let named = |keys: &HostKeys| {
-            let mut config = AppConfig::default();
+            // The host's own configuration asks for the same name for both.
+            let listed = Some(vec!["TOKEN".to_owned()]);
+            let mut config = AppConfig {
+                claude_env_var_names: listed.clone(),
+                codex_env_var_names: listed,
+                ..Default::default()
+            };
             keys.name_in(&mut config);
             (config.claude_env_var_names, config.codex_env_var_names)
         };

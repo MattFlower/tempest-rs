@@ -886,7 +886,7 @@ const HOST_MCP_ENV: [&str; 16] = [
     "TEMPEST_WORKTREE_PATH",
     "TEMPEST_WORKSPACE_PATH",
     "TEMPEST_HC_SESSION",
-    crate::browser::protocol::BROWSER_TOKEN_ENV,
+    "TEMPEST_BROWSER_TOKEN",
     "HC_TERMINAL_ID",
     "HC_TERMINAL_SOCKET",
 ];

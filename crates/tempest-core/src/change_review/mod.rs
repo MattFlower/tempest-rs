@@ -813,6 +813,17 @@ fn choose_checker(context: &AgentContext<'_>, reviewers: &[ReviewAgentKind; 2]) 
     }
 }
 
+/// What a report says when `other` checked in place of `checker`, which had
+/// `reviewed`, or tried to, or was asked to check only.
+fn checked_instead(other: ReviewAgentKind, checker: ReviewAgentKind, reviewed: bool) -> String {
+    format!(
+        "{} checked the findings, because {} did not {}.",
+        other.display_name(),
+        checker.display_name(),
+        if reviewed { "finish its review" } else { "answer" }
+    )
+}
+
 /// The pairs a pairing reply names, as indices: `{"a":"A1","b":"B2"}` is `(0, 1)`.
 fn parse_pairs(raw: &str) -> Result<Vec<(usize, usize)>, String> {
     let json = extract_json_object(raw)?;
@@ -1431,18 +1442,23 @@ fn run_review_inner(
     let finished = |agent: ReviewAgentKind| {
         agents.iter().zip(&replies).filter(|(kind, _)| **kind == agent).any(|(_, r)| r.0.is_ok())
     };
-    if let Some(other) = agents.iter().copied().find(|agent| finished(*agent)) {
+    let stand_in = agents.iter().copied().find(|agent| finished(*agent));
+    // Who said how the earlier findings stand, which may be the first choice
+    // still when another does the rest.
+    let mut standings_by = checker_agent;
+    if let Some(other) = stand_in {
         if !finished(asked_first) {
             asked_first = other;
         }
-        if agents.contains(&checker_agent) && !finished(checker_agent) {
-            other_checker_because = Some(format!(
-                "{} checked the findings, because {} did not finish its review.",
-                other.display_name(),
-                checker_agent.display_name()
-            ));
+        let no_standing = !standings.is_empty() && standings.iter().all(Result::is_err);
+        // One that was not asked to review is known to be out of reach only
+        // when it answers nothing.
+        let reviewed = agents.contains(&checker_agent);
+        if if reviewed { !finished(checker_agent) } else { no_standing } {
+            other_checker_because = Some(checked_instead(other, checker_agent, reviewed));
             checker_agent = other;
-            if !standings.is_empty() && standings.iter().all(Result::is_err) {
+            if no_standing {
+                standings_by = other;
                 standings = ask_checker(
                     context,
                     checker_agent,
@@ -1642,7 +1658,7 @@ fn run_review_inner(
     let mut harm_failed_batches: Vec<usize> = Vec::new();
     if !asked_about.is_empty() {
         check_cancelled()?;
-        let agent = checker_agent;
+        let mut agent = checker_agent;
         let batches: Vec<&[&Finding]> =
             to_check.chunks(CHECK_BATCH).chain(to_follow.chunks(CHECK_BATCH)).collect();
         let prompts: Vec<String> = batches
@@ -1673,15 +1689,23 @@ fn run_review_inner(
                 t.update(|p| p.check_completed += 1);
             }
         };
-        let answers = ask_checker(
-            context,
-            agent,
-            settings::Stage::Check,
-            worktree,
-            &prompts,
-            parse_checks,
-            &bump_check,
-        );
+        let ask = |agent| {
+            let stage = settings::Stage::Check;
+            ask_checker(context, agent, stage, worktree, &prompts, parse_checks, &bump_check)
+        };
+        let mut answers = ask(agent);
+        // A checker that did not review (only another agent was named) may
+        // turn out only here not to be signed in.
+        if let Some(other) = stand_in
+            && !agents.contains(&agent)
+            && answers.iter().all(Result::is_err)
+        {
+            check_cancelled()?;
+            other_checker_because = Some(checked_instead(other, agent, false));
+            (agent, checker_agent) = (other, other);
+            update_tracker(&|p| p.check_completed = 0);
+            answers = ask(agent);
+        }
         check_duration_ms = check_started.elapsed().as_millis() as u64;
         check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
         // What may be a follow-up is offered only once checked: say so when
@@ -1944,7 +1968,7 @@ fn run_review_inner(
     let round = match (&earlier, owed) {
         (Some(earlier), Some(owed)) => {
             if standings_answered && checker.is_none() {
-                checker = Some(checker_agent.display_name().to_owned());
+                checker = Some(standings_by.display_name().to_owned());
             }
             rereview::carry_architecture(&earlier.report, &mut findings);
             findings.extend(owed.asked);
@@ -1973,7 +1997,7 @@ fn run_review_inner(
             ..Default::default()
         },
     };
-    if checker.is_some() {
+    if checker.as_deref() == Some(checker_agent.display_name()) {
         notes.extend(other_checker_because);
     }
     if idle {

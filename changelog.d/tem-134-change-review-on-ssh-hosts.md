@@ -12,9 +12,9 @@
 
 ### Changed
 
-- **If the agent that checks a review's findings could not finish its own review,
-  the other reviewer checks them.** When Claude was installed but not signed in, for
-  example, every finding was reported as not checked.
+- **If the agent that checks a review's findings cannot be reached, a reviewer that
+  finished checks them.** When Claude was installed but not signed in, for example,
+  every finding was reported as not checked.
 
 ### Fixed
 

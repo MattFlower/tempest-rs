@@ -378,9 +378,17 @@ there. Nothing of it goes through the Mac.
   memory before it takes them out of its environment, and gives them to
   reviewer and checker runs of that same kind only. So a Claude that is signed
   in only by a forwarded `CLAUDE_CODE_OAUTH_TOKEN` can review when Claude
-  asked, and not when Codex did.
+  asked, and not when Codex did. A `config.json` on the host cannot widen that:
+  the lists of names in it are not used there (`HostKeys::name_in`).
 - **Reviewers that are installed but not signed in** are therefore ordinary
-  there: the other one's review stands, and it checks too (below).
+  there: the other one's review stands, and it checks too. Claude is the
+  checker wherever it is installed (`choose_checker`), so without that every
+  finding would come back unchecked. Here and on the Mac alike, a reviewer that
+  finished takes over when the checker failed its own review, or when it was
+  not a reviewer (`--agent codex`) and answers nothing at all. A note says so,
+  and `checker` names whoever did answer. A checker that finished its review
+  and then fails a check is not replaced: that is a slow or broken step, not an
+  agent out of reach.
 - **Reports** are under `~/.local/share/tempest/change-reviews/` on the host
   and are not copied to the Mac. `tempest review show` on the host reads them.
 - **`worktree`** may be given as `ssh://<this machine>/path`, as the other

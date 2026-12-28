@@ -54,27 +54,38 @@ pub(crate) fn redact_with_bearer_tokens<'a>(
     secrets: impl IntoIterator<Item = &'a str>,
 ) -> String {
     let views = views(text, &[json_escape]);
-    let mut found = find_all(&views, secrets);
+    let known = merged(find_all(&views, secrets));
+    let mut found = known.clone();
     for view in &views {
-        found.extend(find_bearer_tokens(&view.text).into_iter().map(|range| view.origin(range)));
+        found.extend(find_bearer_tokens(view, &known).into_iter().map(|range| view.origin(range)));
     }
     without(text, found)
 }
 
-/// `text` with everything in `found` taken out. Ranges that overlap are one.
-fn without(text: &str, mut found: Vec<Range<usize>>) -> String {
-    found.sort_by_key(|range| range.start);
+/// `text` with everything in `found` taken out.
+fn without(text: &str, found: Vec<Range<usize>>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    for range in found {
-        if range.start >= at {
-            out.push_str(&text[at..range.start]);
-            out.push_str(REDACTED);
-        }
-        at = at.max(range.end);
+    for range in merged(found) {
+        out.push_str(&text[at..range.start]);
+        out.push_str(REDACTED);
+        at = range.end;
     }
     out.push_str(&text[at..]);
     out
+}
+
+/// `found` in order, with those that overlap as one.
+fn merged(mut found: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    found.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in found {
+        match merged.last_mut() {
+            Some(last) if range.start < last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
 }
 
 /// Where `secrets` are in the text `views` are of.
@@ -104,6 +115,15 @@ type Decode = fn(&str) -> Option<(char, usize)>;
 impl View {
     fn origin(&self, range: Range<usize>) -> Range<usize> {
         self.origins[range.start]..self.origins[range.end]
+    }
+
+    /// Where what is at `at` ends, if it is in one of `known`: ranges of the
+    /// original, in order.
+    fn end_of_known(&self, at: usize, known: &[Range<usize>]) -> Option<usize> {
+        let origin = self.origins[at];
+        let range = known.get(known.partition_point(|range| range.end <= origin))?;
+        (range.start <= origin)
+            .then(|| at + self.origins[at..].partition_point(|origin| *origin < range.end))
     }
 
     /// This decoded (once more). `None` if there is nothing to decode.
@@ -355,25 +375,38 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// Where the tokens of `Bearer` headers are in `text`.
-fn find_bearer_tokens(text: &str) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
+/// Where the tokens of `Bearer` headers are in `view`. A secret in `known` (see
+/// [`View::end_of_known`]) does not end a token, whatever is in it.
+fn find_bearer_tokens(view: &View, known: &[Range<usize>]) -> Vec<Range<usize>> {
+    let text = view.text.as_str();
+    let mut found: Vec<Range<usize>> = Vec::new();
     // Broken up, the word is hardly anything else, however short it is.
     let word = ['b', 'e', 'a', 'r', 'e', 'r'];
     for header in find_chars(text, &word, true, char::eq_ignore_ascii_case) {
         let gap = Gap::before(&text[header.end..]);
-        let mut at = header.end + gap.len;
-        at += opening_quotes_len(&text[at..]);
-        let mut token = Token::at(&text[at..]);
-        if gap.len == 0 || token.len == 0 || gap.has_break && !token.looks_like_one() {
+        if gap.len == 0 {
             continue;
         }
-        let start = at;
-        at += token.len;
+        let quotes = header.end + gap.len;
+        let start = quotes + opening_quotes_len(&text[quotes..]);
+        if found.last().is_some_and(|last| start < last.end) {
+            // In a token that has the word in it.
+            continue;
+        }
+        let mut token = Token::at(view, start, known);
+        let mut at = start + token.len;
+        // After a quote there can also be what follows the word in quotes
+        // (`"Bearer ": no`), or a message.
+        let is_said = start > quotes
+            && (!token.shown.contains(char::is_alphanumeric)
+                || text[at..].starts_with(char::is_whitespace) && !token.looks_like_one());
+        if token.len == 0 || is_said || gap.has_break && !token.looks_like_one() {
+            continue;
+        }
         // One too long for its line goes on in the next.
         while token.looks_like_one() {
             let gap = Gap::before(&text[at..]);
-            token = Token::at(&text[at + gap.len..]);
+            token = Token::at(view, at + gap.len, known);
             if !gap.has_break || !token.looks_like_one() {
                 break;
             }
@@ -384,9 +417,9 @@ fn find_bearer_tokens(text: &str) -> Vec<Range<usize>> {
     found
 }
 
-/// How long the quotes are that `text` starts with, with any escape sequences
-/// before them. 0 if there are none: an escape sequence right before the token
-/// can have a piece of it.
+/// How long what `text` starts with is up to the last quote before a token,
+/// as in `"`, `\'` or `("`, with any escape sequences. 0 if there is no quote:
+/// an escape sequence right before the token can have a piece of it.
 fn opening_quotes_len(text: &str) -> usize {
     let mut len = 0;
     let mut at = 0;
@@ -394,6 +427,8 @@ fn opening_quotes_len(text: &str) -> usize {
         if matches!(c, '"' | '\'') {
             at += 1;
             len = at;
+        } else if matches!(c, '\\' | '(' | '[' | '{' | '<') {
+            at += 1;
         } else {
             match escape_len(&text[at..]) {
                 0 => break,
@@ -441,23 +476,32 @@ struct Token {
 }
 
 impl Token {
-    fn at(text: &str) -> Self {
+    /// The one at `start` in `view`, with any of `known` in it.
+    fn at(view: &View, start: usize, known: &[Range<usize>]) -> Self {
+        let text = view.text.as_str();
         let mut token = Self { len: 0, shown: String::new() };
-        let mut at = 0;
+        let mut at = start;
         while let Some(c) = text[at..].chars().next() {
-            let escape = escape_len(&text[at..]);
-            if escape > 0 {
+            let end = if let Some(end) = view.end_of_known(at, known) {
+                end
+            } else if let escape @ 1.. = escape_len(&text[at..]) {
                 at += escape;
                 continue;
-            }
-            // A quote in JSON is one with backslashes before it.
-            let quoted = text[at..].trim_start_matches('\\').starts_with(['"', '\'']);
-            if c.is_whitespace() || quoted || matches!(c, ',' | ')' | '}' | ';') {
+            } else if c == '\\' {
+                let rest = text[at..].trim_start_matches('\\');
+                if rest.starts_with(['"', '\'']) {
+                    // A quote in a string.
+                    break;
+                }
+                text.len() - rest.len()
+            } else if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';') {
                 break;
-            }
-            at += c.len_utf8();
-            token.len = at;
-            token.shown.push(c);
+            } else {
+                at + c.len_utf8()
+            };
+            token.shown.push_str(&text[at..end]);
+            at = end;
+            token.len = at - start;
         }
         token
     }
@@ -638,6 +682,16 @@ mod tests {
             (r#""{\"a\":\"Bearer \\\"abc\\\"\"}""#, r#""{\"a\":\"Bearer \\\"[REDACTED]\\\"\"}""#),
             (r"Bea\u001b[0mrer\u001b[0m abc no", r"Bea\u001b[0mrer\u001b[0m [REDACTED] no"),
             (r"Bearer\nIssue not found", r"Bearer\nIssue not found"),
+            // Other quotes in quotes.
+            (r"'Bearer \'abc\'' no", r"'Bearer \'[REDACTED]\'' no"),
+            (r#"Bearer ("abc") no"#, r#"Bearer ("[REDACTED]") no"#),
+            // A quote that ends one, and a message in quotes.
+            (r#"no "Bearer ": not found"#, r#"no "Bearer ": not found"#),
+            (r#"["Basic ","Bearer "]"#, r#"["Basic ","Bearer "]"#),
+            (r#"No bearer "Issue not found""#, r#"No bearer "Issue not found""#),
+            (r#"No bearer "not found""#, r#"No bearer "not found""#),
+            // The word is in a token, or is one.
+            ("Bearer bearer abc no", "Bearer [REDACTED] [REDACTED] no"),
         ] {
             assert_eq!(redact_with_bearer_tokens(text, []), shown, "{text:?}");
         }
@@ -651,9 +705,26 @@ mod tests {
             ("Bearer abc,def no", &["abc,def"], "Bearer [REDACTED] no"),
             ("Bearer abcdef no", &["abc"], "Bearer [REDACTED] no"),
             ("Bearer abc def no", &["Bearer abc def"], "[REDACTED] no"),
+            // What ends a token does not in the middle of a known secret.
+            ("Bearer demo;k9secretrest no", &[";k"], "Bearer [REDACTED] no"),
+            ("Bearer aaaa'bb9tail-1234567 no", &["a'b"], "Bearer [REDACTED] no"),
+            ("Bearer abc x,y9tail no", &["abc x,y"], "Bearer [REDACTED] no"),
+            (r#"{"a":"Bearer p\"q\"9tail"}"#, &["p\"q\""], r#"{"a":"Bearer [REDACTED]"}"#),
         ] {
             assert_eq!(redact_with_bearer_tokens(text, secrets.iter().copied()), shown, "{text:?}");
         }
+    }
+
+    #[test]
+    fn long_output_does_not_take_long() {
+        let start = std::time::Instant::now();
+        for text in
+            [format!("Bearer {}", "\\".repeat(200_000)), "aaaaaaaaaaaaaa1bearer\n".repeat(10_000)]
+        {
+            redact_with_bearer_tokens(&text, ["ptk_demo1234"]);
+        }
+        // Well under a second, where going over it again and again takes many.
+        assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
     }
 
     #[test]

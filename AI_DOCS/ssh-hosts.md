@@ -62,8 +62,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 
 | Part | Where | Does |
 | --- | --- | --- |
-| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
-| `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
+| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, make_plain, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
+| `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `list_again`, `is_there`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
 | `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
 | `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
 | `tempest-control::host_launch` | `prepare_host_agent_launch(_with, _unsaved)`, `probe_host_helpers` | Preparing an agent's command on a host (helpers, hooks, MCP, Keychain only where allowed). The app re-exports it from `host_fs`; `Control::launch_on_machine` uses it for agents the command line starts in host worktrees from this Mac. |
@@ -99,6 +99,21 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   only if it is there by the second answer: what counts is the path, as
   everywhere else, not which worktree the tabs were opened in. One made in the
   moment between that answer and its use still loses them.
+- **The new one can be another repository's.** The listings of the repository it
+  was made from before do not say so, and the other one may be one that nothing
+  asks: it is not kept, or only the first was asked, as after New Worktree or a
+  deletion. So `list_again` also asks what is at each path in doubt, before it
+  lists the first repository again. A worktree of another repository goes to that
+  one, whose listing is used first (`take_over_worktrees`); it is kept as a
+  repository from then on if it was not, as when a folder is added that turns out
+  to be one, and linked to the one here with its remote. A path kept under a link
+  still counts as that repository (`path_kept_under`). A worktree of a bare
+  repository stays as a plain folder (`HostFolders::make_plain`), as such a one
+  does when it is added. The other repository has to list the path: the folder of
+  a worktree that was copied there names a repository too. A path the host cannot
+  tell about (`unsure`) is not closed either; it stays in
+  `host_worktrees_in_doubt` until the answer is used, or it would be asked about
+  again at once, without end.
 - **Where nothing can be closed.** Code that cannot close what is open in a
   worktree (`keep_on_host`, Move Worktree to Host) uses `add_listed`, which
   forgets nothing. So does the New Worktree dialog when `start_worktree` has a

@@ -56,15 +56,6 @@ fn host_systems(systems: &[HostOs]) -> Vec<HostOs> {
     if systems.is_empty() { HostOs::local().into_iter().collect() } else { systems.to_vec() }
 }
 
-/// Whether a folder is there: 0 if so, 1 if not, and 2 when that cannot be
-/// told, as when a folder above it, or above what it links to, may not be
-/// looked into. The `/.` has `ls` follow a link.
-const IS_THERE_SCRIPT: &str = "\
-[ -d \"$1\" ] && exit 0
-said=$(LC_ALL=C ls -d -- \"$1/.\" 2>&1) && exit 0
-case $said in *': No such file or directory' | *': Not a directory') exit 1 ;; esac
-exit 2";
-
 /// Whether a worktree's path is on a host.
 pub(super) fn is_on_host(worktree_path: &str) -> bool {
     hosts::is_host_path(worktree_path)
@@ -1122,15 +1113,8 @@ pub(super) fn usable_clone<'a>(
 
 /// Whether `folder` is there on the machine called `host_name`.
 fn is_there(runner: &dyn HostRunner, host_name: &str, folder: &str) -> Result<bool, String> {
-    let look = ["/bin/sh", "-c", IS_THERE_SCRIPT, "_", folder];
-    match runner.run(&look, None, host_worktrees::QUICK)?.code {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => {
-            let folder = shown_path(folder);
-            Err(format!("{host_name} could not say whether {folder} is there"))
-        }
-    }
+    host_worktrees::is_there(runner, folder)?
+        .ok_or_else(|| format!("{host_name} could not say whether {} is there", shown_path(folder)))
 }
 
 fn last_part(path: &str) -> String {

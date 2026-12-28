@@ -283,6 +283,13 @@ pub trait VcsProvider: Send + Sync {
         self.archive_worktree(name, path)
     }
 
+    /// [`Self::archive_worktree_checked`] for a worktree without uncommitted
+    /// changes whose submodules may go with it. Git keeps one that has any
+    /// unless it is told otherwise.
+    fn archive_clean_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+        self.archive_worktree_checked(name, path, false)
+    }
+
     fn rename_worktree(&self, path: &Path, new_name: &str, new_path: &Path)
     -> Result<(), VcsError>;
 

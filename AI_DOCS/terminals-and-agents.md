@@ -239,8 +239,8 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   it, as after a restart of the app. While a dialog asks, they wait for the answer.
   So they do when the dialog's window is closed. What could not be made again, or not
   after the app was quit while the dialog asked, is not dropped until the worktree is
-  gone (`forget_for_good`): the sign-ins of its agents' browser, and where it was
-  moved to.
+  gone (`forget_for_good`): the sign-ins of its agents' browser, where it was moved
+  to, and pull request comments that wait for an agent to connect.
   Its pull request monitor is resumed with the drafts that were not sent.
 - With a dialog open, the changes are looked for once more before the tabs are ended:
   the user may have had it open for long.
@@ -261,8 +261,10 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   are not in the pull request. Files that no commit has, such as ones too large for
   Jujutsu to take in, are looked for besides, but first: each look takes the files as
   they are into the working-copy commit, so the last one has to be the one checked.
-- Git removes no worktree with submodules in it unless forced. `GitProvider` forces
-  it only after that has failed and a second look has found nothing changed.
+- Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
+  forces it only after that has failed and a second look has found nothing changed.
+  "Keep this one" leaves such a worktree alone (`Removal::Unforced`): a stash or a branch
+  in a submodule may be nowhere else, and `git status` says nothing of it.
 - **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):
   a commit made after the look is on the branch and nowhere else. From a dialog that is
   where it was when the dialog opened. With `UnsavedWork::KeepIf` it is read again

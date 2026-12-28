@@ -7551,6 +7551,7 @@ impl AppCore {
         if self.moved_worktrees.remove(path) {
             self.save_moved_worktrees(cx);
         }
+        self.stop_pr_monitor(path, cx);
         // Views for this worktree have been dropped, so identifier removal is safe.
         self.delete_agent_logins(path);
     }
@@ -7588,7 +7589,7 @@ impl AppCore {
         }
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
-        self.stop_pr_monitor(path, cx);
+        self.pause_pr_monitor(path, cx);
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);

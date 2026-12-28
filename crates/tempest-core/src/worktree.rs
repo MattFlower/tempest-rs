@@ -766,6 +766,24 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
     }
 }
 
+/// What a worktree may have in it that goes with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// Anything, uncommitted changes as well.
+    Forced,
+    /// Submodules, but no uncommitted changes.
+    Clean,
+    /// Neither. Submodules can have stashes and branches that are nowhere else.
+    Unforced,
+}
+
+impl Removal {
+    /// For "Keep this one", which leaves alone what Git does not remove.
+    fn checked(allow_dirty: bool) -> Self {
+        if allow_dirty { Removal::Forced } else { Removal::Unforced }
+    }
+}
+
 /// Why archiving a worktree would lose work, going by [`UnsavedWork::KeepIf`].
 fn work_to_lose(
     provider: &dyn VcsProvider,
@@ -1738,9 +1756,9 @@ impl WorktreeManager {
         let entry = &self.repos[repo_index];
         let worktree = &entry.worktrees[index];
         let script_ran = self.run_archive_script(worktree, script)?;
-        let allow_dirty = match work {
-            UnsavedWork::Discard => true,
-            UnsavedWork::Keep => false,
+        let removal = match work {
+            UnsavedWork::Discard => Removal::Forced,
+            UnsavedWork::Keep => Removal::Clean,
             UnsavedWork::KeepIf(would_lose) => {
                 let provider = entry.provider.as_ref();
                 let path = Path::new(&worktree.path);
@@ -1754,11 +1772,14 @@ impl WorktreeManager {
                 if let Some(why) = work_to_lose(provider, path, would_lose)? {
                     return Err(NotArchived::WouldLoseWork { why, script_ran });
                 }
-                provider.vcs_type() == VcsType::Jj
+                match provider.vcs_type() {
+                    VcsType::Jj => Removal::Forced,
+                    VcsType::Git => Removal::Clean,
+                }
             }
         };
         let policy = expected_branch.map_or(ArchiveBranch::Keep, ArchiveBranch::Expected);
-        self.commit_archive_worktree_with_policy(worktree_id, policy, allow_dirty, None)
+        self.commit_archive_worktree_with_policy(worktree_id, policy, removal, None)
             .map_err(|error| NotArchived::new(error, script_ran))
     }
 
@@ -1842,7 +1863,7 @@ impl WorktreeManager {
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
-            allow_dirty,
+            Removal::checked(allow_dirty),
             Some(expected_identity),
         )
     }
@@ -1891,7 +1912,7 @@ impl WorktreeManager {
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
-            allow_dirty,
+            Removal::checked(allow_dirty),
             expected_identity,
         )
     }
@@ -1900,7 +1921,7 @@ impl WorktreeManager {
         &mut self,
         worktree_id: &str,
         policy: ArchiveBranch,
-        allow_dirty: bool,
+        removal: Removal,
         expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
     ) -> Result<ArchivedWorktree, VcsError> {
         let (repo_index, index) =
@@ -1923,8 +1944,8 @@ impl WorktreeManager {
         }
         // Nothing is left to lose of a directory that is gone, and nothing
         // can be asked about it.
-        let allow_dirty = allow_dirty || is_gone(path);
-        if !allow_dirty && provider.has_uncommitted_changes(path)? {
+        let removal = if is_gone(path) { Removal::Forced } else { removal };
+        if removal != Removal::Forced && provider.has_uncommitted_changes(path)? {
             return Err(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR));
         }
         // Re-check the branch right before removing the worktree, since its
@@ -1949,7 +1970,13 @@ impl WorktreeManager {
                 }
             }
         };
-        provider.archive_worktree_checked(&worktree.name, path, allow_dirty)?;
+        match removal {
+            Removal::Clean => provider.archive_clean_worktree(&worktree.name, path)?,
+            Removal::Forced | Removal::Unforced => {
+                let forced = removal == Removal::Forced;
+                provider.archive_worktree_checked(&worktree.name, path, forced)?;
+            }
+        }
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
         let mut removed_issue_link = None;
         let issue_link_error =
@@ -2609,6 +2636,18 @@ mod tests {
         let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
         let path = Path::new(&worktree.path);
         sh(path, &format!("{allow} update --init"));
+
+        // "Keep this one" leaves it to Git, which keeps one with submodules:
+        // `git status` says nothing of what is stashed in them.
+        sh(&path.join("lib"), "echo stashed > file.txt && git add . && git stash -q");
+        let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let refused = manager
+            .commit_archive_worktree_checked(&worktree.id, None, false, &identity)
+            .unwrap_err();
+        assert!(refused.0.contains("submodules"), "{refused:?}");
+        sh(&path.join("lib"), "git rev-parse -q --verify refs/stash");
+
         let mut archive = || {
             manager.archive_worktree_deleting_branch(
                 &worktree.id,

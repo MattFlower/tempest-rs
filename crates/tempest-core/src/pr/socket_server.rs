@@ -1164,7 +1164,8 @@ mod tests {
         }
         let [event, data, blank] = lines;
         assert_eq!((event.as_str(), blank.as_str()), ("event: new_comment\n", "\n"));
-        Ok(data.trim_start_matches("data: ").trim_end().to_owned())
+        let payload = data.strip_prefix("data: ").and_then(|data| data.strip_suffix('\n'));
+        Ok(payload.expect("one line of data").to_owned())
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {

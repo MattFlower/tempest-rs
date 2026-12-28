@@ -167,13 +167,21 @@ fn without_secrets_at_sign(line: &str) -> Cow<'_, str> {
 }
 
 /// The first address in `word`, from after its `://`. If that is only a path, the
-/// last one, which `word` ends in; none if that is only a path as well.
+/// one with a query that has not ended, as all that follows is in that, or else
+/// the last; none if that is only a path as well.
 fn address_that_may_ask(word: &str) -> Option<&str> {
     let more_than_a_path = |at: usize| {
         let scheme = scheme_at_end(&word[..at]);
         (!has_only_a_path(scheme)).then(|| &word[at + "://".len()..])
     };
-    more_than_a_path(word.find("://")?).or_else(|| more_than_a_path(word.rfind("://")?))
+    if let Some(first) = more_than_a_path(word.find("://")?) {
+        return Some(first);
+    }
+    let ended = word.rfind(ends_address).unwrap_or(0);
+    let mut open = word[ended..].match_indices("://");
+    open.find_map(|(at, _)| more_than_a_path(ended + at))
+        .filter(|address| address.contains(['?', '#']))
+        .or_else(|| more_than_a_path(word.rfind("://")?))
 }
 
 /// An address, from after its `://` or its sign-in, without its query and
@@ -3009,6 +3017,11 @@ mod tests {
             ("ssh://a.test,https://b.test,ssh://deploy1234@c.test/app", "ssh://…@c.test/app"),
             // One in the query of another is a part of that.
             (r#""https://a.test/?args=["b","ssh://git@s3cret"]""#, r#""https://…@…"]""#),
+            ("ssh://a.test,https://b.test/?next=ssh://git@s3cret", "ssh://…@…"),
+            (
+                r#"{"a":"ssh://a.test","b":"https://b.test/?next=ssh://git@s3cret"}"#,
+                r#"{"a":"ssh://…@…"}"#,
+            ),
             ("ssh://a.test,https://b.test/abc12345678901234@s3cret/t", "ssh://…@…/t"),
             // However short it is.
             (r"ssh://a.test https:\/\/b.test/abc12345678901234@s3/t", "ssh://…@…/t"),

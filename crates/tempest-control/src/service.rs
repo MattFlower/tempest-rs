@@ -33,7 +33,7 @@ use tempest_core::fan_out::{
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
 use tempest_core::issue::one_line;
-use tempest_core::placement::{Placed, Placement, Want};
+use tempest_core::placement::{BusyHere, Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::VcsType;
 use tempest_core::worktree::{SourceRepo, StartOnHost, Worktree, WorktreeManager};
@@ -1688,21 +1688,25 @@ impl Control {
                 reservation,
             );
         }
-        let busy_note = match placed.placement {
-            Placement::Here { busy: Some(because) } => Some(match allowed.mode {
-                AutomaticHostsMode::Any => format!(
-                    "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
-                    one_line(&repo.name)
-                ),
-                AutomaticHostsMode::Selected => format!(
-                    "This Mac is busy ({because}), but no SSH host that the settings of {} allow, that takes new worktrees and that keeps a clone of it has room, so it was made here.",
-                    one_line(&repo.name)
-                ),
-                AutomaticHostsMode::ThisMac => format!(
-                    "This Mac is busy ({because}), but the settings of {} keep its work on this Mac, so it was made here.",
-                    one_line(&repo.name)
-                ),
-            }),
+        let busy_note = match &placed.placement {
+            Placement::Here { busy: Some(busy @ BusyHere { because, .. }) } => {
+                Some(match allowed.mode {
+                    AutomaticHostsMode::Any => format!(
+                        "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} {}, so it was made here.",
+                        one_line(&repo.name),
+                        busy.no_room()
+                    ),
+                    AutomaticHostsMode::Selected => format!(
+                        "This Mac is busy ({because}), but no SSH host that the settings of {} allow, that takes new worktrees and that keeps a clone of it {}, so it was made here.",
+                        one_line(&repo.name),
+                        busy.no_room()
+                    ),
+                    AutomaticHostsMode::ThisMac => format!(
+                        "This Mac is busy ({because}), but the settings of {} keep its work on this Mac, so it was made here.",
+                        one_line(&repo.name)
+                    ),
+                })
+            }
             _ => None,
         };
 

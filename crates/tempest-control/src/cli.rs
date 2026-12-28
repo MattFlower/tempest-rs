@@ -54,8 +54,7 @@ impl Io<'_> {
 
     fn json(&mut self, value: &impl Serialize) {
         let text = serde_json::to_value(value)
-            .and_then(|value| serde_json::to_string_pretty(&old_names::add(value)))
-            .unwrap_or_else(|_| "null".to_owned());
+            .map_or_else(|_| "null".to_owned(), |value| terminal_json(&old_names::add(value)));
         let _ = writeln!(self.out, "{text}");
     }
 
@@ -1523,6 +1522,24 @@ pub fn run_with_all(
     }
 }
 
+/// `value` as indented JSON that is safe to print to a terminal. JSON itself
+/// escapes control characters only up to U+001F, and some terminals take
+/// U+009B for the start of an escape sequence, so U+007F to U+009F are
+/// escaped too. They can only be inside strings: whoever reads the JSON gets
+/// the same text.
+pub fn terminal_json(value: &Value) -> String {
+    let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_owned());
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if matches!(c, '\u{7f}'..='\u{9f}') {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Run one command and return the process's exit code. `connect` reaches
 /// herdr-core; it is called only by commands that need it, so `--help`
 /// works with nothing running.
@@ -1567,6 +1584,20 @@ mod tests {
         let mut connect = || Err(ControlError::not_running());
         let code = run(&args, &mut io, &mut connect);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn json_output_has_no_raw_control_characters() {
+        let text: String = ('\0'..='\u{a0}').chain("\\ é 日本 🎉".chars()).collect();
+        let value = json!({ "text": text, "key\u{9b}31m": [text] });
+        let mut out = Vec::new();
+        let mut io = Io { out: &mut out, err: &mut Vec::new(), stdin: &mut &b""[..] };
+        io.json(&value);
+        let printed = String::from_utf8(out).unwrap();
+        assert!(!printed.contains(|c: char| c.is_control() && c != '\n'), "{printed:?}");
+        assert!(printed.contains(r"\u007f\u0080") && printed.contains(r"\u009b"), "{printed}");
+        assert!(printed.contains("\u{a0}") && printed.contains("é 日本 🎉"), "{printed}");
+        assert_eq!(serde_json::from_str::<Value>(&printed).unwrap(), value);
     }
 
     /// A repository whose branch changes one line, a scratch data folder

@@ -381,7 +381,7 @@ impl CreateWorktreeResult {
         let (what, next) = if self.agent_may_be_running {
             (
                 "it is not known whether the agent started in it",
-                "Do not create it again, and list the agents there before launching another",
+                "Do not create it again, and before launching another agent there, list all agents and look for one with that worktreePath",
             )
         } else {
             (

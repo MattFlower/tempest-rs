@@ -310,11 +310,14 @@ fn a_worktree_whose_host_is_lost_before_its_agent_starts_is_told_of() {
     let far_state = scratch.far_home.parent().unwrap();
     let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
     let session = format!("tpf-{}", std::process::id());
+    let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
     let cut = format!(
-        "mv '{state}/link.sh' '{state}/link.off'; XDG_STATE_HOME='{state}' HC_SOCKET='{socket}' HC_SESSION='{session}' '{hc}' server stop",
-        state = far_state.display(),
-        socket = tempest_hc::scratch_socket(far_state, &session).display(),
-        hc = hc.display(),
+        "mv {} {}; XDG_STATE_HOME={} HC_SOCKET={} HC_SESSION={session} {} server stop",
+        quoted(&far_state.join("link.sh")),
+        quoted(&far_state.join("link.off")),
+        quoted(far_state),
+        quoted(&tempest_hc::scratch_socket(far_state, &session)),
+        quoted(&hc),
     );
     let settings = tempest_core::config::RepoSettings { prepare_script: cut, ..Default::default() };
     scratch.control().manager().save_repo_settings(&scratch.repo(), &settings).unwrap();

@@ -153,7 +153,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "create_worktree",
-            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it. If the worktree is made but the agent cannot be started, the answer is an error with code agent_launch_failed that still has the worktree, and launchError saying why the agent is not running. Do not create it again; call launch_agent with worktree set to its path. With agentMayBeRunning=true the agent may have started after all: look with list_agents first.",
+            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it. If the worktree is made but the agent cannot be started, the answer is an error with code agent_launch_failed that still has the worktree, and launchError saying why the agent is not running. Do not create it again; call launch_agent with worktree set to its path. With agentMayBeRunning=true the agent may have started after all: first call list_agents with all=true and look for one with that worktreePath.",
             false,
             json!({
                 "name": text("Name for the new worktree (one plain directory name, without spaces). Required unless from_pr or from_issue is provided."),

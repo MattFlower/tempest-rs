@@ -137,7 +137,7 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         let (what, next) = if result.agent_may_be_running {
             (
                 "it is not known whether the agent started in it",
-                "Look for it with `tempest agent list --all` before starting another there.",
+                "Before starting another there, look for one with that worktreePath in `tempest agent list --all --json`.",
             )
         } else {
             (
@@ -893,12 +893,15 @@ mod tests {
         let unsure = CreateWorktreeResult { agent_may_be_running: true, ..alone };
         let shown = created_worktree(&unsure);
         assert!(shown.contains("it is not known whether the agent started in it"), "{shown}");
-        assert!(shown.ends_with("before starting another there."), "{shown}");
+        assert!(shown.ends_with("worktreePath in `tempest agent list --all --json`."), "{shown}");
         let answer = unsure.to_json();
         assert_eq!(answer["agentMayBeRunning"], true);
         let error = answer["error"].as_str().unwrap();
         assert!(!error.contains("could not be started"), "{error}");
-        assert!(error.contains("list the agents there before launching another"), "{error}");
+        assert!(
+            error.contains("list all agents and look for one with that worktreePath"),
+            "{error}"
+        );
         let quiet = LaunchAgentResult { notify_on_complete: false, ..launched() };
         assert!(launched_agent(&quiet).contains("  notify:    off (turn completion suppressed)"));
         assert!(!launched_agent(&launched()).contains("notify:"));

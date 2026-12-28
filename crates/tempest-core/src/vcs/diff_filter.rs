@@ -2,6 +2,9 @@
 //! worktree diff statistics, and parsing `git diff --numstat -z` records.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use super::{DiffStats, Tool};
@@ -305,20 +308,22 @@ pub(super) fn linguist_attrs_at(
     base: &str,
     paths: &[u8],
 ) -> Option<Vec<u8>> {
-    let check = |from: &[&str], env: &[(&str, &str)]| {
+    let check = |from: &[&str], env: &[(&str, &OsStr)]| {
         let ask = ["--stdin", "-z", "linguist-generated", "linguist-vendored"];
         let args = [options, &["check-attr"], from, &ask].concat();
         git.run_with_env_raw(&args, cwd, env, Some(paths)).ok()
     };
     let (mut code, mut stdout, _) = check(&["--source", base], &[])?;
     // An option it does not know: a git before 2.40 has no `--source`. It can read
-    // them from an index, so it is given one of that commit.
+    // them from an index, so it is given one of that commit, in a folder that no
+    // other account can read.
     if code == 129 {
-        let scratch = tempfile::tempdir().ok()?;
+        let private = Permissions::from_mode(0o700);
+        let scratch = tempfile::Builder::new().permissions(private).tempdir().ok()?;
         let index = scratch.path().join("index");
-        let env = [("GIT_INDEX_FILE", index.to_str()?)];
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let read_tree = [options, &["read-tree", base]].concat();
-        if git.output_with_env(&read_tree, cwd, &env).ok()?.code != 0 {
+        if git.run_with_env_raw(&read_tree, cwd, &env, None).ok()?.0 != 0 {
             return None;
         }
         (code, stdout, _) = check(&["--cached"], &env)?;

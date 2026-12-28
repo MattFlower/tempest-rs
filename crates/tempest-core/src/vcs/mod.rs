@@ -15,6 +15,7 @@ pub mod jj_changes;
 pub use git::GitProvider;
 pub use jj::{JjProvider, parse_workspace_name};
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -502,7 +503,8 @@ impl Tool {
         env: &[(&str, &str)],
         input: Option<&[u8]>,
     ) -> Result<Output, VcsError> {
-        let (code, stdout, stderr) = self.run_with_env_raw(args, cwd, env, input)?;
+        let env: Vec<_> = env.iter().map(|(name, value)| (*name, OsStr::new(*value))).collect();
+        let (code, stdout, stderr) = self.run_with_env_raw(args, cwd, &env, input)?;
         Ok(Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
     }
 
@@ -510,7 +512,7 @@ impl Tool {
         &self,
         args: &[&str],
         cwd: &Path,
-        env: &[(&str, &str)],
+        env: &[(&str, &OsStr)],
         input: Option<&[u8]>,
     ) -> Result<(i32, Vec<u8>, String), VcsError> {
         use std::io::Write;
@@ -1102,9 +1104,9 @@ pub(crate) mod test_support {
         use std::os::unix::fs::PermissionsExt;
         const GIT: &str = r#"#!/bin/sh
 PATH=${PATH#*:}
-case " $* " in
-*' check-attr --source '*) echo "error: unknown option \`source'" >&2; exit 129 ;;
-esac
+for arg; do
+  [ "$arg" != --source ] || { echo "error: unknown option \`source'" >&2; exit 129; }
+done
 exec git "$@"
 "#;
         let bin = dir.join("old-git");

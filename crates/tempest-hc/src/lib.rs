@@ -679,6 +679,16 @@ fn hc_version(said: &str) -> Option<[u32; 3]> {
     version_numbers(said.trim().strip_prefix("hc ")?)
 }
 
+/// The first core that withdraws a waiting `terminal.send` when whoever sent
+/// it hangs up.
+const WITHDRAWS_FROM: [u32; 3] = [0, 1, 20];
+
+/// [`HcClient::withdraws_on_hang_up`], for a core reached some other way that
+/// says it is of `version`.
+pub fn version_withdraws_on_hang_up(version: &str) -> bool {
+    version_numbers(version).is_some_and(|version| version >= WITHDRAWS_FROM)
+}
+
 /// The numbers of a version: `0.1.22`.
 fn version_numbers(version: &str) -> Option<[u32; 3]> {
     // Without what can follow the numbers, as in `0.2.0-beta.1`.
@@ -1305,7 +1315,7 @@ impl HcClient {
     /// the running core that is asked, not the `hc` on `PATH`. One whose
     /// version cannot be told is taken not to.
     pub fn withdraws_on_hang_up(&self) -> bool {
-        self.inner.version.is_some_and(|version| version >= [0, 1, 20])
+        self.inner.version.is_some_and(|version| version >= WITHDRAWS_FROM)
     }
 
     /// Close the connection now, for every copy of this client. A call
@@ -2038,6 +2048,10 @@ mod tests {
             assert_eq!(hc_version(unknown), None, "{unknown:?}");
         }
         assert_eq!(version_numbers("0.1.22"), Some([0, 1, 22]), "as a core says it");
+        assert!(version_withdraws_on_hang_up("0.1.20") && version_withdraws_on_hang_up("0.2.0"));
+        for old_or_unknown in ["0.1.19", "0.1.9", "", "new"] {
+            assert!(!version_withdraws_on_hang_up(old_or_unknown), "{old_or_unknown:?}");
+        }
     }
 
     #[test]

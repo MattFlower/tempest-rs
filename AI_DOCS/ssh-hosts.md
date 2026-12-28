@@ -64,7 +64,7 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 | --- | --- | --- |
 | `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostListing`, `HostFolders::{add_repo, sync_worktrees, add_listed, hand_over, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
 | `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `list_again`, `is_there`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
-| `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
+| `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `place_here_if_free` / `attach` / `release` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
 | `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
 | `tempest-control::host_launch` | `prepare_host_agent_launch(_with, _unsaved)`, `probe_host_helpers` | Preparing an agent's command on a host (helpers, hooks, MCP, Keychain only where allowed). The app re-exports it from `host_fs`; `Control::launch_on_machine` uses it for agents the command line starts in host worktrees from this Mac. |
 | `tempest-app/src/app_view/host_repos.rs` | `HcRunner`, `PlaceState`, `host_worktree_request`, `start_host_worktree`, `sync_host_repos`, `remove_host_worktree`, `remove_host_repo`, `render_host_repo`, `render_place` | The app's side. |
@@ -446,7 +446,10 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **From the command line.** `Control::create_worktree` places plain new
   worktrees of Git repositories, and of Jujutsu ones with a `.git` folder (`place`: auto, here, or a host's name)
   with `place_new_worktree`, which measures the hosts only when this Mac is
-  busy. A host is a candidate only if it is connected, takes work, is allowed
+  busy. It finds that out with `place_here_if_free`, which reserves the room in
+  the same step: were it only looked at first, two made at once could both find
+  the last room here, and the second would be decided on without the hosts
+  (TEM-190). A host is a candidate only if it is connected, takes work, is allowed
   by the repository's settings, and keeps a clone of the repository
   (`HostFolders::repo_for`: linked to it, or with the same remote) — the
   command line reads `hosts.json` but never writes it, since the app holds it

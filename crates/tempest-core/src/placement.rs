@@ -442,11 +442,6 @@ pub fn counted(paths: &Paths, snapshot: &Snapshot) -> Snapshot {
     with_reservations(snapshot, &ledger)
 }
 
-/// What [`place`] would choose now, without reserving anything.
-pub fn preview(paths: &Paths, snapshot: &Snapshot) -> Placement {
-    decide(&counted(paths, snapshot), &Want::Auto)
-}
-
 /// A placement, and the reservation that holds its machine's room.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
@@ -824,7 +819,7 @@ mod tests {
         let counted = counted(&paths, &snapshot);
         assert_eq!(counted.hosts[0].load.unwrap().committed_working(), 1);
         assert_eq!(counted.hosts[1].load.unwrap().starting, 0);
-        assert_eq!(preview(&paths, &snapshot).machine(), Some("b"));
+        assert_eq!(place(&paths, &snapshot, &Want::Auto).placement.machine(), Some("b"));
     }
 
     #[test]

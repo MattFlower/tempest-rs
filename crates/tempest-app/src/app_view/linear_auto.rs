@@ -4974,9 +4974,12 @@ mod tests {
         };
         let own = "git@example.test:team/app.git";
         assert_eq!(made.made_from, MadeFrom::remote(own));
-        // One without a remote is known by what is in it.
+        // One that was linked without a remote is known by what is in it.
         tempest_core::placement::release_worktree(&paths, &made.path);
         set_remote(None);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.repos[0].origin = None);
+        });
         let without = make("TEM-2", cx);
         let known = |path: &str, made_from: &MadeFrom, cx: &mut gpui_kit::VisualTestContext| {
             let hosts = ticket_hosts(cx);
@@ -5089,8 +5092,15 @@ mod tests {
         assert_eq!(agents(), 1);
 
         // 4. An agent that was started is there, whatever has become of the
-        //    remote: its worktree is only listed.
+        //    remote: its worktree is only listed. That does not make the clone
+        //    one for new tickets: the remote on record stays.
         set_remote(Some(another));
+        let on_record = crate::app_view::ticket_hosts::on_record(own);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.repos[0].origin.clone_from(&on_record);
+            });
+        });
         for started in [false, true] {
             record(&made.made_from, started);
             if started {
@@ -5107,6 +5117,7 @@ mod tests {
         view.read_with(cx, |app, cx| {
             let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
             assert!(!told.contains("Could not list"), "{told}");
+            assert_eq!(app.core.read(cx).host_folders.repos[0].origin, on_record);
         });
     }
 
@@ -5653,6 +5664,135 @@ mod tests {
         // `box` was tried, and is not again in this poll.
         let why = hosts.place(&linux).err().expect("no room for another");
         assert!(why.contains("vps is busy") && !why.contains("box"), "{why}");
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_goes_to_another_host_when_a_known_clone_was_replaced(cx: &mut TestAppContext) {
+        use crate::app_view::ticket_hosts::on_record;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tr", &scratch, &view, cx) else {
+            return;
+        };
+        let _other = host.add_machine("vps");
+        let (_fake, repo) = connect(&view, cx);
+        let hosts = |taking_work: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.config.placement.as_mut().unwrap().max_working_agents = Some(2);
+                    core.machines = host.client.machines().unwrap();
+                    core.pretend_linux("vps", &home);
+                    core.host_folders.set_takes_work(taking_work, true);
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                })
+            })
+        };
+        let clone = format!("{home}/srv/app");
+        let remote = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        git(&scratch.repo, &["clone", "-q", &remote, &clone]);
+        let set_remote = |url: &str| git(Path::new(&clone), &["remote", "set-url", "origin", url]);
+        let (own, other) = ("git@example.test:team/app.git", "git@example.test:team/other.git");
+        // What is known of the clone: whether the sidebar links it to the
+        // repository, and the remote it had.
+        let know = |linked: bool, had: Option<&str>, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    let known = json!({
+                        "machine": "box", "path": clone, "name": "app",
+                        "localRepo": linked.then_some(&repo.path), "remoteId": had.and_then(on_record),
+                    });
+                    core.host_folders.repos.clear();
+                    core.host_folders.add_repo(serde_json::from_value(known).unwrap());
+                })
+            });
+        };
+        // With one of the two places on `vps` held, `box` has more room and
+        // is chosen first.
+        let linux = [HostOs::Linux];
+        let _held = hosts("vps", cx).place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let made = std::cell::Cell::new(0);
+        let make = |cx: &mut gpui_kit::VisualTestContext| {
+            let hosts = hosts("box", cx);
+            let place = hosts.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+            made.set(made.get() + 1);
+            let id = format!("TEM-{}", made.get());
+            let made = make_on_linux(&hosts, place, &ticket(&id, &format!("me/{id}")));
+            if let Ok(made) = &made {
+                tempest_core::placement::release_worktree(&paths, &made.path);
+            }
+            made
+        };
+        let there = || {
+            let out = std::process::Command::new("git")
+                .args(["for-each-ref", "--format=%(refname:short)", "refs/heads/me"])
+                .current_dir(&clone)
+                .output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+
+        // 1. Another repository was cloned there since: the ticket goes to
+        //    the other host, and nothing is made in that repository. A path
+        //    there names a repository as well as an address does.
+        let mirrors = ["/srv/mirrors/app.git", "/srv/mirrors/other.git"];
+        for (linked, had, now) in
+            [(true, own, other), (false, own, other), (true, mirrors[0], mirrors[1])]
+        {
+            set_remote(now);
+            know(linked, Some(had), cx);
+            let made = make(cx).unwrap_or_else(|why| panic!("{why}"));
+            assert!(made.path.starts_with("ssh://vps/"), "{linked}, {had}, {now}: {}", made.path);
+            assert_eq!(there(), "");
+        }
+
+        // 2. Where no other host can take it, what is wrong is said, without
+        //    the address: it can have a token in it.
+        let blocked = Path::new(&home).join("tempest/repos/app");
+        let away = Path::new(&home).join("away");
+        std::fs::rename(&blocked, &away).unwrap();
+        std::fs::write(&blocked, "").unwrap();
+        know(true, Some(own), cx);
+        let mut refusal = |remote: Option<&str>| {
+            match remote {
+                Some(url) => set_remote(url),
+                None => git(Path::new(&clone), &["remote", "remove", "origin"]),
+            }
+            let why = make(cx).err().expect("no worktree");
+            why.lines().next().unwrap().to_owned()
+        };
+        assert_eq!(
+            refusal(Some("https://example.test/t0ken/team/other.git")),
+            format!(
+                "box: {clone} has another remote than it had, and may be another project now. If \
+                 it is still the right clone, make one worktree in it with New Worktree, and it \
+                 gets tickets again"
+            )
+        );
+        let why = refusal(None);
+        assert!(why.starts_with(&format!("box: {clone} no longer has a remote")), "{why}");
+        assert_eq!(there(), "");
+        git(Path::new(&clone), &["remote", "add", "origin", other]);
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::rename(&away, &blocked).unwrap();
+
+        // 3. The clone is used while its remote is the repository's, however
+        //    it is written and whatever is on record, or the one it was linked
+        //    with. Without one on record, the link is all there is to go by,
+        //    and the first ticket puts it there.
+        for (now, had) in [
+            (own, Some(own)),
+            ("https://example.test/team/app", Some(own)),
+            (own, Some(other)),
+            (other, Some(other)),
+            (mirrors[1], Some(mirrors[1])),
+            (other, None),
+        ] {
+            set_remote(now);
+            know(true, had, cx);
+            let made = make(cx).unwrap_or_else(|why| panic!("{why}"));
+            assert!(made.path.starts_with("ssh://box/"), "{now}, {had:?}: {}", made.path);
+            assert_eq!(made.kept.repo.origin, on_record(now));
+        }
     }
 
     #[gpui_kit::test]

@@ -975,7 +975,8 @@ pub struct HostRepo {
     /// repository's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_repo: Option<String>,
-    /// Where it was cloned from, as the machine's git says (`origin`). Not
+    /// Where it was cloned from, as the machine's git says (`origin`), when it
+    /// was last known to be the same project as `local_repo`, if linked. Not
     /// the address, which can hold that machine's token. Tempest saved that up
     /// to 0.55, as `origin`: see [`HostFolders::load_to_keep`].
     #[serde(default, rename = "remoteId", skip_serializing_if = "Option::is_none")]
@@ -1108,6 +1109,10 @@ impl HostFolders {
             if let Some(serde_json::Value::String(origin)) = repo.remove("origin") {
                 has_addresses = true;
                 repo.insert("remoteId".to_owned(), serde_json::json!(RemoteId::of_clone(&origin)));
+            } else if repo.get("remoteId").is_some_and(|id| id == "") {
+                // Builds between 0.55.1 and the next release saved this for any
+                // path on the machine, so it does not say which one it was.
+                repo.remove("remoteId");
             }
         }
         let mut folders: HostFolders = serde_json::from_value(saved).ok()?;
@@ -1379,7 +1384,9 @@ impl HostFolders {
 
     /// Keep a repository on a machine, by its main checkout. One already
     /// kept is updated: it keeps its name, and its link to a repository
-    /// here unless a new one is given.
+    /// here unless a new one is given. Without one, a linked repository keeps
+    /// the remote on record too: another project can have been put at its path,
+    /// and tickets for the repository here must not go there.
     pub fn add_repo(&mut self, repo: HostRepo) -> Option<&HostRepo> {
         host_path(&repo.machine, &repo.path)?;
         let at = self
@@ -1389,7 +1396,9 @@ impl HostFolders {
         let at = match at {
             Some(at) => {
                 let kept = &mut self.repos[at];
-                kept.origin = repo.origin.or(kept.origin.take());
+                if repo.local_repo.is_some() || kept.local_repo.is_none() {
+                    kept.origin = repo.origin.or(kept.origin.take());
+                }
                 kept.local_repo = repo.local_repo.or(kept.local_repo.take());
                 kept.managed |= repo.managed;
                 at
@@ -3650,6 +3659,10 @@ mod tests {
         let again = kept.repo_at("box", "/srv/app").unwrap();
         assert_eq!(again.local_repo.as_deref(), Some("/Users/me/code/app"));
         assert!(again.managed && again.origin.is_some());
+        // What is found at its path does not say that it is the one linked.
+        let other = RemoteId::of("git@example.com:team/other.git");
+        kept.add_repo(HostRepo { local_repo: None, origin: other, ..repo.clone() });
+        assert_eq!(kept.repo_at("box", "/srv/app").unwrap().origin, repo.origin);
         // Its remote can be changed there to one that is only on that machine.
         let url = Some("https://example.com/team/app");
         assert!(kept.repo_for("box", "/elsewhere", url).is_some());
@@ -3744,6 +3757,15 @@ mod tests {
         );
         // One without an id is not that of an address that has none either.
         assert_eq!(found("/srv/git/s3cret.git"), None);
+
+        // Two paths on the machine are two repositories. An empty id was once
+        // saved for all of them, and says nothing.
+        let on_record = |path: &str| loaded.repo_at("box", path).unwrap().origin.clone();
+        assert_eq!(on_record("/srv/local"), Some(RemoteId::of_clone("/srv/git/s3cret.git")));
+        assert_ne!(on_record("/srv/local"), Some(RemoteId::of_clone("/srv/git/other.git")));
+        let empty = r#"{"repos":[{"machine":"box","path":"/r","name":"r","remoteId":""}]}"#;
+        std::fs::write(&file, empty).unwrap();
+        assert_eq!(HostFolders::load(&paths).repo_at("box", "/r").unwrap().origin, None);
 
         // With none in it, or when it cannot be understood, it is not written.
         for text in [cleaned.replace("  ", " "), r#"{"repos":[{"origin":"a@b:c"}]}"#.to_owned()] {

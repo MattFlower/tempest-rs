@@ -138,7 +138,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     cloned at all (`clone_name`).
   - *The host's* are in its Git's settings. `hosts.json` has no address:
     `HostRepo::origin` is a `RemoteId`, a digest of the normalized one, equal
-    for two addresses exactly when `same_remote` is true of them. It is saved as
+    for two addresses exactly when `same_remote` is true of them. That of a path
+    on the machine itself is equal only to the same path's. It is saved as
     `remoteId`. Up to 0.55 the address was, as `origin`; one that is read is
     turned into an id, and `HostFolders::load_to_keep` takes it out of the file
     when the app starts.

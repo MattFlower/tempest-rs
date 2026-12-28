@@ -14,6 +14,7 @@ use gpui_kit::{
     MouseButton, Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img,
     prelude::*, px,
 };
+use tempest_control::placement::ReservationGuard;
 use tempest_core::config::{
     AutomaticHosts, IssueTracker, LinearRepoConfig, LinearTicketScope, PerTracker, RepoSettings,
 };
@@ -1283,6 +1284,9 @@ impl AppView {
                             let repo_id = repo_id.clone();
                             cx.background_executor()
                                 .spawn(async move {
+                                    // Let go if it fails: the dialog, which lets go
+                                    // of it too, can be closed by then.
+                                    let room = ReservationGuard::new(&paths, reservation);
                                     let mut manager = manager.lock();
                                     let branch = (!branch.is_empty()).then_some(branch.as_str());
                                     let created = manager.create_worktree(
@@ -1291,13 +1295,7 @@ impl AppView {
                                         branch,
                                         use_existing,
                                     )?;
-                                    if let Some(reservation) = &reservation {
-                                        tempest_core::placement::attach(
-                                            &paths,
-                                            reservation,
-                                            &created.worktree.path,
-                                        );
-                                    }
+                                    room.attach(&created.worktree.path);
                                     Ok::<_, VcsError>((created, manager.worktrees(&repo_id)))
                                 })
                                 .await

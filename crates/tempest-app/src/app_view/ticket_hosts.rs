@@ -355,15 +355,7 @@ impl TicketHosts {
                 )
             });
         }
-        let origin = origin.ok_or("this repository has no remote for a host to clone it from")?;
-        if host_worktrees::may_hold_token(origin) {
-            return Err(format!(
-                "{host_name} has no clone of this repository, and its remote's address, {}, looks \
-                 like it has a token in it. Make one worktree on {host_name} with New Worktree, \
-                 which asks before it sends the address",
-                host_worktrees::shown_address(origin)
-            ));
-        }
+        check_may_clone(machine, origin)?;
         Ok(None)
     }
 
@@ -605,7 +597,16 @@ impl TicketHosts {
         }
         let runner = self.runner(machine)?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
-        let (main, cloned) = match self.clone_on(machine, origin.as_deref())? {
+        let mut known = self.clone_on(machine, origin.as_deref())?;
+        // One Tempest made can be deleted there by the user, and is made again.
+        if let Some(clone) = known
+            && clone.managed
+            && !is_there(&*runner, &one_line(machine), &clone.path)?
+        {
+            check_may_clone(machine, origin.as_deref())?;
+            known = None;
+        }
+        let (main, cloned) = match known {
             Some(known) => {
                 // `start_worktree` asks too, but by then no other host is tried.
                 let there = host_worktrees::probe_main_checkout(&*runner, &known.path)?;
@@ -871,17 +872,7 @@ impl TicketHosts {
         }
         let runner = self.runner(machine)?;
         let runner = runner.as_ref();
-        let is_there = |folder: &str| {
-            let look = ["/bin/sh", "-c", IS_THERE_SCRIPT, "_", folder];
-            match runner.run(&look, None, host_worktrees::QUICK)?.code {
-                Some(0) => Ok(true),
-                Some(1) => Ok(false),
-                _ => {
-                    let folder = shown_path(folder);
-                    Err(format!("{host_name} could not say whether {folder} is there"))
-                }
-            }
-        };
+        let is_there = |folder: &str| is_there(runner, &host_name, folder);
         // A program cannot be started in a folder that is not there, which
         // would read as the host not answering.
         if !is_there(folder)? {
@@ -1037,6 +1028,34 @@ impl TicketHosts {
     #[cfg(test)]
     pub fn touched_host(&self, machine: &str) -> bool {
         self.systems.borrow().contains_key(machine) || self.has_agent.borrow().contains_key(machine)
+    }
+}
+
+/// `Err` when `machine` is not to be told to clone a repository from `origin`.
+fn check_may_clone(machine: &str, origin: Option<&str>) -> Result<(), String> {
+    let origin = origin.ok_or("this repository has no remote for a host to clone it from")?;
+    if host_worktrees::may_hold_token(origin) {
+        let host_name = one_line(machine);
+        return Err(format!(
+            "{host_name} has no clone of this repository, and its remote's address, {}, looks \
+             like it has a token in it. Make one worktree on {host_name} with New Worktree, \
+             which asks before it sends the address",
+            host_worktrees::shown_address(origin)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `folder` is there on the machine called `host_name`.
+fn is_there(runner: &dyn HostRunner, host_name: &str, folder: &str) -> Result<bool, String> {
+    let look = ["/bin/sh", "-c", IS_THERE_SCRIPT, "_", folder];
+    match runner.run(&look, None, host_worktrees::QUICK)?.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let folder = shown_path(folder);
+            Err(format!("{host_name} could not say whether {folder} is there"))
+        }
     }
 }
 

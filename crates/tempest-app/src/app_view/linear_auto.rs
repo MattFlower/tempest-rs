@@ -5506,6 +5506,13 @@ mod tests {
         //    The clone stays, and is Tempest's.
         let clone = far("tempest/repos/app").display().to_string();
         wait_for_made_clone(&paths, &clone, cx);
+        //    Once the user has deleted it, the next ticket has it made again.
+        std::fs::remove_dir_all(&clone).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("the user is told");
+        assert!(error.starts_with(&format!("TEM-1: Could not start agent: {missing}")), "{error}");
+        assert!(Path::new(&clone).join(".git").exists());
+        wait_for_made_clone(&paths, &clone, cx);
 
         // 2. Where it cannot be taken back, as git there locks it, it is
         //    prepared and the agent started, without the images. This time only

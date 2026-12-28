@@ -423,13 +423,13 @@ impl SavedPrompt<'_> {
     /// Take the file away again, for an agent that is not started after all. It
     /// stays if the machine cannot be reached.
     pub fn remove(self) {
-        self.0.remove();
+        let _ = self.0.run(windows_agent::REMOVE_PROMPT_FOLDER_SCRIPT);
     }
 }
 
 impl<'a> PromptToSave<'a> {
     /// Write the file, before the agent is started. If that fails, nothing of
-    /// it is left there.
+    /// the prompt is left there.
     pub fn save(self) -> Result<SavedPrompt<'a>, String> {
         let machine = self.machine;
         if let Some(approved) = self.approved_target {
@@ -440,25 +440,21 @@ impl<'a> PromptToSave<'a> {
                 ));
             }
         }
-        self.write().inspect_err(|_| self.remove())?;
-        Ok(SavedPrompt(self))
-    }
-
-    fn write(&self) -> Result<(), String> {
-        let PromptToSave { client, machine, folder, .. } = *self;
+        // Until this has made the folder, there is none of its own to take away.
         let made = self.run(windows_agent::MAKE_PROMPT_FOLDER_SCRIPT)?;
         if !made.succeeded() {
             let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
             return Err(format!("The prompt could not be saved on {machine}: {said}"));
         }
-        let path = format!("{folder}/{}", windows_agent::saved_prompt_path(&self.name));
-        HostImageFolder { client, machine, worktree: folder }
-            .write(std::path::Path::new(&path), self.prompt.as_bytes())
-            .map_err(|error| format!("The prompt could not be saved: {error}"))
-    }
-
-    fn remove(&self) {
-        let _ = self.run(windows_agent::REMOVE_PROMPT_FOLDER_SCRIPT);
+        let path = format!("{}/{}", self.folder, windows_agent::saved_prompt_path(&self.name));
+        let written = HostImageFolder { client: self.client, machine, worktree: self.folder }
+            .write(std::path::Path::new(&path), self.prompt.as_bytes());
+        let saved = SavedPrompt(self);
+        if let Err(error) = written {
+            saved.remove();
+            return Err(format!("The prompt could not be saved: {error}"));
+        }
+        Ok(saved)
     }
 
     /// Run one of the scripts for a prompt's own folder.

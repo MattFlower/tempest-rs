@@ -1028,9 +1028,12 @@ mod tests {
         assert!(!told.contains("did not get"), "{told}");
 
         // The prompt on record has all the comments, and is not given up for
-        // one that would lack some.
-        leave(0);
+        // one that would lack some. Without any there is nothing to lack.
         ptrack.set_comments_error(Some("busy"));
+        leave(0);
+        let (prompt, _) = poll(in_linear_now(), cx);
+        assert!(prompt.contains("/issue-images-3/image-1.png (image.png, "), "{prompt}");
+        leave(1);
         let (prompt, told) = poll(in_linear_now(), cx);
         assert!(!file.exists());
         assert_eq!(prompt, "As it was on record");
@@ -1044,7 +1047,7 @@ mod tests {
         let comment = comment_json("c1", "Matt", "![gone](/images/20)", "2026-12-27T10:00:00.000Z");
         ptrack.add_comment("PTR-1", comment);
         let (prompt, told) = poll(in_linear_now(), cx);
-        assert!(prompt.contains("/issue-images-3/image-1.png (image.png, "), "{prompt}");
+        assert!(prompt.contains("/issue-images-4/image-1.png (image.png, "), "{prompt}");
         assert!(prompt.contains("\n- gone, shown as /images/20: ptrack: HTTP 404"), "{prompt}");
         assert!(told.contains("did not get 1 image of ptrack issue PTR-1"), "{told}");
 
@@ -1063,6 +1066,16 @@ mod tests {
             assert_eq!(prompt == "As it was on record", on_record, "{prompt}");
             assert_eq!(told.contains("not all of its comments could be read"), on_record, "{told}");
         }
+
+        // Another folder that is where the worktree was gets none of them.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::rename(&made, format!("{made}-moved")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &made).unwrap();
+        ptrack.set_comments_repeat_cursor(false);
+        leave(0);
+        let (_, told) = poll(in_linear_now(), cx);
+        assert!(told.contains("its worktree is no longer there"), "{told}");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
     /// What keeps a ticket from being picked up is work on that ticket, or on

@@ -826,6 +826,17 @@ impl VcsProvider for GitProvider {
             .map(|out| parse_worktree_list(&out))
     }
 
+    fn is_worktree_at(&self, path: &Path) -> bool {
+        let ask = |what: &str, cwd: &Path| {
+            let said = self.run(&["rev-parse", "--path-format=absolute", what], cwd).ok()?;
+            Path::new(said.trim_end_matches('\n')).canonicalize().ok()
+        };
+        let common = ask("--git-common-dir", path);
+        common.is_some()
+            && common == ask("--git-common-dir", &self.repo_path)
+            && ask("--show-toplevel", path) == path.canonicalize().ok()
+    }
+
     fn archive_worktree(&self, _name: &str, path: &Path) -> Result<(), VcsError> {
         if path == self.repo_path {
             return Err(VcsError::new("Cannot archive main worktree"));

@@ -364,12 +364,13 @@ impl PendingLinearLaunch {
         let read = trackers[tracker].fetch_with_warning(&reference);
         // The prompt on record has the comments there were. One without them
         // would be worse than one without images.
-        let read = read.and_then(|(issue, warning)| match warning {
-            Some(warning) => Err(warning),
-            None if issue.comments_truncated && issue.comments.len() < self.comments => {
-                Err("not all of its comments could be read".to_owned())
+        let read = read.and_then(|(issue, warning)| {
+            let incomplete = warning.is_some() || issue.comments_truncated;
+            if incomplete && issue.comments.len() < self.comments {
+                let why = || "not all of its comments could be read".to_owned();
+                return Err(warning.unwrap_or_else(why));
             }
-            None => Ok(issue),
+            Ok(issue)
         });
         match read {
             Ok(issue) => {
@@ -1322,9 +1323,12 @@ impl AppCore {
                             let made_from = entry.made_from.clone();
                             entry.get_images_again(&paths, &trackers, &prompt_settings, |images| {
                                 // Getting them took a while.
-                                let refused = match there {
-                                    true => ticket_hosts.not_to_start_at(&path, &made_from),
-                                    false => Ok(None),
+                                let refused = if there {
+                                    ticket_hosts.not_to_start_at(&path, &made_from)
+                                } else if manager.lock().is_worktree_at(&repo.id, &path) {
+                                    Ok(None)
+                                } else {
+                                    Ok(Some("its worktree is no longer there".to_owned()))
                                 };
                                 match refused {
                                     Ok(None) => save_images(&path, agent, images),

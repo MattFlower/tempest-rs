@@ -125,8 +125,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   with the old branch. So `list_worktrees` asks whose working copy is at each
   path (`leave_out_others`) and leaves out those of other repositories and
   clones, for everything that uses a listing. A locked one whose folder is just
-  gone stays listed, as its disk may only not be connected. So does
-  one the host does not tell about in time, as on a network disk that hangs.
+  gone stays listed, as its disk may only not be connected. One the
+  host does not tell about in time, as on a network disk that hangs, is in
+  `HostListing::unsure` and not in `worktrees`: it is not taken for this
+  repository's (added, taken over, deleted, moved to), nor for gone. Do not add
+  it back to `worktrees`, except one Tempest just made or found to be this
+  repository's (`is_known`). Before something is done with one, `ask_whose` asks
+  about it alone, and `worktree_at` tells `Unsure` from `Nothing`: do not take an
+  answer that did not come for a worktree that is gone.
 - **A listing does not take over a worktree that is kept for another
   repository**: `sync_worktrees` returns it as `contested`, and the host is asked
   whose it is, as for one in doubt. Only then does it change hands and lose its

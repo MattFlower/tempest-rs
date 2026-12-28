@@ -11,7 +11,7 @@
 //! program on this machine, against real repositories in a scratch home.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
@@ -782,75 +782,142 @@ fn parse_worktree_list(text: &str, end: char) -> Vec<ListedHostWorktree> {
     found
 }
 
-/// Run in a repository, with the paths of its worktrees: prints which of them,
-/// counted from 0, have a working copy of another repository there. The first
-/// test, of a `.git` file as git writes it, starts no program: this is asked with
-/// each listing. The dots keep the line breaks that a folder's name ends in. A
+/// Run in a repository, with the paths of its worktrees: prints a line for each,
+/// its place counted from 0 and then `other` if there is a working copy of another
+/// repository there, or `-`. All at once, as looking at one can hang. The first
+/// test, of a `.git` file as git writes it, starts no program: this is asked
+/// with each listing. The dots keep the line breaks that a folder's name ends in. A
 /// folder that is only inside a working copy, whose way up is not empty, and one
-/// that git does not tell about are not printed.
+/// that git does not tell about are not another's.
 const OF_OTHERS_SCRIPT: &str = "\
 nl='
 '
 ours=$(git rev-parse --path-format=absolute --git-common-dir && echo .) || exit 0
 ours=${ours%\"$nl.\"}
 [ -d \"$ours\" ] || exit 0
-at=-1
-for tree; do
-  at=$((at + 1))
-  [ -e \"$tree/.git\" ] || continue
+is_others() {
+  [ -e \"$1/.git\" ] || return 1
   line=
-  [ -f \"$tree/.git\" ] && { IFS= read -r line < \"$tree/.git\"; } 2>/dev/null
-  case $line in \"gitdir: $ours/worktrees/\"*) continue ;; esac
-  said=$(git -C \"$tree\" rev-parse --show-cdup --path-format=absolute --git-common-dir \\
-    2>/dev/null && echo .) || continue
-  case $said in \"$nl\"*) ;; *) continue ;; esac
+  [ -f \"$1/.git\" ] && { IFS= read -r line < \"$1/.git\"; } 2>/dev/null
+  case $line in \"gitdir: $ours/worktrees/\"*) return 1 ;; esac
+  said=$(git -C \"$1\" rev-parse --show-cdup --path-format=absolute --git-common-dir \
+    2>/dev/null && echo .) || return 1
+  case $said in \"$nl\"*) ;; *) return 1 ;; esac
   theirs=${said#\"$nl\"}
   theirs=${theirs%\"$nl.\"}
-  [ -d \"$theirs\" ] || continue
-  [ \"$theirs\" -ef \"$ours\" ] || echo \"$at\"
+  [ -d \"$theirs\" ] && ! [ \"$theirs\" -ef \"$ours\" ]
+}
+at=0
+for tree; do
+  { if is_others \"$tree\"; then echo \"$at other\"; else echo \"$at -\"; fi; } &
+  at=$((at + 1))
 done
+wait
 exit 0";
+
+/// How many worktrees [`OF_OTHERS_SCRIPT`] is given, which starts a process or two
+/// for each.
+const WHOSE_AT_ONCE: usize = 32;
+
+/// Which of the worktrees at `paths`, that git lists for `repo`, are another
+/// repository's by now, and of which the machine did not tell `within` this time.
+/// `Err` when it was not reached.
+fn others_among(
+    runner: &dyn HostRunner,
+    repo: &str,
+    paths: &[&str],
+    within: Duration,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let (mut others, mut unsure) = (BTreeSet::new(), BTreeSet::new());
+    if paths.is_empty() {
+        return Ok((others, unsure));
+    }
+    let ask = |argv: &[&str]| {
+        runner.run(argv, Some(repo), within).map_err(|error| without_secrets(&error))
+    };
+    let mut argv = vec!["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_"];
+    argv.extend(paths);
+    let out = ask(&argv)?;
+    // A git that is too old to be asked: the script ends without a word.
+    if out.succeeded() && out.stdout.is_empty() {
+        return Ok((others, unsure));
+    }
+    // Without the end of a line that was cut off.
+    let whole = out.stdout.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    let told: BTreeMap<usize, bool> = whole
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(at, whose)| Some((at.parse().ok()?, whose == "other")))
+        .collect();
+    // Not a copy of the folder of another one's worktree, which is no worktree of
+    // that one either. It can be gone by now, so it is not run there.
+    let own = "cd -- \"$1\" || exit 2; exec /bin/sh -c \"$2\"";
+    for (at, path) in paths.iter().enumerate() {
+        match told.get(&at) {
+            Some(true) => match ask(&["/bin/sh", "-c", own, "_", path, IS_OWN_SCRIPT])?.code {
+                Some(0) => _ = others.insert((*path).to_owned()),
+                Some(1) => {}
+                _ => _ = unsure.insert((*path).to_owned()),
+            },
+            Some(false) => {}
+            // In time, or at all: the machine can be short of processes.
+            None => _ = unsure.insert((*path).to_owned()),
+        }
+    }
+    Ok((others, unsure))
+}
+
+/// Ask once more, and for longer, about the worktree at `path` alone if the
+/// machine did not tell whose it is when `listing` was asked for: before something
+/// is done with it. `Err` when it does not tell now either.
+pub fn ask_whose(
+    runner: &dyn HostRunner,
+    repo: &str,
+    listing: &mut HostListing,
+    path: &str,
+) -> Result<(), String> {
+    if !is_unsure(listing, path) {
+        return Ok(());
+    }
+    let (others, unsure) = others_among(runner, repo, &[path], QUICK)?;
+    if unsure.contains(path) {
+        return Err(not_told(path));
+    }
+    if others.contains(path) {
+        listing.unsure.retain(|worktree| worktree.path != path);
+    } else {
+        listing.is_known(path);
+    }
+    Ok(())
+}
 
 /// Leave out the worktrees git lists for `repo` where there is one of another
 /// repository, or another clone, by now. Git goes on listing a worktree whose
 /// folder was deleted when it is locked, and any whose path has a `.git` again,
 /// whoever made that. One whose folder is just gone stays: a locked one can be on
-/// a disk that is not connected. So does one the machine cannot tell about, or not
-/// in time, as on a network disk that hangs: git does not look there for a locked
-/// one, whose repository's other worktrees are to be listed all the same.
-/// `Err` when the machine was not reached.
+/// a disk that is not connected. Returns those the machine did not tell about in
+/// time, which are left out too, as on a network disk that hangs: git does not look
+/// there for a locked one, and the others are to be listed all the same.
 fn leave_out_others(
     runner: &dyn HostRunner,
     repo: &str,
     main: Option<&str>,
     worktrees: &mut Vec<ListedHostWorktree>,
-) -> Result<(), String> {
+) -> Result<Vec<ListedHostWorktree>, String> {
     // Git answered in the main checkout, or beside it.
     let linked = worktrees.iter().map(|worktree| worktree.path.as_str());
     let linked: Vec<&str> = linked.filter(|path| Some(*path) != main).collect();
-    if linked.is_empty() {
-        return Ok(());
-    }
-    let mut argv = vec!["/bin/sh", "-c", OF_OTHERS_SCRIPT, "_"];
-    argv.extend(&linked);
-    let out = runner.run(&argv, Some(repo), WHOSE).map_err(|error| without_secrets(&error))?;
-    let mut others = BTreeSet::new();
-    // What it printed before it ran out of time counts too, but not a number that
-    // was cut off.
-    let whole = out.stdout.rsplit_once('\n').map_or("", |(whole, _)| whole);
-    for at in whole.lines().filter_map(|line| line.parse::<usize>().ok()) {
-        // Not a copy of the folder of another one's worktree, which is no
-        // worktree of that one either.
-        if let Some(path) = linked.get(at)
-            && runner
-                .run(&["/bin/sh", "-c", IS_OWN_SCRIPT], Some(path), WHOSE)
-                .is_ok_and(|out| out.succeeded())
-        {
-            others.insert((*path).to_owned());
-        }
+    let (mut others, mut unsure) = (BTreeSet::new(), BTreeSet::new());
+    for some in linked.chunks(WHOSE_AT_ONCE) {
+        let (theirs, untold) = others_among(runner, repo, some, WHOSE)?;
+        others.extend(theirs);
+        unsure.extend(untold);
     }
     worktrees.retain(|worktree| !others.contains(&worktree.path));
-    Ok(())
+    let is_unsure = |worktree: &ListedHostWorktree| unsure.contains(&worktree.path);
+    let (unsure, sure) = std::mem::take(worktrees).into_iter().partition(is_unsure);
+    *worktrees = sure;
+    Ok(unsure)
 }
 
 /// The working copies of the repository whose main checkout is `repo`, without
@@ -865,7 +932,7 @@ pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing
     let answered = Instant::now();
     let mut worktrees = parse_worktree_list(&text, end);
     let main = text.split(end).next().and_then(|line| line.strip_prefix("worktree "));
-    leave_out_others(runner, repo, main, &mut worktrees)?;
+    let unsure = leave_out_others(runner, repo, main, &mut worktrees)?;
     let is_listed = |path: &str| worktrees.iter().any(|worktree| worktree.path == path);
     // Not one that is left out: a bare repository has no main checkout.
     let moved = match main.filter(|main| is_listed(main) && !is_listed(repo)) {
@@ -882,7 +949,7 @@ pub fn list_worktrees(runner: &dyn HostRunner, repo: &str) -> Result<HostListing
         }
         None => None,
     };
-    Ok(HostListing { asked, answered, worktrees, moved, linked: Vec::new() })
+    Ok(HostListing { asked, answered, worktrees, unsure, moved, linked: Vec::new() })
 }
 
 /// Prints where each of the paths leads, as [`PHYSICAL_SCRIPT`] names it, each
@@ -936,7 +1003,10 @@ pub fn note_links(
         .filter(|folder| !folder.is_main_checkout() && !is_repo(&folder.path))
         .collect();
     let is_missing = |folder: &HostFolder| {
-        folder.repo.is_some() && !listings.iter().any(|(_, listing)| lists(listing, &folder.path))
+        let is_there = |listing: &HostListing| {
+            lists(listing, &folder.path) || is_unsure(listing, &folder.path)
+        };
+        folder.repo.is_some() && !listings.iter().any(|(_, listing)| is_there(listing))
     };
     let is_new = |listing: &HostListing| {
         let main = listing.moved.as_ref().map(|moved| moved.path.as_str());
@@ -970,16 +1040,35 @@ pub fn listed_at<'a>(
     find(path).or_else(|| find(&physical(runner, path).ok()?))
 }
 
+/// What a repository has at a path ([`worktree_at`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundAt {
+    Worktree(ListedHostWorktree),
+    Nothing,
+    /// The machine did not say in time whose the worktree there is.
+    Unsure,
+}
+
 /// The worktree of `repo` that is at `path` now, or that `path` leads to. Ask
 /// this before the user is asked about deleting it, and delete that one: the link
-/// can lead to another by then. None when `repo` has none there.
-pub fn worktree_at(
-    runner: &dyn HostRunner,
-    repo: &str,
-    path: &str,
-) -> Result<Option<ListedHostWorktree>, String> {
-    let listed = list_worktrees(runner, repo)?;
-    Ok(listed_at(runner, &listed, path).cloned())
+/// can lead to another by then.
+pub fn worktree_at(runner: &dyn HostRunner, repo: &str, path: &str) -> Result<FoundAt, String> {
+    let mut listed = list_worktrees(runner, repo)?;
+    if !listed.unsure.is_empty() {
+        let real = match is_unsure(&listed, path) || lists(&listed, path) {
+            true => Ok(path.to_owned()),
+            false => physical(runner, path),
+        };
+        let is_told = match real {
+            Ok(real) => ask_whose(runner, repo, &mut listed, &real).is_ok(),
+            Err(_) => is_there(runner, path)? == Some(false),
+        };
+        if !is_told {
+            return Ok(FoundAt::Unsure);
+        }
+    }
+    let found = listed_at(runner, &listed, path).cloned();
+    Ok(found.map_or(FoundAt::Nothing, FoundAt::Worktree))
 }
 
 /// Whether a folder is there: 0 if so, 1 if not, and 2 when that cannot be
@@ -1118,6 +1207,15 @@ pub fn list_again(
     Ok(ListedAgain { asked, others, plain, unsure, listed })
 }
 
+/// What is said of a worktree in [`HostListing::unsure`].
+pub fn not_told(path: &str) -> String {
+    format!("The host did not say in time whose worktree {path} is")
+}
+
+fn is_unsure(listing: &HostListing, path: &str) -> bool {
+    listing.unsure.iter().any(|worktree| worktree.path == path)
+}
+
 fn lists(listing: &HostListing, path: &str) -> bool {
     listing.worktrees.iter().any(|worktree| worktree.path == path)
 }
@@ -1153,9 +1251,17 @@ fn now_there(
     // One without a main checkout is asked from here.
     let mut listing = list_worktrees(runner, main.as_deref().unwrap_or(path))?;
     if !lists(&listing, &toplevel) {
+        if is_unsure(&listing, &toplevel) {
+            return Err(not_told(path));
+        }
         // Git lists a clone whose repository is in a folder of its own
-        // (`--separate-git-dir`) by that folder. It is there all the same.
-        return Ok(NowThere::Plain);
+        // (`--separate-git-dir`) by that folder. It is there all the same, unless
+        // it was deleted since.
+        return match is_there(runner, path)? {
+            Some(true) => Ok(NowThere::Plain),
+            Some(false) => Ok(NowThere::NoOther),
+            None => Err("The host could not say whether it is there".to_owned()),
+        };
     }
     Ok(match main {
         Some(main) if !is_linked_main && fits_host_path(&main) => {
@@ -1402,6 +1508,18 @@ const DEST_STATE_SCRIPT: &str = "\
 if [ -d \"$1\" ]; then exit 0; fi
 if [ -e \"$1\" ] || [ -L \"$1\" ]; then exit 2; fi
 exit 1";
+
+/// Whether nothing is at `dest` on the machine, so that a worktree can be made
+/// there.
+pub fn is_free(runner: &dyn HostRunner, dest: &str) -> Result<bool, String> {
+    let ask = ["/bin/sh", "-c", DEST_STATE_SCRIPT, "_", dest];
+    let out = runner.run(&ask, None, QUICK).map_err(|error| without_secrets(&error))?;
+    match out.code {
+        Some(1) => Ok(true),
+        Some(0 | 2) => Ok(false),
+        _ => Err(format!("The host could not say whether there is something at {dest}")),
+    }
+}
 
 /// Have a clone of `url` at `dest` on the machine, cloning with the
 /// machine's own git and access if there is none: a sign-in in the address
@@ -2107,12 +2225,13 @@ pub fn remove_worktree(
     if worktree == repo {
         return Err("The repository's main checkout is not removed".to_owned());
     }
-    let listed = list_worktrees(runner, repo)?;
+    let mut listed = list_worktrees(runner, repo)?;
     if listed.moved_main(repo) == Some(worktree) {
         return Err("The repository's main checkout is not removed".to_owned());
     }
     // Only by git's path ([`worktree_at`]): a link can lead to another worktree
     // than the user was asked about.
+    ask_whose(runner, repo, &mut listed, worktree)?;
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
@@ -2329,7 +2448,10 @@ pub fn start_worktree(
     let prepare_error = prepare_worktree(runner, script, &created.path);
     let prepared = Instant::now();
     let (listed, list_error) = match list_worktrees(runner, &repo) {
-        Ok(listed) => (listed, None),
+        Ok(mut listed) => {
+            listed.is_known(&created.path);
+            (listed, None)
+        }
         Err(error) => (HostListing::of_one_made(&created.path, made, prepared), Some(error)),
     };
     Ok(StartedHostWorktree {
@@ -3081,6 +3203,80 @@ mod tests {
         assert!(is_nowhere(&again(&[&a, &b])));
     }
 
+    /// Looking at the worktree at this path does not end.
+    struct Hangs<'a>(&'a Scratch, &'a str);
+    impl HostRunner for Hangs<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let mut out = self.0.run(argv, cwd, within)?;
+            let after = argv.iter().position(|arg| *arg == OF_OTHERS_SCRIPT);
+            let at = argv.iter().position(|arg| *arg == self.1);
+            // The paths are after the script and its name. Alone, it is told.
+            if let (Some(after), Some(at)) = (after, at)
+                && argv.len() > after + 3
+            {
+                let hangs = format!("{} ", at - after - 2);
+                let told = out.stdout.lines().filter(|line| !line.starts_with(&hangs));
+                out.stdout = told.map(|line| format!("{line}\n")).collect();
+                out.code = None;
+            }
+            Ok(out)
+        }
+    }
+
+    /// The machine has no processes left for the script that asks whose they are.
+    struct Short<'a>(&'a Scratch);
+    impl HostRunner for Short<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            match argv.contains(&OF_OTHERS_SCRIPT) {
+                true => Ok(RunOutput { code: Some(2), ..Default::default() }),
+                false => self.0.run(argv, cwd, within),
+            }
+        }
+    }
+
+    /// The worktree is deleted when another repository, this one, is listed.
+    struct Deletes<'a>(&'a Scratch, &'a str, &'a str);
+    impl HostRunner for Deletes<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            if cwd == Some(self.1) && argv.contains(&"list") {
+                let remove = ["git", "worktree", "remove", "--force", self.2];
+                self.0.run(&remove, cwd, within)?;
+            }
+            self.0.run(argv, cwd, within)
+        }
+    }
+
+    /// The machine is lost when it is to run this script.
+    struct Lost<'a>(&'a Scratch, &'static str);
+    impl HostRunner for Lost<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            match argv.contains(&self.1) {
+                true => Err("connection lost".to_owned()),
+                false => self.0.run(argv, cwd, within),
+            }
+        }
+    }
+
     /// Git lists a worktree that was deleted by hand when it is locked, and also
     /// when it is not once there is a `.git` at its path again.
     #[test]
@@ -3130,11 +3326,43 @@ mod tests {
             }
             // It is not this repository's to delete.
             assert!(remove_worktree(&runner, &b, &side, true, Some("old")).is_err());
-            // Not being told in time does not keep the others from being listed.
-            for script in [OF_OTHERS_SCRIPT, IS_OWN_SCRIPT] {
+            // Not being told in time is not the same as it being this one's.
+            let all = [kept.as_str(), &side];
+            for (script, untold) in [(OF_OTHERS_SCRIPT, &all[..]), (IS_OWN_SCRIPT, &all[1..])] {
                 let slow = Slow(&runner, script, false);
-                assert_eq!(branch_in(&slow, &b).as_deref(), Some("old"));
+                let listed = list_worktrees(&slow, &b).unwrap();
+                let mut unsure: Vec<_> = listed.unsure.iter().map(|one| &*one.path).collect();
+                unsure.sort_unstable();
+                assert_eq!(unsure, untold);
+                assert!(lists(&listed, &b) && !lists(&listed, &side));
+                assert!(remove_worktree(&slow, &b, &side, true, None).is_err());
+                assert_eq!(worktree_at(&slow, &b, &side), Ok(FoundAt::Unsure));
+                folders.add_listed("box", &b, &listed);
+                let shown = folders.find(&format!("ssh://box{side}")).unwrap();
+                assert_eq!(shown.repo.as_ref(), Some(&c));
             }
+            // One on a disk that hangs does not hide what is told of the others.
+            let listed = list_worktrees(&Hangs(&runner, &kept), &b).unwrap();
+            assert!(is_unsure(&listed, &kept) && listed.unsure.len() == 1, "{listed:?}");
+            assert!(lists(&listed, &b) && !lists(&listed, &side));
+            // Nor is one untold when the script ends early.
+            let listed = list_worktrees(&Short(&runner), &b).unwrap();
+            assert_eq!(listed.unsure.len(), 2, "{listed:?}");
+            // What is done with one of them asks about it alone.
+            for (path, is_ours) in [(&kept, true), (&side, false)] {
+                let found = worktree_at(&Hangs(&runner, path), &b, path).unwrap();
+                assert_eq!(matches!(found, FoundAt::Worktree(_)), is_ours, "{found:?}");
+            }
+            // Nor is a lost machine an answer.
+            for script in [OF_OTHERS_SCRIPT, IS_OWN_SCRIPT] {
+                assert!(list_worktrees(&Lost(&runner, script), &b).is_err());
+            }
+            // One that is deleted while the host is asked is not there.
+            let deletes = Deletes(&runner, &c, &side);
+            let kept_repos = [b.clone(), c.clone()];
+            let again = list_again(&deletes, &b, std::slice::from_ref(&side), &kept_repos).unwrap();
+            assert!(again.plain.is_empty() && again.others.is_empty(), "{again:?}");
+            sh(&runner, &home, "git -C c worktree add -q ../w/side new");
             // A clone of its own there is another repository too.
             sh(
                 &runner,
@@ -3219,7 +3447,11 @@ mod tests {
 
         // It is found by the path it is kept by, and deleted by git's alone: the
         // link can lead to another by then.
-        let at = |path: &str| worktree_at(&runner, &repo, path).unwrap().map(|found| found.path);
+        let at = |path: &str| match worktree_at(&runner, &repo, path) {
+            Ok(FoundAt::Worktree(found)) => Some(found.path),
+            Ok(FoundAt::Nothing) => None,
+            other => panic!("{path}: {other:?}"),
+        };
         assert_eq!(at(&task), Some(by_git.clone()));
         assert_eq!((at(&by_git), at(&home)), (Some(by_git.clone()), None));
         assert!(remove_worktree(&runner, &repo, &task, true, None).is_err());

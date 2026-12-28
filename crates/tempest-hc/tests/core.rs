@@ -588,6 +588,23 @@ fn a_machine_with_a_shell_of_its_own_is_not_taken_for_a_windows_one() {
     assert_eq!(unknown.kind(), Some("machine_unknown"), "{unknown}");
 }
 
+/// Listing a host's worktrees goes by what was said before one of them hung.
+#[test]
+fn what_a_program_printed_before_it_ran_out_of_time_is_told() {
+    let Some(scratch) = Scratch::start("cut-off") else {
+        return;
+    };
+    let argv = ["/bin/sh", "-c", "echo one; { sleep 30; echo never; } & echo two; wait"];
+    let within = Duration::from_secs(1);
+    let started = Instant::now();
+    let out = scratch.client.exec_argv(None, &argv, None, &Default::default(), None, within);
+    let out = out.unwrap();
+    assert!(out.timed_out);
+    // Not once what still runs in the background has ended.
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(out.stdout, b"one\ntwo\n");
+}
+
 #[test]
 fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
     // Older ones also tell a subscriber of documents it did not ask for.

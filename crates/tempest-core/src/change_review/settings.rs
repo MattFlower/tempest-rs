@@ -228,6 +228,7 @@ mod tests {
 
     fn invocation(agent: ReviewAgentKind, command: &[&str]) -> AgentInvocation {
         AgentInvocation {
+            given: Vec::new(),
             agent,
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),

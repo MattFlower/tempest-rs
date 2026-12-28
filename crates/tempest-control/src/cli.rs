@@ -513,8 +513,11 @@ fn execute(
         }
         Command::Review { base, worktree, request, request_file, agents, all, full } => {
             let request = read_prompt_source(&request, request_file.as_deref(), io)?;
+            let machine = std::env::var(tempest_core::agents::HOST_MACHINE_ENV).ok();
+            let machine = machine.as_deref().map(str::trim).filter(|_| schedule_env.on_host);
+            let named = worktree.as_deref().unwrap_or(schedule_env.cwd);
             let ask = review::Ask {
-                worktree: std::path::PathBuf::from(worktree.as_deref().unwrap_or(schedule_env.cwd)),
+                worktree: std::path::PathBuf::from(review::worktree_here(named, machine)?),
                 base,
                 request,
                 agents,
@@ -1830,6 +1833,13 @@ mod tests {
         let (code, out, err) = review_in_scratch(json!([]), "host review --agent claude");
         assert_eq!((code, err.as_str()), (0, ""));
         assert!(out.contains("No findings. Nothing here needs fixing"), "{out}");
+
+        // A folder on another machine is not taken for one here.
+        for line in ["review --worktree ssh://box/w", "host review --worktree ssh://other/w"] {
+            let (code, _, err) = review_in_scratch(json!([]), line);
+            assert_eq!(code, 1);
+            assert!(err.contains("the machine its worktree is on"), "{err}");
+        }
 
         let (code, _, err) = review_in_scratch(json!([]), "review show cr-none");
         assert_eq!(code, 1);

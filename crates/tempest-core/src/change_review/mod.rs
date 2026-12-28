@@ -42,8 +42,8 @@ use serde_json::Value;
 
 use crate::config::{Paths, write_atomic_private_under};
 use crate::pr::understanding::{
-    AgentContext, AgentInvocation, ReviewAgentKind, extract_json_object, lenient_enum,
-    lenient_usize, loose_key, strip_nulls,
+    AgentContext, AgentInvocation, CommandRunner, ReviewAgentKind, extract_json_object,
+    lenient_enum, lenient_usize, loose_key, strip_nulls,
 };
 pub use crate::review_stats::ReviewSource;
 use crate::review_stats::{
@@ -481,6 +481,20 @@ fn parse_readings(raw: &str) -> Result<Vec<ReadingAnswer>, String> {
         .filter(Value::is_array)
         .ok_or_else(|| "The checker's reply has no list of findings.".to_owned())?;
     serde_json::from_value(answers).map_err(|e| format!("The check does not match the schema: {e}"))
+}
+
+/// Run a reviewer and read its reply. What went wrong is saved in the report
+/// and shown, so it is without the reviewer's keys, whoever words it.
+fn run_reviewer<T>(
+    runner: &dyn CommandRunner,
+    invocation: &AgentInvocation,
+    worktree: &Path,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    runner
+        .run(invocation, worktree, REVIEW_TIMEOUT)
+        .and_then(|printed| parse(&printed))
+        .map_err(|error| invocation.without_keys(&error))
 }
 
 /// Run the checker on each prompt at once, and read each reply.
@@ -1345,15 +1359,10 @@ fn run_review_inner(
             let focused = focused_prompt.as_deref().map(|prompt| {
                 threads.spawn(move || {
                     let t0 = Instant::now();
-                    let result = settings::run(
-                        context,
-                        ReviewAgentKind::Codex,
-                        settings::Stage::Review,
-                        worktree,
-                        prompt,
-                        REVIEW_TIMEOUT,
-                    )
-                    .and_then(|printed| parse_focused(&printed));
+                    let stage = settings::Stage::Review;
+                    let result =
+                        settings::invocation(context, ReviewAgentKind::Codex, stage, prompt)
+                            .and_then(|inv| run_reviewer(runner, &inv, worktree, parse_focused));
                     if let (Some(idx), Some(t)) = (focused_task_index, tracker_ref) {
                         t.update(|p| {
                             if let Some(task) = p.reviewers.get_mut(idx) {
@@ -1385,8 +1394,7 @@ fn run_review_inner(
                             invocation
                                 .as_ref()
                                 .map_err(Clone::clone)
-                                .and_then(|inv| runner.run(inv, worktree, REVIEW_TIMEOUT))
-                                .and_then(|printed| parse_review(&printed))
+                                .and_then(|inv| run_reviewer(runner, inv, worktree, parse_review))
                         };
                         if let Some(t) = tracker_ref {
                             t.update(|p| {

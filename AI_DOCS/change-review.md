@@ -391,12 +391,17 @@ there. Nothing of it goes through the Mac.
   agent out of reach.
 - **Reports** are under `~/.local/share/tempest/change-reviews/` on the host
   and are not copied to the Mac. `tempest review show` on the host reads them.
-- **`worktree`** may be given as `ssh://<this machine>/path`, as the other
-  tools name it. Another machine's is refused.
+- **`worktree`**, and `--worktree` of `tempest review`, may be given as
+  `ssh://<this machine>/path`, as the other tools and `TEMPEST_WORKTREE_PATH`
+  name it (`review::worktree_here`). Another machine's is refused.
+- **What a reviewer does not get** is the calling terminal's
+  `TEMPEST_BROWSER_TOKEN`: it is taken out for every headless run
+  (`understanding::STRIPPED_ENV`), as it is for an agent launched from a host.
 - **Follow-ups**: a worktree cannot be made from a host, so `session` gives the
   prompt for the user to start one with; and which tracker a repository's
   tickets go to is in the Mac's settings, so `ticket` has the agent ask the
-  user and never takes GitHub for granted.
+  user and never takes GitHub for granted. Settings the host has itself for the
+  repository are not looked at: they may name a team it has since left.
 - The app's own **Review Changes** and **Show Last Change Review** are still
   not offered for host folders (`app_view/hosts.rs`, `LOCAL_ONLY`).
 

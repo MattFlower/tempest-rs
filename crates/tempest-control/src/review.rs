@@ -279,7 +279,9 @@ pub fn follow_up(
             return Ok(value);
         }
         (Action::Ticket, None) => {
-            let team = follow_ups::ticket_team(paths, &repo);
+            // The settings that say where are the Mac's. Any on this host are
+            // from something else, and may name a team it no longer goes to.
+            let team = if on_host { None } else { follow_ups::ticket_team(paths, &repo) };
             let readers = match &team {
                 Some((tracker, _)) => format!("who can see that {tracker} team"),
                 None if on_host => "who can see that team or repository".to_owned(),
@@ -297,8 +299,8 @@ pub fn follow_up(
                         "Create it in {tracker}, in team {team}, with your {tracker} tools. If you have none, say so to the user{missing}; do not file it on GitHub instead."
                     )
                 }
-                // The settings that say so are the Mac's. Filing it on GitHub
-                // unasked could publish what belongs in a private tracker.
+                // Filing it on GitHub unasked could publish what belongs in a
+                // private tracker.
                 None if on_host => format!(
                     "Where this repository's tickets go is set in Tempest on the user's Mac and not known on this host. Unless the user has said, ask them: Linear, ptrack or GitHub. Create it there with your tools for it (for GitHub, `gh issue create`, run in {repo}). If you have none, give the user the title and the text."
                 ),
@@ -514,6 +516,22 @@ fn invalid(message: impl Into<String>) -> ControlError {
     ControlError::bad_request(message.into())
 }
 
+/// The path here of a worktree as it was `named`. Tempest names a folder on an
+/// SSH host with the machine in it (`ssh://<machine>/path`, also in
+/// `TEMPEST_WORKTREE_PATH` there), which is `/path` on that machine, `host`,
+/// and cannot be reviewed from another.
+pub fn worktree_here<'a>(named: &'a str, host: Option<&str>) -> Result<&'a str, ControlError> {
+    let Some(rest) = named.strip_prefix("ssh://") else { return Ok(named) };
+    let (machine, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if host == Some(machine) && !path.is_empty() {
+        return Ok(path);
+    }
+    // Not repeated back: an address can have a password in it.
+    Err(ControlError::bad_request(
+        "A review runs on the machine its worktree is on, and that is not this one",
+    ))
+}
+
 fn optional_text(args: &Map<String, Value>, key: &str) -> Result<Option<String>, ControlError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -572,21 +590,9 @@ impl Reviews {
     }
 
     fn start(&mut self, args: &Map<String, Value>) -> Result<Value, ControlError> {
-        // Tempest's other tools name a folder on a host with the machine in it.
-        let worktree = optional_text(args, "worktree")?;
-        let on_machine = worktree.as_deref().and_then(|path| path.strip_prefix("ssh://"));
-        let worktree = match on_machine
-            .map(|rest| rest.split_at(rest.find('/').unwrap_or(rest.len())))
-        {
-            Some((machine, path)) if self.host.as_deref() == Some(machine) => Some(path.to_owned()),
-            // Not repeated back: an address can have a password in it.
-            Some(_) => {
-                return Err(ControlError::bad_request(
-                    "A review runs on the machine its worktree is on, and that is not this one",
-                ));
-            }
-            None => worktree,
-        };
+        let worktree = optional_text(args, "worktree")?
+            .map(|named| worktree_here(&named, self.host.as_deref()).map(str::to_owned))
+            .transpose()?;
         let worktree = match worktree {
             Some(path) if !Path::new(&path).is_absolute() => {
                 return Err(invalid("worktree must be an absolute path"));
@@ -929,6 +935,8 @@ mod tests {
 
     #[test]
     fn on_a_host_a_follow_up_goes_through_the_user() {
+        use tempest_core::config::{LinearRepoConfig, RepoSettings, RepoSettingsStore};
+
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("data"));
         let mut saved = report("cr-9");
@@ -949,6 +957,12 @@ mod tests {
         let ticket = next("ticket");
         assert!(ticket.contains("ask them: Linear, ptrack or GitHub"), "{ticket}");
         assert!(ticket.contains("security problem"), "{ticket}");
+        // Not even where the host has settings of its own for the repository.
+        let mut settings = RepoSettingsStore::default();
+        let linear = LinearRepoConfig { team_key: Some("OLD".into()), ..Default::default() };
+        settings.set("/w", &RepoSettings { linear: Some(linear), ..Default::default() });
+        settings.save(&paths).unwrap();
+        assert_eq!(next("ticket"), ticket);
         let kept = follow_up(&paths, true, "cr-9", "F3", Some("ticket"), Some("TEM-9")).unwrap();
         assert_eq!(kept["recorded"], true);
     }
@@ -986,6 +1000,55 @@ mod tests {
         // Pi reviews nothing, and its keys go to no other agent.
         assert_eq!(named(&started("pi")), (None, None));
         assert_eq!(named(&HostKeys::default()), (None, None));
+    }
+
+    #[test]
+    fn a_reviewer_that_prints_its_key_leaves_none_in_the_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let made = std::process::Command::new("sh")
+            .args(["-c", "git init -q -b main && echo one > a.txt && git add -A && git -c user.name=t -c user.email=t@example.com commit -q -m base && echo two > a.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\ncat > /dev/null\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Some(path.to_string_lossy().into_owned())
+        };
+        let keys = HostKeys {
+            agent: Some(ReviewAgentKind::Claude),
+            values: [("API_KEY".to_owned(), "sk-live-7".to_owned())].into(),
+        };
+        let paths = Paths::new(dir.path().join("data"));
+        // Claude says so in its envelope, and may exit as if all were well.
+        for code in [0, 1] {
+            let refused = r#"{"is_error":true,"result":"Refused: '"$API_KEY"'"}"#;
+            let mut config = AppConfig {
+                claude_path: script("claude", &format!("echo '{refused}'\nexit {code}")),
+                codex_path: script("codex", r#"echo '{"summary":"Fine.","findings":[]}'"#),
+                ..Default::default()
+            };
+            keys.name_in(&mut config);
+            let ask = Ask {
+                worktree: repo.clone(),
+                base: None,
+                request: None,
+                agents: Vec::new(),
+                id: None,
+                source: ReviewSource::Mcp,
+                full: true,
+            };
+            let report = run_with(&paths, &ask, &config, &PathResolver::default(), &keys).unwrap();
+            let error = report.reviewers[0].error.as_deref().unwrap();
+            assert_eq!(error, "The agent reported an error: Refused: [REDACTED]");
+            let saved = change_review::load_report(&paths, &report.id).unwrap();
+            assert!(!serde_json::to_string(&saved).unwrap().contains("sk-live-7"));
+        }
     }
 
     #[test]

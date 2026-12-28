@@ -119,8 +119,8 @@ impl FailedTicket {
     }
 
     /// One that was claimed, and given back but for `rollback_errors`. It is
-    /// only available again if its status was `restorable`: one that is not
-    /// known is not put back, which is no error.
+    /// only available again if its status was `restorable`: one that was
+    /// changed and is not known is not put back, which is no error.
     fn given_back(
         id: String,
         tracker: IssueTracker,
@@ -2177,27 +2177,36 @@ impl AppCore {
                         let target_status =
                             move_to_in_progress.then_some(in_progress_status.as_str());
                         let claim_id = uuid::Uuid::new_v4().to_string();
-                        let (issue, previous_state_id, claim_attachment_id, comments_warning) =
-                            match client.claim_issue_for_worktree_unless(
-                                &candidate.identifier,
-                                &available_status,
-                                target_status,
-                                &instance_id,
-                                &claim_id,
-                                claim_verify_delay,
-                                stopped,
-                            ) {
-                                Ok(ClaimOutcome::Claimed {
-                                    issue,
-                                    previous_state_id,
-                                    claim_attachment_id,
-                                    comments_warning,
-                                }) => (
-                                    *issue,
-                                    previous_state_id,
-                                    claim_attachment_id,
-                                    comments_warning,
-                                ),
+                        let (
+                            issue,
+                            restorable,
+                            previous_state_id,
+                            claim_attachment_id,
+                            comments_warning,
+                        ) = match client.claim_issue_for_worktree_unless(
+                            &candidate.identifier,
+                            &available_status,
+                            target_status,
+                            &instance_id,
+                            &claim_id,
+                            claim_verify_delay,
+                            stopped,
+                        ) {
+                            Ok(ClaimOutcome::Claimed {
+                                issue,
+                                moved,
+                                previous_state_id,
+                                claim_attachment_id,
+                                comments_warning,
+                            }) => (
+                                *issue,
+                                // Whether its status is as it was once it
+                                // is given back.
+                                !moved || previous_state_id.is_some(),
+                                previous_state_id,
+                                claim_attachment_id,
+                                comments_warning,
+                            ),
                             Ok(
                                 ClaimOutcome::NoLongerAvailable { .. }
                                 | ClaimOutcome::ClaimedByAnother { .. }
@@ -2229,9 +2238,6 @@ impl AppCore {
                                 break;
                             }
                         };
-
-                        // Whether its status is as it was once it is given back.
-                        let restorable = !move_to_in_progress || previous_state_id.is_some();
 
                         // Its labels can have changed since the tickets were
                         // listed. Leave it for whoever may take it now.

@@ -272,6 +272,18 @@ look for both before anything is ended.
   are not in the pull request. Files that no commit has, such as ones too large for
   Jujutsu to take in, are looked for besides, but first: each look takes the files as
   they are into the working-copy commit, so the last one has to be the one checked.
+- **A worktree that was made inside the one being archived keeps it**, whatever was
+  confirmed: the script, or a command still running, can make one after the app has
+  looked (`kept_for_nested`, which goes by the app's list). `git status` says nothing
+  of it in a folder that is ignored, such as `.claude/worktrees`. So
+  `refuse_if_it_holds_others` asks the VCS of every open repository right before the
+  removal. It asks once more after the script, before changes are looked for: in a
+  folder that is not ignored the worktree would be taken for uncommitted changes, and
+  the user asked to discard them. Trying again from the dialog skips the script
+  (`NotArchived::HoldsOthers`), which could make the worktree again. Jujutsu's own
+  list has to be used for this (`all_worktree_paths`): the sidebar shows only
+  workspaces where Tempest makes them. Jujutsu before 0.40 cannot say where the
+  others are, so they are not found there.
 - Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
   forces it only after that has failed and a second look has found nothing changed, and
   no submodule with commits or stashes of its own (`has_commits_only_in_submodules`): its repository is deleted with the

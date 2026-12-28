@@ -3736,15 +3736,37 @@ mod tests {
         assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted with new dirty editor");
         assert!(editor.read_with(cx, |ed, _| ed.is_dirty()), "dirty editor must remain intact");
 
-        // Case C: the script itself writes a file. Deleting is asked about, and
-        // confirming it goes on from there: the script is not run again.
+        // Case C: the script itself makes a worktree inside, and writes a file.
+        // The first stops it, and deleting the second is asked about. Trying again
+        // goes on from there each time: the script is not run again.
         drop(editor);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.editors.remove(&tab_id));
         });
         let _ = std::fs::remove_file(&ran_file);
-        let script = format!("echo hello > handoff.txt; echo ran >> '{}'", ran_file.display());
+        std::fs::write(scratch.repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+        let script = format!(
+            "git worktree add -q --detach .claude/child; echo hello > handoff.txt; echo ran >> '{}'",
+            ran_file.display()
+        );
         super::super::test_support::set_archive_script(&scratch, &script, &view, cx);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the worktree inside stops it", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy
+                        && s.error.as_deref().is_some_and(|e| {
+                            e.contains("it holds other worktrees (\".claude/child\")")
+                        })
+                })
+            })
+        });
+        let child = Path::new(&sibling).join(".claude/child");
+        assert!(child.exists());
+        super::super::test_support::git(
+            &scratch.repo,
+            &["worktree", "remove", "--force", &child.to_string_lossy()],
+        );
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "changes from the script are asked about", |cx| {
             view.read_with(cx, |app, _| {

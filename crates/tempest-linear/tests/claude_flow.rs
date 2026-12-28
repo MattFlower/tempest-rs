@@ -161,7 +161,7 @@ fn claude_fetches_viewer_issues_comments_teams_and_handles_paging_and_comment_er
                     "found": true,
                     "issue": wire_issue_core("TEM-93", "Wrong Ticket", "Todo", "unstarted")
                 })))
-            } else if prompt.contains("TEM-40") {
+            } else if prompt.contains(r#""TEM-40""#) {
                 let mut issue = wire_issue_core("TEM-40", "No Address", "Todo", "unstarted");
                 issue["summary"]["url"] = json!("");
                 Ok(ScriptedClaudeRunner::structured_ok(json!({

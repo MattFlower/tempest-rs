@@ -348,7 +348,10 @@ try:
         emit("ACK:ERR:remote_send_failed:hello failed;")
         sys.exit(0)
     core_id = (hello.get("result") or {}).get("core", {}).get("id") or ""
-    version = re.sub(r"[^0-9A-Za-z.+-]", "", str((hello.get("result") or {}).get("version") or ""))
+    # Not to be repaired: one that is not clearly a version is none.
+    version = str((hello.get("result") or {}).get("version") or "")
+    if not re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", version):
+        version = ""
     emit(f"READY:{core_id}:{nonce}:{version};")
 
     # Phase 1: receive metadata ONLY (`VERIFY:<b64_meta>\n`) — ZERO body bytes —
@@ -433,6 +436,7 @@ try:
         sys.exit(0)
     if not line2 or not line2.startswith(b"BODY:"):
         sys.exit(0)
+    heard = time.monotonic()
     text_bytes = base64.b64decode(line2[5:])
     if len(text_bytes) > MAX_MSG_BYTES:
         emit("ACK:ERR:invalid_request:message exceeds maximum size;")
@@ -490,7 +494,6 @@ try:
     # What the Mac says from here on. It may have come with the body's end, and
     # in pieces.
     ctrl = in_buf
-    heard = time.monotonic()
 
     def told_to_stop():
         global heard
@@ -501,7 +504,9 @@ try:
         del ctrl[:-8]
         return stop
 
-    if b"ABORT" in ctrl or (select.select([0], [], [], 0)[0] and told_to_stop()):
+    stop = b"ABORT" in ctrl or (select.select([0], [], [], 0)[0] and told_to_stop())
+    # Putting the message in a file may have taken long.
+    if stop or (quiet_limit is not None and time.monotonic() - heard >= quiet_limit):
         cleanup_written()
         emit("ACK:ERR:withdrawn:;")
         sys.exit(0)
@@ -4932,13 +4937,25 @@ for line in sys.stdin:
         while not os.path.exists(here + "/typed"):
             time.sleep(0.02)
     result = {
-        "hello": {"core": {"id": "core"}, "version": "0.1.22"},
+        "hello": {"core": {"id": "core"}, "version": os.environ["HOST_VERSION"]},
         "terminal.get": {
             "address": "t1", "state": "live", "created_ms": 1,
             "labels": {"tempest": "1", "tempest.terminal": "a1"},
         },
     }.get(asked["method"], {})
     print(json.dumps({"id": asked["id"], "result": result}), flush=True)
+"#;
+
+    /// Has the helper take a second and a half to put a message in a file, once
+    /// there is a file `slow` beside this one.
+    const SLOW_DISK: &str = r#"
+import os, time
+fsync = os.fsync
+def slow(fd):
+    if os.path.exists(os.path.dirname(os.path.abspath(__file__)) + "/slow"):
+        time.sleep(1.5)
+    fsync(fd)
+os.fsync = slow
 "#;
 
     /// The helper that types a message on a host, run here.
@@ -4949,26 +4966,37 @@ for line in sys.stdin:
     }
 
     impl Helper {
-        /// One that has been told whom the message is for.
-        fn start(quiet_limit: Option<f32>) -> Helper {
+        /// One on a host whose herdr-core says it is of `version`, and what it
+        /// says first.
+        fn on(version: &str) -> (Helper, String) {
             use std::os::unix::fs::PermissionsExt as _;
 
             let dir = tempfile::tempdir().unwrap();
             let hc = dir.path().join("hc");
             std::fs::write(&hc, HOST_HC).unwrap();
             std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.path().join("sitecustomize.py"), SLOW_DISK).unwrap();
             let path = std::env::var("PATH").unwrap_or_default();
             let mut child = std::process::Command::new("python3")
                 .args(["-c", REMOTE_HANDSHAKE_SEND_PYTHON, "nonce"])
                 .env("PATH", format!("{}:{path}", dir.path().display()))
+                .env("PYTHONPATH", dir.path())
                 .env("HOME", dir.path())
+                .env("HOST_VERSION", version)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             let said = std::io::BufReader::new(child.stdout.take().unwrap());
             let mut helper = Helper { dir, child, said };
-            assert_eq!(helper.says(), "READY:core:nonce:0.1.22;");
+            let ready = helper.says();
+            (helper, ready)
+        }
+
+        /// One that has been told whom the message is for.
+        fn start(quiet_limit: Option<f32>) -> Helper {
+            let (mut helper, ready) = Helper::on("0.1.22");
+            assert_eq!(ready, "READY:core:nonce:0.1.22;");
             let meta = serde_json::json!({
                 "expected_core_id": "core", "short_addr": "t1", "target_id": "a1",
                 "quiet_limit": quiet_limit,
@@ -5051,6 +5079,23 @@ for line in sys.stdin:
         }
         assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
         assert!(started.elapsed() > std::time::Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn silence_counts_while_a_message_is_put_in_a_file_on_a_host() {
+        let mut helper = Helper::start(Some(1.0));
+        std::fs::write(helper.dir.path().join("slow"), "").unwrap();
+        helper.tell(&body("one\ntwo"));
+        assert_eq!(helper.says(), "ACK:ERR:withdrawn:;");
+        assert!(!helper.has_sent());
+    }
+
+    #[test]
+    fn a_host_that_does_not_clearly_say_its_version_says_none() {
+        assert_eq!(Helper::on("0.2.0-beta.1").1, "READY:core:nonce:0.2.0-beta.1;");
+        for unclear in ["0.1.19 2", "0.1.19;2", "0.1.1:92", "0.1.192\n", ""] {
+            assert_eq!(Helper::on(unclear).1, "READY:core:nonce:;", "{unclear:?}");
+        }
     }
 
     #[test]

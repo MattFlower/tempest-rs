@@ -398,6 +398,9 @@ pub fn remote_fingerprint(url: &str) -> String {
 /// Names the repository a remote's address leads to without giving the address
 /// away, for `hosts.json`: a token can be anywhere in one. Two are equal when
 /// [`same_remote`] says their addresses are.
+///
+/// Ids saved before TEM-148 of remotes on IPv6 servers match nothing now. They
+/// are not to be accepted: one stood for the same path on many servers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteId(String);
 
@@ -431,12 +434,11 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
             let (authority, path) = rest.split_once('/')?;
             let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
             // A port is how it is reached, not what it is.
-            let host = host.split_once(':').map_or(host, |(host, _)| host);
-            (host, path)
+            (without_port(host), path)
         }
         None => {
             // scp form: `user@host:path`. A drive letter or a plain path is not one.
-            let (authority, path) = url.split_once(':')?;
+            let (authority, path) = split_scp_form(url)?;
             if authority.contains('/') || authority.len() < 2 {
                 return None;
             }
@@ -449,6 +451,29 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}/{}", host.to_ascii_lowercase(), path))
+}
+
+/// A server's name without its port. The colons of an IPv6 address are its own,
+/// in brackets (`[2001:db8::1]:22`) or, as git takes it too, without.
+fn without_port(host: &str) -> &str {
+    let after_address = host.rfind(']').unwrap_or(0);
+    match host[after_address..].split_once(':') {
+        Some((_, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => {
+            &host[..host.len() - port.len() - 1]
+        }
+        _ => host,
+    }
+}
+
+/// The two sides of the colon in `user@host:path`. It is the one after the
+/// bracket where the host is an IPv6 address: `user@[2001:db8::1]:path`.
+fn split_scp_form(url: &str) -> Option<(&str, &str)> {
+    let (authority, path) = url.split_once(':')?;
+    if !authority.contains('[') {
+        return Some((authority, path));
+    }
+    let end = url.find("]:")? + 1;
+    Some((&url[..end], &url[end + 1..]))
 }
 
 /// Whether two remotes' addresses name the same repository.
@@ -2293,6 +2318,36 @@ mod tests {
         assert!(!same_remote("/srv/git/app.git", "/srv/git/app.git"));
         assert_eq!(clone_name("git@github.com:owner/my.app.git").as_deref(), Some("my.app"));
         assert_eq!(clone_name("/srv/app"), None);
+    }
+
+    #[test]
+    fn remotes_on_ipv6_servers_are_told_apart_by_their_whole_address() {
+        let ours = "ssh://git@[2001:db8::1]/team/app.git";
+        for url in [
+            "ssh://git@[2001:DB8::1]:2222/team/app",
+            "https://[2001:db8::1]:443/team/app.git",
+            "git@[2001:db8::1]:team/app.git",
+            "[2001:db8::1]:/team/app.git",
+        ] {
+            let normalized = normalize_remote_url(url);
+            assert_eq!(normalized.as_deref(), Some("[2001:db8::1]/team/app"), "{url}");
+            assert!(same_remote(ours, url), "{url}");
+            assert_eq!(RemoteId::of(ours), RemoteId::of(url), "{url}");
+        }
+        for url in [
+            "ssh://git@[2001:db8::2]/team/app.git",
+            "ssh://git@[2001:db8::2]:22/team/app.git",
+            "git@[2001:db8::2]:team/app.git",
+            "ssh://git@[2001:db8::1]/team/other.git",
+        ] {
+            assert!(!same_remote(ours, url), "{url}");
+            assert_ne!(RemoteId::of(ours), RemoteId::of(url), "{url}");
+        }
+        // git takes an address without its brackets too.
+        assert!(!same_remote("ssh://2001:db8::1/team/app", "ssh://2001:db8::2/team/app"));
+        // Brackets in a path are no address.
+        let odd = normalize_remote_url("git@forge.test:team/[a]:b.git");
+        assert_eq!(odd.as_deref(), Some("forge.test/team/[a]:b"));
     }
 
     #[test]

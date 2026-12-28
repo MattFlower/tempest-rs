@@ -235,6 +235,16 @@ told of: the dialog's warning, its checkbox, a confirmed `discard_changes`.
   Its pull request monitor is resumed with the drafts that were not sent.
 - With a dialog open, the changes are looked for once more before the tabs are ended:
   the user may have had it open for long.
+- **The script runs once per archive** (`ArchiveScript::Skip`). Confirming in the
+  dialog, which remembers that it has run, goes on from the last look. So does
+  automatic archiving when it is tried again: the script would only write the same
+  files again. Closing the dialog ends the archive, and the next one runs it.
+- **Automatic archiving is tried again after a late stop**, once
+  (`auto_archive_ended`). The watch ends only when the archive has, and until then it
+  is put off as for a busy agent: nothing is begun while the first look finds
+  something in the way. A second late stop ends the watch, or tabs could be ended and
+  brought back at every poll. Which of this has happened is not saved: an app started
+  again begins anew.
 - **"Uncommitted" is not the test for a pull request that is done.** In Jujutsu its
   changes can be the working-copy commit itself. Automatic archiving passes
   `UnsavedWork::KeepIf` with `watch::archive_blocker`, which also finds commits that

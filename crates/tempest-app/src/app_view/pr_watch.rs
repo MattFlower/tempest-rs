@@ -29,13 +29,14 @@ use tempest_core::pr::{self, host as pr_host};
 use tempest_core::session_state::OpenPrState;
 use tempest_core::time::{iso8601, now_ms};
 use tempest_core::types::{AgentKind, PaneTabKind, VcsType};
-use tempest_core::worktree::UnsavedWork;
+use tempest_core::worktree::{ArchiveScript, NotArchived, UnsavedWork};
 use tempest_history::insights::service::{
     AgentKind as InsightsAgentKind, Request as InsightsRequest,
 };
 
 use super::AppView;
 use super::core::{AppCore, NoticeActionKind};
+use super::dialogs::script_hint;
 use super::host_repos::HcRunner;
 use super::pr::gh_cwd_here;
 use crate::session_panel::{PRS_SHOWN, WatchOption};
@@ -186,8 +187,7 @@ pub(super) struct PrWork {
     archiving: HashSet<String>,
     /// The head a merge failed at, and how many times.
     merge_failures: HashMap<String, (String, u32)>,
-    /// Why an archive was last put off, so that it is said once.
-    archive_put_off: HashMap<String, String>,
+    archive_put_off: HashMap<String, PutOff>,
     /// What auto-fix last said it could not do, so that it is said once.
     pub(super) fix_trouble: HashMap<String, String>,
     /// `gh` could not read these at the last ask.
@@ -241,6 +241,15 @@ pub(super) struct PrWork {
     /// Set when an agent finishes a turn in a worktree without a known open PR so
     /// the next tick discovers any newly opened PR promptly.
     nudge_discovery: bool,
+}
+
+/// An archive that was put off, to be tried at a later poll.
+#[derive(Default)]
+struct PutOff {
+    /// Why it last was, so that it is said once.
+    why: String,
+    /// `Skip` once it was begun and then stopped, which is tried again once.
+    script: ArchiveScript,
 }
 
 impl PrWork {
@@ -2976,7 +2985,8 @@ impl AppCore {
     /// Archive the worktree a merged or closed pull request came from,
     /// unless that would lose work or stop an agent in the middle of a
     /// turn. What may pass (a busy agent, unsaved work) is tried again at
-    /// later polls; what cannot ends the watch.
+    /// later polls; what cannot ends the watch. So does having archived it,
+    /// but not having begun to: work can still turn up then.
     fn auto_archive(
         &mut self,
         url: &str,
@@ -3048,13 +3058,51 @@ impl AppCore {
                 }
                 // The pull request's branch, and no other.
                 let branch = deletable.filter(|branch| delete_branch && *branch == head_branch);
-                this.pr_work.archiving.remove(&url);
-                this.finish_pr(&url, cx);
-                this.notice.set(format!("#{number} is done: archiving {}.", worktree.name));
-                this.archive_worktree_now(worktree, branch, work, cx);
+                let put_off = this.pr_work.archive_put_off.get(&url);
+                let script = put_off.map(|put_off| put_off.script).unwrap_or_default();
+                let name = worktree.name.clone();
+                this.notice.set(format!("#{number} is done: archiving {name}."));
+                let end = this.try_archive_worktree(worktree, branch, work, script, cx);
+                cx.spawn(async move |this, cx| {
+                    let ended = end.await.ok();
+                    let _ = this.update(cx, |this, cx| {
+                        this.auto_archive_ended(&url, number, &name, script, ended, cx);
+                    });
+                })
+                .detach();
             });
         })
         .detach();
+    }
+
+    /// Archiving the worktree of a pull request has ended, or was not begun.
+    /// If work turned up that would be lost, it is tried again once that is
+    /// dealt with, without running its script again: that would write the same
+    /// files. A second time ends the watch, or its tabs could be ended and
+    /// brought back at every poll.
+    fn auto_archive_ended(
+        &mut self,
+        url: &str,
+        number: u64,
+        name: &str,
+        script: ArchiveScript,
+        ended: Option<Result<(), NotArchived>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pr_work.archiving.remove(url);
+        match ended {
+            Some(Err(NotArchived::WouldLoseWork { why, script_ran }))
+                if script == ArchiveScript::Run && self.pr_watch.get(url).auto_archive =>
+            {
+                let put_off = PutOff { why: why.to_owned(), script: ArchiveScript::Skip };
+                self.pr_work.archive_put_off.insert(url.to_owned(), put_off);
+                let hint = script_hint(why, script_ran);
+                let notice =
+                    format!("#{number} is done; {name} will be archived later: {why}.{hint}");
+                self.show_notice(notice, cx);
+            }
+            _ => self.finish_pr(url, cx),
+        }
     }
 
     /// Not archived, for a reason that will not pass: the watch ends.
@@ -3081,8 +3129,9 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.pr_work.archiving.remove(url);
-        if self.pr_work.archive_put_off.get(url).map(String::as_str) != Some(why) {
-            self.pr_work.archive_put_off.insert(url.to_owned(), why.to_owned());
+        let put_off = self.pr_work.archive_put_off.entry(url.to_owned()).or_default();
+        if put_off.why != why {
+            put_off.why = why.to_owned();
             self.notice.set(format!("#{number} is done; {name} will be archived later: {why}."));
             cx.notify();
         }
@@ -3246,18 +3295,56 @@ mod tests {
         review::parse_detail(&json.to_string(), "o", "r").unwrap()
     }
 
+    /// The commit a worktree is on.
+    fn head(folder: &str) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(folder)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A merged pull request of the branch and worktree `name`, which is to be
+    /// archived for it.
+    fn merged(
+        number: u64,
+        name: &str,
+        folder: &str,
+        core: &gpui_kit::Entity<super::AppCore>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> review::Detail {
+        let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
+        detail.state = review::DetailState::Merged;
+        detail.head_ref_name = name.to_owned();
+        detail.head_ref_oid = head(folder);
+        core.update(cx, |core, _| {
+            let watch = core.pr_watch.entry(&detail.url);
+            watch.auto_archive = true;
+            watch.worktree_path = Some(folder.to_owned());
+        });
+        detail
+    }
+
+    /// One poll that finds the pull request as it is, and what comes of it.
+    fn poll(
+        detail: &review::Detail,
+        core: &gpui_kit::Entity<super::AppCore>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        core.update(cx, |core, cx| core.act_on_pr(&detail.url, detail, None, cx));
+        eventually(cx, "the poll has been acted on", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.archiving.is_empty())
+        });
+    }
+
     #[gpui_kit::test]
     fn auto_archive_keeps_what_turns_up_after_it_looked(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let core = view.read_with(cx, |app, _| app.core.clone());
-        let head = |folder: &str| {
-            let out = std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(folder)
-                .output()
-                .unwrap();
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
         let commit = "git -c user.name=T -c user.email=t@e.test commit -q --no-gpg-sign";
         let scripts = [
             ("clean", "true".to_owned(), None),
@@ -3272,33 +3359,72 @@ mod tests {
         for (number, (branch, script, told)) in (1..).zip(scripts) {
             let folder = add_second_worktree(&scratch, branch, &view, cx);
             set_archive_script(&scratch, &script, &view, cx);
-            let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
-            detail.head_ref_name = branch.to_owned();
-            detail.head_ref_oid = head(&folder);
-            let watch = super::Watch { worktree_path: Some(folder.clone()), ..Default::default() };
-            let url = detail.url.clone();
-            core.update(cx, |core, cx| core.auto_archive(&url, &watch, &detail, true, cx));
-
-            let branch_ref = format!("refs/heads/{branch}");
+            let detail = merged(number, branch, &folder, &core, cx);
+            poll(&detail, &core, cx);
+            let (finished, notice) = core.read_with(cx, |core, _| {
+                let notice = core.notice.clone_text().unwrap_or_default();
+                (core.pr_watch.get(&detail.url).finished, notice)
+            });
             let Some(told) = told else {
-                eventually(cx, "the worktree is archived", |cx| {
-                    core.read_with(cx, |core, _| {
-                        !core.worktrees.values().flatten().any(|it| it.path == folder)
-                    })
-                });
-                assert!(!std::path::Path::new(&folder).exists());
+                assert!(finished && !std::path::Path::new(&folder).exists());
                 continue;
             };
-            let mut notice = String::new();
-            eventually(cx, "the user is told", |cx| {
-                let text = core.read_with(cx, |core, _| core.notice.clone_text());
-                notice = text.unwrap_or_default();
-                notice.contains(&format!("{branch} was not archived after all"))
-            });
+            assert!(notice.contains(&format!("{branch} will be archived later")), "{notice}");
             assert!(notice.contains(told), "{notice}");
-            assert!(std::path::Path::new(&folder).join("notes.txt").exists());
+            assert!(!finished && std::path::Path::new(&folder).join("notes.txt").exists());
+            let branch_ref = format!("refs/heads/{branch}");
             git(&scratch.repo, &["rev-parse", "--verify", "--quiet", &branch_ref]);
         }
+    }
+
+    #[gpui_kit::test]
+    fn auto_archive_that_was_stopped_goes_on_once_nothing_is_in_the_way(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let runs = scratch.config.join("script-runs");
+        let script = format!("echo hello > handoff.txt; echo ran >> '{}'", runs.display());
+        set_archive_script(&scratch, &script, &view, cx);
+        let runs = || std::fs::read_to_string(&runs).unwrap().lines().count();
+        let finished = |detail: &review::Detail, cx: &mut gpui_kit::VisualTestContext| {
+            core.read_with(cx, |core, _| core.pr_watch.get(&detail.url).finished)
+        };
+
+        let folder = add_second_worktree(&scratch, "wrote", &view, cx);
+        let file = std::path::Path::new(&folder).join("handoff.txt");
+        let detail = merged(1, "wrote", &folder, &core, cx);
+        poll(&detail, &core, cx);
+        assert!(file.exists() && !finished(&detail, cx));
+        // As long as the file is there nothing is begun, and nothing said again.
+        core.update(cx, |core, _| core.notice.set("something else".to_owned()));
+        poll(&detail, &core, cx);
+        core.read_with(cx, |core, _| {
+            assert_eq!(core.notice.clone_text().as_deref(), Some("something else"));
+        });
+        assert!(file.exists() && !finished(&detail, cx) && runs() == 1);
+        // Run again, the script would write it again.
+        std::fs::remove_file(&file).unwrap();
+        poll(&detail, &core, cx);
+        assert!(!std::path::Path::new(&folder).exists());
+        assert!(finished(&detail, cx) && runs() == 1);
+
+        // Stopped a second time, it is left to the user.
+        let folder = add_second_worktree(&scratch, "again", &view, cx);
+        let file = std::path::Path::new(&folder).join("handoff.txt");
+        let detail = merged(2, "again", &folder, &core, cx);
+        poll(&detail, &core, cx);
+        assert!(!finished(&detail, cx) && runs() == 2);
+        core.update(cx, |core, cx| {
+            let why = tempest_core::types::UNCOMMITTED_CHANGES;
+            let ended = Some(Err(super::NotArchived::WouldLoseWork { why, script_ran: true }));
+            let skip = super::ArchiveScript::Skip;
+            core.auto_archive_ended(&detail.url, 2, "again", skip, ended, cx);
+        });
+        assert!(finished(&detail, cx) && file.exists());
+        poll(&detail, &core, cx);
+        assert!(file.exists() && runs() == 2);
     }
 
     #[gpui_kit::test]

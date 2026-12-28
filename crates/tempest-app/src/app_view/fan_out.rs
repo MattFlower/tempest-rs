@@ -3603,6 +3603,41 @@ mod tests {
         assert!(ran_file.is_file(), "Phase 1 archive script ran before quiescence gate");
         assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted with new dirty editor");
         assert!(editor.read_with(cx, |ed, _| ed.is_dirty()), "dirty editor must remain intact");
+
+        // Case C: the script itself writes a file. Deleting is asked about, and
+        // confirming it goes on from there: the script is not run again.
+        drop(editor);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.editors.remove(&tab_id));
+        });
+        let _ = std::fs::remove_file(&ran_file);
+        let script = format!("echo hello > handoff.txt; echo ran >> '{}'", ran_file.display());
+        super::super::test_support::set_archive_script(&scratch, &script, &view, cx);
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "changes from the script are asked about", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Archive { dirty_warning: Some(warning), .. },
+                        ..
+                    }) if warning.contains("archive script may have written them")
+                )
+            })
+        });
+        assert!(Path::new(&sibling).join("handoff.txt").exists());
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::Archive { dirty_confirmed, .. }, .. }) =
+                &mut app.dialog
+            else {
+                panic!("the dialog is open");
+            };
+            *dirty_confirmed = true;
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the sibling is deleted", |_| !Path::new(&sibling).exists());
+        assert_eq!(std::fs::read_to_string(&ran_file).unwrap().lines().count(), 1);
     }
 
     #[gpui_kit::test]

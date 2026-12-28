@@ -138,7 +138,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     cloned at all (`clone_name`).
   - *The host's* are in its Git's settings. `hosts.json` has no address:
     `HostRepo::origin` is a `RemoteId`, a digest of the normalized one, equal
-    for two addresses exactly when `same_remote` is true of them. It is saved as
+    for two addresses exactly when `same_remote` is true of them. That of a path
+    on the machine itself is equal only to the same path's. It is saved as
     `remoteId`. Up to 0.55 the address was, as `origin`; one that is read is
     turned into an id, and `HostFolders::load_to_keep` takes it out of the file
     when the app starts.
@@ -335,7 +336,8 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   (`spawn_failed`), *and* its `powershell.exe` runs `look_for_windows.ps1`, which
   prints the processor, the home folder and where Git for Windows is. Not by
   PowerShell alone: a WSL host has Windows' own. Nothing is asked of a host until
-  a script has failed to start on it, so other hosts pay nothing.
+  a script has failed to start on it, so other hosts pay nothing; only a
+  `posix_only` connection asks earlier (see "What is refused").
   `HcClient::known_windows` is what was found, per machine name and connection.
   It is dropped when `machines()` shows that the name leads to another core, or
   its shell cannot be started, and one without Git for Windows is asked again
@@ -381,12 +383,19 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   than one busy processor for each there is, so with next to none idle it adds
   one: a limit above 1 for each core is not reached by load alone there.
 - **What is refused**: `HostFs`, `RemoteGit`, language servers and moving a
-  worktree there use `HcClient::posix_only`, which says so instead of running
-  them in Git's shell. (Only what would run there: `python3` and `file.read` are
-  not stopped by it.) Some of their scripts delete and overwrite, and rely on
-  links, inodes and Python as POSIX has them; none has been tried on Windows. Use
-  it for anything new that has not been, too. Scripts in the Run menu and
-  terminal editors fail to start, and ssh-agent is not forwarded.
+  worktree there use `HcClient::posix_only`, which refuses every program,
+  terminal, `file.read` and `file.write` there (`NOT_ON_WINDOWS`), whether or not
+  it would work. Some of their scripts delete and overwrite, and rely on links,
+  inodes and Python as POSIX has them; none has been tried on Windows. Use it for
+  anything new that has not been, too. Scripts in the Run menu and terminal
+  editors fail to start, and ssh-agent is not forwarded.
+- **Asking first**: a `git`, a `python3` or a `file.read` can succeed on Windows,
+  so such a connection cannot wait for something to fail. It asks a host what it
+  runs before the first of them, and remembers the answer for all copies of the
+  connection, that it is a POSIX host included. That is one `/bin/sh -c :` for
+  each host and connection, and none before a `/bin/sh` script, which says as
+  much by starting. A host that has no `/bin/sh` and is not known to be Windows is
+  left alone too, and asked again the next time.
 
 Nothing on a Mac can stand in for such a host.
 `crates/tempest-control/tests/windows_host.rs` does all a ticket needs on a real

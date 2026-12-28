@@ -1532,7 +1532,13 @@ mod tests {
         );
 
         // 3. Because this Mac is busy: a host that takes work and has room
-        //    gets it, in the clone that is already there.
+        //    gets it, in the clone that is already there. Its remote was
+        //    changed since: that a worktree is made in it all the same says
+        //    that it is still the right one, for tickets too.
+        let set_remote = |url: &str| {
+            git(std::path::Path::new(&clone), &["remote", "set-url", "origin", url]);
+        };
+        set_remote("git@example.test:team/moved.git");
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
             app.open_new_worktree(&repo.id, window, cx);
@@ -1557,11 +1563,14 @@ mod tests {
             view.read_with(cx, |app, _| app.selected.as_deref() == Some(second.as_str()))
         });
         view.read_with(cx, |app, cx| {
-            assert_eq!(app.core.read(cx).host_folders.repos.len(), 1);
+            let [there] = &app.core.read(cx).host_folders.repos[..] else { panic!("one clone") };
+            assert_eq!(there.origin, RemoteId::of("git@example.test:team/moved.git"));
             let said = app.notice.clone_text().unwrap_or_default();
             assert!(said.contains("This Mac is busy (load 40.0 on 4 cores)"), "{said}");
             assert!(!said.contains("cloned"), "{said}");
         });
+
+        set_remote("git@example.test:team/app.git");
 
         // 4. What git does there outside Tempest is followed.
         git(

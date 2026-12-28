@@ -42,8 +42,8 @@ use tempest_linear::{ClaimOutcome, Error as LinearError, TeamWithStates};
 
 use super::core::AppCore;
 use super::ticket_hosts::{
-    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, host_env, is_on_host, listed_errors,
-    runs_here,
+    Found, HostTicketWorktree, KeptOnHost, MadeFrom, NotMade, TicketHosts, host_env, is_on_host,
+    listed_errors, runs_here,
 };
 
 /// How often the loop checks whether any repository is due for a Linear poll.
@@ -52,6 +52,8 @@ const TICK: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a ticket whose worktree creation failed is skipped before retrying.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+/// How many errors of one check a notice has in full. Settings has them all.
+const ERRORS_IN_NOTICE: usize = 3;
 
 /// One ticket, told apart from others of the same identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -82,13 +84,43 @@ fn ticket_server(tracker: IssueTracker, url: &str) -> Option<String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RepoPickupStatus {
     pub last_checked_ms: Option<u64>,
-    pub last_error: Option<String>,
+    /// What went wrong in the last check: with the check itself, if anything,
+    /// and then with each ticket that failed.
+    pub last_errors: Vec<String>,
     pub last_picked_up: Option<String>,
     /// Why pickup is holding back although the repository has room, such as
     /// the global limit on active agents being reached. Not an error.
     pub waiting: Option<String>,
     pub active_count: usize,
     pub max_concurrent: usize,
+}
+
+impl RepoPickupStatus {
+    /// Take note of what went wrong in a check, and say whether any of it is
+    /// new since the one before.
+    fn note_errors(&mut self, errors: Vec<String>) -> bool {
+        let any_new = errors.iter().any(|error| !self.last_errors.contains(error));
+        self.last_errors = errors;
+        any_new
+    }
+
+    /// All that went wrong in the last check.
+    pub fn error_text(&self) -> Option<String> {
+        (!self.last_errors.is_empty()).then(|| listed_errors(&self.last_errors))
+    }
+}
+
+/// What a notice says of the errors of a check: the first few, and which other
+/// tickets failed. `errors` has one for each of `tickets`, in their order,
+/// after the check's own if it has one.
+fn errors_notice(errors: &[String], tickets: &[String]) -> String {
+    let (told, more) = errors.split_at(errors.len().min(ERRORS_IN_NOTICE));
+    let told = listed_errors(told);
+    if more.is_empty() {
+        return told;
+    }
+    let more = &tickets[tickets.len() - more.len()..];
+    format!("{told}\nAlso failed: {}.", more.join(", "))
 }
 
 /// Process-wide state for automatic ticket pickup and team/state lookup.
@@ -377,10 +409,16 @@ const NOT_THE_WORKTREE: &str = "not_the_worktree";
 
 /// Drop a launch that is not to be carried out any more. Returns what the user
 /// is told.
-fn give_up(paths: &Paths, launch: &PendingLinearLaunch, why: &str) -> (String, String) {
+fn give_up(
+    paths: &Paths,
+    hosts: &TicketHosts,
+    launch: &PendingLinearLaunch,
+    why: &str,
+) -> (String, String) {
     update_pending_launches(paths, |map| {
         map.remove(&launch.worktree_path);
     });
+    hosts.forget_launch(&launch.worktree_path);
     (launch.issue_label.to_ascii_uppercase(), format!("Its agent was not started: {why}."))
 }
 
@@ -423,6 +461,21 @@ fn append_rollback_errors(
             rollback_errors.join("; ")
         )
     }
+}
+
+/// What went wrong with a ticket that is given back because `what` came in its
+/// way, if anything did: what is `left` on the host that was at work on it, and
+/// that the tracker did not take it back.
+fn errors_in_giving_way(
+    tracker: IssueTracker,
+    what: String,
+    left: Option<String>,
+    rollback_errors: Vec<String>,
+) -> Option<String> {
+    let not_given_back = (!rollback_errors.is_empty())
+        .then(|| append_rollback_errors(tracker, what, rollback_errors));
+    let errors: Vec<String> = left.into_iter().chain(not_given_back).collect();
+    (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
 /// A tracker's settings for a repository with automatic pickup turned on or off.
@@ -689,8 +742,7 @@ impl AppCore {
                 .linear_auto
                 .status
                 .get(repo_path)
-                .and_then(|s| s.last_error.as_ref())
-                .is_some();
+                .is_some_and(|status| !status.last_errors.is_empty());
             LinearAutoToggleState::Enabled {
                 globally_paused: self.auto_pickup_paused(tracker),
                 has_error,
@@ -847,7 +899,7 @@ impl AppCore {
         if clear_cooldowns {
             self.linear_auto.cooldowns.retain(|(path, _), _| path != repo_path);
             if let Some(status) = self.linear_auto.status.get_mut(repo_path) {
-                status.last_error = None;
+                status.last_errors.clear();
             }
         }
         if self.linear_auto.in_flight_repos.contains(&repo.path) {
@@ -1022,8 +1074,7 @@ impl AppCore {
             && let Err(err) = linear_cfg.validate()
         {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
-            let changed = status.last_error.as_deref() != Some(err.as_str());
-            status.last_error = Some(err.clone());
+            let changed = status.note_errors(vec![err.clone()]);
             status.last_checked_ms = Some(now_ms());
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             if changed {
@@ -1039,7 +1090,7 @@ impl AppCore {
         if active_links.len() >= max_concurrent && !needs_pending_check {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             status.last_checked_ms = Some(now_ms());
-            status.last_error = None;
+            status.last_errors.clear();
             status.waiting = None;
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             return;
@@ -1050,8 +1101,7 @@ impl AppCore {
                 "Automatic {tracker} ticket pickup requires herdr-core (hc) so agents can run in the background."
             );
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
-            let changed = status.last_error.as_deref() != Some(err.as_str());
-            status.last_error = Some(err.clone());
+            let changed = status.note_errors(vec![err.clone()]);
             status.last_checked_ms = Some(now_ms());
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             if changed {
@@ -1129,9 +1179,38 @@ impl AppCore {
         let host = self.host.clone();
         let paths = self.paths.clone();
         let hook_binary = self.hook_binary.clone();
-        let ticket_hosts = self.ticket_hosts(&repo, manager.clone(), agent_kind);
 
         cx.spawn(async move |this, cx| {
+            // Read before the hosts' worktrees are: a record goes once its
+            // worktree is among those, so it is in one or the other.
+            let from = paths.clone();
+            let launches = cx
+                .background_executor()
+                .spawn(async move {
+                    let launches = load_pending_launches(&from).into_values();
+                    let with_state = launches.map(|launch| (launch.is_started(&from), launch));
+                    with_state.collect::<Vec<_>>()
+                })
+                .await;
+            let Ok(ticket_hosts) = this.update(cx, |this, _| {
+                let hosts = this.ticket_hosts(&repo, manager.clone(), agent_kind);
+                // Without its repository, or with only an agent to start and
+                // pickup off, nothing finds out that a worktree is gone.
+                let is_seen_to = |started: Option<bool>, launch: &PendingLinearLaunch| {
+                    this.repos.iter().any(|repo| repo.path == launch.repo_path)
+                        && (started != Some(false)
+                            || this.auto_pickup_config(&launch.repo_path).is_some())
+                };
+                let counted = launches.iter().filter(|(started, launch)| {
+                    is_on_host(&launch.worktree_path) && is_seen_to(*started, launch)
+                });
+                hosts.count_launches(counted.map(|(_, launch)| {
+                    (launch.worktree_path.clone(), launch.repo_path == repo.path)
+                }));
+                hosts
+            }) else {
+                return;
+            };
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
@@ -1152,10 +1231,10 @@ impl AppCore {
 
                     // Recover any worktrees created before a crash/restart whose
                     // agent launch never completed (`linear-pending-launches.json`).
-                    let pending_for_repo: Vec<PendingLinearLaunch> = load_pending_launches(&paths)
-                        .into_values()
-                        .filter(|entry| entry.repo_path == repo.path)
-                        .collect();
+                    let pending_for_repo = launches
+                        .into_iter()
+                        .map(|(_, entry)| entry)
+                        .filter(|entry| entry.repo_path == repo.path);
                     for entry in pending_for_repo {
                         match entry.is_started(&paths) {
                             Some(false) => {}
@@ -1172,7 +1251,8 @@ impl AppCore {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
                                 Ok(Found::NotOurs(why)) => {
-                                    failed_issues.push(give_up(&paths, &entry, &why));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
@@ -1191,6 +1271,7 @@ impl AppCore {
                             update_pending_launches(&paths, |map| {
                                 map.remove(&entry.worktree_path);
                             });
+                            ticket_hosts.forget_launch(&entry.worktree_path);
                             continue;
                         }
                         if let Some(session_host) = &host {
@@ -1240,7 +1321,8 @@ impl AppCore {
                             match refused {
                                 Ok(None) => {}
                                 Ok(Some(why)) => {
-                                    failed_issues.push(give_up(&paths, &entry, &why));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
@@ -1331,7 +1413,8 @@ impl AppCore {
                                     });
                                 }
                                 Err(err) if err.code == NOT_THE_WORKTREE => {
-                                    failed_issues.push(give_up(&paths, &entry, &err.message));
+                                    let told = give_up(&paths, &ticket_hosts, &entry, &err.message);
+                                    failed_issues.push(told);
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
@@ -1753,6 +1836,7 @@ impl AppCore {
                         // can take minutes, and the window needs the manager.
                         // Nothing holds the repository's place meanwhile, so
                         // it is looked at again once the worktree is there.
+                        let mut left_there = None;
                         let attempt = match (attempt, place) {
                             (CreateAttempt::Clear, Some(place)) => {
                                 match ticket_hosts.make(place, &systems, &detail, in_the_way) {
@@ -1760,8 +1844,7 @@ impl AppCore {
                                         Box::new(made),
                                     )),
                                     Err(NotMade::InTheWay { what, left }) => {
-                                        let left = left.map(|left| (id_upper.clone(), left));
-                                        failed_issues.extend(left);
+                                        left_there = left;
                                         what
                                     }
                                     Err(NotMade::Failed(error)) => CreateAttempt::Failed(error),
@@ -1773,6 +1856,8 @@ impl AppCore {
                             CreateAttempt::Created(created) => created,
                             CreateAttempt::Clear => continue,
                             CreateAttempt::AlreadyLinked => {
+                                failed_issues
+                                    .extend(left_there.map(|left| (id_upper.clone(), left)));
                                 known_ids.insert(id_upper);
                                 continue;
                             }
@@ -1784,19 +1869,13 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
-                                if !rb_errs.is_empty() {
-                                    failed_issues.push((
-                                        id_upper.clone(),
-                                        append_rollback_errors(
-                                            tracker,
-                                            format!(
-                                                "This repository began work on another {} before worktree creation",
-                                                one_line(&id_upper)
-                                            ),
-                                            rb_errs,
-                                        ),
-                                    ));
-                                }
+                                let what = format!(
+                                    "This repository began work on another {} before worktree creation",
+                                    one_line(&id_upper)
+                                );
+                                let error =
+                                    errors_in_giving_way(tracker, what, left_there, rb_errs);
+                                failed_issues.extend(error.map(|error| (id_upper.clone(), error)));
                                 known_ids.insert(id_upper);
                                 continue;
                             }
@@ -1807,17 +1886,14 @@ impl AppCore {
                                     previous_state_id.as_deref(),
                                     claim_attachment_id.as_deref(),
                                 );
-                                if !rb_errs.is_empty() {
-                                    failed_issues.push((
-                                        id_upper,
-                                        append_rollback_errors(
-                                            tracker,
-                                            "Repository reached its concurrent ticket limit before worktree creation"
-                                                .to_owned(),
-                                            rb_errs,
-                                        ),
-                                    ));
-                                }
+                                let what = "Repository reached its concurrent ticket limit before worktree creation";
+                                let error = errors_in_giving_way(
+                                    tracker,
+                                    what.to_owned(),
+                                    left_there,
+                                    rb_errs,
+                                );
+                                failed_issues.extend(error.map(|error| (id_upper, error)));
                                 break;
                             }
                             CreateAttempt::Failed(err_msg) => {
@@ -2084,8 +2160,11 @@ impl AppCore {
 
                 let now = Instant::now();
                 let mut errors: Vec<String> = outcome.error.into_iter().collect();
+                let mut failed = Vec::new();
                 for (id, err) in outcome.failed_issues {
-                    errors.push(format!("{}: {err}", one_line(&id)));
+                    let shown = one_line(&id);
+                    errors.push(format!("{shown}: {err}"));
+                    failed.push(shown);
                     this.linear_auto
                         .cooldowns
                         .insert((outcome.repo_path.clone(), id), (now, err));
@@ -2098,23 +2177,26 @@ impl AppCore {
                     .and_then(|s| s.tracker_config(s.tracker()))
                     .map(LinearRepoConfig::effective_max_concurrent)
                     .unwrap_or(LinearRepoConfig::DEFAULT_MAX_CONCURRENT);
-                // All of them: a launch that is given up is not heard of again.
-                let new_error = (!errors.is_empty()).then(|| listed_errors(&errors));
+                // Every ticket is named: a launch that is given up is not heard
+                // of again.
+                let failure = (!errors.is_empty()).then(|| {
+                    let errors = errors_notice(&errors, &failed);
+                    format!("{tracker} auto-pickup for {repo_name}: {errors}")
+                });
                 let status = this.linear_auto.status.entry(outcome.repo_path.clone()).or_default();
-                let error_changed = new_error.is_some() && status.last_error != new_error;
+                let any_new = status.note_errors(errors);
                 status.last_checked_ms = Some(now_ms());
                 status.active_count = active_count;
                 status.max_concurrent = max_concurrent;
-                status.last_error = new_error.clone();
                 status.waiting = outcome.waiting;
                 if let Some(label) = last_picked {
                     status.last_picked_up = Some(label);
                 }
 
-                if error_changed && let Some(err) = new_error {
-                    notices.push(format!("{tracker} auto-pickup for {repo_name}: {err}"));
-                }
-                if !notices.is_empty() {
+                // What is not new is only said again beside other news, which
+                // takes the place of the notice that said it.
+                if any_new || !notices.is_empty() {
+                    notices.extend(failure);
                     this.show_notice(notices.join("\n"), cx);
                 }
 
@@ -2386,6 +2468,83 @@ mod tests {
         assert_started(&[(first, no)]);
     }
 
+    #[test]
+    fn errors_are_news_unless_the_check_before_had_them_all() {
+        let mut status = super::RepoPickupStatus::default();
+        let mut note = |errors: &[&str]| {
+            status.note_errors(errors.iter().map(|error| (*error).to_owned()).collect())
+        };
+        assert!(!note(&[]));
+        assert!(note(&["TEM-1: no"]));
+        assert!(note(&["TEM-1: no", "TEM-2: no"]));
+        // Else the notice that has both would give way to one with the first.
+        assert!(!note(&["TEM-1: no"]));
+        assert!(note(&["TEM-1: not now"]));
+        assert!(!note(&[]));
+        assert!(note(&["TEM-1: not now"]));
+    }
+
+    #[test]
+    fn a_notice_has_the_first_errors_and_names_every_other_ticket() {
+        let tickets: Vec<String> = (1..=5).map(|n| format!("TEM-{n}")).collect();
+        let mut errors: Vec<String> = tickets.iter().map(|id| format!("{id}: no\nroom")).collect();
+        let listed = |ids: &[&str]| {
+            ids.iter().map(|id| format!("{id}: no\n    room")).collect::<Vec<_>>().join("\n")
+        };
+        let three = listed(&["TEM-1", "TEM-2", "TEM-3"]);
+        assert_eq!(super::errors_notice(&errors[..3], &tickets[..3]), three);
+        assert_eq!(
+            super::errors_notice(&errors, &tickets),
+            format!("{three}\nAlso failed: TEM-4, TEM-5.")
+        );
+        // The check's own error is no ticket's.
+        errors.insert(0, "No answer".to_owned());
+        let two = listed(&["TEM-1", "TEM-2"]);
+        assert_eq!(super::errors_notice(&errors[..3], &tickets[..2]), format!("No answer\n{two}"));
+        assert_eq!(
+            super::errors_notice(&errors, &tickets),
+            format!("No answer\n{two}\nAlso failed: TEM-3, TEM-4, TEM-5.")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn every_ticket_that_failed_is_told_of_beside_one_picked_up(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        // Teams without the status a ticket is moved to when it is taken, in
+        // the order their tickets are tried.
+        let teams = ["API", "ENG", "OPS", "QA", "WEB"];
+        for team in teams {
+            let mut states = tempest_linear::fake::default_team_states(team);
+            states.retain(|state| state["name"] != "In Progress");
+            fake.set_team_states(team, states);
+            add_issue(&fake, &format!("{team}-1"), "Fix it", &[]);
+        }
+        add_issue(&fake, "TEM-1", "Fix it", &[]);
+        let (error, _) = poll_for_error(&view, &repo, 5, cx);
+        assert_eq!(state(&fake, "TEM-1"), "In Progress");
+
+        // Settings has them all, however many there are.
+        let error = error.expect("five failed");
+        let lines: Vec<&str> = error.lines().collect();
+        assert_eq!(lines.len(), 5, "{error}");
+        for (line, team) in lines.iter().zip(teams) {
+            assert!(line.starts_with(&format!("{team}-1: Linear team {team} has no ")), "{line}");
+        }
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core_notice(cx)).as_deref(),
+            Some(
+                format!(
+                    "Picked up Linear issue TEM-1 (Task) in {name}.\nLinear auto-pickup for \
+                     {name}: {}\nAlso failed: QA-1, WEB-1.",
+                    lines[..3].join("\n"),
+                    name = repo.name
+                )
+                .as_str()
+            )
+        );
+    }
+
     #[gpui_kit::test]
     fn global_agent_limit_counts_only_active_agents_and_says_why_pickup_waits(
         cx: &mut TestAppContext,
@@ -2416,7 +2575,7 @@ mod tests {
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
                     && core.linear_auto.status.get(&repo.path).is_some_and(|s| {
                         s.waiting.as_deref().is_some_and(|w| w.contains("2 of 2"))
-                            && s.last_error.is_none()
+                            && s.last_errors.is_empty()
                     })
             })
         });
@@ -2486,7 +2645,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);
                 let status = core.linear_auto.status.get(&repo.path);
-                assert_eq!(status.and_then(|status| status.last_error.clone()), None);
+                assert_eq!(status.and_then(|status| status.error_text()), None);
                 !core.linear_auto.in_flight_repos.contains(&repo.path)
                     && core.active_ticket_identifiers(&repo.id).len() == 3
             })
@@ -2759,7 +2918,7 @@ mod tests {
                         .linear_auto
                         .status
                         .get(&repo.path)
-                        .and_then(|s| s.last_error.as_deref())
+                        .and_then(|s| s.error_text())
                         .is_some_and(|e| e.contains("Write permission denied"))
             })
         });
@@ -3080,7 +3239,7 @@ mod tests {
             })
         });
 
-        // F4: Triggering pickup while paused must not clear cooldowns or last_error.
+        // F4: Triggering pickup while paused must not clear cooldowns or errors.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
                 core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
@@ -3088,8 +3247,8 @@ mod tests {
                     (repo1.path.clone(), "EMPTY-1".to_owned()),
                     (std::time::Instant::now(), "prior failure".to_owned()),
                 );
-                core.linear_auto.status.entry(repo1.path.clone()).or_default().last_error =
-                    Some("prior failure".to_owned());
+                core.linear_auto.status.entry(repo1.path.clone()).or_default().last_errors =
+                    vec!["prior failure".to_owned()];
                 core.trigger_linear_pickup_for_repo(&repo1.path, true, cx);
                 assert!(
                     core.linear_auto
@@ -3098,9 +3257,9 @@ mod tests {
                     "paused trigger must not wipe cooldowns"
                 );
                 assert_eq!(
-                    core.linear_auto.status.get(&repo1.path).and_then(|s| s.last_error.as_deref()),
-                    Some("prior failure"),
-                    "paused trigger must not wipe last_error"
+                    core.linear_auto.status[&repo1.path].last_errors,
+                    ["prior failure"],
+                    "paused trigger must not wipe errors"
                 );
             });
         });
@@ -3342,7 +3501,7 @@ mod tests {
         });
         core.read_with(cx, |core, _| {
             assert_eq!(core.notice.clone_text(), None);
-            assert_eq!(core.linear_auto.status[&repo.path].last_error, None);
+            assert_eq!(core.linear_auto.status[&repo.path].error_text(), None);
         });
 
         // With nothing left over, the repository is not looked at any more.
@@ -3931,7 +4090,7 @@ mod tests {
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
             let status = core.linear_auto.status.get(&repo.path).expect("repo status recorded");
-            assert_eq!(status.last_error, None);
+            assert_eq!(status.error_text(), None);
         });
     }
 
@@ -4296,7 +4455,7 @@ mod tests {
                 .linear_auto
                 .status
                 .get(&repo.path)
-                .and_then(|s| s.last_error.as_deref())
+                .and_then(|s| s.error_text())
                 .expect("validation error recorded on poll");
             assert!(err.contains("must be different"), "{err}");
         });
@@ -4387,7 +4546,7 @@ mod tests {
         wait_for_poll(view, repo, cx);
         view.read_with(cx, |app, cx| {
             let status = app.core.read(cx).linear_auto.status[&repo.path].clone();
-            (status.last_error, status.waiting)
+            (status.error_text(), status.waiting)
         })
     }
 
@@ -4926,6 +5085,175 @@ mod tests {
         assert!(hosts.discard(&again, &control).unwrap_err().contains("is running"));
     }
 
+    /// Put launches of earlier runs on record, each with its worktree, ticket,
+    /// repository, and whether its agent was started, and link the tickets.
+    fn leave_launches(
+        paths: &super::Paths,
+        launches: &[(&str, &str, &SourceRepo, bool)],
+        made_from: &MadeFrom,
+    ) {
+        let mut left = serde_json::Map::new();
+        for (path, id, repo, started) in launches {
+            let mark = super::mark_unstarted(paths).unwrap();
+            if *started {
+                std::fs::remove_file(super::unstarted_mark(paths, &mark)).unwrap();
+            }
+            let launch = json!({
+                "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+                "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
+                "agentKind": "claude", "prompt": "Go on with it",
+                "hostRemote": made_from.remote, "hostCommit": made_from.commit,
+                "unstarted": mark.to_string(),
+            });
+            left.insert((*path).to_owned(), launch);
+            let linked = ticket(id, "me/task").to_linked();
+            IssueLinkStore::update(paths, |links| links.set(path, linked)).unwrap();
+        }
+        let left = serde_json::Value::Object(left).to_string();
+        std::fs::write(super::pending_launches_path(paths), left).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_of_an_earlier_run_counts_before_its_worktree_is_listed(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        for id in ["TEM-1", "TEM-2", "TEM-3"] {
+            add_issue(&fake, id, "Fix it", &[]);
+        }
+        // Nothing in the tracker says that a ticket was taken.
+        let poll = |max: usize, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    let config = LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        max_concurrent: Some(max),
+                        move_to_in_progress: Some(false),
+                        ..Default::default()
+                    };
+                    core.repo_settings.entry(repo.path.clone()).or_default().linear = Some(config);
+                    core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+                });
+            });
+            wait_for_poll(&view, &repo, cx);
+            view.read_with(cx, |app, cx| {
+                let mut taken: Vec<_> =
+                    app.core.read(cx).active_ticket_identifiers(&repo.id).into_iter().collect();
+                taken.sort();
+                taken
+            })
+        };
+        let none: [&str; 0] = [];
+
+        // 1. Its agent was started, or that cannot be found out: it takes up the
+        //    only place.
+        let path = "ssh://box/home/me/task";
+        for started in [true, false] {
+            leave_launches(&paths, &[(path, "TEM-1", &repo, started)], &MadeFrom::default());
+            assert_eq!(poll(1, cx), none, "started: {started}");
+        }
+        // 2. Another repository's takes no place here, but its ticket is taken.
+        let another = SourceRepo { id: "another".into(), path: "/another".into(), ..repo.clone() };
+        let core = |change: &dyn Fn(&mut super::AppCore), cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
+        };
+        core(&|core| core.repos.push(another.clone()), cx);
+        leave_launches(&paths, &[(path, "TEM-1", &another, true)], &MadeFrom::default());
+        assert_eq!(poll(1, cx), ["TEM-2"]);
+        // 3. With one more place, one more ticket is taken, and not the same.
+        leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+        assert_eq!(poll(2, cx), ["TEM-2"]);
+        assert_eq!(poll(3, cx), ["TEM-2", "TEM-3"]);
+        // 4. One that waits for another repository's pickup to start its agent
+        //    counts while that is on. Off, nothing sees to it.
+        let pickup = |on: bool, cx: &mut gpui_kit::VisualTestContext| {
+            let config = LinearRepoConfig { auto_pickup: Some(on), ..Default::default() };
+            let set = |core: &mut super::AppCore| {
+                let settings = core.repo_settings.entry(another.path.clone()).or_default();
+                settings.linear = Some(config.clone());
+            };
+            core(&set, cx);
+        };
+        leave_launches(&paths, &[(path, "TEM-1", &another, false)], &MadeFrom::default());
+        pickup(true, cx);
+        assert_eq!(poll(5, cx), ["TEM-2", "TEM-3"]);
+        pickup(false, cx);
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        // 5. Nor does anything see to one whose repository was removed.
+        add_issue(&fake, "TEM-4", "Fix it", &[]);
+        let path = "ssh://box/home/me/another";
+        leave_launches(&paths, &[(path, "TEM-4", &another, true)], &MadeFrom::default());
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3"]);
+        core(&|core| core.repos.retain(|repo| repo.path != another.path), cx);
+        assert_eq!(poll(5, cx), ["TEM-1", "TEM-2", "TEM-3", "TEM-4"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_of_an_earlier_run_counts_until_it_is_given_up(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, _home)) = linux_host("tl", &scratch, &view, cx) else {
+            return;
+        };
+        let (fake, repo) = connect(&view, cx);
+        let (hosts, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                // The host has room for more than the repository may have.
+                core.config.placement.as_mut().unwrap().max_working_agents = Some(5);
+                let manager = core.manager.clone().unwrap();
+                (core.ticket_hosts(&repo, manager, AgentKind::Claude), core.paths.clone())
+            })
+        });
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let made = make_on_linux(&hosts, place, &ticket("TEM-1", "me/task"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        add_issue(&fake, "TEM-2", "Fix it", &["linux"]);
+
+        // 1. The poll that starts its agent takes no other ticket for its place,
+        //    and neither does one that finds it at work.
+        for resumed in [true, false] {
+            leave_launches(&paths, &[(&made.path, "TEM-1", &repo, false)], &made.made_from);
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host_folders.folders.clear();
+                    core.host_folders.repos.clear();
+                    core.linear_auto.recovered_on_startup.clear();
+                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.notice.clear();
+                });
+            });
+            poll(&view, &repo, 1, cx);
+            assert_eq!(state(&fake, "TEM-2"), "Todo", "resumed: {resumed}");
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let told = core.notice.as_deref().unwrap_or_default();
+                assert_eq!(told.starts_with("Resumed agent for Linear issue TEM-1 "), resumed);
+                assert!(core.active_ticket_identifiers(&repo.id).contains("TEM-1"));
+            });
+            let file = super::pending_launches_path(&paths);
+            eventually(cx, "it is listed for good", |_| !file.exists());
+        }
+
+        // 2. One whose worktree is gone, or is another's by now, takes no place:
+        //    the other ticket is taken in the same poll.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.folders.clear();
+                core.issue_links.clear();
+            });
+        });
+        let _ = IssueLinkStore::update(&paths, |links| links.remove(&made.path)).unwrap();
+        let folder = made.path.strip_prefix("ssh://box").unwrap();
+        let (gone, plain) = (format!("{}-gone", made.path), format!("{}-plain", made.path));
+        std::fs::create_dir_all(format!("{folder}-plain")).unwrap();
+        let left = [(&*gone, "TEM-3", &repo, false), (&*plain, "TEM-4", &repo, false)];
+        leave_launches(&paths, &left, &made.made_from);
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("one is given up");
+        assert!(error.starts_with("TEM-4: Its agent was not started: "), "{error}");
+        assert_eq!(state(&fake, "TEM-2"), "In Progress");
+    }
+
     #[gpui_kit::test]
     fn a_waiting_agent_is_not_started_in_another_project_put_where_the_clone_was(
         cx: &mut TestAppContext,
@@ -4974,9 +5302,12 @@ mod tests {
         };
         let own = "git@example.test:team/app.git";
         assert_eq!(made.made_from, MadeFrom::remote(own));
-        // One without a remote is known by what is in it.
+        // One that was linked without a remote is known by what is in it.
         tempest_core::placement::release_worktree(&paths, &made.path);
         set_remote(None);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.repos[0].origin = None);
+        });
         let without = make("TEM-2", cx);
         let known = |path: &str, made_from: &MadeFrom, cx: &mut gpui_kit::VisualTestContext| {
             let hosts = ticket_hosts(cx);
@@ -5089,8 +5420,15 @@ mod tests {
         assert_eq!(agents(), 1);
 
         // 4. An agent that was started is there, whatever has become of the
-        //    remote: its worktree is only listed.
+        //    remote: its worktree is only listed. That does not make the clone
+        //    one for new tickets: the remote on record stays.
         set_remote(Some(another));
+        let on_record = crate::app_view::ticket_hosts::on_record(own);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.repos[0].origin.clone_from(&on_record);
+            });
+        });
         for started in [false, true] {
             record(&made.made_from, started);
             if started {
@@ -5107,6 +5445,7 @@ mod tests {
         view.read_with(cx, |app, cx| {
             let told = app.core.read(cx).notice.as_deref().unwrap_or_default();
             assert!(!told.contains("Could not list"), "{told}");
+            assert_eq!(app.core.read(cx).host_folders.repos[0].origin, on_record);
         });
     }
 
@@ -5340,6 +5679,7 @@ mod tests {
             return;
         };
         let (fake, repo) = connect(&view, cx);
+        let fake = Arc::new(fake);
         let (manager, paths) = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.set_takes_work("box", true);
@@ -5377,9 +5717,9 @@ mod tests {
         };
         manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
 
-        // Someone makes a worktree from an issue while git there is at it. On
-        // a thread of its own: the test's runs the poll.
-        let by_hand = |id: &str| {
+        // Someone makes a worktree from an issue while git there is at it, and
+        // `meanwhile` happens. On a thread of its own: the test's runs the poll.
+        let by_hand_while = |id: &str, meanwhile: Box<dyn FnOnce() + Send>| {
             std::fs::write(&slow, "").unwrap();
             let (manager, repo_id, issue) =
                 (manager.clone(), repo.id.clone(), ticket(id, &format!("by-hand/{id}")));
@@ -5390,11 +5730,13 @@ mod tests {
                     assert!(std::time::Instant::now() < deadline, "git there never began");
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
+                meanwhile();
                 let made = manager.lock().create_worktree_from_issue(&repo_id, None, None, &issue);
                 std::fs::remove_file(slow).unwrap();
                 made.unwrap().worktree
             })
         };
+        let by_hand = |id: &str| by_hand_while(id, Box::new(|| {}));
         let clone = far("tempest/repos/app");
         let there = |args: &[&str]| -> Vec<String> {
             let out = std::process::Command::new("git").args(args).current_dir(&clone).output();
@@ -5430,7 +5772,38 @@ mod tests {
         nothing_is_left_there();
         manager.lock().archive_worktree(&same.id, true).unwrap();
 
-        // 3. A worktree or a branch that cannot be removed again is told of.
+        // 3. Another ticket takes the last place again, the branch made there
+        //    cannot be deleted, and the tracker does not take the ticket back.
+        //    Both are told as one ticket's.
+        std::fs::remove_file(&waiting).unwrap();
+        add_issue(&fake, "TEM-6", "Fix it", &["linux"]);
+        let lock = clone.join(".git/refs/heads/me/tem-6.lock");
+        let other = by_hand_while("TEM-7", {
+            let (fake, lock) = (fake.clone(), lock.clone());
+            Box::new(move || {
+                std::fs::write(lock, "").unwrap();
+                fake.set_update_error(Some("Denied"));
+            })
+        });
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let other = other.join().unwrap();
+        let error = error.expect("it failed");
+        let branch = "TEM-6: The branch made for it on box could not be deleted: ";
+        assert!(error.starts_with(branch), "{error}");
+        let given_back = "\n    Repository reached its concurrent ticket limit before worktree \
+                          creation (rollback incomplete: could not restore previous Linear status: \
+                          Linear: Denied; ticket may still be In Progress in Linear)";
+        assert!(error.ends_with(given_back), "{error}");
+        view.read_with(cx, |app, cx| {
+            let auto = &app.core.read(cx).linear_auto;
+            let (_, why) = &auto.cooldowns[&(repo.path.clone(), "TEM-6".to_owned())];
+            assert_eq!(auto.status[&repo.path].last_errors, [format!("TEM-6: {why}")]);
+        });
+        fake.set_update_error(None);
+        std::fs::remove_file(lock).unwrap();
+        manager.lock().archive_worktree(&other.id, true).unwrap();
+
+        // 4. A worktree or a branch that cannot be removed again is told of.
         let hosts = view.update(cx, |app, cx| {
             app.core
                 .update(cx, |core, _| core.ticket_hosts(&repo, manager.clone(), AgentKind::Claude))
@@ -5458,7 +5831,7 @@ mod tests {
         assert!(left.contains(&expected), "{left}");
         assert_eq!(linked(), [""; 0]);
 
-        // 4. With nothing in the way the next ticket goes there, its place
+        // 5. With nothing in the way the next ticket goes there, its place
         //    taken before its worktree is prepared.
         add_issue(&fake, "TEM-4", "Fix it", &["linux"]);
         assert_eq!(poll(&view, &repo, 1, cx), None);
@@ -5653,6 +6026,135 @@ mod tests {
         // `box` was tried, and is not again in this poll.
         let why = hosts.place(&linux).err().expect("no room for another");
         assert!(why.contains("vps is busy") && !why.contains("box"), "{why}");
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_goes_to_another_host_when_a_known_clone_was_replaced(cx: &mut TestAppContext) {
+        use crate::app_view::ticket_hosts::on_record;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, home)) = linux_host("tr", &scratch, &view, cx) else {
+            return;
+        };
+        let _other = host.add_machine("vps");
+        let (_fake, repo) = connect(&view, cx);
+        let hosts = |taking_work: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.config.placement.as_mut().unwrap().max_working_agents = Some(2);
+                    core.machines = host.client.machines().unwrap();
+                    core.pretend_linux("vps", &home);
+                    core.host_folders.set_takes_work(taking_work, true);
+                    core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                })
+            })
+        };
+        let clone = format!("{home}/srv/app");
+        let remote = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
+        git(&scratch.repo, &["clone", "-q", &remote, &clone]);
+        let set_remote = |url: &str| git(Path::new(&clone), &["remote", "set-url", "origin", url]);
+        let (own, other) = ("git@example.test:team/app.git", "git@example.test:team/other.git");
+        // What is known of the clone: whether the sidebar links it to the
+        // repository, and the remote it had.
+        let know = |linked: bool, had: Option<&str>, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    let known = json!({
+                        "machine": "box", "path": clone, "name": "app",
+                        "localRepo": linked.then_some(&repo.path), "remoteId": had.and_then(on_record),
+                    });
+                    core.host_folders.repos.clear();
+                    core.host_folders.add_repo(serde_json::from_value(known).unwrap());
+                })
+            });
+        };
+        // With one of the two places on `vps` held, `box` has more room and
+        // is chosen first.
+        let linux = [HostOs::Linux];
+        let _held = hosts("vps", cx).place(&linux).unwrap_or_else(|why| panic!("{why}"));
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+        let made = std::cell::Cell::new(0);
+        let make = |cx: &mut gpui_kit::VisualTestContext| {
+            let hosts = hosts("box", cx);
+            let place = hosts.place(&linux).unwrap_or_else(|why| panic!("{why}"));
+            made.set(made.get() + 1);
+            let id = format!("TEM-{}", made.get());
+            let made = make_on_linux(&hosts, place, &ticket(&id, &format!("me/{id}")));
+            if let Ok(made) = &made {
+                tempest_core::placement::release_worktree(&paths, &made.path);
+            }
+            made
+        };
+        let there = || {
+            let out = std::process::Command::new("git")
+                .args(["for-each-ref", "--format=%(refname:short)", "refs/heads/me"])
+                .current_dir(&clone)
+                .output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+
+        // 1. Another repository was cloned there since: the ticket goes to
+        //    the other host, and nothing is made in that repository. A path
+        //    there names a repository as well as an address does.
+        let mirrors = ["/srv/mirrors/app.git", "/srv/mirrors/other.git"];
+        for (linked, had, now) in
+            [(true, own, other), (false, own, other), (true, mirrors[0], mirrors[1])]
+        {
+            set_remote(now);
+            know(linked, Some(had), cx);
+            let made = make(cx).unwrap_or_else(|why| panic!("{why}"));
+            assert!(made.path.starts_with("ssh://vps/"), "{linked}, {had}, {now}: {}", made.path);
+            assert_eq!(there(), "");
+        }
+
+        // 2. Where no other host can take it, what is wrong is said, without
+        //    the address: it can have a token in it.
+        let blocked = Path::new(&home).join("tempest/repos/app");
+        let away = Path::new(&home).join("away");
+        std::fs::rename(&blocked, &away).unwrap();
+        std::fs::write(&blocked, "").unwrap();
+        know(true, Some(own), cx);
+        let mut refusal = |remote: Option<&str>| {
+            match remote {
+                Some(url) => set_remote(url),
+                None => git(Path::new(&clone), &["remote", "remove", "origin"]),
+            }
+            let why = make(cx).err().expect("no worktree");
+            why.lines().next().unwrap().to_owned()
+        };
+        assert_eq!(
+            refusal(Some("https://example.test/t0ken/team/other.git")),
+            format!(
+                "box: {clone} has another remote than it had, and may be another project now. If \
+                 it is still the right clone, make one worktree in it with New Worktree, and it \
+                 gets tickets again"
+            )
+        );
+        let why = refusal(None);
+        assert!(why.starts_with(&format!("box: {clone} no longer has a remote")), "{why}");
+        assert_eq!(there(), "");
+        git(Path::new(&clone), &["remote", "add", "origin", other]);
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::rename(&away, &blocked).unwrap();
+
+        // 3. The clone is used while its remote is the repository's, however
+        //    it is written and whatever is on record, or the one it was linked
+        //    with. Without one on record, the link is all there is to go by,
+        //    and the first ticket puts it there.
+        for (now, had) in [
+            (own, Some(own)),
+            ("https://example.test/team/app", Some(own)),
+            (own, Some(other)),
+            (other, Some(other)),
+            (mirrors[1], Some(mirrors[1])),
+            (other, None),
+        ] {
+            set_remote(now);
+            know(true, had, cx);
+            let made = make(cx).unwrap_or_else(|why| panic!("{why}"));
+            assert!(made.path.starts_with("ssh://box/"), "{now}, {had:?}: {}", made.path);
+            assert_eq!(made.kept.repo.origin, on_record(now));
+        }
     }
 
     #[gpui_kit::test]

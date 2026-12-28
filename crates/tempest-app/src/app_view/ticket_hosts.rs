@@ -118,6 +118,9 @@ pub(super) struct TicketHosts {
     systems: RefCell<HashMap<String, (Identity, HostOs)>>,
     /// The worktrees of the repository on hosts, with those this poll made.
     own: RefCell<Vec<String>>,
+    /// The worktrees that a launch on record is for, and whether each is the
+    /// repository's ([`Self::count_launches`]).
+    launched: RefCell<HashMap<String, bool>>,
     /// Hosts where no worktree of the repository could be made in this poll.
     unfit: RefCell<HashSet<String>>,
 }
@@ -245,6 +248,7 @@ impl TicketHosts {
             has_agent: RefCell::default(),
             systems: RefCell::new(systems),
             own: RefCell::new(own),
+            launched: RefCell::default(),
             unfit: RefCell::default(),
         }
     }
@@ -263,14 +267,34 @@ impl TicketHosts {
         machines.into_iter().find(|machine| machine.name == name).map(|m| (m.target, m.id))
     }
 
-    /// The repository's worktrees on hosts, as `ssh://` paths.
+    /// Count worktrees with a launch on record as kept, each given with whether
+    /// it is the repository's. An earlier run can have ended before it listed
+    /// them, and agents may be at work there.
+    pub fn count_launches(&self, launches: impl IntoIterator<Item = (String, bool)>) {
+        self.launched.borrow_mut().extend(launches);
+    }
+
+    /// Stop counting a worktree for its launch, which is given up.
+    pub fn forget_launch(&self, path: &str) {
+        self.launched.borrow_mut().remove(path);
+    }
+
+    /// The repository's worktrees on hosts, as `ssh://` paths, each once.
     pub fn own_worktrees(&self) -> Vec<String> {
-        self.own.borrow().clone()
+        let mut own = self.own.borrow().clone();
+        for (path, is_own) in self.launched.borrow().iter() {
+            if *is_own && !own.contains(path) {
+                own.push(path.clone());
+            }
+        }
+        own
     }
 
     /// Whether a worktree on a host is one Tempest still keeps.
     pub fn keeps(&self, path: &str) -> bool {
-        self.folders.find(path).is_some() || self.own.borrow().iter().any(|own| own == path)
+        self.folders.find(path).is_some()
+            || self.own.borrow().iter().any(|own| own == path)
+            || self.launched.borrow().contains_key(path)
     }
 
     /// The repository's clone on `machine`, if it has one there; `Err` says why
@@ -490,7 +514,8 @@ impl TicketHosts {
         let (main, cloned) = match self.clone_on(machine, origin.as_deref())? {
             Some(known) => {
                 // `start_worktree` asks too, but by then no other host is tried.
-                host_worktrees::probe_main_checkout(&*runner, &known.path)?;
+                let there = host_worktrees::probe_main_checkout(&*runner, &known.path)?;
+                check_is_same_clone(known, there.origin.as_deref(), origin.as_deref())?;
                 (known.path.clone(), None)
             }
             None => {
@@ -722,6 +747,7 @@ impl TicketHosts {
                 None => false,
             },
         };
+        let is_linked = linked.is_some();
         let Some(probe) = there.filter(|_| ours) else {
             return Ok(Found::NotOurs(format!(
                 "{folder_name} on {host_name} is no longer a worktree of this repository"
@@ -732,7 +758,9 @@ impl TicketHosts {
             name: last_part(&probe.main),
             path: probe.main,
             local_repo: Some(self.repo.path.clone()),
-            origin: probe.origin.as_deref().map(RemoteId::of_clone),
+            // A linked clone keeps the one on record: finding it does not say
+            // that the clone is still the same (`check_is_same_clone`).
+            origin: probe.origin.as_deref().filter(|_| !is_linked).map(RemoteId::of_clone),
             managed: false,
         };
         Ok(Found::Kept((repo, probe.origin)))
@@ -813,6 +841,36 @@ impl TicketHosts {
     }
 }
 
+/// `Err` when a new ticket is not to be given to `clone`, whose remote is at
+/// `now`, as another project can have been put at its path since. Its remote
+/// has to be the repository's, `ours`, or the one on record. That is another
+/// one where the user linked the clone on purpose, or has made a worktree in it
+/// since its remote changed. With none on record, the link is all there is to
+/// go by.
+fn check_is_same_clone(
+    clone: &HostRepo,
+    now: Option<&str>,
+    ours: Option<&str>,
+) -> Result<(), String> {
+    let is_ours = now.zip(ours).is_some_and(|(now, ours)| host_worktrees::same_remote(now, ours));
+    if is_ours || clone.origin.is_none() || clone.origin == now.map(RemoteId::of_clone) {
+        return Ok(());
+    }
+    // Its address is not said: it can have that machine's token in it.
+    let path = one_line(&clone.path);
+    Err(match now {
+        Some(_) => format!(
+            "{path} has another remote than it had, and may be another project now. If it is \
+             still the right clone, make one worktree in it with New Worktree, and it gets \
+             tickets again"
+        ),
+        None => format!(
+            "{path} no longer has a remote it can be known by, and may be another project now. It \
+             gets tickets again once its origin is this repository's, or the one it had"
+        ),
+    })
+}
+
 fn last_part(path: &str) -> String {
     path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
 }
@@ -831,6 +889,12 @@ fn is_or_are(machines: &[String]) -> String {
         [one] => format!("{one} is"),
         _ => format!("{} are", machines.join(" and ")),
     }
+}
+
+/// What is on record of a clone on a host whose remote is at `url`.
+#[cfg(test)]
+pub(super) fn on_record(url: &str) -> Option<RemoteId> {
+    Some(RemoteId::of_clone(url))
 }
 
 /// Hosts on which one program gives one answer, and no other is run.

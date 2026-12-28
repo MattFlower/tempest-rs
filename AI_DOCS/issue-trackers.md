@@ -69,14 +69,22 @@ only: a worktree someone asks for is made where they asked.
   had is passed over for the rest of the poll and the next is tried; once making
   the worktree has begun, no other is. So whatever can be known to be wrong with
   a clone, such as a remembered one that is now a worktree of another checkout,
-  is looked for before that (`TicketHosts::checkout_on`). If the ticket gets no
-  worktree, the error has what went wrong on each host tried, not only the last:
-  the first one's is often what someone has to fix. Further lines of an error are
-  indented (`listed_errors`), as what a program said there could pass for another
-  host's. A clone that
-  is another local repository's (same remote) is not used: its worktrees count
-  against that repository's limit and follow its settings. Nor is a host that
-  would have to clone from an address that looks like it has a token in it
+  is looked for before that (`TicketHosts::checkout_on`). A remembered clone has
+  to have this repository's remote or the one on record in `hosts.json`
+  (`check_is_same_clone`), as another project can have been put at its path. The
+  second is for a clone linked on purpose that has another remote: with none on
+  record its link is taken at its word, and the first ticket records its remote.
+  Only making a worktree there changes that record, by New Worktree or for a
+  ticket: finding a worktree does not say that the clone is the same
+  (`HostFolders::add_repo`, `find_clone`). So one worktree made by hand in a
+  clone whose remote was changed is how the user says it is still the right one.
+  If the ticket gets no worktree, the error has what went wrong on each host
+  tried, not only the last: the first one's is often what someone has to fix.
+  Further lines of an error are indented (`listed_errors`), as what a program
+  said there could pass for another host's. A clone that is another local
+  repository's (same remote) is not used: its worktrees count against that
+  repository's limit and follow its settings. Nor is a host that would have to
+  clone from an address that looks like it has a token in it
   (`TicketHosts::clone_on`; "Tokens in a remote's address" in `ssh-hosts.md`).
 - **Otherwise nothing is claimed.** The ticket stays as it is for another Tempest
   or a later poll, the tickets after it are still taken, and
@@ -117,11 +125,33 @@ only: a worktree someone asks for is made where they asked.
   no second agent. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
   written again.
+- **A worktree on record counts before it is listed**, in the first poll after
+  a restart and for as long as its host is out of reach: against its
+  repository's limit, and its ticket as taken for every repository
+  (`TicketHosts::count_launches`). It stops when the launch is given up, or when
+  nothing would find out that the worktree is gone: its repository was removed,
+  or its agent has yet to start and pickup is off there. A poll
+  reads the records before it looks at which worktrees are listed, as a record
+  goes once its worktree is; the other way round one could be missed.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared
   with Archive). A merged pull request does not delete it, as it does a local one
   with that option on.
+
+## What went wrong in a check
+
+`RepoPickupStatus::last_errors` has the check's own error first, if it has one,
+and then one for each ticket that failed. If two things go wrong with a ticket,
+as when something is left on a host and the tracker does not take the ticket
+back, they are one error (`errors_in_giving_way`). Settings and the title bar's
+tooltip have them all, until the next check.
+
+The notice has the first three and names the other tickets that failed: every one
+is named, since a launch that is given up is not heard of again. It stays until
+it is dismissed or another takes its place, so it is only shown when an error is
+new or something was picked up. A launch that cannot be resumed is tried in every
+check, and would otherwise put a notice about itself alone over one that has more.
 
 ## What differs in ptrack
 

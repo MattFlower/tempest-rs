@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::hosts::{
-    HostListing, HostRepo, ListedHostWorktree, MovedMain, is_drive_path, is_full_path_there,
-    join_remote_path, whole_drive,
+    HostListing, HostRepo, ListedHostWorktree, MovedMain, fits_host_path, is_drive_path,
+    is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
 use crate::url_utils::percent_decode;
@@ -891,8 +891,8 @@ pub struct ListedAgain {
     /// is the path that one is kept under, if it is.
     pub others: Vec<(RepoProbe, HostListing)>,
     /// The paths where there is a worktree now that cannot be shown with its
-    /// repository: that one is bare, and is not kept, or the path leads to the
-    /// worktree through a link, and git lists it by another.
+    /// repository: that one is bare, or at a path it cannot be kept by, or the
+    /// path leads to the worktree through a link, and git lists it by another.
     pub plain: Vec<String>,
     /// The paths of which the machine could not tell what is there.
     pub unsure: Vec<String>,
@@ -1009,7 +1009,7 @@ fn now_there(
         return Ok(NowThere::NoOther);
     }
     Ok(match main {
-        Some(main) if toplevel == path => {
+        Some(main) if toplevel == path && fits_host_path(&main) => {
             // Not asked at the path: a worktree can have a remote of its own.
             let origin = remote_of_clone(runner, &main)?;
             NowThere::Of(RepoProbe { main, toplevel, origin }, listing)
@@ -2560,6 +2560,34 @@ mod tests {
             let unsure = list_again(&slow, &a, std::slice::from_ref(&task), kept).unwrap();
             assert_eq!(unsure.unsure, [task.as_str()], "{command}");
             assert!(unsure.others.is_empty() && unsure.plain.is_empty(), "{command}");
+        }
+
+        // Its repository is at a path that none can be kept by, as it would be
+        // taken for one on a drive.
+        struct Renamed<'a>(&'a Scratch, &'a str, &'a str);
+        impl HostRunner for Renamed<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                let Self(runner, real, named) = self;
+                let argv: Vec<String> = argv.iter().map(|arg| arg.replace(named, real)).collect();
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let cwd = cwd.map(|cwd| cwd.replace(named, real));
+                let mut out = runner.run(&argv, cwd.as_deref(), within)?;
+                out.stdout = out.stdout.replace(real, named);
+                Ok(out)
+            }
+        }
+        let real = format!("{home}/data/b");
+        for (named, is_plain) in [("/srv/repo", false), ("/C:/repo", true)] {
+            let runner = Renamed(&runner, &real, named);
+            let kept = std::slice::from_ref(&a);
+            let named_so = list_again(&runner, &a, std::slice::from_ref(&task), kept).unwrap();
+            assert_eq!(named_so.plain == [task.as_str()], is_plain, "{named}");
+            assert_eq!(others(&named_so) == [named], !is_plain, "{named}");
         }
 
         // The path leads to one through a link: git lists it by another.

@@ -147,14 +147,18 @@ pub fn found_folder(path: &str, printed: &str) -> String {
 /// machine that runs Windows (`ssh://box/C:/Users/me`); none for a name or a
 /// path that would not survive the round trip.
 pub fn host_path(machine: &str, absolute: &str) -> Option<String> {
-    if !is_machine_name(machine) {
+    if !is_machine_name(machine) || !fits_host_path(absolute) {
         return None;
     }
-    if is_drive_path(absolute) {
-        return Some(format!("{PREFIX}{machine}/{absolute}"));
-    }
-    let from_root = absolute.strip_prefix('/')?;
-    (!is_drive_path(from_root)).then(|| format!("{PREFIX}{machine}{absolute}"))
+    let before = if is_drive_path(absolute) { "/" } else { "" };
+    Some(format!("{PREFIX}{machine}{before}{absolute}"))
+}
+
+/// Whether [`host_path`] can have this path: a full one, but not in a folder
+/// `/C:`, which would read as a drive.
+pub(crate) fn fits_host_path(absolute: &str) -> bool {
+    let from_root = absolute.strip_prefix('/');
+    is_drive_path(absolute) || from_root.is_some_and(|path| !is_drive_path(path))
 }
 
 /// The machine and the path there; none for a local or malformed path.

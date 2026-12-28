@@ -365,12 +365,18 @@ impl PendingLinearLaunch {
     }
 
     /// Bring what is on record of it up to date. One that is not on record
-    /// stays so: only [`Self::record_new`] sees to its mark.
+    /// stays so: only [`Self::record_new`] sees to its mark. Nothing is written
+    /// then, as the file can be one that cannot be read now, with others in it.
     fn record(&self, paths: &Paths) -> io::Result<()> {
+        if !load_pending_launches(paths).contains_key(&self.worktree_path) {
+            return Ok(());
+        }
+        self.put_on_record(paths)
+    }
+
+    fn put_on_record(&self, paths: &Paths) -> io::Result<()> {
         update_pending_launches(paths, |map| {
-            if let Some(on_record) = map.get_mut(&self.worktree_path) {
-                on_record.clone_from(self);
-            }
+            map.insert(self.worktree_path.clone(), self.clone());
         })
     }
 
@@ -398,9 +404,7 @@ impl PendingLinearLaunch {
         if is_on_host(&self.worktree_path) {
             self.unstarted = Some(mark_unstarted(paths)?);
         }
-        let recorded = update_pending_launches(paths, |map| {
-            map.insert(self.worktree_path.clone(), self.clone());
-        });
+        let recorded = self.put_on_record(paths);
         if recorded.is_err()
             && let Some(mark) = self.unstarted.take()
         {
@@ -3090,6 +3094,17 @@ mod tests {
             Err(images.unsaved("the disk is full"))
         });
         assert_eq!(super::load_pending_launches(&paths).keys().collect::<Vec<_>>(), [path]);
+
+        // What is on record is still there once it can be read again.
+        use std::os::unix::fs::PermissionsExt;
+        let file = super::pending_launches_path(&paths);
+        let mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        assert_eq!(launch.prepare(&paths, || Ok(Some("It failed".into()))), Ok(()));
+        mode(0o600);
+        assert_eq!(on_record(), (false, None));
 
         // The ticket's images are still to be got, whenever Tempest ends.
         let left = super::load_pending_launches(&paths).remove(path).unwrap();
@@ -5909,7 +5924,7 @@ mod tests {
     }
 
     /// A script that ends the line to the host it runs on, and works on.
-    fn cut_the_line(host: &crate::host_fs::test_support::ScratchHost) -> String {
+    fn cut_the_line(host: &tempest_host_fs::test_support::ScratchHost) -> String {
         let link = host.far_state_dir().join("link.pid");
         format!(
             "touch '{0}.down'\nlink=$(cat '{0}')\npkill -P $link\nkill $link\nsleep 20\n",

@@ -138,6 +138,24 @@ only: a worktree someone asks for is made where they asked.
   left alone, and its worktree listed. The launch is kept
   while the host, or git there or here, cannot say, and the user is told when it
   is given up, unless the folder is simply gone.
+- **Its launch is on record before it is prepared.** A prepare script can take
+  minutes, and a Tempest that ends meanwhile must not leave a ticket In Progress
+  with no agent, nor a new clone that nothing lists. So `TicketHosts::make`
+  returns the worktree linked and not prepared, and pickup records the launch as
+  `unprepared` (`PendingLinearLaunch::record_new`) before it runs the script
+  (`prepare`) and lists the clone again (`list_again`: the script can have
+  changed the branch). The next run **runs the script again**, as the repository has it by then, and
+  tells the user so; an agent in a half prepared worktree would fail in ways
+  nobody is there to explain. It asks right before whether the worktree is still
+  the repository's. The one that was cut off is not still at work: herdr-core
+  ends a program on a host, and what it started, once the client that asked for
+  it is gone or the line is lost (tried with `hc` 0.1.22). No agent is started
+  before the script was run: if the line is lost meanwhile, the launch fails as
+  one that could not be started does, and stays on record as `unprepared` unless
+  the worktree could be taken back. One that ran and failed, or took too long,
+  has been run: the user is told (`prepareWarning`, on record until the agent is
+  started, without the sign-ins in addresses the script printed) and the agent
+  starts, as when a worktree is made by hand.
 - **The record of a launch on a host outlives the launch**: it goes
   once the worktree and its clone are in the saved `hosts.json`
   (`AppCore::keep_on_host`). A Tempest that ended before then lists them from the
@@ -296,7 +314,7 @@ place that makes a prompt from an issue does three things:
 - GitHub issues are not covered: they do not go through `tempest-linear`.
 - **On a host** the images are sent over herdr-core instead
   (`tempest-control::host_images`), into the same folder of the worktree there.
-- **Automatic pickup records the launch before it saves them**
+- **Automatic pickup records the launch before it saves them**, too
   (`PendingLinearLaunch::record_new`, then `save_images`): on a host they take several calls
   each, and a Tempest that ends meanwhile must not leave a ticket In Progress
   with no agent. The prompt on record says the images are missing until they are
@@ -311,12 +329,14 @@ place that makes a prompt from an issue does three things:
   Tempest ends once more before the agent is started.
 - **A launch that cannot be recorded is not begun**, on a full disk say: nothing
   would start its agent if Tempest ended. Its worktree is taken back and its
-  ticket given back before an image is copied. If the worktree cannot be taken
-  back, the agent is started at once without the images, and both it and the
-  user are told. Either way the poll takes no other ticket, whose launch could
-  not be recorded either. On a host the launch is only recorded with its mark in
-  `linear-unstarted-launches/`. Later writes may fail: what is on record then
-  still says that the images are to be got.
+  ticket given back before it is prepared on a host or an image is copied. If the
+  worktree cannot be taken back, it is prepared and the agent is started without
+  the images, and both it and the user are told. Either way the poll takes no
+  other ticket, whose launch could not be recorded either. On a host the launch
+  is only recorded with its mark in `linear-unstarted-launches/`, and nothing
+  later adds one that is not there (`PendingLinearLaunch::record`). Later writes
+  may fail: what is on record then still says that the images are to be got, or
+  the script to be run.
 
 ## Testing
 

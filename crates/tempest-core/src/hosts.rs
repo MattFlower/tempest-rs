@@ -975,7 +975,8 @@ pub struct HostRepo {
     /// repository's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_repo: Option<String>,
-    /// Where it was cloned from, as the machine's git says (`origin`). Not
+    /// Where it was cloned from, as the machine's git says (`origin`), when it
+    /// was last known to be the same project as `local_repo`, if linked. Not
     /// the address, which can hold that machine's token. Tempest saved that up
     /// to 0.55, as `origin`: see [`HostFolders::load_to_keep`].
     #[serde(default, rename = "remoteId", skip_serializing_if = "Option::is_none")]
@@ -1379,7 +1380,9 @@ impl HostFolders {
 
     /// Keep a repository on a machine, by its main checkout. One already
     /// kept is updated: it keeps its name, and its link to a repository
-    /// here unless a new one is given.
+    /// here unless a new one is given. Without one, a linked repository keeps
+    /// the remote on record too: another project can have been put at its path,
+    /// and tickets for the repository here must not go there.
     pub fn add_repo(&mut self, repo: HostRepo) -> Option<&HostRepo> {
         host_path(&repo.machine, &repo.path)?;
         let at = self
@@ -1389,7 +1392,9 @@ impl HostFolders {
         let at = match at {
             Some(at) => {
                 let kept = &mut self.repos[at];
-                kept.origin = repo.origin.or(kept.origin.take());
+                if repo.local_repo.is_some() || kept.local_repo.is_none() {
+                    kept.origin = repo.origin.or(kept.origin.take());
+                }
                 kept.local_repo = repo.local_repo.or(kept.local_repo.take());
                 kept.managed |= repo.managed;
                 at
@@ -3650,6 +3655,10 @@ mod tests {
         let again = kept.repo_at("box", "/srv/app").unwrap();
         assert_eq!(again.local_repo.as_deref(), Some("/Users/me/code/app"));
         assert!(again.managed && again.origin.is_some());
+        // What is found at its path does not say that it is the one linked.
+        let other = RemoteId::of("git@example.com:team/other.git");
+        kept.add_repo(HostRepo { local_repo: None, origin: other, ..repo.clone() });
+        assert_eq!(kept.repo_at("box", "/srv/app").unwrap().origin, repo.origin);
         // Its remote can be changed there to one that is only on that machine.
         let url = Some("https://example.com/team/app");
         assert!(kept.repo_for("box", "/elsewhere", url).is_some());

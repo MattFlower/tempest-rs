@@ -490,7 +490,8 @@ impl TicketHosts {
         let (main, cloned) = match self.clone_on(machine, origin.as_deref())? {
             Some(known) => {
                 // `start_worktree` asks too, but by then no other host is tried.
-                host_worktrees::probe_main_checkout(&*runner, &known.path)?;
+                let there = host_worktrees::probe_main_checkout(&*runner, &known.path)?;
+                check_is_same_clone(known, there.origin.as_deref(), origin.as_deref())?;
                 (known.path.clone(), None)
             }
             None => {
@@ -722,6 +723,7 @@ impl TicketHosts {
                 None => false,
             },
         };
+        let is_linked = linked.is_some();
         let Some(probe) = there.filter(|_| ours) else {
             return Ok(Found::NotOurs(format!(
                 "{folder_name} on {host_name} is no longer a worktree of this repository"
@@ -732,7 +734,9 @@ impl TicketHosts {
             name: last_part(&probe.main),
             path: probe.main,
             local_repo: Some(self.repo.path.clone()),
-            origin: probe.origin.as_deref().map(RemoteId::of_clone),
+            // A linked clone keeps the one on record: finding it does not say
+            // that the clone is still the same (`check_is_same_clone`).
+            origin: probe.origin.as_deref().filter(|_| !is_linked).map(RemoteId::of_clone),
             managed: false,
         };
         Ok(Found::Kept((repo, probe.origin)))
@@ -811,6 +815,35 @@ impl TicketHosts {
             )
         }))
     }
+}
+
+/// `Err` when a new ticket is not to be given to `clone`, whose remote is at
+/// `now`, as another project can have been put at its path since. Its remote
+/// has to be the repository's, `ours`, or the one on record. That is another
+/// one where the user linked the clone on purpose, or has made a worktree in it
+/// since its remote changed. With none on record, the link is all there is to
+/// go by.
+fn check_is_same_clone(
+    clone: &HostRepo,
+    now: Option<&str>,
+    ours: Option<&str>,
+) -> Result<(), String> {
+    let is_ours = now.zip(ours).is_some_and(|(now, ours)| host_worktrees::same_remote(now, ours));
+    if is_ours || clone.origin.is_none() || clone.origin == now.map(RemoteId::of_clone) {
+        return Ok(());
+    }
+    let path = one_line(&clone.path);
+    Err(match now {
+        Some(now) => format!(
+            "{path} is now a clone of {}, and may be another project. If it is still the right \
+             one, make one worktree in it with New Worktree, and it gets tickets again",
+            host_worktrees::shown_address(now)
+        ),
+        None => format!(
+            "{path} no longer has a remote it can be known by, and may be another project. If it \
+             is still the right one, name its remote origin, and it gets tickets again"
+        ),
+    })
 }
 
 fn last_part(path: &str) -> String {

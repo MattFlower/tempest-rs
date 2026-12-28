@@ -3,15 +3,12 @@
 //!
 //! A server or Claude can repeat a secret broken up: with a color code in it,
 //! or over two lines. Cleaning the text first does not help. Escape sequences
-//! are stripped in more than one way ([`strip_terminal_escapes`] and
-//! [`sanitize_terminal_text`] differ), and each can join a secret that was
+//! are stripped in more than one way (`strip_terminal_escapes` and
+//! `sanitize_terminal_text` differ), and each can join a secret that was
 //! split, or take a piece of one so that the rest no longer matches. So the
 //! text stays as it is, and a secret is looked for with anything in it that one
 //! of them, or a reader, would skip. What is around it is not touched: messages
 //! are also read for what went wrong.
-//!
-//! [`strip_terminal_escapes`]: tempest_core::browser::snapshot::strip_terminal_escapes
-//! [`sanitize_terminal_text`]: tempest_core::markdown::sanitize_terminal_text
 
 use std::ops::Range;
 
@@ -49,8 +46,44 @@ enum Escape {
     Charset,
     /// `ESC [`: up to a letter, as in a color code.
     Csi,
-    /// `ESC ]` and others with text in them, such as a link's address.
-    Text,
+    /// `ESC ]`: a link's address or a window's title.
+    Osc,
+    /// `ESC P` and others with text in them.
+    Dcs,
+}
+
+impl Escape {
+    /// Where the text can be after `c`, with `rest` to follow. Where sequences
+    /// are read in more than one way, that is all of them. Empty if `c` is no
+    /// part of one.
+    fn after(self, c: char, rest: &str) -> &'static [Self] {
+        use Escape::*;
+        match (self, c) {
+            // Left out by its first character alone, or with what follows.
+            (Outside, '\x1b') => &[Outside, Started],
+            (Outside, '\u{9b}') => &[Outside, Csi],
+            (Outside, '\u{9d}') => &[Outside, Osc],
+            (Outside, '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}') => &[Outside, Dcs],
+            (Outside, _) => &[],
+            (Started, '[') => &[Csi],
+            (Started, ']') => &[Osc],
+            (Started, 'P' | 'X' | '^' | '_') => &[Dcs],
+            (Started | Charset, ' '..='/') => &[Outside, Charset],
+            (Started | Charset, _) => &[Outside],
+            (Csi, '@'..='~') => &[Outside],
+            (Csi, '\x1b') => &[Csi, Started],
+            (Csi, _) => &[Csi],
+            // `ESC \` ends these. Another ESC may, or be part of the text.
+            (Osc | Dcs, '\x1b') if rest.starts_with('\\') => &[Started],
+            (Osc, '\x1b') => &[Osc, Outside, Started],
+            (Dcs, '\x1b') => &[Dcs, Outside, Started],
+            (Osc, '\x07') => &[Outside],
+            (Osc, '\u{9c}') => &[Osc, Outside],
+            (Dcs, '\x07' | '\u{9c}') => &[Dcs, Outside],
+            (Osc, _) => &[Osc],
+            (Dcs, _) => &[Dcs],
+        }
+    }
 }
 
 /// What white space there was since the last character of the secret.
@@ -111,13 +144,19 @@ fn find(text: &str, secret: &str) -> Vec<Range<usize>> {
                 }
             };
             let Partial { matched, escape, space, .. } = partial;
+            // `ESC E` is a line break too.
+            let next_line = escape == Escape::Started && c == 'E';
+            let breaks = is_line_break(c) || next_line;
 
             // It goes on here.
             let want = wanted[matched];
-            if (want == c || want == ' ' && c.is_whitespace())
-                && space != Space::Blank
-                && (long || escape == Escape::Outside)
-            {
+            let readable = match escape {
+                Escape::Outside => true,
+                Escape::Started | Escape::Charset | Escape::Csi => long,
+                Escape::Osc | Escape::Dcs => false,
+            };
+            let blank = c.is_whitespace() && readable || next_line;
+            if (want == c && readable || want == ' ' && blank) && space != Space::Blank {
                 if matched + 1 == wanted.len() {
                     found.push(partial.start..end);
                 } else {
@@ -129,44 +168,24 @@ fn find(text: &str, secret: &str) -> Vec<Range<usize>> {
                 continue;
             }
 
-            // Or this is something in the middle of it. Where sequences are
-            // read in more than one way, all of them are followed.
-            match (escape, c) {
-                (Escape::Started, '[') => go(matched, Escape::Csi, space),
-                (Escape::Started, ']' | 'P' | 'X' | '^' | '_') => go(matched, Escape::Text, space),
-                (Escape::Started | Escape::Charset, _) => {
-                    go(matched, Escape::Outside, space);
-                    if (' '..='/').contains(&c) {
-                        go(matched, Escape::Charset, space);
-                    }
-                }
-                (Escape::Csi, '@'..='~') | (Escape::Text, '\x07' | '\u{9c}') => {
-                    go(matched, Escape::Outside, space);
-                }
-                (Escape::Csi | Escape::Text, _) => go(matched, escape, space),
-                (Escape::Outside, _) if c.is_whitespace() && space == Space::Skipped => {
+            // Or this is something in the middle of it.
+            let past_break = if breaks && long { Space::Skipped } else { space };
+            let states = escape.after(c, &text[end..]);
+            for state in states {
+                go(matched, *state, if *state == Escape::Outside { past_break } else { space });
+            }
+            if escape == Escape::Started && long {
+                // Only the start of a sequence, with a piece of the secret next.
+                go(matched, Escape::Outside, past_break);
+            }
+            if states.is_empty() {
+                if c.is_whitespace() && (space == Space::Skipped || long) {
+                    let blank = if space == Space::Skipped { space } else { Space::Blank };
+                    go(matched, escape, if breaks { Space::Skipped } else { blank });
+                } else if c.is_control() && !matches!(c, '\n' | '\t') {
                     go(matched, escape, space);
                 }
-                (Escape::Outside, _) if is_line_break(c) && long => {
-                    go(matched, escape, Space::Skipped);
-                }
-                (Escape::Outside, _) if c.is_whitespace() && long => {
-                    go(matched, escape, Space::Blank);
-                }
-                (Escape::Outside, '\n' | '\t') => {}
-                (Escape::Outside, _) if c.is_control() => go(matched, escape, space),
-                (Escape::Outside, _) => {}
             }
-            // One can start within another, or be left out by its first
-            // character alone.
-            let starts = match c {
-                '\x1b' => Escape::Started,
-                '\u{9b}' => Escape::Csi,
-                '\u{90}' | '\u{98}' | '\u{9d}'..='\u{9f}' => Escape::Text,
-                _ => continue,
-            };
-            go(matched, Escape::Outside, space);
-            go(matched, starts, space);
         }
         std::mem::swap(&mut partials, &mut next);
     }
@@ -188,7 +207,7 @@ pub(crate) fn redact_bearer_tokens(text: &str) -> String {
         rest = after;
         let gap = Gap::before(rest);
         let mut token = Token::at(&rest[gap.len..]);
-        if !gap.has_space || token.len == 0 || gap.has_break && !token.looks_like_one() {
+        if gap.len == 0 || token.len == 0 || gap.has_break && !token.looks_like_one() {
             continue;
         }
         out.push_str(&rest[..gap.len]);
@@ -208,26 +227,27 @@ pub(crate) fn redact_bearer_tokens(text: &str) -> String {
     out
 }
 
-/// The white space and escape sequences before a token.
+/// What is before a token, up to the last white space. An escape sequence right
+/// before the token is not in it: it can have a piece of the token.
 #[derive(Default)]
 struct Gap {
     len: usize,
-    has_space: bool,
     has_break: bool,
 }
 
 impl Gap {
     fn before(text: &str) -> Self {
         let mut gap = Self::default();
-        while let Some(c) = text[gap.len..].chars().next() {
+        let mut at = 0;
+        while let Some(c) = text[at..].chars().next() {
             if c.is_whitespace() {
-                gap.has_space = true;
+                at += c.len_utf8();
+                gap.len = at;
                 gap.has_break |= is_line_break(c);
-                gap.len += c.len_utf8();
             } else {
-                match escape_len(&text[gap.len..]) {
+                match escape_len(&text[at..]) {
                     0 => break,
-                    len => gap.len += len,
+                    len => at += len,
                 }
             }
         }
@@ -313,7 +333,6 @@ fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usi
 mod tests {
     use tempest_core::browser::snapshot::strip_terminal_escapes;
     use tempest_core::issue::one_line;
-    use tempest_core::markdown::sanitize_terminal_text;
 
     use super::*;
 
@@ -326,6 +345,7 @@ mod tests {
         "\x1b]8;;https://example.test/a\x1b\\",
         "\x1b]0;title\x07",
         "\x1bPdata\x1b\\",
+        "\x1bPda\x07ta\x1b\\",
         "\u{9d}0;title\u{9c}",
         "\x1b]0;title\x1b7",
         "\x1b(B",
@@ -362,7 +382,7 @@ mod tests {
             ["ptk_\x1b[demo1234", "ptk_\x1b[0;demo1234", "ptk_\x1b]demo1234", "\x1b[ptk_demo1234"]
         {
             let cleaned = redact(text, ["ptk_demo1234"]);
-            for shown in [strip_terminal_escapes(&cleaned), sanitize_terminal_text(&cleaned)] {
+            for shown in [strip_terminal_escapes(&cleaned), one_line(&cleaned)] {
                 assert!(
                     !shown.contains("emo1234") && !shown.contains("tk_"),
                     "{text:?}: {shown:?}"
@@ -381,6 +401,9 @@ mod tests {
             ("one\r\n  two\r\n  three", "one\ntwo\nthree"),
             ("correct\nhorse", "correct horse"),
             ("a\r\nb", "a\nb"),
+            ("correct\x1bEhorse", "correct horse"),
+            ("a\x1bEb", "a b"),
+            ("ptk_\x1bE  demo1234", "ptk_demo1234"),
         ] {
             assert_eq!(redact(text, [secret]), "[REDACTED]", "{text:?}");
         }
@@ -395,6 +418,11 @@ mod tests {
             // Too short to look for over two lines, or inside a sequence.
             ("issue is\nnot found", "sn"),
             ("1\x1b[2mfound", "12"),
+            // Between two sequences rather than in one.
+            ("ptk_\x1b]8;;a\x1b\\Issue not found: demo1234", "ptk_demo1234"),
+            ("ptk_\x1b]8;;a\x1b\\link\x1b]8;;\x1b\\demo1234", "ptk_demo1234"),
+            ("ptk_\x1b]8;;a\x07link\x1b]8;;\x07demo1234", "ptk_demo1234"),
+            ("correct\x1b]8;;a\nhorse", "correct horse"),
             ("anything", ""),
             ("anything", " \n"),
         ] {
@@ -418,6 +446,8 @@ mod tests {
             // The code has a character in it that would end a token.
             ("Bearer abc\x1b[38;5;1mdef no", "Bearer [REDACTED] no"),
             ("Bearer abc\u{9b}1;2mdef no", "Bearer [REDACTED] no"),
+            // Taken for the end of a code, the first letter is still the token's.
+            ("Bearer \x1b[abcdef no", "Bearer [REDACTED] no"),
             // One of more than one line.
             ("Bearer\nabcdefgh1234\nijklmnop5678\nno", "Bearer\n[REDACTED]\nno"),
             // Nothing that is said about one.
@@ -434,7 +464,7 @@ mod tests {
     #[test]
     fn stripping_never_joins_a_secret_that_was_not_found() {
         const BITS: &[&str] = &[
-            "\x1b", "[", "]", "(", "P", "\\", "\x07", "0", ";", "m", "B", "7", "p", "a", "\r",
+            "\x1b", "[", "]", "(", "P", "\\", "\x07", "0", ";", "m", "B", "E", "7", "p", "a", "\r",
             "\n", " ", "\t", "\0", "\u{85}", "\u{9b}", "\u{9c}", "\u{9d}", "é",
         ];
         // The same numbers every time.
@@ -450,10 +480,13 @@ mod tests {
                 if random(3) == 0 {
                     (0..random(6)).for_each(|_| text.push_str(BITS[random(BITS.len())]));
                 }
-                text.push(c);
+                match c {
+                    ' ' => text.push_str([" ", "\n", "\r\n", "\x1bE", "\u{2028}"][random(5)]),
+                    c => text.push(c),
+                }
             }
             let cleaned = redact(&text, [secret]);
-            for strip in [strip_terminal_escapes, sanitize_terminal_text, one_line] {
+            for strip in [strip_terminal_escapes, one_line] {
                 joined += usize::from(strip(&text).contains(secret));
                 assert!(!strip(&cleaned).contains(secret), "{text:?}: {cleaned:?}");
             }

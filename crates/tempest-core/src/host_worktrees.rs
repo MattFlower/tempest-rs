@@ -971,7 +971,7 @@ fn now_there(
     path: &str,
     kept: &[String],
 ) -> Result<NowThere, String> {
-    if !is_there_for_sure(runner, path)? {
+    if !is_there(runner, path)?.ok_or("The host could not say whether it is there")? {
         return Ok(NowThere::NoOther);
     }
     // A folder inside another working copy is not one itself.
@@ -980,7 +980,7 @@ fn now_there(
     };
     let mut probe = read_repo_of(runner, path, top)?;
     if let Some(probe) = &mut probe {
-        probe.main = path_kept_under(runner, std::mem::take(&mut probe.main), kept)?;
+        probe.main = kept_main(runner, kept, &probe.main)?;
         if probe.main == repo {
             return Ok(NowThere::NoOther);
         }
@@ -993,29 +993,6 @@ fn now_there(
         Some(probe) => NowThere::Of(probe, listing),
         None => NowThere::Plain,
     })
-}
-
-/// The path in `kept` that leads to the main checkout git calls `main`, which
-/// is `main` itself unless the clone was moved and a link left in its place.
-/// `main` when it is not kept.
-fn path_kept_under(
-    runner: &dyn HostRunner,
-    main: String,
-    kept: &[String],
-) -> Result<String, String> {
-    if kept.contains(&main) {
-        return Ok(main);
-    }
-    for path in kept {
-        if is_there_for_sure(runner, path)? && leads_to(runner, path, &main)? {
-            return Ok(path.clone());
-        }
-    }
-    Ok(main)
-}
-
-fn is_there_for_sure(runner: &dyn HostRunner, folder: &str) -> Result<bool, String> {
-    is_there(runner, folder)?.ok_or_else(|| "the machine could not tell what is there".to_owned())
 }
 
 /// Batched script that prints `<index>\t<created_ms>\t<last_modified_ms>` for

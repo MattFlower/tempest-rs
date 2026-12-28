@@ -960,14 +960,16 @@ impl AppView {
     ) -> bool {
         let is_wanted = self.core.update(cx, |core, _| {
             let folders = &mut core.host_folders;
+            let found = found_repo(machine, there, origins);
             if folders.repo_at(machine, &there.main).is_some() {
+                folders.saw_remote(machine, &there.main, found.origin.as_ref());
                 return true;
             }
             let has_one = folders.of(machine).any(|folder| {
                 folder.repo.as_deref() == Some(repo)
                     && listed.worktrees.iter().any(|worktree| worktree.path == folder.path)
             });
-            has_one && folders.add_repo(found_repo(machine, there, origins)).is_some()
+            has_one && folders.add_repo(found).is_some()
         });
         is_wanted && self.apply_listed_worktrees(machine, &there.main, listed, &[], window, cx)
     }

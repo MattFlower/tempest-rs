@@ -2468,12 +2468,12 @@ impl AppView {
         );
         let folders = &self.core.read(cx).host_folders;
         let alike = folders.alike(&machine, &path);
-        let kept: HashSet<String> = folders.of(&machine).map(|f| f.path.clone()).collect();
-        let mains: Vec<String> = folders
-            .of(&machine)
-            .filter(|folder| folder.is_main_checkout())
-            .map(|folder| folder.path.clone())
-            .collect();
+        let known: HashSet<String> = folders.of(&machine).map(|f| f.path.clone()).collect();
+        // A main checkout before a worktree.
+        let mut copies: Vec<&HostFolder> =
+            folders.of(&machine).filter(|folder| folder.repo.is_some()).collect();
+        copies.sort_by_key(|folder| !folder.is_main_checkout());
+        let copies: Vec<String> = copies.iter().map(|folder| folder.path.clone()).collect();
         if let Some(state) = &mut self.dialog {
             state.busy = true;
             state.error = None;
@@ -2499,21 +2499,21 @@ impl AppView {
                         return Err(format!("{asked} has no folder {looked}"));
                     }
                     let found = hosts::found_folder(&looked, &ran.text());
-                    if kept.contains(&found) || mains.is_empty() {
+                    if known.contains(&found) || copies.is_empty() {
                         return Ok((found.clone(), found));
                     }
-                    // A main checkout that is there by the path of a link to it.
-                    let main = host_worktrees::kept_main(&bound?, &mains, &found)?;
-                    Ok((found, main))
+                    // A working copy that is there by the path of a link to it.
+                    let kept = host_worktrees::kept_main(&bound?, &copies, &found)?;
+                    Ok((found, kept))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
-                Ok((found, main)) => {
+                Ok((found, kept)) => {
                     let added = this.core.update(cx, |core, cx| {
                         // Another window can have taken it out meanwhile.
-                        let is_kept = |folder: &HostFolder| folder.path == main;
+                        let is_kept = |folder: &HostFolder| folder.path == kept;
                         let path = match core.host_folders.of(&machine).any(is_kept) {
-                            true => &main,
+                            true => &kept,
                             false => &found,
                         };
                         let worktree = core.host_folders.add(&machine, path)?;

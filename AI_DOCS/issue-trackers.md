@@ -226,6 +226,12 @@ that holds for it too. What Claude's connector returns is cleaned the same way
 in `call_claude`, and what the token endpoint says about a sign-in it refused in
 `oauth::read_tokens`, which is told what was sent.
 
+What Tempest saved itself before answers were cleaned (a worktree's
+`LinkedIssue`, whose identifier came from one) may still hold the key. Text that
+names an issue from a saved link goes through `LinearClient::without_secret`,
+which takes out the key kept now, without refreshing it: `finish_issue` and
+`update_issue_state_to_done` do.
+
 A secret can come back broken up: with a color code in it, over two lines, or
 with other line endings. `redact.rs` looks for it with any of that in the middle.
 

@@ -55,14 +55,14 @@ pub fn finish_issue(
         return (None, None);
     }
     let target = config.effective_done_status();
-    let done = trackers[tracker].client().update_issue_state_to_done(
-        identifier,
-        linked.workspace().as_deref(),
-        target,
-    );
+    let client = trackers[tracker].client();
+    let done = client.update_issue_state_to_done(identifier, linked.workspace().as_deref(), target);
     match done {
         Ok(done) => (done.cleanup_warning, Some(linked)),
         Err(error) => {
+            // The link may have been saved before answers were cleaned of the
+            // key, with an identifier that repeated it.
+            let identifier = client.without_secret(identifier);
             let warning = format!(
                 "Archived {worktree_name}, but could not move {tracker} issue {identifier} to \"{target}\": {error}"
             );

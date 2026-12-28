@@ -554,6 +554,17 @@ impl Auth {
         }
     }
 
+    /// The sign-in kept (or else given by the environment), as it is: never
+    /// refreshed, so nothing is asked of anyone. `None` if there is none or
+    /// it cannot be read.
+    pub(crate) fn kept(&self) -> Option<Credentials> {
+        match self.store.load() {
+            Ok(Some(saved)) => Some(saved.credentials),
+            Ok(None) => self.environment().ok().flatten(),
+            Err(_) => None,
+        }
+    }
+
     /// How Tempest is connected, without asking the tracker.
     pub fn connection(&self) -> Result<Connection> {
         Ok(match self.store.load()? {

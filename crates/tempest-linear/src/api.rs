@@ -652,12 +652,9 @@ impl Answer {
     /// goes for the data too, as Tempest's own errors and warnings quote it
     /// (an issue's identifier, a team's statuses).
     fn without_secret(self, authorization: &str) -> Self {
-        let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization);
-        // No key is this short, and one that was could be a word of the
-        // message, which is also read for what went wrong.
-        if secret.len() < 8 {
+        let Some(secret) = secret_of(authorization) else {
             return self;
-        }
+        };
         let clean = |text: &str| redact(text, [secret]);
         match self {
             Answer::Data(mut data) => {
@@ -673,6 +670,14 @@ impl Answer {
             Answer::Failed(error) => Answer::Failed(error),
         }
     }
+}
+
+/// The secret part of an `Authorization` header, if it is long enough to be
+/// taken out of text: no key is this short, and one that was could be a word
+/// of the text (a message is also read for what went wrong).
+fn secret_of(authorization: &str) -> Option<&str> {
+    let secret = authorization.strip_prefix("Bearer ").unwrap_or(authorization);
+    (secret.len() >= 8).then_some(secret)
 }
 
 fn read_answer(tracker: IssueTracker, reply: &http::Reply) -> Answer {
@@ -801,6 +806,18 @@ impl LinearClient {
     /// Which tracker this is a client of.
     pub fn tracker(&self) -> IssueTracker {
         self.auth.tracker()
+    }
+
+    /// `text` without the key kept for this tracker. Answers are cleaned as
+    /// they come; this is for what Tempest saved itself before they were,
+    /// such as the identifier of an issue a worktree was linked to then.
+    /// Reads the sign-in as kept, never refreshing it.
+    pub fn without_secret(&self, text: &str) -> String {
+        let authorization = self.auth.kept().map(|credentials| credentials.authorization());
+        match authorization.as_deref().and_then(secret_of) {
+            Some(secret) => redact(text, [secret]),
+            None => text.to_owned(),
+        }
     }
 
     fn api_error(&self, text: impl Into<String>) -> Error {
@@ -1568,8 +1585,10 @@ impl LinearClient {
         target_state_name: &str,
     ) -> Result<DoneTransition> {
         let client = self.on_connected_server()?;
+        // It may come from a link saved before answers were cleaned.
+        let shown = client.without_secret(issue_id_or_identifier);
         let Some(found) = client.issue_with_team_states(issue_id_or_identifier)? else {
-            return Err(client.no_such_issue(issue_id_or_identifier));
+            return Err(client.no_such_issue(&shown));
         };
         if let Some(expected) = expected_workspace.map(str::trim).filter(|s| !s.is_empty()) {
             let actual =
@@ -1580,7 +1599,7 @@ impl LinearClient {
                     IssueTracker::Ptrack => "ptrack server",
                 };
                 return Err(client.api_error(format!(
-                    "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {issue_id_or_identifier} is a different issue.",
+                    "This worktree belongs to {place} \"{expected}\", but Tempest is connected to \"{}\", where {shown} is a different issue.",
                     actual.unwrap_or_default()
                 )));
             }
@@ -1611,11 +1630,10 @@ impl LinearClient {
             }
         };
         let cleanup_warning = claim_att_id.and_then(|att_id| {
-            client.delete_attachment(&att_id).err().map(|err| {
-                format!(
-                    "Could not remove Tempest claim attachment on {issue_id_or_identifier}: {err}"
-                )
-            })
+            client
+                .delete_attachment(&att_id)
+                .err()
+                .map(|err| format!("Could not remove Tempest claim attachment on {shown}: {err}"))
         });
         Ok(DoneTransition { transition, cleanup_warning })
     }

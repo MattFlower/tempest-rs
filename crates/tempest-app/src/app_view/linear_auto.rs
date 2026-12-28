@@ -701,6 +701,11 @@ impl LaunchesOnRecord {
         });
         Self { launches: launches.collect(), as_of: Some(Instant::now()) }
     }
+
+    /// The worktrees they are for, of whichever repository.
+    pub fn worktrees(&self) -> Vec<String> {
+        self.launches.iter().map(|launch| launch.worktree_path.clone()).collect()
+    }
 }
 
 /// Change which launches are on record. After an error it is as it was.
@@ -5950,26 +5955,59 @@ mod tests {
         let kept = format!("its worktree at {} is still there", folder.display());
         assert!(error.starts_with("TEM-2: box: ") && error.contains(&kept), "{error}");
         assert!(!Path::new(&clone).exists() && is_saved(&paths, &path));
-        //    The user's own clone there is used, if there is one.
-        let own = far("code/app").display().to_string();
-        let bare = scratch.repo.parent().unwrap().join("remote.git").display().to_string();
-        git(&scratch.repo, &["clone", "-q", &bare, &own]);
-        git(Path::new(&own), &["remote", "set-url", "origin", "git@example.test:team/app.git"]);
+
+        // 4. With that worktree gone too, nothing is cloned where another
+        //    repository here with the same remote had its clone.
+        std::fs::remove_dir_all(folder).unwrap();
+        let another = far("code/app").display().to_string();
+        let link_to = |local: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    let mut kept = core.host_folders.repo_at("box", &clone).unwrap().clone();
+                    kept.local_repo = Some(local.to_owned());
+                    let path = far("tempest/repos/older").display().to_string();
+                    let ours = Some(repo.path.clone());
+                    core.host_folders.add_repo(HostRepo { path, local_repo: ours, ..kept.clone() });
+                    core.host_folders.add_repo(kept);
+                })
+            })
+        };
+        link_to("/another", cx);
+        let (error, _) = poll_for_error(&view, &repo, 4, cx);
+        let error = error.expect("the user is told");
+        assert!(error.contains("belongs to another repository"), "{error}");
+        assert!(!Path::new(&clone).exists());
+        link_to(&repo.path, cx);
+
+        // 5. It is made again, for every ticket of the poll, though it was kept
+        //    by another name and another repository has a clone elsewhere.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 let made = core.host_folders.repo_at("box", &clone).unwrap().clone();
-                let own = own.clone();
-                core.host_folders.add_repo(HostRepo { path: own, managed: false, ..made });
+                core.host_folders.remove_repo("box", &clone);
+                let older = far("tempest/repos/older").display().to_string();
+                core.host_folders.add_repo(HostRepo { path: older, ..made.clone() });
+                core.host_folders.add_repo(HostRepo {
+                    path: another.clone(),
+                    local_repo: Some("/another".into()),
+                    managed: false,
+                    ..made
+                });
             })
         });
+        add_issue(&fake, "TEM-3", "Fix it", &["linux"]);
         std::fs::remove_file(paths.root().join(super::UNSTARTED_DIR)).unwrap();
-        assert_eq!(poll(&view, &repo, 2, cx), None);
-        assert_eq!(state(&fake, "TEM-2"), "In Progress");
-        assert!(!Path::new(&clone).exists());
+        assert_eq!(poll(&view, &repo, 4, cx), None);
+        for id in ["TEM-2", "TEM-3"] {
+            assert_eq!(state(&fake, id), "In Progress", "{id}");
+        }
         view.read_with(cx, |app, cx| {
             let folders = &app.core.read(cx).host_folders;
-            let used = folders.repo_at("box", &own).unwrap();
-            assert_eq!(folders.worktrees_of(used).len(), 2, "the clone and the ticket's");
+            let used = folders.repo_for("box", &repo.path, None).unwrap();
+            assert_eq!((&used.path, used.managed), (&clone, true));
+            assert_eq!(folders.worktrees_of(used).len(), 3, "the clone and the tickets'");
+            let others = folders.repo_at("box", &another).unwrap();
+            assert_eq!(others.local_repo.as_deref(), Some("/another"));
         });
     }
 

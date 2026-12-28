@@ -1921,6 +1921,72 @@ pub struct StartedHostWorktree {
     pub prepare_error: Option<String>,
 }
 
+fn dest_of(runner: &dyn HostRunner, origin: &str) -> Result<String, String> {
+    let name = clone_name(origin).ok_or_else(|| {
+        let origin = shown_address(origin);
+        format!("{origin} is not an address the other machine could clone from")
+    })?;
+    Ok(clone_dest(&home_dir(runner)?, &name))
+}
+
+/// Prints where a clone at `$1` is or would be, links resolved. If none is
+/// there, then also the first of the other paths that is a worktree of one that
+/// was: its `.git` file names a place in that clone. One that is written from
+/// where the worktree is, and leads nowhere, is taken for such a one.
+const CLONE_PLACE_SCRIPT: &str = "\
+place=$1
+shift
+real=$(cd -P -- \"${place%/*}\" 2>/dev/null && pwd -P) && real=${real%/}/${place##*/} || real=$place
+printf '%s\\n' \"$real\"
+if [ -e \"$place\" ]; then exit 0; fi
+for worktree; do
+  [ -f \"$worktree/.git\" ] || continue
+  line=
+  IFS= read -r line < \"$worktree/.git\" || [ -n \"$line\" ] || exit 2
+  dir=${line#gitdir: }
+  case $dir in /*|?:*) ;; *) dir=$worktree/$dir ;; esac
+  if [ -e \"$dir\" ]; then continue; fi
+  case $dir in
+    \"$place\"/.git/*|\"$real\"/.git/*|\"$worktree\"/*) printf '%s\\n' \"$worktree\"; exit 0 ;;
+  esac
+done";
+
+/// Where [`ensure_checkout`] has its clone, and what making it would cut off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClonePlace {
+    pub path: String,
+    /// A worktree of a clone that was there and is gone. A new clone's git would
+    /// not know of it.
+    pub orphan: Option<String>,
+}
+
+/// Look at where a machine would clone the repository at `origin`, before it
+/// does. `worktrees` are the folders there that may be worktrees.
+pub fn clone_place(
+    runner: &dyn HostRunner,
+    origin: &str,
+    worktrees: &[&str],
+) -> Result<ClonePlace, String> {
+    let dest = dest_of(runner, origin)?;
+    let mut ask = vec!["/bin/sh", "-c", CLONE_PLACE_SCRIPT, "_", &dest];
+    ask.extend(worktrees);
+    let out = runner.run(&ask, None, QUICK)?;
+    if !out.succeeded() {
+        return Err(format!("It could not be told which worktrees {dest} has: {}", out.reason()));
+    }
+    out.require_complete_utf8("pwd -P")?;
+    let printed = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+    // By what was given, as a path can have a line break in it.
+    let orphan = worktrees
+        .iter()
+        .find(|path| printed.strip_suffix(**path).is_some_and(|before| before.ends_with('\n')));
+    let path = match orphan {
+        Some(orphan) => printed[..printed.len() - orphan.len()].trim_end_matches('\n'),
+        None => printed,
+    };
+    Ok(ClonePlace { path: whole_drive(path), orphan: orphan.map(|path| (*path).to_owned()) })
+}
+
 /// Have a machine clone the repository at `origin` under `~/tempest/repos`,
 /// unless it has already. Returns its main checkout there.
 pub fn ensure_checkout(
@@ -1929,11 +1995,7 @@ pub fn ensure_checkout(
 ) -> Result<(String, Cloned), String> {
     let origin =
         origin.ok_or("This repository has no remote for the other machine to clone from")?;
-    let name = clone_name(origin).ok_or_else(|| {
-        let origin = shown_address(origin);
-        format!("{origin} is not an address the other machine could clone from")
-    })?;
-    let dest = clone_dest(&home_dir(runner)?, &name);
+    let dest = dest_of(runner, origin)?;
     let cloned = ensure_clone(runner, origin, &dest)?;
     // As git names it, links resolved. A clone just made is told of even if the
     // machine is lost now: nobody else knows that Tempest made it.
@@ -2262,6 +2324,39 @@ mod tests {
             wrapped.extend_from_slice(argv);
             self.0.run(&wrapped, cwd, within)
         }
+    }
+
+    #[test]
+    fn a_worktree_that_a_new_clone_would_not_know_is_found_before_cloning() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let origin = "https://example.test/team/app.git";
+        let place = clone_dest(&home, "app");
+        let look = |worktrees: &[&str]| clone_place(&runner, origin, worktrees).unwrap();
+        // Nothing was ever cloned there.
+        assert_eq!(look(&[]), ClonePlace { path: place.clone(), orphan: None });
+
+        sh(&runner, &home, &format!("mkdir -p tempest/repos && git clone -q {remote} {place}"));
+        sh(&runner, &home, &format!("git clone -q {remote} other"));
+        sh(&runner, &place, &format!("git worktree add -q -b one '{home}/its\none'"));
+        sh(&runner, &place, &format!("git worktree add -q -b two {home}/two"));
+        sh(&runner, &home, "cd other && git worktree add -q -b three ../three");
+        let its = format!("{home}/its\none");
+        let (two, others) = (format!("{home}/two"), format!("{home}/three"));
+        let all = [home.as_str(), "/not/there", &others, &its, &two];
+        assert_eq!(look(&all).orphan, None, "the clone is there");
+
+        sh(&runner, &home, &format!("rm -rf {place}"));
+        assert_eq!(look(&all), ClonePlace { path: place.clone(), orphan: Some(its.clone()) });
+        assert_eq!(look(&[&others]).orphan, None, "it is another clone's");
+        // As git writes it with `worktree.useRelativePaths`.
+        std::fs::write(format!("{two}/.git"), "gitdir: ../tempest/repos/app/.git/worktrees/two\n")
+            .unwrap();
+        assert_eq!(look(&[&others, &two]).orphan, Some(two.clone()));
+        // Also when the clone's folder is gone with the ones around it.
+        sh(&runner, &home, "rm -rf tempest/repos");
+        assert_eq!(look(&all).path, place);
+        assert!(look(&all).orphan.is_some());
     }
 
     /// A machine that is lost once git has cloned there.

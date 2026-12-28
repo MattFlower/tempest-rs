@@ -32,7 +32,8 @@ use tempest_term::hosted::SessionHost;
 use super::AppView;
 use super::agent_forwards::AgentForwardStatus;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
-use super::ticket_hosts::{forget_links, usable_clone};
+use super::linear_auto::LaunchesOnRecord;
+use super::ticket_hosts::{forget_links, place_to_clone, usable_clone};
 use crate::{host_fs, theme};
 
 /// Runs a program on a machine through herdr-core.
@@ -702,12 +703,22 @@ impl AppView {
         cx.notify();
         // The repository there, if one is kept for this one here.
         let core = self.core.read(cx);
-        let folders = core.host_folders.clone();
         let manager = core.manager.clone();
         let git = core.pr_tools().git;
         let paths = core.paths.clone();
         let asked = request.clone();
         cx.spawn_in(window, async move |this, cx| {
+            // Before the folders: a worktree goes off the record once it is
+            // listed, and could be missed the other way round.
+            let records = paths.clone();
+            let launches = cx
+                .background_executor()
+                .spawn(async move { LaunchesOnRecord::read(&records) })
+                .await;
+            let folders = this.update(cx, |this, cx| this.core.read(cx).host_folders.clone());
+            let Ok(folders) = folders else {
+                return;
+            };
             let (local_repo, chosen) = (asked.local_repo.clone(), asked.repo.clone());
             let looked = cx
                 .background_executor()
@@ -727,9 +738,16 @@ impl AppView {
                     if let Some(None) = on_record {
                         return Ok((runner, chosen, None, origin, prepare));
                     }
-                    let clones = folders.repos_for(&machine, local, origin.as_deref());
-                    let clones = on_record.flatten().into_iter().chain(clones);
-                    let used = usable_clone(&runner, &folders, clones, &[])?.cloned();
+                    let known = on_record
+                        .flatten()
+                        .or_else(|| folders.repo_for(&machine, local, origin.as_deref()));
+                    let used = match known {
+                        Some(clone) => usable_clone(&runner, clone)?.cloned(),
+                        None => None,
+                    };
+                    if let (None, Some(url)) = (&used, &origin) {
+                        place_to_clone(&runner, &folders, &machine, url, &launches.worktrees())?;
+                    }
                     let repo = used.as_ref().map(|clone| clone.path.clone());
                     // The one nobody chose.
                     let kept = used.filter(|clone| chosen.as_ref() != Some(&clone.path));
@@ -2636,10 +2654,14 @@ mod tests {
             })
         });
         // The path of the worktree that was made, or what the dialog says.
-        let make = |name: &str, cx: &mut gpui_kit::VisualTestContext| -> Result<String, String> {
+        let older = format!("{home}/tempest/repos/older");
+        let make_in = |repo_there: Option<&String>,
+                       name: &str,
+                       cx: &mut gpui_kit::VisualTestContext|
+         -> Result<String, String> {
             let request = HostWorktreeRequest {
                 machine: "box".into(),
-                repo: None,
+                repo: repo_there.cloned(),
                 local_repo: Some(repo.path.clone()),
                 name: name.into(),
                 branch: None,
@@ -2661,6 +2683,7 @@ mod tests {
             });
             view.read_with(cx, |app, _| error(app).map_or(Ok(path), |error| Err(error.to_string())))
         };
+        let make = |name: &str, cx: &mut gpui_kit::VisualTestContext| make_in(None, name, cx);
         let clone = format!("{home}/tempest/repos/app");
         let is_there = |path: &str| std::path::Path::new(path).exists();
 
@@ -2680,6 +2703,28 @@ mod tests {
         view.read_with(cx, |app, cx| {
             assert!(app.core.read(cx).host_folders.find(&first).is_some(), "it stays listed");
         });
+
+        //    Nor when it is asked for in the other one, which has none.
+        let why = make_in(Some(&older), "far-two", cx).unwrap_err();
+        assert!(why.contains(&format!("its worktree at {folder} is still there")), "{why}");
+        assert!(!is_there(&clone));
+        //    Nor while only its launch is on record, as it is not listed yet.
+        let paths = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.folders.clear();
+                core.paths.clone()
+            })
+        });
+        let launch = serde_json::json!({ &first: {
+            "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+            "worktreePath": first, "issueLabel": "TEM-1", "issueTitle": "Task",
+            "agentKind": "claude", "prompt": "Go on with it",
+        } });
+        let launches = paths.root().join("linear-pending-launches.json");
+        std::fs::write(&launches, launch.to_string()).unwrap();
+        let why = make("far-two", cx).unwrap_err();
+        assert!(why.contains(&format!("its worktree at {folder} is still there")), "{why}");
+        assert!(!is_there(&clone));
 
         std::fs::remove_dir_all(folder).unwrap();
         make("far-two", cx).unwrap();

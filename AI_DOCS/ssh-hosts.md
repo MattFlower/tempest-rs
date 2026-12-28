@@ -382,9 +382,14 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   since the measurement is as old as the dialog, set to take work, and
   allowed) and stores the result
   in `PlaceState::decided`, then submits again; `host_worktree_request`
-  follows `decided`. A failed creation lets the reservation go
-  (`fail_dialog` → `forget_dialog_placement`), so submitting again decides
-  afresh.
+  follows `decided`. Connected is what herdr-core last said, which is kept when
+  it stops answering, so `may_take` takes its word only for
+  `AppCore::MACHINES_RECENT_FOR` (`machines_recent`): one failed or slow look
+  changes nothing, but a call that hangs may wait for longer than that. After
+  it the hint says that Tempest cannot tell (`Takers::Unknown`), and the
+  worktree is made here. A host asked for by name does not go by this. A failed
+  creation lets the reservation go (`fail_dialog` → `forget_dialog_placement`),
+  so submitting again decides afresh.
 - **Tickets.** Automatic pickup makes worktrees on hosts too
   (`app_view/ticket_hosts.rs`; see "Tickets for one operating system" in
   `issue-trackers.md`): always for tickets labelled with a system this Mac does

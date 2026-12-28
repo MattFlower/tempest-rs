@@ -333,9 +333,10 @@ pub(super) fn linux_host(
     let home = home.display().to_string();
     let machines = host.client.machines().unwrap();
     view.update(cx, |app, cx| {
-        app.core.update(cx, |core, _| {
+        app.core.update(cx, |core, cx| {
             core.host = Some(SessionHost::from_client(host.client.clone()));
             core.machines = machines;
+            core.machines_answered(cx);
             core.pretend_linux("box", &home);
         })
     });

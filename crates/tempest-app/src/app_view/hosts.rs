@@ -252,6 +252,7 @@ impl AppCore {
     /// updates `self.machines`, and runs full reconnect recovery for any newly
     /// connected machine.
     pub(super) fn apply_machines_update(&mut self, machines: Vec<Machine>, cx: &mut Context<Self>) {
+        self.machines_answered(cx);
         let mut revoked = Vec::new();
         let mut agent_revoked = Vec::new();
         for machine in &machines {
@@ -351,6 +352,30 @@ impl AppCore {
         cx.notify();
     }
 
+    /// For how long Automatic chooses a host by what herdr-core said of its
+    /// machines: over a look that fails or is slow to be answered, but not for as
+    /// long as a call may wait for its answer.
+    pub(super) const MACHINES_RECENT_FOR: Duration = Duration::from_secs(10);
+
+    /// herdr-core has just said which machines it has a line to: Automatic goes
+    /// by that until it has said nothing more for [`Self::MACHINES_RECENT_FOR`].
+    pub(super) fn machines_answered(&mut self, cx: &mut Context<Self>) {
+        let lapse = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Self::MACHINES_RECENT_FOR).await;
+            let _ = this.update(cx, |this, cx| this.forget_machines_answer(cx));
+        });
+        if self.machines_recent.replace(lapse).is_none() {
+            cx.notify();
+        }
+    }
+
+    /// Nobody can say now which machines there is a line to.
+    fn forget_machines_answer(&mut self, cx: &mut Context<Self>) {
+        if self.machines_recent.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Keep asking herdr-core which machines it has, and whether it has
     /// a line to each. Runs once per process on `AppCore`.
     pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
@@ -366,6 +391,7 @@ impl AppCore {
                     // No herdr-core: no host can be said to be connected.
                     let alive = this.update(cx, |this, cx| {
                         this.machines_verified = false;
+                        this.forget_machines_answer(cx);
                         this.supervise_agent_forwards(cx);
                     });
                     if alive.is_err() {

@@ -624,6 +624,9 @@ pub(crate) struct AppCore {
     /// Whether the last look at herdr-core's machines answered: agent
     /// forwards run only on what it has just said is connected.
     pub(super) machines_verified: bool,
+    /// There while what herdr-core last said of its machines is recent enough
+    /// for Automatic to choose a host by. Takes itself away when it is not.
+    pub(super) machines_recent: Option<Task<()>>,
     pub(super) port_forward_start_cancels:
         HashMap<String, (u64, Arc<std::sync::atomic::AtomicBool>)>,
     pub(super) port_forward_stopping: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
@@ -1216,6 +1219,7 @@ impl AppCore {
             agent_forward_ssh: super::agent_forwards::default_ssh(),
             agent_forward_local: None,
             machines_verified: false,
+            machines_recent: None,
             port_forward_start_cancels: HashMap::new(),
             port_forward_stopping: Arc::new(Mutex::new(Vec::new())),
             port_forward_waiters: HashMap::new(),

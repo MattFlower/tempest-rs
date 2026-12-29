@@ -824,7 +824,9 @@ impl AppCore {
             if watch.worktree_path.is_none() && (watch.merge_when_ready || !watch.let_go) {
                 watch.merge_when_ready = false;
                 watch.let_go = true;
-                unbound.push(key);
+                // What Auto-fix has under way stays as it is.
+                self.save_pr_watch(cx);
+                cx.notify();
             }
         }
         self.watches_were_unbound(&unbound, cx);
@@ -4779,8 +4781,11 @@ esac
             // Nor is one merged that was watched for no worktree, or not at all yet.
             set_up(core, false, cx);
             core.pr_watch.entry(&url(1)).worktree_path = None;
+            let telling = core.pr_work.start_tell(&url(1));
+            assert!(telling.is_some());
             core.let_go_of_others_prs(cx);
             assert!(!core.pr_watch.get(&url(1)).merge_when_ready);
+            assert!(core.pr_work.telling.contains_key(&url(1)), "so it is not told twice");
             set_up(core, false, cx);
             core.pr_watch.prs.remove(&url(1));
             core.let_go_of_others_prs(cx);

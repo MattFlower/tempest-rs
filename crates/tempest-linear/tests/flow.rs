@@ -1243,6 +1243,15 @@ fn fetching_a_saved_link_does_not_show_the_trackers_key_in_errors() {
         "That link is to an issue in the [REDACTED]-other workspace, but Tempest is connected \
          to [REDACTED], where TEM-85 is another issue."
     );
+
+    // Line-folded saved warning (`one_line` turned a newline inside the key into
+    // a space) is redacted by `without_secret_folded`.
+    let folded =
+        "The agent did not get 1 image of Linear issue TEM-83 lin_api_ Example_1234567890: busy";
+    assert_eq!(
+        provider.client().without_secret_folded(folded),
+        "The agent did not get 1 image of Linear issue TEM-83 [REDACTED]: busy"
+    );
 }
 
 #[test]

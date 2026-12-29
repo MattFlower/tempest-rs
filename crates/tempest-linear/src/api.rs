@@ -30,7 +30,7 @@ use crate::claude::{
     self, ClaimAttachmentRead, ClaimAttachmentUpsert, ClaudeRunner, ProcessClaudeRunner,
 };
 use crate::credentials::{Account, Auth, ClaudeConnectionSnapshot, Credentials};
-use crate::redact::{REDACTED, redact};
+use crate::redact::{REDACTED, redact, redact_folded};
 use crate::{Error, Result};
 use crate::{http, ptrack};
 
@@ -836,25 +836,63 @@ impl LinearClient {
     /// `text` without the key kept for this tracker. Answers are cleaned as
     /// they come; this is for what Tempest saved itself before they were,
     /// such as the identifier of an issue a worktree was linked to then.
-    /// Also where it was put in small letters, as the workspace of an address
-    /// is. Reads the sign-in as kept, never refreshing it. When it cannot be
-    /// read, or there is none any more, nothing of `text` is left but an
-    /// identifier alone (`TEM-9`), as the key could be in anything else.
+    /// Also where it was put in small letters (as the workspace of an address
+    /// is) or in capital letters (as a normalized identifier is). Reads the
+    /// sign-in as kept, never refreshing it. When it cannot be read, or there
+    /// is none any more, nothing of `text` is left but an identifier alone
+    /// (`TEM-9`), as the key could be in anything else.
     pub fn without_secret(&self, text: &str) -> String {
         let Ok(Some(kept)) = self.auth.kept() else {
             return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
         };
         match secret_of(&kept.authorization()) {
-            Some(secret) => redact(text, [secret, &secret.to_lowercase()]),
+            Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
             None => text.to_owned(),
         }
+    }
+
+    /// As [`Self::without_secret`], for text that was already folded to one
+    /// line (`one_line`) before being saved, so a key split over a line break
+    /// now has a space in the middle.
+    pub fn without_secret_folded(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return if parse_identifier(text).is_some() { text } else { REDACTED }.to_owned();
+        };
+        match secret_of(&kept.authorization()) {
+            Some(secret) => {
+                redact_folded(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()])
+            }
+            None => text.to_owned(),
+        }
+    }
+
+    /// `text` with only the kept key taken out (as is, lowercase, uppercase).
+    /// Unlike [`Self::without_secret`], leaves unrelated error text intact when
+    /// signed out or when the Keychain cannot be read.
+    pub fn redact_kept_secret(&self, text: &str) -> String {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return text.to_owned();
+        };
+        match secret_of(&kept.authorization()) {
+            Some(secret) => redact(text, [secret, &secret.to_lowercase(), &secret.to_uppercase()]),
+            None => text.to_owned(),
+        }
+    }
+
+    /// Whether there is no HTTP secret kept for this tracker to match against
+    /// (signed out, Keychain unreadable, or connected through Claude Code).
+    pub fn has_no_kept_secret(&self) -> bool {
+        let Ok(Some(kept)) = self.auth.kept() else {
+            return true;
+        };
+        secret_of(&kept.authorization()).is_none()
     }
 
     /// Whether a worktree's name has the key kept for this tracker in it, or a
     /// piece of it: a name can be made from an issue's identifier and title
     /// ([`IssueDetail::worktree_name`]), in small letters and cut off. Also when
     /// the sign-in cannot be read, or there is none any more.
-    pub(crate) fn is_secret_in_name(&self, name: &str) -> bool {
+    pub fn is_secret_in_name(&self, name: &str) -> bool {
         /// How much of the key gives it away. Its start is the same for all.
         const PIECE: usize = 12;
         let Ok(Some(kept)) = self.auth.kept() else {

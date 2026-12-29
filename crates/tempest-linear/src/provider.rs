@@ -132,11 +132,13 @@ impl LinearIssueProvider {
                 Some(connected) if connected == *wanted => {}
                 Some(connected) => {
                     let wanted = self.client.without_secret(wanted);
+                    let connected = self.client.without_secret(&connected);
                     return Err(format!(
                         "That link is to an issue on {wanted}, but Tempest is connected to the ptrack server {connected}."
                     ));
                 }
                 None => {
+                    let wanted = self.client.without_secret(wanted);
                     return Err(format!(
                         "{wanted} is not a tracker Tempest is connected to. If it is your ptrack server, connect it in Settings → ptrack."
                     ));

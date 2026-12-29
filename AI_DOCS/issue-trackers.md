@@ -326,10 +326,16 @@ in `call_claude`, and what the token endpoint says about a sign-in it refused in
 `oauth::read_tokens`, which is told what was sent.
 
 What Tempest saved itself before answers were cleaned (a worktree's
-`LinkedIssue`, whose identifier came from one) may still hold the key. Text that
-names an issue from a saved link goes through `LinearClient::without_secret`,
-which takes out the key kept now, without refreshing it: `finish_issue` and
-`update_issue_state_to_done` do, for the workspace in the link's address too. If
+`LinkedIssue`, whose identifier came from one, or a waiting launch in
+`linear-pending-launches.json`, whose `issueLabel`, `issueTitle`,
+`imagesWarning` and `imagesOf` did) may still hold the key. Text that names an
+issue from a saved link or a saved launch goes through
+`LinearClient::without_secret`, which takes out the key kept now, without
+refreshing it: `finish_issue`, `update_issue_state_to_done`,
+`fetch_with_warning` and automatic pickup's messages for saved launches
+(`PendingLinearLaunch::failed`, `get_images_again`, `list_started_launches` and
+`RecoveredLaunch`) do, using the record's own tracker and before uppercasing or
+`one_line`, and for the workspace in a link's address too. If
 the sign-in cannot be read (a locked Keychain), or there is none any more, it
 leaves nothing but an identifier alone, such as `TEM-9`. A worktree can be named after such an
 identifier, in small letters and cut off, so `finish_issue` leaves its name out

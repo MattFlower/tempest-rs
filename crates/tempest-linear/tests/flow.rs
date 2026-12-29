@@ -1199,3 +1199,48 @@ fn an_archive_warning_does_not_show_the_key_in_the_link_or_the_worktree_s_name()
         assert!(warning.starts_with(&format!("Archived {name}, but could")), "{warning}");
     }
 }
+
+#[test]
+fn fetching_a_saved_link_does_not_show_the_trackers_key_in_errors() {
+    const KEY: &str = "lin_api_Example_1234567890";
+    let fake = FakeLinear::start();
+    fake.accept_api_key(KEY);
+    let mut answered = issue_json("TEM-85", "Fix it", "", "me/tem-85");
+    answered["url"] =
+        serde_json::json!(format!("https://linear.app/{}/issue/TEM-85/x", KEY.to_lowercase()));
+    fake.add_issue(answered);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: KEY.into() }, None).unwrap();
+    let provider = LinearIssueProvider::new(LinearClient::new(auth));
+
+    // Not found: saved identifier with key is redacted.
+    let missing = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Linear,
+        number: 83,
+        title: String::new(),
+        url: String::new(),
+        repo_slug: None,
+        identifier: Some(format!("TEM-83 {KEY}")),
+    };
+    let error = provider.fetch_with_warning(&missing.reference()).unwrap_err();
+    assert_eq!(error, "No Linear issue TEM-83 [REDACTED] found.");
+
+    // Workspace mismatch: saved workspace and tracker workspace (in lowercase)
+    // are both redacted.
+    let wrong_ws = tempest_core::issue::LinkedIssue {
+        source: IssueSource::Linear,
+        number: 85,
+        title: String::new(),
+        url: format!("https://linear.app/{KEY}-other/issue/TEM-85/x"),
+        repo_slug: None,
+        identifier: Some("TEM-85".into()),
+    };
+    let error = provider.fetch_with_warning(&wrong_ws.reference()).unwrap_err();
+    assert!(!error.contains(KEY), "{error}");
+    assert!(!error.contains(&KEY.to_lowercase()), "{error}");
+    assert_eq!(
+        error,
+        "That link is to an issue in the [REDACTED]-other workspace, but Tempest is connected \
+         to [REDACTED], where TEM-85 is another issue."
+    );
+}

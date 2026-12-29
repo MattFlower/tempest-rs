@@ -131,6 +131,7 @@ impl LinearIssueProvider {
             match connected {
                 Some(connected) if connected == *wanted => {}
                 Some(connected) => {
+                    let wanted = self.client.without_secret(wanted);
                     return Err(format!(
                         "That link is to an issue on {wanted}, but Tempest is connected to the ptrack server {connected}."
                     ));
@@ -148,17 +149,29 @@ impl LinearIssueProvider {
                 // connected workspace would be another issue.
                 let found = tempest_core::issue::url_workspace(tracker, &issue.summary.url);
                 match (&reference.workspace, found) {
-                    (Some(wanted), Some(found)) if found != *wanted => Err(format!(
-                        "That link is to an issue in the {wanted} workspace, but Tempest is connected to {found}, where {identifier} is another issue."
-                    )),
+                    (Some(wanted), Some(found)) if found != *wanted => {
+                        let wanted = self.client.without_secret(wanted);
+                        let found = self.client.without_secret(&found);
+                        let shown = self.client.without_secret(identifier);
+                        Err(format!(
+                            "That link is to an issue in the {wanted} workspace, but Tempest is connected to {found}, where {shown} is another issue."
+                        ))
+                    }
                     // Claude can leave out an issue's address.
-                    (Some(wanted), None) => Err(format!(
-                        "That link is to an issue in the {wanted} workspace, but {tracker} did not say which workspace the {identifier} it found is in."
-                    )),
+                    (Some(wanted), None) => {
+                        let wanted = self.client.without_secret(wanted);
+                        let shown = self.client.without_secret(identifier);
+                        Err(format!(
+                            "That link is to an issue in the {wanted} workspace, but {tracker} did not say which workspace the {shown} it found is in."
+                        ))
+                    }
                     _ => Ok((detail(tracker, &issue), warning)),
                 }
             }
-            Ok(None) => Err(format!("No {tracker} issue {identifier} found.")),
+            Ok(None) => {
+                let shown = self.client.without_secret(identifier);
+                Err(format!("No {tracker} issue {shown} found."))
+            }
             Err(error) => Err(error.to_string()),
         }
     }

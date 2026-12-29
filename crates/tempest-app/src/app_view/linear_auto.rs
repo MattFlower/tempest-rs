@@ -467,10 +467,21 @@ impl PendingLinearLaunch {
         })
     }
 
+    /// Its ticket's identifier without the tracker's key, for when the launch
+    /// was saved before answers were cleaned.
+    fn shown_label(&self, trackers: &Providers) -> String {
+        trackers[self.tracker].client().without_secret(&self.issue_label)
+    }
+
+    /// Its ticket's title without the tracker's key, for the same reason.
+    fn shown_title(&self, trackers: &Providers) -> String {
+        trackers[self.tracker].client().without_secret(&self.issue_title)
+    }
+
     /// Its ticket, as one whose agent could not be started.
-    fn failed(&self, why: String) -> FailedTicket {
+    fn failed(&self, trackers: &Providers, why: String) -> FailedTicket {
         FailedTicket {
-            id: self.issue_label.to_ascii_uppercase(),
+            id: self.shown_label(trackers).to_ascii_uppercase(),
             why,
             worktree: Some(self.worktree_path.clone()),
             available: false,
@@ -592,6 +603,9 @@ impl PendingLinearLaunch {
         save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
     ) {
         let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
+            if let Some(warning) = &mut self.images_warning {
+                *warning = trackers[self.tracker].client().without_secret(warning);
+            }
             return;
         };
         let tracker = self.tracker;
@@ -618,7 +632,7 @@ impl PendingLinearLaunch {
             Err(error) => {
                 self.images_warning = Some(format!(
                     "The agent did not get the images of {tracker} issue {}: {error}",
-                    one_line(&self.issue_label)
+                    one_line(&self.shown_label(trackers))
                 ));
             }
         }
@@ -846,12 +860,13 @@ const NOT_THE_WORKTREE: &str = "not_the_worktree";
 fn give_up(
     paths: &Paths,
     hosts: &TicketHosts,
+    trackers: &Providers,
     launch: &PendingLinearLaunch,
     why: &str,
 ) -> FailedTicket {
     drop_launch(paths, &launch.worktree_path);
     hosts.forget_launch(&launch.worktree_path);
-    launch.failed(format!("Its agent was not started: {why}."))
+    launch.failed(trackers, format!("Its agent was not started: {why}."))
 }
 
 /// Best-effort rollback of a claim when local worktree creation or
@@ -1518,6 +1533,7 @@ impl AppCore {
         }
         self.linear_auto.listing_started = true;
         let paths = self.paths.clone();
+        let trackers = self.trackers.clone();
         cx.spawn(async move |this, cx| {
             let background = cx.background_executor().clone();
             let from = paths.clone();
@@ -1534,12 +1550,22 @@ impl AppCore {
                 let Ok(Some(hosts)) = hosts else {
                     continue;
                 };
-                let (path, made_from) = (launch.worktree_path.clone(), launch.made_from.clone());
-                let found = background.spawn(async move { hosts.find(&path, &made_from) }).await;
-                let path = launch.worktree_path;
+                let path = launch.worktree_path.clone();
+                let repo_path = launch.repo_path.clone();
+                let trackers = trackers.clone();
+                let (found, label) = background
+                    .spawn(async move {
+                        let found = hosts.find(&launch.worktree_path, &launch.made_from);
+                        let label = match &found {
+                            Ok(Found::Kept(_) | Found::Gone) => None,
+                            Ok(Found::NotOurs(_)) | Err(_) => Some(launch.shown_label(&trackers)),
+                        };
+                        (found, label)
+                    })
+                    .await;
                 let over = this.update(cx, |this, cx| {
                     // The repository can have been removed meanwhile.
-                    if !this.repos.iter().any(|repo| repo.path == launch.repo_path) {
+                    if !this.repos.iter().any(|repo| repo.path == repo_path) {
                         return false;
                     }
                     let (why, over) = match found {
@@ -1554,7 +1580,7 @@ impl AppCore {
                     };
                     // Said once, however often it is tried.
                     if this.linear_auto.unlisted.get(&path) != Some(&why) {
-                        let label = one_line(&launch.issue_label);
+                        let label = one_line(label.as_deref().unwrap_or_default());
                         this.show_notice(
                             format!("Could not list the worktree of {label}: {why}."),
                             cx,
@@ -1809,13 +1835,15 @@ impl AppCore {
                                 Ok(Found::Kept(kept)) => (true, Some(kept)),
                                 Ok(Found::Gone) => (false, None),
                                 Ok(Found::NotOurs(why)) => {
-                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    let told =
+                                        give_up(&paths, &ticket_hosts, &trackers, &entry, &why);
                                     failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not resume pending agent: {why}"),
                                     ));
                                     continue;
@@ -1882,6 +1910,7 @@ impl AppCore {
                                 Err(err) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not verify pending agent: {}", err.message),
                                     ));
                                     continue;
@@ -1896,13 +1925,15 @@ impl AppCore {
                             match refused {
                                 Ok(None) => {}
                                 Ok(Some(why)) => {
-                                    let told = give_up(&paths, &ticket_hosts, &entry, &why);
+                                    let told =
+                                        give_up(&paths, &ticket_hosts, &trackers, &entry, &why);
                                     failed_issues.push(told);
                                     continue;
                                 }
                                 Err(why) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not resume pending agent: {why}"),
                                     ));
                                     continue;
@@ -1990,26 +2021,35 @@ impl AppCore {
                                     ));
                                     tab.terminal_id = Some(launched.id);
                                     tab.reattach = true;
+                                    let issue_label = entry.shown_label(&trackers);
+                                    let issue_title = entry.shown_title(&trackers);
                                     notes.extend(entry.prepare_warning);
                                     notes.extend(entry.images_warning);
                                     recovered.push(RecoveredLaunch {
                                         tracker: entry.tracker,
                                         worktree_path: entry.worktree_path,
                                         on_host,
-                                        issue_label: entry.issue_label,
-                                        issue_title: entry.issue_title,
+                                        issue_label,
+                                        issue_title,
                                         tab,
                                         first_prompt: None,
                                         warnings: notes,
                                     });
                                 }
                                 Err(err) if err.code == NOT_THE_WORKTREE => {
-                                    let told = give_up(&paths, &ticket_hosts, &entry, &err.message);
+                                    let told = give_up(
+                                        &paths,
+                                        &ticket_hosts,
+                                        &trackers,
+                                        &entry,
+                                        &err.message,
+                                    );
                                     failed_issues.push(told);
                                 }
                                 Err(err) => {
                                     has_remaining_pending = true;
                                     failed_issues.push(entry.failed(
+                                        &trackers,
                                         format!("Could not resume pending agent: {}", err.message),
                                     ));
                                 }
@@ -2021,12 +2061,14 @@ impl AppCore {
                             drop_launch(&paths, &entry.worktree_path);
                             let tab =
                                 default_worktree_tab(Some(entry.agent_kind.to_pane_tab_kind()));
+                            let issue_label = entry.shown_label(&trackers);
+                            let issue_title = entry.shown_title(&trackers);
                             recovered.push(RecoveredLaunch {
                                 tracker: entry.tracker,
                                 worktree_path: entry.worktree_path,
                                 on_host,
-                                issue_label: entry.issue_label,
-                                issue_title: entry.issue_title,
+                                issue_label,
+                                issue_title,
                                 tab,
                                 first_prompt: Some(entry.prompt),
                                 warnings: entry.images_warning.into_iter().collect(),
@@ -9659,5 +9701,379 @@ mod tests {
             assert_eq!(core.taken_ticket_places(&repo), 5);
             assert_eq!(core.linear_auto.status[&repo.path].active_count, 5);
         });
+    }
+
+    /// Keeps a sign-in it cannot read, as a Keychain that is locked does.
+    struct UnreadableStore(IssueTracker);
+
+    impl tempest_linear::credentials::CredentialStore for UnreadableStore {
+        fn load(&self) -> tempest_linear::Result<Option<Saved>> {
+            Err(tempest_linear::Error::Store(self.0, "it is locked".into()))
+        }
+
+        fn save(&self, _: &Saved) -> tempest_linear::Result<()> {
+            unreachable!("nothing is saved")
+        }
+
+        fn clear(&self) -> tempest_linear::Result<()> {
+            unreachable!("nothing is cleared")
+        }
+
+        fn lock(&self) -> tempest_linear::Result<Box<dyn Send>> {
+            Ok(Box::new(()))
+        }
+    }
+
+    #[test]
+    fn saved_launch_text_has_the_trackers_key_taken_out() {
+        const LINEAR_KEY: &str = "lin_api_SecretKey12345";
+        const PTRACK_KEY: &str = "ptrack_SecretKey98765";
+        let linear_fake = FakeLinear::start();
+        linear_fake.accept_api_key(LINEAR_KEY);
+        let ptrack_fake = FakeLinear::start_ptrack();
+        ptrack_fake.accept_api_key(PTRACK_KEY);
+
+        let providers =
+            |linear_store: Arc<dyn tempest_linear::credentials::CredentialStore>,
+             ptrack_store: Arc<dyn tempest_linear::credentials::CredentialStore>| {
+                tempest_core::config::PerTracker {
+                    linear: LinearIssueProvider::new(LinearClient::new(Auth::new(
+                        linear_store,
+                        linear_fake.endpoints.clone(),
+                    ))),
+                    ptrack: LinearIssueProvider::new(LinearClient::new(Auth::ptrack(ptrack_store))),
+                }
+            };
+        let connected = providers(
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::ApiKey { key: LINEAR_KEY.into() },
+                account: None,
+            })),
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::Ptrack {
+                    address: ptrack_fake.address(),
+                    key: PTRACK_KEY.into(),
+                    can_write: true,
+                },
+                account: None,
+            })),
+        );
+        let signed_out =
+            providers(Arc::new(MemoryStore::default()), Arc::new(MemoryStore::default()));
+        let locked = providers(
+            Arc::new(UnreadableStore(IssueTracker::Linear)),
+            Arc::new(UnreadableStore(IssueTracker::Ptrack)),
+        );
+
+        let make = |tracker, label: &str, title: &str| super::PendingLinearLaunch {
+            tracker,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: "ssh://box/home/me/wt".into(),
+            issue_label: label.into(),
+            issue_title: title.into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "Do it".into(),
+            unprepared: false,
+            prepare_warning: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: MadeFrom::default(),
+            unstarted: None,
+        };
+
+        // Exact case, lowercase, ANSI-split and multiline keys are removed
+        // before uppercasing in `failed`.
+        for label in [
+            format!("tem-9 {LINEAR_KEY}"),
+            format!("tem-9 {}", LINEAR_KEY.to_lowercase()),
+            "tem-9 lin_api_\x1b[31mSecretKey12345".into(),
+            "tem-9 lin_api_\nSecretKey12345".into(),
+        ] {
+            let launch = make(IssueTracker::Linear, &label, &format!("Fix {LINEAR_KEY}"));
+            let failed = launch.failed(&connected, "box is out of reach".into());
+            assert_eq!(failed.id, "TEM-9 [REDACTED]", "{label:?}");
+            assert_eq!(failed.error(), "TEM-9 [REDACTED]: box is out of reach", "{label:?}");
+            assert_eq!(launch.shown_title(&connected), "Fix [REDACTED]");
+        }
+
+        // A ptrack launch uses ptrack's key, not Linear's.
+        let ptrack_launch =
+            make(IssueTracker::Ptrack, &format!("pt-7 {PTRACK_KEY}"), &format!("Use {PTRACK_KEY}"));
+        assert_eq!(ptrack_launch.failed(&connected, "no".into()).error(), "PT-7 [REDACTED]: no");
+        assert_eq!(ptrack_launch.shown_title(&connected), "Use [REDACTED]");
+
+        // Signed out or with a locked Keychain: anything other than a bare
+        // identifier is hidden, while a bare identifier stays readable.
+        for trackers in [&signed_out, &locked] {
+            let poisoned =
+                make(IssueTracker::Linear, &format!("TEM-9 {LINEAR_KEY}"), "Plain title");
+            assert_eq!(poisoned.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(poisoned.shown_label(trackers), "[REDACTED]");
+            assert_eq!(poisoned.shown_title(trackers), "[REDACTED]");
+
+            let clean = make(IssueTracker::Linear, "tem-9", "Plain title");
+            assert_eq!(clean.failed(trackers, "no".into()).error(), "TEM-9: no");
+            assert_eq!(clean.shown_label(trackers), "tem-9");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_saved_launch_does_not_show_the_trackers_key_when_resumed_or_failing(
+        cx: &mut TestAppContext,
+    ) {
+        const LINEAR_KEY: &str = "lin_api_SecretKey12345";
+        const PTRACK_KEY: &str = "ptrack_SecretKey98765";
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let linear_fake = FakeLinear::start();
+        linear_fake.accept_api_key(LINEAR_KEY);
+        let ptrack_fake = FakeLinear::start_ptrack();
+        ptrack_fake.accept_api_key(PTRACK_KEY);
+        let (repo, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let linear_auth = Auth::new(
+                    Arc::new(MemoryStore::with(Saved {
+                        credentials: Credentials::ApiKey { key: LINEAR_KEY.into() },
+                        account: None,
+                    })),
+                    linear_fake.endpoints.clone(),
+                );
+                let ptrack_auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+                    credentials: Credentials::Ptrack {
+                        address: ptrack_fake.address(),
+                        key: PTRACK_KEY.into(),
+                        can_write: true,
+                    },
+                    account: None,
+                })));
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(linear_auth));
+                core.trackers.ptrack = LinearIssueProvider::new(LinearClient::new(ptrack_auth));
+                (core.repos[0].clone(), core.paths.clone())
+            })
+        });
+        let file = super::pending_launches_path(&paths);
+        let pending = |tracker: &str, path: &str, label: &str, title: &str| {
+            json!({
+                "tracker": tracker, "repoId": repo.id, "repoPath": repo.path,
+                "worktreePath": path, "issueLabel": label, "issueTitle": title,
+                "agentKind": "claude", "prompt": "Go on with it",
+            })
+        };
+
+        // 1. Saved host launches that cannot be resumed (including a fourth so
+        //    the notice has "Also failed:", and a ptrack launch on a repo now
+        //    on Linear) never expose the key in the notice or in Settings /
+        //    the title bar tooltip (`error_text`).
+        let left = json!({
+            "ssh://box/home/me/wt-1": pending(
+                "linear",
+                "ssh://box/home/me/wt-1",
+                &format!("TEM-1 {LINEAR_KEY}"),
+                "Task",
+            ),
+            "ssh://box/home/me/wt-2": pending(
+                "linear",
+                "ssh://box/home/me/wt-2",
+                &format!("TEM-2 {}", LINEAR_KEY.to_lowercase()),
+                "Task",
+            ),
+            "ssh://box/home/me/wt-3": pending(
+                "ptrack",
+                "ssh://box/home/me/wt-3",
+                &format!("PT-3 {PTRACK_KEY}"),
+                "Task",
+            ),
+            "ssh://box/home/me/wt-4": pending(
+                "linear",
+                "ssh://box/home/me/wt-4",
+                &format!("TEM-4 {LINEAR_KEY}"),
+                "Task",
+            ),
+        });
+        std::fs::write(&file, left.to_string()).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("unreachable host launches fail");
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        for text in [&error, &notice] {
+            assert!(!text.contains(LINEAR_KEY), "{text}");
+            assert!(!text.contains(&LINEAR_KEY.to_lowercase()), "{text}");
+            assert!(!text.contains(PTRACK_KEY), "{text}");
+            assert!(text.contains("TEM-1 [REDACTED]: "), "{text}");
+            assert!(text.contains("TEM-2 [REDACTED]: "), "{text}");
+            assert!(text.contains("PT-3 [REDACTED]: "), "{text}");
+        }
+        assert!(error.contains("TEM-4 [REDACTED]: "), "{error}");
+        assert!(notice.contains("Also failed: TEM-4 [REDACTED]."), "{notice}");
+
+        // 2. Resuming a saved launch hides the key in its ticket ID, title,
+        //    and saved image warning.
+        let mut resumed = pending(
+            "linear",
+            &scratch.worktree,
+            &format!("TEM-5 {LINEAR_KEY}"),
+            &format!("Fix {LINEAR_KEY}"),
+        );
+        resumed["imagesWarning"] = json!(format!("Image of TEM-5 {LINEAR_KEY} missing"));
+        std::fs::write(&file, json!({ &scratch.worktree: resumed }).to_string()).unwrap();
+        assert_eq!(poll_for_error(&view, &repo, 1, cx).0, None);
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(LINEAR_KEY), "{notice}");
+        assert!(
+            notice.contains("Resumed agent for Linear issue TEM-5 [REDACTED] (Fix [REDACTED]) in "),
+            "{notice}"
+        );
+        assert!(notice.contains("Image of TEM-5 [REDACTED] missing"), "{notice}");
+
+        // 3. Re-fetching images for a saved launch hides the key in both its
+        //    `issueLabel` and its saved `imagesOf` reference when the fetch fails.
+        let mut with_images =
+            pending("linear", &scratch.worktree, &format!("TEM-6 {LINEAR_KEY}"), "Images task");
+        with_images["imagesOf"] = json!({
+            "source": "linear",
+            "number": 6,
+            "title": "Images task",
+            "url": format!("https://linear.app/{LINEAR_KEY}/issue/TEM-6/images-task"),
+            "identifier": format!("TEM-6 {LINEAR_KEY}"),
+        });
+        std::fs::write(&file, json!({ &scratch.worktree: with_images }).to_string()).unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.linear_auto.recovered_on_startup.remove(&repo.path);
+            });
+        });
+        assert_eq!(poll_for_error(&view, &repo, 1, cx).0, None);
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(LINEAR_KEY), "{notice}");
+        assert!(!notice.contains(&LINEAR_KEY.to_lowercase()), "{notice}");
+        assert!(
+            notice.contains(
+                "The agent did not get the images of Linear issue TEM-6 [REDACTED]: \
+                 No Linear issue TEM-6 [REDACTED] found."
+            ),
+            "{notice}"
+        );
+
+        // 4. Signed out, a saved launch whose ID is not a bare identifier
+        //    shows `[REDACTED]`, while a bare identifier stays readable.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(Auth::new(
+                    Arc::new(MemoryStore::default()),
+                    linear_fake.endpoints.clone(),
+                )));
+                core.linear_auto.recovered_on_startup.remove(&repo.path);
+            });
+        });
+        let left = json!({
+            "ssh://box/home/me/wt-poisoned": pending(
+                "linear",
+                "ssh://box/home/me/wt-poisoned",
+                &format!("TEM-7 {LINEAR_KEY}"),
+                "Task",
+            ),
+            "ssh://box/home/me/wt-clean": pending(
+                "linear",
+                "ssh://box/home/me/wt-clean",
+                "TEM-8",
+                "Task",
+            ),
+        });
+        std::fs::write(&file, left.to_string()).unwrap();
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let error = error.expect("host launches fail");
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        for text in [&error, &notice] {
+            assert!(!text.contains(LINEAR_KEY), "{text}");
+            assert!(text.contains("[REDACTED]: "), "{text}");
+            assert!(text.contains("TEM-8: "), "{text}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_started_launch_that_cannot_be_listed_does_not_show_the_trackers_key(
+        cx: &mut TestAppContext,
+    ) {
+        const KEY: &str = "lin_api_SecretKey12345";
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((_host, home)) = linux_host("tl", &scratch, &view, cx) else {
+            return;
+        };
+        let fake = FakeLinear::start();
+        fake.accept_api_key(KEY);
+        let (repo, paths) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let auth = Auth::new(
+                    Arc::new(MemoryStore::with(Saved {
+                        credentials: Credentials::ApiKey { key: KEY.into() },
+                        account: None,
+                    })),
+                    fake.endpoints.clone(),
+                );
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(auth));
+                (core.repos[0].clone(), core.paths.clone())
+            })
+        });
+        let folder = format!("{home}/not-a-repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let host_path = format!("ssh://box{folder}");
+        let mark = super::mark_unstarted(&paths).unwrap();
+        std::fs::remove_file(super::unstarted_mark(&paths, &mark)).unwrap();
+        let launch = json!({
+            "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
+            "worktreePath": host_path, "issueLabel": format!("TEM-9 {KEY}"),
+            "issueTitle": "Task", "agentKind": "claude", "prompt": "Go on",
+            "unstarted": mark.to_string(),
+        });
+        std::fs::write(
+            super::pending_launches_path(&paths),
+            json!({ &host_path: launch }).to_string(),
+        )
+        .unwrap();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.listed_started = None;
+                core.list_started_launches(cx);
+            });
+        });
+        eventually(cx, "started launch listing finishes", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).linear_auto.listing_started)
+        });
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(KEY), "{notice}");
+        assert!(
+            notice.starts_with("Could not list the worktree of TEM-9 [REDACTED]: "),
+            "{notice}"
+        );
+
+        // Signed out, a poisoned ID becomes `[REDACTED]` too.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.trackers.linear = LinearIssueProvider::new(LinearClient::new(Auth::new(
+                    Arc::new(MemoryStore::default()),
+                    fake.endpoints.clone(),
+                )));
+                core.linear_auto.unlisted.clear();
+                core.notice.clear();
+            });
+        });
+        std::fs::write(
+            super::pending_launches_path(&paths),
+            json!({ &host_path: launch }).to_string(),
+        )
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_auto.listed_started = None;
+                core.list_started_launches(cx);
+            });
+        });
+        eventually(cx, "started launch listing finishes while signed out", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).linear_auto.listing_started)
+        });
+        let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+        assert!(!notice.contains(KEY), "{notice}");
+        assert!(notice.starts_with("Could not list the worktree of [REDACTED]: "), "{notice}");
     }
 }

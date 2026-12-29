@@ -543,6 +543,14 @@ fn checkpoint_seq_watermark(value: &Value) -> Option<u64> {
         .or_else(|| value.get("metadata").and_then(Value::as_object).and_then(pick))
 }
 
+/// Whether a session would be read from its checkpoints, but none here has
+/// messages.
+pub(crate) fn only_useless_checkpoints(session_dir: &Path) -> bool {
+    session_dir.join("generations").is_dir()
+        && !session_dir.join("messages.jsonl").is_file()
+        && read_latest_checkpoint_messages(session_dir).0.is_empty()
+}
+
 fn read_latest_checkpoint_messages(session_dir: &Path) -> (Vec<ParsedMessage>, Option<u64>) {
     let generations_dir = session_dir.join("generations");
     let Ok(entries) = std::fs::read_dir(&generations_dir) else {

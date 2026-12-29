@@ -208,9 +208,12 @@ impl AppCore {
     /// The sessions in a worktree on a host, and how to ask that host.
     pub(super) fn host_session(&self, worktree: &str) -> Option<HostSession> {
         let (machine, folder) = hosts::parse_host_path(worktree)?;
+        let known = self.machines.iter().find(|known| known.name == machine);
+        let known = known.map(|known| format!("{}\0{}", known.target, known.id));
         let files = host_fs::HostFs::new(self.host.as_ref()?.client().clone(), machine);
         Some(HostSession {
             machine: machine.to_owned(),
+            identity: format!("{machine}\0{}", known.unwrap_or_default()),
             folder: folder.to_owned(),
             service: self.remote_insights.clone(),
             check_id: validate_remote_session_id,
@@ -227,7 +230,12 @@ impl AppCore {
             let (branch, diff) = git.branch_and_changes()?;
             Ok(HostWork { branch, diff })
         };
-        Some(PanelHost { session, work: Arc::new(work) })
+        let basics = session.clone();
+        Some(PanelHost {
+            insights: Arc::new(move |request| session.insights(request)),
+            basics: Arc::new(move |request| basics.basics(request)),
+            work: Arc::new(work),
+        })
     }
 
     /// Take a host for one that said it runs Linux, whatever it does run.

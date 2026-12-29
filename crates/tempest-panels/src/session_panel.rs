@@ -4,7 +4,7 @@
 //!
 //! The transcript is read off the main thread, every few seconds while
 //! the panel is open, and only what was appended since the last read. For a
-//! folder on an SSH host it is read there ([`HostSession`]).
+//! folder on an SSH host it is read there ([`PanelHost`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +21,6 @@ use tempest_core::config::Paths;
 use tempest_core::pr::review::{CheckState, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::Watch;
 use tempest_core::time::{now_ms, parse_iso8601};
-use tempest_history::HostSession;
 use tempest_history::insights::service::{AgentKind, ContextUsage, Insights, Request, Service};
 use tempest_history::insights::{ArtifactKind, ContextKey, PlanFile, SourceKind};
 
@@ -83,10 +82,15 @@ pub struct HostWork {
     pub diff: Option<tempest_core::vcs::DiffStats>,
 }
 
+type ReadInsights = Arc<dyn Fn(&Request) -> Result<Insights, String> + Send + Sync>;
+
 /// How the panel asks a host about one of its folders.
 #[derive(Clone)]
 pub struct PanelHost {
-    pub session: HostSession,
+    /// What a session there has done.
+    pub insights: ReadInsights,
+    /// What there is to say of it without asking the host.
+    pub basics: Arc<dyn Fn(&Request) -> Insights + Send + Sync>,
     pub work: Arc<dyn Fn() -> Result<HostWork, String> + Send + Sync>,
 }
 
@@ -379,7 +383,7 @@ impl SessionPanel {
             let (insights, work) = cx
                 .background_executor()
                 .spawn(async move {
-                    let insights = host.session.insights(&target.request);
+                    let insights = (host.insights)(&target.request);
                     (insights, work_due.then(|| (host.work)()))
                 })
                 .await;
@@ -1773,7 +1777,7 @@ impl Render for SessionPanel {
         // The ticket, branch and pull requests do not depend on the transcript.
         let basics = || {
             let host = self.host.as_ref().filter(|_| error.is_some())?;
-            Some(host.session.basics(&self.target.as_ref()?.request))
+            Some((host.basics)(&self.target.as_ref()?.request))
         };
         let body = match self.insights.clone().or_else(basics) {
             Some(insights) => Some(self.render_body(&insights, cx)),
@@ -2552,8 +2556,9 @@ mod tests {
         let service =
             Service::new(dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
         let (asked, reachable) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
-        let session = HostSession {
+        let session = tempest_history::HostSession {
             machine: "box".into(),
+            identity: "box".into(),
             folder: "/srv/app".into(),
             service: Arc::default(),
             check_id: |_, id| Some(id.to_owned()),
@@ -2570,8 +2575,10 @@ mod tests {
         };
         let git_answers = Arc::new(AtomicBool::new(true));
         let work = git_answers.clone();
+        let basics = session.clone();
         let host = PanelHost {
-            session,
+            insights: Arc::new(move |request| session.insights(request)),
+            basics: Arc::new(move |request| basics.basics(request)),
             work: Arc::new(move || match work.load(Ordering::Relaxed) {
                 true => Ok(HostWork { branch: Some("feature".into()), diff: None }),
                 false => Err("git took too long".to_owned()),

@@ -34,6 +34,10 @@ const CHUNK: usize = 4 << 20;
 const CHUNKS_PER_LOOK: usize = 4;
 /// Largest compressed rollout, or set of a Vibe session's files, read.
 const MAX_WHOLE: usize = 64 << 20;
+/// Checkpoints of a Vibe session asked for at first: the newest may be half
+/// written. All of them are if none of these is any use.
+const CHECKPOINTS: usize = 3;
+const ALL_CHECKPOINTS: usize = 1_000_000_000;
 const MAX_CACHED: usize = 24;
 const MAX_PLANS: usize = 40;
 /// How long plan files are taken to be as they were last seen.
@@ -57,7 +61,8 @@ one "$(uname -sr) · $(uname -m)"
 const TRANSCRIPT: &str = r#"
 kind=$1 id=$2 proj=$3 known=$4 inode=$5 from=$6 cap=$7
 file=
-if [ -n "$known" ] && [ -f "$known" ]; then
+# Antigravity's full transcript may come after the other.
+if [ -n "$known" ] && [ -f "$known" ] && [ "$kind" != antigravity ]; then
   file=$known
 else
   case "$kind" in
@@ -101,13 +106,14 @@ exit 0
 "#;
 
 /// `$1` session id, `$2` the folder found before, `$3` the stamp seen before,
-/// `$4` where to go on, `$5` most to send now, `$6` most to send in all. After
+/// `$4` where to go on, `$5` most to send now, `$6` most to send in all, `$7`
+/// how many checkpoints to send, of which the newest that is any use counts. After
 /// [`WHO`]: the session's folder, its stamp and, if that is another one, the
 /// size of its files and a part of them, each as `size name` and its bytes.
 /// Without a folder: an empty line, and the `meta.json` of those that may be it
 /// in the same form, for [`pick_vibe`].
 const VIBE: &str = r#"
-id=$1 dir=$2 seen=$3 from=$4 cap=$5 most=$6
+id=$1 dir=$2 seen=$3 from=$4 cap=$5 most=$6 keep=$7
 root="${VIBE_HOME:-$HOME/.vibe}/logs/session"
 if [ -d "$root/unified/$id" ]; then dir="$root/unified/$id"; fi
 if [ -z "$dir" ] || ! cd -- "$dir" 2>/dev/null; then
@@ -132,12 +138,10 @@ set --
 for f in meta.json listing-summary.json CURRENT messages.jsonl journal/*.jsonl; do
   [ -f "$f" ] && set -- "$@" "$f"
 done
-# The newest that can be read is the one used: one may be half written.
-a= b= c=
+others=$#
 for f in generations/*/checkpoint.json; do
-  if [ -f "$f" ]; then a=$b b=$c c=$f; fi
+  [ -f "$f" ] && set -- "$@" "$f"
 done
-for f in "$a" "$b" "$c"; do [ -n "$f" ] && set -- "$@" "$f"; done
 stamp=
 if [ "$#" -gt 0 ]; then
   stamp=$( (stat -L -c '%n %i %s %y %z' "$@" 2>/dev/null || stat -L -f '%N %i %z %Fm %Fc' "$@") | cksum)
@@ -145,6 +149,12 @@ fi
 one "$dir"
 one "$stamp"
 [ "$stamp" = "$seen" ] && exit 0
+at=0 last=$(($# - keep))
+for f do
+  shift
+  at=$((at + 1))
+  if [ "$at" -le "$others" ] || [ "$at" -gt "$last" ]; then set -- "$@" "$f"; fi
+done
 total=0
 for f do total=$((total + $(wc -c < "$f"))); done
 printf '%s\n' "$total"
@@ -196,6 +206,8 @@ pub type RunScript = Arc<dyn Fn(&str, &[&str]) -> Result<Vec<u8>, String> + Send
 #[derive(Clone)]
 pub struct HostSession {
     pub machine: String,
+    /// Which machine that name leads to now: the name can be given to another.
+    pub identity: String,
     /// The folder as the host names it.
     pub folder: String,
     pub service: Arc<RemoteService>,
@@ -226,6 +238,8 @@ struct Session {
     /// Bytes fetched, of which `pending` have not been taken in.
     offset: u64,
     pending: Vec<u8>,
+    /// Why what was fetched of a compressed rollout could not be read.
+    broken: Option<String>,
     skipping: bool,
     caught_up: bool,
     acc: Accumulator,
@@ -303,7 +317,7 @@ impl HostSession {
             let machine = take_machine(&mut answer.as_slice()).ok_or_else(garbled)?;
             return Ok(build(&request, None, None, Vec::new(), None, machine));
         };
-        let session = self.service.session(&self.machine, kind, &id);
+        let session = self.service.session(&self.identity, kind, &id);
         let mut session = session.lock();
         session.read(&self.run, kind, &id, &request, CHUNKS_PER_LOOK)?;
         // Without an answer they are those of the last look, and asked for in the next.
@@ -331,7 +345,7 @@ impl HostSession {
     ) -> Option<String> {
         let request = self.there(request);
         let (kind, id) = self.checked(&request)?;
-        let session = self.service.session(&self.machine, kind, &id);
+        let session = self.service.session(&self.identity, kind, &id);
         let mut session = session.lock();
         // Undoing the session's edits needs all of them.
         loop {
@@ -365,8 +379,8 @@ impl HostSession {
 }
 
 impl RemoteService {
-    fn session(&self, machine: &str, kind: AgentKind, id: &str) -> Arc<Mutex<Session>> {
-        let key = format!("{machine}\0{}\0{id}", name(kind));
+    fn session(&self, identity: &str, kind: AgentKind, id: &str) -> Arc<Mutex<Session>> {
+        let key = format!("{identity}\0{}\0{id}", name(kind));
         let mut sessions = self.sessions.lock();
         if let Some(known) = sessions.get(&key) {
             return known.clone();
@@ -389,7 +403,7 @@ impl Session {
         chunks: usize,
     ) -> Result<(), String> {
         if kind == AgentKind::Vibe {
-            return self.read_vibe(run, id, &request.workspace_path);
+            return self.read_vibe(run, id, &request.workspace_path, CHECKPOINTS);
         }
         let project = claude_project(&request.workspace_path);
         let script = format!("{WHO}{TRANSCRIPT}");
@@ -431,6 +445,14 @@ impl Session {
                 self.offset = size;
                 return Err(too_large());
             }
+            if let Some(why) = &self.broken {
+                if rest.is_empty() {
+                    return Err(why.clone());
+                }
+                // Written to since: whole again.
+                self.no_transcript(&request.workspace_path);
+                continue;
+            }
             self.offset += rest.len() as u64;
             self.pending.extend_from_slice(rest);
             self.caught_up = self.offset >= size || rest.is_empty();
@@ -453,6 +475,9 @@ impl Session {
     }
 
     fn no_transcript(&mut self, folder: &str) {
+        if self.path.is_empty() && self.caught_up {
+            return;
+        }
         self.restart(String::new(), String::new(), folder);
         self.caught_up = true;
     }
@@ -487,26 +512,35 @@ impl Session {
             return Ok(());
         }
         let acc = &mut self.acc;
-        open_compressed(bytes)
+        let read = open_compressed(bytes)
             .and_then(|text| {
                 stream::for_each_line(text, Budget::WHOLE, true, |line| {
                     take_record(acc, AgentKind::Codex, line)
                 })
             })
             .map(drop)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+        self.broken = read.clone().err();
+        read
     }
 
     /// Vibe rewrites its files, so a changed session is read again whole.
-    fn read_vibe(&mut self, run: &RunScript, id: &str, folder: &str) -> Result<(), String> {
+    fn read_vibe(
+        &mut self,
+        run: &RunScript,
+        id: &str,
+        folder: &str,
+        checkpoints: usize,
+    ) -> Result<(), String> {
         let script = format!("{WHO}{VIBE}");
         let (cap, most) = (CHUNK.to_string(), MAX_WHOLE.to_string());
         let mut path = self.path.clone();
         let mut stamp = None;
         let mut files: Vec<u8> = Vec::new();
         loop {
+            let keep = checkpoints.to_string();
             let from = files.len().to_string();
-            let answer = run(&script, &[id, &path, &self.inode, &from, &cap, &most])?;
+            let answer = run(&script, &[id, &path, &self.inode, &from, &cap, &most, &keep])?;
             let mut rest = answer.as_slice();
             self.machine = Some(take_machine(&mut rest).ok_or_else(garbled)?);
             let found = take_line(&mut rest).ok_or_else(garbled)?;
@@ -562,6 +596,9 @@ impl Session {
                 .and_then(|()| std::fs::write(&file, content));
             written.map_err(|error| error.to_string())?;
         }
+        if checkpoints != ALL_CHECKPOINTS && vibe::only_useless_checkpoints(dir.path()) {
+            return self.read_vibe(run, id, folder, ALL_CHECKPOINTS);
+        }
         self.restart(path, stamp.unwrap_or_default(), folder);
         if let Some(cwd) = vibe::read_session_meta(dir.path()).cwd.filter(|c| c.starts_with('/')) {
             self.acc.cwd = Some(cwd);
@@ -583,7 +620,8 @@ impl Session {
         id: &str,
         request: &Request,
     ) -> Result<(), String> {
-        if self.path.is_empty() {
+        // Antigravity's are in a folder known by the id alone.
+        if self.path.is_empty() && kind != AgentKind::Antigravity {
             return Ok(());
         }
         if self
@@ -790,9 +828,10 @@ mod tests {
             });
             let session = HostSession {
                 machine: "box".into(),
+                identity: "box-1".into(),
                 folder: "/srv/app".into(),
                 service: Arc::default(),
-                check_id: tempest_core::host_helpers::validate_remote_session_id,
+                check_id: |_, id| (!id.contains("..")).then(|| id.to_owned()),
                 run,
             };
             Self { home, session, sent }
@@ -1092,5 +1131,77 @@ mod tests {
         host.write(&format!("{brain}/plan.m4a"), &"secret".repeat(500));
         assert_eq!(host.insights(AgentKind::Antigravity, ID).plans.len(), 1);
         assert!(host.sent.load(Ordering::Relaxed) < 1_000);
+    }
+
+    #[test]
+    fn a_name_given_to_another_machine_does_not_keep_the_first_ones_session() {
+        let mut host = Host::new();
+        let line = json!({"type": "user", "cwd": "/srv/app", "message": {"content": "go"}});
+        host.write(&claude_file(), &format!("{line}\n"));
+        assert_eq!(host.insights(AgentKind::Claude, ID).turns, 1);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (run, seen) = (host.session.run.clone(), asked.clone());
+        host.session.run = Arc::new(move |script, args| {
+            seen.lock().push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            run(script, args)
+        });
+        host.session.identity = "box-2".into();
+        assert_eq!(host.insights(AgentKind::Claude, ID).turns, 1);
+        assert_eq!(asked.lock()[0][3..6], ["", "", "0"], "nothing of the first is said to it");
+    }
+
+    #[test]
+    fn antigravitys_plans_need_no_transcript_and_its_full_one_is_taken_up_when_it_comes() {
+        let host = Host::new();
+        let brain = format!(".gemini/antigravity-cli/brain/{ID}");
+        host.write(&format!("{brain}/implementation_plan.md"), "# Do it\n");
+        let seen = host.insights(AgentKind::Antigravity, ID);
+        assert_eq!((seen.transcript_path, seen.plans.len()), (None, 1));
+        let line = format!("{}\n", json!({"type": "USER_INPUT", "content": "hi"}));
+        let logs = format!("{brain}/.system_generated/logs");
+        host.write(&format!("{logs}/transcript.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Antigravity, ID).turns, 1);
+        host.write(&format!("{logs}/transcript_full.jsonl"), &line.repeat(2));
+        assert_eq!(host.insights(AgentKind::Antigravity, ID).turns, 2);
+    }
+
+    #[test]
+    fn any_number_of_useless_vibe_checkpoints_leave_the_last_good_one() {
+        let host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        let good = json!({"context": {"messages": [{"role": "user", "content": "hello"}]}});
+        host.write(&format!("{root}/meta.json"), "{}");
+        host.write(&format!("{root}/generations/0001/checkpoint.json"), &good.to_string());
+        for n in 2..8 {
+            host.write(&format!("{root}/generations/000{n}/checkpoint.json"), "{}");
+        }
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        assert!(host.sent.load(Ordering::Relaxed) < 1_000, "unchanged: not sent again");
+    }
+
+    #[test]
+    fn an_unreadable_compressed_rollout_stays_an_error_until_it_changes() {
+        let host = Host::new();
+        let dir = ".codex/sessions/2026/12/01";
+        let file = format!("{dir}/rollout-2026-12-01T10-00-00-{ID}.jsonl.zst");
+        host.write(&file, "abc");
+        let request = request(AgentKind::Codex, ID);
+        for _ in 0..3 {
+            assert!(host.session.insights(&request).is_err());
+        }
+        let meta = json!({"type": "session_meta", "payload": {"cwd": "/srv/codex"}});
+        let whole = zstd(&format!("{meta}\n"));
+        std::fs::write(host.home.path().join(&file), whole).unwrap();
+        assert_eq!(host.insights(AgentKind::Codex, ID).cwd, "/srv/codex");
+    }
+
+    /// One zstd frame with the text as it is.
+    fn zstd(text: &str) -> Vec<u8> {
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        frame.extend((text.len() as u32).to_le_bytes());
+        frame.extend(&(((text.len() as u32) << 3) | 1).to_le_bytes()[..3]);
+        frame.extend(text.as_bytes());
+        frame
     }
 }

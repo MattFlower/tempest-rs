@@ -107,32 +107,23 @@ fn read_sidebar_targets(
     targets: Vec<tempest_core::worktree::SidebarTarget>,
 ) -> Vec<(String, SidebarInfoUpdate)> {
     let mut infos = Vec::new();
-    let mut by_repo: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
     for target in targets {
         let path = target.worktree_path.clone();
-        let entry = match target.info() {
-            Some(info) => SidebarInfoUpdate::Full(info),
-            None => {
-                let (created_at_ms, last_modified_at_ms) = target.timestamps();
-                SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms }
-            }
+        let Some(info) = target.info() else {
+            let (created_at_ms, last_modified_at_ms) = target.timestamps();
+            let entry = SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms };
+            infos.push((path.clone(), entry));
+            infos.push((path, SidebarInfoUpdate::BranchRepos(Vec::new())));
+            continue;
         };
-        let branch = match &entry {
-            SidebarInfoUpdate::Full(info) => info.bookmark_name.clone(),
-            _ => None,
-        };
-        by_repo.entry(target.repo_path).or_default().push((path.clone(), branch));
-        infos.push((path, entry));
-    }
-    for (repo, worktrees) in by_repo {
-        let branches: Vec<String> =
-            worktrees.iter().filter_map(|(_, branch)| branch.clone()).collect();
-        let slugs =
-            tempest_core::pr::review::branch_slugs(tools, std::path::Path::new(&repo), &branches);
-        infos.extend(worktrees.into_iter().map(|(path, branch)| {
-            let slugs = branch.and_then(|branch| slugs.get(&branch).cloned()).unwrap_or_default();
-            (path, SidebarInfoUpdate::BranchRepos(slugs))
-        }));
+        let folder = std::path::Path::new(&path);
+        let slugs = info
+            .bookmark_name
+            .as_deref()
+            .and_then(|branch| tempest_core::pr::review::branch_slugs(tools, folder, branch))
+            .unwrap_or_default();
+        infos.push((path.clone(), SidebarInfoUpdate::Full(info)));
+        infos.push((path, SidebarInfoUpdate::BranchRepos(slugs)));
     }
     infos
 }

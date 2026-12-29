@@ -44,6 +44,9 @@ use crate::pr_review_view::{
     CheckAgentTarget, InProgressReviewInfo, PrAutoReviewSnapshot, PrReviewView,
 };
 
+/// Said instead of showing the pull request that a branch of the same name has.
+const PUSHED_ELSEWHERE: &str = "This branch is pushed to another repository than origin, so its pull request cannot be looked up here.";
+
 /// Where a worktree's own git is asked about its pull request: here, or
 /// on the host its folder is on. `gh` always runs here, told which
 /// repository: see `tempest_core::pr::host`.
@@ -552,7 +555,13 @@ impl AppView {
                         ),
                         Ok(PrPlace::Here) => for_head_still_there(
                             || pr::current_head(&tools, &path, vcs),
-                            |head| pr::detail::fetch(&tools, &repo, head),
+                            |head| {
+                                let slug = pr::origin_slug(&tools, &repo)?;
+                                if review::is_pushed_elsewhere(&tools, &path, head, &slug) {
+                                    return None;
+                                }
+                                pr::detail::fetch_in(&tools, &slug, head, &repo)
+                            },
                         ),
                         Err(_) => Ok(None),
                     }
@@ -622,6 +631,11 @@ impl AppView {
                     }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
+                    if pr::origin_slug(&tools, &repo).is_some_and(|slug| {
+                        review::is_pushed_elsewhere(&tools, &path, &head, &slug)
+                    }) {
+                        return Err(PUSHED_ELSEWHERE.to_owned());
+                    }
                     let url = pr::lookup_pr_url(&tools, &repo, &head)?;
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
@@ -3438,6 +3452,61 @@ mod tests {
         // On no branch, or nothing found for the one it is still on: nothing.
         assert_eq!(for_head_still_there(|| None, |_| Some(1)), Ok(None));
         assert_eq!(for_head_still_there(|| Some("x".into()), |_| None::<u8>), Ok(None));
+    }
+
+    /// The branch of a fork is not looked up in `origin`, where one of the same
+    /// name has a pull request.
+    #[gpui_kit::test]
+    fn a_branch_pushed_to_a_fork_is_not_looked_up_in_origin(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        git(&scratch.repo, &["checkout", "-q", "-b", "topic"]);
+        for (name, url) in [
+            ("origin", "https://github.com/acme/demo.git"),
+            ("fork", "https://github.com/me/demo.git"),
+        ] {
+            git(&scratch.repo, &["remote", "add", name, url]);
+        }
+        let gh = scratch.config.join("gh-same-name");
+        let answer = r#"{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "isCrossRepository": false}"#;
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*'--json url'*) echo https://github.com/acme/demo/pull/7 ;;\n'pr view '*) echo '{answer}' ;;\n*) exit 1 ;;\nesac\n"
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(cx, |core, _| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+        });
+        let known = |cx: &mut gpui_kit::VisualTestContext| {
+            core.read_with(cx, |core, _| {
+                core.worktree_pr_state(&scratch.worktree).map(|known| known.pr_url.clone())
+            })
+        };
+
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "fork"]);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it says why there is none", |cx| {
+            core.read_with(cx, |core, _| core.notice.as_deref() == Some(PUSHED_ELSEWHERE))
+        });
+        let ask = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| core.pr_details.remove(&scratch.worktree));
+            view.update(cx, |app, cx| app.refresh_pr_detail(cx));
+            // Noted as it is asked, and again with the answer.
+            let noted = |core: &AppCore| core.pr_details.get(&scratch.worktree).map(|(at, _)| *at);
+            let asked = core.read_with(cx, |core, _| noted(core));
+            assert!(asked.is_some());
+            eventually(cx, "the lookup is done", |cx| {
+                core.read_with(cx, |core, _| noted(core) != asked)
+            });
+        };
+        ask(cx);
+        assert_eq!(known(cx), None);
+
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "origin"]);
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
     }
 
     #[gpui_kit::test]

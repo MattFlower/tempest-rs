@@ -458,7 +458,6 @@ pub fn reorder_worktree_paths(
 #[derive(Clone)]
 pub struct SidebarTarget {
     pub worktree_path: String,
-    pub repo_path: String,
     provider: Arc<dyn VcsProvider>,
 }
 
@@ -2860,11 +2859,7 @@ impl WorktreeManager {
     pub fn sidebar_target(&self, worktree_path: &str) -> Option<SidebarTarget> {
         let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
         let provider = entry.provider.clone();
-        Some(SidebarTarget {
-            worktree_path: worktree.path.clone(),
-            repo_path: worktree.repo_path.clone(),
-            provider,
-        })
+        Some(SidebarTarget { worktree_path: worktree.path.clone(), provider })
     }
 
     /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
@@ -2920,7 +2915,6 @@ impl WorktreeManager {
             .flat_map(|entry| {
                 entry.worktrees.iter().map(|worktree| SidebarTarget {
                     worktree_path: worktree.path.clone(),
-                    repo_path: worktree.repo_path.clone(),
                     provider: entry.provider.clone(),
                 })
             })

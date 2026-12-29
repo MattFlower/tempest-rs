@@ -1269,13 +1269,13 @@ impl AppCore {
                         let mut cached_remotes: Option<Vec<(String, String)>> = None;
                         // A branch that goes to a fork is not the one of that
                         // name in the repository asked about.
-                        let branches: Vec<String> =
-                            heads.iter().map(|(_, head)| head.clone()).collect();
-                        let slugs = review::branch_slugs(&tools, &repo_path, &branches);
-                        let goes_elsewhere = |head: &str| {
-                            slugs.get(head).zip(open.as_ref()).is_some_and(|(slugs, open)| {
-                                !slugs.contains(&open.owner_repo.to_lowercase())
-                            })
+                        let goes_elsewhere = |wt: &str, head: &str, owner_repo: &str| {
+                            review::is_pushed_elsewhere(
+                                &tools,
+                                std::path::Path::new(wt),
+                                head,
+                                owner_repo,
+                            )
                         };
                         for (wt, head_before) in heads {
                             // 1. Persisted Git PR checkout link matching the current branch.
@@ -1305,7 +1305,7 @@ impl AppCore {
                             //    query so additional open PRs (and PRs on branches that look like
                             //    `tempest/pr-…`) are never hidden by the 500-PR page cap.
                             let ordinary_branch_prs = if let Some(open) = open.as_ref() {
-                                if goes_elsewhere(&head_before) {
+                                if goes_elsewhere(&wt, &head_before, &open.owner_repo) {
                                     Some(Vec::new())
                                 } else if open.truncated {
                                     match detail::open_branch_prs_for_head(

@@ -239,9 +239,11 @@ impl LocalOmlxClient {
 
     /// Preflight `GET /v1/models/status` to verify oMLX is reachable and can
     /// serve the configured model (including `model_alias` / `additional_aliases`).
+    /// Redacts the bearer key BEFORE truncating model error messages (F20).
     pub fn preflight(&self) -> Result<(), String> {
         let value = self.get_json("/v1/models/status", PREFLIGHT_TIMEOUT)?;
-        validate_model_status(&value, &self.model, &self.endpoint).map_err(|e| self.redact(&e))
+        validate_model_status_with_redactor(&value, &self.model, &self.endpoint, |s| self.redact(s))
+            .map_err(|e| self.redact(&e))
     }
 
     /// Run one `Stage::Check` batch sequentially on local oMLX using the
@@ -264,6 +266,16 @@ impl LocalOmlxClient {
                 is_rereview,
                 cancel,
             )
+        })
+        .map(|mut map| {
+            for ans in map.values_mut() {
+                ans.quote = self.redact(&ans.quote);
+                ans.source = self.redact(&ans.source);
+                ans.why = self.redact(&ans.why);
+                ans.reviewed_quote = self.redact(&ans.reviewed_quote);
+                ans.reviewed_source = self.redact(&ans.reviewed_source);
+            }
+            map
         })
         .map_err(|e| self.redact(&e))
     }
@@ -302,6 +314,16 @@ impl LocalOmlxClient {
     ) -> Result<Vec<LocalStandingAnswer>, String> {
         self.with_endpoint_lock(cancel, || {
             self.run_standing_batch_inner(tools_exec, initial_prompt, expected_keys, cancel)
+        })
+        .map(|mut items| {
+            // Redact bearer key from successful standing answers too so no
+            // credential can ever be written into the saved review report (F10).
+            for ans in &mut items {
+                ans.quote = self.redact(&ans.quote);
+                ans.source = self.redact(&ans.source);
+                ans.why = self.redact(&ans.why);
+            }
+            items
         })
         .map_err(|e| self.redact(&e))
     }
@@ -443,6 +465,12 @@ impl LocalOmlxClient {
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<LocalHarmAnswer>, String> {
         self.with_endpoint_lock(cancel, || self.run_harm_batch_inner(prompt_text, expected_keys))
+            .map(|mut items| {
+                for ans in &mut items {
+                    ans.because = self.redact(&ans.because);
+                }
+                items
+            })
             .map_err(|e| self.redact(&e))
     }
 
@@ -478,13 +506,42 @@ impl LocalOmlxClient {
     }
 }
 
+/// Canonical lock key collapsing equivalent loopback spellings (`localhost`,
+/// `127.0.0.1`, `[::1]`, and omitted vs explicit `:80` default port) onto one
+/// shared mutex and advisory lock file (F12/F15).
+pub fn canonical_endpoint_lock_key(endpoint: &str) -> String {
+    let normalized = normalize_loopback_endpoint(endpoint).unwrap_or_else(|| endpoint.to_owned());
+    let authority = normalized.strip_prefix("http://").unwrap_or(&normalized);
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        match after_open.split_once(']') {
+            Some((ipv6, tail)) => {
+                let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).unwrap_or(80);
+                (format!("[{ipv6}]"), port)
+            }
+            None => (authority.to_owned(), 80),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h.to_owned(), p.parse::<u16>().ok().unwrap_or(80)),
+            None => (authority.to_owned(), 80),
+        }
+    };
+    let canonical_host = if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        "loopback"
+    } else {
+        &host
+    };
+    format!("{canonical_host}:{port}")
+}
+
 /// Process-wide per-endpoint mutex ensuring `concurrency = 1` across threads
 /// targeting the same local oMLX server.
 fn endpoint_mutex(endpoint: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = canonical_endpoint_lock_key(endpoint);
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard.entry(endpoint.to_owned()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
 }
 
 /// Cross-process advisory lock file enforcing `concurrency = 1` across
@@ -498,12 +555,16 @@ fn acquire_endpoint_file_lock(
     cancel: Option<&AtomicBool>,
 ) -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-    std::fs::create_dir_all(lock_dir)
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(lock_dir)
         .map_err(|e| format!("Failed to create local oMLX lock directory: {e}"))?;
+    let key = canonical_endpoint_lock_key(endpoint);
     let slug: String =
-        endpoint.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let lock_path = lock_dir.join(format!("omlx-{slug}.lock"));
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -706,6 +767,15 @@ pub fn validate_model_status(
     model: &str,
     endpoint: &str,
 ) -> Result<(), String> {
+    validate_model_status_with_redactor(status_json, model, endpoint, str::to_owned)
+}
+
+fn validate_model_status_with_redactor(
+    status_json: &Value,
+    model: &str,
+    endpoint: &str,
+    redact: impl Fn(&str) -> String,
+) -> Result<(), String> {
     let mut matched_entry: Option<&Value> = None;
 
     if let Some(arr) = status_json
@@ -754,9 +824,12 @@ pub fn validate_model_status(
         return Err(format!("model '{model}' is marked unavailable on oMLX at {endpoint}"));
     }
     if let Some(err) = entry.get("error").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        // Redact BEFORE truncating so a bearer key straddling the 120-char
+        // boundary can never leave a partial prefix in fallback notes (F20).
+        let redacted = redact(err);
         return Err(format!(
             "model '{model}' reported error on oMLX: {}",
-            truncate_chars(err, 120)
+            truncate_chars(&redacted, 120)
         ));
     }
     if let Some(state) = entry
@@ -934,31 +1007,47 @@ pub fn harm_response_format(expected_keys: &[String]) -> Value {
     })
 }
 
-/// Extract the JSON verdict object from `raw`: checks whole reply first, then
-/// markdown fenced code blocks (preferring blocks containing `"findings"`),
-/// before scanning raw balanced braces in surrounding prose.
+/// Extract the JSON verdict object from `raw`: checks whole reply first
+/// (rejecting valid top-level JSON arrays or scalars rather than unwrapping
+/// them), then markdown fenced code blocks (preferring blocks containing
+/// `"findings"`), before scanning raw balanced braces in surrounding prose.
 fn extract_json_object(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok() {
-        return Ok(trimmed.to_owned());
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        return if parsed.is_object() {
+            Ok(trimmed.to_owned())
+        } else {
+            Err("Reply root must be a JSON object, not an array or scalar.".to_owned())
+        };
     }
     let mut fenced_fallback: Option<String> = None;
-    let mut rest = raw;
-    while let Some(fence_start) = rest.find("```") {
-        let after_ticks = &rest[fence_start + 3..];
-        let Some(nl) = after_ticks.find('\n') else { break };
-        let body = &after_ticks[nl + 1..];
-        let Some(fence_end) = body.find("```") else { break };
-        let candidate = body[..fence_end].trim();
-        if candidate.starts_with('{')
-            && let Ok(parsed) = serde_json::from_str::<Value>(candidate)
-        {
-            if parsed.get("findings").is_some() {
-                return Ok(candidate.to_owned());
+    let mut fenced_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(fence_rel) = raw[cursor..].find("```") {
+        let fence_start = cursor + fence_rel;
+        let after_ticks_start = fence_start + 3;
+        let Some(nl_rel) = raw[after_ticks_start..].find('\n') else { break };
+        let body_start = after_ticks_start + nl_rel + 1;
+        let Some(fence_end_rel) = raw[body_start..].find("```") else { break };
+        let body_end = body_start + fence_end_rel;
+        let span_end = body_end + 3;
+        let candidate = raw[body_start..body_end].trim();
+        if let Ok(parsed) = serde_json::from_str::<Value>(candidate) {
+            if parsed.is_object() {
+                if parsed.get("findings").is_some() {
+                    return Ok(candidate.to_owned());
+                }
+                fenced_fallback = Some(candidate.to_owned());
+            } else {
+                // Only exclude fences whose full body parsed as a non-object JSON
+                // value (e.g. a fenced array `[{"findings":...}]` or scalar `1`).
+                // Leave non-JSON fences (explanatory prose + JSON, or JSON
+                // containing triple backticks inside a string) eligible for the
+                // string-aware brace scanner below (F1/F4/F9/F16).
+                fenced_spans.push((fence_start, span_end));
             }
-            fenced_fallback = Some(candidate.to_owned());
         }
-        rest = &body[fence_end + 3..];
+        cursor = span_end;
     }
     if let Some(found) = fenced_fallback {
         return Ok(found);
@@ -969,6 +1058,14 @@ fn extract_json_object(raw: &str) -> Result<String, String> {
     let mut prose_fallback: Option<String> = None;
     while let Some(rel) = raw[start..].find('{') {
         let open = start + rel;
+        // Skip braces inside already-inspected fenced blocks so a fenced array
+        // (e.g. ```json\n[{"findings":...}]\n```) is never unwrapped while an
+        // unrelated fenced scalar (e.g. ```json\n1\n```) never blocks a valid
+        // prose verdict that follows it (F16/F9).
+        if let Some(&(_, span_end)) = fenced_spans.iter().find(|&&(s, e)| open >= s && open < e) {
+            start = span_end;
+            continue;
+        }
         let mut depth = 0usize;
         let mut in_string = false;
         let mut escape = false;
@@ -1845,7 +1942,35 @@ impl LocalSnapshotTools {
             }
             SnapshotSide::Head => {
                 let _root = self.resolve_head_path(&rel)?;
-                self.tracked_head_files(&rel)?
+                let (raw_files, truncated) = self.tracked_head_files(&rel)?;
+                // Exclude clean-filtered files and symlinks to untracked or
+                // clean-filtered targets from head/ file listings (F13).
+                let mut resolved: Vec<(String, String)> = Vec::with_capacity(raw_files.len());
+                let mut attr_candidates: Vec<String> = Vec::with_capacity(raw_files.len());
+                let mut seen_attr: HashSet<String> = HashSet::with_capacity(raw_files.len());
+                for rel_file in raw_files {
+                    let Ok(abs) = self.resolve_head_path(&rel_file) else { continue };
+                    let Ok(canon_rel) = self.canonical_rel_path(&abs) else { continue };
+                    if canon_rel != rel_file
+                        && !self.is_tracked_in_head(&canon_rel).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if seen_attr.insert(rel_file.clone()) {
+                        attr_candidates.push(rel_file.clone());
+                    }
+                    if canon_rel != rel_file && seen_attr.insert(canon_rel.clone()) {
+                        attr_candidates.push(canon_rel.clone());
+                    }
+                    resolved.push((rel_file, canon_rel));
+                }
+                let filtered = self.clean_filtered_paths(&attr_candidates);
+                let visible: Vec<String> = resolved
+                    .into_iter()
+                    .filter(|(r, c)| !filtered.contains(r) && !filtered.contains(c))
+                    .map(|(r, _)| r)
+                    .collect();
+                (visible, truncated)
             }
         };
 
@@ -2098,6 +2223,12 @@ impl LocalSnapshotTools {
             SnapshotSide::Reviewed => self.git_rev_for_side(SnapshotSide::Reviewed)?,
             SnapshotSide::Base | SnapshotSide::Head => &self.base,
         };
+        // Also reject directories that were deleted from the working tree
+        // (and therefore absent from head/) by checking whether `rel` is a
+        // Git tree (`040000`) in `rev` fail-closed (F19/F23).
+        if self.is_tree_in_rev(rev, &rel)? {
+            return Err(format!("'{rel}' is a directory; diff_file expects a single file path."));
+        }
         let raw = self.run_git_bytes(
             &[
                 "--literal-pathspecs",
@@ -2188,6 +2319,19 @@ impl LocalSnapshotTools {
         let raw =
             self.run_git_bytes(&["--literal-pathspecs", "ls-files", "-z", "--", rel], None)?;
         Ok(raw.split(|&b| b == 0).any(|seg| seg == rel.as_bytes()))
+    }
+
+    /// Whether `rel` is a Git tree (directory, mode `040000`) in `rev`.
+    /// Propagates Git errors so directory checks fail closed.
+    fn is_tree_in_rev(&self, rev: &str, rel: &str) -> Result<bool, String> {
+        let raw = self
+            .run_git_bytes(&["--literal-pathspecs", "ls-tree", "-d", "-z", rev, "--", rel], None)?;
+        Ok(raw.split(|&b| b == 0).filter(|seg| !seg.is_empty()).any(|record| {
+            let Some(tab) = record.iter().position(|&b| b == b'\t') else { return false };
+            let meta = std::str::from_utf8(&record[..tab]).unwrap_or_default();
+            let path = &record[tab + 1..];
+            path == rel.as_bytes() && meta.starts_with("040000 ")
+        }))
     }
 
     /// Whether `rel` is tracked in Git's index as a gitlink/submodule (`160000`).
@@ -2749,6 +2893,40 @@ mod tests {
         })
         .to_string();
         assert!(validate_standing_response(&extra_standing, &keys).unwrap_err().contains("bonus"));
+
+        // F16: array-wrapped JSON verdicts (raw or fenced) must be rejected rather than unwrapped.
+        let array_wrapped_standing = format!("[{valid_standing}]");
+        assert!(validate_standing_response(&array_wrapped_standing, &keys).is_err());
+        let fenced_array = format!("```json\n[{valid_standing}]\n```");
+        assert!(validate_standing_response(&fenced_array, &keys).is_err());
+
+        // F9: an unrelated fenced scalar (e.g. a preliminary count) before a
+        // valid prose verdict must not suppress the verdict.
+        let fenced_scalar_then_verdict =
+            format!("Preliminary count:\n```json\n1\n```\nFinal verdict: {valid_harm}");
+        let recovered = validate_harm_response(&fenced_scalar_then_verdict, &keys).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].harm, "serious");
+
+        // F1: a fence containing explanatory text before a valid JSON object recovers the object.
+        let prose_inside_fence = format!("```json\nFinal verdict:\n{valid_harm}\n```");
+        assert_eq!(validate_harm_response(&prose_inside_fence, &keys).unwrap().len(), 2);
+
+        // F4: a fenced JSON verdict whose string value quotes triple backticks recovers cleanly.
+        let backticks_in_json = format!(
+            "```json\n{}\n```",
+            json!({
+                "findings": [
+                    {"key": "F1", "harm": "limited", "reach": "ordinary", "because": "The closing ``` is missing."},
+                    {"key": "F2", "harm": "limited", "reach": "ordinary", "because": "Minor."}
+                ]
+            })
+        );
+        assert_eq!(validate_harm_response(&backticks_in_json, &keys).unwrap().len(), 2);
+        let array_wrapped_check = format!("[{valid}]");
+        assert!(validate_check_response(&array_wrapped_check, &keys, false).is_err());
+        let array_wrapped_harm = format!("[{valid_harm}]");
+        assert!(validate_harm_response(&array_wrapped_harm, &keys).is_err());
     }
 
     #[test]
@@ -2895,15 +3073,24 @@ mod tests {
             );
             let plain_dir_err = tools3.diff_file("releases", SnapshotSide::Base).unwrap_err();
             assert!(plain_dir_err.contains("is a directory"), "{plain_dir_err}");
+
+            // F19/F23: a directory deleted from the working tree is still rejected as a directory in diff_file.
+            std::fs::remove_dir_all(dir.path().join("releases")).unwrap();
+            let deleted_dir_err = tools3.diff_file("releases", SnapshotSide::Base).unwrap_err();
+            assert!(deleted_dir_err.contains("is a directory"), "{deleted_dir_err}");
         }
 
         for hidden in ["ignored.env", "untracked.txt"] {
             let err = tools.read_file(SnapshotSide::Head, hidden, 1, Some(10)).unwrap_err();
             assert!(err.contains("not tracked"), "expected rejection for {hidden}: {err}");
         }
+        // F13: head list_files hides untracked, gitignored, clean-filtered files, and symlinks to them.
         let head_list = tools.list_files(SnapshotSide::Head, "", None, 100).unwrap();
         assert!(!head_list.lines().any(|l| l == "ignored.env"), "{head_list}");
         assert!(!head_list.lines().any(|l| l == "untracked.txt"), "{head_list}");
+        assert!(!head_list.lines().any(|l| l == "secret.env"), "{head_list}");
+        assert!(!head_list.lines().any(|l| l == "tracked_link_to_filtered.env"), "{head_list}");
+        assert!(!head_list.lines().any(|l| l == "tracked_link_to_ignored.env"), "{head_list}");
         let hidden_grep = tools.grep_code(SnapshotSide::Head, "SECRET=hidden", "", 20).unwrap();
         assert!(hidden_grep.starts_with("No matches"), "{hidden_grep}");
 
@@ -2995,13 +3182,19 @@ mod tests {
         let err = redir_client.preflight().unwrap_err();
         assert!(err.contains("302") && err.contains("redirect"), "{err}");
 
-        // 2. F15: 200 status payload echoing the bearer key in `error` is redacted.
-        let secret_key = "sk-local-secret-888";
+        // 2. F15 & F20: 200 status payload echoing the bearer key in `error` (even
+        // straddling the 120-char truncation boundary) is redacted BEFORE truncating.
+        let secret_key = "DEMO-1234567890-ABCDEFGHIJ";
+        let straddling_error = format!("{}{secret_key}", "x".repeat(100));
         let (leak_url, _) = start_fake_server(vec![(
             200,
-            format!(
-                r#"{{"models":[{{"id":"Qwen4-35B-A3B-8bit","error":"bad Bearer {secret_key}"}}]}}"#
-            ),
+            json!({
+                "models": [{
+                    "id": "Qwen4-35B-A3B-8bit",
+                    "error": straddling_error,
+                }]
+            })
+            .to_string(),
         )]);
         let leak_client = LocalOmlxClient::new(
             &leak_url,
@@ -3010,8 +3203,54 @@ mod tests {
         )
         .unwrap();
         let leak_err = leak_client.preflight().unwrap_err();
+        assert!(!leak_err.contains("DEMO"), "key prefix leaked after truncation: {leak_err}");
         assert!(!leak_err.contains(secret_key), "{leak_err}");
         assert!(leak_err.contains("[REDACTED]"), "{leak_err}");
+
+        // 2b. F10: successful standing/check/harm answers echoing the bearer key are redacted.
+        let (echo_url, _) = start_fake_server(vec![
+            (
+                200,
+                json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "Checked." } }]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1",
+                                    "standing": "still_present",
+                                    "quote": "",
+                                    "source": "",
+                                    "why": format!("Request used {secret_key}")
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+        ]);
+        let (dir_echo, base_echo) = test_repo();
+        let tools_echo =
+            LocalSnapshotTools::new(dir_echo.path(), &base_echo, None, Path::new("git")).unwrap();
+        let echo_client = LocalOmlxClient::new(
+            &echo_url,
+            "Qwen4-35B-A3B-8bit".to_owned(),
+            Some(secret_key.to_owned()),
+        )
+        .unwrap();
+        let standing_out = echo_client
+            .run_standing_batch(&tools_echo, "Check standing", &["F1".to_owned()], None)
+            .unwrap();
+        assert!(!standing_out[0].why.contains(secret_key), "{:?}", standing_out[0].why);
+        assert!(standing_out[0].why.contains("[REDACTED]"), "{:?}", standing_out[0].why);
 
         // 3. Multi-turn Stage::Check: tool call turn -> tool result -> explicit user synthesis turn -> fixed-key JSON.
         let (dir, base) = test_repo();
@@ -3227,6 +3466,24 @@ mod tests {
             .run_harm_batch("P", &["F1".to_owned()], Some(cancel.as_ref()))
             .unwrap_err();
         assert_eq!(cancel_err, "Review cancelled.");
+
+        // F12/F15: equivalent loopback endpoint spellings collapse to the same canonical lock key.
+        assert_eq!(
+            canonical_endpoint_lock_key("http://127.0.0.1"),
+            canonical_endpoint_lock_key("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            canonical_endpoint_lock_key("http://localhost:8989"),
+            canonical_endpoint_lock_key("http://127.0.0.1:8989")
+        );
+        assert_eq!(
+            canonical_endpoint_lock_key("http://[::1]:8989"),
+            canonical_endpoint_lock_key("http://127.0.0.1:8989")
+        );
+        assert_ne!(
+            canonical_endpoint_lock_key("http://127.0.0.1:8989"),
+            canonical_endpoint_lock_key("http://127.0.0.1:9000")
+        );
     }
 
     #[test]

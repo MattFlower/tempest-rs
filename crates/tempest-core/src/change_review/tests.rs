@@ -5193,3 +5193,252 @@ fn local_omlx_partial_batch_failure_retries_only_failed_batches_on_paid_for_chec
     assert!(stages.harm.as_ref().unwrap().fallback_reason.is_some());
     assert!(page::stages_text(&report).unwrap().contains("[local oMLX + paid fallback]"));
 }
+
+#[test]
+fn local_omlx_migrates_legacy_config_api_key_into_secret_store_and_scrubs_config() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let repo = repository();
+    let mut agents = Agents::new();
+    let claude = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("claude", &claude, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    agents.install("codex", &claude, &NO_PAIRS(), 0);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let auth_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let auth_bg = auth_headers.clone();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(AtomicOrdering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                auth_bg.lock().unwrap().push(v.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            let req_body: Value = header_end
+                .and_then(|end| serde_json::from_slice(&buf[end..]).ok())
+                .unwrap_or(Value::Null);
+
+            let resp_body = if first_line.starts_with("GET /v1/models/status") {
+                json!({ "models": [{ "id": "Qwen4-35B-A3B-8bit", "status": "loaded" }] })
+                    .to_string()
+            } else if req_body.get("tools").is_some() {
+                json!({ "choices": [{ "message": { "role": "assistant", "content": "Ready." } }] })
+                    .to_string()
+            } else if req_body["response_format"]["json_schema"]["name"] == "change_review_check" {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "holds": "yes", "cause": "new_path",
+                                    "intent": "none", "quote": "", "source": "",
+                                    "hand_off": "ask", "why": "Checked with migrated key."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "findings": [{
+                                    "key": "F1", "harm": "limited", "reach": "ordinary",
+                                    "because": "Harm checked with migrated key."
+                                }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    // Write a legacy config.json containing plaintext `changeReviewLocalOmlx.apiKey`.
+    let paths = Paths::new(agents.dir.path().join("data"));
+    std::fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "legacy-plaintext-key-99"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    agents.config = AppConfig::load(&paths);
+    assert_eq!(
+        agents.config.change_review_backend(),
+        crate::config::ChangeReviewBackend::LocalOmlx
+    );
+    assert_eq!(
+        agents.config.legacy_change_review_local_omlx_api_key.as_deref(),
+        Some("legacy-plaintext-key-99")
+    );
+
+    let store = crate::pr::understanding::StaticSecretStore::empty("OMLX_API_KEY");
+    let context = AgentContext {
+        config: &agents.config,
+        resolver: &agents.resolver,
+        secrets: Some(&store),
+        runner: &agents,
+    };
+    let report = run_review(
+        &context,
+        &paths,
+        repo.path(),
+        &ReviewRequest { full: true, ..Default::default() },
+    )
+    .unwrap();
+    stop.store(true, AtomicOrdering::Relaxed);
+    let _ = handle.join();
+
+    // 1. Key was migrated into the secret store.
+    assert_eq!(store.stored().as_deref(), Some("legacy-plaintext-key-99"));
+    // 2. Key was sent on oMLX requests.
+    let headers = auth_headers.lock().unwrap();
+    assert!(headers.len() >= 3 && headers.iter().all(|h| h == "Bearer legacy-plaintext-key-99"));
+    // 3. Plaintext apiKey was scrubbed from config.json on disk.
+    let on_disk = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(
+        !on_disk.contains("legacy-plaintext-key-99") && !on_disk.contains("apiKey"),
+        "expected legacy apiKey to be scrubbed from config.json: {on_disk}"
+    );
+    // 4. Local oMLX ran cleanly.
+    assert_eq!(report.checker.as_deref(), Some("oMLX (Qwen4-35B-A3B-8bit)"));
+
+    // F2/F5: when Keychain ALREADY holds OMLX_API_KEY, local_omlx_client_from_config
+    // still scrubs a stale plaintext apiKey from config.json without overwriting Keychain.
+    std::fs::write(
+        paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "stale-plaintext-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_stale = AppConfig::load(&paths);
+    let existing_store =
+        crate::pr::understanding::StaticSecretStore::new("OMLX_API_KEY", "existing-kc-key");
+    let ctx_existing = AgentContext {
+        config: &cfg_stale,
+        resolver: &agents.resolver,
+        secrets: Some(&existing_store),
+        runner: &agents,
+    };
+    let _ = local_omlx_client_from_config(&ctx_existing, &paths).unwrap();
+    assert_eq!(existing_store.stored().as_deref(), Some("existing-kc-key"));
+    let scrubbed_again = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(!scrubbed_again.contains("stale-plaintext-key") && !scrubbed_again.contains("apiKey"));
+
+    // F4: an ephemeral no-op store (like SSH HostKeys) must NOT scrub config.json.
+    std::fs::write(
+        paths.config_file(),
+        serde_json::to_string_pretty(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": format!("http://{addr}"),
+                "model": "Qwen4-35B-A3B-8bit",
+                "apiKey": "host-only-legacy-key"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_host = AppConfig::load(&paths);
+    let noop_store = crate::pr::understanding::StaticSecretStore::ephemeral_noop("OMLX_API_KEY");
+    let ctx_host = AgentContext {
+        config: &cfg_host,
+        resolver: &agents.resolver,
+        secrets: Some(&noop_store),
+        runner: &agents,
+    };
+    let _ = local_omlx_client_from_config(&ctx_host, &paths).unwrap();
+    assert_eq!(noop_store.stored(), None);
+    let preserved_host = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(preserved_host.contains("host-only-legacy-key"));
+
+    // F10: a transient Keychain read error must NOT overwrite Keychain or scrub config.json.
+    let failing_store =
+        crate::pr::understanding::StaticSecretStore::failing_get("OMLX_API_KEY", "current-kc-key");
+    let ctx_fail = AgentContext {
+        config: &cfg_host,
+        resolver: &agents.resolver,
+        secrets: Some(&failing_store),
+        runner: &agents,
+    };
+    let _ = local_omlx_client_from_config(&ctx_fail, &paths).unwrap();
+    assert_eq!(failing_store.stored().as_deref(), Some("current-kc-key"));
+    let preserved_fail = std::fs::read_to_string(paths.config_file()).unwrap();
+    assert!(preserved_fail.contains("host-only-legacy-key"));
+
+    // F6: if config.json became damaged on disk after load, scrubbing must not
+    // overwrite the damaged file with defaults.
+    let damaged = r#"{"theme":"custom","worktreeRoot":"/work","#;
+    std::fs::write(paths.config_file(), damaged).unwrap();
+    let _ = local_omlx_client_from_config(&ctx_existing, &paths).unwrap();
+    assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), damaged);
+}

@@ -1406,8 +1406,9 @@ impl WorktreeManager {
     }
 
     /// Save `config` atomically under `config.json.lock`, preserving external
-    /// CLI changes to `changeReviewBackend` / `changeReviewLocalOmlx` whenever
-    /// those fields match `baseline` (the caller's last-synced UI snapshot).
+    /// CLI changes to `changeReviewBackend`, `changeReviewLocalOmlx.endpoint`,
+    /// and `changeReviewLocalOmlx.model` independently whenever each field
+    /// matches `baseline` (the caller's last-synced UI snapshot) (F11/F17/F18).
     pub fn save_config_with_baseline(
         &mut self,
         mut config: AppConfig,
@@ -1417,13 +1418,29 @@ impl WorktreeManager {
             if config.change_review_backend == baseline.backend {
                 config.change_review_backend = disk.change_review_backend;
             }
-            if config.change_review_local_omlx == baseline.local_omlx
+            let cur_ep = config.change_review_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+            let base_ep = baseline.local_omlx.as_ref().and_then(|c| c.endpoint.clone());
+            let cur_model = config.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+            let base_model = baseline.local_omlx.as_ref().and_then(|c| c.model.clone());
+
+            let mut merged_local = config.change_review_local_omlx.clone().unwrap_or_default();
+            if cur_ep == base_ep
                 && config.change_review_local_omlx_endpoint_invalid == baseline.endpoint_invalid
+                && config.change_review_local_omlx_raw_invalid_endpoint
+                    == baseline.raw_invalid_endpoint
             {
-                config.change_review_local_omlx = disk.change_review_local_omlx.clone();
+                merged_local.endpoint =
+                    disk.change_review_local_omlx.as_ref().and_then(|c| c.endpoint.clone());
                 config.change_review_local_omlx_endpoint_invalid =
                     disk.change_review_local_omlx_endpoint_invalid;
+                config.change_review_local_omlx_raw_invalid_endpoint =
+                    disk.change_review_local_omlx_raw_invalid_endpoint.clone();
             }
+            if cur_model == base_model {
+                merged_local.model =
+                    disk.change_review_local_omlx.as_ref().and_then(|c| c.model.clone());
+            }
+            config.change_review_local_omlx = merged_local.normalized();
             *disk = config.clone();
             Ok::<_, std::io::Error>((true, ()))
         })?;

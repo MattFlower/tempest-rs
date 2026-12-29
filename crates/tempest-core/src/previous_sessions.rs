@@ -233,7 +233,19 @@ pub fn keep_copies(paths: &Paths) -> std::io::Result<()> {
         paths.session_state_file(),
     ] {
         if let Some(name) = file.file_name().filter(|_| file.is_file()) {
-            std::fs::copy(&file, making.join(name))?;
+            let dst = making.join(name);
+            if file == paths.config_file() {
+                match crate::config::copy_config_scrubbed(&file, &dst) {
+                    Ok(()) => {}
+                    // Do not copy unparseable config.json verbatim (it may contain
+                    // legacy plaintext credentials), and do not abort copying the
+                    // other session files.
+                    Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {}
+                    Err(err) => return Err(err),
+                }
+            } else {
+                std::fs::copy(&file, &dst)?;
+            }
         }
     }
     // What each terminal last showed: this Tempest uses a record up when
@@ -387,13 +399,33 @@ mod tests {
         keep_copies(&paths).unwrap();
         assert!(!dir.path().join(COPIES_DIR).exists(), "nothing to copy on a first run");
 
-        std::fs::write(paths.config_file(), "old settings").unwrap();
+        std::fs::write(paths.config_file(), r#"{"theme":"old"}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
         std::fs::write(paths.session_state_file(), "old tabs").unwrap();
         std::fs::create_dir_all(paths.scrollback_dir()).unwrap();
         std::fs::write(paths.scrollback_dir().join("t1.json"), "old output").unwrap();
         keep_copies(&paths).unwrap();
         let copies = dir.path().join(COPIES_DIR);
-        assert_eq!(std::fs::read_to_string(copies.join("config.json")).unwrap(), "old settings");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                &std::fs::read_to_string(copies.join("config.json")).unwrap()
+            )
+            .unwrap(),
+            json!({ "theme": "old" })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(copies.join("config.json")).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(std::fs::read_to_string(copies.join("session-state.json")).unwrap(), "old tabs");
         assert!(!copies.join("repos.json").exists());
         assert_eq!(
@@ -402,9 +434,32 @@ mod tests {
         );
 
         // What this Tempest writes later does not replace them.
-        std::fs::write(paths.config_file(), "new settings").unwrap();
+        std::fs::write(paths.config_file(), r#"{"theme":"new"}"#).unwrap();
         keep_copies(&paths).unwrap();
-        assert_eq!(std::fs::read_to_string(copies.join("config.json")).unwrap(), "old settings");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                &std::fs::read_to_string(copies.join("config.json")).unwrap()
+            )
+            .unwrap(),
+            json!({ "theme": "old" })
+        );
+
+        // F7/F12: an unparseable config.json is skipped without failing the rest of the backup.
+        let malformed_dir = tempfile::tempdir().unwrap();
+        let malformed_paths = Paths::new(malformed_dir.path());
+        std::fs::write(
+            malformed_paths.config_file(),
+            r#"{"changeReviewLocalOmlx":{"apiKey":"unparseable-secret""#,
+        )
+        .unwrap();
+        std::fs::write(malformed_paths.session_state_file(), "tabs ok").unwrap();
+        keep_copies(&malformed_paths).unwrap();
+        let malformed_copies = malformed_dir.path().join(COPIES_DIR);
+        assert!(!malformed_copies.join("config.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(malformed_copies.join("session-state.json")).unwrap(),
+            "tabs ok"
+        );
     }
 
     #[test]

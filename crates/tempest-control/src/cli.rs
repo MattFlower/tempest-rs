@@ -572,6 +572,14 @@ fn execute(
             };
             let (config, changed) = if wants_update {
                 tempest_core::config::AppConfig::update_locked(schedule_env.paths, |config| {
+                    // Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` into
+                    // Keychain before saving `config.json` drops it (F9/F1/F3). If Keychain
+                    // cannot be opened or written, fail before writing `config.json` so the
+                    // user's only credential is never silently erased.
+                    migrate_legacy_key_before_save(
+                        tempest_core::secrets::MacKeychain::from_env(),
+                        config.legacy_change_review_local_omlx_api_key.as_deref(),
+                    )?;
                     if let Some(new_backend) = backend {
                         config.set_change_review_backend(new_backend);
                     }
@@ -583,10 +591,10 @@ fn execute(
                         let mut local = config.change_review_local_omlx.clone().unwrap_or_default();
                         if clear_endpoint {
                             local.endpoint = None;
-                            config.change_review_local_omlx_endpoint_invalid = false;
+                            config.clear_invalid_change_review_local_omlx_endpoint();
                         } else if let Some(ep) = normalized_endpoint {
                             local.endpoint = Some(ep);
-                            config.change_review_local_omlx_endpoint_invalid = false;
+                            config.clear_invalid_change_review_local_omlx_endpoint();
                         }
                         if clear_model {
                             local.model = None;
@@ -1672,6 +1680,35 @@ fn garden_summary(r: &tempest_core::arch::gardener::GardenRunReport) -> String {
     arch_line(&info)
 }
 
+fn migrate_legacy_key_before_save<S: tempest_core::secrets::SecretStore>(
+    keychain: Result<S, tempest_core::secrets::SecretError>,
+    legacy_key: Option<&str>,
+) -> std::io::Result<()> {
+    let Some(legacy_key) = legacy_key else {
+        return Ok(());
+    };
+    let store = keychain.map_err(|err| {
+        std::io::Error::other(format!(
+            "Failed to open Keychain before saving config (refusing to drop legacy changeReviewLocalOmlx.apiKey): {err}"
+        ))
+    })?;
+    tempest_core::secrets::migrate_legacy_omlx_api_key(&store, Some(legacy_key)).map_err(|err| {
+        // Redact the legacy key if a secret-store helper echoed it in stderr (F3).
+        let mut detail = err.to_string();
+        let trimmed = legacy_key.trim();
+        if !trimmed.is_empty() {
+            detail = detail.replace(trimmed, "[REDACTED]");
+        }
+        if !legacy_key.is_empty() && legacy_key != trimmed {
+            detail = detail.replace(legacy_key, "[REDACTED]");
+        }
+        std::io::Error::other(format!(
+            "Failed to migrate legacy changeReviewLocalOmlx.apiKey into Keychain (refusing to drop it from config.json): {detail}"
+        ))
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2289,6 +2326,66 @@ mod tests {
             reverted.change_review_local_omlx_endpoint(),
             tempest_core::config::DEFAULT_CHANGE_REVIEW_OMLX_ENDPOINT
         );
+
+        // F1/F3: if Keychain cannot be opened or refuses the write, the CLI
+        // update aborts before saving config.json so the legacy apiKey is preserved.
+        std::fs::write(
+            paths.config_file(),
+            serde_json::to_string_pretty(&json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": {
+                    "endpoint": "http://127.0.0.1:8989",
+                    "model": "Q1",
+                    "apiKey": "only-credential-do-not-drop"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let failed_open: Result<_, _> =
+            tempest_core::config::AppConfig::update_locked(&paths, |cfg| {
+                migrate_legacy_key_before_save::<tempest_core::secrets::MacKeychain>(
+                    Err(tempest_core::secrets::SecretError::Unsupported),
+                    cfg.legacy_change_review_local_omlx_api_key.as_deref(),
+                )?;
+                Ok::<_, std::io::Error>((true, ()))
+            });
+        assert!(failed_open.is_err());
+        let still_on_disk = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(still_on_disk.contains("only-credential-do-not-drop"));
+
+        // F3: a secret-store error that echoes the legacy credential is redacted.
+        struct EchoingFailStore;
+        impl tempest_core::secrets::SecretStore for EchoingFailStore {
+            fn set(
+                &self,
+                name: &str,
+                value: &str,
+            ) -> Result<(), tempest_core::secrets::SecretError> {
+                Err(tempest_core::secrets::SecretError::Keychain {
+                    action: "save",
+                    name: name.to_owned(),
+                    detail: format!("store rejected value {value}"),
+                })
+            }
+            fn get(
+                &self,
+                _name: &str,
+            ) -> Result<Option<String>, tempest_core::secrets::SecretError> {
+                Ok(None)
+            }
+            fn delete(&self, _name: &str) -> Result<(), tempest_core::secrets::SecretError> {
+                Ok(())
+            }
+        }
+        let echoed_err = migrate_legacy_key_before_save(
+            Ok(EchoingFailStore),
+            Some("local-demo-key-do-not-echo"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!echoed_err.contains("local-demo-key-do-not-echo"), "{echoed_err}");
+        assert!(echoed_err.contains("[REDACTED]"), "{echoed_err}");
     }
 
     #[test]

@@ -383,7 +383,13 @@ fn seed_from_installed_tempest(paths: &Paths) {
         return;
     }
     for file in ["config.json", "repos.json", "repo-settings.json"] {
-        let _ = std::fs::copy(installed.join(file), paths.root().join(file));
+        let src = installed.join(file);
+        let dst = paths.root().join(file);
+        if file == "config.json" {
+            let _ = tempest_core::config::copy_config_scrubbed(&src, &dst);
+        } else {
+            let _ = std::fs::copy(src, dst);
+        }
     }
 }
 
@@ -396,6 +402,18 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     let load_paths = paths.clone();
     let manager =
         WorktreeManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
+    // Migrate any legacy plaintext `changeReviewLocalOmlx.apiKey` into Keychain
+    // on live startup and scrub it from `config.json` (F9).
+    if live
+        && let Some(legacy_key) =
+            manager.config().legacy_change_review_local_omlx_api_key.as_deref()
+        && let Ok(keychain) = tempest_core::secrets::MacKeychain::from_env()
+        && tempest_core::secrets::migrate_legacy_omlx_api_key(&keychain, Some(legacy_key)).is_ok()
+    {
+        let _ = tempest_core::config::AppConfig::update_locked(&load_paths, |_| {
+            Ok::<_, std::io::Error>((true, ()))
+        });
+    }
     // Saved contents for every terminal a saved tab refers to; files for
     // terminals no tab refers to any more are removed.
     let scrollback_store = ScrollbackStore::new(&Paths::new(session_root(&session)));

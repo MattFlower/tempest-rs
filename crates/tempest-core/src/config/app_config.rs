@@ -250,11 +250,12 @@ pub struct ChangeReviewLocalOmlxConfig {
 /// Snapshot of Change Review backend settings last synced between disk and
 /// the UI, used as a merge baseline so unrelated app saves preserve external
 /// CLI edits (`tempest review backend`) without racing against Settings refresh.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChangeReviewBackendBaseline {
     pub backend: Option<ChangeReviewBackend>,
     pub local_omlx: Option<ChangeReviewLocalOmlxConfig>,
     pub endpoint_invalid: bool,
+    pub raw_invalid_endpoint: Option<Value>,
 }
 
 impl ChangeReviewBackendBaseline {
@@ -263,6 +264,7 @@ impl ChangeReviewBackendBaseline {
             backend: config.change_review_backend,
             local_omlx: config.change_review_local_omlx.clone(),
             endpoint_invalid: config.change_review_local_omlx_endpoint_invalid,
+            raw_invalid_endpoint: config.change_review_local_omlx_raw_invalid_endpoint.clone(),
         }
     }
 }
@@ -678,6 +680,13 @@ impl AppConfig {
     /// that failed loopback validation. In that case local oMLX refuses to fall
     /// back to default port 8989 so neither review data nor credentials are
     /// misrouted to another service.
+    /// Clear the invalid-endpoint state after the user explicitly replaces or
+    /// clears `changeReviewLocalOmlx.endpoint`.
+    pub fn clear_invalid_change_review_local_omlx_endpoint(&mut self) {
+        self.change_review_local_omlx_endpoint_invalid = false;
+        self.change_review_local_omlx_raw_invalid_endpoint = None;
+    }
+
     pub fn change_review_local_omlx_endpoint_invalid(&self) -> bool {
         self.change_review_local_omlx_endpoint_invalid
     }
@@ -1166,6 +1175,16 @@ pub struct AppConfig {
     /// `changeReviewLocalOmlx.endpoint`, preventing silent fallback to port 8989.
     #[serde(skip)]
     pub change_review_local_omlx_endpoint_invalid: bool,
+    /// Raw rejected `changeReviewLocalOmlx.endpoint` JSON value from disk,
+    /// preserved across unrelated saves (`on_disk`) so saving another field
+    /// never silently erases the invalid endpoint and authorizes port 8989.
+    #[serde(skip)]
+    pub change_review_local_omlx_raw_invalid_endpoint: Option<Value>,
+    /// Legacy plaintext `changeReviewLocalOmlx.apiKey` read from an older
+    /// `config.json` (only when the endpoint is valid). Never serialized back
+    /// to `config.json`; migrated to Keychain on startup, CLI update, or review.
+    #[serde(skip)]
+    pub legacy_change_review_local_omlx_api_key: Option<String>,
     /// When this Mac counts as too busy for a new worktree, which then
     /// goes to an SSH host that takes work.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1244,6 +1263,8 @@ impl Default for AppConfig {
             change_review_backend: None,
             change_review_local_omlx: None,
             change_review_local_omlx_endpoint_invalid: false,
+            change_review_local_omlx_raw_invalid_endpoint: None,
+            legacy_change_review_local_omlx_api_key: None,
             placement: None,
             auto_pickup_disabled: None,
             linear_auto_pickup_instructions: None,
@@ -1645,12 +1666,25 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .and_then(Value::as_str)
         .and_then(ChangeReviewBackend::from_key);
     let raw_local_omlx = section(raw, "changeReviewLocalOmlx");
-    config.change_review_local_omlx_endpoint_invalid =
-        raw_local_omlx.and_then(|obj| obj.get("endpoint")).is_some_and(|val| match val.as_str() {
+    let raw_invalid_endpoint = raw_local_omlx.and_then(|obj| obj.get("endpoint")).and_then(|val| {
+        let invalid = match val.as_str() {
             Some(s) if s.trim().is_empty() => false,
             Some(s) => normalize_loopback_http_endpoint(s).is_none(),
             None => !val.is_null(),
-        });
+        };
+        invalid.then(|| val.clone())
+    });
+    config.change_review_local_omlx_endpoint_invalid = raw_invalid_endpoint.is_some();
+    config.change_review_local_omlx_raw_invalid_endpoint = raw_invalid_endpoint;
+    config.legacy_change_review_local_omlx_api_key =
+        if config.change_review_local_omlx_endpoint_invalid {
+            None
+        } else {
+            raw_local_omlx
+                .and_then(|obj| string(obj, "apiKey"))
+                .map(|k| k.trim().to_owned())
+                .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
+        };
     config.change_review_local_omlx = raw_local_omlx.and_then(normalize_change_review_local_omlx);
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
@@ -1740,6 +1774,20 @@ impl AppConfig {
         if let Some(muted) = saved.pointer("/notifications/mutedWorktreePaths").cloned() {
             saved["notifications"]["mutedWorkspacePaths"] = muted;
         }
+        // Preserve a rejected invalid endpoint across unrelated saves so saving
+        // another field (such as model or theme) never silently clears the
+        // rejection and falls back to default port 8989 (F18/F21).
+        if self.change_review_local_omlx_endpoint_invalid
+            && let Some(raw_ep) = &self.change_review_local_omlx_raw_invalid_endpoint
+            && let Some(root) = saved.as_object_mut()
+        {
+            let local = root
+                .entry("changeReviewLocalOmlx".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(local_obj) = local.as_object_mut() {
+                local_obj.insert("endpoint".to_owned(), raw_ep.clone());
+            }
+        }
         saved
     }
 }
@@ -1751,6 +1799,80 @@ pub fn load_repo_paths(paths: &Paths) -> Vec<String> {
 
 pub fn save_repo_paths(paths: &Paths, repos: &[String]) -> std::io::Result<()> {
     write_atomic(&paths.repos_file(), &to_pretty_json(&repos))
+}
+
+/// Copy a `config.json` file while stripping any legacy plaintext
+/// `changeReviewLocalOmlx.apiKey` field and preserving the source file's
+/// permissions so first-launch copies and backups never duplicate plaintext
+/// credentials or widen file modes (F22/F7/F8/F11/F12).
+///
+/// Fails closed with `ErrorKind::InvalidData` when the source file is not a
+/// valid JSON object so malformed configs containing credentials are never
+/// copied verbatim.
+pub fn copy_config_scrubbed(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    // Open once and read both metadata and contents from the same file
+    // descriptor so concurrent atomic replacements cannot pair one file's
+    // bytes with another file's permissions (F2).
+    let mut src_file = std::fs::File::open(src)?;
+    let src_perms = src_file.metadata()?.permissions();
+    let mut bytes = Vec::new();
+    src_file.read_to_end(&mut bytes)?;
+    let mut value = serde_json::from_slice::<Value>(&bytes).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to copy unparseable config.json: {err}"),
+        )
+    })?;
+    if !value.is_object() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to copy non-object config.json",
+        ));
+    }
+    if let Some(local) = value.get_mut("changeReviewLocalOmlx").and_then(Value::as_object_mut) {
+        local.remove("apiKey");
+    }
+    // Always re-serialize the parsed Value so duplicate JSON sections (such as
+    // an earlier `changeReviewLocalOmlx` block holding `apiKey`) cannot
+    // survive in the copied bytes (F7).
+    let out_bytes = to_pretty_json(&value);
+
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut temporary = dst.as_os_str().to_owned();
+    temporary.push(format!(".tmp-copy-{}-{seq}", std::process::id()));
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = src_perms.mode() & 0o777;
+            // Start strictly private (0600) while writing, then fchmod to the
+            // exact source mode before rename so private configs never pass
+            // through a world-readable window and read-only sources still copy.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(&out_bytes)?;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&temporary, &out_bytes)?;
+            let _ = std::fs::set_permissions(&temporary, src_perms);
+        }
+        std::fs::rename(&temporary, dst)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write_res
 }
 
 #[cfg(unix)]
@@ -2220,7 +2342,8 @@ mod tests {
         assert_eq!(invalid.change_review_local_omlx, None);
         assert!(invalid.change_review_local_omlx_endpoint_invalid());
 
-        // Plaintext `apiKey` from legacy config.json is never retained or written back.
+        // Plaintext `apiKey` from legacy config.json is retained in memory for
+        // Keychain migration (only when endpoint is valid), never written back.
         let legacy = normalize_config(&json!({
             "changeReviewBackend": "localOmlx",
             "changeReviewLocalOmlx": {
@@ -2230,8 +2353,95 @@ mod tests {
             }
         }));
         assert!(!legacy.change_review_local_omlx_endpoint_invalid());
-        let reserialized = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(
+            legacy.legacy_change_review_local_omlx_api_key.as_deref(),
+            Some("legacy-secret-should-not-persist")
+        );
+        let reserialized = legacy.on_disk();
         assert!(reserialized["changeReviewLocalOmlx"].get("apiKey").is_none());
+
+        // F18 & F21: an invalid endpoint is preserved in `on_disk()` across
+        // unrelated saves (e.g. model change or theme toggle) until explicitly
+        // fixed or cleared, so the next reload never silently authorizes port 8989.
+        let mut rejected = normalize_config(&json!({
+            "changeReviewBackend": "localOmlx",
+            "changeReviewLocalOmlx": {
+                "endpoint": "https://localhost:9001",
+                "model": "Q1",
+                "apiKey": "ignored-when-invalid",
+            }
+        }));
+        assert!(rejected.change_review_local_omlx_endpoint_invalid());
+        assert_eq!(rejected.legacy_change_review_local_omlx_api_key, None);
+        rejected.change_review_local_omlx =
+            ChangeReviewLocalOmlxConfig { endpoint: None, model: Some("Q2".into()) }.normalized();
+        let saved_still_invalid = rejected.on_disk();
+        assert_eq!(
+            saved_still_invalid["changeReviewLocalOmlx"]["endpoint"],
+            json!("https://localhost:9001")
+        );
+        assert_eq!(saved_still_invalid["changeReviewLocalOmlx"]["model"], json!("Q2"));
+        let reloaded_invalid = normalize_config(&saved_still_invalid);
+        assert!(reloaded_invalid.change_review_local_omlx_endpoint_invalid());
+
+        // Clearing the invalid endpoint removes it from `on_disk()`.
+        rejected.clear_invalid_change_review_local_omlx_endpoint();
+        let saved_cleared = rejected.on_disk();
+        assert!(saved_cleared["changeReviewLocalOmlx"].get("endpoint").is_none());
+        assert!(!normalize_config(&saved_cleared).change_review_local_omlx_endpoint_invalid());
+
+        // F22/F8/F11: copy_config_scrubbed strips legacy plaintext apiKey and
+        // preserves source file permissions (e.g. 0600) when copying config.json.
+        let scrub_dir = tempfile::tempdir().unwrap();
+        let src = scrub_dir.path().join("src.json");
+        let dst = scrub_dir.path().join("dst.json");
+        std::fs::write(
+            &src,
+            json!({
+                "changeReviewBackend": "localOmlx",
+                "changeReviewLocalOmlx": {
+                    "endpoint": "http://127.0.0.1:8989",
+                    "apiKey": "plaintext-must-be-scrubbed"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        copy_config_scrubbed(&src, &dst).unwrap();
+        let copied: Value = serde_json::from_str(&std::fs::read_to_string(&dst).unwrap()).unwrap();
+        assert!(copied["changeReviewLocalOmlx"].get("apiKey").is_none());
+        assert_eq!(copied["changeReviewLocalOmlx"]["endpoint"], json!("http://127.0.0.1:8989"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // F7/F12: unparseable config files are never copied verbatim with credentials intact.
+        let broken_src = scrub_dir.path().join("broken.json");
+        let broken_dst = scrub_dir.path().join("broken-dst.json");
+        std::fs::write(&broken_src, r#"{"changeReviewLocalOmlx":{"apiKey":"truncated-secret""#)
+            .unwrap();
+        let err = copy_config_scrubbed(&broken_src, &broken_dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!broken_dst.exists());
+
+        // F7: duplicate config sections cannot smuggle a legacy apiKey into the copy.
+        let dup_src = scrub_dir.path().join("dup.json");
+        let dup_dst = scrub_dir.path().join("dup-dst.json");
+        std::fs::write(
+            &dup_src,
+            r#"{"changeReviewLocalOmlx":{"apiKey":"dup-secret"},"changeReviewLocalOmlx":{"model":"Q1"}}"#,
+        )
+        .unwrap();
+        copy_config_scrubbed(&dup_src, &dup_dst).unwrap();
+        let dup_out = std::fs::read_to_string(&dup_dst).unwrap();
+        assert!(!dup_out.contains("dup-secret") && !dup_out.contains("apiKey"), "{dup_out}");
     }
 
     #[test]

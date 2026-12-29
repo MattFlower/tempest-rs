@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempest_hc::{
-    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, find_hc, skipped_for_old_hc,
+    AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, Spoilt, find_hc,
+    skipped_for_old_hc,
 };
 
 /// A core of its own, with its state in a scratch directory, stopped at the end.
@@ -177,6 +178,31 @@ fn lists_by_label_and_survives_the_client_going_away() {
     let missing = later.get("t999").unwrap_err();
     assert_eq!(missing.kind(), Some("not_found"), "{missing:?}");
     assert!(matches!(missing, HcError::Refused { .. }));
+}
+
+/// Whoever asks what is running must not take it for nothing.
+#[test]
+fn an_answer_without_a_list_of_terminals_is_not_an_empty_list() {
+    let Some(scratch) = Scratch::start("nolist") else { return };
+    let none = labels(&[("tempest", "nobody")]);
+    assert_eq!(scratch.client.list(&none), Ok(Vec::new()));
+    assert_eq!(scratch.client.list_all(&none), Ok(Vec::new()));
+    assert_eq!(scratch.client.list_with_machines(&none), Ok((Vec::new(), Vec::new())));
+
+    for how in [Spoilt::Unreadable, Spoilt::Replaced(r#"{"terminals":null,"machines":[]}"#)] {
+        let socket =
+            scratch.core.spoiling_answers(move |method| (method == "terminal.list").then_some(how));
+        let client = HcClient::connect_socket(&socket).unwrap();
+        for error in [
+            client.list(&none).unwrap_err(),
+            client.list_all(&none).unwrap_err(),
+            client.list_with_machines(&none).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "herdr-core did not say which terminals there are");
+            // It is also asked for before something that is then not sent.
+            assert!(!error.may_be_done(), "{how:?}");
+        }
+    }
 }
 
 #[test]

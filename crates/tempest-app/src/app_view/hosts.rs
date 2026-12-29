@@ -403,6 +403,11 @@ impl AppCore {
                 self.apply_machines_update(machines, cx);
                 true
             }
+            // A call can find that out before the connection is marked closed.
+            Err(tempest_hc::HcError::Disconnected) if self.host_generation == generation => {
+                self.forget_machines_answer(cx);
+                false
+            }
             _ => false,
         }
     }

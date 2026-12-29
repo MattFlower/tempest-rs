@@ -3640,6 +3640,19 @@ mod tests {
         core.update(cx, |core, cx| core.apply_machines_update(core.machines.clone(), cx));
         assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
 
+        // A look that finds the connection gone is not one that failed, even if
+        // it is the first to.
+        core.update(cx, |core, cx| {
+            let gone = Err(tempest_hc::HcError::Disconnected);
+            core.take_polled_machines(core.host_generation, gone, cx);
+            assert!(core.host.as_ref().unwrap().is_connected());
+        });
+        let (machine, hint) = automatic(&view, cx);
+        assert_eq!(machine, None);
+        assert!(hint.contains(unknown), "{hint}");
+        core.update(cx, |core, cx| core.apply_machines_update(core.machines.clone(), cx));
+        assert_eq!(automatic(&view, cx).0.as_deref(), Some("box"));
+
         // Without a herdr-core there is nothing to wait for.
         core.update(cx, |core, cx| {
             core.host = None;

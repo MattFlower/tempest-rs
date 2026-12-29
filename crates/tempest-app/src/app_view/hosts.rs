@@ -3573,23 +3573,12 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         let forward_agent =
             !machine.via && core.host_folders.forward_agent_for(&name, &machine.target);
         let (agent_view, agent_machine) = (view.clone(), name.clone());
-        let agent_hint = match (forward_agent, core.agent_forward_status(&name)) {
-            (false, _) if machine.via => {
-                "Only for hosts reached with ssh, not through a command".to_owned()
-            }
-            (false, _) => {
-                "Off by default · lets git there use this Mac's SSH keys (clone, fetch, push)"
-                    .to_owned()
-            }
-            (true, Some(super::agent_forwards::AgentForwardStatus::Active)) => {
-                "Forwarding · git there can use this Mac's SSH keys".to_owned()
-            }
-            (true, Some(super::agent_forwards::AgentForwardStatus::Failed(why))) => {
-                format!("Not forwarding: {why}")
-            }
-            (true, _) if machine.is_connected() => "Starting…".to_owned(),
-            (true, _) => "Forwarded again when the host connects".to_owned(),
-        };
+        let agent_hint = super::agent_forwards::settings_hint(
+            machine,
+            forward_agent,
+            core.agent_forward_status(&name),
+            core.machines_verified,
+        );
         let agent_row = div()
             .pl(px(15.))
             .flex()

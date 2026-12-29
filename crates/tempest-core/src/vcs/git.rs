@@ -593,7 +593,10 @@ impl GitProvider {
             git_dir,
         )?;
         if code != 0 {
-            return Err(VcsError::new(format!("git ls-tree failed: {}", stderr.trim())));
+            return Err(VcsError::new(format!(
+                "git ls-tree failed: {}",
+                crate::redact::without_secrets_in_output(stderr.trim())
+            )));
         }
         for entry in stdout.split(|&byte| byte == 0) {
             let Some(link) = entry.strip_prefix(b"160000 commit ") else { continue };
@@ -653,9 +656,11 @@ impl GitProvider {
             let in_it = ["--git-dir", ".git", "--work-tree", "."];
             match self.run_raw(&[&in_it[..], args].concat(), dir)? {
                 (0, out, _) => Ok(out),
-                (_, _, why) => {
-                    Err(VcsError::new(format!("git {} failed: {}", args[0], why.trim())))
-                }
+                (_, _, why) => Err(VcsError::new(format!(
+                    "git {} failed: {}",
+                    args[0],
+                    crate::redact::without_secrets_in_output(why.trim())
+                ))),
             }
         };
         let mut links = run(&["ls-files", "--stage", "-z"])?;
@@ -665,15 +670,26 @@ impl GitProvider {
         }
         // Key is path without trailing '/'; value is (is_tracked, is_ignored).
         let mut repos: BTreeMap<&[u8], (bool, bool)> = BTreeMap::new();
+        let mut bare_candidates: BTreeSet<&[u8]> = BTreeSet::new();
         for entry in links.split(|&byte| byte == 0) {
             // `160000 <commit> <stage>` in the index, `160000 commit <commit>` in a tree.
             let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else { continue };
-            let Some(link) = entry[..tab].strip_prefix(b"160000 ") else { continue };
-            if scan.check_commits {
-                let link = String::from_utf8_lossy(link.strip_prefix(b"commit ").unwrap_or(link));
-                scan.found.recorded.extend(link.split(' ').next().map(str::to_owned));
+            let path = &entry[tab + 1..];
+            if let Some(link) = entry[..tab].strip_prefix(b"160000 ") {
+                if scan.check_commits {
+                    let link =
+                        String::from_utf8_lossy(link.strip_prefix(b"commit ").unwrap_or(link));
+                    scan.found.recorded.extend(link.split(' ').next().map(str::to_owned));
+                }
+                repos.entry(path).or_default().0 = true;
+            } else if scan.check_commits
+                && (entry[..tab].starts_with(b"100") || entry[..tab].starts_with(b"120"))
+                && let Some(bare) = path.strip_suffix(b"/HEAD").filter(|dir| !dir.is_empty())
+            {
+                // A bare repository whose `HEAD` file or symlink is tracked while
+                // the rest of its folder is ignored will not appear in `ls-files --others`.
+                bare_candidates.insert(bare);
             }
-            repos.entry(&entry[tab + 1..]).or_default().0 = true;
         }
         // Also of those deep in a folder that is ignored.
         let others = ["ls-files", "--others", "--exclude-standard", "-z"];
@@ -681,11 +697,12 @@ impl GitProvider {
         let ignored = run(&[&others[..], &["--ignored"]].concat())?;
         if scan.check_commits {
             // Bare repositories (and separate git dirs) are listed file by file.
-            let bare_candidates: BTreeSet<&[u8]> =
-                bare_candidates_of(&untracked).chain(bare_candidates_of(&ignored)).collect();
+            bare_candidates
+                .extend(bare_candidates_of(&untracked).chain(bare_candidates_of(&ignored)));
             for bare_rel in bare_candidates {
                 let candidate = dir.join(rel_path_from_bytes(bare_rel));
-                if !candidate.join("HEAD").is_file() || !candidate.join("objects").is_dir() {
+                let head = candidate.join("HEAD");
+                if (!head.is_file() && !head.is_symlink()) || !candidate.join("objects").is_dir() {
                     continue;
                 }
                 if !matches!(
@@ -732,7 +749,10 @@ impl GitProvider {
                     &submodule,
                 )?;
                 if code != 0 {
-                    return Err(VcsError::new(format!("git status failed: {}", why.trim())));
+                    return Err(VcsError::new(format!(
+                        "git status failed: {}",
+                        crate::redact::without_secrets_in_output(why.trim())
+                    )));
                 }
                 if !out.is_empty() {
                     scan.found.uncommitted = true;
@@ -2259,6 +2279,30 @@ mod tests {
 
         std::fs::write(meta.join("commondir"), format!("{}\n\n", common.display())).unwrap();
         assert_eq!(common_git_dir(&meta), Some(common.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn nested_git_status_errors_redact_credentials() {
+        let (_guard, root) = scratch();
+        let library = git_repo(&root, "library");
+        let repo = git_repo(&root, "app");
+        let path = root.join("wt");
+        let git = GitProvider::new(&repo, tool("git"));
+        git.create_worktree("wt", &path, Some("wt"), false).unwrap();
+        let setup = format!(
+            "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+             && git clone -q '{}' vendor/lib \
+             && echo '*.txt filter=fail' > vendor/lib/.gitattributes \
+             && git -C vendor/lib config filter.fail.required true \
+             && git -C vendor/lib config filter.fail.clean 'echo cannot reach https://alice:example-token-12345@git.example/repo >&2; exit 1' \
+             && echo two > vendor/lib/file.txt",
+            library.display()
+        );
+        sh(&path, &setup);
+
+        let err = git.submodule_work(&path).unwrap_err();
+        assert!(!err.0.contains("example-token-12345"), "secret leaked: {}", err.0);
+        assert!(!err.0.contains("alice:"), "username leaked: {}", err.0);
     }
 
     #[test]

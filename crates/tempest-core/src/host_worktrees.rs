@@ -2513,9 +2513,10 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 /// prints `G` and the folder of each repository its submodules have, also of those
 /// not checked out just now, and after it `A` and the folder of the one it is or
 /// was in, and of it and of each of its own worktrees `H` and the commit it is on,
-/// if any, and the log of `HEAD`: `L` and what is in the file, or `R` and what git
-/// makes of one that is in no file. `X`, also for the commit, says that this could
-/// not be read, or not all of it. `U` says that an ignored repository in the
+/// if any, and the scrubbed log of `HEAD` (without author names, emails, URLs,
+/// branch names, or commit subjects): `L` and what is in the file, or `R` and what
+/// git makes of one that is in no file. `X`, also for the commit, says that this
+/// could not be read, or not all of it. `U` says that an ignored repository in the
 /// worktree has uncommitted changes. Each ends in a NUL, as does the `.` that comes
 /// last. `!` stands for what could not be looked at, and `S` comes before the
 /// commits of submodules that a repository around them points to, a line for each,
@@ -2524,9 +2525,10 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 /// A submodule that was taken out of the index can still have its repository in its
 /// own directory, so those of the last commit are looked at too, and any repository
 /// that is untracked or ignored: of directories, `ls-files --others` lists no
-/// others, and bare repositories are found by their `HEAD` file. One of those with
-/// its repository outside the worktree can be a worktree of another, which stays;
-/// one whose repository is inside the worktree goes with it.
+/// others, and bare repositories are found by their `HEAD` file (whether tracked,
+/// untracked, or ignored). One of those with its repository outside the worktree
+/// can be a worktree of another, which stays; one whose repository is inside the
+/// worktree goes with it.
 ///
 /// A submodule can be told of twice: git keeps most in the worktree's `modules`,
 /// but one can have its repository in its own directory. The folders are written
@@ -2553,6 +2555,251 @@ set_real() {
   real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
   real=${real%"$nl."}
 }
+unquote() {
+  unquoted=$(printf '%s\n' "$1" | LC_ALL=C awk '
+    {
+      s = $0
+      if (length(s) < 2 || substr(s, 1, 1) != "\"" || substr(s, length(s), 1) != "\"") exit 1
+      s = substr(s, 2, length(s) - 2)
+      out = ""
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != "\\") { out = out c; i++; continue }
+        if (i == n) exit 1
+        e = substr(s, i + 1, 1)
+        if (e == "\\") { out = out "\\"; i += 2 }
+        else if (e == "\"") { out = out "\""; i += 2 }
+        else if (e == "a") { out = out "\a"; i += 2 }
+        else if (e == "b") { out = out "\b"; i += 2 }
+        else if (e == "f") { out = out "\f"; i += 2 }
+        else if (e == "n") { out = out "\n"; i += 2 }
+        else if (e == "r") { out = out "\r"; i += 2 }
+        else if (e == "t") { out = out "\t"; i += 2 }
+        else if (e == "v") { out = out "\v"; i += 2 }
+        else if (substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+          v = substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1)
+          if (v == 0 || v > 255) exit 1
+          out = out sprintf("%c", v)
+          i += 4
+        } else { exit 1 }
+      }
+      printf "%s\n.", out
+    }
+  ') || return 1
+  unquoted=${unquoted%"$nl."}
+}
+# Scrub free-form text (subjects, clone/pull URLs, author names/emails, branch
+# names) from reflog entries on the host so credentials never leave the host.
+scrub_file_log() {
+  [ -s "$1" ] || return 0
+  missing_nl=0
+  if [ -n "$(tail -c 1 -- "$1")" ]; then missing_nl=1; fi
+  LC_ALL=C awk -v missing_nl="$missing_nl" '
+    function is_id(s) {
+      return (length(s) == 40 || length(s) == 64) && s ~ /^[0-9a-f]+$/
+    }
+    function is_when(w,   t, tz) {
+      t = index(w, "\t")
+      tz = t > 0 ? substr(w, 1, t - 1) : w
+      return tz ~ /^ [0-9]+ [+-][0-9][0-9][0-9][0-9]$/
+    }
+    function rindex(s, ch,   p, rem, pos) {
+      pos = 0
+      rem = s
+      while ((p = index(rem, ch)) > 0) {
+        pos += p
+        rem = substr(rem, p + 1)
+      }
+      return pos
+    }
+    function is_end(text,   gt) {
+      gt = rindex(text, ">")
+      return gt > 0 && is_when(substr(text, gt + 1))
+    }
+    function dummy_id(len, avoid,   ch, s) {
+      ch = (substr(avoid, 1, 1) == "0") ? "1" : "0"
+      s = ch ch ch ch ch ch ch ch ch ch
+      s = s s s s
+      if (len == 64) s = s ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch ch
+      return s
+    }
+    function scrub_msg(m, from,   c, act, rest, cmd, tok) {
+      if (m == "") return ""
+      c = index(m, ": ")
+      if (c > 0) {
+        act = substr(m, 1, c - 1)
+        rest = substr(m, c + 2)
+      } else {
+        act = m
+        rest = ""
+      }
+      cmd = act
+      sub(/ .*/, "", cmd)
+      if (cmd == "clone") return c > 0 ? "clone: " : "clone"
+      if (index(m, "commit (initial)") == 1) return "commit (initial)"
+      if (cmd == "reset") return "reset: "
+      if (cmd == "checkout") {
+        if (c > 0 && index(rest, "moving from ") == 1) {
+          tok = substr(rest, 13)
+          sub(/ .*/, "", tok)
+          if (tok == from && is_id(tok)) return "checkout: moving from " tok
+        }
+        return "checkout: "
+      }
+      if (cmd == "merge" || cmd == "pull" || cmd == "rebase") {
+        if (act ~ / \(start\)$/) return cmd " (start): "
+        if (tolower(rest) == "fast-forward") return cmd ": Fast-forward"
+        return "commit: "
+      }
+      return "commit: "
+    }
+    function valid_line(line,   gt, who, when, sp1, sp2, from, to, name, lt, n, parts, i, t, msg, c, act, cmd, has_subj, lt2, before, last, n2, bp, pre, nw, wp, w, to_len, can_name, has_other, sm, out_name) {
+      gt = index(line, ">")
+      if (gt == 0) return 0
+      who = substr(line, 1, gt - 1)
+      when = substr(line, gt + 1)
+      sp1 = index(who, " ")
+      if (sp1 == 0) return 0
+      from = substr(who, 1, sp1 - 1)
+      who = substr(who, sp1 + 1)
+      sp2 = index(who, " ")
+      if (sp2 == 0) return 0
+      to = substr(who, 1, sp2 - 1)
+      name = substr(who, sp2 + 1)
+      to_len = length(to)
+      if (!is_id(from) || !is_id(to) || length(from) != to_len) return 0
+      lt = index(name, "<")
+      if (lt == 0 || index(substr(name, lt + 1), "<") != 0) return 0
+      if (lt != 1 && substr(name, lt - 1, 1) != " ") return 0
+      n = split(name, parts, "[ ]")
+      for (i = 1; i <= n; i++) {
+        if (is_id(parts[i])) return 0
+      }
+      if (!is_when(when)) return 0
+      t = index(when, "\t")
+      msg = t > 0 ? substr(when, t + 1) : ""
+      # Mirror LogEntry::has_another and LogEntry::can_have_another.
+      has_other = 0
+      can_name = 0
+      pre = substr(name, 1, lt - 1)
+      sub(/[ \t]+$/, "", pre)
+      nw = split(pre, wp, "[ ]")
+      for (i = 1; i < nw; i++) {
+        w = wp[i]
+        if (length(w) >= to_len) {
+          if (substr(w, length(w) - to_len + 1) == to) has_other = 1
+          if (is_id(substr(w, length(w) - to_len + 1))) can_name = 1
+        }
+      }
+      has_subj = 0
+      c = index(msg, ": ")
+      if (c > 0) {
+        act = substr(msg, 1, c - 1)
+        cmd = act
+        sub(/ .*/, "", cmd)
+        if (cmd == "commit" || cmd == "cherry-pick" || cmd == "revert" || cmd == "am" || cmd == "rebase" || cmd == "pull") {
+          has_subj = 1
+        }
+      }
+      lt2 = rindex(msg, "\t")
+      if (lt2 > 0) {
+        before = substr(msg, 1, lt2 - 1)
+        last = substr(msg, lt2 + 1)
+        n2 = split(before, bp, "\t")
+        for (i = 1; i <= n2; i++) {
+          if (is_end(bp[i])) has_other = 1
+        }
+      } else {
+        last = msg
+      }
+      if (is_end(last) && !has_subj) has_other = 1
+      if (has_other) return 0
+      out_name = can_name ? ("x" dummy_id(to_len, to) " <>") : "<>"
+      scrubbed = from " " to " " out_name " 0 +0000"
+      if (t > 0) {
+        sm = scrub_msg(msg, from)
+        if (is_end(msg)) sm = sm " > 0 +0000"
+        scrubbed = scrubbed "\t" sm
+      }
+      return 1
+    }
+    {
+      if (NR > 1) printf "\n"
+      if (valid_line($0)) printf "%s", scrubbed
+      else printf "damaged"
+    }
+    END {
+      if (NR > 0 && missing_nl == 0) printf "\n"
+    }
+  ' < "$1"
+}
+scrub_reflog() {
+  LC_ALL=C awk '
+    function is_id(s) {
+      return (length(s) == 40 || length(s) == 64) && s ~ /^[0-9a-f]+$/
+    }
+    function repeat_f(n,   s) {
+      s = "ffffffffffffffffffffffffffffffffffffffff"
+      return (n == 64) ? (s "ffffffffffffffffffffffff") : s
+    }
+    function scrub_msg(m, prev_to, to_len,   c, act, rest, cmd, tok) {
+      if (m == "") return ""
+      c = index(m, ": ")
+      if (c > 0) {
+        act = substr(m, 1, c - 1)
+        rest = substr(m, c + 2)
+      } else {
+        act = m
+        rest = ""
+      }
+      cmd = act
+      sub(/ .*/, "", cmd)
+      if (cmd == "clone") return c > 0 ? "clone: " : "clone"
+      if (index(m, "commit (initial)") == 1) return "commit (initial)"
+      if (cmd == "reset") return "reset: "
+      if (cmd == "checkout") {
+        if (c > 0 && index(rest, "moving from ") == 1) {
+          tok = substr(rest, 13)
+          sub(/ .*/, "", tok)
+          if (is_id(tok)) {
+            if (tok == prev_to) return "checkout: moving from " prev_to
+            return "checkout: moving from " repeat_f(to_len)
+          }
+        }
+        return "checkout: "
+      }
+      if (cmd == "merge" || cmd == "pull" || cmd == "rebase") {
+        if (act ~ / \(start\)$/) return cmd " (start): "
+        if (tolower(rest) == "fast-forward") return cmd ": Fast-forward"
+        return "commit: "
+      }
+      return "commit: "
+    }
+    {
+      t1 = index($0, "\t")
+      if (t1 == 0) { count++; bad[count] = 1; next }
+      to = substr($0, 1, t1 - 1)
+      rest = substr($0, t1 + 1)
+      t2 = index(rest, "\t")
+      if (t2 == 0) { count++; bad[count] = 1; next }
+      at = substr(rest, 1, t2 - 1)
+      if (at !~ /^HEAD@\{[0-9]+\}$/) { count++; bad[count] = 1; next }
+      count++
+      tos[count] = to
+      ats[count] = at
+      msgs[count] = substr(rest, t2 + 1)
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        if (bad[i]) { printf "damaged\n"; continue }
+        prev_to = (i < count && !bad[i + 1]) ? tos[i + 1] : ""
+        printf "%s\t%s\t%s\n", tos[i], ats[i], scrub_msg(msgs[i], prev_to, length(tos[i]))
+      }
+    }
+  '
+}
 head_log() {
   on=$(git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD)
   case $? in
@@ -2564,7 +2811,14 @@ head_log() {
   esac
   printf 'H%s\0' "$on"
   if [ -f "$1/logs/HEAD" ]; then
-    printf L; cat -- "$1/logs/HEAD" || printf '\0X'
+    if [ ! -r "$1/logs/HEAD" ]; then
+      printf X
+    elif ! LC_ALL=C tr -d '\0' < "$1/logs/HEAD" | cmp -s - "$1/logs/HEAD"; then
+      printf '!\0'
+      return 0
+    else
+      printf L; scrub_file_log "$1/logs/HEAD" || printf '\0X'
+    fi
   elif [ -e "$1/logs/HEAD" ] || { [ -e "$1/logs" ] && [ ! -x "$1/logs/" ]; }; then
     printf X
   elif [ -d "$1/reftable" ]; then
@@ -2573,6 +2827,9 @@ head_log() {
     log=$(git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
       --format=%H%x09%gd%x09%gs HEAD --)
     shown=$?
+    if [ -n "$log" ]; then
+      log=$(printf '%s\n' "$log" | scrub_reflog) || shown=1
+    fi
     printf 'R%s' "$log"
     if [ $shown != 0 ] || [ -z "$log" ]; then
       git --git-dir "$1" --work-tree . reflog exists HEAD
@@ -2621,16 +2878,20 @@ cr=$(printf '\r')
 # Said outright, as one whose directory was renamed names the old one.
 in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
 checked_out() (
-  links=$({
+  tracked=$({
     in_it "$1" -c core.quotePath=false ls-files --stage || printf '160000 %s"\n' "$tab"
     if in_it "$1" rev-parse --quiet --verify HEAD > /dev/null; then
       in_it "$1" -c core.quotePath=false ls-tree -r HEAD || printf '160000 %s"\n' "$tab"
     fi
-  } | LC_ALL=C sed -n 's/^160000 //p' | LC_ALL=C sed 's/^commit //')
+  } | LC_ALL=C sed -n \
+    -e 's/^160000 //p' \
+    -e "s/^1[02]0[0-7][0-7][0-7] [^$tab]*$tab\(.*\/HEAD\"\{0,1\}\)$/H\1/p")
+  links=$(printf '%s\n' "$tracked" | LC_ALL=C sed -e '/^H/d' -e 's/^commit //')
   if [ "$need_commits" = 1 ]; then printf 'S%s\0' "$links"; fi
   {
     printf '%s\n' "$links" | LC_ALL=C sed -n "s/^[^$tab]*$tab/T/p"
     if [ "$need_commits" = 1 ]; then
+      printf '%s\n' "$tracked" | LC_ALL=C sed -n 's/^H/B/p'
       { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
         LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/O\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
     fi
@@ -2644,10 +2905,13 @@ checked_out() (
     while IFS= read -r entry; do
       kind=${entry%"${entry#?}"}
       at=${entry#?}
-      case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       if [ "$kind" = B ]; then
+        case $at in
+          '') continue ;;
+          \"*) unquote "$at" || { printf '!\0'; continue; }; at=$unquoted ;;
+        esac
         bare=${at%/HEAD}
-        [ -f "$1/$bare/HEAD" ] && [ -d "$1/$bare/objects" ] || continue
+        { [ -f "$1/$bare/HEAD" ] || [ -L "$1/$bare/HEAD" ]; } && [ -d "$1/$bare/objects" ] || continue
         git -C "$1/$bare" rev-parse --resolve-git-dir . > /dev/null 2>&1 || continue
         dir=$(git -C "$1/$bare" --git-dir . rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
         set_real "$dir" || { printf '!\0'; continue; }
@@ -2660,6 +2924,7 @@ checked_out() (
         fi
         continue
       fi
+      case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       at=${at%/}
       [ -e "$1/$at/.git" ] || continue
       if [ "$kind" = I ] && [ "$need_uncommitted" = 1 ]; then
@@ -5547,6 +5812,67 @@ mod tests {
             assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
             assert!(Path::new(&at).join("draft.txt").exists());
         }
+    }
+
+    #[test]
+    fn host_submodule_scan_scrubs_credentials_from_reflogs_before_sending() {
+        use std::sync::Mutex;
+
+        struct Recording<'a> {
+            inner: &'a Scratch,
+            captured: Mutex<String>,
+        }
+
+        impl HostRunner for Recording<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                let out = self.inner.run(argv, cwd, within)?;
+                if argv.first() == Some(&"/bin/sh") {
+                    self.captured.lock().unwrap().push_str(&out.stdout);
+                }
+                Ok(out)
+            }
+        }
+
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let at = format!("{home}/task");
+        sh(
+            &runner,
+            &home,
+            &format!("git clone -q {remote} app && git -C app worktree add -q {at}"),
+        );
+        // Put credentials in commit subjects and reflog entries of both an
+        // ignored clone and an ignored bare repository, plus a checkout from a
+        // 40-hex branch name whose tip has a different object ID.
+        let secret = "example-secret-token-98765";
+        let hex_branch = "0123456789abcdef0123456789abcdef01234567";
+        let setup = format!(
+            "echo vendor/ > .gitignore && git add .gitignore && git commit -q -m ignore \
+             && git clone -q {remote} vendor/lib \
+             && git -C vendor/lib checkout -q -b {hex_branch} \
+             && git -C vendor/lib commit -q --allow-empty -m 'retry https://alice:{secret}@git.example/repo' \
+             && git -C vendor/lib checkout -q main \
+             && git clone -q --bare {remote} vendor/cache.git \
+             && mkdir -p vendor/cache.git/logs \
+             && sha=$(git --git-dir vendor/cache.git rev-parse HEAD) \
+             && printf '%s %s Alice <alice:{secret}@example.com> 1700000000 +0000\\tcommit: retry https://alice:{secret}@git.example/repo\\n' \"$sha\" \"$sha\" > vendor/cache.git/logs/HEAD"
+        );
+        sh(&runner, &at, &setup);
+
+        let recording = Recording { inner: &runner, captured: Mutex::new(String::new()) };
+        let work = submodule_work(&recording, &at).unwrap();
+        assert_eq!(work, SubmoduleWork { commits: true, uncommitted: false });
+
+        let stdout = recording.captured.lock().unwrap();
+        assert!(!stdout.contains(secret), "secret leaked over host stdout: {stdout}");
+        assert!(!stdout.contains("alice:"), "username leaked over host stdout: {stdout}");
+        assert!(!stdout.contains("Alice"), "author name leaked over host stdout: {stdout}");
+        assert!(!stdout.contains(hex_branch), "hex branch name leaked over host stdout: {stdout}");
     }
 
     #[test]

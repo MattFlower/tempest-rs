@@ -1077,13 +1077,15 @@ fn parse_untracked_options_from_raw(
     }
 }
 
+/// What to say of an error of herdr-core's. Its own words can have an address in
+/// them, or a folder named after one, and so a password.
 pub fn hc_error(machine: &str, error: HcError) -> String {
     match error.kind() {
         Some("unavailable") => format!("{machine} is out of reach."),
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => error.to_string(),
+        _ => tempest_core::redact::without_secrets(&error.to_string()),
     }
 }
 
@@ -4842,6 +4844,16 @@ mod tests {
         assert_eq!(GitChanges::on_host(&git).status().unwrap_err().0, why);
         assert_eq!(std::fs::read_to_string(folder.join("a.txt")).unwrap(), "one\n");
         assert!(!folder.join("new.txt").exists());
+    }
+
+    #[test]
+    fn what_the_core_says_is_shown_without_passwords() {
+        let error = HcError::Refused {
+            kind: "blocked".into(),
+            message: "Cannot open https://sam:demo-pass@example.test/repo".into(),
+        };
+        let said = hc_error("box", error);
+        assert!(said.contains("example.test/repo") && !said.contains("demo-pass"), "{said}");
     }
 
     #[test]

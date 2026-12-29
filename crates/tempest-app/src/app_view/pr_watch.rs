@@ -2464,18 +2464,29 @@ impl AppCore {
         }
 
         // 2. If GitHub's detail gives a same-repository head branch and a
-        // single known worktree is checked out on that exact branch, prefer it
-        // ahead of any transcript mention from another worktree.
+        // single known worktree of that repository is checked out on that exact
+        // branch, prefer it ahead of any transcript mention from another
+        // worktree. Another repository can have a branch of the same name.
         if let Some(detail) = detail
             && !detail.is_cross_repository
             && !detail.head_ref_name.is_empty()
         {
+            let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
+            let is_of_repository = |path: &str| {
+                self.worktrees
+                    .values()
+                    .flatten()
+                    .find(|worktree| worktree.path == path)
+                    .and_then(|worktree| self.repo_remotes.get(&worktree.repo_path))
+                    .is_some_and(|slugs| slugs.contains(&slug))
+            };
             let mut branch_matches: Vec<&str> = self
                 .sidebar_info
                 .iter()
                 .filter(|(path, info)| {
                     self.is_known_worktree(path)
                         && info.bookmark_name.as_deref() == Some(detail.head_ref_name.as_str())
+                        && is_of_repository(path)
                 })
                 .map(|(path, _)| path.as_str())
                 .collect();
@@ -4386,6 +4397,41 @@ esac
                 !core.pr_is_done(reopened_url),
                 "fresh Open status overrides older finished flag"
             );
+        });
+    }
+
+    /// A branch of the same name in another repository does not make a worktree
+    /// the pull request's.
+    #[gpui_kit::test]
+    fn a_pull_request_is_matched_to_its_branch_only_in_its_own_repository(cx: &mut TestAppContext) {
+        use super::super::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let branch = "feature/login";
+        git(&scratch.repo, &["checkout", "-q", "-b", branch]);
+        git(&scratch.repo, &["remote", "add", "origin", "git@github.com:Acme/Mobile.git"]);
+        core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
+        eventually(cx, "the branch and remotes are read", |cx| {
+            core.read_with(cx, |core, _| {
+                let info = core.sidebar_info.get(&scratch.worktree);
+                info.is_some_and(|info| info.bookmark_name.as_deref() == Some(branch))
+                    && core.repo_remotes.values().any(|slugs| !slugs.is_empty())
+            })
+        });
+        core.update(cx, |core, _| {
+            let found = |core: &super::AppCore, owner: &str, repo: &str| {
+                let mut detail = pr(7, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = (owner.to_owned(), repo.to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/{owner}/{repo}/pull/7");
+                core.pr_worktree_path_for_detail(&url, Some(&detail))
+            };
+            assert_eq!(found(core, "acme", "server"), None);
+            assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
+            // Not known yet: no reason to take it for that one.
+            core.repo_remotes.clear();
+            assert_eq!(found(core, "acme", "mobile"), None);
         });
     }
 

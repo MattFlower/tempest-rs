@@ -291,6 +291,18 @@ fn hide_with_unescaped(
     if hidden == plain { written } else { hidden }
 }
 
+/// The address of a page, and nothing else, without its sign-in, its query and
+/// fragment, and the parts of its path that look like a token. Where its sign-in
+/// can be is known, so an `@` further on stays: `/package/@types/node`.
+pub fn page_without_secrets(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return without_secrets(url);
+    };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{}", without_query_and_tokens(&format!("{host}{path}")))
+}
+
 /// [`without_secrets`], for what a script printed, or a name that can be
 /// anything: also of an address written with `https:\/\/` (or `https:\/`), as
 /// JSON may have it, which that would not know for one.
@@ -367,4 +379,25 @@ pub fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pages_address_is_shown_without_what_gives_access() {
+        for (url, shown) in [
+            ("https://u:pw@x.test/a?k=demo#top", "https://x.test/a?…"),
+            ("https://u:p@w@x.test", "https://x.test"),
+            ("https://x.test?next=a@b.c", "https://x.test?…"),
+            ("https://x.test/a#key=demo", "https://x.test/a#…"),
+            ("https://hooks.test/T0/a1b2c3d4e5f6a7b8c9d0", "https://hooks.test/T0/…"),
+            ("https://npm.test/package/@types/node", "https://npm.test/package/@types/node"),
+            ("http://localhost:5173/", "http://localhost:5173/"),
+            ("not a url", "not a url"),
+        ] {
+            assert_eq!(page_without_secrets(url), shown, "{url}");
+        }
+    }
 }

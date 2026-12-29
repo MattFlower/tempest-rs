@@ -1267,6 +1267,16 @@ impl AppCore {
                             }
                         }
                         let mut cached_remotes: Option<Vec<(String, String)>> = None;
+                        // A branch that goes to a fork is not the one of that
+                        // name in the repository asked about.
+                        let branches: Vec<String> =
+                            heads.iter().map(|(_, head)| head.clone()).collect();
+                        let slugs = review::branch_slugs(&tools, &repo_path, &branches);
+                        let goes_elsewhere = |head: &str| {
+                            slugs.get(head).zip(open.as_ref()).is_some_and(|(slugs, open)| {
+                                !slugs.contains(&open.owner_repo.to_lowercase())
+                            })
+                        };
                         for (wt, head_before) in heads {
                             // 1. Persisted Git PR checkout link matching the current branch.
                             if let Some(link) = pr_checkouts.get(&wt)
@@ -1295,7 +1305,9 @@ impl AppCore {
                             //    query so additional open PRs (and PRs on branches that look like
                             //    `tempest/pr-…`) are never hidden by the 500-PR page cap.
                             let ordinary_branch_prs = if let Some(open) = open.as_ref() {
-                                if open.truncated {
+                                if goes_elsewhere(&head_before) {
+                                    Some(Vec::new())
+                                } else if open.truncated {
                                     match detail::open_branch_prs_for_head(
                                         &tools,
                                         &open.owner_repo,
@@ -2466,20 +2478,15 @@ impl AppCore {
         // 2. If GitHub's detail gives a same-repository head branch and a
         // single known worktree of that repository is checked out on that exact
         // branch, prefer it ahead of any transcript mention from another
-        // worktree. Another repository can have a branch of the same name.
+        // worktree. Another repository can have a branch of the same name, also
+        // one this has as a remote: the original of a fork.
         if let Some(detail) = detail
             && !detail.is_cross_repository
             && !detail.head_ref_name.is_empty()
         {
             let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
-            let is_of_repository = |path: &str| {
-                self.worktrees
-                    .values()
-                    .flatten()
-                    .find(|worktree| worktree.path == path)
-                    .and_then(|worktree| self.repo_remotes.get(&worktree.repo_path))
-                    .is_some_and(|slugs| slugs.contains(&slug))
-            };
+            let is_of_repository =
+                |path: &str| self.branch_repos.get(path).is_some_and(|slugs| slugs.contains(&slug));
             let mut branch_matches: Vec<&str> = self
                 .sidebar_info
                 .iter()
@@ -4418,7 +4425,7 @@ esac
             core.read_with(cx, |core, _| {
                 let info = core.sidebar_info.get(&scratch.worktree);
                 info.is_some_and(|info| info.bookmark_name.as_deref() == Some(branch))
-                    && core.repo_remotes.values().any(|slugs| !slugs.is_empty())
+                    && core.branch_repos.values().any(|slugs| !slugs.is_empty())
             })
         });
         core.update(cx, |core, cx| {
@@ -4432,9 +4439,9 @@ esac
             assert_eq!(found(core, "acme", "server"), None);
             assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
             // Not known yet: no reason to take it for that one.
-            let remotes = std::mem::take(&mut core.repo_remotes);
+            let repos = std::mem::take(&mut core.branch_repos);
             assert_eq!(found(core, "acme", "mobile"), None);
-            core.repo_remotes = remotes;
+            core.branch_repos = repos;
 
             // Nor does the branch make one just mentioned the session's own.
             core.pr_viewer = Some("me".into());
@@ -4457,11 +4464,35 @@ esac
                 assert_eq!((watch.auto_fix, watch.merge_when_ready), (is_watched, is_watched));
             }
         });
+        // A fork's branch is not the original's, though that is a remote too.
+        let original = "https://github.com/original/mobile";
+        git(&scratch.repo, &["remote", "add", "upstream", original]);
+        git(&scratch.repo, &["update-ref", &format!("refs/remotes/upstream/{branch}"), "HEAD"]);
+        git(&scratch.repo, &["config", &format!("branch.{branch}.remote"), "origin"]);
+        let merge = format!("refs/heads/{branch}");
+        git(&scratch.repo, &["config", &format!("branch.{branch}.merge"), &merge]);
+        let applied = core.update(cx, |core, cx| {
+            core.refresh_sidebar_info(cx);
+            core.sidebar_info_gen
+        });
+        eventually(cx, "the remotes are read again", |cx| {
+            core.read_with(cx, |core, _| core.sidebar_info_applied_gen >= applied)
+        });
+        core.read_with(cx, |core, _| {
+            let found = |owner: &str| {
+                let mut detail = pr(10, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = (owner.to_owned(), "mobile".to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/{owner}/mobile/pull/10");
+                core.pr_worktree_path_for_detail(&url, Some(&detail))
+            };
+            assert_eq!((found("original"), found("acme")), (None, Some(scratch.worktree.clone())));
+        });
         // One whose remotes can no longer be read is of no repository.
         std::fs::rename(scratch.repo.join(".git"), scratch.repo.join("gone")).unwrap();
         core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
         eventually(cx, "the remotes are forgotten", |cx| {
-            core.read_with(cx, |core, _| core.repo_remotes.values().all(Vec::is_empty))
+            core.read_with(cx, |core, _| core.branch_repos.values().all(Vec::is_empty))
         });
     }
 
@@ -4938,6 +4969,16 @@ esac
                 Some(bg_worktree.as_str())
             );
         });
+
+        // Pushed to a fork, the branch is not the one of that name in `origin`.
+        git(&scratch.repo, &["remote", "add", "fork", "https://github.com/me/demo.git"]);
+        for (remote, count) in [("fork", 0), ("origin", 2)] {
+            git(&scratch.repo, &["config", "branch.feat/multi.pushRemote", remote]);
+            core.update(cx, |core, cx| core.discover_branch_prs(cx));
+            eventually(cx, "the branch's pull requests are those of its repository", |cx| {
+                core.read_with(cx, |core, _| core.sidebar_open_prs(&bg_worktree).len() == count)
+            });
+        }
 
         // Once GitHub no longer returns open PRs for the branch, the next scan clears them.
         std::fs::write(&state_file, "[]").unwrap();

@@ -94,30 +94,47 @@ pub(super) enum SidebarInfoUpdate {
         created_at_ms: Option<i64>,
         last_modified_at_ms: Option<i64>,
     },
-    /// Of a repository, by its path: those on GitHub its remotes lead to.
-    Remotes(Vec<String>),
+    /// The repositories on GitHub (`owner/repo`, in lower case) that the
+    /// worktree's branch is pushed to.
+    BranchRepos(Vec<String>),
 }
 
-/// The GitHub repositories (`owner/repo`, in lower case) of the remotes, those
-/// pushed to among them, of the repositories at `paths`. None of one that cannot
-/// be read: what was read before may no longer be so.
-fn repo_remotes(
+/// What `targets` have to say of each worktree, and of the repositories its
+/// branch is pushed to: of none when that cannot be told, as what was read before
+/// may no longer be so.
+fn read_sidebar_targets(
     tools: &tempest_core::pr::Tools,
-    paths: impl IntoIterator<Item = String>,
+    targets: Vec<tempest_core::worktree::SidebarTarget>,
 ) -> Vec<(String, SidebarInfoUpdate)> {
-    let of = |path: String| {
-        let folder = std::path::Path::new(&path);
-        let slugs = if folder.join(".git").exists() {
-            tempest_core::pr::review::repo_slugs(tools, folder)
-        } else {
-            // Jujutsu's alone: Git would answer for a repository around it.
-            let remotes = tempest_core::pr::list_repo_remotes(tools, folder).unwrap_or_default();
-            let lines: Vec<_> = remotes.iter().map(|(name, url)| format!("{name} {url}")).collect();
-            tempest_core::pr::review::parse_remote_slugs(&lines.join("\n"))
+    let mut infos = Vec::new();
+    let mut by_repo: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    for target in targets {
+        let path = target.worktree_path.clone();
+        let entry = match target.info() {
+            Some(info) => SidebarInfoUpdate::Full(info),
+            None => {
+                let (created_at_ms, last_modified_at_ms) = target.timestamps();
+                SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms }
+            }
         };
-        (path, SidebarInfoUpdate::Remotes(slugs))
-    };
-    paths.into_iter().map(of).collect()
+        let branch = match &entry {
+            SidebarInfoUpdate::Full(info) => info.bookmark_name.clone(),
+            _ => None,
+        };
+        by_repo.entry(target.repo_path).or_default().push((path.clone(), branch));
+        infos.push((path, entry));
+    }
+    for (repo, worktrees) in by_repo {
+        let branches: Vec<String> =
+            worktrees.iter().filter_map(|(_, branch)| branch.clone()).collect();
+        let slugs =
+            tempest_core::pr::review::branch_slugs(tools, std::path::Path::new(&repo), &branches);
+        infos.extend(worktrees.into_iter().map(|(path, branch)| {
+            let slugs = branch.and_then(|branch| slugs.get(&branch).cloned()).unwrap_or_default();
+            (path, SidebarInfoUpdate::BranchRepos(slugs))
+        }));
+    }
+    infos
 }
 
 struct HostTimestampBatches {
@@ -496,9 +513,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
-    /// The GitHub repositories of each repository's remotes, by its path: read
-    /// with the branches in `sidebar_info`.
-    pub(super) repo_remotes: HashMap<String, Vec<String>>,
+    /// The GitHub repositories each worktree's branch is pushed to, by the
+    /// worktree's path: read with the branches in `sidebar_info`.
+    pub(super) branch_repos: HashMap<String, Vec<String>>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -1217,7 +1234,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
-            repo_remotes: HashMap::new(),
+            branch_repos: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -3617,27 +3634,8 @@ impl AppCore {
                                 let changes = manager.check_for_worktree_changes();
                                 (changes, manager.repos(), manager.sidebar_targets())
                             };
-                            let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
-                                .into_iter()
-                                .map(|target| {
-                                    let path = target.worktree_path.clone();
-                                    let entry = match target.info() {
-                                        Some(info) => SidebarInfoUpdate::Full(info),
-                                        None => {
-                                            let (created_at_ms, last_modified_at_ms) =
-                                                target.timestamps();
-                                            SidebarInfoUpdate::TimestampsOnly {
-                                                created_at_ms,
-                                                last_modified_at_ms,
-                                            }
-                                        }
-                                    };
-                                    (path, entry)
-                                })
-                                .collect();
+                            let mut infos = read_sidebar_targets(&tools, targets);
                             infos.extend(collect_host_worktree_timestamps(host_batches));
-                            let paths_of_repos = repos.iter().map(|repo| repo.path.clone());
-                            infos.extend(repo_remotes(&tools, paths_of_repos));
                             // Before the links: a ticket is linked first.
                             let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                             let issue_links = IssueLinksOnDisk::read(&paths);
@@ -4547,8 +4545,8 @@ impl AppCore {
         };
         for (path, entry) in infos {
             let entry = match entry {
-                SidebarInfoUpdate::Remotes(slugs) => {
-                    self.repo_remotes.insert(path, slugs);
+                SidebarInfoUpdate::BranchRepos(slugs) => {
+                    self.branch_repos.insert(path, slugs);
                     continue;
                 }
                 entry => entry,
@@ -4570,7 +4568,7 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
-                SidebarInfoUpdate::Remotes(_) => {}
+                SidebarInfoUpdate::BranchRepos(_) => {}
             }
         }
     }
@@ -4647,29 +4645,9 @@ impl AppCore {
             let infos = cx
                 .background_executor()
                 .spawn(async move {
-                    let (repos, targets) = {
-                        let manager = manager.lock();
-                        (manager.repos(), manager.sidebar_targets())
-                    };
-                    let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
-                        .into_iter()
-                        .map(|target| {
-                            let path = target.worktree_path.clone();
-                            let entry = match target.info() {
-                                Some(info) => SidebarInfoUpdate::Full(info),
-                                None => {
-                                    let (created_at_ms, last_modified_at_ms) = target.timestamps();
-                                    SidebarInfoUpdate::TimestampsOnly {
-                                        created_at_ms,
-                                        last_modified_at_ms,
-                                    }
-                                }
-                            };
-                            (path, entry)
-                        })
-                        .collect();
+                    let targets = manager.lock().sidebar_targets();
+                    let mut infos = read_sidebar_targets(&tools, targets);
                     infos.extend(collect_host_worktree_timestamps(host_batches));
-                    infos.extend(repo_remotes(&tools, repos.into_iter().map(|repo| repo.path)));
                     infos
                 })
                 .await;

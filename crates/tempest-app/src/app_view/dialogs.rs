@@ -29,7 +29,7 @@ use tempest_core::types::{
     AgentKind, SUBMODULE_COMMITS, ScriptOutputBehavior, UNCOMMITTED_CHANGES, VcsType,
 };
 use tempest_core::vcs::{
-    BranchAt, BranchOption, DIRTY_WORKTREE_ERROR, SUBMODULE_COMMITS_ERROR, VcsError,
+    BranchAt, BranchOption, DIRTY_WORKTREE_ERROR, SUBMODULE_COMMITS_ERROR, SubmoduleWork, VcsError,
 };
 use tempest_core::worktree::{
     ArchiveScript, NotArchived, SourceRepo, UnsavedWork, Worktree, holds,
@@ -1114,8 +1114,10 @@ impl AppView {
                         let target = manager.sidebar_target(&worktree_path).filter(|_| !from_keep);
                         (manager.deletable_branch(&worktree_path), target)
                     };
-                    let changed = target.as_ref().and_then(|it| it.has_uncommitted_changes().ok());
-                    let commits = target.and_then(|it| it.has_commits_only_in_submodules().ok());
+                    let outer = target.as_ref().and_then(|it| it.has_uncommitted_changes().ok());
+                    let work = target.and_then(|it| it.submodule_work().ok());
+                    let changed = SubmoduleWork::uncommitted_with(work, outer);
+                    let commits = work.map(|it| it.commits);
                     (deletable, changed, commits)
                 })
                 .await;

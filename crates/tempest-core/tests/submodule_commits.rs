@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use tempest_core::config::PathResolver;
 use tempest_core::host_worktrees::{self, HostRunner, RunOutput};
-use tempest_core::vcs::{GitProvider, Tool, VcsProvider};
+use tempest_core::vcs::{GitProvider, SubmoduleWork, Tool, VcsProvider};
 
 /// A host that is this machine.
 struct Here;
@@ -820,5 +820,247 @@ fn submodule_commits_reftable_reflog_expiry_and_damage() {
         let app = root.join(format!("app-{name}"));
         assert_eq!(provider.has_commits_only_in_submodules(&app).ok(), expected, "{name}");
         assert_eq!(on_host(&app).ok(), expected, "on a host: {name}");
+    }
+}
+
+/// All four ignored-repository cases from TEM-223, checked here and on a host:
+/// bare repositories, uncommitted edits, separate Git directories inside the
+/// worktree, and deinitialized submodules of ignored clones.
+#[test]
+fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
+    let on_host = |path: &Path| host_worktrees::submodule_work(&Here, path.to_str().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let sh = |dir: &Path, script: &str| {
+        let script = format!(
+            "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+             GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=t \
+             GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=t@e.test \
+             GIT_CONFIG_KEY_2=protocol.file.allow GIT_CONFIG_VALUE_2=always \
+             GIT_CONFIG_KEY_3=commit.gpgsign GIT_CONFIG_VALUE_3=false\n\
+             new() {{ git commit -q --allow-empty -m \"$1\"; }}
+             {script}"
+        );
+        let mut shell = std::process::Command::new("sh");
+        let out = shell.args(["-c", &script]).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    sh(
+        &root,
+        "git init -q -b main lib; cd lib; echo base > a.txt; git add a.txt; git commit -q -m base; cd ..
+         git init -q -b main app; cd app; new first
+         echo vendor/ > .gitignore; git add .gitignore; new ignore
+         git submodule --quiet add file://$PWD/../lib sub; new sub",
+    );
+    let search = PathResolver::with_search_path(std::env::var("PATH").unwrap_or_default());
+    let git = Tool::new("git", None, search);
+    let provider = GitProvider::new(&root.join("app"), git);
+    let work = |commits, uncommitted| SubmoduleWork { commits, uncommitted };
+
+    let cases = [
+        // Case 1: bare repositories
+        (
+            "a bare repository in an ignored folder with a local commit",
+            "git init -q --bare vendor/cache.git
+             git -C ../lib push -q \"$PWD/vendor/cache.git\" main:refs/heads/only-here",
+            work(true, false),
+        ),
+        (
+            "a bare clone in an ignored folder with no remote-tracking refs",
+            "git clone -q --bare ../lib vendor/cache.git",
+            work(true, false),
+        ),
+        (
+            "a bare repository in an ignored folder whose commits are all on its remote",
+            "git init -q --bare vendor/cache.git
+             git --git-dir vendor/cache.git remote add origin ../lib
+             git --git-dir vendor/cache.git fetch -q origin
+             git --git-dir vendor/cache.git update-ref refs/heads/main refs/remotes/origin/main",
+            work(false, false),
+        ),
+        (
+            "an empty bare repository in an ignored folder",
+            "git init -q --bare vendor/empty.git",
+            work(false, false),
+        ),
+        (
+            "an untracked bare repository with a local commit",
+            "git clone -q --bare ../lib cache.git",
+            work(true, false),
+        ),
+        (
+            "a bare repository inside an ignored clone",
+            "git clone -q ../lib vendor/lib
+             echo cache.git/ >> vendor/lib/.git/info/exclude
+             git clone -q --bare ../lib vendor/lib/cache.git",
+            work(true, false),
+        ),
+        (
+            "a non-git folder in an ignored folder that has HEAD and objects",
+            "mkdir -p vendor/fake/objects vendor/fake/refs
+             echo not-a-git-repo > vendor/fake/HEAD",
+            work(false, false),
+        ),
+        (
+            "a symlink in an ignored folder to a bare repository outside the worktree",
+            "git clone -q --bare ../lib ../outside-bare-$$.git
+             mkdir -p vendor
+             ln -s \"$PWD/../outside-bare-$$.git\" vendor/link.git",
+            work(false, false),
+        ),
+        // Case 2: uncommitted edits in ignored repositories
+        (
+            "an edited tracked file in an ignored repository",
+            "git clone -q ../lib vendor/lib; echo edited >> vendor/lib/a.txt",
+            work(false, true),
+        ),
+        (
+            "a staged file in an ignored repository",
+            "git clone -q ../lib vendor/lib; echo staged > vendor/lib/b.txt
+             git -C vendor/lib add b.txt",
+            work(false, true),
+        ),
+        (
+            "an untracked file in an ignored repository",
+            "git clone -q ../lib vendor/lib; echo draft > vendor/lib/draft.txt",
+            work(false, true),
+        ),
+        (
+            "both a stash and an edited file in an ignored repository",
+            "git clone -q ../lib vendor/lib
+             echo stashed >> vendor/lib/a.txt; git -C vendor/lib stash -q
+             echo edited >> vendor/lib/a.txt",
+            work(true, true),
+        ),
+        (
+            "an edited file in a tracked submodule of an ignored repository",
+            "git clone -q ../lib vendor/lib
+             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib commit -q -m dep
+             git -C vendor/lib push -q origin HEAD:refs/heads/with-dep
+             git -C ../lib branch -q -D with-dep
+             echo edited >> vendor/lib/dep/a.txt",
+            work(false, true),
+        ),
+        (
+            "an edited file in an ignored repository inside a tracked submodule",
+            "echo ignored/ >> $(git -C sub rev-parse --git-path info/exclude)
+             git clone -q ../lib sub/ignored/inner
+             echo edited >> sub/ignored/inner/a.txt",
+            work(false, true),
+        ),
+        (
+            "an ignored file inside an ignored repository",
+            "git clone -q ../lib vendor/lib
+             echo build/ >> vendor/lib/.git/info/exclude
+             mkdir vendor/lib/build; echo out > vendor/lib/build/out.o",
+            work(false, false),
+        ),
+        (
+            "an edited file in an ignored linked worktree of a repository that stays",
+            "git init -q -b main ../kept-edit-$$; cd ../kept-edit-$$
+             echo base > a.txt; git add a.txt; git commit -q -m own
+             git worktree add -q --detach \"$OLDPWD/vendor/beside\"
+             echo edited >> \"$OLDPWD/vendor/beside/a.txt\"",
+            work(false, true),
+        ),
+        // Case 3: separate Git directory elsewhere in the same worktree
+        (
+            "an ignored repository with a separate git directory in the same worktree and a stash",
+            "git clone -q --separate-git-dir vendor/metadata ../lib vendor/lib
+             echo stashed >> vendor/lib/a.txt; git -C vendor/lib stash -q",
+            work(true, false),
+        ),
+        (
+            "an ignored repository with a separate git directory in the same worktree and nothing own",
+            "git clone -q --separate-git-dir vendor/metadata ../lib vendor/lib",
+            work(false, false),
+        ),
+        (
+            "an ignored repository with a relative gitdir file pointing inside the worktree",
+            "git clone -q --separate-git-dir vendor/metadata ../lib vendor/lib
+             printf 'gitdir: ../metadata\\n' > vendor/lib/.git
+             echo stashed >> vendor/lib/a.txt; git -C vendor/lib stash -q",
+            work(true, false),
+        ),
+        (
+            "an ignored repository with a separate git directory outside the worktree",
+            "git clone -q --separate-git-dir ../outside-meta-$$ ../lib vendor/lib
+             echo stashed >> vendor/lib/a.txt; git -C vendor/lib stash -q",
+            work(false, false),
+        ),
+        (
+            "an ignored repository with a newline in its external gitdir path and an edited ignored child",
+            "meta=$(printf '../meta\\nstore-%s' \"$$\")
+             git clone -q --separate-git-dir \"$meta\" ../lib vendor/lib
+             echo child/ >> \"$meta/info/exclude\"
+             git clone -q ../lib vendor/lib/child
+             echo edited >> vendor/lib/child/a.txt",
+            work(false, true),
+        ),
+        (
+            "a clean ignored linked worktree of a repository that stays",
+            "git init -q -b main ../kept-clean-$$; cd ../kept-clean-$$; new own
+             git worktree add -q --detach \"$OLDPWD/vendor/beside\"",
+            work(false, false),
+        ),
+        (
+            "a linked worktree of an ignored clone inside the same worktree with a commit",
+            "git clone -q ../lib vendor/main
+             git -C vendor/main worktree add -q --detach \"$PWD/vendor/wt\"
+             git -C vendor/wt commit -q --allow-empty -m own",
+            work(true, false),
+        ),
+        (
+            "a clean linked worktree of an ignored clone inside the same worktree",
+            "git clone -q ../lib vendor/main
+             git -C vendor/main worktree add -q --detach \"$PWD/vendor/wt\"",
+            work(false, false),
+        ),
+        // Case 4: deinitialized submodule of an ignored clone
+        (
+            "a deinitialized submodule of an ignored clone with a stash",
+            "git clone -q ../lib vendor/lib
+             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib commit -q -m dep
+             git -C vendor/lib push -q origin HEAD:refs/heads/with-dep-4
+             git -C ../lib branch -q -D with-dep-4
+             echo stashed >> vendor/lib/dep/a.txt; git -C vendor/lib/dep stash -q
+             git -C vendor/lib submodule --quiet deinit -f dep",
+            work(true, false),
+        ),
+        (
+            "a deinitialized submodule of an ignored clone with nothing of its own",
+            "git clone -q ../lib vendor/lib
+             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib commit -q -m dep
+             git -C vendor/lib push -q origin HEAD:refs/heads/with-dep-clean
+             git -C ../lib branch -q -D with-dep-clean
+             git -C vendor/lib submodule --quiet deinit -f dep",
+            work(false, false),
+        ),
+        (
+            "a deinitialized submodule of an ignored separate-git-dir clone with a stash",
+            "git clone -q --separate-git-dir vendor/metadata ../lib vendor/lib
+             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib commit -q -m dep
+             git -C vendor/lib push -q origin HEAD:refs/heads/with-dep-sep
+             git -C ../lib branch -q -D with-dep-sep
+             echo stashed >> vendor/lib/dep/a.txt; git -C vendor/lib/dep stash -q
+             git -C vendor/lib submodule --quiet deinit -f dep",
+            work(true, false),
+        ),
+    ];
+
+    for (number, (what, script, expected)) in cases.into_iter().enumerate() {
+        let path = root.join(format!("wt-{number}"));
+        let add = format!(
+            "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
+            path.display()
+        );
+        sh(&root.join("app"), &add);
+        sh(&path, script);
+        assert_eq!(provider.submodule_work(&path), Ok(expected), "{what}");
+        assert_eq!(on_host(&path), Ok(expected), "on a host: {what}");
     }
 }

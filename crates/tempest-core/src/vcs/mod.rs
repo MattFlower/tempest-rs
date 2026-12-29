@@ -13,7 +13,7 @@ mod jj;
 pub mod jj_changes;
 
 pub use git::GitProvider;
-pub(crate) use git::{has_own_commits, log_of_reflog};
+pub(crate) use git::{LogText, has_own_commits};
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::ffi::OsStr;
@@ -55,6 +55,12 @@ pub struct VcsError(pub String);
 impl VcsError {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
+    }
+}
+
+impl From<String> for VcsError {
+    fn from(message: String) -> Self {
+        Self(message)
     }
 }
 

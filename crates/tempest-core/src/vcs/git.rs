@@ -1,8 +1,9 @@
 //! Git: worktrees are worktrees.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::diff_filter::{
     LinguistAttrOverride, encode_nul_byte_paths, linguist_attrs_at,
@@ -607,22 +608,32 @@ impl GitProvider {
             dirs.extend(worktrees.flatten().map(|it| it.path()).filter(|it| it.is_dir()));
         }
         let logs = dirs.iter().map(|dir| match std::fs::read(dir.join("logs/HEAD")) {
-            Ok(log) => String::from_utf8_lossy(&log).into_owned(),
-            Err(_) if dir.join("reftable").is_dir() => self.reftable_log(dir, dir != git_dir),
-            Err(_) => String::new(),
+            Ok(log) => Ok(LogText::File(String::from_utf8_lossy(&log).into_owned())),
+            Err(error)
+                if !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                Err(VcsError::new(format!("{}: {error}", dir.join("logs/HEAD").display())))
+            }
+            Err(_) if dir.join("reftable").is_dir() => self.reflog(dir),
+            Err(_) => Ok(LogText::File(String::new())),
         });
-        has_own_commits(run, &logs.collect::<Vec<String>>(), recorded)
+        has_own_commits(run, &logs.collect::<Result<Vec<_>, _>>()?, recorded)
     }
 
-    /// The log of `HEAD` where it is in no file ([`log_of_reflog`]). Empty if git
-    /// cannot read it.
-    fn reftable_log(&self, git_dir: &Path, is_linked: bool) -> String {
-        let args = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
+    /// The log of `HEAD` where it is in no file.
+    fn reflog(&self, git_dir: &Path) -> Result<LogText, VcsError> {
+        let git = |args: &[&str]| {
+            let in_it = ["--git-dir", path_str(git_dir), "--work-tree", path_str(&self.repo_path)];
+            self.run_raw(&[&in_it[..], args].concat(), &self.repo_path)
+        };
         let show = ["reflog", "show", "--no-show-signature", "--date=unix"];
         let of_head = ["--format=%H%x09%gd%x09%gs", "HEAD", "--"];
-        let show = [&args[..], &show, &of_head].concat();
-        let entries = self.run(&show, &self.repo_path).unwrap_or_default();
-        log_of_reflog(&entries, is_linked)
+        let (code, entries, stderr) = git(&[&show[..], &of_head].concat())?;
+        // Git also fails where there is none, as before the first commit.
+        if code != 0 && git(&["reflog", "exists", "HEAD"])?.0 != 1 {
+            return Err(VcsError::new(format!("git reflog show failed (exit {code}): {stderr}")));
+        }
+        Ok(LogText::Reflog(String::from_utf8_lossy(&entries).into_owned()))
     }
 }
 
@@ -636,23 +647,79 @@ struct Submodules {
     recorded: BTreeSet<String>,
 }
 
+/// A log of `HEAD`, empty where there is none.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LogText {
+    /// What is in its file.
+    File(String),
+    /// What `git reflog show --date=unix --format=%H%x09%gd%x09%gs HEAD` printed.
+    Reflog(String),
+}
+
 /// Whether a repository has commits or a stash that, as far as it knows, are on
 /// no branch of a remote. `run` is git in it, wherever it is, and `logs` are
-/// those of `HEAD` in it and in each of its worktrees, empty where there is none.
-/// `recorded` are the commits that repositories around it point to, which can be
-/// those of other submodules.
-pub(crate) fn has_own_commits<E>(
+/// those of `HEAD` in it and in each of its worktrees. `recorded` are the commits
+/// that repositories around it point to, which can be those of other submodules.
+/// An error if none are found, but what is damaged could have told of some.
+pub(crate) fn has_own_commits<E: From<String>>(
     run: impl Fn(&[&str]) -> Result<String, E>,
-    logs: &[String],
+    logs: &[LogText],
     recorded: &BTreeSet<String>,
 ) -> Result<bool, E> {
-    let log = HeadLog::parse(logs);
     // The commits they are on, which can be on no branch. The files do not
     // say it in every format a repository can have.
     let worktrees = run(&["worktree", "list", "--porcelain"])?;
+    let is_commit = |head: &&str| head.bytes().any(|byte| byte != b'0');
     let heads = worktrees.lines().filter_map(|line| line.strip_prefix("HEAD "));
-    let heads: Vec<&str> = heads.filter(|head| head.bytes().any(|byte| byte != b'0')).collect();
+    let heads: Vec<&str> = heads.filter(is_commit).collect();
+    // Git does not list one that lost its `gitdir`, and lists one that lost its
+    // `HEAD` as on nothing: no commit, and no branch that has none yet.
+    let is_sound = |worktree: &&str| {
+        worktree.lines().any(|line| {
+            line == "bare"
+                || line.starts_with("branch ")
+                || line.strip_prefix("HEAD ").as_ref().is_some_and(is_commit)
+        })
+    };
+    // Git ends each line of a log. In one that was cut off the last can miss
+    // anything.
+    let is_cut_off = |log: &LogText| matches!(log, LogText::File(log) if !log.is_empty() && !log.ends_with('\n'));
+    let is_damaged = worktrees.split("\n\n").filter(is_sound).count() < logs.len()
+        || logs.iter().any(is_cut_off);
 
+    let trusted_since = match logs.iter().any(|log| matches!(log, LogText::Reflog(_))) {
+        true => {
+            // By git's clock, and the most careful of what is set, for any ref.
+            // What git does unless told otherwise always counts.
+            let default = "gc.tempest.reflogExpireUnreachable=30.days";
+            let keys = r"^gc\.(.*\.)?reflogexpireunreachable$";
+            let set = run(&["-c", default, "config", "--type=expiry-date", "--get-regexp", keys])?;
+            let times = set.lines().filter_map(|line| line.rsplit(' ').next()?.parse().ok());
+            times.max().unwrap_or(u64::MAX)
+        }
+        false => 0,
+    };
+    let logs = logs.iter().enumerate().map(|(number, log)| match log {
+        LogText::File(log) => Cow::Borrowed(log.as_str()),
+        LogText::Reflog(entries) => Cow::Owned(log_of_reflog(entries, number > 0, trusted_since)),
+    });
+    let logs: Vec<Cow<str>> = logs.collect();
+    match finds_own_commits(run, HeadLog::parse(&logs, &heads), &heads, recorded)? {
+        false if is_damaged => {
+            Err("It could not be told what commits a damaged submodule has".to_owned().into())
+        }
+        found => Ok(found),
+    }
+}
+
+/// [`has_own_commits`] by what `log` tells and `heads`, the commits the repository
+/// and its worktrees are on.
+fn finds_own_commits<E>(
+    run: impl Fn(&[&str]) -> Result<String, E>,
+    log: HeadLog,
+    heads: &[&str],
+    recorded: &BTreeSet<String>,
+) -> Result<bool, E> {
     // Its branches and its stash. Without a log from the start it cannot be
     // told where the commits it is on and the tagged ones came from, so
     // those count too.
@@ -660,7 +727,7 @@ pub(crate) fn has_own_commits<E>(
     kept.extend(["--exclude=refs/tags/*", "--exclude=refs/remotes/*", "--glob=refs/*"]);
     if !log.is_whole {
         kept.push("--tags");
-        kept.extend(&heads);
+        kept.extend(heads);
     }
     kept.extend(["--not", "--remotes"]);
     if !run(&kept)?.trim().is_empty() {
@@ -675,7 +742,7 @@ pub(crate) fn has_own_commits<E>(
     // that is kept at a tag or was fetched by commit. The log tells.
     let made_here = |found: String| found.lines().any(|it| log.made_here.contains(it));
     let mut loose = vec!["rev-list", "--tags"];
-    loose.extend(&heads);
+    loose.extend(heads);
     loose.extend(["--not", "--remotes"]);
     if made_here(run(&loose)?) {
         return Ok(true);
@@ -685,41 +752,36 @@ pub(crate) fn has_own_commits<E>(
     // log does not go back to the start, it cannot be told that it was fetched.
     let counts = |it: &&str| !log.is_whole || log.made_here.contains(it);
     let recorded: Vec<&str> = recorded.iter().map(String::as_str).filter(counts).collect();
-    if log.left_loose.is_empty() && recorded.is_empty() {
+    // A worktree that is damaged is on the last one in its log, which git does not say.
+    if log.left_loose.is_empty() && log.ends.is_empty() && recorded.is_empty() {
         return Ok(false);
     }
     // Git may have deleted these by now. Anything else that is missing is
     // damage, and an error: what is left of it is not to be deleted.
     let mut left = vec!["rev-list", "--ignore-missing"];
     left.extend(&log.left_loose);
+    left.extend(&log.ends);
     left.extend(&recorded);
     left.extend(["--not", "--remotes"]);
     let left = run(&left)?;
     Ok(left.lines().any(|it| log.made_here.contains(it) || recorded.contains(&it)))
 }
 
-/// How old an entry of a log is before git drops it though newer and older ones
-/// stay (`gc.reflogExpireUnreachable`), unless it is told otherwise.
-const LOG_KEPT_WHOLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-
-/// What `git reflog show --date=unix --format=%H%x09%gd%x09%gs HEAD` printed,
-/// written as it would be in the file of that log.
+/// The entries of a [`LogText::Reflog`], written as they would be in a file.
 ///
 /// Git does not print where `HEAD` was before an entry, so one that was dropped in
-/// between seldom shows. A log old enough for that is written as one whose start is
-/// missing.
-pub(crate) fn log_of_reflog(entries: &str, is_linked: bool) -> String {
+/// between seldom shows. A log with entries from before `trusted_since`, which git
+/// drops though newer and older ones stay, is written as one whose start is missing.
+fn log_of_reflog(entries: &str, is_linked: bool, trusted_since: u64) -> String {
     let mut log = String::new();
     let mut before = None;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     // The newest is first.
     for line in entries.lines().rev() {
         let mut parts = line.splitn(3, '\t');
         let [to, at, message] = [(); 3].map(|()| parts.next().unwrap_or_default());
         // `HEAD@{1798500531}`
-        let at = at.split(['{', '}']).nth(1).and_then(|at| at.parse().ok());
-        let is_recent =
-            at.is_some_and(|at| now.saturating_sub(Duration::from_secs(at)) < LOG_KEPT_WHOLE);
+        let at = at.split(['{', '}']).nth(1).and_then(|at| at.parse::<u64>().ok());
+        let is_recent = at.is_some_and(|at| at > trusted_since);
         // This one does say it, if `HEAD` was on no branch.
         let left =
             message.strip_prefix("checkout: moving from ").and_then(|it| it.split(' ').next());
@@ -748,14 +810,20 @@ struct HeadLog<'a> {
     made_here: HashSet<&'a str>,
     /// Those it was on without a branch when it went to another.
     left_loose: Vec<&'a str>,
-    /// Whether all go back to when the worktree was made, and each entry starts
-    /// where the one before it ended: git drops old entries, also from between.
+    /// The last commit in each.
+    ends: Vec<&'a str>,
+    /// Whether all go back to when the worktree was made, each entry starts where
+    /// the one before it ended, and the last ends where the worktree is: git drops
+    /// old entries, also from between and from the end.
     is_whole: bool,
 }
 
 impl<'a> HeadLog<'a> {
-    fn parse(logs: &'a [String]) -> Self {
-        let is_whole = |log: &'a String| {
+    /// `heads` are the commits the worktrees are on, in any order.
+    fn parse(logs: &'a [Cow<str>], heads: &[&str]) -> Self {
+        let last = logs.iter().filter_map(|log| log.lines().last()?.split(' ').nth(1));
+        let ends: Vec<&str> = last.filter(|id| id.bytes().any(|byte| byte != b'0')).collect();
+        let is_whole = |log: &'a Cow<str>| {
             let mut before = None;
             let mut follows = |line: &'a str| {
                 let mut ids = line.split(' ');
@@ -770,7 +838,8 @@ impl<'a> HeadLog<'a> {
         let mut found = HeadLog {
             made_here: HashSet::new(),
             left_loose: Vec::new(),
-            is_whole: logs.iter().all(is_whole),
+            is_whole: logs.iter().all(is_whole) && heads.iter().all(|head| ends.contains(head)),
+            ends,
         };
         for line in logs.iter().flat_map(|log| log.lines()) {
             let Some((ids, entry)) = line.split_once('\t') else { continue };

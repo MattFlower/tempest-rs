@@ -29,6 +29,7 @@ use crate::redact::{
 };
 pub use crate::redact::{without_secrets, without_secrets_in_output};
 use crate::types::VcsType;
+use crate::vcs::LogText;
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -2458,11 +2459,15 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 const SUBMODULES_SCRIPT: &str = r#"
 head_log() {
   if [ -f "$1/logs/HEAD" ]; then
-    printf L; cat -- "$1/logs/HEAD"
+    printf L; cat -- "$1/logs/HEAD" || printf '\0!'
   elif [ -d "$1/reftable" ]; then
     printf R
     git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
-      --format=%H%x09%gd%x09%gs HEAD --
+      --format=%H%x09%gd%x09%gs HEAD -- || {
+      # It also fails where there is none, as before the first commit.
+      git --git-dir "$1" --work-tree . reflog exists HEAD
+      [ $? = 1 ] || printf '\0!'
+    }
   else
     printf L
   fi
@@ -2535,7 +2540,7 @@ pub fn has_commits_only_in_submodules(
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
-    let mut repositories: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut repositories: Vec<(&str, Vec<LogText>)> = Vec::new();
     let mut recorded = BTreeSet::new();
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
         let logs = repositories.last_mut().map(|(_, logs)| logs);
@@ -2548,11 +2553,8 @@ pub fn has_commits_only_in_submodules(
                 recorded.extend(ids.map(str::to_owned));
             }
             (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
-            (Some("L"), Some(logs)) => logs.push(record[1..].to_owned()),
-            (Some("R"), Some(logs)) => {
-                let is_linked = !logs.is_empty();
-                logs.push(crate::vcs::log_of_reflog(&record[1..], is_linked));
-            }
+            (Some("L"), Some(logs)) => logs.push(LogText::File(record[1..].to_owned())),
+            (Some("R"), Some(logs)) => logs.push(LogText::Reflog(record[1..].to_owned())),
             _ => return Err(unsure()),
         }
     }
@@ -4929,7 +4931,11 @@ mod tests {
                 _cwd: Option<&str>,
                 _within: Duration,
             ) -> Result<RunOutput, String> {
-                let stdout = if argv[0] == "/bin/sh" { self.0 } else { b"" };
+                let stdout: &[u8] = match argv {
+                    ["/bin/sh", ..] => self.0,
+                    [.., "worktree", "list", _] => b"worktree /wt/a\nHEAD 1\n\n",
+                    _ => b"",
+                };
                 Ok(RunOutput {
                     code: Some(0),
                     stdout: String::from_utf8_lossy(stdout).into_owned(),

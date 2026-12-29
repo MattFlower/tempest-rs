@@ -200,6 +200,24 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
              git checkout -q v1; cd $(git rev-parse --absolute-git-dir); rm HEAD gitdir",
             true,
         ),
+        (
+            "in a damaged worktree of the submodule that is still on it",
+            "cd tagged; git worktree add -q --detach ../../damaged-on; cd ../../damaged-on
+             new damaged-on; cd $(git rev-parse --absolute-git-dir); rm HEAD gitdir",
+            true,
+        ),
+        (
+            "still on it, and dropped from the end of the log",
+            "rm -rf tagged; git clone -q ../lib tagged; cd tagged; git checkout -q --detach v1
+             ago 40; new draft; git commit -q --amend --allow-empty -m kept; drop_kept",
+            true,
+        ),
+        (
+            "still on it, and of its line in the log only where it started is left",
+            "cd tagged; new cut-off; log=$(git rev-parse --absolute-git-dir)/logs/HEAD
+             sed '$d' $log > ../cut; git rev-parse HEAD~1 | tr -d '\\n' >> ../cut; mv ../cut $log",
+            true,
+        ),
         // From here on the remote has a branch with the tagged commit.
         (
             "the log is gone, and nothing with it",
@@ -257,6 +275,38 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         assert!(on_host(&path).is_err(), "on a host: {name}");
     }
 
+    // Nor of damage to a worktree of the submodule or to a log, if nothing is found.
+    let linked = "git worktree add -q --detach ../../$(basename $PWD)-$$
+                  cd $(git rev-parse --absolute-git-dir)/worktrees/*";
+    let own = "new own; git tag own; log=$(git rev-parse --absolute-git-dir)/logs/HEAD";
+    for (number, (what, script)) in [
+        ("no HEAD", format!("{linked}; rm HEAD")),
+        ("no gitdir", format!("{linked}; rm gitdir")),
+        ("a log that cannot be read", format!("{own}; chmod 000 $log")),
+        // Where it says that the commit was left.
+        (
+            "a log that was cut off",
+            format!(
+                "{own}; git tag -d own > /dev/null; git checkout -q v1
+                 sed '$s/moving from .*/mov/' $log | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
+                 test -n \"$(tail -c 1 cut)\"; mv cut $log"
+            ),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = root.join(format!("wt-unsure-{number}"));
+        let add = format!(
+            "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init; cd tagged
+             {script}",
+            path.display()
+        );
+        sh(&root.join("app"), &add);
+        assert!(provider.has_commits_only_in_submodules(&path).is_err(), "{what}");
+        assert!(on_host(&path).is_err(), "on a host: {what}");
+    }
+
     // Without files for `HEAD` and its log.
     let path = root.join("app/reftable");
     let git = std::process::Command::new("git").args(["init", "-h"]).output().unwrap();
@@ -295,6 +345,20 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     for (name, days, leave) in [
         ("left", 0, "git checkout -q main; drop_kept now"),
         ("reset", 40, "git reset -q --hard origin/main; drop_kept"),
+        // It is told to drop them sooner than it does by itself.
+        (
+            "sooner",
+            10,
+            "git reset -q --hard origin/main; git config gc.reflogExpireUnreachable 7.days
+             drop_kept 7.days",
+        ),
+        (
+            "sooner-for-head",
+            10,
+            "git reset -q --hard origin/main; git config gc.HEAD.reflogExpireUnreachable 7.days
+             drop_kept 7.days",
+        ),
+        ("still-on-it", 0, "drop_kept now"),
     ] {
         let script = format!(
             "git init -q -b main app-{name}; cd app-{name}; new first; ago {days}
@@ -307,6 +371,21 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         assert_eq!(provider.has_commits_only_in_submodules(&app), Ok(true), "{name}");
         assert_eq!(on_host(&app), Ok(true), "on a host: {name}");
     }
+    // One without a commit has no log. One that is damaged has, but git cannot read it.
+    sh(&root, "git init -q -b main app-new; git init -q --ref-format=reftable app-new/sub");
+    let app = root.join("app-new");
+    assert_eq!(provider.has_commits_only_in_submodules(&app), Ok(false));
+    assert_eq!(on_host(&app), Ok(false));
+    sh(
+        &root,
+        "git init -q -b main app-harmed; cd app-harmed; new first
+         git clone -q --no-tags --ref-format=reftable ../lib sub; cd sub
+         git worktree add -q --detach ../../harmed; cd ../../harmed; new own
+         git checkout -q origin/main; cd $(git rev-parse --absolute-git-dir); rm HEAD",
+    );
+    let app = root.join("app-harmed");
+    assert!(provider.has_commits_only_in_submodules(&app).is_err());
+    assert!(on_host(&app).is_err());
     // Its first entries are dropped, so where the tagged ones came from is not known.
     sh(&path, "cd ../../lib; git checkout -q --detach v1; new unpushed; git tag v3");
     sh(&path, "git fetch -q --tags; git reflog expire --expire=all --all");

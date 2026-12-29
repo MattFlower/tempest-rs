@@ -16,6 +16,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -607,6 +608,9 @@ pub struct ArchivedWorktree {
     pub issue_link_error: Option<String>,
     /// The issue that was linked to this worktree before archiving, if any.
     pub removed_issue_link: Option<crate::issue::LinkedIssue>,
+    /// When `issue-links.json` had no issue for it any more. One that is there
+    /// later is that of a worktree made at the same path since.
+    pub unlinked_at: Option<Instant>,
     /// Part of its directory could not be deleted. It is no worktree any more.
     pub leftover: Option<String>,
 }
@@ -2162,6 +2166,8 @@ impl WorktreeManager {
                     worktree.name, worktree.path
                 )
             });
+        // Before its branch is deleted, which can take a while.
+        let unlinked_at = issue_link_error.is_none().then(Instant::now);
         // Should this fail, the entry is cleared when a worktree is next
         // made at this path.
         let _ = worktree_titles::remove(&self.paths, &worktree.path);
@@ -2180,7 +2186,13 @@ impl WorktreeManager {
             }),
             None => stale_notice,
         };
-        Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link, leftover })
+        Ok(ArchivedWorktree {
+            branch_delete_error,
+            issue_link_error,
+            removed_issue_link,
+            unlinked_at,
+            leftover,
+        })
     }
 
     /// Ask the VCS again which worktrees a repository has, and look again
@@ -2611,12 +2623,15 @@ mod tests {
         assert!(error.0.starts_with("Archive script failed (exit 1)"), "{error}");
         assert!(keep.exists());
         std::fs::remove_file(&keep).unwrap();
+        let archived = manager.archive_worktree(&renamed.worktree.id, false).unwrap();
+        assert!(archived.unlinked_at.is_some());
         assert_eq!(
-            manager.archive_worktree(&renamed.worktree.id, false).unwrap(),
+            archived,
             ArchivedWorktree {
                 branch_delete_error: None,
                 issue_link_error: None,
                 removed_issue_link: None,
+                unlinked_at: archived.unlinked_at,
                 leftover: None,
             }
         );
@@ -3610,8 +3625,17 @@ mod tests {
         assert_eq!(links.get(&created.worktree.path), None);
         assert_eq!(links.get(&renamed.new_path), Some(&detail.to_linked()));
 
-        // Archiving removes the issue link.
-        manager.archive_worktree(&renamed.worktree.id, true).unwrap();
+        // Archiving removes the issue link, and tells when: before the branch is
+        // deleted, which takes a while here.
+        let hook = repo_path.join(".git/hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = "#!/bin/sh\n[ \"$1\" != prepared ] || ! grep -q refs/heads/ || sleep 0.2\n";
+        std::fs::write(&hook, script).unwrap();
+        sh(&repo_path, "chmod +x .git/hooks/reference-transaction");
+        let archived = manager.archive_worktree(&renamed.worktree.id, true).unwrap();
+        let since = archived.unlinked_at.expect("it has no link any more").elapsed();
+        assert!(since >= std::time::Duration::from_millis(200), "{since:?}");
+        std::fs::remove_file(&hook).unwrap();
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&renamed.new_path), None);
 
@@ -3633,6 +3657,7 @@ mod tests {
             "archive must surface issue-link persistence failure: {:?}",
             archived2.issue_link_error
         );
+        assert_eq!(archived2.unlinked_at, None);
     }
 
     fn git_rev_parse(repo: &Path, rev: &str) -> String {

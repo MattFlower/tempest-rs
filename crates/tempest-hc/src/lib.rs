@@ -449,7 +449,16 @@ impl Inner {
     }
 
     fn send(&self, frame: &[u8]) -> Result<(), HcError> {
-        self.writer.lock().write_all(frame).map_err(|_| HcError::Disconnected)
+        self.write(&mut self.writer.lock(), frame)
+    }
+
+    /// A write that fails is the end of the connection, though the reader can
+    /// still have answers to hand over that came before.
+    fn write(&self, writer: &mut UnixStream, frame: &[u8]) -> Result<(), HcError> {
+        writer.write_all(frame).map_err(|_| {
+            self.closed.store(true, Ordering::Release);
+            HcError::Disconnected
+        })
     }
 
     /// [`Self::send`], unless it is `until` before the frame can be sent. That
@@ -462,7 +471,7 @@ impl Inner {
         if Instant::now() >= until {
             return Ok(false);
         }
-        writer.write_all(frame).map(|()| true).map_err(|_| HcError::Disconnected)
+        self.write(&mut writer, frame).map(|()| true)
     }
 
     /// Fail everything that is waiting; the connection is gone.
@@ -2103,6 +2112,28 @@ pub fn find_hc(search_path: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing more can be sent, while what the core said before can still be read:
+    /// a call that finds that out leaves the connection known to have ended.
+    #[test]
+    fn a_connection_that_cannot_be_written_to_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let core = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut hello).unwrap();
+            stream.write_all(b"{\"result\":{\"framed\":true}}\n").unwrap();
+            stream
+        });
+        let client = HcClient::connect_socket(&socket).unwrap();
+        let _open = core.join().unwrap();
+        assert!(client.is_connected());
+        client.inner.writer.lock().shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(client.machines().unwrap_err(), HcError::Disconnected);
+        assert!(!client.is_connected());
+    }
 
     #[test]
     fn an_answer_without_a_list_of_machines_is_not_an_empty_list() {

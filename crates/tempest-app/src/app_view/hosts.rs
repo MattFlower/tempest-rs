@@ -404,7 +404,7 @@ impl AppCore {
                 self.apply_machines_update(machines, cx);
                 return true;
             }
-            // A call can find that out before the connection is marked closed.
+            // The call found that the connection has ended.
             Err(tempest_hc::HcError::Disconnected) => {
                 self.forget_machines_answer(cx);
                 self.machines_unverified(cx);

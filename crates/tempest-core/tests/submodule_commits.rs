@@ -203,6 +203,17 @@ fn submodule_commits_basic_and_worktrees() {
             ),
             ("one that is called just that", "cd tagged; new Fast-forward", true),
             (
+                "one that is called what an entry of a log ends with",
+                "cd tagged; new 'Parse Jo <jo@e.test> 1700000000 +0000'",
+                true,
+            ),
+            (
+                "the same, pushed",
+                "cd tagged; new 'Parse Jo <jo@e.test> 1700000000 +0000'
+                 git push -q origin HEAD:refs/heads/parse; git -C ../../lib branch -q -D parse",
+                false,
+            ),
+            (
                 "in a worktree of the submodule",
                 "cd tagged; git worktree add -q --detach ../../linked; cd ../../linked; new own",
                 true,
@@ -617,6 +628,17 @@ fn submodule_commits_damaged_branch_head_and_unsure_logs() {
         ),
         ("a folder of logs that cannot be looked in", format!("{linked}; chmod 0 logs")),
         ("a file in place of that folder", format!("{linked}; rm -r logs; touch logs")),
+        // Its first commit is lost, and it goes on in the entry before it.
+        (
+            "a log in which an entry lost its start",
+            format!(
+                "{own}; git tag -d own > /dev/null; git checkout -q v1
+                 awk '/commit: own$/ {{ sub(/^[0-9a-f]+ /, \"\"); sub(/moving from .*/, \"mov\", last)
+                                       last = last $0; next }}
+                      NR > 1 {{ print last }} {{ last = $0 }} END {{ print last }}' $log > cut
+                 grep -q 'checkout: mov[0-9a-f]* t <.*commit: own$' cut; mv cut $log"
+            ),
+        ),
         // Where it says that the commit was left.
         (
             "a log that was cut off",
@@ -708,6 +730,22 @@ fn submodule_commits_reftable_basics_and_expired_tags() {
     }
     sh(&path, "cd ../../beside; git push -q origin HEAD:refs/heads/beside");
     assert_eq!(has_own(), Ok(false));
+    // One that is called what an entry of a log ends with, or all of one.
+    for (ids, branch) in [("", "end"), ("$(git rev-parse HEAD) $(git rev-parse HEAD) ", "all")] {
+        sh(&path, &format!("new \"Parse {ids}Jo <jo@e.test> 1700000000 +0000\""));
+        assert_eq!(has_own(), Ok(true), "{ids}");
+        // Only the log tells of it then.
+        sh(&path, "git checkout -q v2");
+        assert_eq!(has_own(), Ok(true), "left: {ids}");
+        sh(
+            &path,
+            &format!(
+                "git push -q origin HEAD@{{1}}:refs/heads/{branch}
+                 git -C ../../lib branch -q -D {branch}"
+            ),
+        );
+        assert_eq!(has_own(), Ok(false), "{ids}");
+    }
     // Its first entries are dropped, so where the tagged ones came from is not known.
     sh(&path, "cd ../../lib; git checkout -q --detach v1; new unpushed; git tag v3");
     sh(&path, "git fetch -q --tags; git reflog expire --expire=all --all");

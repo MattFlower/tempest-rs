@@ -315,6 +315,11 @@ look for both before anything is ended.
   it, or a worktree of the submodule lost its `HEAD`, the answer is an error, not "none".
   So it is in a reftable repository on a branch without a commit that was on others
   before: git does not show its log.
+  Two entries of a log file can have run together in one line, and the second can have
+  lost its start. A line that ends like an entry without a message is damage, unless it
+  can be the subject of a commit and the next line starts where it ended. So is one with a
+  tab after what looks like that end, which git writes in no message. Where it passes for
+  a subject, its commit counts as one that was left without a branch.
   Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
   coming back to it were dropped.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless

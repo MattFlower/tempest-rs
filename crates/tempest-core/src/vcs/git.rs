@@ -549,8 +549,8 @@ impl GitProvider {
     /// `.gitmodules` need not list them: one can be committed without it, and
     /// has its repository in its own directory then. That one stays when the
     /// submodule is taken out of the index, so what is checked out in the last
-    /// commit counts too, and any repository that is untracked. `around` is the git
-    /// folder of `dir`.
+    /// commit counts too, and any repository that is untracked or ignored. `around` is
+    /// the git folder of `dir`.
     fn checked_out_submodules(
         &self,
         dir: &Path,
@@ -575,9 +575,13 @@ impl GitProvider {
             found.recorded.extend(entry.split(' ').next().map(str::to_owned));
             paths.insert(path);
         }
-        // Of directories, git lists only repositories this way.
-        let untracked = run(&["ls-files", "--others", "--exclude-standard", "-z"])?;
-        paths.extend(untracked.split('\0').filter(|path| path.ends_with('/')));
+        // Of directories, git lists only repositories this way, also of those
+        // deep in a folder that is ignored.
+        let others = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let untracked = run(&others)?;
+        let ignored = run(&[&others[..], &["--ignored"]].concat())?;
+        let others = untracked.split('\0').chain(ignored.split('\0'));
+        paths.extend(others.filter(|path| path.ends_with('/')));
         for path in paths {
             let submodule = dir.join(path);
             let dot_git = submodule.join(".git");
@@ -1451,8 +1455,12 @@ impl VcsProvider for GitProvider {
         if self.has_uncommitted_changes(path)? {
             return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
         }
+        // Git deletes what is ignored without a word, a repository in it as well.
+        if self.has_commits_only_in_submodules(path)? {
+            return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+        }
         // Clean-only approval: omit `--force` so Git itself refuses if the tree became dirty.
-        // It also refuses one with submodules, whose stashes and branches may be nowhere else.
+        // It also refuses one with submodules, whatever is in them.
         let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
         removed.map(drop).map_err(|refused| match self.has_uncommitted_changes(path) {
             Ok(true) => VcsError::new(DIRTY_WORKTREE_ERROR),

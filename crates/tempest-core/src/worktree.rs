@@ -2846,17 +2846,18 @@ mod tests {
         let path = Path::new(&worktree.path);
         sh(path, &format!("{allow} update --init"));
 
-        // "Keep this one" leaves it to Git, which keeps one with submodules:
-        // `git status` says nothing of what is stashed in them.
+        // "Keep this one" says what is stashed in one, of which `git status` says
+        // nothing. The rest it leaves to Git, which keeps one with submodules.
         sh(&path.join("lib"), "echo stashed > file.txt && git add . && git stash -q");
         let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
         assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
-        let refused = manager
-            .commit_archive_worktree_checked(&worktree.id, None, false, &identity, false)
-            .map_err(VcsError::from)
-            .unwrap_err();
-        assert!(refused.0.contains("submodules"), "{refused:?}");
+        let mut keep_this_one =
+            || manager.commit_archive_worktree_checked(&worktree.id, None, false, &identity, false);
+        let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
+        assert_eq!(keep_this_one(), Err(kept));
         sh(&path.join("lib"), "git stash drop -q");
+        let refused = keep_this_one().map_err(VcsError::from).unwrap_err();
+        assert!(refused.0.contains("submodules"), "{refused:?}");
 
         let mut archive = || {
             manager.archive_worktree_deleting_branch(
@@ -2946,6 +2947,64 @@ mod tests {
         };
         archive().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stash_in_a_repository_that_is_ignored_keeps_a_clean_worktree() {
+        let fixture = Fixture::new();
+        let library = git_repo(&fixture.root, "library");
+        let repo_path = git_repo(&fixture.root, "app");
+        let (mut manager, worktree) = to_archive(&fixture, &repo_path, "");
+        let path = Path::new(&worktree.path);
+        // A submodule, until a commit took it out.
+        let make = format!(
+            "git clone -q '{}' vendor/own && git add vendor 2> /dev/null && git commit -q -m own \
+             && git rm -q --cached vendor/own && echo vendor/ > .gitignore && git add .gitignore \
+             && git commit -q -m out",
+            library.display()
+        );
+        sh(path, &make);
+        let own = path.join("vendor/own");
+        sh(&own, "echo stashed > file.txt && git stash -q");
+
+        // Git itself would delete it, and unforced: it is no submodule any more.
+        assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
+        let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
+        for work in [
+            UnsavedWork::Keep,
+            UnsavedWork::KeepIf(Box::new(|_| None)),
+            UnsavedWork::Discard { changes: false, submodules: false },
+            UnsavedWork::Discard { changes: true, submodules: false },
+        ] {
+            let archived = manager.archive_worktree_deleting_branch(
+                &worktree.id,
+                None,
+                &work,
+                ArchiveScript::Run,
+            );
+            assert_eq!(archived, Err(kept.clone()));
+        }
+        let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
+        let archived =
+            manager.commit_archive_worktree_checked(&worktree.id, None, false, &identity, false);
+        assert_eq!(archived, Err(kept));
+        assert!(own.join(".git").exists());
+
+        let told = UnsavedWork::Discard { changes: false, submodules: true };
+        manager
+            .archive_worktree_deleting_branch(&worktree.id, None, &told, ArchiveScript::Run)
+            .unwrap();
+        assert!(!path.exists());
+
+        // One with nothing of its own goes without a question.
+        let repo_id = stable_id(&worktree.repo_path);
+        let other = manager.create_worktree(&repo_id, "other", None, false).unwrap().worktree;
+        sh(Path::new(&other.path), &make);
+        let keep = UnsavedWork::Keep;
+        manager
+            .archive_worktree_deleting_branch(&other.id, None, &keep, ArchiveScript::Run)
+            .unwrap();
+        assert!(!Path::new(&other.path).exists());
     }
 
     #[test]

@@ -288,6 +288,16 @@ look for both before anything is ended.
   forces it only after that has failed and a second look has found nothing changed, and
   no submodule with commits or stashes of its own (`has_commits_only_in_submodules`): its repository is deleted with the
   worktree, and `git status` says nothing of them.
+  **Any repository in the worktree counts, not only submodules**: one that a commit took
+  out stays in its folder. In a folder that is ignored, Git deletes it unforced and without
+  a word, so nothing may rely on Git refusing: `archive_worktree_checked` looks before every
+  unforced removal, and so does every question, also without uncommitted changes. All that is
+  ignored is searched, however deep, with `git ls-files --others --ignored`, which names a
+  repository as a folder and does not go into it. That goes through `target/` and
+  `node_modules` too (a third of a second for 150,000 files), so do not look while the
+  manager is locked if you can help it. No folder is left out as a cache: `venv/src` has
+  checkouts that people commit in. A scratch repository with commits is therefore asked
+  about, which loses nothing.
   A commit on no remote branch may still have come from the remote, as with a
   submodule kept at a tag. The submodule's log of its `HEAD` tells (`HeadLog`): only
   what was made there counts, and without a whole log the commit it is on and all tagged ones do.
@@ -302,9 +312,8 @@ look for both before anything is ended.
   Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
   coming back to it were dropped.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
-  losing its uncommitted changes was confirmed, which forces it. A submodule's commits
-  are therefore looked for only if there are changes. The dialog names both at once,
-  and asks again about commits that turn up later.
+  losing its uncommitted changes or the commits in it was confirmed, which forces it. The
+  dialog names both at once, and asks again about what turns up later.
   On hosts the same goes for "Keep this one" and for deleting a worktree
   (`ssh-hosts.md`, "Removing").
 - **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):

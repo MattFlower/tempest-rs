@@ -281,14 +281,16 @@ pub trait VcsProvider: Send + Sync {
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
     /// Whether removing the worktree would delete the only copy of commits or
-    /// stashes made in a submodule. No status tells of them.
+    /// stashes made in a submodule, or in another repository that is in it. No
+    /// status tells of them.
     fn has_commits_only_in_submodules(&self, _worktree_path: &Path) -> Result<bool, VcsError> {
         Ok(false)
     }
 
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
     /// refuses with [`DIRTY_WORKTREE_ERROR`] if the worktree has uncommitted
-    /// changes and avoids forced removal.
+    /// changes, and with [`SUBMODULE_COMMITS_ERROR`] if
+    /// [`Self::has_commits_only_in_submodules`], and avoids forced removal.
     fn archive_worktree_checked(
         &self,
         name: &str,

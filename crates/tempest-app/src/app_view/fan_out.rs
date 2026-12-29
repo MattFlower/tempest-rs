@@ -140,9 +140,8 @@ pub(super) struct HostLoser {
     pub there: String,
     pub branch: String,
     pub has_uncommitted: Option<bool>,
-    /// Whether a submodule in it has commits or stashes that are on no remote
-    /// branch. Looked for only if `has_uncommitted` is not `Some(false)`: git
-    /// keeps a worktree with submodules otherwise.
+    /// Whether a submodule or other repository in it has commits or stashes that
+    /// are on no remote branch.
     pub submodules: Option<bool>,
 }
 
@@ -164,8 +163,8 @@ fn host_losers_question(winner: &str, losers: &[HostLoser]) -> String {
     }
     if let Some(with_commits) = those(|loser| loser.submodules) {
         detail.push(format!(
-            "Submodules in {with_commits} may have commits or stashes that are on no remote \
-             branch, which will be lost."
+            "Submodules or other repositories in {with_commits} may have commits or stashes that \
+             are on no remote branch, which will be lost."
         ));
     }
     detail.join(" ")
@@ -180,28 +179,29 @@ pub(super) struct KeepDeleteCandidate {
     pub expected_identity: WorktreeIdentity,
 }
 
-/// What is to be confirmed before a worktree is deleted. A submodule's commits
-/// (`submodules`) go only with changes: without any, Git keeps the worktree.
+/// What is to be confirmed before a worktree is deleted: its uncommitted changes,
+/// and the commits of submodules and other repositories in it (`submodules`).
 fn keep_dirty_warning(has_uncommitted: Option<bool>, submodules: Option<bool>) -> Option<String> {
     let changes = match has_uncommitted {
-        Some(false) => return None,
-        Some(true) => "This worktree has uncommitted changes that will be permanently discarded.",
-        None => "Could not verify whether this worktree has uncommitted changes.",
+        Some(false) => None,
+        Some(true) => {
+            Some("This worktree has uncommitted changes that will be permanently discarded.")
+        }
+        None => Some("Could not verify whether this worktree has uncommitted changes."),
     };
     let commits = match submodules {
-        Some(false) => "",
-        Some(true) => {
-            " A submodule in it has commits or stashes that are on no remote branch, which will be deleted."
-        }
-        None => {
-            " Whether a submodule in it has commits or stashes that are on no remote branch could not be told. Any will be deleted."
-        }
+        Some(false) => None,
+        Some(true) => Some(
+            "A submodule or other repository in it has commits or stashes that are on no remote branch, which will be deleted.",
+        ),
+        None => Some(
+            "Whether a submodule or other repository in it has commits or stashes that are on no remote branch could not be told. Any will be deleted.",
+        ),
     };
-    let confirm = match (has_uncommitted, submodules) {
-        (Some(_), Some(_)) => "",
-        _ => " Confirm below before deleting.",
-    };
-    Some(format!("{changes}{commits}{confirm}"))
+    let unsure = has_uncommitted.is_none() || submodules.is_none();
+    let confirm = unsure.then_some("Confirm below before deleting.");
+    let said: Vec<&str> = [changes, commits, confirm].into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// Commands that leave the Compare Agent Runs view open (same rule as Worktree Manager).
@@ -546,14 +546,14 @@ impl AppCore {
                     let host = host.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            let (changes, commits) = {
-                                let manager = manager.lock();
-                                let commits =
-                                    manager.worktree_has_commits_only_in_submodules(&worktree.id);
-                                (manager.worktree_has_uncommitted_changes(&worktree.id), commits)
-                            };
+                            // Not while the manager is locked: it can take a while
+                            // to go through all that is ignored.
+                            let target = manager.lock().sidebar_target(&worktree.path);
+                            let target =
+                                target.ok_or_else(|| "the worktree is gone.".to_owned())?;
                             // There may be some where that could not be told.
-                            let commits = commits != Ok(false);
+                            let commits = target.has_commits_only_in_submodules() != Ok(false);
+                            let changes = target.has_uncommitted_changes();
                             // Last, so that it is as fresh as can be.
                             let terminals = host.hosted().map_err(|error| {
                                 format!("what its tabs are doing could not be told ({error}).")
@@ -1994,15 +1994,10 @@ impl AppView {
                                 Some(false)
                             };
                             if snap.path != kept_path_bg && found {
-                                let submodules = match has_uncommitted {
-                                    Some(false) => Some(false),
-                                    _ => runner.as_ref().and_then(|runner| {
-                                        host_worktrees::has_commits_only_in_submodules(
-                                            runner, &there,
-                                        )
+                                let submodules = runner.as_ref().and_then(|runner| {
+                                    host_worktrees::has_commits_only_in_submodules(runner, &there)
                                         .ok()
-                                    }),
-                                };
+                                });
                                 host_losers.insert(
                                     snap.path.clone(),
                                     HostLoser {
@@ -2421,10 +2416,8 @@ impl AppView {
                         let targets = manager.lock().sidebar_targets();
                         let target = targets.iter().find(|t| t.worktree_path == next_path);
                         let dirty = target.and_then(|t| t.has_uncommitted_changes().ok());
-                        let submodules = match dirty {
-                            Some(false) => Some(false),
-                            _ => target.and_then(|t| t.has_commits_only_in_submodules().ok()),
-                        };
+                        let submodules =
+                            target.and_then(|t| t.has_commits_only_in_submodules().ok());
                         (Ok(()), true, dirty, submodules)
                     })
                     .await;
@@ -2499,6 +2492,7 @@ impl AppView {
                     this.open_delete_worktree_for_keep(
                         next.worktree,
                         keep_dirty_warning(has_uncommitted, submodules),
+                        has_uncommitted,
                         submodules,
                         next.expected_identity,
                         keep_ctx,
@@ -3076,9 +3070,11 @@ mod tests {
     #[test]
     fn the_warning_names_stashes_also_where_it_could_not_be_told_if_there_are_any() {
         for submodules in [Some(true), None] {
-            for has_uncommitted in [Some(true), None] {
+            for has_uncommitted in [Some(false), Some(true), None] {
                 let said = super::keep_dirty_warning(has_uncommitted, submodules).unwrap();
                 assert!(said.contains("commits or stashes"), "{said}");
+                let of_changes = said.contains("uncommitted changes");
+                assert_eq!(of_changes, has_uncommitted != Some(false), "{said}");
             }
         }
         assert_eq!(super::keep_dirty_warning(Some(false), Some(false)), None);
@@ -3106,11 +3102,14 @@ mod tests {
             clean,
             loser("changed", Some(true), Some(false)),
             loser("stashed", Some(true), Some(true)),
+            loser("ignored", Some(false), Some(true)),
             loser("unsure", None, None),
         ];
         let said = super::host_losers_question("best", &losers);
         assert!(said.contains(" changed, stashed, unsure may have uncommitted changes"), "{said}");
-        assert!(said.contains(" Submodules in stashed, unsure may have commits"), "{said}");
+        let commits =
+            " Submodules or other repositories in stashed, ignored, unsure may have commits";
+        assert!(said.contains(commits), "{said}");
     }
 
     #[gpui_kit::test]
@@ -3130,6 +3129,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| {
             app.run_command("fan-out.start", window, cx);
             app.fan_out_add_contestant(window, cx);
+            app.fan_out_add_contestant(window, cx);
             if let Some(DialogState { dialog: Dialog::FanOut { prompt, name, .. }, .. }) =
                 &app.dialog
             {
@@ -3140,7 +3140,7 @@ mod tests {
         });
         eventually(cx, "the run is made", |cx| {
             view.read_with(cx, |app, cx| {
-                app.core.read(cx).fan_out_runs.first().is_some_and(|r| r.contestants.len() == 3)
+                app.core.read(cx).fan_out_runs.first().is_some_and(|r| r.contestants.len() == 4)
             })
         });
         let (run_id, paths) = view.read_with(cx, |app, cx| {
@@ -3167,11 +3167,20 @@ mod tests {
         let library = scratch.config.join("library").to_string_lossy().into_owned();
         let add = "git -c protocol.file.allow=always submodule --quiet add";
         let stash = "cd lib; echo stashed > a; git stash -q";
-        for path in &paths[1..] {
+        for path in &paths[1..3] {
             sh(Path::new(path), &format!("{add} '{library}' lib"));
         }
         let (told, later) = (Path::new(&paths[1]), Path::new(&paths[2]));
         sh(told, stash);
+        // And one that has none, but a stash in a folder that is ignored.
+        let ignored = Path::new(&paths[3]);
+        sh(
+            ignored,
+            &format!(
+                "git clone -q '{library}' in/lib; echo in/ > .gitignore; git add .gitignore
+                 git commit -q -m ignore; cd in; {stash}"
+            ),
+        );
 
         let asked_about = |path: &Path, cx: &mut gpui_kit::VisualTestContext| {
             let mut said = None;
@@ -3213,7 +3222,7 @@ mod tests {
         });
         let said = asked_about(told, cx);
         assert!(said.contains("uncommitted changes"), "{said}");
-        assert!(said.contains("A submodule in it has commits or stashes"), "{said}");
+        assert!(said.contains("A submodule or other repository in it has commits"), "{said}");
         confirm(cx);
         // The next one has none, and nothing is said of any.
         let said = asked_about(later, cx);
@@ -3231,14 +3240,37 @@ mod tests {
                         busy: false,
                         dialog: Dialog::Archive { dirty_warning: Some(said), .. },
                         ..
-                    }) if said.contains("a submodule in it has commits or stashes")
+                    }) if said.contains("a submodule or other repository in it has")
                 )
             })
         });
         assert!(later.join("lib/.git").exists());
         confirm(cx);
+
+        // Git would delete it without a word. Confirming it is not confirming that
+        // changes are lost.
+        let said = asked_about(ignored, cx);
+        assert!(!later.exists());
+        assert!(!said.contains("uncommitted") && said.contains("commits or stashes"), "{said}");
+        std::fs::write(ignored.join("draft.txt"), "draft").unwrap();
+        confirm(cx);
+        eventually(cx, "the dialog asks about the draft", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        busy: false,
+                        dialog: Dialog::Archive { dirty_warning: Some(said), .. },
+                        ..
+                    }) if said.contains("Uncommitted changes appeared")
+                )
+            })
+        });
+        assert!(ignored.join("in/lib/.git").exists());
+        std::fs::remove_file(ignored.join("draft.txt")).unwrap();
+        confirm(cx);
         eventually(cx, "it is deleted", |cx| view.read_with(cx, |app, _| app.dialog.is_none()));
-        assert!(!later.exists() && Path::new(&paths[0]).exists());
+        assert!(!ignored.exists() && Path::new(&paths[0]).exists());
     }
 
     #[gpui_kit::test]

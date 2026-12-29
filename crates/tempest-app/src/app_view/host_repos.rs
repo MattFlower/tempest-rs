@@ -1869,11 +1869,10 @@ impl AppView {
                     };
                     let there = found.as_ref().map_or(kept.as_str(), |found| &found.path);
                     let dirty = host_worktrees::uncommitted_count(&runner, there);
-                    // Without changes git keeps one that has any submodule.
-                    let submodules = match dirty {
-                        Ok(0) => Some(false),
-                        _ => host_worktrees::has_commits_only_in_submodules(&runner, there).ok(),
-                    };
+                    // Also without changes: in a folder that is ignored, git
+                    // deletes a repository with the rest.
+                    let submodules =
+                        host_worktrees::has_commits_only_in_submodules(&runner, there).ok();
                     Ok((found.filter(|found| found.path != kept), dirty, submodules))
                 })
                 .await;
@@ -1910,13 +1909,13 @@ impl AppView {
             match submodules {
                 Some(false) => {}
                 Some(true) => detail.push(
-                    "A submodule in it has commits or stashes that are on no remote branch, which \
-                     will be lost."
+                    "A submodule or other repository in it has commits or stashes that are on no \
+                     remote branch, which will be lost."
                         .to_owned(),
                 ),
                 None => detail.push(
-                    "Whether a submodule in it has commits or stashes that are on no remote branch \
-                     could not be checked; any there are lost."
+                    "Whether a submodule or other repository in it has commits or stashes that are \
+                     on no remote branch could not be checked; any there are lost."
                         .to_owned(),
                 ),
             }

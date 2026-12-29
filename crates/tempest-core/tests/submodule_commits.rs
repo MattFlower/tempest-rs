@@ -259,6 +259,41 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
              git -C 'in/o wn' commit -q --allow-empty -m own; git rm -q --cached 'in/o wn'; new out",
             true,
         ),
+        (
+            "taken out with a commit, and ignored",
+            "git clone -q ../lib own; git add own 2> /dev/null; new own
+             echo y > own/x; git -C own add x; git -C own stash -q
+             git rm -q --cached own; echo own/ > .gitignore; git add .gitignore; new out
+             test -z \"$(git status --porcelain --ignore-submodules=none)\"",
+            true,
+        ),
+        (
+            "taken out with a commit, deep in a folder that is ignored",
+            "mkdir -p in/deep; git clone -q ../lib 'in/deep/o wn'; git add in 2> /dev/null; new own
+             git -C 'in/deep/o wn' commit -q --allow-empty -m own; git rm -q -r --cached in
+             echo in/ > .gitignore; git add .gitignore; new out",
+            true,
+        ),
+        (
+            "in a repository inside one that is ignored, by its own rules",
+            "echo in/ > .gitignore; git add .gitignore; new ignore; git clone -q ../lib in/own
+             echo inner/ >> $(git -C in/own rev-parse --git-path info/exclude | sed 's|^|in/own/|')
+             git clone -q ../lib in/own/inner; git -C in/own/inner commit -q --allow-empty -m own",
+            true,
+        ),
+        (
+            "ignored repositories with nothing in them, and one that is damaged",
+            "echo in/ > .gitignore; git add .gitignore; new ignore; git clone -q ../lib in/own
+             git clone -q --branch v1 ../lib in/tagged 2> /dev/null; git init -q in/unborn
+             mkdir in/none in/broken in/empty in/empty/.git; echo 'gitdir: /none' > in/broken/.git",
+            false,
+        ),
+        (
+            "an ignored worktree of a repository that stays",
+            "echo in/ > .gitignore; git add .gitignore; new ignore; git init -q ../kept-$$
+             cd ../kept-$$; new own; git worktree add -q --detach $OLDPWD/in/beside",
+            false,
+        ),
         ("a submodule whose folder was renamed", "mv tagged renamed", false),
         (
             "in a repository inside one that was renamed",

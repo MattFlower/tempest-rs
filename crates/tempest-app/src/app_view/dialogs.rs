@@ -313,12 +313,12 @@ pub(super) enum Dialog {
         /// Checked by default; only takes effect when `branch` is `Ready(Some(_))`.
         delete_branch: bool,
         /// Whether it has uncommitted changes, found together with `branch`.
-        /// `None` when that could not be told, and for "Keep this one", which
-        /// looks before it asks. The dialog says what was found, so archiving
-        /// from it agrees to lose that, and nothing that turns up later.
+        /// `None` when that could not be told. "Keep this one" looks before it
+        /// asks. The dialog says what was found, so archiving from it agrees to
+        /// lose that, and nothing that turns up later.
         uncommitted: Option<bool>,
-        /// As `uncommitted`, whether a submodule has commits or stashes that are
-        /// on no remote branch.
+        /// As `uncommitted`, whether a submodule or other repository in it has
+        /// commits or stashes that are on no remote branch.
         submodules: Option<bool>,
         /// Asked from the Worktree Manager or Compare Agent Runs, which calls it deleting.
         deleting: bool,
@@ -332,8 +332,8 @@ pub(super) enum Dialog {
         /// Run, winner identity, and operation generation for "Keep this one"
         /// so stale queues never cross run switches or outlive a missing winner.
         keep_context: Option<KeepContext>,
-        /// Shown when "Keep this one" offers to delete a worktree with uncommitted
-        /// changes (or whose clean state could not be checked), and when changes
+        /// Shown when "Keep this one" offers to delete a worktree with something
+        /// that would be lost (or where that could not be checked), and when that
         /// turned up after archiving began. Requires explicit confirmation.
         dirty_warning: Option<String>,
         /// Must be checked before deleting when `dirty_warning` is `Some`.
@@ -944,7 +944,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, false, false, None, None, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(
+            worktree,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            window,
+            cx,
+        );
     }
 
     /// Archive under the name the Worktree Manager gives it: the same
@@ -955,19 +967,32 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, true, false, None, None, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(
+            worktree,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            window,
+            cx,
+        );
     }
 
     /// Offer to delete a sibling contestant worktree from "Keep this one",
     /// carrying the warning about what is lost with it, whether that tells of
-    /// commits in a submodule (`None` if it says that it could not be told), the
-    /// recorded worktree identity, keep context, and the remaining confirmation
-    /// queue.
+    /// uncommitted changes and of commits in a submodule (`None` if it says that
+    /// it could not be told), the recorded worktree identity, keep context, and the
+    /// remaining confirmation queue.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_delete_worktree_for_keep(
         &mut self,
         worktree: Worktree,
         dirty_warning: Option<String>,
+        uncommitted: Option<bool>,
         submodules: Option<bool>,
         expected_identity: WorktreeIdentity,
         keep_context: KeepContext,
@@ -982,6 +1007,7 @@ impl AppView {
             Some(expected_identity),
             Some(keep_context),
             dirty_warning,
+            uncommitted,
             submodules,
             keep_queue,
             window,
@@ -998,6 +1024,7 @@ impl AppView {
         expected_identity: Option<WorktreeIdentity>,
         keep_context: Option<KeepContext>,
         dirty_warning: Option<String>,
+        uncommitted: Option<bool>,
         submodules: Option<bool>,
         keep_queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
@@ -1040,7 +1067,7 @@ impl AppView {
                     vcs,
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
-                    uncommitted: from_keep.then_some(dirty_warning.is_some()),
+                    uncommitted,
                     submodules,
                     deleting,
                     from_keep,
@@ -1062,7 +1089,7 @@ impl AppView {
                 vcs,
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
-                uncommitted: from_keep.then_some(dirty_warning.is_some()),
+                uncommitted,
                 submodules,
                 deleting,
                 from_keep,
@@ -2720,10 +2747,10 @@ impl AppView {
                     _ if !looked => None,
                     Some(false) => None,
                     Some(true) => Some(
-                        "A submodule in it has commits or stashes that are on no remote branch, which will be deleted.",
+                        "A submodule or other repository in it has commits or stashes that are on no remote branch, which will be deleted.",
                     ),
                     None => Some(
-                        "Whether a submodule in it has commits that are on no remote branch could not be told. Any will be deleted.",
+                        "Whether a submodule or other repository in it has commits or stashes that are on no remote branch could not be told. Any will be deleted.",
                     ),
                 };
                 let changes = match uncommitted {
@@ -6943,8 +6970,8 @@ impl AppCore {
                             {
                                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                             }
-                            // Without changes to lose it is not forced, and
-                            // Git then keeps one with submodules anyway.
+                            // Without anything to lose it is not forced, and
+                            // this is looked for right before the removal.
                             if may_lose_changes
                                 && !may_lose_commits
                                 && manager.worktree_has_commits_only_in_submodules(&worktree.id)?
@@ -6958,8 +6985,8 @@ impl AppCore {
                             }
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
-expected_branch.as_ref(),
-may_lose_changes,
+                                expected_branch.as_ref(),
+                                may_lose_changes || may_lose_commits,
                                 &expected_identity,
                                 script_ran,
                             );
@@ -9897,7 +9924,7 @@ mod tests {
         commit(&path);
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         let said = changes_turned_up(&view, cx);
-        assert!(said.contains("a submodule in it has commits"), "{said}");
+        assert!(said.contains("a submodule or other repository in it has commits"), "{said}");
         assert!(!runs.exists() && library.exists());
         confirm_discarding(&view, cx);
         assert!(runs.exists() && !Path::new(&path).exists());

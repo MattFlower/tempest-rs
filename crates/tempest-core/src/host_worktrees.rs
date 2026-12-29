@@ -28,7 +28,7 @@ use crate::redact::{
     has_only_a_path, is_over_ssh, looks_like_token, mixed_runs, percent_decode, without_sign_ins,
 };
 pub use crate::redact::{without_secrets, without_secrets_in_output};
-use crate::types::VcsType;
+use crate::types::{UNCOMMITTED_STATUS, VcsType};
 use crate::vcs::{GITLINK_HISTORY, Head, LogText};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
@@ -2450,9 +2450,10 @@ pub fn changes_since(
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
 }
 
-/// How many files in a working copy have changes that are not committed.
+/// How many files in a working copy have changes that are not committed, also
+/// those that the settings there leave out of `git status`.
 pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
-    git_ok(runner, worktree, &["status", "--porcelain"], SLOW)
+    git_ok(runner, worktree, &UNCOMMITTED_STATUS, SLOW)
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
@@ -2468,8 +2469,9 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 ///
 /// A submodule that was taken out of the index can still have its repository in its
 /// own directory, so those of the last commit are looked at too, and any repository
-/// that is untracked: of directories, `ls-files --others` lists no others. One of
-/// those with its repository elsewhere can be a worktree of another, which stays.
+/// that is untracked or ignored: of directories, `ls-files --others` lists no others.
+/// One of those with its repository elsewhere can be a worktree of another, which
+/// stays.
 ///
 /// A submodule can be told of twice: git keeps most in the worktree's `modules`,
 /// but one can have its repository in its own directory. The folders are written
@@ -2542,8 +2544,9 @@ checked_out() (
   printf 'S%s\0' "$links"
   {
     printf '%s\n' "$links" | LC_ALL=C sed "s/^[^$tab]*$tab//"
-    { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
-      LC_ALL=C sed -n '/\/"\{0,1\}$/p'
+    for ignored in '' --ignored; do
+      in_it "$1" -c core.quotePath=false ls-files --others $ignored --exclude-standard || echo '"/'
+    done | LC_ALL=C sed -n '/\/"\{0,1\}$/p'
   } | LC_ALL=C sort -u |
     while IFS= read -r at; do
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
@@ -2583,8 +2586,8 @@ fn recorded_ever(
 }
 
 /// Whether removing a worktree would delete the only copy of commits or stashes
-/// made in a submodule, of which `git status` says nothing: the submodule's
-/// repository is deleted with it. As for one here
+/// made in a submodule or another repository in it, of which `git status` says
+/// nothing: that repository is deleted with it. As for one here
 /// ([`crate::vcs::VcsProvider::has_commits_only_in_submodules`]).
 pub fn has_commits_only_in_submodules(
     runner: &dyn HostRunner,
@@ -2671,8 +2674,10 @@ pub enum HostRemoval {
     /// Nothing. Git keeps one with uncommitted changes, and any with submodules.
     Unforced,
     /// Its uncommitted changes, but no commits or stashes that only a submodule
-    /// in it has.
+    /// or another repository in it has.
     WithChanges,
+    /// Those commits and stashes, but no uncommitted changes.
+    WithCommits,
     /// Everything.
     Forced,
 }
@@ -2683,8 +2688,9 @@ impl HostRemoval {
     /// that this could not be found out and any would be lost.
     pub fn agreed(changes: Option<bool>, submodules: Option<bool>) -> Self {
         match (changes, submodules) {
-            (Some(false), _) => HostRemoval::Unforced,
+            (Some(false), Some(false)) => HostRemoval::Unforced,
             (_, Some(false)) => HostRemoval::WithChanges,
+            (Some(false), _) => HostRemoval::WithCommits,
             _ => HostRemoval::Forced,
         }
     }
@@ -2728,11 +2734,17 @@ fn remove_worktree_and_say(
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
-    // Made since the user was asked, or since it was looked for.
-    if removal == HostRemoval::WithChanges && has_commits_only_in_submodules(runner, worktree)? {
-        return Err("A submodule in it has commits or stashes that are on no remote branch. \
-                    Delete it again to be asked about them"
+    // Made since the user was asked, or since it was looked for. Git itself
+    // deletes a repository in a folder that is ignored without a word.
+    if matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges)
+        && has_commits_only_in_submodules(runner, worktree)?
+    {
+        return Err("A submodule or other repository in it has commits or stashes that are on no \
+                    remote branch. Delete it again to be asked about them"
             .to_owned());
+    }
+    if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
+        return Err("It has uncommitted changes. Delete it again to be asked about them".to_owned());
     }
     let mut args = vec!["worktree", "remove"];
     if removal != HostRemoval::Unforced {
@@ -5057,6 +5069,44 @@ mod tests {
         let removal = HostRemoval::WithChanges;
         assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
         assert!(Path::new(&at).join("draft.txt").exists());
+    }
+
+    #[test]
+    fn a_stash_in_a_repository_that_is_ignored_keeps_a_clean_worktree() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let (repo, at) = (format!("{home}/app"), format!("{home}/task"));
+        sh(
+            &runner,
+            &home,
+            &format!("git clone -q {remote} app && git -C app worktree add -q {at}"),
+        );
+        let script = format!(
+            "git clone -q {remote} in/own && echo in/ > .gitignore && git add . \
+             && git commit -q -m ignore && cd in/own && echo stashed > a.txt && git stash -q"
+        );
+        sh(&runner, &at, &script);
+        let look =
+            || (uncommitted_count(&runner, &at), has_commits_only_in_submodules(&runner, &at));
+        assert_eq!(look(), (Ok(0), Ok(true)));
+
+        // Git itself would delete it, and unforced.
+        let remove = |removal| remove_worktree(&runner, &repo, &at, removal, None);
+        for changes in [Some(false), Some(true), None] {
+            let kept = remove(HostRemoval::agreed(changes, Some(false))).unwrap_err();
+            assert!(kept.contains("commits or stashes"), "{changes:?}: {kept}");
+        }
+        // Being told of it is not being told of changes, also of those that the
+        // settings there hide.
+        sh(&runner, &at, "git config status.showUntrackedFiles no && echo draft > draft.txt");
+        assert_eq!(look(), (Ok(1), Ok(true)));
+        for told in [Some(true), None] {
+            let kept = remove(HostRemoval::agreed(Some(false), told)).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{told:?}: {kept}");
+        }
+        sh(&runner, &at, "rm draft.txt");
+        assert_eq!(remove(HostRemoval::agreed(Some(false), Some(true))), Ok(None));
+        assert!(!Path::new(&at).exists());
     }
 
     /// Not every filesystem has such names, so what a host with one says is made up.

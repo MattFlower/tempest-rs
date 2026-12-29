@@ -15,3 +15,5 @@
   mentioned it.** With the Session panel open, a Pi, Antigravity or Mistral Vibe
   session that named one of your recent pull requests could be taken for the one
   that opened it, when no worktree was on its branch. The panel still lists it.
+  A Claude or Codex session that only searched for or quoted `gh pr create` is no
+  longer taken for one that ran it either.

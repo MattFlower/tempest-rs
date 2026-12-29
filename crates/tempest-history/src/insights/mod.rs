@@ -7,6 +7,7 @@ pub mod baseline;
 pub mod claude;
 pub mod codex;
 pub mod service;
+mod shell;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -165,8 +166,6 @@ static PUBLISHED_TITLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""title"\s*:\s*("(?:[^"\\]|\\.)*")"#).unwrap());
 static PATCH_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\*\*\* (Add|Update|Delete) File: (.+)$").unwrap());
-static GH_PR_CREATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bgh\s+pr\s+create\b").unwrap());
 static WEB_RUN_QUERY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bq\\?"?\s*:\s*\\?"((?:[^"\\]|\\.)*)\\?""#).unwrap());
 static BROWSES: LazyLock<Regex> =
@@ -273,7 +272,7 @@ impl Accumulator {
         self.record_sources(name, &lower, input, object.as_ref(), timestamp);
         let artifact_key = self.record_artifact(&lower, object.as_ref(), id, timestamp);
         let creates_pr = lower.contains("create_pull_request")
-            || command.as_deref().is_some_and(|command| GH_PR_CREATE.is_match(command));
+            || command.as_deref().is_some_and(shell::creates_pr);
         if let Some(id) = id {
             self.pending.insert(id.to_owned(), PendingCall { artifact_key, write_op, creates_pr });
         }

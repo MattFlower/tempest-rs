@@ -3848,8 +3848,9 @@ impl RemoteGit {
         let head = self
             .run_git(&["symbolic-ref", "--short", "-q", "HEAD"])
             .map_err(|error| error.to_string())?;
-        let branch =
-            Some(head.stdout.trim().to_owned()).filter(|b| head.code == 0 && !b.is_empty());
+        // Only Git's newline: a name can end in what Rust takes for a space.
+        let name = head.stdout.strip_suffix('\n').unwrap_or(&head.stdout);
+        let branch = Some(name.to_owned()).filter(|b| head.code == 0 && !b.is_empty());
         let changes = || {
             // A repository without a trunk by one of the usual names: from the
             // last commit, as for a worktree here.
@@ -4868,6 +4869,8 @@ mod tests {
         git(&repo, &commit);
         std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         assert_eq!(ask(), ("production".to_owned(), 2, 0, 1));
+        git(&repo, &["checkout", "-q", "-b", "release\u{a0}"]);
+        assert_eq!(ask().0, "release\u{a0}");
     }
 
     #[test]

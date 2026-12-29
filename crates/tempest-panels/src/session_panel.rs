@@ -80,6 +80,7 @@ pub enum WatchOption {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostWork {
     pub branch: Option<String>,
+    /// None when they could not be counted.
     pub diff: Option<tempest_core::vcs::DiffStats>,
 }
 
@@ -335,6 +336,8 @@ impl SessionPanel {
             self.host_work_asked = None;
         }
         if !same_session {
+            // What is still being read is of the one before.
+            self.request += 1;
             self.insights = None;
             self.host_error = None;
             self.host_asked = None;
@@ -396,7 +399,14 @@ impl SessionPanel {
                 if let Some(work) = work {
                     this.host_work_asked = Some(Instant::now());
                     // Without an answer, what was last read stands.
-                    if let Ok(work) = work {
+                    if let Ok(mut work) = work {
+                        // Nor were the changes counted: those of this branch stay.
+                        if work.diff.is_none()
+                            && let Some(before) = this.host_work.take()
+                            && before.branch == work.branch
+                        {
+                            work.diff = before.diff;
+                        }
                         this.host_work = Some(work);
                     }
                 }
@@ -2568,6 +2578,8 @@ mod tests {
         let basics = read.clone();
         let git_answers = Arc::new(AtomicBool::new(true));
         let work = git_answers.clone();
+        let now = Arc::new(Mutex::new(HostWork { branch: Some("feature".into()), diff: None }));
+        let work_now = now.clone();
         let host = PanelHost {
             insights: {
                 let (asked, reachable) = (asked.clone(), reachable.clone());
@@ -2581,7 +2593,7 @@ mod tests {
             },
             basics: Arc::new(move |request| basics(request)),
             work: Arc::new(move || match work.load(Ordering::Relaxed) {
-                true => Ok(HostWork { branch: Some("feature".into()), diff: None }),
+                true => Ok(work_now.lock().clone()),
                 false => Err("git took too long".to_owned()),
             }),
         };
@@ -2648,8 +2660,26 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(branch(cx).as_deref(), Some("feature"));
 
-        // The session alone not being read leaves the folder's branch.
+        // Nor do changes that could not be counted, unless the branch is another.
         git_answers.store(true, Ordering::Relaxed);
+        let counted = tempest_core::vcs::DiffStats { additions: 3, ..Default::default() };
+        for (branch, diff, shown) in [
+            ("feature", Some(counted), Some(3)),
+            ("feature", None, Some(3)),
+            ("other", None, None),
+            ("feature", None, None),
+        ] {
+            *now.lock() = HostWork { branch: Some(branch.into()), diff };
+            panel.update(cx, |panel, cx| {
+                panel.host_work_asked = None;
+                panel.refresh_now(cx);
+            });
+            cx.run_until_parked();
+            let diff = panel.read_with(cx, |p, _| p.host_work().unwrap().diff);
+            assert_eq!(diff.map(|diff| diff.additions), shown, "{branch}");
+        }
+
+        // The session alone not being read leaves the folder's branch.
         reachable.store(false, Ordering::Relaxed);
         panel.update(cx, |panel, cx| {
             let mut other = panel.target.clone().unwrap();
@@ -2660,5 +2690,45 @@ mod tests {
         assert_eq!(branch(cx).as_deref(), Some("feature"));
         assert!(cx.debug_bounds("panel-host-error").is_some());
         assert!(cx.debug_bounds("panel-changes-summary").is_some());
+    }
+
+    /// What was being read of a session here when a folder on a host was chosen
+    /// is not shown as that folder's.
+    #[gpui_kit::test]
+    fn a_session_here_is_not_shown_for_a_host_out_of_reach(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service =
+            Service::new(dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            let paths = Paths::new(dir.path().join("data"));
+            SessionPanel::new(History::default(), Arc::new(Mutex::new(service)), paths, cx)
+        });
+        let target = |workspace_path: &str, on_host| Target {
+            request: Request {
+                workspace_path: workspace_path.into(),
+                agent_kind: None,
+                session_id: None,
+            },
+            on_host,
+            label: "app".into(),
+            pr_url: None,
+            issue: None,
+            branch: None,
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| {
+            panel.set_target(Some(target("/srv/local", false)), cx);
+            panel.set_host(None);
+            panel.set_target(Some(target("ssh://box/srv/app", true)), cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.insights.is_none());
+            assert!(panel.host_error.is_some());
+        });
     }
 }

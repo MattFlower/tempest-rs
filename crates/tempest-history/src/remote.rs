@@ -157,17 +157,19 @@ one "$stamp"
 exit 0
 "#;
 
-/// `$1` a session's folder, then `inode from length name` of each part wanted.
-/// After [`WHO`]: the parts, up to one that is no longer there: a file that only
-/// grew still has it.
+/// `$1` a session's folder, then `inode size from length name` of each part
+/// wanted. After [`WHO`]: the parts, up to one that is no longer there, and
+/// after the last of a file the `cksum` of its first `size` bytes: a file that
+/// only grew still has them, and one written over between two parts does not.
 const VIBE_PARTS: &str = r#"
 cd -- "$1" 2>/dev/null || exit 0
 shift
-while [ "$#" -ge 4 ]; do
-  s=$(stat -L -c '%i %s' "$4" 2>/dev/null || stat -L -f '%i %z' "$4" 2>/dev/null) || exit 0
-  [ "${s%% *}" = "$1" ] && [ "${s##* }" -ge "$(($2 + $3))" ] || exit 0
-  tail -c "+$(($2 + 1))" "$4" | head -c "$3"
-  shift 4
+while [ "$#" -ge 5 ]; do
+  s=$(stat -L -c '%i %s' "$5" 2>/dev/null || stat -L -f '%i %z' "$5" 2>/dev/null) || exit 0
+  [ "${s%% *}" = "$1" ] && [ "${s##* }" -ge "$2" ] || exit 0
+  tail -c "+$(($3 + 1))" "$5" | head -c "$4"
+  [ "$(($3 + $4))" -lt "$2" ] || head -c "$2" "$5" | cksum
+  shift 5
 done
 exit 0
 "#;
@@ -617,8 +619,16 @@ impl Session {
                 break messages;
             }
         };
+        let meta = vibe::read_session_meta(dir.path());
+        // Found by its name before it said whose it is: look for the right one.
+        if !path.ends_with(&format!("/unified/{id}"))
+            && meta.session_id.is_some_and(|found| found != id)
+        {
+            self.no_transcript(folder);
+            return Ok(false);
+        }
         self.restart(path, stamp, folder);
-        if let Some(cwd) = vibe::read_session_meta(dir.path()).cwd.filter(|c| c.starts_with('/')) {
+        if let Some(cwd) = meta.cwd.filter(|c| c.starts_with('/')) {
             self.acc.cwd = Some(cwd);
         }
         for message in messages {
@@ -631,7 +641,7 @@ impl Session {
     }
 
     /// Copy a session's files below `dir`, each as long as it was when listed.
-    /// Not if one of them is no longer that file, or the machine another.
+    /// Not if one of them no longer begins with that, or the machine is another.
     fn fetch_vibe(
         &mut self,
         run: &RunScript,
@@ -664,7 +674,8 @@ impl Session {
             let mut args = vec![path.to_owned()];
             for (index, from, length) in parts {
                 let file = &files[*index];
-                args.extend([file.inode.clone(), from.to_string(), length.to_string()]);
+                args.extend([file.inode.clone(), file.size.to_string()]);
+                args.extend([from.to_string(), length.to_string()]);
                 args.push(file.name.clone());
             }
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -678,8 +689,15 @@ impl Session {
                 let Some((part, after)) = rest.split_at_checked(*length) else {
                     return Ok(false);
                 };
-                contents[*index].extend_from_slice(part);
+                let content = &mut contents[*index];
+                content.extend_from_slice(part);
                 rest = after;
+                if content.len() == files[*index].size {
+                    let sum = take_line(&mut rest).ok_or_else(garbled)?;
+                    if sum.split(' ').next() != Some(cksum(content).to_string().as_str()) {
+                        return Ok(false);
+                    }
+                }
             }
         }
         for (file, content) in files.iter().zip(contents) {
@@ -745,6 +763,34 @@ impl Session {
         self.plans_at = Some((Instant::now(), self.offset));
         Ok(())
     }
+}
+
+/// What `cksum` says of some bytes: the CRC of POSIX, which takes in their
+/// number too.
+fn cksum(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut index = 0;
+        while index < 256 {
+            let mut crc = (index as u32) << 24;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc << 1) ^ (if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 });
+                bit += 1;
+            }
+            table[index] = crc;
+            index += 1;
+        }
+        table
+    };
+    let add = |crc: u32, byte: u8| (crc << 8) ^ TABLE[usize::from((crc >> 24) as u8 ^ byte)];
+    let mut crc = bytes.iter().fold(0, |crc, byte| add(crc, *byte));
+    let mut length = bytes.len();
+    while length > 0 {
+        crc = add(crc, length as u8);
+        length >>= 8;
+    }
+    !crc
 }
 
 /// A file of a Vibe session, as it was when listed.
@@ -1437,5 +1483,47 @@ mod tests {
         host.write(&format!("{root}/session_20261202_x/listing-summary.json"), &listing(ID));
         host.write(&format!("{root}/session_20261202_x/messages.jsonl"), &line.repeat(2));
         assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 2);
+    }
+
+    #[test]
+    fn a_vibe_session_written_over_between_two_parts_is_not_put_together_of_both() {
+        let mut host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        // A search whose words are longer than one answer holds.
+        let of = |letter: &str| {
+            let long = letter.repeat(CHUNK + CHUNK / 4);
+            format!("{}\n", json!({"role": "user", "content": long}))
+        };
+        let path = host.write(&format!("{root}/messages.jsonl"), &of("a"));
+        let run = host.session.run.clone();
+        let parts = Arc::new(AtomicUsize::new(0));
+        let (asked, new) = (parts.clone(), of("b"));
+        host.session.run = Arc::new(move |script, args| {
+            let answer = run(script, args);
+            if script.contains("cksum\n  shift 5") && asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                // In place: the same inode and length.
+                std::fs::write(&path, &new).unwrap();
+            }
+            answer
+        });
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        assert_eq!(parts.load(Ordering::Relaxed), 4, "both parts, and both again");
+        assert_eq!(cksum(b"123456789"), 930_766_865);
+        assert_eq!(cksum(b""), 4_294_967_295);
+    }
+
+    #[test]
+    fn a_vibe_folder_that_turns_out_to_be_another_sessions_is_let_go() {
+        let host = Host::new();
+        let line = format!("{}\n", json!({"role": "user", "content": "hi"}));
+        let root = ".vibe/logs/session";
+        let other = format!("{root}/session_20261201_{}", &ID[..8]);
+        host.write(&format!("{other}/messages.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1, "by its name");
+        let id = format!("{}-0000-4000-8000-000000000002", &ID[..8]);
+        host.write(&format!("{other}/meta.json"), &json!({"session_id": id}).to_string());
+        host.write(&format!("{other}/messages.jsonl"), &line.repeat(2));
+        let insights = host.insights(AgentKind::Vibe, ID);
+        assert_eq!((insights.turns, insights.transcript_path), (0, None));
     }
 }

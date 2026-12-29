@@ -924,9 +924,12 @@ get it as a `HostSession` from `AppCore::host_session` (`app_view/hosts.rs`).
   they opened (`lists_only_opened_prs`). What the others mention is shown, but
   ties the pull request to no worktree or agent (`note_mentioned_prs`), here as
   on a host: Auto-fix would send its feedback to an agent it is no matter of.
+  A command counts when it runs `gh pr create`, not when it only names it
+  (`insights/shell.rs`).
 - **A Vibe session** is read as it was when its files were listed (`VIBE`, then
   `VIBE_PARTS`), so one written to all the time is still read. Only a file that
-  was replaced meanwhile makes a look begin again, three times at most.
+  was replaced or written over meanwhile (its `cksum` tells) makes a look begin
+  again, three times at most.
 - Not there: hosts that run Windows (the panel says so: `HostFs` and
   `RemoteGit` are POSIX only), the change reviews run on the host, plans in the Markdown viewer
   (they open in the editor), and finding pull requests in transcripts of

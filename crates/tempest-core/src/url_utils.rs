@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-pub use crate::redact::percent_decode;
+pub use crate::redact::{page_without_secrets, percent_decode, without_secrets_in_output};
 
 static SCHEME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://").unwrap());

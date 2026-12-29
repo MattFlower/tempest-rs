@@ -26,7 +26,7 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::redact::{without_secrets_in_output, without_sign_ins};
+use crate::redact::{without_secrets_in_output, without_secrets_in_path, without_sign_ins};
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
@@ -544,6 +544,9 @@ pub enum PreparePolicy {
     RunConfigured,
     /// Never run the prepare script (noninteractive pull-request checkout).
     Skip,
+    /// Do not run the prepare script here; the caller runs it itself afterwards
+    /// (for example once an automatic pickup launch is recorded on disk).
+    Defer,
     /// Run the prepare script only if the repository's currently configured
     /// script still matches `expected` verbatim (interactive PR checkout after
     /// the user approved that exact script snapshot). If it changed in the
@@ -900,6 +903,411 @@ fn is_gone(path: &Path) -> bool {
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
     let said = without_secrets_in_output(&result.output);
     format!("{kind} script failed (exit {}):\n{said}", result.exit_code)
+}
+
+/// Run a repository's prepare script in `cwd`, unless `script` is blank.
+/// Returns the redacted failure message if it exited non-zero.
+pub fn prepare_worktree(script: &str, cwd: &Path) -> Option<String> {
+    if script.trim().is_empty() {
+        return None;
+    }
+    let result = run_script(script, cwd);
+    (result.exit_code != 0).then(|| script_failure("Prepare", &result))
+}
+
+/// Run a repository's prepare script in `cwd` under an exclusive per-worktree
+/// lock file under `paths.root()/linear-prepare-locks/`. On Unix, the script
+/// runs in its own process group while inheriting the locked file descriptor,
+/// so if Tempest quits mid-script and restarts while the earlier script (or
+/// its children) is still running, the next run stops that process group and
+/// waits for the lock before starting the script again.
+///
+/// Returns `Ok(None)` on success (or blank script), `Ok(Some(warning))` if the
+/// script ran and exited non-zero, or `Err(why)` if an earlier run could not
+/// be stopped or the lock could not be acquired.
+pub fn prepare_worktree_exclusive(
+    paths: &Paths,
+    script: &str,
+    cwd: &Path,
+) -> Result<Option<String>, String> {
+    if script.trim().is_empty() {
+        return Ok(None);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        Ok(prepare_worktree(script, cwd))
+    }
+    #[cfg(unix)]
+    {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let locks_dir = paths.root().join("linear-prepare-locks");
+        std::fs::create_dir_all(&locks_dir)
+            .map_err(|err| format!("could not create prepare lock directory: {err}"))?;
+        let _ = std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o700));
+        let key = hex::encode(Sha256::digest(cwd.to_string_lossy().as_bytes()));
+        let lock_path = locks_dir.join(format!("{key}.lock"));
+
+        let lock_file = loop {
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|err| format!("could not open prepare lock file: {err}"))?;
+            let lock_fd = lock_file.as_raw_fd();
+
+            let fd_meta = lock_file
+                .metadata()
+                .map_err(|err| format!("could not stat prepare lock file: {err}"))?;
+            let (lock_dev, lock_ino) = (fd_meta.dev(), fd_meta.ino());
+
+            let try_lock = || -> io::Result<bool> {
+                let rc = unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(true);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock { Ok(false) } else { Err(err) }
+            };
+
+            if !try_lock().map_err(|err| format!("could not lock prepare script: {err}"))? {
+                // An earlier prepare script (cut off when Tempest quit) is still
+                // running in this worktree. Wait briefly for its pre_exec pwrite
+                // if it only just forked, verify that a process in that group
+                // actually holds this lock inode (so a stale PGID reused by an
+                // unrelated job is never signalled), then stop it and wait for
+                // the lock to clear.
+                use std::os::unix::fs::FileExt;
+                let own_pgid = unsafe { libc::getpgrp() };
+                let read_pgid = || -> Option<i32> {
+                    let mut buf = [0u8; 32];
+                    let n = lock_file.read_at(&mut buf, 0).ok()?;
+                    std::str::from_utf8(&buf[..n])
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .filter(|&pgid| pgid > 1 && pgid != own_pgid)
+                };
+                let mut pgid = read_pgid();
+                let wait_for_pid = Instant::now() + Duration::from_millis(500);
+                while pgid.is_none() && Instant::now() < wait_for_pid {
+                    if try_lock().map_err(|err| format!("could not lock prepare script: {err}"))? {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    pgid = read_pgid();
+                }
+                let mut acquired =
+                    try_lock().map_err(|err| format!("could not lock prepare script: {err}"))?;
+                if !acquired {
+                    if let Some(pgid) =
+                        pgid.filter(|&pgid| pgrp_holds_lock_inode(pgid, lock_dev, lock_ino))
+                    {
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGTERM);
+                        }
+                        let term_deadline = Instant::now() + Duration::from_secs(2);
+                        while !acquired && Instant::now() < term_deadline {
+                            std::thread::sleep(Duration::from_millis(50));
+                            acquired = try_lock()
+                                .map_err(|err| format!("could not lock prepare script: {err}"))?;
+                            if !acquired && !pgrp_holds_lock_inode(pgid, lock_dev, lock_ino) {
+                                break;
+                            }
+                        }
+                        if !acquired && pgrp_holds_lock_inode(pgid, lock_dev, lock_ino) {
+                            unsafe {
+                                libc::kill(-pgid, libc::SIGKILL);
+                            }
+                            let kill_deadline = Instant::now() + Duration::from_secs(3);
+                            while !acquired && Instant::now() < kill_deadline {
+                                std::thread::sleep(Duration::from_millis(50));
+                                acquired = try_lock().map_err(|err| {
+                                    format!("could not lock prepare script: {err}")
+                                })?;
+                                if !acquired && !pgrp_holds_lock_inode(pgid, lock_dev, lock_ino) {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !acquired && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(50));
+                            acquired = try_lock()
+                                .map_err(|err| format!("could not lock prepare script: {err}"))?;
+                        }
+                    }
+                }
+                if !acquired {
+                    return Err(
+                        "an earlier prepare script is still running in this worktree and could not be stopped"
+                            .to_owned(),
+                    );
+                }
+            }
+
+            // Re-open if the lock file was unlinked while we waited to acquire it.
+            let path_matches = std::fs::metadata(&lock_path)
+                .map(|m| m.dev() == lock_dev && m.ino() == lock_ino)
+                .unwrap_or(false);
+            if path_matches {
+                break lock_file;
+            }
+        };
+        let lock_fd = lock_file.as_raw_fd();
+
+        // Clear any stale PGID before spawning the new script.
+        let _ = lock_file.set_len(0);
+
+        let run = || -> io::Result<(std::process::ExitStatus, Vec<u8>, i32)> {
+            let (mut said, to_us) = io::pipe()?;
+            let mut cmd = Command::new(crate::shell::login_shell());
+            cmd.args(["-l", "-c", script])
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .stdout(to_us.try_clone()?)
+                .stderr(to_us)
+                .process_group(0);
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Inherit the locked file description across exec so the
+                    // child and all its descendants hold the flock until exit.
+                    if libc::fcntl(lock_fd, libc::F_SETFD, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // Write child PID (== PGID due to process_group(0)) using
+                    // only async-signal-safe syscalls.
+                    let mut pid = libc::getpid() as u64;
+                    let mut buf = [0u8; 24];
+                    let mut pos = buf.len();
+                    if pid == 0 {
+                        pos -= 1;
+                        buf[pos] = b'0';
+                    } else {
+                        while pid > 0 {
+                            pos -= 1;
+                            buf[pos] = b'0' + (pid % 10) as u8;
+                            pid /= 10;
+                        }
+                    }
+                    let slice = &buf[pos..];
+                    let _ = libc::ftruncate(lock_fd, 0);
+                    let _ = libc::pwrite(lock_fd, slice.as_ptr().cast(), slice.len(), 0);
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn()?;
+            // Drop `cmd` immediately so our copies of the pipe write ends close
+            // and `said.read_to_end` observes EOF as soon as the child exits.
+            drop(cmd);
+            let child_pgid = child.id() as i32;
+            let mut output = Vec::new();
+            let read = said.read_to_end(&mut output);
+            let status = child.wait()?;
+            read.map(|_| (status, output, child_pgid))
+        };
+
+        let result = match run() {
+            Ok((status, output, child_pgid)) => {
+                // Only unlink the lock file if no process remains in the
+                // script's process group (e.g. a detached background child
+                // that still holds the lock inode).
+                let pgid_gone = child_pgid <= 1
+                    || (unsafe { libc::kill(-child_pgid, 0) } == -1
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
+                if pgid_gone {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                ScriptResult {
+                    exit_code: status.code().unwrap_or(-1),
+                    output: String::from_utf8_lossy(&output).trim().to_owned(),
+                }
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&lock_path);
+                ScriptResult { exit_code: 1, output: error.to_string() }
+            }
+        };
+        drop(lock_file);
+        Ok((result.exit_code != 0).then(|| script_failure("Prepare", &result)))
+    }
+}
+
+/// Whether any live process in process group `pgid` currently holds an open
+/// file descriptor to the lock file `(lock_dev, lock_ino)`. Prevents recovery
+/// from signalling a stale PGID that was reused by an unrelated user job after
+/// a descendant detached into another process group while keeping the lock fd.
+#[cfg(unix)]
+fn pgrp_holds_lock_inode(pgid: i32, lock_dev: u64, lock_ino: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+        #[repr(C)]
+        struct ProcFileInfo {
+            fi_openflags: u32,
+            fi_status: u32,
+            fi_offset: libc::off_t,
+            fi_type: i32,
+            fi_guardflags: u32,
+        }
+        #[repr(C)]
+        struct VnodeFdInfo {
+            pfi: ProcFileInfo,
+            pvi: libc::vnode_info,
+        }
+
+        let pid_size = std::mem::size_of::<libc::pid_t>();
+        // `proc_listpgrppids` returns a count of PIDs (unlike `proc_listpids`,
+        // which returns bytes), while `buffersize` is in bytes.
+        let needed = unsafe { libc::proc_listpgrppids(pgid, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return false;
+        }
+        let mut pids = vec![0 as libc::pid_t; (needed as usize) + 16];
+        let filled = unsafe {
+            libc::proc_listpgrppids(
+                pgid,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * pid_size) as libc::c_int,
+            )
+        };
+        if filled <= 0 {
+            return false;
+        }
+        let pid_count = (filled as usize).min(pids.len());
+        let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+        let vnode_size = std::mem::size_of::<VnodeFdInfo>() as libc::c_int;
+        for &pid in &pids[..pid_count] {
+            if pid <= 0 {
+                continue;
+            }
+            let fds_needed = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
+            };
+            if fds_needed <= 0 {
+                continue;
+            }
+            let mut fds = vec![
+                // SAFETY: `proc_fdinfo` is plain data.
+                unsafe { std::mem::zeroed::<libc::proc_fdinfo>() };
+                (fds_needed as usize / fd_size) + 16
+            ];
+            let fds_filled = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast(),
+                    (fds.len() * fd_size) as libc::c_int,
+                )
+            };
+            if fds_filled <= 0 {
+                continue;
+            }
+            for fd in &fds[..(fds_filled as usize / fd_size)] {
+                if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                    continue;
+                }
+                // SAFETY: `VnodeFdInfo` matches `struct vnode_fdinfo` in
+                // `<sys/proc_info.h>` and is plain data filled by `proc_pidfdinfo`.
+                let mut vnode: VnodeFdInfo = unsafe { std::mem::zeroed() };
+                let got = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid,
+                        fd.proc_fd,
+                        PROC_PIDFDVNODEINFO,
+                        (&mut vnode as *mut VnodeFdInfo).cast(),
+                        vnode_size,
+                    )
+                };
+                if got == vnode_size
+                    && (vnode.pvi.vi_stat.vst_dev as libc::dev_t as u64) == lock_dev
+                    && vnode.pvi.vi_stat.vst_ino == lock_ino
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else { continue };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let stat_path = entry.path().join("stat");
+            let Ok(stat) = std::fs::read_to_string(stat_path) else { continue };
+            // Format: `<pid> (<comm>) <state> <ppid> <pgrp> ...`
+            let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                continue;
+            };
+            let mut fields = after_comm.split_whitespace();
+            let _state = fields.next();
+            let _ppid = fields.next();
+            let Some(pgrp) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if pgrp != pgid {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else { continue };
+            for fd in fds.flatten() {
+                if let Ok(meta) = std::fs::metadata(fd.path())
+                    && meta.dev() == lock_dev
+                    && meta.ino() == lock_ino
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pgid, lock_dev, lock_ino);
+        false
+    }
+}
+
+/// Create a Jujutsu bookmark named `branch` at `@` in `cwd`. Returns a
+/// non-fatal warning string (with credentials redacted) if `jj` fails.
+pub fn create_jj_bookmark(
+    jj_path: Option<String>,
+    resolver: PathResolver,
+    cwd: &Path,
+    branch: &str,
+) -> Option<String> {
+    let jj = Tool::new("jj", jj_path, resolver);
+    match jj.output(&["bookmark", "create", "-r", "@", "--", branch], cwd) {
+        Ok(output) if output.code == 0 => None,
+        Ok(output) => {
+            let detail = without_secrets_in_output(output.stderr.trim());
+            Some(if detail.is_empty() {
+                format!("Could not create Jujutsu bookmark '{branch}' (exit {}).", output.code)
+            } else {
+                format!("Could not create Jujutsu bookmark '{branch}': {detail}")
+            })
+        }
+        Err(error) => {
+            let detail = without_secrets_in_output(&error.to_string());
+            Some(format!("Could not create Jujutsu bookmark '{branch}': {detail}"))
+        }
+    }
 }
 
 struct RepoEntry {
@@ -1554,6 +1962,7 @@ impl WorktreeManager {
         let mut warnings = Vec::new();
         let (prepare_error, prepare_skipped) = match &options.prepare {
             PreparePolicy::Skip => (None, has_prepare),
+            PreparePolicy::Defer => (None, false),
             PreparePolicy::RunConfigured => {
                 if !has_prepare {
                     (None, false)
@@ -1604,40 +2013,50 @@ impl WorktreeManager {
         branch_override: Option<&str>,
         issue: &crate::issue::IssueDetail,
     ) -> Result<CreatedWorktree, VcsError> {
+        self.create_worktree_from_issue_with_options(
+            repo_id,
+            name_override,
+            branch_override,
+            issue,
+            CreateWorktreeOptions::default(),
+        )
+    }
+
+    /// Like [`Self::create_worktree_from_issue`], with explicit post-creation
+    /// options (for example [`PreparePolicy::Defer`] so automatic pickup can
+    /// record the launch before running the prepare script).
+    pub fn create_worktree_from_issue_with_options(
+        &mut self,
+        repo_id: &str,
+        name_override: Option<&str>,
+        branch_override: Option<&str>,
+        issue: &crate::issue::IssueDetail,
+        options: CreateWorktreeOptions,
+    ) -> Result<CreatedWorktree, VcsError> {
         let default_name = issue.worktree_name();
         let name = name_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_name);
         let default_branch = issue.branch_name();
         let branch =
             branch_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_branch);
+        let defer_prepare = options.prepare == PreparePolicy::Defer;
         let vcs_type = self.entry(repo_id).map(|e| e.provider.vcs_type());
-        let mut created = self.create_worktree(repo_id, name, Some(branch), false)?;
+        let mut created =
+            self.create_worktree_with_options(repo_id, name, Some(branch), false, options)?;
         // For Jujutsu workspaces, create a local bookmark matching the issue
-        // branch name at `@` (flags must precede `--`). Report any failure as
-        // a non-fatal warning rather than failing worktree creation.
-        if vcs_type == Some(VcsType::Jj) {
-            let jj = Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone());
-            match jj.output(
-                &["bookmark", "create", "-r", "@", "--", branch],
+        // branch name at `@` (flags must precede `--`). When preparation is
+        // deferred, the caller creates the bookmark after the prepare script
+        // finishes so a script that runs `jj new` receives the bookmark on the
+        // new `@`, matching eager creation.
+        if vcs_type == Some(VcsType::Jj)
+            && !defer_prepare
+            && let Some(warning) = create_jj_bookmark(
+                self.config.jj_path.clone(),
+                self.resolver.clone(),
                 Path::new(&created.worktree.path),
-            ) {
-                Ok(output) if output.code == 0 => {}
-                Ok(output) => {
-                    let detail = output.stderr.trim();
-                    created.warnings.push(if detail.is_empty() {
-                        format!(
-                            "Could not create Jujutsu bookmark '{branch}' (exit {}).",
-                            output.code
-                        )
-                    } else {
-                        format!("Could not create Jujutsu bookmark '{branch}': {detail}")
-                    });
-                }
-                Err(error) => {
-                    created
-                        .warnings
-                        .push(format!("Could not create Jujutsu bookmark '{branch}': {error}"));
-                }
-            }
+                branch,
+            )
+        {
+            created.warnings.push(warning);
         }
         let linked = crate::issue::IssueLinkStore::update(&self.paths, |links| {
             links.set(&created.worktree.path, issue.to_linked());
@@ -1948,11 +2367,25 @@ impl WorktreeManager {
             return Ok(());
         }
         // In quotes and escaped, so that any name can be told, also one of spaces
-        // or with a line break.
-        let shown = |path: &PathBuf| {
-            let name = path.display().to_string();
-            let hidden = without_secrets_in_output(&name);
-            if hidden == name { format!("{path:?}") } else { format!("{hidden:?}") }
+        // or with a line break. Redact the full path before stripping the outer
+        // folder so an address scheme that starts above the nested worktree is
+        // still recognised.
+        let folder_hidden = without_secrets_in_path(&folder.display().to_string());
+        let shown = |within: &PathBuf| {
+            let full = folder.join(within);
+            let full_name = full.display().to_string();
+            let full_hidden = without_secrets_in_path(&full_name);
+            if full_hidden == full_name {
+                return format!("{within:?}");
+            }
+            let rel = Path::new(&full_hidden)
+                .strip_prefix(&folder_hidden)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty());
+            match rel {
+                Some(rel) => format!("{:?}", rel.display().to_string()),
+                None => format!("{:?}", "…"),
+            }
         };
         let inside: Vec<String> = inside.iter().map(shown).collect();
         // The outer one's name only where it would not be shown as it is.
@@ -2253,6 +2686,86 @@ impl WorktreeManager {
         };
         self.list_worktrees(&entry.repo, entry.provider.as_ref())
             .unwrap_or_else(|_| entry.worktrees.clone())
+    }
+
+    /// Where a new worktree named `name` of `repo_id` will be created on disk.
+    pub fn planned_worktree_path(&self, repo_id: &str, name: &str) -> Option<String> {
+        let entry = self.entry(repo_id)?;
+        Some(self.worktree_root(&entry.repo.path).join(name).to_string_lossy().into_owned())
+    }
+
+    /// Remove a newly created local worktree whose launch was never recorded,
+    /// without running the repository's archive script (its prepare script
+    /// never ran either). Does nothing if `path` is not a non-default worktree
+    /// of `repo_id`, or if it has been replaced by a worktree on another
+    /// branch/bookmark or with user edits.
+    pub fn discard_unprepared_worktree(
+        &mut self,
+        repo_id: &str,
+        path: &str,
+        expected_branch: &str,
+    ) -> Result<bool, VcsError> {
+        if !self.is_worktree_at(repo_id, path) {
+            return Ok(false);
+        }
+        let refreshed = self.refresh_worktrees(repo_id);
+        let target = Path::new(path);
+        let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+        let Some(wt) = refreshed.into_iter().find(|wt| {
+            wt.path == path
+                || Path::new(&wt.path).canonicalize().map(|p| p == target_canon).unwrap_or(false)
+        }) else {
+            return Ok(false);
+        };
+        if wt.name == "default" {
+            return Ok(false);
+        }
+        let Some(entry) = self.entry(repo_id) else {
+            return Ok(false);
+        };
+        let provider = entry.provider.clone();
+        let wt_path = Path::new(&wt.path);
+        let branch_policy = match provider.vcs_type() {
+            VcsType::Git => {
+                // Only remove if this worktree is still on the exact branch
+                // pickup created; a replacement worktree on another branch
+                // must never be touched.
+                let Some(current) = provider.deletable_branch(wt_path) else {
+                    return Ok(false);
+                };
+                if current != expected_branch {
+                    return Ok(false);
+                }
+                let at = provider.branch_target(&current)?.unwrap_or_default();
+                ArchiveBranch::Expected(BranchAt { name: current, at })
+            }
+            VcsType::Jj => {
+                let current = provider.deletable_branch(wt_path);
+                if let Some(name) = &current
+                    && name != expected_branch
+                {
+                    return Ok(false);
+                }
+                if provider.has_changes_in_no_commit(wt_path)? {
+                    return Ok(false);
+                }
+                match current {
+                    Some(name) => {
+                        let at = provider.branch_target(&name)?.unwrap_or_default();
+                        ArchiveBranch::Expected(BranchAt { name, at })
+                    }
+                    None => ArchiveBranch::Keep,
+                }
+            }
+        };
+        self.commit_archive_worktree_with_policy(
+            &wt.id,
+            branch_policy,
+            Removal::Forced,
+            None,
+            false,
+        )?;
+        Ok(true)
     }
 
     /// Whether a worktree of a repository is at `path` itself, and not a link
@@ -3246,6 +3759,22 @@ mod tests {
             panic!("both are there");
         };
         assert!(why.contains("@host/child") && !why.contains("example-password"), "{why}");
+
+        // The address scheme can start in the outer worktree's own path.
+        let outer = fixture.root.join("https:/forge.test/project");
+        sh(&repo_path, &format!("git worktree add -q --detach '{}'", outer.display()));
+        let nested = outer.join("deps/library?token=demo");
+        sh(&library, &format!("git worktree add -q --detach '{}'", nested.display()));
+        let outer_wt = Worktree {
+            path: outer.to_string_lossy().into_owned(),
+            name: "project".into(),
+            ..spaced
+        };
+        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&outer_wt)
+        else {
+            panic!("nested worktree under scheme-prefixed outer path is there");
+        };
+        assert!(why.contains("deps/library?…") && !why.contains("demo"), "{why}");
     }
 
     #[test]
@@ -4595,5 +5124,125 @@ mod tests {
             manager.refresh_worktrees(&repo.id);
             assert_eq!(manager.repos().last().unwrap().can_have_host_worktrees(), !colocated);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_worktree_exclusive_stops_earlier_cut_off_script_before_rerunning() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("config"));
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let started = dir.path().join("started");
+        let after = dir.path().join("after");
+
+        // Start a long-running prepare script on another thread (simulating a
+        // script that kept running after Tempest quit).
+        let paths_bg = paths.clone();
+        let wt_bg = wt.clone();
+        let started_bg = started.clone();
+        let after_bg = after.clone();
+        let first = std::thread::spawn(move || {
+            let script = format!(
+                "touch '{}' && sleep 60 && touch '{}'",
+                started_bg.display(),
+                after_bg.display()
+            );
+            prepare_worktree_exclusive(&paths_bg, &script, &wt_bg)
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "first script never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // A second prepare call stops the earlier process group before running.
+        let ran = dir.path().join("second-ran");
+        let res = prepare_worktree_exclusive(&paths, &format!("touch '{}'", ran.display()), &wt);
+        assert_eq!(res, Ok(None));
+        assert!(ran.exists(), "second script ran after stopping the first");
+        let first_res = first.join().unwrap();
+        assert!(first_res.is_ok());
+        assert!(!after.exists(), "first script was stopped before finishing sleep 60");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_worktree_exclusive_does_not_signal_reused_unrelated_process_group() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("config"));
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        // Spawn an unrelated process in its own process group (does NOT hold the lock).
+        let mut unrelated = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let unrelated_pgid = unrelated.id();
+
+        // Hold the worktree prepare lock ourselves (simulating a detached
+        // descendant in another process group), while recording the unrelated
+        // PGID in the lock file (simulating PGID reuse after the original group exited).
+        let locks_dir = paths.root().join("linear-prepare-locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let key = hex::encode(Sha256::digest(wt.to_string_lossy().as_bytes()));
+        let lock_path = locks_dir.join(format!("{key}.lock"));
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        write!(held, "{unrelated_pgid}").unwrap();
+        held.flush().unwrap();
+
+        let err = prepare_worktree_exclusive(&paths, "true", &wt).unwrap_err();
+        assert!(err.contains("could not be stopped"), "{err}");
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated process group must not be signalled"
+        );
+
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_jj_bookmark_redacts_credentials_from_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_jj = dir.path().join("fake-jj");
+        std::fs::write(
+            &fake_jj,
+            "#!/bin/sh\necho 'cannot open https://alice:sample-password@git.example/repo' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let warning = create_jj_bookmark(
+            Some(fake_jj.to_string_lossy().into_owned()),
+            PathResolver::with_search_path(""),
+            dir.path(),
+            "tem-142",
+        )
+        .expect("non-zero exit produces a warning");
+        assert!(!warning.contains("sample-password"), "credential leaked in warning: {warning}");
+        assert!(warning.contains("git.example/repo"), "useful context kept: {warning}");
     }
 }

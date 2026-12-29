@@ -37,7 +37,7 @@ use super::issue_links::IssueLinksOnDisk;
 #[cfg(test)]
 use super::load;
 use super::ticket_hosts::{
-    KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
+    AdoptedClone, KeptOnHost, MadeClone, TicketHosts, TicketHostsParts, forget_links, runs_here,
 };
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
@@ -90,7 +90,34 @@ impl GardeningInfo {
 
 pub(super) enum SidebarInfoUpdate {
     Full(SidebarInfo),
-    TimestampsOnly { created_at_ms: Option<i64>, last_modified_at_ms: Option<i64> },
+    TimestampsOnly {
+        created_at_ms: Option<i64>,
+        last_modified_at_ms: Option<i64>,
+    },
+    /// Of a repository, by its path: those on GitHub its remotes lead to.
+    Remotes(Vec<String>),
+}
+
+/// The GitHub repositories (`owner/repo`, in lower case) of the remotes, those
+/// pushed to among them, of the repositories at `paths`. None of one that cannot
+/// be read: what was read before may no longer be so.
+fn repo_remotes(
+    tools: &tempest_core::pr::Tools,
+    paths: impl IntoIterator<Item = String>,
+) -> Vec<(String, SidebarInfoUpdate)> {
+    let of = |path: String| {
+        let folder = std::path::Path::new(&path);
+        let slugs = if folder.join(".git").exists() {
+            tempest_core::pr::review::repo_slugs(tools, folder)
+        } else {
+            // Jujutsu's alone: Git would answer for a repository around it.
+            let remotes = tempest_core::pr::list_repo_remotes(tools, folder).unwrap_or_default();
+            let lines: Vec<_> = remotes.iter().map(|(name, url)| format!("{name} {url}")).collect();
+            tempest_core::pr::review::parse_remote_slugs(&lines.join("\n"))
+        };
+        (path, SidebarInfoUpdate::Remotes(slugs))
+    };
+    paths.into_iter().map(of).collect()
 }
 
 struct HostTimestampBatches {
@@ -469,6 +496,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
+    /// The GitHub repositories of each repository's remotes, by its path: read
+    /// with the branches in `sidebar_info`.
+    pub(super) repo_remotes: HashMap<String, Vec<String>>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -803,6 +833,24 @@ pub(crate) struct AppCore {
 
 /// Tickets worked on on hosts ([`super::ticket_hosts`]).
 impl AppCore {
+    /// Build an `HcClient` and host runner factory when herdr-core is running,
+    /// keeping `host_repos::HcRunner` behind `core.rs`.
+    pub(super) fn host_runner_pair(
+        &self,
+    ) -> Option<(tempest_hc::HcClient, super::ticket_hosts::RunnerOn)> {
+        self.host.clone().map(|host| {
+            let client = host.client().clone();
+            let runner_on =
+                move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
+                    Box::new(super::host_repos::HcRunner {
+                        host: host.clone(),
+                        machine: machine.to_owned(),
+                    })
+                };
+            (client, Box::new(runner_on) as _)
+        })
+    }
+
     /// The hosts as a poll of `repo` is to see them.
     pub(super) fn ticket_hosts(
         &self,
@@ -815,17 +863,7 @@ impl AppCore {
             Some((machine.name.clone(), ((machine.target.clone(), machine.id.clone()), os)))
         });
         TicketHosts::new(TicketHostsParts {
-            core: self.host.clone().map(|host| {
-                let client = host.client().clone();
-                let runner_on =
-                    move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
-                        Box::new(super::host_repos::HcRunner {
-                            host: host.clone(),
-                            machine: machine.to_owned(),
-                        })
-                    };
-                (client, Box::new(runner_on) as _)
-            }),
+            core: self.host_runner_pair(),
             manager,
             paths: self.paths.clone(),
             config: self.config.placement.clone().unwrap_or_default(),
@@ -880,6 +918,57 @@ impl AppCore {
         self.host_folders.add_repo(clone);
         self.host_folders.prefer_repo(&machine, &path);
         self.save_host_folders(cx);
+        cx.notify();
+    }
+
+    /// Save a clone finished on a host before an earlier Tempest run quit,
+    /// listing its worktrees when available, and drop it from the pending
+    /// claim record only once `hosts.json` is saved.
+    pub(super) fn keep_adopted_clone(&mut self, adopted: AdoptedClone, cx: &mut Context<Self>) {
+        let AdoptedClone {
+            made: MadeClone { repo: mut clone, on: (target, id) },
+            listed,
+            claim_id,
+            clone_path,
+        } = adopted;
+        let replaced = self.machines.iter().any(|machine| {
+            machine.name == clone.machine && (machine.target != target || machine.id != id)
+        });
+        if replaced {
+            let paths = self.paths.clone();
+            let machine = clone.machine.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    super::linear_auto::forget_pending_claim_clone(
+                        &paths,
+                        &claim_id,
+                        &machine,
+                        &clone_path,
+                    );
+                })
+                .detach();
+            return;
+        }
+        clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
+        let (machine, path) = (clone.machine.clone(), clone.path.clone());
+        self.host_folders.add_repo(clone);
+        self.host_folders.prefer_repo(&machine, &path);
+        if let Some(listed) = &listed {
+            self.settle_linked_worktrees(&machine, &path, listed, None);
+            self.host_folders.add_listed(&machine, &path, listed);
+        }
+        let paths = self.paths.clone();
+        self.save_host_folders_then(
+            move || {
+                super::linear_auto::forget_pending_claim_clone(
+                    &paths,
+                    &claim_id,
+                    &machine,
+                    &clone_path,
+                );
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1128,6 +1217,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            repo_remotes: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -3509,8 +3599,9 @@ impl AppCore {
         let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((scan_gen, host_batches)) = this.update(cx, |this, _| {
-                    (this.next_sidebar_info_gen(), this.host_worktree_timestamp_batches())
+                let Ok((scan_gen, host_batches, tools)) = this.update(cx, |this, _| {
+                    let batches = this.host_worktree_timestamp_batches();
+                    (this.next_sidebar_info_gen(), batches, this.pr_tools())
                 }) else {
                     break;
                 };
@@ -3545,6 +3636,8 @@ impl AppCore {
                                 })
                                 .collect();
                             infos.extend(collect_host_worktree_timestamps(host_batches));
+                            let paths_of_repos = repos.iter().map(|repo| repo.path.clone());
+                            infos.extend(repo_remotes(&tools, paths_of_repos));
                             // Before the links: a ticket is linked first.
                             let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                             let issue_links = IssueLinksOnDisk::read(&paths);
@@ -4453,6 +4546,13 @@ impl AppCore {
             (None, None) => None,
         };
         for (path, entry) in infos {
+            let entry = match entry {
+                SidebarInfoUpdate::Remotes(slugs) => {
+                    self.repo_remotes.insert(path, slugs);
+                    continue;
+                }
+                entry => entry,
+            };
             let prev = self.sidebar_info.get(&path);
             let prev_created = prev.and_then(|info| info.created_at_ms);
             let prev_modified = prev.and_then(|info| info.last_modified_at_ms);
@@ -4470,6 +4570,7 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
+                SidebarInfoUpdate::Remotes(_) => {}
             }
         }
     }
@@ -4541,11 +4642,15 @@ impl AppCore {
         };
         let scan_gen = self.next_sidebar_info_gen();
         let host_batches = self.host_worktree_timestamp_batches();
+        let tools = self.pr_tools();
         cx.spawn(async move |this, cx| {
             let infos = cx
                 .background_executor()
                 .spawn(async move {
-                    let targets = manager.lock().sidebar_targets();
+                    let (repos, targets) = {
+                        let manager = manager.lock();
+                        (manager.repos(), manager.sidebar_targets())
+                    };
                     let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
                         .into_iter()
                         .map(|target| {
@@ -4564,6 +4669,7 @@ impl AppCore {
                         })
                         .collect();
                     infos.extend(collect_host_worktree_timestamps(host_batches));
+                    infos.extend(repo_remotes(&tools, repos.into_iter().map(|repo| repo.path)));
                     infos
                 })
                 .await;

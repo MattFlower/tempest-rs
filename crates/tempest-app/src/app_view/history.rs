@@ -11,6 +11,7 @@ use tempest_core::types::PaneTabKind;
 use tempest_history::ProviderId;
 
 use super::AppView;
+use super::pr_watch::lists_only_opened_prs;
 use crate::history_view::{HistoryView, HistoryViewEvent};
 use crate::session_panel::{SessionPanel, SessionPanelEvent, Target};
 use tempest_history::insights::service::{AgentKind, Request};
@@ -361,13 +362,17 @@ impl AppView {
                             this.set_pr_draft(&url.clone(), *draft, window, cx)
                         }
                         SessionPanelEvent::Dismiss(url) => this.dismiss_pr(&url.clone(), cx),
-                        SessionPanelEvent::Listed { worktree_path, urls } => {
+                        SessionPanelEvent::Listed { worktree_path, agent, urls } => {
                             let origin_agent = (this.selected.as_deref()
                                 == Some(worktree_path.as_str()))
                             .then(|| this.session_panel_agent_terminal(cx))
                             .flatten();
                             this.core.update(cx, |core, cx| {
-                                if core.record_panel_prs(
+                                // Others only mention them: shown, but not a reason
+                                // to send this agent what is said of them.
+                                if !agent.is_some_and(lists_only_opened_prs) {
+                                    core.note_mentioned_prs(urls, cx);
+                                } else if core.record_panel_prs(
                                     worktree_path,
                                     urls,
                                     origin_agent.as_deref(),

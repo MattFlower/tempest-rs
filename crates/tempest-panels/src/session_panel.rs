@@ -62,7 +62,8 @@ pub enum SessionPanelEvent {
     Dismiss(String),
     /// The pull requests the session opened, newest first, so that the
     /// app keeps up with them.
-    Listed { worktree_path: String, urls: Vec<String> },
+    /// `agent` is the kind of the agent whose session listed them.
+    Listed { worktree_path: String, agent: Option<AgentKind>, urls: Vec<String> },
     /// Open the Change Reviews screen focused on this worktree (and optional review id).
     OpenChangeReviews { worktree_path: String, review_id: Option<String> },
 }
@@ -79,6 +80,7 @@ pub enum WatchOption {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostWork {
     pub branch: Option<String>,
+    /// None when they could not be counted.
     pub diff: Option<tempest_core::vcs::DiffStats>,
 }
 
@@ -207,10 +209,11 @@ fn display_path(path: &str, cwd: &str, home: &str) -> String {
     path.to_owned()
 }
 
-/// An address as its host and the rest.
+/// An address as its host and the rest, without what in it may be secret.
 fn url_label(url: &str) -> (String, String) {
+    let url = tempest_core::url_utils::page_without_secrets(url);
     let Some((_, after)) = url.split_once("://") else {
-        return (url.to_owned(), String::new());
+        return (url, String::new());
     };
     let after = after.split('#').next().unwrap_or(after);
     match after.find(['/', '?']) {
@@ -334,6 +337,8 @@ impl SessionPanel {
             self.host_work_asked = None;
         }
         if !same_session {
+            // What is still being read is of the one before.
+            self.request += 1;
             self.insights = None;
             self.host_error = None;
             self.host_asked = None;
@@ -395,7 +400,17 @@ impl SessionPanel {
                 if let Some(work) = work {
                     this.host_work_asked = Some(Instant::now());
                     // Without an answer, what was last read stands.
-                    if let Ok(work) = work {
+                    if let Ok(mut work) = work {
+                        // Nor were the changes counted: those of this branch
+                        // stay, if its name says for sure that it is the same.
+                        let is_sure = |name: &String| !name.contains(char::REPLACEMENT_CHARACTER);
+                        if work.diff.is_none()
+                            && let Some(before) = this.host_work.take()
+                            && before.branch == work.branch
+                            && work.branch.as_ref().is_some_and(is_sure)
+                        {
+                            work.diff = before.diff;
+                        }
                         this.host_work = Some(work);
                     }
                 }
@@ -425,9 +440,10 @@ impl SessionPanel {
         }
         let urls = session_prs(&insights);
         let listed = self.insights.as_ref().map(session_prs);
+        let agent = insights.agent_kind;
         self.insights = Some(insights);
         if listed.as_ref() != Some(&urls) {
-            cx.emit(SessionPanelEvent::Listed { worktree_path, urls });
+            cx.emit(SessionPanelEvent::Listed { worktree_path, agent, urls });
         }
         true
     }
@@ -1659,7 +1675,9 @@ impl SessionPanel {
                             cx.emit(Self::open_url_event(url.clone(), event))
                         }))
                         .child(div().flex_none().text_color(theme::overlay()).child("search"))
-                        .child(div().flex_1().truncate().child(source.target.clone()))
+                        .child(div().flex_1().truncate().child(
+                            tempest_core::url_utils::without_secrets_in_output(&source.target),
+                        ))
                 }
                 SourceKind::Fetch => {
                     let (host, rest) = url_label(&source.target);
@@ -1825,8 +1843,9 @@ mod tests {
         let label = |url: &str| url_label(url);
         assert_eq!(
             label("https://example.com/docs/a?x=1#top"),
-            ("example.com".into(), "/docs/a?x=1".into())
+            ("example.com".into(), "/docs/a?…".into())
         );
+        assert_eq!(label("https://u:pw@x.test/a?k=demo"), ("x.test".into(), "/a?…".into()));
         assert_eq!(label("https://example.com/"), ("example.com".into(), String::new()));
         assert_eq!(label("https://example.com"), ("example.com".into(), String::new()));
         assert_eq!(label("not a url"), ("not a url".into(), String::new()));
@@ -2566,6 +2585,8 @@ mod tests {
         let basics = read.clone();
         let git_answers = Arc::new(AtomicBool::new(true));
         let work = git_answers.clone();
+        let now = Arc::new(Mutex::new(HostWork { branch: Some("feature".into()), diff: None }));
+        let work_now = now.clone();
         let host = PanelHost {
             insights: {
                 let (asked, reachable) = (asked.clone(), reachable.clone());
@@ -2579,7 +2600,7 @@ mod tests {
             },
             basics: Arc::new(move |request| basics(request)),
             work: Arc::new(move || match work.load(Ordering::Relaxed) {
-                true => Ok(HostWork { branch: Some("feature".into()), diff: None }),
+                true => Ok(work_now.lock().clone()),
                 false => Err("git took too long".to_owned()),
             }),
         };
@@ -2646,8 +2667,32 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(branch(cx).as_deref(), Some("feature"));
 
-        // The session alone not being read leaves the folder's branch.
+        // Nor do changes that could not be counted, unless the branch is another.
         git_answers.store(true, Ordering::Relaxed);
+        let counted = tempest_core::vcs::DiffStats { additions: 3, ..Default::default() };
+        for (branch, diff, shown) in [
+            (Some("feature"), Some(counted), Some(3)),
+            (Some("feature"), None, Some(3)),
+            (Some("other"), None, None),
+            (Some("feature"), None, None),
+            // Of two commits, or of two names that cannot be shown.
+            (None, Some(counted), Some(3)),
+            (None, None, None),
+            (Some("topic-\u{fffd}"), Some(counted), Some(3)),
+            (Some("topic-\u{fffd}"), None, None),
+            (Some("feature"), None, None),
+        ] {
+            *now.lock() = HostWork { branch: branch.map(str::to_owned), diff };
+            panel.update(cx, |panel, cx| {
+                panel.host_work_asked = None;
+                panel.refresh_now(cx);
+            });
+            cx.run_until_parked();
+            let diff = panel.read_with(cx, |p, _| p.host_work().unwrap().diff);
+            assert_eq!(diff.map(|diff| diff.additions), shown, "{branch:?}");
+        }
+
+        // The session alone not being read leaves the folder's branch.
         reachable.store(false, Ordering::Relaxed);
         panel.update(cx, |panel, cx| {
             let mut other = panel.target.clone().unwrap();
@@ -2658,5 +2703,45 @@ mod tests {
         assert_eq!(branch(cx).as_deref(), Some("feature"));
         assert!(cx.debug_bounds("panel-host-error").is_some());
         assert!(cx.debug_bounds("panel-changes-summary").is_some());
+    }
+
+    /// What was being read of a session here when a folder on a host was chosen
+    /// is not shown as that folder's.
+    #[gpui_kit::test]
+    fn a_session_here_is_not_shown_for_a_host_out_of_reach(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service =
+            Service::new(dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            let paths = Paths::new(dir.path().join("data"));
+            SessionPanel::new(History::default(), Arc::new(Mutex::new(service)), paths, cx)
+        });
+        let target = |workspace_path: &str, on_host| Target {
+            request: Request {
+                workspace_path: workspace_path.into(),
+                agent_kind: None,
+                session_id: None,
+            },
+            on_host,
+            label: "app".into(),
+            pr_url: None,
+            issue: None,
+            branch: None,
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| {
+            panel.set_target(Some(target("/srv/local", false)), cx);
+            panel.set_host(None);
+            panel.set_target(Some(target("ssh://box/srv/app", true)), cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.insights.is_none());
+            assert!(panel.host_error.is_some());
+        });
     }
 }

@@ -4,6 +4,8 @@
 //! Markdown is rendered here; only Mermaid, which needs a DOM, runs in
 //! the page, from a copy of mermaid.js that is built into the program.
 
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
 /// tempest2's stylesheet for rendered markdown.
@@ -351,101 +353,82 @@ pub fn is_same_document_url(actual: &str, expected: &str) -> bool {
 /// as in a terminal, and what follows them stays.
 pub fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            // 8-bit C1 CSI (U+009B).
-            '\u{009b}' => {
-                for c in chars.by_ref() {
-                    if matches!(c, '@'..='~' | '\x18' | '\x1a') {
-                        break;
-                    }
-                }
-            }
-            // 8-bit C1 OSC (U+009D), ended by BEL, C1 ST, or ESC \.
-            '\u{009d}' => {
-                while let Some(c) = chars.next() {
-                    if matches!(c, '\x07' | '\u{009c}' | '\x18' | '\x1a') {
-                        break;
-                    }
-                    if c == '\x1b' {
-                        if chars.peek() == Some(&'\\') {
-                            chars.next();
-                        }
-                        break;
-                    }
-                }
-            }
-            // 8-bit C1 DCS, SOS, PM, APC: ended by ST.
-            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
-                while let Some(c) = chars.next() {
-                    if matches!(c, '\u{009c}' | '\x18' | '\x1a') {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            '\x1b' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if matches!(c, '@'..='~' | '\x18' | '\x1a') {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if matches!(c, '\x07' | '\u{009c}' | '\x18' | '\x1a') {
-                            break;
-                        }
-                        if c == '\x1b' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some('P' | 'X' | '^' | '_') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if matches!(c, '\u{009c}' | '\x18' | '\x1a') {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                // Character sets and the like: any number of these, then one
-                // that ends it (`ESC ( B`, `ESC $ ( D`, `ESC SP G`).
-                Some(' '..='/') => {
-                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
-                    chars.next_if(|c| ('0'..='~').contains(c));
-                }
-                Some('0'..='~') => {
-                    chars.next();
-                }
-                _ => {}
-            },
+    sanitize_terminal_text_with(text, &mut |_, c| out.push(c));
+    out
+}
+
+/// As [`sanitize_terminal_text`], giving `keep` each character that stays, with
+/// where in `text` it is.
+pub fn sanitize_terminal_text_with(text: &str, keep: &mut dyn FnMut(Range<usize>, char)) {
+    sanitize_chars(chars_with_ranges(text), keep);
+}
+
+/// The characters of `text`, each with where in it it is.
+pub(crate) fn chars_with_ranges(text: &str) -> impl Iterator<Item = (Range<usize>, char)> {
+    text.char_indices().map(|(at, c)| (at..at + c.len_utf8(), c))
+}
+
+/// [`sanitize_terminal_text_with`] for `chars` that need not be a text as it came.
+pub(crate) fn sanitize_chars(
+    chars: impl Iterator<Item = (Range<usize>, char)>,
+    keep: &mut dyn FnMut(Range<usize>, char),
+) {
+    let mut chars = chars.peekable();
+    while let Some((range, c)) = chars.next() {
+        // What follows the ESC, or would in the 7-bit form.
+        let kind = match c {
+            '\x1b' => chars.next_if(|(_, c)| (' '..='~').contains(c)).map(|(_, c)| c),
+            '\u{90}' => Some('P'),
+            '\u{98}' => Some('X'),
+            '\u{9b}' => Some('['),
+            '\u{9d}' => Some(']'),
+            '\u{9e}' => Some('^'),
+            '\u{9f}' => Some('_'),
             '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push('\n');
+                let end = chars.next_if(|(_, c)| *c == '\n').map_or(range.end, |(lf, _)| lf.end);
+                keep(range.start..end, '\n');
+                continue;
             }
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
+            c => {
+                if matches!(c, '\n' | '\t') || !c.is_control() {
+                    keep(range, c);
+                }
+                continue;
+            }
+        };
+        match kind {
+            // CSI: up to a final byte, or CAN / SUB.
+            Some('[') => {
+                chars.by_ref().find(|(_, c)| matches!(c, '@'..='~' | '\x18' | '\x1a'));
+            }
+            // OSC: up to BEL, ST (ESC \ or U+009C), any other ESC, or CAN / SUB.
+            Some(']') => {
+                let ends = ['\x07', '\u{9c}', '\x18', '\x1a', '\x1b'];
+                if chars.by_ref().find(|(_, c)| ends.contains(c)).is_some_and(|(_, c)| c == '\x1b')
+                {
+                    chars.next_if(|(_, c)| *c == '\\');
+                }
+            }
+            // DCS, SOS, PM, APC: up to ST, or CAN / SUB.
+            Some('P' | 'X' | '^' | '_') => {
+                while let Some((_, c)) = chars.next() {
+                    if matches!(c, '\u{9c}' | '\x18' | '\x1a')
+                        || c == '\x1b' && chars.next_if(|(_, c)| *c == '\\').is_some()
+                    {
+                        break;
+                    }
+                }
+            }
+            // Character sets and the like: any number of these, then one
+            // that ends it (`ESC ( B`, `ESC $ ( D`, `ESC SP G`).
+            Some(' '..='/') => {
+                while chars.next_if(|(_, c)| (' '..='/').contains(c)).is_some() {}
+                chars.next_if(|(_, c)| ('0'..='~').contains(c));
+            }
+            // Any other is the ESC and that one character, if it can be in one.
+            _ => {}
         }
     }
-    out
 }
 
 fn cap_chars(text: &str, max_chars: usize) -> String {
@@ -1417,6 +1400,14 @@ mod tests {
             }
         }
         assert_eq!(sanitize_terminal_text("check\x1bnout\x1b(B \x1b7failed"), "checkout failed");
+    }
+
+    #[test]
+    fn sanitize_terminal_text_with_tells_where_each_character_is() {
+        let text = "a\x1b G\r\né\r\u{9d}t\x1bb";
+        let mut kept = Vec::new();
+        sanitize_terminal_text_with(text, &mut |range, c| kept.push((&text[range], c)));
+        assert_eq!(kept, [("a", 'a'), ("\r\n", '\n'), ("é", 'é'), ("\r", '\n'), ("b", 'b')]);
     }
 
     #[test]

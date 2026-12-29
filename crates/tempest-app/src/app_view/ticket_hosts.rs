@@ -556,40 +556,41 @@ impl TicketHosts {
         if origin.is_none() && self.folders.repos_linked_to(&self.repo.path).next().is_none() {
             return Err("this repository has no remote for a host to clone it from".to_owned());
         }
-        // Those that will not do: no worktree could be made there in this poll,
-        // or they run none of the systems asked for.
-        let mut passed_over = self.unfit.borrow().clone();
+        let fit = |machine: &str| !self.unfit.borrow().contains(machine);
+        let which = |machine: &Machine| (machine.name.clone(), identity_of(machine));
+        // What each machine asked said that it runs. Its name can lead to another
+        // one by the next answer, which is then asked as well.
+        let mut said: HashMap<(String, Identity), Result<Option<HostOs>, String>> = HashMap::new();
+        // A host can take a while to say it, and others can connect or be lost
+        // meanwhile. So herdr-core is asked again after each, until there is none
+        // left to ask: what it says last counts.
+        let (last, more) = loop {
+            let mut listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
+            // It does not matter whether one that runs something else is connected.
+            listed.machines.retain(|machine| match said.get(&which(machine)) {
+                Some(Ok(os)) => os.is_some_and(|os| asked.contains(&os)),
+                _ => true,
+            });
+            let (connected, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
+            listed.machines.retain(|machine| connected.contains(&machine.name));
+            let mut machines = listed.machines.iter();
+            let Some(next) = machines.find(|machine| !said.contains_key(&which(machine))) else {
+                break (listed.machines, more);
+            };
+            said.insert(which(next), self.system_of(client, &next.name, &identity_of(next)));
+        };
+        let not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
         let mut able: BTreeMap<String, (Identity, HostOs)> = BTreeMap::new();
         // Any of these may be the one the ticket needs.
         let mut did_not_say = Vec::new();
-        // A host can take a while to say what it runs, and others can connect or
-        // be lost meanwhile. So herdr-core is asked again after each, until there
-        // is none left to ask: what it says last counts.
-        let not_listed = loop {
-            let mut listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
-            listed.machines.retain(|machine| !passed_over.contains(&machine.name));
-            let fit = |machine: &str| !passed_over.contains(machine);
-            let (connected, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
-            let next = listed.machines.iter().find(|machine| {
-                let name = &machine.name;
-                connected.contains(name) && !able.contains_key(name) && !did_not_say.contains(name)
-            });
-            let Some(next) = next else {
-                able.retain(|machine, _| connected.contains(machine));
-                did_not_say.retain(|machine| connected.contains(machine));
-                break more.then(|| HOSTS_NOT_LISTED.to_owned());
-            };
-            let (machine, now) = (next.name.clone(), identity_of(next));
-            match self.system_of(client, &machine, &now) {
-                Ok(Some(os)) if asked.contains(&os) => {
-                    able.insert(machine, (now, os));
+        for machine in last {
+            match said.get(&which(&machine)) {
+                Some(Ok(Some(os))) => {
+                    able.insert(machine.name.clone(), (identity_of(&machine), *os));
                 }
-                Ok(_) => {
-                    passed_over.insert(machine);
-                }
-                Err(_) => did_not_say.push(machine),
+                _ => did_not_say.push(machine.name),
             }
-        };
+        }
         let mut why_not = None;
         able.retain(|machine, _| match self.clone_on(machine, origin.as_deref()) {
             Ok(_) => true,

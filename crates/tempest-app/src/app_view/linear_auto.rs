@@ -8559,12 +8559,17 @@ mod tests {
         const MAC_STATELESS: Spoilt =
             Spoilt::Replaced(r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1"}]}"#);
         const MAC_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"mac"}]}"#);
+        // The name leads to another machine.
+        const MAC_REPLACED: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m2","state":"connected"}]}"#,
+        );
         const MAC_UNREACHABLE: Spoilt = Spoilt::Replaced(
             r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1","state":"unreachable"}]}"#,
         );
         let not_said = "herdr-core did not say which hosts are connected";
         let none_will_do = "no connected Linux host takes new worktrees (Settings → SSH Hosts)";
         let no_system = "box did not say which operating system it runs";
+        let mac_no_system = "mac did not say which operating system it runs";
         let mac = (("me@mac".to_owned(), "m1".to_owned()), HostOs::MacOs);
         // Asked for to see which hosts there are, and again once one of them was
         // asked what it runs: what is said last counts.
@@ -8604,7 +8609,9 @@ mod tests {
             ),
             // One that is known not to run Linux is not the one it waits for.
             ([Some(MAC), Some(MAC_STATELESS)], none_will_do),
-            ([Some(MAC), Some(MAC_UNREAD)], none_will_do),
+            // Another machine of that name may be, and is asked if it is connected.
+            ([Some(MAC), Some(MAC_REPLACED)], mac_no_system),
+            ([Some(MAC), Some(MAC_UNREAD)], not_said),
         ] {
             let (hosts, asked) = hosts_told(answers, &mac, cx);
             asked.store(0, Ordering::Relaxed);
@@ -8619,6 +8626,7 @@ mod tests {
             (NOBODY, none_will_do),
             (MAC_STATELESS, not_said),
             (MAC_UNREAD, not_said),
+            (MAC_REPLACED, mac_no_system),
             (Spoilt::Lost, not_said),
         ] {
             let (hosts, asked) = hosts_told([Some(MAC), Some(then)], &linux, cx);
@@ -8653,16 +8661,23 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use tempest_control::placement::HcRunner;
         use tempest_hc::Spoilt;
-        use tempest_term::hosted::SessionHost;
+
+        use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
 
         let (scratch, view, cx) = app_on_repo(cx);
-        let Some((host, home)) = linux_host("cw", &scratch, &view, cx) else {
+        let Some((host, _home)) = linux_host("cw", &scratch, &view, cx) else {
             return;
         };
         let _vps = host.add_machine("vps");
         let (_fake, repo) = connect(&view, cx);
         let machines = host.client.machines().unwrap();
+        let linux = |machine: &tempest_hc::Machine| {
+            let identity = (machine.target.clone(), machine.id.clone());
+            (machine.name.clone(), (identity, HostOs::Linux))
+        };
+        let systems: std::collections::HashMap<_, _> = machines.iter().map(linux).collect();
         let only_connected = |name: &str| {
             let told = machines.iter().map(|machine| {
                 let state = if machine.name == name { "connected" } else { "unreachable" };
@@ -8681,14 +8696,27 @@ mod tests {
             is_list.then(|| answers[counted.fetch_add(1, Ordering::Relaxed).min(1)])
         });
         let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+        let runs_on = client.clone();
+        let runner: RunnerOn = Box::new(move |machine| {
+            Box::new(HcRunner { client: runs_on.clone(), machine: machine.to_owned() })
+        });
         let hosts = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.host = Some(SessionHost::from_client(client));
-                core.machines = machines.clone();
-                core.pretend_linux("vps", &home);
                 core.host_folders.set_takes_work("box", true);
                 core.host_folders.set_takes_work("vps", true);
-                core.ticket_hosts(&repo, core.manager.clone().unwrap(), AgentKind::Claude)
+                TicketHosts::new(TicketHostsParts {
+                    core: Some((client, runner)),
+                    manager: core.manager.clone().unwrap(),
+                    paths: core.paths.clone(),
+                    config: core.config.placement.clone().unwrap_or_default(),
+                    folders: core.host_folders.clone(),
+                    allowed: Default::default(),
+                    repo: repo.clone(),
+                    agent: AgentKind::Claude,
+                    systems,
+                    own: Vec::new(),
+                    made_clones: core.made_clones.clone(),
+                })
             })
         });
         asked.store(0, Ordering::Relaxed);

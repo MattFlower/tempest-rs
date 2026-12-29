@@ -317,7 +317,14 @@ error is new or something was picked up. A launch that cannot be resumed is trie
 in every check, and would otherwise put a notice about itself alone over one that
 has more. New is what the check before did not have (`last_errors`), and not what
 is not shown yet: a ticket that fails again once its five minutes are over is told
-of again, though its error can have been the same all along.
+of again, though its error can have been the same all along. `stop_skipping` forgets skipped and given-up tickets (`!retry_each_check`) from
+`last_errors` as well (unless `check_error` or another still-skipped ticket
+carries the same error), leaving retryable pending launches (`retry_each_check`)
+in `last_errors` since they are retried on every check rather than skipped;
+failure cooldowns use a sleep-inclusive monotonic clock (`CooldownClock`), and
+holding back at the global agent limit clears `last_errors` like any other check
+that had no errors, so this still holds when no check ran while the ticket was
+skipped.
 
 ## What differs in ptrack
 

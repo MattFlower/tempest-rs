@@ -118,11 +118,14 @@ pub(super) struct FailedTicket {
     pub worktree: Option<String>,
     /// Whether it was left available in the tracker, or is again.
     pub available: bool,
+    /// Whether its pending launch stays on record to be retried in every check
+    /// (rather than being skipped or given up).
+    pub retry_each_check: bool,
 }
 
 impl FailedTicket {
     fn new(id: String, why: String, available: bool) -> Self {
-        Self { id, why, worktree: None, available }
+        Self { id, why, worktree: None, available, retry_each_check: false }
     }
 
     /// One that was claimed, and given back but for `rollback_errors`. It is
@@ -144,11 +147,70 @@ impl FailedTicket {
     }
 }
 
+/// Monotonic timestamp that advances while the Mac sleeps when the OS provides
+/// a sleep-inclusive clock (`CLOCK_MONOTONIC` on macOS, `CLOCK_BOOTTIME` on
+/// Linux). Keeping the fallback clock in its own variant prevents comparing
+/// readings from unrelated epochs if a clock read fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CooldownClock {
+    Continuous(Duration),
+    Uptime(Instant),
+}
+
+impl CooldownClock {
+    fn now() -> Self {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            #[cfg(target_os = "macos")]
+            const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+            #[cfg(target_os = "linux")]
+            const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `clock_gettime` writes only into `ts`, which is valid.
+            if unsafe { libc::clock_gettime(CLOCK, &mut ts) } == 0
+                && ts.tv_sec >= 0
+                && ts.tv_nsec >= 0
+            {
+                return Self::Continuous(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
+            }
+        }
+        Self::Uptime(Instant::now())
+    }
+
+    fn after(self, delay: Duration) -> Self {
+        match self {
+            Self::Continuous(t) => Self::Continuous(t.saturating_add(delay)),
+            Self::Uptime(t) => Self::Uptime(t + delay),
+        }
+    }
+
+    #[cfg(test)]
+    fn before(self, delta: Duration) -> Self {
+        match self {
+            Self::Continuous(t) => Self::Continuous(t.saturating_sub(delta)),
+            Self::Uptime(t) => Self::Uptime(t - delta),
+        }
+    }
+
+    /// Whether `self` is at or past `deadline`. If one reading fell back to a
+    /// different clock source, never compare readings across unrelated epochs.
+    fn reached(self, deadline: Self) -> bool {
+        match (self, deadline) {
+            (Self::Continuous(now), Self::Continuous(due)) => now >= due,
+            (Self::Uptime(now), Self::Uptime(due)) => now >= due,
+            (Self::Continuous(_), Self::Uptime(due)) => Instant::now() >= due,
+            (Self::Uptime(_), Self::Continuous(_)) => false,
+        }
+    }
+}
+
 /// A ticket that failed, for as long as pickup leaves it alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SkippedTicket {
     pub ticket: FailedTicket,
-    pub since: Instant,
+    /// When the skip expires, on [`CooldownClock`].
+    pub due_at: CooldownClock,
     /// Whether it was available when it failed, or a check has found it so
     /// since. If a later one does not, it was taken or changed elsewhere.
     /// Otherwise the tracker may not have taken it back.
@@ -156,8 +218,8 @@ pub(super) struct SkippedTicket {
 }
 
 impl SkippedTicket {
-    fn is_due(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= FAILURE_COOLDOWN
+    fn is_due(&self, now: CooldownClock) -> bool {
+        now.reached(self.due_at)
     }
 
     /// Whether one of the repository's worktrees, `linked` to tickets by path,
@@ -179,10 +241,10 @@ impl RepoPickupStatus {
         let any_new = errors.iter().any(|error| !self.last_errors.contains(error));
         self.last_errors = errors;
         self.check_error = check_error;
-        let since = Instant::now();
+        let due_at = CooldownClock::now().after(FAILURE_COOLDOWN);
         for ticket in failed {
             let seen_available = ticket.available;
-            let skipped = SkippedTicket { ticket, since, seen_available };
+            let skipped = SkippedTicket { ticket, due_at, seen_available };
             let same = |had: &&mut SkippedTicket| {
                 let (had, new) = (&had.ticket, &skipped.ticket);
                 had.id == new.id && had.worktree == new.worktree
@@ -196,10 +258,31 @@ impl RepoPickupStatus {
     }
 
     /// Skip the tickets `is_over` is true of no longer, and forget why they
-    /// were. Says whether there were any.
+    /// were. For skipped or given-up tickets (`!retry_each_check`), also forget
+    /// them from `last_errors` so failing again after no check ran in between
+    /// is still news; pending launches kept on record (`retry_each_check`) are
+    /// retried on every check, so their errors stay in `last_errors`. Says
+    /// whether there were any.
     fn stop_skipping(&mut self, is_over: impl Fn(&SkippedTicket) -> bool) -> bool {
         let before = self.skipped.len();
-        self.skipped.retain(|ticket| !is_over(ticket));
+        let mut forgotten = Vec::new();
+        self.skipped.retain(|ticket| {
+            if is_over(ticket) {
+                if !ticket.ticket.retry_each_check {
+                    forgotten.push(ticket.ticket.error());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !forgotten.is_empty() {
+            self.last_errors.retain(|error| {
+                !forgotten.contains(error)
+                    || self.check_error.as_ref() == Some(error)
+                    || self.skipped.iter().any(|kept| kept.ticket.error() == *error)
+            });
+        }
         self.skipped.len() != before
     }
 
@@ -565,13 +648,26 @@ impl PendingLinearLaunch {
         })
     }
 
-    /// Its ticket, as one whose agent could not be started.
+    /// Its ticket, as one whose pending launch could not be resumed and stays
+    /// on record to be retried in every check.
     fn failed(&self, why: String) -> FailedTicket {
         FailedTicket {
             id: self.issue_label.to_ascii_uppercase(),
             why,
             worktree: Some(self.worktree_path.clone()),
             available: false,
+            retry_each_check: true,
+        }
+    }
+
+    /// Its ticket, as one whose pending launch was given up and dropped.
+    fn abandoned(&self, why: String) -> FailedTicket {
+        FailedTicket {
+            id: self.issue_label.to_ascii_uppercase(),
+            why,
+            worktree: Some(self.worktree_path.clone()),
+            available: false,
+            retry_each_check: false,
         }
     }
 
@@ -1731,7 +1827,7 @@ fn give_up(
 ) -> FailedTicket {
     drop_launch(paths, &launch.worktree_path);
     hosts.forget_launch(&launch.worktree_path);
-    launch.failed(format!("Its agent was not started: {why}."))
+    launch.abandoned(format!("Its agent was not started: {why}."))
 }
 
 /// Best-effort rollback of a claim when local worktree creation or
@@ -2362,9 +2458,10 @@ impl AppCore {
         let repos = self.repos.clone();
         let active_paths: HashSet<String> = repos.iter().map(|r| r.path.clone()).collect();
         self.linear_auto.status.retain(|path, _| active_paths.contains(path));
+        let skip_now = CooldownClock::now();
         let mut any_due = false;
         for status in self.linear_auto.status.values_mut() {
-            any_due |= status.stop_skipping(|ticket| ticket.is_due(now));
+            any_due |= status.stop_skipping(|ticket| ticket.is_due(skip_now));
         }
         if any_due {
             cx.notify();
@@ -2637,7 +2734,8 @@ impl AppCore {
         let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
         status.active_count = taken_places;
         status.max_concurrent = max_concurrent;
-        if status.stop_skipping(|ticket| ticket.is_due(now) || ticket.is_begun_in(&linked)) {
+        let skip_now = CooldownClock::now();
+        if status.stop_skipping(|ticket| ticket.is_due(skip_now) || ticket.is_begun_in(&linked)) {
             cx.notify();
         }
         let skipped_ids: HashSet<String> =
@@ -2717,7 +2815,8 @@ impl AppCore {
             if !needs_pending_check {
                 let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
                 status.last_checked_ms = Some(now_ms());
-                let changed = status.waiting != cap_wait;
+                let changed = status.waiting != cap_wait || status.check_error.is_some();
+                status.note_errors(None, Vec::new());
                 status.waiting = cap_wait;
                 self.linear_auto.last_poll.insert(repo.path, Instant::now());
                 if changed {
@@ -5269,9 +5368,97 @@ mod tests {
         assert!(!status.note_errors(Some("No answer".into()), Vec::new()));
     }
 
+    #[test]
+    fn stopping_a_skip_forgets_its_error_without_forgetting_other_errors() {
+        let pending_failed = |id: &str, why: &str, worktree: &str| super::FailedTicket {
+            id: id.into(),
+            why: why.into(),
+            worktree: Some(worktree.into()),
+            available: false,
+            retry_each_check: true,
+        };
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(
+            Some("No answer".into()),
+            vec![failed("TEM-1", "no", None), pending_failed("TEM-2", "stuck", "/w/2")],
+        ));
+        assert!(status.stop_skipping(|skipped| skipped.ticket.id == "TEM-1"));
+        // TEM-2 and the check error stayed, so neither is news by itself.
+        assert!(
+            !status.note_errors(
+                Some("No answer".into()),
+                vec![pending_failed("TEM-2", "stuck", "/w/2")],
+            )
+        );
+        // TEM-1 was forgotten, so failing with the same error again is news.
+        assert!(status.note_errors(None, vec![failed("TEM-1", "no", None)]));
+
+        // A retryable pending launch (`retry_each_check`) is tried on every
+        // check rather than skipped, so removing it from `skipped` must not
+        // forget its error from `last_errors`.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(None, vec![pending_failed("TEM-1", "stuck", "/w/1")]));
+        assert!(status.stop_skipping(|s| s.ticket.worktree.as_deref() == Some("/w/1")));
+        assert!(!status.has_errors());
+        assert!(!status.note_errors(None, vec![pending_failed("TEM-1", "stuck", "/w/1")]));
+
+        // A given-up launch (`!retry_each_check`, even with a worktree path) IS
+        // forgotten on expiry, so a later abandoned launch for the same ticket
+        // and path still gets its only notice.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(
+            None,
+            vec![failed("TEM-3", "Its agent was not started: no.", Some("/w/3"))],
+        ));
+        assert!(status.stop_skipping(|s| s.ticket.worktree.as_deref() == Some("/w/3")));
+        assert!(status.note_errors(
+            None,
+            vec![failed("TEM-3", "Its agent was not started: no.", Some("/w/3"))],
+        ));
+
+        // A check_error that happens to match a dropped skipped ticket stays
+        // remembered.
+        let mut status = super::RepoPickupStatus::default();
+        assert!(status.note_errors(Some("TEM-1: no".into()), vec![failed("TEM-1", "no", None)]));
+        assert!(status.stop_skipping(|s| s.ticket.id == "TEM-1"));
+        assert!(!status.note_errors(Some("TEM-1: no".into()), Vec::new()));
+
+        // The cooldown clock advances monotonically, never expires early when
+        // readings come from mixed clock sources, and on macOS reads
+        // CLOCK_MONOTONIC (which advances while the Mac sleeps, unlike
+        // std::time::Instant's CLOCK_UPTIME_RAW).
+        let t0 = super::CooldownClock::now();
+        let t1 = super::CooldownClock::now();
+        assert!(t1.reached(t0));
+        let uptime_due =
+            super::CooldownClock::Uptime(std::time::Instant::now() + super::FAILURE_COOLDOWN);
+        assert!(
+            !super::CooldownClock::Continuous(std::time::Duration::from_secs(86_401))
+                .reached(uptime_due)
+        );
+        let continuous_due = super::CooldownClock::Continuous(std::time::Duration::from_secs(300));
+        assert!(!super::CooldownClock::Uptime(std::time::Instant::now()).reached(continuous_due));
+        #[cfg(target_os = "macos")]
+        {
+            let super::CooldownClock::Continuous(d0) = t0 else {
+                panic!("expected CLOCK_MONOTONIC on macOS");
+            };
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) }, 0);
+            let clock = std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+            assert!(clock >= d0 && clock.saturating_sub(d0) < std::time::Duration::from_secs(5));
+        }
+    }
+
     fn failed(id: &str, why: &str, worktree: Option<&str>) -> super::FailedTicket {
         let worktree = worktree.map(str::to_owned);
-        super::FailedTicket { id: id.into(), why: why.into(), worktree, available: false }
+        super::FailedTicket {
+            id: id.into(),
+            why: why.into(),
+            worktree,
+            available: false,
+            retry_each_check: false,
+        }
     }
 
     #[test]
@@ -5299,10 +5486,10 @@ mod tests {
         status.note_available(&ids(&["TEM-2"]));
         assert_eq!(shown(&status), "TEM-2: no");
 
-        let since = status.skipped[0].since;
-        let almost = since + super::FAILURE_COOLDOWN - std::time::Duration::from_millis(1);
+        let due_at = status.skipped[0].due_at;
+        let almost = due_at.before(std::time::Duration::from_millis(1));
         assert!(!status.stop_skipping(|ticket| ticket.is_due(almost)));
-        assert!(status.stop_skipping(|ticket| ticket.is_due(since + super::FAILURE_COOLDOWN)));
+        assert!(status.stop_skipping(|ticket| ticket.is_due(due_at)));
         assert!(!status.has_errors());
     }
 
@@ -5340,8 +5527,8 @@ mod tests {
             let linked: Vec<_> =
                 linked.iter().map(|(path, id)| ((*path).to_owned(), (*id).to_owned())).collect();
             let ticket = failed("TEM-1", "no", worktree);
-            let since = std::time::Instant::now();
-            super::SkippedTicket { ticket, since, seen_available: false }.is_begun_in(&linked)
+            let due_at = super::CooldownClock::now().after(super::FAILURE_COOLDOWN);
+            super::SkippedTicket { ticket, due_at, seen_available: false }.is_begun_in(&linked)
         };
         assert!(!begun(None, &[]) && !begun(None, &[("/w/2", "TEM-2")]));
         assert!(begun(None, &[("/w/2", "TEM-2"), ("/w/1", "TEM-1")]));
@@ -5420,7 +5607,7 @@ mod tests {
         // Its time is up, which takes no check to be seen.
         core.update(cx, |core, cx| {
             let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
-            status.skipped[0].since -= super::FAILURE_COOLDOWN;
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
             core.poll_linear_auto(cx);
             assert!(core.linear_auto.in_flight_repos.is_empty(), "it was checked just now");
         });
@@ -5440,6 +5627,169 @@ mod tests {
         });
         assert_eq!(check_again(&view, &repo, cx), None);
         assert_eq!(notice(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_that_fails_again_is_told_of_even_when_no_check_ran_while_it_was_skipped(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                let told = core.notice.as_deref().map(str::to_owned);
+                core.notice.clear();
+                told
+            })
+        };
+        add_failing_issue(&fake, "API");
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let why = error.expect("it failed");
+        let told = Some(format!("Linear auto-pickup for {}: {why}", repo.name));
+        assert_eq!(notice(cx), told);
+
+        // 1. Sleep / no check ran while it was skipped: expiring directly in
+        //    poll_linear_repo still makes the next failure news.
+        core.update(cx, |core, _| {
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+        });
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+
+        // 2. Pickup is paused for more than five minutes: no check runs while
+        //    paused, and unpausing tells of the failure again.
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "paused");
+            assert_eq!(core.linear_auto.status[&repo.path].error_text(), None);
+        });
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, false, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert_eq!(shown_errors(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+
+        // 3. Global limit on active agents is reached with no pending launch:
+        //    the early return clears check_error and last_errors while keeping
+        //    the skipped ticket's error shown until its five minutes are up.
+        core.update(cx, |core, cx| {
+            assert!(core.linear_auto.recovered_on_startup.contains(&repo.path));
+            assert!(!core.linear_auto.has_pending_launches.contains(&repo.path));
+            core.hosted.insert("a".into(), hosted_agent(Some("working")));
+            core.config.max_concurrent_agents = Some(1);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.check_error = Some("Stale error".into());
+            core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "returned early at cap");
+            let status = &core.linear_auto.status[&repo.path];
+            assert!(status.waiting.as_deref().is_some_and(|w| w.contains("1 of 1")));
+            assert_eq!(status.check_error, None);
+            assert_eq!(status.error_text().as_ref(), Some(&why));
+        });
+        assert_eq!(notice(cx), None);
+        core.update(cx, |core, _| {
+            core.hosted.insert("a".into(), hosted_agent(Some("idle")));
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+        });
+        assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&why));
+        assert_eq!(notice(cx), told);
+    }
+
+    #[gpui_kit::test]
+    fn a_launch_that_cannot_be_resumed_is_not_told_of_in_every_check(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let notice = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                let told = core.notice.as_deref().map(str::to_owned);
+                core.notice.clear();
+                told
+            })
+        };
+        add_failing_issue(&fake, "API");
+        let host_wt = "ssh://box/work";
+        core.update(cx, |core, _| {
+            let left = json!({
+                host_wt: {
+                    "repoId": repo.id,
+                    "repoPath": repo.path,
+                    "worktreePath": host_wt,
+                    "issueLabel": "TEM-9",
+                    "issueTitle": "Pending task",
+                    "agentKind": "claude",
+                    "prompt": "Go on with it",
+                }
+            });
+            std::fs::write(super::pending_launches_path(&core.paths), left.to_string()).unwrap();
+            core.linear_auto.has_pending_launches.insert(repo.path.clone());
+        });
+
+        let (error, _) = poll_for_error(&view, &repo, 1, cx);
+        let first = error.expect("pending launch and API-1 both failed");
+        assert!(first.contains("TEM-9: Could not resume pending agent:"), "{first}");
+        assert!(first.contains("API-1: Linear team API has no "), "{first}");
+        assert!(notice(cx).is_some(), "told on first check");
+
+        // Next checks try the pending launch again and get the same error,
+        // without showing a new notice.
+        for _ in 0..2 {
+            assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&first));
+            assert_eq!(notice(cx), None);
+        }
+
+        // Expiring API-1 does not cause the still-failing pending launch to
+        // re-notify when API-1 is no longer available.
+        fake.set_issue_state("API-1", "Done");
+        core.update(cx, |core, _| {
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            let api = status.skipped.iter_mut().find(|s| s.ticket.id == "API-1").unwrap();
+            api.due_at = api.due_at.before(super::FAILURE_COOLDOWN);
+        });
+        let shown = check_again(&view, &repo, cx).expect("TEM-9 still fails");
+        assert!(shown.starts_with("TEM-9: Could not resume pending agent:"), "{shown}");
+        assert!(!shown.contains("API-1"), "{shown}");
+        assert_eq!(notice(cx), None);
+
+        // Pausing for more than five minutes still does not make the unchanged
+        // pending-launch error announce itself again on resume.
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+            let status = core.linear_auto.status.get_mut(&repo.path).unwrap();
+            status.skipped[0].due_at = status.skipped[0].due_at.before(super::FAILURE_COOLDOWN);
+            core.poll_linear_auto(cx);
+            assert!(core.linear_auto.in_flight_repos.is_empty(), "paused");
+            assert_eq!(core.linear_auto.status[&repo.path].error_text(), None);
+        });
+        core.update(cx, |core, cx| {
+            core.set_auto_pickup_paused(IssueTracker::Linear, false, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert_eq!(shown_errors(&view, &repo, cx).as_ref(), Some(&shown));
+        assert_eq!(notice(cx), None);
+
+        // A second linked worktree for TEM-9 matches `is_begun_in`, which drops
+        // the skipped entry before recovery retries the pending launch; the
+        // unchanged failure must still not re-notify on every poll.
+        core.update(cx, |core, _| {
+            let manager = core.manager.clone().unwrap();
+            let mut manager = manager.lock();
+            let issue = ticket("TEM-9", "me/tem-9");
+            let made = manager.create_worktree_from_issue(&repo.id, None, None, &issue).unwrap();
+            core.issue_links.insert(made.worktree.path, issue.to_linked());
+            core.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
+        });
+        for _ in 0..2 {
+            assert_eq!(check_again(&view, &repo, cx).as_ref(), Some(&shown));
+            assert_eq!(notice(cx), None);
+        }
     }
 
     #[gpui_kit::test]

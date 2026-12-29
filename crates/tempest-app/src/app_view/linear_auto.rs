@@ -1040,12 +1040,13 @@ impl AppCore {
     /// `repo_id`. A repository that changed its tracker counts those it took
     /// from the one before, and does not take a ticket of the same identifier
     /// while it is still working on one: most likely it is a copy.
+    #[cfg(test)]
     pub(super) fn active_ticket_identifiers(&self, repo_id: &str) -> HashSet<String> {
         self.ticket_worktrees(repo_id).into_iter().map(|(_, id)| id).collect()
     }
 
-    /// The worktrees of `repo_id` that are linked to a ticket, by path, each
-    /// with the ticket's uppercase identifier.
+    /// The worktrees of `repo_id` that are linked to a ticket, by path (each
+    /// once), with the ticket's uppercase identifier.
     fn ticket_worktrees(&self, repo_id: &str) -> Vec<(String, String)> {
         let here = self.worktrees.get(repo_id).into_iter().flatten().map(|wt| wt.path.clone());
         let on_hosts = self
@@ -1053,7 +1054,9 @@ impl AppCore {
             .iter()
             .filter(|repo| repo.id == repo_id)
             .flat_map(|repo| self.worktrees_on_hosts(&repo.path));
+        let mut seen = HashSet::new();
         here.chain(on_hosts)
+            .filter(|path| seen.insert(path.clone()))
             .filter_map(|path| self.linked_ticket_id(&path).map(|id| (path, id)))
             .collect()
     }
@@ -1064,14 +1067,29 @@ impl AppCore {
     }
 
     /// How many of a repository's places for tickets are taken, to be shown.
-    /// As pickup does, this counts a worktree on a host that is not listed yet
-    /// while a launch is on record for it.
+    /// Each worktree linked to a ticket takes one place, even when two have
+    /// tickets with the same identifier. As pickup does, this counts a
+    /// worktree on a host that is not listed yet while a launch is on record
+    /// for it, and counts one that is both listed and on record once.
     pub(super) fn taken_ticket_places(&self, repo: &SourceRepo) -> usize {
-        let mut taken = self.active_ticket_identifiers(&repo.id);
+        self.taken_ticket_places_in(&repo.id, &repo.path)
+    }
+
+    fn taken_ticket_places_in(&self, repo_id: &str, repo_path: &str) -> usize {
+        let linked = self.ticket_worktrees(repo_id);
+        self.taken_ticket_places_with(repo_path, &linked)
+    }
+
+    fn taken_ticket_places_with(&self, repo_path: &str, linked: &[(String, String)]) -> usize {
+        let mut taken: HashSet<&str> = linked.iter().map(|(path, _)| path.as_str()).collect();
         let on_record = self.linear_auto.on_record.launches.iter().filter(|launch| {
-            launch.repo_path == repo.path && self.is_seen_to(&launch.repo_path, launch.started)
+            launch.repo_path == repo_path && self.is_seen_to(&launch.repo_path, launch.started)
         });
-        taken.extend(on_record.filter_map(|launch| self.linked_ticket_id(&launch.worktree_path)));
+        taken.extend(
+            on_record
+                .filter(|launch| self.linked_ticket_id(&launch.worktree_path).is_some())
+                .map(|launch| launch.worktree_path.as_str()),
+        );
         taken.len()
     }
 
@@ -1506,12 +1524,14 @@ impl AppCore {
         let now = Instant::now();
         let linked = self.ticket_worktrees(&repo.id);
         let active_links: HashSet<String> = linked.iter().map(|(_, id)| id.clone()).collect();
+        let active_worktrees = linked.len();
         let max_concurrent = linear_cfg.effective_max_concurrent();
         let global_cap =
             tempest_core::fan_out::effective_agent_cap(self.config.max_concurrent_agents);
         let active_agents = self.active_agent_count();
+        let taken_places = self.taken_ticket_places_with(&repo.path, &linked);
         let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
-        status.active_count = active_links.len();
+        status.active_count = taken_places;
         status.max_concurrent = max_concurrent;
         if status.stop_skipping(|ticket| ticket.is_due(now) || ticket.is_begun_in(&linked)) {
             cx.notify();
@@ -1540,7 +1560,7 @@ impl AppCore {
             return;
         }
 
-        if active_links.len() >= max_concurrent && !needs_pending_check {
+        if active_worktrees >= max_concurrent && !needs_pending_check {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             status.last_checked_ms = Some(now_ms());
             if status.check_error.is_some() {
@@ -1573,7 +1593,7 @@ impl AppCore {
         let repo_room = if self.auto_pickup_disabled() {
             0
         } else {
-            max_concurrent.saturating_sub(active_links.len())
+            max_concurrent.saturating_sub(active_worktrees)
         };
         let slots = repo_room.min(global_room);
         // The global limit on active agents, not this repository's own cap,
@@ -2003,12 +2023,25 @@ impl AppCore {
                     };
 
                     // Helper to collect live ticket links from `issue-links.json`,
-                    // keyed by canonicalized path and ignoring stale links whose
-                    // worktree directories were deleted outside Tempest.
-                    let canon = |p: &str| {
-                        std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p))
+                    // keyed by canonicalized local path or exact `ssh://` host
+                    // path (so single- and double-slash remote paths stay
+                    // distinct), ignoring stale links whose worktree directories
+                    // were deleted outside Tempest.
+                    #[derive(PartialEq, Eq, Hash)]
+                    enum LinkPath {
+                        Here(PathBuf),
+                        OnHost(String),
+                    }
+                    let link_key = |p: &str| {
+                        if is_on_host(p) {
+                            LinkPath::OnHost(p.to_owned())
+                        } else {
+                            LinkPath::Here(
+                                std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)),
+                            )
+                        }
                     };
-                    let load_live_disk_links = || -> HashMap<std::path::PathBuf, Ticket> {
+                    let load_live_disk_links = || -> HashMap<LinkPath, Ticket> {
                         IssueLinkStore::load(&paths)
                             .all()
                             .iter()
@@ -2020,7 +2053,7 @@ impl AppCore {
                                 }
                             })
                             .filter_map(|(wt_path, link)| {
-                                Some((canon(wt_path), Ticket::linked(link)?))
+                                Some((link_key(wt_path), Ticket::linked(link)?))
                             })
                             .collect()
                     };
@@ -2031,20 +2064,26 @@ impl AppCore {
                     // whatever its identifier.
                     let server =
                         candidates.first().and_then(|first| ticket_server(tracker, &first.url));
-                    let taken_ids =
-                        |links: &HashMap<std::path::PathBuf, Ticket>, own: &[String]| {
-                            let here = own.iter().filter_map(|path| links.get(&canon(path)));
-                            links
-                                .values()
-                                .filter(|link| link.tracker == tracker && link.server == server)
-                                .chain(here)
-                                .map(|link| link.id.clone())
-                                .collect::<HashSet<_>>()
-                        };
+                    let taken_ids = |links: &HashMap<LinkPath, Ticket>, own: &[String]| {
+                        let here = own.iter().filter_map(|path| links.get(&link_key(path)));
+                        links
+                            .values()
+                            .filter(|link| link.tracker == tracker && link.server == server)
+                            .chain(here)
+                            .map(|link| link.id.clone())
+                            .collect::<HashSet<_>>()
+                    };
                     // The repository's worktrees, here and on hosts.
                     let own_paths = |here: &[Worktree]| -> Vec<String> {
                         let here = here.iter().map(|wt| wt.path.clone());
                         here.chain(ticket_hosts.own_worktrees()).collect()
+                    };
+                    let taken_places = |links: &HashMap<LinkPath, Ticket>, own: &[String]| {
+                        own.iter()
+                            .map(|path| link_key(path))
+                            .filter(|key| links.contains_key(key))
+                            .collect::<HashSet<_>>()
+                            .len()
                     };
                     let mut known_ids = active_links;
                     known_ids.extend(taken_ids(&load_live_disk_links(), &[]));
@@ -2109,9 +2148,7 @@ impl AppCore {
                         if known_ids.contains(&id_upper) {
                             continue;
                         }
-                        let repo_active_count =
-                            own.iter().filter(|path| live_links.contains_key(&canon(path))).count();
-                        if repo_active_count >= max_concurrent {
+                        if taken_places(&live_links, &own) >= max_concurrent {
                             break;
                         }
 
@@ -2298,11 +2335,7 @@ impl AppCore {
                             if taken_ids(&live_links_now, &own).contains(&id_upper) {
                                 return Some(CreateAttempt::CopyLinked);
                             }
-                            let repo_active_now = own
-                                .iter()
-                                .filter(|path| live_links_now.contains_key(&canon(path)))
-                                .count();
-                            (repo_active_now >= max_concurrent)
+                            (taken_places(&live_links_now, &own) >= max_concurrent)
                                 .then_some(CreateAttempt::CapacityFull)
                         };
                         let make_here =
@@ -2751,7 +2784,8 @@ impl AppCore {
                     last_picked = Some(label);
                 }
 
-                let active_count = this.active_ticket_identifiers(&outcome.repo_id).len();
+                let active_count =
+                    this.taken_ticket_places_in(&outcome.repo_id, &outcome.repo_path);
                 let max_concurrent = this
                     .repo_settings
                     .get(&outcome.repo_path)
@@ -8803,5 +8837,209 @@ mod tests {
         });
         assert!(!probed.exists(), "host login shell was never invoked");
         assert!(!Path::new(&home).join("tempest/repos").exists(), "nothing was cloned on host");
+    }
+
+    #[gpui_kit::test]
+    fn two_worktrees_with_the_same_ticket_id_count_as_two_places(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        let linear_tem7 = ticket("TEM-7", "me/tem-7-linear");
+        let mut ptrack_tem7 = ticket("TEM-7", "me/tem-7-ptrack");
+        ptrack_tem7.source = tempest_core::issue::IssueSource::Ptrack;
+        ptrack_tem7.url = "https://ptrack.example.test/issue/TEM-7".to_owned();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let manager = core.manager.clone().unwrap();
+                let mut manager = manager.lock();
+                let wt1 = manager
+                    .create_worktree_from_issue(
+                        &repo.id,
+                        Some("tem-7-linear"),
+                        Some("me/tem-7-linear"),
+                        &linear_tem7,
+                    )
+                    .unwrap();
+                let wt2 = manager
+                    .create_worktree_from_issue(
+                        &repo.id,
+                        Some("tem-7-ptrack"),
+                        Some("me/tem-7-ptrack"),
+                        &ptrack_tem7,
+                    )
+                    .unwrap();
+                core.issue_links.insert(wt1.worktree.path.clone(), linear_tem7.to_linked());
+                core.issue_links.insert(wt2.worktree.path.clone(), ptrack_tem7.to_linked());
+                core.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
+            });
+        });
+
+        for id in ["TEM-7", "TEM-8", "TEM-9"] {
+            add_issue(&fake, id, "Fix it", &[]);
+        }
+
+        // Both worktrees count as taken places, while the identifier set keeps
+        // TEM-7 once for skipping copies.
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.taken_ticket_places(&repo), 2);
+            assert_eq!(core.active_ticket_identifiers(&repo.id), ["TEM-7".to_owned()].into());
+        });
+
+        // 1. At capacity (2/2), pickup stops at its first check without asking
+        //    the tracker, both on startup recovery and on later polls.
+        for recovered in [false, true] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    if recovered {
+                        core.linear_auto.recovered_on_startup.insert(repo.path.clone());
+                    } else {
+                        core.linear_auto.recovered_on_startup.remove(&repo.path);
+                    }
+                    // Even with the global agent cap full, a repo at its own
+                    // limit is not waiting on the global cap.
+                    core.config.max_concurrent_agents = Some(1);
+                    core.hosted.insert("t1".into(), hosted_agent(Some("working")));
+                });
+            });
+            assert_eq!(poll(&view, &repo, 2, cx), None, "recovered: {recovered}");
+            assert!(
+                fake.requests().is_empty(),
+                "tracker should not be queried at 2/2 (recovered: {recovered})"
+            );
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let status = &core.linear_auto.status[&repo.path];
+                assert_eq!(status.active_count, 2);
+                assert_eq!(status.waiting, None);
+            });
+        }
+
+        // 2. With room for 3, there is only 1 free place: TEM-7 is still
+        //    skipped, TEM-8 is taken, and TEM-9 stays Todo.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.max_concurrent_agents = None;
+                core.hosted.clear();
+            });
+        });
+        assert_eq!(poll(&view, &repo, 3, cx), None);
+        assert_eq!(state(&fake, "TEM-7"), "Todo");
+        assert_eq!(state(&fake, "TEM-8"), "In Progress");
+        assert_eq!(state(&fake, "TEM-9"), "Todo");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.taken_ticket_places(&repo), 3);
+            assert_eq!(core.linear_auto.status[&repo.path].active_count, 3);
+        });
+
+        // 3. A host worktree that is both listed and on record counts once,
+        //    while a distinct unlisted host worktree with the same ticket ID
+        //    counts as its own place.
+        let listed_host = "ssh://box/home/me/wt-host-listed";
+        let unlisted_host = "ssh://box/home/me/wt-host-unlisted";
+        leave_launches(
+            &paths,
+            &[(listed_host, "TEM-7", &repo, true), (unlisted_host, "TEM-7", &repo, true)],
+            &MadeFrom::default(),
+        );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.repos.push(HostRepo {
+                    machine: "box".into(),
+                    name: "app".into(),
+                    path: "/home/me/app".into(),
+                    local_repo: Some(repo.path.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                core.host_folders.folders.push(tempest_core::hosts::HostFolder {
+                    machine: "box".into(),
+                    path: "/home/me/wt-host-listed".into(),
+                    name: "wt-host-listed".into(),
+                    repo: Some("/home/me/app".into()),
+                    branch: Some("me/tem-7".into()),
+                });
+                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                // 3 local (TEM-7, TEM-7, TEM-8) + 1 listed host (counted once
+                // despite also being on record) + 1 unlisted host on record = 5.
+                assert_eq!(core.taken_ticket_places(&repo), 5);
+            });
+        });
+
+        // 4. Two local worktrees linked to the very same Linear ticket also
+        //    count as two places.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                for path in
+                    core.worktrees[&repo.id].iter().map(|wt| wt.path.clone()).collect::<Vec<_>>()
+                {
+                    if core.issue_links.contains_key(&path) {
+                        core.issue_links.insert(path, linear_tem7.to_linked());
+                    }
+                }
+                assert_eq!(core.active_ticket_identifiers(&repo.id), ["TEM-7".to_owned()].into());
+                assert_eq!(core.taken_ticket_places(&repo), 5);
+            });
+        });
+
+        // 5. A single-slash host path and a network-share double-slash host
+        //    path are distinct in pickup's live capacity check too.
+        let single_slash = "ssh://box/server/share/task";
+        let double_slash = "ssh://box//server/share/task";
+        leave_launches(
+            &paths,
+            &[(single_slash, "TEM-10", &repo, true), (double_slash, "TEM-11", &repo, true)],
+            &MadeFrom::default(),
+        );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.folders.clear();
+                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                assert_eq!(core.taken_ticket_places(&repo), 5);
+            });
+        });
+        assert_eq!(poll(&view, &repo, 5, cx), None);
+        assert_eq!(state(&fake, "TEM-9"), "Todo");
+
+        // And when only the single-slash host path is linked, the unlinked
+        // double-slash host path does not borrow its link or take a place.
+        let _ = std::fs::remove_file(super::pending_launches_path(&paths));
+        IssueLinkStore::update(&paths, |links| {
+            links.remove(double_slash);
+        })
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders.folders.push(tempest_core::hosts::HostFolder {
+                    machine: "box".into(),
+                    path: "/server/share/task".into(),
+                    name: "task-single".into(),
+                    repo: Some("/home/me/app".into()),
+                    branch: Some("me/tem-10".into()),
+                });
+                core.host_folders.folders.push(tempest_core::hosts::HostFolder {
+                    machine: "box".into(),
+                    path: "//server/share/task".into(),
+                    name: "task-double".into(),
+                    repo: Some("/home/me/app".into()),
+                    branch: Some("me/other".into()),
+                });
+                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
+                assert_eq!(core.taken_ticket_places(&repo), 4);
+            });
+        });
+        assert_eq!(poll(&view, &repo, 5, cx), None);
+        assert_eq!(state(&fake, "TEM-9"), "In Progress");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.taken_ticket_places(&repo), 5);
+            assert_eq!(core.linear_auto.status[&repo.path].active_count, 5);
+        });
     }
 }

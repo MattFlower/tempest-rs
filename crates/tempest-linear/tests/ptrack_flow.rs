@@ -600,4 +600,53 @@ fn ptrack_lookup_errors_hide_keys_in_uppercase_ids_and_server_addresses() {
         "[REDACTED] is not a tracker Tempest is connected to. If it is your ptrack server, \
          connect it in Settings → ptrack."
     );
+
+    // F12/F16/F20: Incoming tracker answers (both data and GraphQL errors)
+    // strip uppercase and lowercase copies of a mixed-case key.
+    let auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Ptrack {
+            address: fake.address(),
+            key: KEY.into(),
+            can_write: true,
+        },
+        account: None,
+    })));
+    let client = LinearClient::new(auth);
+    let provider = LinearIssueProvider::new(client.clone());
+    fake.add_issue(ptrack_issue_json(
+        "PT-20",
+        &format!("Investigate {} and {}", KEY.to_uppercase(), KEY.to_lowercase()),
+        "",
+        "",
+    ));
+    let fetched = client.issue("PT-20").unwrap().unwrap();
+    assert_eq!(fetched.summary.title, "Investigate [REDACTED] and [REDACTED]");
+
+    fake.set_update_error(Some(&format!("Access denied to {}-7", KEY.to_uppercase())));
+    let err = client.update_issue_state("id-PT-20", "s-1").unwrap_err().to_string();
+    assert_eq!(err, "ptrack: Access denied to [REDACTED]-7");
+    fake.set_update_error(None);
+
+    // F13: Accepted short ptrack keys (< 8 bytes) are still redacted from
+    // saved text and worktree names.
+    const SHORT_KEY: &str = "demo123";
+    let short_auth = Auth::ptrack(Arc::new(MemoryStore::with(Saved {
+        credentials: Credentials::Ptrack {
+            address: fake.address(),
+            key: SHORT_KEY.into(),
+            can_write: true,
+        },
+        account: None,
+    })));
+    let short_client = LinearClient::new(short_auth);
+    assert_eq!(
+        short_client.without_secret("tracker replied demo123"),
+        "tracker replied [REDACTED]"
+    );
+    assert_eq!(
+        short_client.redact_kept_secret_prompt("Work on PT-1: demo123"),
+        "Work on PT-1: [REDACTED]"
+    );
+    assert!(short_client.is_secret_in_name("pt-1-demo123"));
+    let _ = provider;
 }

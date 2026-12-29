@@ -282,6 +282,37 @@ impl AppCore {
         self.host_folders.forward_keys_for(machine, target)
     }
 
+    /// Whether `machine`'s name now belongs to a different machine than the one
+    /// its saved folders or repositories were kept for.
+    pub(super) fn host_is_another_machine(&self, machine: &str) -> bool {
+        self.machines
+            .iter()
+            .find(|m| m.name == machine)
+            .is_some_and(|m| self.host_folders.is_another_machine(machine, &m.target, &m.id))
+    }
+
+    /// Whether herdr-core's current machine for `machine` matches the identity
+    /// recorded for its saved folders/repositories (or none is recorded yet).
+    pub(super) fn machine_matches_saved(&self, machine: &str) -> bool {
+        self.machines
+            .iter()
+            .find(|m| m.name == machine)
+            .is_some_and(|m| self.host_folders.matches_saved_machine(machine, &m.target, &m.id))
+    }
+
+    /// Build a [`BoundHcRunner`] pinned to `machine`'s current target and core
+    /// id, refusing if saved folders/repositories belong to another machine.
+    pub(super) fn bound_host_runner(&self, machine: &str) -> Result<BoundHcRunner, String> {
+        let host = self.host.clone().ok_or_else(|| {
+            "Tempest is running without herdr-core, so it cannot reach other machines.".to_owned()
+        })?;
+        BoundHcRunner::for_host(
+            HcRunner { host, machine: machine.to_owned() },
+            &self.machines,
+            &self.host_folders,
+        )
+    }
+
     /// Apply a fresh machine list from herdr-core (used by both the periodic
     /// watcher and immediate `refresh_machines` calls): revokes Keychain
     /// forwarding if a machine name was rebound to a different SSH target,
@@ -289,6 +320,66 @@ impl AppCore {
     /// connected machine.
     pub(super) fn apply_machines_update(&mut self, machines: Vec<Machine>, cx: &mut Context<Self>) {
         self.machines_answered(cx);
+        let mut identity_changed = false;
+        let mut newly_another = Vec::new();
+        for machine in &machines {
+            let was_another = self.host_is_another_machine(&machine.name);
+            if self.host_folders.has_saved_paths(&machine.name) {
+                if self.host_folders.machine_identity(&machine.name).is_none() {
+                    let prev = self.machines.iter().find(|prev| prev.name == machine.name);
+                    let prev_differs = prev.is_some_and(|prev| {
+                        prev.target != machine.target
+                            || (!prev.id.is_empty()
+                                && !machine.id.is_empty()
+                                && prev.id != machine.id)
+                    });
+                    let legacy_target = self
+                        .host_folders
+                        .host_settings
+                        .get(&machine.name)
+                        .and_then(|s| {
+                            s.forward_keys_target.as_deref().or(s.forward_agent_target.as_deref())
+                        })
+                        .filter(|old| *old != machine.target)
+                        .map(str::to_owned);
+                    if let Some(prev) = prev.filter(|_| prev_differs) {
+                        if !prev.id.is_empty() {
+                            identity_changed |= self.host_folders.bind_machine(
+                                &machine.name,
+                                &prev.target,
+                                &prev.id,
+                            );
+                        } else {
+                            identity_changed |= self
+                                .host_folders
+                                .record_legacy_target_if_unbound(&machine.name, &prev.target);
+                        }
+                    } else if let Some(old_target) = legacy_target {
+                        identity_changed |= self
+                            .host_folders
+                            .record_legacy_target_if_unbound(&machine.name, &old_target);
+                    } else if !machine.id.is_empty() && !machine.target.is_empty() {
+                        identity_changed |= self.host_folders.bind_machine(
+                            &machine.name,
+                            &machine.target,
+                            &machine.id,
+                        );
+                    }
+                } else if !machine.id.is_empty()
+                    && self.host_folders.machine_identity(&machine.name).is_some_and(|saved| {
+                        saved.id.is_empty() && saved.matches(&machine.target, &machine.id)
+                    })
+                {
+                    identity_changed |=
+                        self.host_folders.bind_machine(&machine.name, &machine.target, &machine.id);
+                }
+            }
+            let now_another =
+                self.host_folders.is_another_machine(&machine.name, &machine.target, &machine.id);
+            if now_another && !was_another {
+                newly_another.push(machine.name.clone());
+            }
+        }
         let mut revoked = Vec::new();
         let mut agent_revoked = Vec::new();
         for machine in &machines {
@@ -307,8 +398,17 @@ impl AppCore {
                 agent_revoked.push(machine.name.clone());
             }
         }
-        if !revoked.is_empty() || !agent_revoked.is_empty() {
+        if identity_changed || !revoked.is_empty() || !agent_revoked.is_empty() {
             self.save_host_folders(cx);
+        }
+        if !newly_another.is_empty() {
+            self.show_notice(
+                format!(
+                    "{} is now the name of another machine. Its saved folders will not be synced to it until you remove them from the sidebar.",
+                    newly_another.join(", ")
+                ),
+                cx,
+            );
         }
         if !revoked.is_empty() {
             self.show_notice(
@@ -329,14 +429,18 @@ impl AppCore {
             );
         }
         if machines == self.machines {
-            if !revoked.is_empty() {
+            if identity_changed || !revoked.is_empty() || !newly_another.is_empty() {
                 cx.notify();
             }
             return;
         }
         let mut target_changed = Vec::new();
         for now in &machines {
-            if self.machines.iter().any(|prev| prev.name == now.name && prev.target != now.target) {
+            if self.machines.iter().any(|prev| {
+                prev.name == now.name
+                    && (prev.target != now.target
+                        || (!prev.id.is_empty() && !now.id.is_empty() && prev.id != now.id))
+            }) {
                 target_changed.push(now.name.clone());
             }
         }
@@ -510,9 +614,15 @@ impl AppCore {
                         // Tempest: a window asks its git for them.
                         if ticks.is_multiple_of(super::host_repos::SYNC_EVERY_TICKS) {
                             for machine in this.machines.iter().filter(|m| m.is_connected()) {
-                                this.pending_host_syncs
-                                    .entry(machine.name.clone())
-                                    .or_insert(false);
+                                if this.host_folders.matches_saved_machine(
+                                    &machine.name,
+                                    &machine.target,
+                                    &machine.id,
+                                ) {
+                                    this.pending_host_syncs
+                                        .entry(machine.name.clone())
+                                        .or_insert(false);
+                                }
                             }
                             cx.notify();
                         }
@@ -534,40 +644,46 @@ impl AppCore {
         host_fs::clear_codex_host_trust_cache(machine);
         // A script whose ending could not reach the machine ends now.
         self.end_left_runs(cx);
-        // Clear any tab errors on this host so tabs that hit a transient
-        // disconnect retry cleanly now that the host is reachable again.
-        let mut host_tab_ids: Vec<String> = self
-            .trees
-            .iter()
-            .filter(|(path, _)| hosts::parse_host_path(path).is_some_and(|(m, _)| m == machine))
-            .flat_map(|(_, tree)| tree.all_panes())
-            .flat_map(|pane| pane.tabs.iter())
-            .map(|tab| tab.id.clone())
-            .collect();
-        for win in &self.windows {
-            if win
-                .worktree
-                .as_deref()
-                .and_then(hosts::parse_host_path)
-                .is_some_and(|(m, _)| m == machine)
-                && let Some(tree) = &win.detached_tree
-            {
-                host_tab_ids.extend(
-                    tree.all_panes()
-                        .into_iter()
-                        .flat_map(|pane| pane.tabs.iter())
-                        .map(|tab| tab.id.clone()),
-                );
+        let saved_matches = self.machine_matches_saved(machine);
+        if saved_matches {
+            // Clear any tab errors on this host so tabs that hit a transient
+            // disconnect retry cleanly now that the host is reachable again.
+            let mut host_tab_ids: Vec<String> = self
+                .trees
+                .iter()
+                .filter(|(path, _)| hosts::parse_host_path(path).is_some_and(|(m, _)| m == machine))
+                .flat_map(|(_, tree)| tree.all_panes())
+                .flat_map(|pane| pane.tabs.iter())
+                .map(|tab| tab.id.clone())
+                .collect();
+            for win in &self.windows {
+                if win
+                    .worktree
+                    .as_deref()
+                    .and_then(hosts::parse_host_path)
+                    .is_some_and(|(m, _)| m == machine)
+                    && let Some(tree) = &win.detached_tree
+                {
+                    host_tab_ids.extend(
+                        tree.all_panes()
+                            .into_iter()
+                            .flat_map(|pane| pane.tabs.iter())
+                            .map(|tab| tab.id.clone()),
+                    );
+                }
             }
+            for tab_id in host_tab_ids {
+                self.tab_errors.remove(&tab_id);
+            }
+            self.retry_failed_remote_shows(Some(machine), cx);
         }
-        for tab_id in host_tab_ids {
-            self.tab_errors.remove(&tab_id);
-        }
-        self.retry_failed_remote_shows(Some(machine), cx);
         if let Some(target) = self.machine_target(machine).map(str::to_owned) {
             self.on_host_reconnected_forwards(machine, &target, cx);
         }
         self.probe_host_helpers(machine, cx);
+        if !saved_matches {
+            return;
+        }
         let host_trees: Vec<String> = self
             .file_trees
             .keys()
@@ -1830,11 +1946,18 @@ impl AppView {
         );
         for name in names {
             let machine = machines.iter().find(|machine| machine.name == name);
+            let another = self.core.read(cx).host_is_another_machine(&name);
             let group = SharedString::from(format!("host-row-{name}"));
-            let words = match machine {
-                Some(machine) => state_words(machine),
-                None => "No longer one of the hosts".to_owned(),
+            let words = if another {
+                "Another machine now has this name. Remove the old folders below to use it."
+                    .to_owned()
+            } else {
+                match machine {
+                    Some(machine) => state_words(machine),
+                    None => "No longer one of the hosts".to_owned(),
+                }
             };
+            let dot_color = if another { theme::yellow() } else { state_color(machine) };
             let add_to = name.clone();
             rows.push(
                 div()
@@ -1860,7 +1983,7 @@ impl AppView {
                             .w(px(12.))
                             .flex()
                             .justify_center()
-                            .child(div().size(px(7.)).rounded_full().bg(state_color(machine))),
+                            .child(div().size(px(7.)).rounded_full().bg(dot_color)),
                     )
                     .child(Icon::new(IconName::Globe).with_size(px(14.)))
                     .child(
@@ -1871,7 +1994,7 @@ impl AppView {
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(name.to_uppercase()),
                     )
-                    .when(machine.is_some(), |row| {
+                    .when(machine.is_some() && !another, |row| {
                         row.child(
                             div()
                                 .id(SharedString::from(format!("host-add-folder-{name}")))
@@ -1895,6 +2018,29 @@ impl AppView {
                     })
                     .into_any_element(),
             );
+            if another {
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("host-another-machine-{name}")))
+                        .debug_selector({
+                            let name = name.clone();
+                            move || format!("host-another-machine-{name}")
+                        })
+                        .pl(px(26.))
+                        .pr_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(11.))
+                        .text_color(theme::yellow())
+                        .child(Icon::new(IconName::TriangleAlert).with_size(px(12.)))
+                        .child(div().flex_1().child(
+                            "Another machine now has this name. Remove old folders to use it.",
+                        ))
+                        .into_any_element(),
+                );
+            }
             for folder in folders.iter().filter(|f| f.machine == name && f.repo.is_none()) {
                 rows.push(self.render_host_folder(folder, false, px(26.), None, false, cx));
             }
@@ -2146,10 +2292,16 @@ impl AppView {
         let tool = |id: &'static str, icon: IconName, label: &'static str| {
             Button::new(id).ghost().xsmall().icon(icon).label(label).dropdown_caret(true)
         };
-        let words = match &machine {
-            Some(machine) => state_words(machine),
-            None => "No longer one of the hosts".to_owned(),
+        let another = self.core.read(cx).host_is_another_machine(&machine_name);
+        let words = if another {
+            "Another machine has this name".to_owned()
+        } else {
+            match &machine {
+                Some(machine) => state_words(machine),
+                None => "No longer one of the hosts".to_owned(),
+            }
         };
+        let dot_color = if another { theme::yellow() } else { state_color(machine.as_ref()) };
         let left = div()
             .flex()
             .items_center()
@@ -2179,7 +2331,7 @@ impl AppView {
                     .gap_1()
                     .text_size(px(11.))
                     .text_color(theme::subtext())
-                    .child(div().size(px(7.)).rounded_full().bg(state_color(machine.as_ref())))
+                    .child(div().size(px(7.)).rounded_full().bg(dot_color))
                     .child(div().truncate().child(words)),
             );
         let ports_label = if worktree_forwards.is_empty() {
@@ -2539,7 +2691,7 @@ impl AppView {
             }
         })
         .detach();
-        let Some(host) = self.core.read(cx).host.clone() else {
+        let Ok(bound) = self.core.read(cx).bound_host_runner(machine) else {
             return;
         };
         let machine = machine.to_owned();
@@ -2547,13 +2699,20 @@ impl AppView {
             let home = cx
                 .background_executor()
                 .spawn(async move {
+                    if bound.verify().is_err() {
+                        return None;
+                    }
                     // With a `/` after it, so that the reply's trailing white
                     // space, which is dropped, is never part of the path.
-                    host.client().exec(Some(&machine), "printf %s/ \"$HOME\"", None, ASK_WITHIN)
+                    bound
+                        .runner
+                        .host
+                        .client()
+                        .exec(Some(&machine), "printf %s/ \"$HOME\"", None, ASK_WITHIN)
+                        .ok()
                 })
                 .await;
-            let Ok(home) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
-            let (true, home) = home else { return };
+            let Some((true, home)) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
             if !hosts::is_full_path_there(&home) || !home.ends_with('/') {
                 return;
             }
@@ -2586,11 +2745,21 @@ impl AppView {
         let Some(host) = self.core.read(cx).host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);
         };
-        // The other paths kept there are for the machine they are on alone.
-        let bound = BoundHcRunner::new(
-            HcRunner { host: host.clone(), machine: machine.clone() },
-            &self.core.read(cx).machines,
-        );
+        // The machine the name leads to now, and any paths kept there, are for
+        // that machine alone.
+        let bound = {
+            let core = self.core.read(cx);
+            BoundHcRunner::for_host(
+                HcRunner { host: host.clone(), machine: machine.clone() },
+                &core.machines,
+                &core.host_folders,
+            )
+        };
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) => return self.fail_dialog(error, cx),
+        };
+        let (bound_target, bound_id) = (bound.target.clone(), bound.id.clone());
         let folders = &self.core.read(cx).host_folders;
         let alike = folders.alike(&machine, &path);
         let known: HashSet<String> = folders.of(&machine).map(|f| f.path.clone()).collect();
@@ -2609,6 +2778,8 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
+                    // Verify before sending `looked` or any saved `alike` paths.
+                    bound.verify()?;
                     let line = hosts::find_folder_line(&looked, &alike);
                     let client = host.client();
                     let ran = client
@@ -2628,26 +2799,36 @@ impl AppView {
                         return Ok((found.clone(), found));
                     }
                     // A working copy that is there by the path of a link to it.
-                    let kept = host_worktrees::kept_main(&bound?, &copies, &found)?;
+                    let kept = host_worktrees::kept_main(&bound, &copies, &found)?;
                     Ok((found, kept))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
                 Ok((found, kept)) => {
                     let added = this.core.update(cx, |core, cx| {
+                        if core.host_folders.is_another_machine(&machine, &bound_target, &bound_id)
+                        {
+                            return Err(format!(
+                                "{machine} is now the name of another machine, so nothing was added. Remove its old folders from the sidebar first."
+                            ));
+                        }
                         // Another window can have taken it out meanwhile.
                         let is_kept = |folder: &HostFolder| folder.path == kept;
                         let path = match core.host_folders.of(&machine).any(is_kept) {
                             true => &kept,
                             false => &found,
                         };
-                        let worktree = core.host_folders.add(&machine, path)?;
+                        let Some(worktree) = core.host_folders.add(&machine, path) else {
+                            return Err("That folder cannot be added".to_owned());
+                        };
+                        core.host_folders.bind_machine(&machine, &bound_target, &bound_id);
                         core.save_host_folders(cx);
                         cx.notify();
-                        Some(worktree)
+                        Ok(worktree)
                     });
-                    let Some(worktree) = added else {
-                        return this.fail_dialog("That folder cannot be added", cx);
+                    let worktree = match added {
+                        Ok(worktree) => worktree,
+                        Err(error) => return this.fail_dialog(error, cx),
                     };
                     this.close_dialog(window, cx);
                     this.select_worktree(&worktree, window, cx);
@@ -2715,7 +2896,8 @@ impl AppView {
                 .iter()
                 .any(|known| Some(&known.name) == machine.as_ref() && known.is_connected());
             let known_machine =
-                core.machines.iter().any(|known| Some(&known.name) == machine.as_ref());
+                machine.as_deref().is_some_and(|m| !core.host_is_another_machine(m))
+                    && core.machines.iter().any(|known| Some(&known.name) == machine.as_ref());
             (running, dirty_editors, machine, reachable, known_machine)
         };
         let path = path.to_owned();
@@ -5322,13 +5504,19 @@ mod tests {
                     m.state = "connected".into();
                 }
             }
-            app.core.update(cx, |core, _| core.pending_editor_retries.clear());
+            app.core.update(cx, |core, _| {
+                core.pending_editor_retries.clear();
+                core.pending_host_syncs.clear();
+            });
             app.apply_machines_update(swapped, None, cx);
             assert!(matches!(
                 app.core.read(cx).host_helpers.get(&host.machine),
                 Some(HostHelperUiState::Checking)
             ));
-            assert!(app.core.read(cx).pending_editor_retries.contains(&host.machine));
+            // Target replacement (`A -> B`) must NOT retry `A`'s saved editors
+            // or sync `A`'s saved repositories against `B`.
+            assert!(!app.core.read(cx).pending_editor_retries.contains(&host.machine));
+            assert!(!app.core.read(cx).pending_host_syncs.contains_key(&host.machine));
 
             // Now restore original machines and simulate disconnected -> connected
             // via `apply_machines_update(..., None, cx)` (the `refresh_machines` path).

@@ -36,7 +36,7 @@ use tempest_history::insights::service::{
 
 use super::AppView;
 use super::core::{AppCore, NoticeActionKind};
-use super::host_repos::HcRunner;
+use super::host_repos::BoundHcRunner;
 use super::pr::gh_cwd_here;
 use crate::session_panel::{PRS_SHOWN, WatchOption};
 
@@ -1152,22 +1152,24 @@ impl AppCore {
             }
         }
 
-        let mut host_batches: HashMap<String, Vec<(String, HcRunner, String)>> = HashMap::new();
-        if let Some(host) = self.host.clone() {
-            for folder in &self.host_folders.folders {
-                if !self.machines.iter().any(|m| m.name == folder.machine && m.is_connected()) {
-                    continue;
-                }
-                let wt_path = folder.worktree_path();
-                if wt_path.is_empty() {
-                    continue;
-                }
-                host_batches.entry(folder.machine.clone()).or_default().push((
-                    wt_path,
-                    HcRunner { host: host.clone(), machine: folder.machine.clone() },
-                    folder.path.clone(),
-                ));
+        let mut host_batches: HashMap<String, Vec<(String, BoundHcRunner, String)>> =
+            HashMap::new();
+        for folder in &self.host_folders.folders {
+            if !self.machines.iter().any(|m| m.name == folder.machine && m.is_connected()) {
+                continue;
             }
+            let Ok(runner) = self.bound_host_runner(&folder.machine) else {
+                continue;
+            };
+            let wt_path = folder.worktree_path();
+            if wt_path.is_empty() {
+                continue;
+            }
+            host_batches.entry(folder.machine.clone()).or_default().push((
+                wt_path,
+                runner,
+                folder.path.clone(),
+            ));
         }
 
         if local_batches.is_empty() && host_batches.is_empty() {
@@ -1428,7 +1430,7 @@ impl AppCore {
                             HashMap::new();
                         struct ScannedHostWorktree {
                             wt_path: String,
-                            runner: HcRunner,
+                            runner: BoundHcRunner,
                             folder: String,
                             head: Option<String>,
                             prs: Vec<BranchPr>,

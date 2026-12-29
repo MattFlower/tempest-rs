@@ -93,9 +93,23 @@ pub(super) enum SidebarInfoUpdate {
     TimestampsOnly { created_at_ms: Option<i64>, last_modified_at_ms: Option<i64> },
 }
 
-struct HostTimestampBatches {
-    host: SessionHost,
-    by_machine: Vec<(String, Vec<String>)>,
+/// A `HostRunner` that refuses every command when a machine cannot be bound
+/// (e.g. its name now belongs to another machine).
+struct RefusedHostRunner(String);
+
+impl tempest_core::host_worktrees::HostRunner for RefusedHostRunner {
+    fn run(
+        &self,
+        _argv: &[&str],
+        _cwd: Option<&str>,
+        _within: Duration,
+    ) -> Result<tempest_core::host_worktrees::RunOutput, String> {
+        Err(self.0.clone())
+    }
+}
+
+pub(super) struct HostTimestampBatches {
+    by_machine: Vec<(super::host_repos::BoundHcRunner, Vec<String>)>,
 }
 
 /// Fetch creation and last-modified timestamps for worktrees on connected SSH
@@ -103,12 +117,12 @@ struct HostTimestampBatches {
 fn collect_host_worktree_timestamps(
     batches: Option<HostTimestampBatches>,
 ) -> Vec<(String, SidebarInfoUpdate)> {
-    let Some(HostTimestampBatches { host, by_machine }) = batches else {
+    let Some(HostTimestampBatches { by_machine }) = batches else {
         return Vec::new();
     };
     let mut updates = Vec::new();
-    for (machine, dirs) in by_machine {
-        let runner = super::host_repos::HcRunner { host: host.clone(), machine: machine.clone() };
+    for (runner, dirs) in by_machine {
+        let machine = runner.runner.machine.clone();
         let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
         for (dir, created_at_ms, last_modified_at_ms) in
             tempest_core::host_worktrees::worktree_timestamps(&runner, &dir_refs)
@@ -817,12 +831,24 @@ impl AppCore {
         TicketHosts::new(TicketHostsParts {
             core: self.host.clone().map(|host| {
                 let client = host.client().clone();
+                let folders = self.host_folders.clone();
                 let runner_on =
                     move |machine: &str| -> Box<dyn tempest_core::host_worktrees::HostRunner> {
-                        Box::new(super::host_repos::HcRunner {
+                        let runner = super::host_repos::HcRunner {
                             host: host.clone(),
                             machine: machine.to_owned(),
-                        })
+                        };
+                        match host.client().machines() {
+                            Ok(machines) => match super::host_repos::BoundHcRunner::for_host(
+                                runner, &machines, &folders,
+                            ) {
+                                Ok(bound) => Box::new(bound),
+                                Err(error) => Box::new(RefusedHostRunner(error)),
+                            },
+                            Err(error) => Box::new(RefusedHostRunner(crate::host_fs::hc_error(
+                                machine, error,
+                            ))),
+                        }
                     };
                 (client, Box::new(runner_on) as _)
             }),
@@ -877,6 +903,10 @@ impl AppCore {
         }
         clone.local_repo.take_if(|local| !self.repos.iter().any(|repo| repo.path == *local));
         let (machine, path) = (clone.machine.clone(), clone.path.clone());
+        if self.host_folders.is_another_machine(&machine, &target, &id) {
+            return;
+        }
+        self.host_folders.bind_machine(&machine, &target, &id);
         self.host_folders.add_repo(clone);
         self.host_folders.prefer_repo(&machine, &path);
         self.save_host_folders(cx);
@@ -915,7 +945,14 @@ impl AppCore {
     /// does not lose it, and stays if it is not among those listed. Working copies the host no longer has are left to
     /// `sync_host_repos`, which also closes what is open in them.
     pub(super) fn keep_on_host(&mut self, path: &str, kept: &KeptOnHost, cx: &mut Context<Self>) {
-        let KeptOnHost { repo, clone_remote, listed, .. } = kept;
+        let KeptOnHost { repo, on: (target, id), clone_remote, listed, .. } = kept;
+        if target.trim().is_empty()
+            || id.is_empty()
+            || self.host_folders.is_another_machine(&repo.machine, target, id)
+        {
+            return;
+        }
+        self.host_folders.bind_machine(&repo.machine, target, id);
         self.host_folders.saw_remote(&repo.machine, &repo.path, clone_remote.as_ref());
         self.host_folders.add_repo(repo.clone());
         self.settle_linked_worktrees(&repo.machine, &repo.path, listed, Some(path));
@@ -4475,8 +4512,7 @@ impl AppCore {
     }
 
     /// Connected SSH hosts and the worktree directories on each to probe for timestamps.
-    fn host_worktree_timestamp_batches(&self) -> Option<HostTimestampBatches> {
-        let host = self.host.clone()?;
+    pub(super) fn host_worktree_timestamp_batches(&self) -> Option<HostTimestampBatches> {
         let mut by_machine: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for folder in &self.host_folders.folders {
             if folder.repo.is_none() {
@@ -4487,10 +4523,17 @@ impl AppCore {
             }
             by_machine.entry(folder.machine.clone()).or_default().push(folder.path.clone());
         }
-        if by_machine.is_empty() {
+        let bound: Vec<(super::host_repos::BoundHcRunner, Vec<String>)> = by_machine
+            .into_iter()
+            .filter_map(|(machine, dirs)| {
+                let runner = self.bound_host_runner(&machine).ok()?;
+                Some((runner, dirs))
+            })
+            .collect();
+        if bound.is_empty() {
             return None;
         }
-        Some(HostTimestampBatches { host, by_machine: by_machine.into_iter().collect() })
+        Some(HostTimestampBatches { by_machine: bound })
     }
 
     /// Re-read branch, diff and timestamp info for every worktree off the main thread.

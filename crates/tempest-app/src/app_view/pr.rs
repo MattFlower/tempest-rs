@@ -37,7 +37,7 @@ use super::AppView;
 use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::diff_comments::hosted_matches_worktree_agent;
-use super::host_repos::HcRunner;
+use super::host_repos::BoundHcRunner;
 use super::pr_auto_review::{InProgressRun, QueuedAutoReview};
 use crate::browser_view::PickAgent;
 use crate::pr_review_view::{
@@ -49,7 +49,7 @@ use crate::pr_review_view::{
 /// repository: see `tempest_core::pr::host`.
 pub(super) enum PrPlace {
     Here,
-    Host { runner: HcRunner, folder: String },
+    Host { runner: BoundHcRunner, folder: String },
 }
 
 /// Where `gh` runs for a folder on another machine. Any directory here
@@ -68,13 +68,8 @@ impl AppCore {
         let Some((machine, folder)) = hosts::parse_host_path(path) else {
             return Ok(PrPlace::Here);
         };
-        let host = self.host.clone().ok_or_else(|| {
-            "Tempest is running without herdr-core, so it cannot reach other machines.".to_owned()
-        })?;
-        Ok(PrPlace::Host {
-            runner: HcRunner { host, machine: machine.to_owned() },
-            folder: folder.to_owned(),
-        })
+        let runner = self.bound_host_runner(machine)?;
+        Ok(PrPlace::Host { runner, folder: folder.to_owned() })
     }
 
     pub(super) fn worktree_pr_state(&self, worktree_path: &str) -> Option<&OpenPrState> {

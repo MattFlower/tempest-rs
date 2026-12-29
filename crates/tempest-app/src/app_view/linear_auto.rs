@@ -957,6 +957,8 @@ struct PickedUpTicket {
     /// Where it is when it is on a host.
     on_host: Option<KeptOnHost>,
     detail: IssueDetail,
+    /// When the ticket was saved as its worktree's, unless that failed.
+    linked_at: Option<Instant>,
     tab: PaneTab,
     first_prompt: Option<String>,
     warning: Option<String>,
@@ -2639,6 +2641,10 @@ impl AppCore {
 
                         picked.push(PickedUpTicket {
                             worktree_path,
+                            linked_at: match &created {
+                                TicketWorktree::Here(made) => made.linked_at,
+                                TicketWorktree::OnHost(made) => made.linked_at,
+                            },
                             on_host: match created {
                                 TicketWorktree::Here(_) => None,
                                 TicketWorktree::OnHost(made) => Some(made.kept),
@@ -2739,7 +2745,10 @@ impl AppCore {
                         this.keep_on_host(&item.worktree_path, kept, cx);
                         whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
-                    this.issue_links.insert(item.worktree_path.clone(), item.detail.to_linked());
+                    if let Some(at) = item.linked_at {
+                        let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
+                        this.issue_links.insert_as_of(path, issue, at);
+                    }
                     this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
@@ -2885,6 +2894,7 @@ mod tests {
     use super::LinearAutoToggleState;
     use crate::app_view::AppView;
     use crate::app_view::dialogs::{Dialog, DialogState};
+    use crate::app_view::issue_links::IssueLinksOnDisk;
     use crate::app_view::test_support::{
         app_on_jj_repo, app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
@@ -6153,6 +6163,54 @@ mod tests {
             assert_eq!(active.into_iter().collect::<Vec<_>>(), ["TEM-2"]);
         });
         assert_eq!(state(&fake, "TEM-3"), "Todo");
+
+        // 4. While the next is deleted, another process links its path to another
+        //    ticket, which a refresh reads. That link is not the deleted one's.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let path = core.read_with(cx, |core, _| core.issue_links.keys().next().unwrap().clone());
+        let another = ticket("TEM-5", "me/task").to_linked();
+        let [next, made, read] =
+            ["links.json", "made", "read"].map(|name| Path::new(&home).join(name));
+        std::fs::write(&next, json!({ &path: another }).to_string()).unwrap();
+        let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
+        let hook = format!(
+            "#!/bin/sh\n[ \"$1\" = prepared ] && grep -q refs/heads/ || exit 0\n\
+             cp {} {} && touch {}\n\
+             for i in $(seq 500); do [ -e {} ] && exit 0; sleep 0.02; done\n",
+            quoted(&next),
+            quoted(&paths.issue_links_file()),
+            quoted(&made),
+            quoted(&read),
+        );
+        let hooks = Path::new(&home).join("tempest/repos/app/.git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let file = hooks.join("reference-transaction");
+        std::fs::write(&file, hook).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&file, mode).unwrap();
+        let refresh = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !made.exists() {
+                assert!(started.elapsed().as_secs() < 30, "nothing was linked");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let late = IssueLinksOnDisk::read(&paths);
+            std::fs::write(read, "").unwrap();
+            late
+        });
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        let branch = core.read_with(cx, |core, _| {
+            core.host_folders.find(&path).unwrap().branch.clone().unwrap()
+        });
+        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        eventually(cx, "the ticket is done", |_| state(&fake, "TEM-2") == "Done");
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            assert_eq!(core.issue_links.get(&path), None);
+            core.issue_links.show(refresh.join().unwrap());
+            assert_eq!(core.issue_links.get(&path), Some(&another));
+        });
     }
 
     /// A Jujutsu repository with a `.git` folder is cloned with git for a
@@ -6851,7 +6909,7 @@ mod tests {
             view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
         };
         let load_links = |core: &mut super::AppCore| {
-            core.issue_links = IssueLinkStore::load(&paths).all().clone();
+            core.issue_links.show(IssueLinksOnDisk::read(&paths));
         };
 
         // 1. Its agent was started, or that cannot be found out: it takes up the
@@ -6926,14 +6984,14 @@ mod tests {
         leave_launches(&paths, &[there], &made_from);
         let loaded = crate::app_view::load(paths.clone(), false);
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| core.issue_links = loaded.issue_links);
+            app.core.update(cx, |core, _| core.issue_links.show(loaded.issue_links));
         });
         assert_eq!(show(loaded.launches_on_record, cx), 1);
         // 2. One here is in the list of worktrees for as long as it is there.
         leave_launches(&paths, &[there, ("/gone", "TEM-2", &repo, false)], &made_from);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
             });
         });
         assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 1);
@@ -6943,6 +7001,119 @@ mod tests {
         //    its link.
         super::forget_started_launch(&paths, there.0);
         assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_that_comes_in_late_undoes_no_link(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+
+        // 1. One that began before a ticket was taken leaves its place taken.
+        add_issue(&fake, "TEM-7", "Fix it", &[]);
+        let before = (super::LaunchesOnRecord::read(&paths), IssueLinksOnDisk::read(&paths));
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        core.update(cx, |core, cx| {
+            assert_eq!(core.taken_ticket_places(&repo), 1);
+            core.show_launches_on_record(before.0, cx);
+            core.issue_links.show(before.1);
+            assert_eq!(core.taken_ticket_places(&repo), 1);
+        });
+
+        // 2. One that began while its worktree was being archived does not bring
+        //    the link back.
+        let (path, between) = core.update(cx, |core, cx| {
+            let path = core.issue_links.keys().next().expect("the ticket's worktree").clone();
+            let worktree = core.worktrees[&repo.id].iter().find(|wt| wt.path == path);
+            let worktree = worktree.unwrap().clone();
+            core.archive_worktree_now(worktree, None, Default::default(), cx);
+            (path, IssueLinksOnDisk::read(&core.paths))
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].iter().all(|wt| wt.path != path))
+        });
+        core.update(cx, |core, _| {
+            core.issue_links.show(between);
+            assert!(!core.issue_links.contains_key(&path));
+        });
+
+        //    One that began later has the link of a worktree made at that path
+        //    while the tracker was still being told.
+        add_issue(&fake, "TEM-8", "Fix it", &[]);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        let (path, issue, worktree) = core.read_with(cx, |core, _| {
+            let (path, issue) = core.issue_links.iter().next().expect("the ticket's worktree");
+            let worktree = core.worktrees[&repo.id].iter().find(|wt| wt.path == *path);
+            (path.clone(), issue.clone(), worktree.unwrap().clone())
+        });
+        let (late, read_later) = std::sync::mpsc::channel();
+        let (disk, at, again) = (paths.clone(), path.clone(), issue.clone());
+        fake.before_answering("query IssueWithStates(", move || {
+            IssueLinkStore::update(&disk, |links| links.set(&at, again)).unwrap();
+            late.send(IssueLinksOnDisk::read(&disk)).unwrap();
+        });
+        core.update(cx, |core, cx| {
+            // Nothing else is to ask the tracker.
+            core.repo_settings.clear();
+            core.archive_worktree_now(worktree, None, Default::default(), cx);
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].iter().all(|wt| wt.path != path))
+        });
+        core.update(cx, |core, _| {
+            core.issue_links.show(read_later.try_recv().expect("the tracker was asked"));
+            assert_eq!(core.issue_links.get(&path), Some(&issue));
+        });
+
+        //    One that could not be saved as a worktree's is not shown as that.
+        add_issue(&fake, "TEM-9", "Fix it", &[]);
+        core.update(cx, |core, _| core.issue_links = Default::default());
+        std::fs::write(paths.issue_links_file(), "{corrupt").unwrap();
+        poll_for_error(&view, &repo, 1, cx);
+        assert_eq!(state(&fake, "TEM-9"), "In Progress");
+        core.read_with(cx, |core, _| assert!(core.issue_links.is_empty()));
+        std::fs::remove_file(paths.issue_links_file()).unwrap();
+
+        // 3. Nor that of a worktree that is gone from its host, also when it was
+        //    back before the link was off the disk.
+        let path = "ssh://box/home/me/task";
+        for comes_in_before in [true, false] {
+            leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+            let mut between = core.update(cx, |core, cx| {
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.forget_host_issues(&[path.to_owned()], cx);
+                assert!(!core.issue_links.contains_key(path));
+                let mut between = Some(IssueLinksOnDisk::read(&paths));
+                if comes_in_before {
+                    core.issue_links.show(between.take().unwrap());
+                    assert!(core.issue_links.contains_key(path));
+                }
+                between
+            });
+            eventually(cx, "it is off the disk", |_| {
+                IssueLinkStore::load(&paths).get(path).is_none()
+            });
+            cx.run_until_parked();
+            core.update(cx, |core, _| {
+                between.take().map(|late| core.issue_links.show(late));
+                assert!(!core.issue_links.contains_key(path), "{comes_in_before}");
+            });
+        }
+        //    One made there since is for another ticket, which stays.
+        leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+        core.update(cx, |core, _| core.issue_links.show(IssueLinksOnDisk::read(&paths)));
+        let another = ticket("TEM-2", "me/task").to_linked();
+        IssueLinkStore::update(&paths, |links| links.set(path, another.clone())).unwrap();
+        let late = core.update(cx, |core, cx| {
+            core.forget_host_issues(&[path.to_owned()], cx);
+            IssueLinksOnDisk::read(&paths)
+        });
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            core.issue_links.show(late);
+            assert_eq!(core.issue_links.get(path), Some(&another));
+        });
     }
 
     #[gpui_kit::test]
@@ -6975,7 +7146,7 @@ mod tests {
                     core.host_folders.folders.clear();
                     core.host_folders.repos.clear();
                     core.linear_auto.recovered_on_startup.clear();
-                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.issue_links.show(IssueLinksOnDisk::read(&paths));
                     core.notice.clear();
                 });
             });
@@ -7000,7 +7171,7 @@ mod tests {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.folders.clear();
-                core.issue_links.clear();
+                core.issue_links = Default::default();
             });
         });
         let _ = IssueLinkStore::update(&paths, |links| links.remove(&made.path)).unwrap();
@@ -7013,7 +7184,7 @@ mod tests {
         let read_again = |cx: &mut gpui_kit::VisualTestContext| {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
-                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.issue_links.show(IssueLinksOnDisk::read(&paths));
                     core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
                     core.taken_ticket_places(&repo)
                 })

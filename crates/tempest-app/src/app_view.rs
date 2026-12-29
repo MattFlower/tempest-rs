@@ -31,6 +31,7 @@ mod history;
 mod host_folder_picker;
 mod host_repos;
 mod hosts;
+mod issue_links;
 #[cfg(test)]
 mod language_tests;
 mod layout;
@@ -346,7 +347,7 @@ pub(crate) struct Loaded {
     host_folders: tempest_core::hosts::HostFolders,
     cloud_worktrees: tempest_core::cloud_worktrees::CloudWorktrees,
     moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
-    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
+    issue_links: issue_links::IssueLinksOnDisk,
     launches_on_record: linear_auto::LaunchesOnRecord,
     pr_checkouts: BTreeMap<String, tempest_core::worktree::PrCheckoutLink>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
@@ -419,7 +420,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     let cloud_worktrees = tempest_core::cloud_worktrees::CloudWorktrees::load(&load_paths);
     let moved_worktrees = tempest_core::move_to_host::MovedWorktreesStore::load(&load_paths);
     let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
-    let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
+    let issue_links = issue_links::IssueLinksOnDisk::read(&load_paths);
     let launches_on_record = linear_auto::LaunchesOnRecord::read(&load_paths);
     let pr_checkouts = tempest_core::worktree::PrCheckoutStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =

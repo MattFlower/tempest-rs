@@ -216,6 +216,13 @@ only: a worktree someone asks for is made where they asked.
   disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, at
   the end of a poll, and when `list_started_launches` drops a record. A poll does
   not go by this copy: it can be a few seconds old.
+- **A reading of the disk can come in late**, after a link was added or removed.
+  `IssueLinks` (`issue_links.rs`) is the copy in memory of `issue-links.json`. A
+  change is made there as of when it was on disk (`linked_at`, `link_moved_at`,
+  `unlinked_at`), and not at all if it could not be saved. What was read or
+  changed later stays, and `show` leaves the paths changed since a reading was
+  begun as they are. `remove` only hides a link ahead of that, as when a worktree
+  is set aside to be archived.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

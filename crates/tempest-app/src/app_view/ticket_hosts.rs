@@ -76,18 +76,25 @@ pub(super) fn host_env(worktree_path: &str) -> BTreeMap<String, String> {
 }
 
 /// Forget on disk which issues worktrees were for, unless another worktree
-/// has since been made at the same path for another issue.
-pub(super) fn forget_links(paths: &Paths, gone: &[(String, LinkedIssue)]) {
-    let forgotten = IssueLinkStore::update_if_changed(paths, |links| {
+/// has since been made at the same path for another issue. Returns the paths
+/// that have none now.
+pub(super) fn forget_links(paths: &Paths, gone: &[(String, LinkedIssue)]) -> Vec<String> {
+    let mut forgotten = Vec::new();
+    let saved = IssueLinkStore::update_if_changed(paths, |links| {
         let mut changed = false;
         for (path, issue) in gone {
             changed |= links.get(path) == Some(issue) && links.remove(path);
+            if links.get(path).is_none() {
+                forgotten.push(path.clone());
+            }
         }
         changed
     });
-    if let Err(error) = forgotten {
+    if let Err(error) = saved {
         eprintln!("tempest: could not forget issues of worktrees on hosts: {error}");
+        return Vec::new();
     }
+    forgotten
 }
 
 /// Runs programs on the machine it is given.
@@ -256,6 +263,8 @@ pub(super) struct HostTicketWorktree {
     folder: String,
     branch: String,
     pub made_from: MadeFrom,
+    /// When its ticket was saved in `issue-links.json`, unless that failed.
+    pub linked_at: Option<Instant>,
     /// What the user is told about how it was made.
     pub notes: Vec<String>,
 }
@@ -818,7 +827,8 @@ impl TicketHosts {
                 Some(what) => Err(what),
                 None => Ok(IssueLinkStore::update(&self.paths, |links| {
                     links.set(&path, detail.to_linked());
-                })),
+                })
+                .map(|()| Instant::now())),
             }
         };
         let linked = match linked {
@@ -853,7 +863,7 @@ impl TicketHosts {
             notes.push(format!("The repository was cloned to {clone} on {host_name}."));
         }
         notes.extend(started.created.warnings);
-        if let Err(error) = linked {
+        if let Err(error) = &linked {
             let shown_path = one_line(&path);
             notes.push(format!("Could not remember the issue of {shown_path}: {error}"));
         }
@@ -876,6 +886,7 @@ impl TicketHosts {
             folder,
             branch: started.created.branch,
             made_from,
+            linked_at: linked.ok(),
             notes,
         })
     }
@@ -1420,7 +1431,7 @@ mod tests {
         })
         .unwrap();
         let gone = ["gone", "again"].map(|name| (format!("ssh://box/{name}"), issue(1)));
-        forget_links(&paths, &gone);
+        assert_eq!(forget_links(&paths, &gone), ["ssh://box/gone"]);
         let left = IssueLinkStore::load(&paths);
         assert_eq!(left.get("ssh://box/gone"), None);
         assert_eq!(left.get("ssh://box/again"), Some(&issue(3)));

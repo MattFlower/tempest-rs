@@ -460,6 +460,15 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     let path = root.join("wt-nul");
     assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(true));
     assert!(on_host(&path).is_err());
+    // Nor does it name another repository to look for the commit in.
+    sh(
+        &root.join("app"),
+        "git worktree add -q --detach ../wt-around; cd ../wt-around
+         git submodule --quiet update --init; cd tagged; new around; cd ..; git add tagged; new own
+         git -C tagged reset -q --hard v1; git add tagged; new back
+         printf '\\0A%s' $PWD/../lib/.git >> $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
+    );
+    assert!(on_host(&root.join("wt-around")).is_err());
 
     // Without files for `HEAD` and its log.
     let path = root.join("app/reftable");

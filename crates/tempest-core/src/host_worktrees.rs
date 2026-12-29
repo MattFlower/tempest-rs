@@ -2616,11 +2616,13 @@ pub fn has_commits_only_in_submodules(
                 recorded.extend(ids.map(str::to_owned));
             }
             (Some("G"), _) => repositories.push((&record[1..], "", Vec::new())),
-            (Some("A"), Some(_)) => {
-                if let Some((_, around, _)) = repositories.last_mut() {
+            // It comes right after its `G`. Any other is what a damaged log has in it.
+            (Some("A"), Some(_)) => match repositories.last_mut() {
+                Some((_, around, heads)) if around.is_empty() && heads.is_empty() => {
                     *around = &record[1..];
                 }
-            }
+                _ => return Err(unsure()),
+            },
             (Some("H"), Some(heads)) => {
                 let is_damaged = &record[1..] == "X";
                 let on = Some(record[1..].to_owned()).filter(|on| !on.is_empty() && !is_damaged);

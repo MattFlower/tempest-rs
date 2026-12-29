@@ -5,8 +5,6 @@
 //! external data and must be explicitly delimited as quoted material and
 //! sanitized of terminal escape sequences before reaching an agent or terminal.
 
-use std::ops::Range;
-
 use serde::{Deserialize, Serialize};
 
 /// Maximum characters kept in a formatted DOM snapshot tree.
@@ -39,50 +37,54 @@ pub fn stale_ref_message(element_ref: &str) -> String {
 /// PTY. As in a terminal, CAN and SUB end a sequence, and what follows them stays.
 pub fn strip_terminal_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    strip_terminal_escapes_with(input, &mut |_, c| out.push(c));
+    let mut rest = input;
+    while !rest.is_empty() {
+        let (len, kept) = strip_next(rest);
+        out.extend(kept);
+        rest = &rest[len..];
+    }
     out
 }
 
-/// As [`strip_terminal_escapes`], giving `keep` each character that stays, with
-/// where in `input` it is.
-pub fn strip_terminal_escapes_with(input: &str, keep: &mut dyn FnMut(Range<usize>, char)) {
-    let mut chars = input.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        // What follows the ESC, or would in the 7-bit form.
-        let kind = match c {
-            '\x1b' => chars.next().map(|(_, c)| c),
-            '\u{90}' => Some('P'),
-            '\u{98}' => Some('X'),
-            '\u{9b}' => Some('['),
-            '\u{9d}' => Some(']'),
-            '\u{9e}' => Some('^'),
-            '\u{9f}' => Some('_'),
-            c => {
-                if matches!(c, '\n' | '\t') || !c.is_control() {
-                    keep(at..at + c.len_utf8(), c);
-                }
-                continue;
-            }
-        };
-        match kind {
-            // CSI: up to a final byte, or CAN / SUB.
-            Some('[') => {
-                chars.by_ref().find(|(_, c)| matches!(c, '@'..='~' | '\x18' | '\x1a'));
-            }
-            // OSC / DCS / APC / PM / SOS: up to BEL, ST (ESC \ or U+009C), or CAN / SUB.
-            Some(']' | 'P' | '_' | '^' | 'X') => {
-                while let Some((_, c)) = chars.next() {
-                    if matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a')
-                        || c == '\x1b' && chars.next_if(|(_, c)| *c == '\\').is_some()
-                    {
-                        break;
-                    }
-                }
-            }
-            // Any other is the ESC and that one character.
-            _ => {}
+/// What [`strip_terminal_escapes`] makes of the start of `text`: how long the
+/// character or escape sequence there is, and the character it leaves of it.
+pub fn strip_next(text: &str) -> (usize, Option<char>) {
+    let mut chars = text.chars();
+    // What follows the ESC, or would in the 7-bit form.
+    let kind = match chars.next() {
+        Some('\x1b') => chars.next(),
+        Some('\u{90}') => Some('P'),
+        Some('\u{98}') => Some('X'),
+        Some('\u{9b}') => Some('['),
+        Some('\u{9d}') => Some(']'),
+        Some('\u{9e}') => Some('^'),
+        Some('\u{9f}') => Some('_'),
+        c => {
+            let kept = c.filter(|c| matches!(c, '\n' | '\t') || !c.is_control());
+            return (c.map_or(0, char::len_utf8), kept);
         }
+    };
+    match kind {
+        // CSI: up to a final byte, or CAN / SUB.
+        Some('[') => {
+            chars.find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
+        }
+        // OSC / DCS / APC / PM / SOS: up to BEL, ST (ESC \ or U+009C), or CAN / SUB.
+        Some(']' | 'P' | '_' | '^' | 'X') => {
+            while let Some(c) = chars.next() {
+                if matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a') {
+                    break;
+                }
+                if c == '\x1b' && chars.as_str().starts_with('\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        // Any other is the ESC and that one character.
+        _ => {}
     }
+    (text.len() - chars.as_str().len(), None)
 }
 
 /// Neutralize embedded delimiter markers and strip control/escape sequences,
@@ -230,14 +232,6 @@ mod tests {
             let text = format!("failed{sequence}: done");
             assert_eq!(strip_terminal_escapes(&text), "failed: done", "{text:?}");
         }
-    }
-
-    #[test]
-    fn strip_terminal_escapes_with_tells_where_each_character_is() {
-        let text = "a\x1b[1mé\r\n\u{9d}t\x07b";
-        let mut kept = Vec::new();
-        strip_terminal_escapes_with(text, &mut |range, c| kept.push((&text[range], c)));
-        assert_eq!(kept, [("a", 'a'), ("é", 'é'), ("\n", '\n'), ("b", 'b')]);
     }
 
     #[test]

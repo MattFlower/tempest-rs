@@ -20,7 +20,6 @@ pub mod ptrack;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::ops::Range;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -29,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{IssueTracker, Paths, home_dir, to_pretty_json, write_atomic};
-use crate::markdown::{chars_with_ranges, sanitize_chars};
 use crate::pr::Tools;
 use crate::vcs::{Output, VcsError};
 pub use images::{DownloadedImages, ImageFolder, MAKE_FOLDER_SCRIPT, SavedImages};
@@ -568,6 +566,13 @@ fn sanitize_issue_text(text: &str) -> String {
     crate::markdown::sanitize_terminal_text(text)
 }
 
+/// What stripping issue text, as for a prompt, makes of the start of `text`: how
+/// long the character or escape sequence there is, and the character it leaves
+/// of it.
+pub fn sanitize_next(text: &str) -> (usize, Option<char>) {
+    crate::markdown::sanitize_next(text)
+}
+
 /// Unicode's line breaks other than CR and LF.
 const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
 
@@ -575,25 +580,25 @@ const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{202
 /// escape sequences. For showing only: a path no longer leads anywhere if this
 /// changed it.
 pub fn one_line(text: &str) -> String {
-    let mut lines = String::with_capacity(text.len());
-    one_line_with(text, &mut |_, c| lines.push(c));
+    let lines = crate::markdown::sanitize_with(text, one_line_next);
     lines.trim().replace(['\n', '\t'], " ")
 }
 
-/// What [`one_line`] makes a line of: gives `keep` each character that stays,
-/// with where in `text` it is. Every line break is still a `\n`.
-pub fn one_line_with(text: &str, keep: &mut dyn FnMut(Range<usize>, char)) {
-    let chars = chars_with_ranges(text).flat_map(|(range, c)| {
-        // ESC E is a line break too. It is kept, as it also ends an escape
-        // sequence left open.
-        let next_line = (c == '\x1b' && text[range.end..].starts_with('E'))
-            .then_some((range.start..range.end + 1, '\n'));
-        // Some of these are control characters, which would be dropped with
-        // nothing left between the words.
-        let c = if OTHER_BREAKS.contains(&c) { '\n' } else { c };
-        next_line.into_iter().chain([(range, c)])
-    });
-    sanitize_chars(chars, keep);
+/// As [`sanitize_next`], for what [`one_line`] makes of the start of `text`. Of
+/// a line break, that is a `\n`.
+pub fn one_line_next(text: &str) -> (usize, Option<char>) {
+    // Some of these are control characters, which would be dropped with nothing
+    // left between the words. ESC E is a line break too.
+    let break_len = |text: &str| match text.chars().next() {
+        Some('\x1b') if text.starts_with("\x1bE") => 2,
+        Some(c) if c == '\n' || OTHER_BREAKS.contains(&c) => c.len_utf8(),
+        _ => 0,
+    };
+    let cr = usize::from(text.starts_with('\r'));
+    match cr + break_len(&text[cr..]) {
+        0 => sanitize_next(text),
+        len => (len, Some('\n')),
+    }
 }
 
 /// What went wrong, on one line, for a notice that says other things as well.
@@ -1633,23 +1638,6 @@ mod tests {
         }
         assert_eq!(issue_label(Some("TEM-9\nPicked up TEM-8"), 9), "TEM-9 Picked up TEM-8");
         assert_eq!(issue_label(Some("\n"), 9), "#9");
-    }
-
-    #[test]
-    fn one_line_with_tells_where_each_character_is() {
-        let text = "a\u{85}b\x1bEc\x1b[1m\u{2028}é";
-        let mut kept = Vec::new();
-        one_line_with(text, &mut |range, c| kept.push((&text[range], c)));
-        let expected = [
-            ("a", 'a'),
-            ("\u{85}", '\n'),
-            ("b", 'b'),
-            ("\x1bE", '\n'),
-            ("c", 'c'),
-            ("\u{2028}", '\n'),
-            ("é", 'é'),
-        ];
-        assert_eq!(kept, expected);
     }
 
     #[test]

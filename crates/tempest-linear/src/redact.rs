@@ -10,21 +10,20 @@
 //! of them, or a reader, would skip. What is around it is not touched: messages
 //! are also read for what went wrong.
 //!
-//! What a `Bearer` header has for a token is not known, so it can only be read
-//! off the text, and what is read depends on what was stripped. So the text is
-//! also read as each of them leaves it.
+//! The token of a `Bearer` header need not be a secret Tempest knows of. What is
+//! one can only be told from how the text reads, so each of those that strip it
+//! is asked: see [`Read`].
 //!
 //! A secret can come back encoded as well: as JSON, or as it was sent in a
-//! form. That, and what is left of a text once stripped, is looked at in a
-//! [`View`] of the text, which knows where in the text each of its characters
-//! is from. Everything is found first, in the text as it came, and then taken
-//! out together: taking out one thing can hide the next.
+//! form. That is looked for in a [`View`] of the text, which knows where in the
+//! text each of its characters is from. Everything is found first, in the text
+//! as it came, and then taken out together: taking out one thing can hide the
+//! next.
 
 use std::ops::Range;
 
-use tempest_core::browser::snapshot::strip_terminal_escapes_with;
-use tempest_core::issue::one_line_with;
-use tempest_core::markdown::sanitize_terminal_text_with;
+use tempest_core::browser::snapshot::strip_next;
+use tempest_core::issue::{one_line_next, sanitize_next};
 
 pub(crate) const REDACTED: &str = "[REDACTED]";
 
@@ -65,13 +64,9 @@ pub(crate) fn redact_with_bearer_tokens<'a>(
     let known = merged(find_all(&views, secrets));
     let mut found = known.clone();
     for view in &views {
-        found.extend(find_bearer_tokens(view, &known));
-        for strip in STRIPS {
-            let stripped = view.stripped(strip);
-            // Most have nothing in them to strip.
-            if stripped.text != view.text {
-                found.extend(find_bearer_tokens(&stripped, &known));
-            }
+        for read in READERS {
+            let tokens = find_bearer_tokens(view, &known, read);
+            found.extend(tokens.into_iter().map(|range| view.origin(range)));
         }
     }
     without(text, found)
@@ -114,66 +109,47 @@ fn find_all<'a>(views: &[View], secrets: impl IntoIterator<Item = &'a str>) -> V
     found
 }
 
-/// A text as it reads once decoded or stripped.
-#[derive(Default)]
+/// A text as it reads once decoded.
 struct View {
     text: String,
-    /// Where each byte of it is from. For all bytes of a character that is
-    /// where the character, or what stood for it, is in the original.
-    origins: Vec<Range<usize>>,
+    /// Where each byte of it is from, and at the end the length of the
+    /// original. For all bytes of a character that is where the character, or
+    /// what stood for it, starts.
+    origins: Vec<usize>,
 }
 
 /// The character an escape at the start of a text stands for, and the length
 /// of the escape. `None` if there is none.
 type Decode = fn(&str) -> Option<(char, usize)>;
 
-/// Gives each character of a text that is not stripped, with where in it it is.
-type Strip = fn(&str, &mut dyn FnMut(Range<usize>, char));
-
-/// Everything that strips escape sequences from a text once it has been
-/// searched: for the command line, for a prompt and for a line in the app.
-const STRIPS: [Strip; 3] =
-    [strip_terminal_escapes_with, sanitize_terminal_text_with, one_line_with];
-
 impl View {
-    fn push(&mut self, c: char, origin: Range<usize>) {
-        self.text.push(c);
-        self.origins.resize(self.text.len(), origin);
-    }
-
-    /// Where `range`, which is not empty, is from.
     fn origin(&self, range: Range<usize>) -> Range<usize> {
-        self.origins[range.start].start..self.origins[range.end - 1].end
+        self.origins[range.start]..self.origins[range.end]
     }
 
     /// Where what is at `at` ends, if it is in one of `known`: ranges of the
     /// original, in order.
     fn end_of_known(&self, at: usize, known: &[Range<usize>]) -> Option<usize> {
-        let origin = self.origins[at].start;
+        let origin = self.origins[at];
         let range = known.get(known.partition_point(|range| range.end <= origin))?;
         (range.start <= origin)
-            .then(|| at + self.origins[at..].partition_point(|origin| origin.start < range.end))
-    }
-
-    /// What `strip` leaves of this.
-    fn stripped(&self, strip: Strip) -> Self {
-        let mut view = Self::default();
-        strip(&self.text, &mut |range, c| view.push(c, self.origin(range)));
-        view
+            .then(|| at + self.origins[at..].partition_point(|origin| *origin < range.end))
     }
 
     /// This decoded (once more). `None` if there is nothing to decode.
     fn decoded(&self, decode: Decode) -> Option<Self> {
-        let mut view = Self::default();
+        let mut view = Self { text: String::new(), origins: Vec::new() };
         let mut at = 0;
         let mut changed = false;
         while let Some(c) = self.text[at..].chars().next() {
             let escape = decode(&self.text[at..]);
             changed |= escape.is_some();
             let (c, len) = escape.unwrap_or((c, c.len_utf8()));
-            view.push(c, self.origin(at..at + len));
+            view.text.push(c);
+            view.origins.resize(view.text.len(), self.origins[at]);
             at += len;
         }
+        view.origins.push(self.origins[at]);
         changed.then_some(view)
     }
 }
@@ -181,9 +157,7 @@ impl View {
 /// `text` as it is, and as it reads decoded: up to [`LEVELS`] times with each of
 /// `decoders`, one kind after the other.
 fn views(text: &str, decoders: &[Decode]) -> Vec<View> {
-    let mut whole = View::default();
-    text.char_indices().for_each(|(at, c)| whole.push(c, at..at + c.len_utf8()));
-    let mut views = vec![whole];
+    let mut views = vec![View { text: text.to_owned(), origins: (0..=text.len()).collect() }];
     for decode in decoders {
         for encoded in 0..views.len() {
             let mut last = encoded;
@@ -412,26 +386,35 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// Where in the original the tokens of `Bearer` headers in `view` are. A secret
+/// How the start of a text is read: how long the character or escape sequence
+/// there is, and the character that is left of it.
+type Read = fn(&str) -> (usize, Option<char>);
+
+/// The text as it is, and as it is for the command line, in a prompt and in a
+/// line of the app. These read escape sequences each in their own way, and what
+/// is a token can depend on it, so tokens are looked for in each of them.
+const READERS: [Read; 4] = [read_next, strip_next, sanitize_next, one_line_next];
+
+/// Where the tokens of `Bearer` headers are in `view`, going by `read`. A secret
 /// in `known` (see [`View::end_of_known`]) does not end a token, whatever is in
 /// it.
-fn find_bearer_tokens(view: &View, known: &[Range<usize>]) -> Vec<Range<usize>> {
+fn find_bearer_tokens(view: &View, known: &[Range<usize>], read: Read) -> Vec<Range<usize>> {
     let text = view.text.as_str();
     let mut found: Vec<Range<usize>> = Vec::new();
     // Broken up, the word is hardly anything else, however short it is.
     let word = ['b', 'e', 'a', 'r', 'e', 'r'];
     for header in find_chars(text, &word, true, char::eq_ignore_ascii_case) {
-        let gap = Gap::before(&text[header.end..]);
+        let gap = Gap::before(&text[header.end..], read);
         if gap.len == 0 {
             continue;
         }
         let quotes = header.end + gap.len;
-        let start = quotes + opening_quotes_len(&text[quotes..]);
+        let start = quotes + opening_quotes_len(&text[quotes..], read);
         if found.last().is_some_and(|last| start < last.end) {
             // In a token that has the word in it.
             continue;
         }
-        let mut token = Token::at(view, start, known);
+        let mut token = Token::at(view, start, known, read);
         let mut at = start + token.len;
         // After a quote there can also be what follows the word in quotes
         // (`"Bearer ": no`), or a message.
@@ -443,8 +426,8 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>]) -> Vec<Range<usize>> 
         }
         // One too long for its line goes on in the next.
         while token.looks_like_one() {
-            let gap = Gap::before(&text[at..]);
-            token = Token::at(view, at + gap.len, known);
+            let gap = Gap::before(&text[at..], read);
+            token = Token::at(view, at + gap.len, known, read);
             if !gap.has_break || !token.looks_like_one() {
                 break;
             }
@@ -452,29 +435,22 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>]) -> Vec<Range<usize>> 
         }
         found.push(start..at);
     }
-    // With what was stripped right before a token: it can have a piece of it.
-    let origin =
-        |token: Range<usize>| view.origins[token.start - 1].end..view.origins[token.end - 1].end;
-    found.into_iter().map(origin).collect()
+    found
 }
 
 /// How long what `text` starts with is up to the last quote before a token,
 /// as in `"`, `\'` or `("`, with any escape sequences. 0 if there is no quote:
 /// an escape sequence right before the token can have a piece of it.
-fn opening_quotes_len(text: &str) -> usize {
+fn opening_quotes_len(text: &str, read: Read) -> usize {
     let mut len = 0;
     let mut at = 0;
-    while let Some(c) = text[at..].chars().next() {
-        if matches!(c, '"' | '\'') {
-            at += 1;
-            len = at;
-        } else if matches!(c, '\\' | '(' | '[' | '{' | '<') {
-            at += 1;
-        } else {
-            match escape_len(&text[at..]) {
-                0 => break,
-                escape => at += escape,
-            }
+    while at < text.len() {
+        let (read, c) = read(&text[at..]);
+        at += read;
+        match c {
+            Some('"' | '\'') => len = at,
+            Some('\\' | '(' | '[' | '{' | '<') | None => {}
+            Some(_) => break,
         }
     }
     len
@@ -489,19 +465,19 @@ struct Gap {
 }
 
 impl Gap {
-    fn before(text: &str) -> Self {
+    fn before(text: &str, read: Read) -> Self {
         let mut gap = Self::default();
         let mut at = 0;
-        while let Some(c) = text[at..].chars().next() {
-            if c.is_whitespace() {
-                at += c.len_utf8();
-                gap.len = at;
-                gap.has_break |= is_line_break(c);
-            } else {
-                match escape_len(&text[at..]) {
-                    0 => break,
-                    len => at += len,
+        while at < text.len() {
+            let (read, c) = read(&text[at..]);
+            at += read;
+            match c {
+                Some(c) if c.is_whitespace() => {
+                    gap.len = at;
+                    gap.has_break |= is_line_break(c);
                 }
+                Some(_) => break,
+                None => {}
             }
         }
         gap
@@ -518,27 +494,30 @@ struct Token {
 
 impl Token {
     /// The one at `start` in `view`, with any of `known` in it.
-    fn at(view: &View, start: usize, known: &[Range<usize>]) -> Self {
+    fn at(view: &View, start: usize, known: &[Range<usize>], read: Read) -> Self {
         let text = view.text.as_str();
         let mut token = Self { len: 0, shown: String::new() };
         let mut at = start;
-        while let Some(c) = text[at..].chars().next() {
+        while at < text.len() {
+            let (read, c) = read(&text[at..]);
             let end = if let Some(end) = view.end_of_known(at, known) {
                 end
-            } else if let escape @ 1.. = escape_len(&text[at..]) {
-                at += escape;
+            } else if c.is_none() {
+                at += read;
                 continue;
-            } else if c == '\\' {
+            } else if c == Some('\\') {
                 let rest = text[at..].trim_start_matches('\\');
                 if rest.starts_with(['"', '\'']) {
                     // A quote in a string.
                     break;
                 }
                 text.len() - rest.len()
-            } else if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';') {
+            } else if c.is_some_and(|c| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';')
+            }) {
                 break;
             } else {
-                at + c.len_utf8()
+                at + read
             };
             token.shown.push_str(&text[at..end]);
             at = end;
@@ -554,6 +533,18 @@ impl Token {
         let has_digit = self.shown.contains(|c: char| c.is_ascii_digit());
         (has_digit && self.shown.len() >= LONG || self.shown.len() >= 20)
             && !self.shown.contains("://")
+    }
+}
+
+/// Reads what is stripped as something that was meant to be: a code only up to
+/// what does not belong in one, and what does not end only as its start.
+fn read_next(text: &str) -> (usize, Option<char>) {
+    match escape_len(text) {
+        0 => {
+            let c = text.chars().next();
+            (c.map_or(0, char::len_utf8), c)
+        }
+        len => (len, None),
     }
 }
 
@@ -584,9 +575,19 @@ fn escape_len(text: &str) -> usize {
 mod tests {
     use tempest_core::browser::snapshot::strip_terminal_escapes;
     use tempest_core::issue::one_line;
-    use tempest_core::markdown::sanitize_terminal_text;
 
     use super::*;
+
+    /// Issue text as it is in a prompt.
+    fn sanitize_issue_text(text: &str) -> String {
+        let mut at = 0;
+        let next = || {
+            let (len, kept) = sanitize_next(text.get(at..).filter(|rest| !rest.is_empty())?);
+            at += len;
+            Some(kept)
+        };
+        std::iter::from_fn(next).flatten().collect()
+    }
 
     /// What can be in a secret that something which strips escape sequences
     /// takes out, joining what is around it.
@@ -724,6 +725,14 @@ mod tests {
             ("Bearer\x1b\u{9d} demo-token x\x07", "Bearer\x1b\u{9d} [REDACTED] x\x07"),
             ("Bearer\x1b\u{9b} demo-token no", "Bearer\x1b\u{9b} [REDACTED] no"),
             ("Bearer abc\x1b Gdef no", "Bearer [REDACTED] no"),
+            // Not even the word is whole then, but it is in the text.
+            ("\x1b[Bearer abc\x1b[3\n1mdef no", "\x1b[Bearer [REDACTED] no"),
+            (
+                "\x1b[Bearer\x1b[3\x002\x18 demo-token no",
+                "\x1b[Bearer\x1b[3\x002\x18 [REDACTED] no",
+            ),
+            // ESC E is a line break for some.
+            ("Bearer\x1bEdemo-token-123 no", "Bearer\x1bE[REDACTED] no"),
             // A line break that some drop.
             ("Bearer\u{85} abcdefgh no", "Bearer\u{85} [REDACTED] no"),
             ("Missing bearer\u{85}Issue not found", "Missing bearer\u{85}Issue not found"),
@@ -804,7 +813,7 @@ mod tests {
             let (word, before, after, token) = (part(0), part(1), part(2), part(3));
             let text = format!("Bea{word}rer{before} {after}demo-{token}token-12345 no");
             let cleaned = redact_with_bearer_tokens(&text, []);
-            for strip in [strip_terminal_escapes, sanitize_terminal_text, one_line] {
+            for strip in [strip_terminal_escapes, sanitize_issue_text, one_line] {
                 if strip(&text).contains("Bearer demo-token-12345") {
                     shown_whole += 1;
                     let shown = strip(&cleaned);
@@ -833,7 +842,7 @@ mod tests {
             let cleaned = redact_with_bearer_tokens(&text, []);
             // On another line, letters alone can be a word of a message, and
             // `one_line` does not tell that from a space.
-            let mut strips = vec![strip_terminal_escapes, sanitize_terminal_text];
+            let mut strips = vec![strip_terminal_escapes, sanitize_issue_text];
             strips.extend(token.contains('1').then_some(one_line as fn(&str) -> String));
             for strip in strips {
                 if strip(&text).contains(&format!("Bearer {token}")) {

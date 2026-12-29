@@ -4201,8 +4201,54 @@ mod tests {
             ("https://me:s3/cr://et@a.test/x", "https://…@a.test/x"),
             ("in file /h/https://me:s3 cr\tet@a.test/x", "in file /h/https://…@a.test/x"),
             ("me@here: https://a.test/x", "me@here: https://a.test/x"),
+            // An `@` that starts a word (such as a scoped package name) does not
+            // eat the error text between an earlier address and it.
+            (
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing '@team/tool'",
+                "GET https://registry.example/pkg returned 403 while installing '@team/tool'",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing @team/tool@1.2.3",
+                "GET https://registry.example/pkg returned 403 while installing @team/tool@1.2.3",
+            ),
+            (
+                "GET https://me:s3cret@registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            // A password ending in whitespace (or quote) still stays hidden.
+            ("https://me:s3cret @a.test/x", "https://…@a.test/x"),
+            ("https://me:my pass @a.test/x", "https://…@a.test/x"),
+            ("https://:s3cret @a.test/x", "https://…@a.test/x"),
+            ("https://me:s3/cr @a.test/x", "https://…@a.test/x"),
+            ("https://me:s3cret '@a.test/x'", "https://…@a.test/x'"),
+            ("https://me:s3cret'@a.test/x", "https://…@a.test/x"),
+            ("https://me:s3cret\"@a.test/x", "https://…@a.test/x"),
+            (
+                "GET https://me:s3cret @a.test/x returned 403 while installing @team/tool",
+                "GET https://…@a.test/x returned 403 while installing @team/tool",
+            ),
+            ("https://a.test https://me:s3cret @b.test/x", "https://…@b.test/x"),
+            ("https://a.test/pkg @foo/https://me:s3cret@b.test/x", "https://…@b.test/x"),
+            ("https://a.test\"s3cret @b.test/x", "https://…@b.test/x"),
+            ("https:///s3cret @a.test/x", "https://…@a.test/x"),
+            // Numeric passwords, host-shaped tokens, and sign-ins directly before
+            // a space-then-`@` stay hidden.
+            ("fatal: https://deploy:8080 @host/repo", "fatal: https://…@host/repo"),
+            ("https://deploy:12/ab @host", "https://…@host"),
+            ("https://deploy:99#x @host", "https://…@host"),
+            ("https://build:1234 @git.example/repo", "https://…@git.example/repo"),
+            ("https://deploy:8080 my pass @host/repo", "https://…@host/repo"),
+            ("https://ghp_abcdef1234567890 @github.com/x", "https://…@github.com/x"),
+            ("https://glpat-Ab1234567890 @forge.test/repo", "https://…@forge.test/repo"),
+            ("https://s3cret @github.com/x", "https://…@github.com/x"),
+            ("https://alice.smith:8080 @host/repo", "https://…@host/repo"),
+            ("https://localhost:8080 @host/repo", "https://…@host/repo"),
         ] {
-            assert_eq!(without_sign_ins(said), shown);
+            assert_eq!(without_sign_ins(said), shown, "{said}");
         }
 
         // An address is read to its last space.
@@ -4646,8 +4692,95 @@ mod tests {
                 "fatal: 'file:///srv/c#tools/app.git' is not one",
                 "fatal: 'file:///srv/c#tools/app.git' is not one",
             ),
+            // A later word starting with `@` (like a scoped package) keeps the error
+            // text while still redacting sign-ins, queries and tokens before it.
+            (
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing \"@team/tool\"",
+                "GET https://registry.example/pkg returned 403 while installing \"@team/tool\"",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 (@team/tool) and [@org/other]",
+                "GET https://registry.example/pkg returned 403 (@team/tool) and [@org/other]",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing `@team/tool@1.2.3`",
+                "GET https://registry.example/pkg returned 403 while installing `@team/tool@1.2.3`",
+            ),
+            (
+                "GET https://registry.example:8443/pkg returned 403 while installing @team/tool",
+                "GET https://registry.example:8443/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://[::1]:8443/pkg returned 403 while installing @team/tool",
+                "GET https://[::1]:8443/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET http://localhost:3000/pkg returned 403 while installing @team/tool",
+                "GET http://localhost:3000/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://server01.example.com/pkg returned 403 while installing @team/tool",
+                "GET https://server01.example.com/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://d123456789abcd.cloudfront.net/pkg returned 403 while installing @team/tool",
+                "GET https://d123456789abcd.cloudfront.net/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET (https://registry.example:443.) returned 403 while installing @team/tool",
+                "GET (https://registry.example:443.) returned 403 while installing @team/tool",
+            ),
+            (
+                "file:///srv/repo returned 403 while installing @team/tool",
+                "file:///srv/repo returned 403 while installing @team/tool",
+            ),
+            (
+                "/srv/https:/registry.example/pkg returned 403 while installing @team/tool",
+                "/srv/https:/registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://me:s3cret@registry.example/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg?… returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg?… returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg?account=user@private.example returned 403 while installing @team/tool",
+                "GET https://…@… returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/a1b2c3d4@e5f6a7b8/pkg returned 403 while installing @team/tool",
+                "GET https://…@…/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "ssh://a.test or https://git@b.test/pkg?token=t0k3n while installing @team/tool",
+                "ssh://…@b.test/pkg?… while installing @team/tool",
+            ),
+            (
+                "ssh://a.test or https://b.test/pkg?key=a@s3cret while installing @team/tool",
+                "ssh://…@… while installing @team/tool",
+            ),
+            (
+                "ssh://box https://me:pw@a.test/https://b.test/a1b2c3d4e5f6a7b8/pkg failed for @team/tool",
+                "ssh://…@a.test/https://b.test/…/pkg failed for @team/tool",
+            ),
+            (
+                "GET https://me:s3cret @a.test/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://…@a.test/pkg?… returned 403 while installing @team/tool",
+            ),
+            ("fatal: https://deploy:8080 @host/repo", "fatal: https://…@host/repo"),
+            ("https://ghp_abcdef1234567890 @github.com/x", "https://…@github.com/x"),
+            ("https://glpat-Ab1234567890 @forge.test/repo", "https://…@forge.test/repo"),
+            ("https://build:1234 @git.example/repo", "https://…@git.example/repo"),
         ] {
             assert_eq!(without_secrets(said), shown, "{said}");
+            assert_eq!(without_secrets(shown), shown, "idempotent: {shown}");
         }
         let out = RunOutput {
             code: Some(128),
@@ -5420,6 +5553,13 @@ mod tests {
             "Prepare script failed (exit 1):\nno https://…@forge.test/app.git\n\
              {\"url\":\"https://…@forge.test/app.git\"}"
         );
+        // A later `@` that starts a word (like a scoped package) keeps the error text.
+        let script = "echo 'GET https://registry.example/pkg returned 403 while installing @team/tool' >&2; exit 1";
+        assert_eq!(
+            run_prepare_script(&runner, script, &home).unwrap().unwrap(),
+            "Prepare script failed (exit 1):\n\
+             GET https://registry.example/pkg returned 403 while installing @team/tool"
+        );
 
         // An address over ssh before it does not keep a query from being hidden.
         // After one, another's query does not hide where the last leads.
@@ -5481,12 +5621,29 @@ mod tests {
             (r"/srv/https:\/example.test\/app?token=t0k3n", "/srv/https:/example.test/app?…"),
             (r"/srv/https:\/a.test\/b", r"/srv/https:\/a.test\/b"),
             (r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app", r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app"),
+            (
+                r"GET https:\/\/registry.example\/pkg returned 403 while installing @team/tool",
+                r"GET https:\/\/registry.example\/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                r"GET https:\/\/me:s3cret@registry.example\/pkg returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                r"GET https:\/\/registry.example\/pkg?token=t0k3n returned 403 while installing @team/tool",
+                "GET https://registry.example/pkg?… returned 403 while installing @team/tool",
+            ),
+            (
+                r"GET https:\/\/a.test\/pkg @foo/https:\/\/me:s3cret@b.test\/x",
+                "GET https://…@b.test/x",
+            ),
         ] {
             assert_eq!(without_secrets_in_output(said), shown, "{said}");
         }
 
         // Standalone paths: addresses do not stop at spaces, quotes, brackets or line breaks.
         for (path, shown) in [
+            ("/srv/https://s3cret @example.test/app", "/srv/https://…@example.test/app"),
             (
                 "/srv/https://example.test/my team/repo?token=t0k3n",
                 "/srv/https://example.test/my team/repo?…",

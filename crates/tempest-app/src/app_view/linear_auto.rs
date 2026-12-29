@@ -32,6 +32,7 @@ use tempest_core::config::{
 use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::host_os::HostOs;
 use tempest_core::host_worktrees::{RemoteId, prompt_on_host};
+use tempest_core::issue::linear::parse_identifier;
 use tempest_core::issue::{
     DownloadedImages, IssueDetail, IssueLinkStore, LinkedIssue, SavedImages,
     auto_pickup_agent_prompt, one_line, one_line_error, unique_issue_names, url_workspace,
@@ -466,6 +467,10 @@ struct PendingLinearLaunch {
     /// file in `linear-unstarted-launches/` tracks it ([`mark_unstarted`]).
     /// After it is started, the worktree is only left to list.
     state: LaunchState,
+    /// Whether the launch was written after tracker answers were cleaned of
+    /// keys. Older launches without this flag may hold a key from an earlier
+    /// sign-in that is no longer kept in the Keychain.
+    answers_cleaned: bool,
     /// Unknown fields written by another version, preserved across rewrites.
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -490,6 +495,7 @@ const PENDING_LAUNCH_KNOWN_FIELDS: &[&str] = &[
     "hostNewClone",
     "unstarted",
     "started",
+    "answersCleaned",
 ];
 
 impl PendingLinearLaunch {
@@ -514,6 +520,7 @@ impl PendingLinearLaunch {
             "hostNewClone": self.made_from.new_clone,
             "unstarted": self.state.mark().map(|mark| mark.to_string()),
             "started": self.state == LaunchState::Started,
+            "answersCleaned": self.answers_cleaned,
         });
         if let Some(obj) = value.as_object_mut() {
             for (key, extra_value) in &self.extra {
@@ -561,18 +568,28 @@ impl PendingLinearLaunch {
                 None if v["started"] == true => LaunchState::Started,
                 None => LaunchState::Unstarted,
             },
+            answers_cleaned: matches!(v.get("answersCleaned"), Some(serde_json::Value::Bool(true))),
             extra,
         })
     }
 
     /// Its ticket's identifier without the tracker's key, for when the launch
-    /// was saved before answers were cleaned.
+    /// was saved before answers were cleaned. For a legacy record without
+    /// `answersCleaned`, anything other than a bare identifier (`TEM-9`) is
+    /// hidden even if the user later rotated keys or switched to Claude.
     fn shown_label(&self, trackers: &Providers) -> String {
-        trackers[self.tracker].client().without_secret(&self.issue_label)
+        let client = trackers[self.tracker].client();
+        if !self.answers_cleaned && parse_identifier(&self.issue_label).is_none() {
+            return "[REDACTED]".to_owned();
+        }
+        client.without_secret(&self.issue_label)
     }
 
     /// Its ticket's title without the tracker's key, for the same reason.
     fn shown_title(&self, trackers: &Providers) -> String {
+        if !self.answers_cleaned {
+            return "[REDACTED]".to_owned();
+        }
         trackers[self.tracker].client().without_secret(&self.issue_title)
     }
 
@@ -746,11 +763,24 @@ impl PendingLinearLaunch {
     ) {
         let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
             if let Some(warning) = &mut self.images_warning {
-                *warning = trackers[self.tracker].client().without_secret(warning);
+                *warning = if !self.answers_cleaned {
+                    "[REDACTED]".to_owned()
+                } else {
+                    trackers[self.tracker].client().without_secret_folded(warning)
+                };
             }
             return;
         };
         let tracker = self.tracker;
+        if !self.answers_cleaned
+            && reference.identifier.as_deref().is_none_or(|id| parse_identifier(id).is_none())
+        {
+            self.images_warning = Some(format!(
+                "The agent did not get the images of {tracker} issue {}.",
+                one_line(&self.shown_label(trackers))
+            ));
+            return;
+        }
         let read = trackers[tracker].fetch_with_warning(&reference);
         // The prompt on record has the comments there were. One without them
         // would be worse than one without images.
@@ -771,7 +801,13 @@ impl PendingLinearLaunch {
                 let _ = self.record(paths);
                 self.save_images(paths, &issue, images, settings, save)
             }
-            Err(error) => {
+            Err(mut error) => {
+                if !self.answers_cleaned
+                    && let Some(wanted) = &reference.workspace
+                    && !wanted.is_empty()
+                {
+                    error = error.replace(wanted, "[REDACTED]");
+                }
                 self.images_warning = Some(format!(
                     "The agent did not get the images of {tracker} issue {}: {error}",
                     one_line(&self.shown_label(trackers))
@@ -3910,7 +3946,8 @@ impl AppCore {
                             images_warning: None,
                             made_from: created.made_from(),
                             state: LaunchState::Unstarted,
-                            extra: Default::default(),
+                            answers_cleaned: true,
+            extra: Default::default(),
                         };
                         let mut control = host.as_ref().map(|session_host| {
                             let caller = Caller {
@@ -4495,6 +4532,7 @@ mod tests {
             images_warning: Some("One is missing".into()),
             made_from: made_from.clone(),
             state: super::LaunchState::Marked(uuid::Uuid::from_u128(7)),
+            answers_cleaned: true,
             extra: Default::default(),
         };
         let read = |value: &serde_json::Value| {
@@ -4584,6 +4622,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
             extra: Default::default(),
         };
         let issue = ticket("TEM-9", "me/task");
@@ -4776,6 +4815,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
             extra: Default::default(),
         };
 
@@ -4906,6 +4946,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
             extra: Default::default(),
         };
 
@@ -5088,6 +5129,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
             extra: Default::default(),
         };
         let settings = super::PromptSettings::default();
@@ -5170,6 +5212,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             state,
+            answers_cleaned: true,
             extra: Default::default(),
         };
         let marks = || std::fs::read_dir(dir.path().join(super::UNSTARTED_DIR)).unwrap().count();
@@ -6412,6 +6455,7 @@ mod tests {
                             images_warning: Some("An image\nis missing".into()),
                             made_from: Default::default(),
                             state: super::LaunchState::Unstarted,
+                            answers_cleaned: true,
                             extra: Default::default(),
                         },
                     );
@@ -6573,6 +6617,7 @@ mod tests {
                         images_warning: None,
                         made_from: Default::default(),
                         state: super::LaunchState::Unstarted,
+                        answers_cleaned: true,
                         extra: Default::default(),
                     },
                 );
@@ -8832,6 +8877,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
             extra: Default::default(),
         };
         local_launch.record_new(&paths).unwrap();
@@ -8972,6 +9018,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
             extra: Default::default(),
         };
         make_pending(&wt, "TEM-9").record_new(&paths).unwrap();
@@ -12195,6 +12242,7 @@ mod tests {
                     images_warning: None,
                     made_from: MadeFrom::default(),
                     state: super::LaunchState::Unstarted,
+                    answers_cleaned: true,
                     extra: Default::default(),
                 },
             );
@@ -12563,6 +12611,7 @@ mod tests {
             images_warning: None,
             made_from: MadeFrom::default(),
             state: super::LaunchState::Unstarted,
+            answers_cleaned: true,
             extra: Default::default(),
         };
 
@@ -12600,6 +12649,47 @@ mod tests {
             assert_eq!(clean.failed(trackers, "no".into()).error(), "TEM-9: no");
             assert_eq!(clean.shown_label(trackers), "tem-9");
         }
+
+        // F2: A legacy launch (without `answersCleaned`) hides any non-bare ID
+        // and title even after rotating to another API key or switching Linear
+        // to its Claude connector.
+        let rotated = providers(
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::ApiKey { key: "lin_api_OtherKey99999".into() },
+                account: None,
+            })),
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::Ptrack {
+                    address: ptrack_fake.address(),
+                    key: "ptrack_OtherKey99999".into(),
+                    can_write: true,
+                },
+                account: None,
+            })),
+        );
+        let claude = providers(
+            Arc::new(MemoryStore::with(Saved {
+                credentials: Credentials::Claude { mcp_server: None },
+                account: None,
+            })),
+            Arc::new(MemoryStore::default()),
+        );
+        for trackers in [&rotated, &claude] {
+            let mut legacy = make(
+                IssueTracker::Linear,
+                &format!("TEM-9 {LINEAR_KEY}"),
+                &format!("Fix {LINEAR_KEY}"),
+            );
+            legacy.answers_cleaned = false;
+            assert_eq!(legacy.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(legacy.shown_label(trackers), "[REDACTED]");
+            assert_eq!(legacy.shown_title(trackers), "[REDACTED]");
+
+            let mut bare_legacy = make(IssueTracker::Linear, "TEM-9", &format!("Fix {LINEAR_KEY}"));
+            bare_legacy.answers_cleaned = false;
+            assert_eq!(bare_legacy.failed(trackers, "no".into()).error(), "TEM-9: no");
+            assert_eq!(bare_legacy.shown_title(trackers), "[REDACTED]");
+        }
     }
 
     #[gpui_kit::test]
@@ -12636,12 +12726,16 @@ mod tests {
             })
         });
         let file = super::pending_launches_path(&paths);
-        let pending = |tracker: &str, path: &str, label: &str, title: &str| {
-            json!({
+        let pending = |tracker: &str, path: &str, label: &str, title: &str, cleaned: bool| {
+            let mut entry = json!({
                 "tracker": tracker, "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": label, "issueTitle": title,
                 "agentKind": "claude", "prompt": "Go on with it",
-            })
+            });
+            if cleaned {
+                entry["answersCleaned"] = json!(true);
+            }
+            entry
         };
 
         // 1. Saved host launches that cannot be resumed (including a fourth so
@@ -12654,24 +12748,28 @@ mod tests {
                 "ssh://box/home/me/wt-1",
                 &format!("TEM-1 {LINEAR_KEY}"),
                 "Task",
+                true,
             ),
             "ssh://box/home/me/wt-2": pending(
                 "linear",
                 "ssh://box/home/me/wt-2",
                 &format!("TEM-2 {}", LINEAR_KEY.to_lowercase()),
                 "Task",
+                true,
             ),
             "ssh://box/home/me/wt-3": pending(
                 "ptrack",
                 "ssh://box/home/me/wt-3",
                 &format!("PT-3 {PTRACK_KEY}"),
                 "Task",
+                true,
             ),
             "ssh://box/home/me/wt-4": pending(
                 "linear",
                 "ssh://box/home/me/wt-4",
                 &format!("TEM-4 {LINEAR_KEY}"),
                 "Task",
+                true,
             ),
         });
         std::fs::write(&file, left.to_string()).unwrap();
@@ -12690,18 +12788,21 @@ mod tests {
         assert!(notice.contains("Also failed: TEM-4 [REDACTED]."), "{notice}");
 
         // 2. Resuming a saved launch hides the key in its ticket ID, title,
-        //    and saved image warning.
+        //    and saved image warning — including when `one_line` had folded a
+        //    newline inside the key into a plain space (F1).
         let mut resumed = pending(
             "linear",
             &scratch.worktree,
             &format!("TEM-5 {LINEAR_KEY}"),
             &format!("Fix {LINEAR_KEY}"),
+            true,
         );
-        resumed["imagesWarning"] = json!(format!("Image of TEM-5 {LINEAR_KEY} missing"));
+        resumed["imagesWarning"] = json!("Image of TEM-5 lin_api_ SecretKey12345 missing");
         std::fs::write(&file, json!({ &scratch.worktree: resumed }).to_string()).unwrap();
         assert_eq!(poll_for_error(&view, &repo, 1, cx).0, None);
         let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
         assert!(!notice.contains(LINEAR_KEY), "{notice}");
+        assert!(!notice.contains("SecretKey12345"), "{notice}");
         assert!(
             notice.contains("Resumed agent for Linear issue TEM-5 [REDACTED] (Fix [REDACTED]) in "),
             "{notice}"
@@ -12710,8 +12811,13 @@ mod tests {
 
         // 3. Re-fetching images for a saved launch hides the key in both its
         //    `issueLabel` and its saved `imagesOf` reference when the fetch fails.
-        let mut with_images =
-            pending("linear", &scratch.worktree, &format!("TEM-6 {LINEAR_KEY}"), "Images task");
+        let mut with_images = pending(
+            "linear",
+            &scratch.worktree,
+            &format!("TEM-6 {LINEAR_KEY}"),
+            "Images task",
+            true,
+        );
         with_images["imagesOf"] = json!({
             "source": "linear",
             "number": 6,
@@ -12737,7 +12843,53 @@ mod tests {
             "{notice}"
         );
 
-        // 4. Signed out, a saved launch whose ID is not a bare identifier
+        // 4. Legacy launches (without `answersCleaned`) never expose an old key
+        //    even after rotating to another API key or switching to Claude (F2).
+        //    Keep `slots == 0` via `auto_pickup_disabled` so Claude mode tests
+        //    recovery without invoking an external `claude` binary.
+        for credentials in [
+            Credentials::ApiKey { key: "lin_api_RotatedKey999".into() },
+            Credentials::Claude { mcp_server: None },
+        ] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.config.auto_pickup_disabled = Some(true);
+                    core.trackers.linear = LinearIssueProvider::new(LinearClient::new(Auth::new(
+                        Arc::new(MemoryStore::with(Saved { credentials, account: None })),
+                        linear_fake.endpoints.clone(),
+                    )));
+                    core.linear_auto.recovered_on_startup.remove(&repo.path);
+                });
+            });
+            let mut legacy = pending(
+                "linear",
+                &scratch.worktree,
+                &format!("TEM-6 {LINEAR_KEY}"),
+                &format!("Fix {LINEAR_KEY}"),
+                false,
+            );
+            legacy["imagesWarning"] = json!("Image of TEM-6 lin_api_ SecretKey12345 missing");
+            std::fs::write(&file, json!({ &scratch.worktree: legacy }).to_string()).unwrap();
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.linear_auto.last_poll.clear();
+                    core.poll_linear_auto(cx);
+                });
+            });
+            wait_for_poll(&view, &repo, cx);
+            let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
+            assert!(!notice.contains(LINEAR_KEY), "{notice}");
+            assert!(!notice.contains("SecretKey12345"), "{notice}");
+            assert!(
+                notice.contains("Resumed agent for Linear issue [REDACTED] ([REDACTED]) in "),
+                "{notice}"
+            );
+        }
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.config.auto_pickup_disabled = None);
+        });
+
+        // 5. Signed out, a saved launch whose ID is not a bare identifier
         //    shows `[REDACTED]`, while a bare identifier stays readable.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
@@ -12754,12 +12906,14 @@ mod tests {
                 "ssh://box/home/me/wt-poisoned",
                 &format!("TEM-7 {LINEAR_KEY}"),
                 "Task",
+                false,
             ),
             "ssh://box/home/me/wt-clean": pending(
                 "linear",
                 "ssh://box/home/me/wt-clean",
                 "TEM-8",
                 "Task",
+                false,
             ),
         });
         std::fs::write(&file, left.to_string()).unwrap();
@@ -12806,7 +12960,7 @@ mod tests {
             "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
             "worktreePath": host_path, "issueLabel": format!("TEM-9 {KEY}"),
             "issueTitle": "Task", "agentKind": "claude", "prompt": "Go on",
-            "unstarted": mark.to_string(),
+            "unstarted": mark.to_string(), "answersCleaned": true,
         });
         std::fs::write(
             super::pending_launches_path(&paths),

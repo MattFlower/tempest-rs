@@ -1,19 +1,23 @@
-//! Whole reviews, with shell scripts standing in for the agents.
+//! Whole reviews, with in-process stand-ins for the agents.
 
+use std::collections::HashMap;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 use super::scope::tests::repository;
 use super::*;
 use crate::config::{AppConfig, PathResolver};
-use crate::pr::understanding::{AgentInvocation, CommandRunner, ProcessRunner};
+use crate::pr::understanding::{AgentInvocation, CommandRunner};
 
 struct Agents {
     dir: tempfile::TempDir,
     resolver: PathResolver,
     config: AppConfig,
+    codes: Mutex<HashMap<String, i32>>,
 }
 
 impl Agents {
@@ -24,6 +28,7 @@ impl Agents {
         Agents {
             resolver: PathResolver::with_search_path(search),
             config: AppConfig::default(),
+            codes: Mutex::new(HashMap::new()),
             dir,
         }
     }
@@ -43,23 +48,12 @@ impl Agents {
             self.focused(name, &json!({ "findings": [] }));
             self.standings(name, &json!({ "findings": [] }));
         }
-        let script = format!(
-            "#!/bin/sh\n\
-             prompt=$(cat)\n\
-             case \"$prompt\" in\n\
-             'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
-             'You are doing one focused pass'*) printf '%s' \"$prompt\" > '{root}/{name}.focused-prompt'; cat '{root}/{name}.focused' ;;\n\
-             'You are deciding which review findings'*) printf '%s' \"$prompt\" >> '{root}/{name}.check-prompt'; if [ -f '{root}/{name}.check-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.check-when')\"; then cat '{root}/{name}.check-other'; else cat '{root}/{name}.check'; fi ;;\n\
-             'You are helping order'*) cat '{root}/{name}.harm' ;;\n\
-             'You are checking whether an edit'*) printf '%s' \"$prompt\" >> '{root}/{name}.standing-prompt'; cat '{root}/{name}.standing' ;;\n\
-             'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; if [ -f '{root}/{name}.reading-when' ] && printf '%s' \"$prompt\" | grep -qF -- \"$(cat '{root}/{name}.reading-when')\"; then cat '{root}/{name}.reading-other'; else cat '{root}/{name}.reading'; fi ;;\n\
-             *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
-             esac\n\
-             exit {code}\n"
-        );
+        self.codes.lock().unwrap().insert(name.to_owned(), code);
         let path = self.dir.path().join("bin").join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !path.exists() {
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     /// What `name` answers when it is asked to check findings.
@@ -125,9 +119,86 @@ impl Agents {
             config: &self.config,
             resolver: &self.resolver,
             secrets: None,
-            runner: &ProcessRunner,
+            runner: self,
         };
         run_review(&context, &Paths::new(self.dir.path().join("data")), worktree, request)
+    }
+}
+
+impl CommandRunner for Agents {
+    fn run(
+        &self,
+        invocation: &AgentInvocation,
+        _cwd: &Path,
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        let name = Path::new(&invocation.command[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "missing agent binary".to_owned())?;
+        let prompt = invocation.stdin.as_deref().unwrap_or("");
+        let root = self.dir.path();
+        let append = |file: &str| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(root.join(file))
+                .unwrap();
+            f.write_all(prompt.as_bytes()).unwrap();
+        };
+        let reply_file = if prompt.starts_with("Two reviewers reviewed") {
+            std::fs::write(root.join(format!("{name}.pairing-prompt")), prompt).unwrap();
+            format!("{name}.pairing")
+        } else if prompt.starts_with("You are doing one focused pass") {
+            std::fs::write(root.join(format!("{name}.focused-prompt")), prompt).unwrap();
+            format!("{name}.focused")
+        } else if prompt.starts_with("You are deciding which review findings") {
+            append(&format!("{name}.check-prompt"));
+            let when_path = root.join(format!("{name}.check-when"));
+            if when_path.is_file()
+                && prompt.contains(&std::fs::read_to_string(&when_path).unwrap_or_default())
+            {
+                format!("{name}.check-other")
+            } else {
+                format!("{name}.check")
+            }
+        } else if prompt.starts_with("You are helping order") {
+            format!("{name}.harm")
+        } else if prompt.starts_with("You are checking whether an edit") {
+            append(&format!("{name}.standing-prompt"));
+            format!("{name}.standing")
+        } else if prompt.starts_with("You are helping decide which review findings") {
+            std::fs::write(root.join(format!("{name}.reading-prompt")), prompt).unwrap();
+            let when_path = root.join(format!("{name}.reading-when"));
+            if when_path.is_file()
+                && prompt.contains(&std::fs::read_to_string(&when_path).unwrap_or_default())
+            {
+                format!("{name}.reading-other")
+            } else {
+                format!("{name}.reading")
+            }
+        } else {
+            std::fs::write(root.join(format!("{name}.prompt")), prompt).unwrap();
+            format!("{name}.review")
+        };
+        let stdout = std::fs::read_to_string(root.join(&reply_file)).map_err(|error| {
+            crate::pr::understanding::format_agent_exit_error(
+                invocation,
+                "",
+                &error.to_string(),
+                Some(1),
+            )
+        })?;
+        let code = self.codes.lock().unwrap().get(name).copied().unwrap_or(0);
+        if code != 0 {
+            return Err(crate::pr::understanding::format_agent_exit_error(
+                invocation,
+                &stdout,
+                "",
+                Some(code),
+            ));
+        }
+        Ok(stdout)
     }
 }
 
@@ -3053,25 +3124,24 @@ mod second_opinion_tests {
     }
 }
 
-/// Runs what it is given, and keeps it.
-#[derive(Default)]
-struct Kept(std::sync::Mutex<Vec<AgentInvocation>>);
+/// Runs what it is given through an inner runner, and keeps each invocation.
+struct Kept<'a>(&'a dyn CommandRunner, std::sync::Mutex<Vec<AgentInvocation>>);
 
-impl CommandRunner for Kept {
+impl CommandRunner for Kept<'_> {
     fn run(
         &self,
         invocation: &AgentInvocation,
         cwd: &Path,
         timeout: Duration,
     ) -> Result<String, String> {
-        self.0.lock().unwrap().push(invocation.clone());
-        ProcessRunner.run(invocation, cwd, timeout)
+        self.1.lock().unwrap().push(invocation.clone());
+        self.0.run(invocation, cwd, timeout)
     }
 }
 
-impl Kept {
+impl Kept<'_> {
     fn take(&self) -> Vec<AgentInvocation> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut *self.1.lock().unwrap())
     }
 }
 
@@ -3104,7 +3174,7 @@ fn codex_uses_neither_memories_nor_session_history_in_a_review_or_a_replay() {
               "quote": "Spell out the numbers.", "source": "request", "why": "It was asked for." },
         ] }),
     );
-    let kept = Kept::default();
+    let kept = Kept(&agents, std::sync::Mutex::new(Vec::new()));
     let context = AgentContext {
         config: &agents.config,
         resolver: &agents.resolver,
@@ -3298,7 +3368,7 @@ fn run_review_records_exact_harm_stage_and_replays_open_location_follow_up_unans
         config: &agents.config,
         resolver: &agents.resolver,
         secrets: None,
-        runner: &ProcessRunner,
+        runner: &agents,
     };
     let runs = replay::harm_for_plan(
         &context,

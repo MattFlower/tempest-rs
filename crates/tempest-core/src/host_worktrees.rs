@@ -3374,17 +3374,59 @@ mod tests {
         drop(dir);
     }
 
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
     fn fixture() -> (tempfile::TempDir, Scratch, String) {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let src = TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let home =
+                    std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();
+                let runner = Scratch { home: home.clone() };
+                sh(
+                    &runner,
+                    &home,
+                    "git init -q -b main seed && cd seed && git config gc.auto 0 \
+                     && git config maintenance.auto false && git config core.fsmonitor false \
+                     && echo one > a.txt && git add a.txt && git commit -q -m one \
+                     && git branch topic && git init -q --bare -b main ../remote.git \
+                     && git -C ../remote.git config gc.auto 0 \
+                     && git -C ../remote.git config maintenance.auto false \
+                     && git push -q ../remote.git main topic",
+                );
+                dir
+            })
+            .path();
         let dir = tempfile::tempdir().unwrap();
+        copy_dir_all(src, dir.path());
         let home = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();
         let runner = Scratch { home: home.clone() };
-        sh(
-            &runner,
-            &home,
-            "git init -q -b main seed && cd seed && echo one > a.txt && git add a.txt \
-             && git commit -q -m one && git branch topic \
-             && git clone -q --bare . ../remote.git",
-        );
         let remote = format!("{home}/remote.git");
         (dir, runner, remote)
     }
@@ -5197,31 +5239,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
-        let (_dir, runner, remote) = fixture();
-        let home = runner.home.clone();
-        sh(&runner, &home, &format!("git clone -q {remote} app"));
-        let repo = format!("{home}/app");
-        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
-        // One whose name git would write in quotes unless told otherwise, one in
-        // a folder, and one that has its repository in its own directory.
-        let add = "git -c protocol.file.allow=always submodule --quiet add";
-        let make = |name: &str| {
-            let at = format!("{home}/{name}");
+    /// Pre-built `{remote.git/, app/, wt/}` where `wt` is a linked worktree of
+    /// `app` containing the three test submodules (`libé one`, `deep/er/lib`,
+    /// `own`), copied per case instead of re-cloning three submodules five times.
+    struct SubmoduleWorktreeTemplate {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        root_str: String,
+        rewrite: Vec<std::path::PathBuf>,
+    }
+
+    fn find_git_meta_paths(
+        base: &Path,
+        dir: &Path,
+        needle: &[u8],
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                find_git_meta_paths(base, &path, needle, out);
+            } else if kind.is_file() {
+                let rel = path.strip_prefix(base).unwrap();
+                let in_git = rel.components().any(|c| {
+                    let s = c.as_os_str();
+                    s == ".git" || s == "remote.git"
+                });
+                if in_git
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && bytes.windows(needle.len()).any(|w| w == needle)
+                {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+
+    fn submodule_worktree_fixture() -> (tempfile::TempDir, Scratch, String, String) {
+        static TEMPLATE: std::sync::OnceLock<SubmoduleWorktreeTemplate> =
+            std::sync::OnceLock::new();
+        let tpl = TEMPLATE.get_or_init(|| {
+            let (dir, runner, remote) = fixture();
+            let home = runner.home.clone();
+            sh(&runner, &home, &format!("git clone -q {remote} app"));
+            let repo = format!("{home}/app");
+            let at = format!("{home}/wt");
             sh(&runner, &repo, &format!("git worktree add -q {at}"));
-            assert_eq!(commits(&at), Ok(false), "without any");
+            assert_eq!(has_commits_only_in_submodules(&runner, &at), Ok(false), "without any");
+            let add = "git -c protocol.file.allow=always submodule --quiet add";
             let script = format!(
-                "{add} {remote} 'libé one' && {add} {remote} deep/er/lib && git clone -q {remote} own \
+                "{add} ../remote.git 'libé one' && {add} ../remote.git deep/er/lib && git clone -q {remote} own \
                  && git -c advice.addEmbeddedRepo=false add own && git commit -q -m submodules"
             );
             sh(&runner, &at, &script);
-            assert_eq!(commits(&at), Ok(false), "as they were cloned");
-            at
-        };
+            assert_eq!(
+                has_commits_only_in_submodules(&runner, &at),
+                Ok(false),
+                "as they were cloned"
+            );
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let root_str = root.to_str().unwrap().to_owned();
+            let mut rewrite = Vec::new();
+            find_git_meta_paths(&root, &root, root_str.as_bytes(), &mut rewrite);
+            SubmoduleWorktreeTemplate { _dir: dir, root, root_str, rewrite }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        copy_dir_all(&tpl.root, &root);
+        let root_str = root.to_str().unwrap().to_owned();
+        for rel in &tpl.rewrite {
+            let path = root.join(rel);
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace(&tpl.root_str, &root_str)).unwrap();
+        }
+        let runner = Scratch { home: root_str.clone() };
+        let repo = format!("{root_str}/app");
+        let at = format!("{root_str}/wt");
+        (dir, runner, repo, at)
+    }
+
+    #[test]
+    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
+        let (_dir, runner, repo, at) = submodule_worktree_fixture();
+        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
         let stash = "echo stashed > a.txt && git stash -q";
 
-        let at = make("stashed");
         for lib in ["libé one", "deep/er/lib", "own"] {
             let lib = format!("{at}/{lib}");
             sh(&runner, &lib, stash);
@@ -5247,37 +5351,54 @@ mod tests {
         }
         assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Forced, None), Ok(None));
         assert!(!Path::new(&at).exists());
+    }
+
+    #[test]
+    fn a_submodules_stashed_or_late_or_unsure_removal_cases() {
+        let stash = "echo stashed > a.txt && git stash -q";
 
         // Without changes, being told of what is stashed is enough. Git refuses to
         // delete a submodule at first.
-        let at = make("told");
-        sh(&runner, &format!("{at}/own"), stash);
-        let removal = HostRemoval::agreed(Some(false), Some(true));
-        assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
-        assert!(!Path::new(&at).exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &format!("{at}/own"), stash);
+            let removal = HostRemoval::agreed(Some(false), Some(true));
+            assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
+            assert!(!Path::new(&at).exists());
+        }
 
         // A file that is saved right after git refused was not agreed to be lost.
-        let at = make("late");
-        sh(&runner, &format!("{at}/own"), stash);
-        let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
-        let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
-        assert!(kept.contains("uncommitted changes"), "{kept}");
-        assert!(Path::new(&at).join("late.txt").exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &format!("{at}/own"), stash);
+            let removal = HostRemoval::agreed(Some(false), Some(true));
+            let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+            let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{kept}");
+            assert!(Path::new(&at).join("late.txt").exists());
+        }
 
         // With none stashed, being told of the changes is enough.
-        let at = make("changed");
-        sh(&runner, &at, "echo draft > draft.txt");
-        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None), Ok(None));
-        assert!(!Path::new(&at).exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &at, "echo draft > draft.txt");
+            assert_eq!(
+                remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None),
+                Ok(None)
+            );
+            assert!(!Path::new(&at).exists());
+        }
 
         // What cannot be looked at is no "no", and keeps it.
-        let at = make("unsure");
-        sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
-        sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
-        assert!(commits(&at).is_err());
-        let removal = HostRemoval::WithChanges;
-        assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
-        assert!(Path::new(&at).join("draft.txt").exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
+            sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
+            assert!(has_commits_only_in_submodules(&runner, &at).is_err());
+            let removal = HostRemoval::WithChanges;
+            assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
+            assert!(Path::new(&at).join("draft.txt").exists());
+        }
     }
 
     #[test]

@@ -33,7 +33,8 @@ pub fn stale_ref_message(element_ref: &str) -> String {
 
 /// Strip ANSI/CSI/OSC/DCS terminal escape sequences and C0 control characters
 /// (preserving `\n` and `\t`) so untrusted page content can never inject
-/// terminal escapes into a CLI or agent PTY.
+/// terminal escapes into a CLI or agent PTY. As in a terminal, CAN and SUB end
+/// a sequence, and what follows them stays.
 pub fn strip_terminal_escapes(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -45,21 +46,22 @@ pub fn strip_terminal_escapes(input: &str) -> String {
                 break;
             }
             match bytes[i] {
-                // CSI: ESC [ ... final byte 0x40..=0x7E
+                // CSI: ESC [ ... final byte 0x40..=0x7E, or CAN / SUB
                 b'[' => {
                     i += 1;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    while i < bytes.len() && !matches!(bytes[i], 0x40..=0x7e | 0x18 | 0x1a) {
                         i += 1;
                     }
                     if i < bytes.len() {
                         i += 1;
                     }
                 }
-                // OSC / DCS / APC / PM / SOS: terminated by BEL (0x07) or ST (ESC \)
+                // OSC / DCS / APC / PM / SOS: terminated by BEL (0x07), ST (ESC \)
+                // or CAN / SUB (0x18 / 0x1A)
                 b']' | b'P' | b'_' | b'^' | b'X' => {
                     i += 1;
                     while i < bytes.len() {
-                        if bytes[i] == 0x07 {
+                        if matches!(bytes[i], 0x07 | 0x18 | 0x1a) {
                             i += 1;
                             break;
                         }
@@ -202,6 +204,18 @@ mod tests {
         assert_eq!(strip_terminal_escapes("\x1béhello"), "hello");
         assert_eq!(strip_terminal_escapes("\x1b🦀world"), "world");
         assert_eq!(strip_terminal_escapes("ok\x1bPpayload\x1b\\done"), "okdone");
+    }
+
+    #[test]
+    fn strip_terminal_escapes_keeps_what_follows_a_cancelled_sequence() {
+        for start in ["\x1b[3", "\x1b]0;é", "\x1bPé", "\x1bXé", "\x1b^é", "\x1b_é"] {
+            for cancel in ["\x18", "\x1a"] {
+                let text = format!("checkout: {start}1{cancel}disk full");
+                assert_eq!(strip_terminal_escapes(&text), "checkout: disk full", "{text:?}");
+                let text = format!("safe{start}1{cancel}\x1b[201~rm");
+                assert_eq!(strip_terminal_escapes(&text), "saferm", "{text:?}");
+            }
+        }
     }
 
     #[test]

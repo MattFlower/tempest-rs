@@ -786,11 +786,6 @@ impl AppCore {
                     && self.pr_statuses.get(&key).is_none_or(|(asked, detail)| {
                         detail.is_none() && asked.elapsed() >= UNREADABLE_EVERY
                     })
-                    && let Some((owner, repo, _)) = review::parse_pr_reference(&key)
-                    && !self
-                        .pushed_branches
-                        .get(&path)
-                        .is_some_and(|it| it.to.includes(&format!("{owner}/{repo}").to_lowercase()))
                 {
                     // Also one left out of the list, which is not asked about.
                     self.poll_pr(key, cx);
@@ -4761,7 +4756,10 @@ esac
             core.discover_session_prs(cx);
             assert_eq!(state(core), (false, false, false));
             // One left out of the list that could not be read is asked about again.
+            // Also where the branch goes to the repository it is into: it may be
+            // from a fork.
             set_up(core, false, cx);
+            core.pushed_branches.insert(wt.clone(), topic_to(goes_to("acme/demo")));
             core.pr_watch.entry(&url(1)).dismissed = true;
             for (ago, is_asked) in [(0, false), (200, true)] {
                 let asked = std::time::Instant::now() - std::time::Duration::from_secs(ago);
@@ -4778,7 +4776,6 @@ esac
     fn an_empty_jj_change_goes_by_the_bookmark_before_it() {
         use crate::app_view::core::PushedBranch;
         use std::os::unix::fs::PermissionsExt;
-        use tempest_core::vcs::Tool;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".jj")).unwrap();
@@ -4794,8 +4791,11 @@ esac
 "#;
         std::fs::write(&jj, script).unwrap();
         std::fs::set_permissions(&jj, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut tools = tempest_core::pr::Tools::new(&Default::default(), &Default::default());
-        tools.jj = Tool::new("jj", Some(jj.to_string_lossy().into_owned()), Default::default());
+        let config = tempest_core::config::AppConfig {
+            jj_path: Some(jj.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = tempest_core::pr::Tools::new(&config, &Default::default());
         let expected = PushedBranch {
             name: Some("topic".into()),
             to: PushTarget::Known(vec!["me/demo".into()]),

@@ -1333,7 +1333,9 @@ fn is_on_another_server(
         let host = authority.rsplit('@').next().unwrap_or_default();
         let host = host.split(':').next().unwrap_or_default();
         let host = if scheme.contains("ssh") { ssh_host(host) } else { Some(host.to_owned()) };
-        host.is_some_and(|host| host.contains('.') && !host.to_lowercase().contains("github"))
+        host.map(|host| host.to_lowercase()).is_some_and(|host| {
+            host.contains('.') && host != "github.com" && !host.ends_with(".github.com")
+        })
     };
     let mut addresses = listed
         .lines()
@@ -3906,7 +3908,9 @@ mod tests {
         assert!(!is_other("ssh://git@work.example:22/acme/app.git"));
         assert!(!is_other("git@unreadable.example:acme/app.git"));
         assert!(!is_other("/srv/git/app.git"));
+        assert!(!is_other("ssh://git@ssh.github.com:443/acme/app.git"));
         assert!(is_other("git@git.example.com:acme/app.git"));
+        assert!(is_other("git@github-mirror.example.com:acme/app.git"));
         assert!(is_other("https://git.example.com/acme/app"));
         // The settings are SSH's alone.
         assert!(is_other("https://work.example/acme/app"));

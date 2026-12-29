@@ -34,6 +34,30 @@ pub const DIRTY_WORKTREE_ERROR: &str = "Worktree has uncommitted changes";
 /// worktree has.
 pub const SUBMODULE_COMMITS_ERROR: &str = "Worktree has a submodule with commits of its own";
 
+/// Work in submodules or other repositories in a worktree that removing it
+/// would delete and that the worktree's own `git status` does not report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubmoduleWork {
+    /// Commits or stashes in a submodule or other repository that are on no
+    /// remote branch.
+    pub commits: bool,
+    /// Uncommitted changes in an ignored repository.
+    pub uncommitted: bool,
+}
+
+impl SubmoduleWork {
+    /// Combine whether the outer worktree has uncommitted changes with whether
+    /// an ignored repository does, staying `None` when either could not be told
+    /// and the other found none.
+    pub fn uncommitted_with(work: Option<Self>, outer: Option<bool>) -> Option<bool> {
+        match (outer, work) {
+            (Some(true), _) | (_, Some(Self { uncommitted: true, .. })) => Some(true),
+            (Some(false), Some(Self { uncommitted: false, .. })) => Some(false),
+            _ => None,
+        }
+    }
+}
+
 /// Why a branch was not deleted: it is not where it was when what is on it was
 /// looked at.
 pub const BRANCH_MOVED_ERROR: &str =
@@ -283,11 +307,36 @@ pub trait VcsProvider: Send + Sync {
 
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
+    /// Whether removing the worktree would delete work in a submodule or
+    /// another repository in it that the worktree's own `git status` does not
+    /// report: commits or stashes on no remote branch, or uncommitted changes
+    /// in an ignored repository.
+    fn submodule_work(&self, _worktree_path: &Path) -> Result<SubmoduleWork, VcsError> {
+        Ok(SubmoduleWork::default())
+    }
+
+    /// As [`Self::submodule_work`], checking only the requested kinds of work.
+    fn submodule_work_for(
+        &self,
+        worktree_path: &Path,
+        uncommitted: bool,
+        commits: bool,
+    ) -> Result<SubmoduleWork, VcsError> {
+        if !uncommitted && !commits {
+            return Ok(SubmoduleWork::default());
+        }
+        let work = self.submodule_work(worktree_path)?;
+        Ok(SubmoduleWork {
+            commits: commits && work.commits,
+            uncommitted: uncommitted && work.uncommitted,
+        })
+    }
+
     /// Whether removing the worktree would delete the only copy of commits or
     /// stashes made in a submodule, or in another repository that is in it. No
     /// status tells of them.
-    fn has_commits_only_in_submodules(&self, _worktree_path: &Path) -> Result<bool, VcsError> {
-        Ok(false)
+    fn has_commits_only_in_submodules(&self, worktree_path: &Path) -> Result<bool, VcsError> {
+        Ok(self.submodule_work_for(worktree_path, false, true)?.commits)
     }
 
     /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
@@ -300,8 +349,17 @@ pub trait VcsProvider: Send + Sync {
         path: &Path,
         allow_dirty: bool,
     ) -> Result<(), VcsError> {
-        if !allow_dirty && self.has_uncommitted_changes(path)? {
-            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        if !allow_dirty {
+            if self.has_uncommitted_changes(path)? {
+                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+            }
+            let work = self.submodule_work(path)?;
+            if work.uncommitted {
+                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+            }
+            if work.commits {
+                return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+            }
         }
         self.archive_worktree(name, path)
     }

@@ -16,6 +16,7 @@ lsp-types = "0.97.0"
 parking_lot = "0.13.0"
 # The pairing code in Settings → Phone.
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
+serde = "1.0.229"
 serde_json = "1.0.154"
 tempest-browser = { path = "../tempest-browser" }
 tempest-claude-cloud = { path = "../tempest-claude-cloud" }

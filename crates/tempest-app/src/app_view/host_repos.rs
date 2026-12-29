@@ -32,7 +32,7 @@ use tempest_core::placement::{
     self, BusyHere, Candidate, MachineLoad, Placed, Placement, Snapshot, Want,
 };
 use tempest_core::types::VcsType;
-use tempest_core::vcs::Tool;
+use tempest_core::vcs::{SubmoduleWork, Tool};
 use tempest_core::worktree::{SourceRepo, StartOnHost, read_origin_url};
 use tempest_term::hosted::SessionHost;
 
@@ -1235,6 +1235,7 @@ impl AppView {
                                 use_existing_branch: asked.use_existing_branch,
                                 start_from,
                                 prepare_script: Some(prepare),
+                                skip_list: false,
                             },
                         )
                     });
@@ -1697,10 +1698,11 @@ impl AppView {
         let folders: Vec<_> = core.host_folders.of(machine).cloned().collect();
         let ours = repos_for_hosts(&core.repos);
         let git = core.pr_tools().git;
+        let paths = core.paths.clone();
         let machine = machine.to_owned();
         cx.spawn_in(window, async move |this, cx| {
             let asked = machine.clone();
-            let (listed, found, origins, to_link) = cx
+            let (listed, found, origins, to_link, on_record) = cx
                 .background_executor()
                 .spawn(async move {
                     let runner = HcRunner { host, machine: asked };
@@ -1755,10 +1757,12 @@ impl AppView {
                             Some((clone, local))
                         })
                         .collect();
-                    (listed, found, origins, to_link)
+                    let on_record = LaunchesOnRecord::read(&paths);
+                    (listed, found, origins, to_link, on_record)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.core.update(cx, |core, cx| core.show_launches_on_record(on_record, cx));
                 let mut changed = false;
                 for (clone, local) in to_link {
                     this.core.update(cx, |core, _| {
@@ -1871,12 +1875,11 @@ impl AppView {
                     let dirty = host_worktrees::uncommitted_count(&runner, there);
                     // Also without changes: in a folder that is ignored, git
                     // deletes a repository with the rest.
-                    let submodules =
-                        host_worktrees::has_commits_only_in_submodules(&runner, there).ok();
-                    Ok((found.filter(|found| found.path != kept), dirty, submodules))
+                    let work = host_worktrees::submodule_work(&runner, there).ok();
+                    Ok((found.filter(|found| found.path != kept), dirty, work))
                 })
                 .await;
-            let (found, dirty, submodules) = match asked {
+            let (found, dirty, work) = match asked {
                 Ok(asked) => asked,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -1895,13 +1898,30 @@ impl AppView {
                 None => folder.branch.clone(),
             };
             let mut detail = vec![format!("Its folder on {machine} is removed: {by_git}.")];
-            match &dirty {
-                Ok(0) => {}
-                Ok(count) => detail.push(format!(
+            let ignored_dirty = work.map(|it| it.uncommitted);
+            let submodules = work.map(|it| it.commits);
+            match (&dirty, ignored_dirty) {
+                (Ok(0), Some(false)) => {}
+                (Ok(0), Some(true)) => detail.push(
+                    "An ignored repository in it has uncommitted changes, which will be lost."
+                        .to_owned(),
+                ),
+                (Ok(count), Some(true)) => detail.push(format!(
+                    "{count} {} uncommitted changes there, and an ignored repository in it has \
+                     uncommitted changes, which will be lost.",
+                    if *count == 1 { "file has" } else { "files have" }
+                )),
+                (Ok(count), Some(false)) if *count > 0 => detail.push(format!(
                     "{count} {} uncommitted changes there, which will be lost.",
                     if *count == 1 { "file has" } else { "files have" }
                 )),
-                Err(_) => detail.push(
+                (Ok(count), None) if *count > 0 => detail.push(format!(
+                    "{count} {} uncommitted changes there, which will be lost. Whether ignored \
+                     repositories in it have uncommitted changes could not be checked; any there \
+                     are lost.",
+                    if *count == 1 { "file has" } else { "files have" }
+                )),
+                _ => detail.push(
                     "Whether it has uncommitted changes could not be checked; any there are lost."
                         .to_owned(),
                 ),
@@ -1975,7 +1995,8 @@ impl AppView {
             };
             let (runner, main, there) =
                 (HcRunner { host, machine: machine.clone() }, repo.clone(), by_git.clone());
-            let removal = HostRemoval::agreed(dirty.ok().map(|count| count > 0), submodules);
+            let changes = SubmoduleWork::uncommitted_with(work, dirty.ok().map(|count| count > 0));
+            let removal = HostRemoval::agreed(changes, submodules);
             let (gone, name) = (path.clone(), folder.name.clone());
             let (removed, listed, is_gone, unlinked_at, (ticket_warning, done_ticket)) = cx
                 .background_executor()

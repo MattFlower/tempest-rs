@@ -385,7 +385,8 @@ impl AppCore {
         if !machine_info.is_connected() {
             let detail = machine_info
                 .why
-                .clone()
+                .as_deref()
+                .map(tempest_core::hosts::shown_reason)
                 .unwrap_or_else(|| format!("host state is {}", machine_info.state));
             let err = if machine_info.state == "needs_login" {
                 ForwardError::AuthRequired { host: machine, detail }

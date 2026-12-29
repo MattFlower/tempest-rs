@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use super::{
-    Cause, Check, CitationProvenance, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Standing,
-    Tier, WithheldAs, progress,
+    Cause, Check, CitationProvenance, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport,
+    StageExecution, Standing, Tier, WithheldAs, progress,
 };
 use crate::config::{Paths, write_atomic_private_under};
 
@@ -263,6 +263,31 @@ pub const ASK: &str = "Each of these holds, but something written says the behav
 
 pub const FOLLOW_UPS: &str = "Each of these holds, and this change did not cause it, so none needs to hold up a pull request. For each, choose a new session, a ticket, a fix here, or nothing; what you choose is remembered, and it is not raised again.";
 
+/// Human-readable summary of which backend/model executed `Stage::Check` and
+/// `Stage::Harm`, when recorded in the report.
+pub fn stages_text(report: &ReviewReport) -> Option<String> {
+    let stages = report.stages.as_ref()?;
+    let describe = |exec: &StageExecution| {
+        let model = exec.model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default();
+        let backend = if exec.backend == "local_omlx" {
+            "local oMLX"
+        } else if exec.fallback_reason.is_some() {
+            "paid fallback"
+        } else {
+            "paid"
+        };
+        format!("{}{model} [{backend}]", exec.provider)
+    };
+    let mut parts = Vec::new();
+    if let Some(check) = &stages.check {
+        parts.push(format!("Check: {}", describe(check)));
+    }
+    if let Some(harm) = &stages.harm {
+        parts.push(format!("Harm: {}", describe(harm)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// The report as Markdown. What it withheld is counted, not listed.
 pub fn report_markdown(report: &ReviewReport) -> String {
     let short = |sha: &str| sha.chars().take(8).collect::<String>();
@@ -283,6 +308,9 @@ pub fn report_markdown(report: &ReviewReport) -> String {
         short(&report.base),
         reviewers_line(report, &reviewers),
     );
+    if let Some(stages) = stages_text(report) {
+        let _ = writeln!(page, "{}.\n", inline(&stages));
+    }
     if let Some(round) = round_text(report) {
         let _ = writeln!(page, "{}\n", inline(&round));
     }

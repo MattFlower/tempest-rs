@@ -160,19 +160,55 @@ only: a worktree someone asks for is made where they asked.
   left alone, and its worktree listed. The launch is kept
   while the host, or git there or here, cannot say, and the user is told when it
   is given up, unless the folder is simply gone.
-- **Its launch is on record before it is prepared.** A prepare script can take
-  minutes, and a Tempest that ends meanwhile must not leave a ticket In Progress
-  with no agent, nor a new clone that nothing lists. So `TicketHosts::make`
-  returns the worktree linked and not prepared, and pickup records the launch as
-  `unprepared` (`PendingLinearLaunch::record_new`) before it runs the script
-  (`prepare`) and lists the clone again (`list_again`: the script can have
-  changed the branch). The next run **runs the script again**, as the repository has it by then, and
-  tells the user so; an agent in a half prepared worktree would fail in ways
-  nobody is there to explain. It asks right before whether the worktree is still
-  the repository's. The one that was cut off is not still at work: herdr-core
-  ends a program on a host, and what it started, once the client that asked for
-  it is gone or the line is lost (tried with `hc` 0.1.22). No agent is started
-  before the script was run: if the line is lost meanwhile, the launch fails as
+- **Its claim is on record before cloning or making its worktree.** Before
+  claiming a ticket, pickup records it in `linear-pending-claims.json`
+  (`PendingLinearClaim`, mode `0600`), updating the record with the claimed
+  issue, any clone Tempest is about to make on an SSH host
+  (`MakeProgress::before_clone`, storing only `remoteFingerprint` and `RemoteId`
+  digests, never remote URLs or tokens), and any worktree whose creation is
+  about to start (`before_worktree`, both locally and on a host, right before
+  `git worktree add`). If Tempest cannot write the claim record (e.g. a full
+  disk), it stops before claiming or cloning. Once `PendingLinearLaunch::record_new`
+  succeeds, the claim record is dropped; if Tempest quits in between, recovery
+  sees the pending launch and drops the stale claim without touching the
+  worktree or ticket. If Tempest quits earlier (during claim verification, image
+  download, host clone, fetch, or `git worktree add`), the next run settles the
+  interrupted claim—both at the start of a repository's poll and via
+  `settle_interrupted_claims` when pickup is disabled, paused, at capacity, or
+  the repository was removed—removing any unrecorded worktree (verifying no live
+  agent, matching clone identity, and matching branch, without running
+  `archive_script` locally), adopting any finished host clone into `hosts.json`
+  (`AppCore::keep_adopted_clone`, clearing it from the claim record only after
+  `hosts.json` saves), and returning the ticket via
+  `LinearClient::release_interrupted_claim` only if it still carries our claim
+  and no other live worktree is linked to it. If a host is unreachable at
+  startup, the ticket is still returned immediately while host clone adoption
+  and worktree cleanup stay on record (`ticketSettled: true`) until the host
+  reconnects.
+- **Its launch is on record before it is prepared (on a host or on this Mac).**
+  A prepare script can take minutes, and a Tempest that ends meanwhile must not
+  leave a ticket In Progress with no agent, nor a new clone that nothing lists.
+  So `TicketHosts::make_recording` skips `start_worktree`'s redundant worktree
+  listing (`StartHostWorktree::skip_list`) and returns the worktree linked and
+  not prepared, and local pickup calls `create_worktree_from_issue_with_options`
+  with `PreparePolicy::Defer` (also deferring local Jujutsu bookmark creation
+  until preparation finishes so a script that runs `jj new` receives the
+  bookmark on the new `@`). Pickup records the launch as `unprepared`
+  (`PendingLinearLaunch::record_new`) before running the prepare script
+  (`TicketHosts::prepare` on a host, `prepare_here` off `WorktreeManager`'s lock
+  on this Mac) and listing the host clone (`list_again`: the script can have
+  changed the branch). The next run **runs the script again**, as the repository
+  has it by then, and tells the user so; an agent in a half prepared worktree
+  would fail in ways nobody is there to explain. It asks right before whether
+  the worktree is still the repository's (`not_to_start_at` on a host,
+  `is_worktree_at` locally). On a host, the one that was cut off is not still at
+  work: herdr-core ends a program on a host, and what it started, once the
+  client that asked for it is gone or the line is lost (tried with `hc` 0.1.22).
+  On this Mac, `prepare_worktree_exclusive` runs the script in its own process
+  group holding an exclusive `flock` (`linear-prepare-locks/`), so the next run
+  stops any cut-off process group and waits for the lock before running it
+  again. No agent is started before the script was run: if the line is lost
+  meanwhile or an earlier local script cannot be stopped, the launch fails as
   one that could not be started does, and stays on record as `unprepared` unless
   the worktree could be taken back. One that ran and failed, or took too long,
   has been run: the user is told (`prepareWarning`, on record until the agent is
@@ -191,7 +227,11 @@ only: a worktree someone asks for is made where they asked.
   again before going by `managed`. That a launch did not make its clone says
   nothing about who did. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
-  written again.
+  written again. If there is no removable mark (a launch that could not be
+  recorded before starting, an unreachable marks folder, or an older record),
+  `PendingLinearLaunch::note_started` writes it directly as `started: true` so
+  the worktree still stays on record until `hosts.json` is saved, falling back
+  to dropping the record only if that write fails too.
 - **A clone made for a ticket is saved when it is made**
   (`AppCore::keep_made_clone`), not with the worktree. It stays on the host when
   the worktree cannot be made or is taken back, and no launch is on record then:
@@ -213,9 +253,19 @@ only: a worktree someone asks for is made where they asked.
 - **The numbers shown count it too** (`AppCore::taken_ticket_places`: "Auto 1/2"
   in the sidebar, "1/2 active" in Settings), by the same rule (`is_seen_to`).
   They are drawn from `LaunchesOnRecord`, a copy in memory, as the records are on
-  disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, at
-  the end of a poll, and when `list_started_launches` drops a record. A poll does
-  not go by this copy: it can be a few seconds old.
+  disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, on
+  `refresh_worktrees` and `sync_host_repos`, at the end of a poll, and when
+  `list_started_launches` drops a record. A poll does not go by this copy: it
+  can be a few seconds old.
+- **No agent tab is added while an unstarted launch stays on record.** When
+  pickup cannot start a ticket's agent and cannot take the worktree back either,
+  it leaves the launch on record without adding an unstarted agent tab, so a
+  later check that resumes it does not leave a second agent tab beside the first
+  (only a launch that could not be written to disk still seeds a tab with the
+  prompt, as nothing will resume it). Opening a worktree whose unstarted launch
+  is on record (`LaunchesOnRecord::has_unstarted`, covering both local and host
+  launches) opens a shell instead of the configured default agent, so it does
+  not start an unprompted agent that recovery would count as the ticket's.
 - **A reading of the disk can come in late**, after a link was added or removed.
   `IssueLinks` (`issue_links.rs`) is the copy in memory of `issue-links.json`. A
   change is made there as of when it was on disk (`linked_at`, `link_moved_at`,
@@ -404,17 +454,22 @@ place that makes a prompt from an issue does three things:
 - **A launch that cannot be recorded is not begun**, on a full disk say: nothing
   would start its agent if Tempest ended. Its worktree is taken back and its
   ticket given back before it is prepared on a host or an image is copied. If the
-  worktree cannot be taken back, it is prepared and the agent is started without
-  the images, and both it and the user are told. Either way the poll takes no
-  other ticket, whose launch could not be recorded either. On a host the launch
-  is only recorded with its mark in `linear-unstarted-launches/`, and nothing
-  later adds one that is not there (`PendingLinearLaunch::record`). Updating
-  `linear-pending-launches.json` reads it strictly (`read_pending_launches_unlocked`):
-  only a missing file counts as empty, so an unreadable file or invalid JSON
-  refuses the write instead of replacing waiting launches, and individual
-  entries this version cannot read are preserved verbatim across writes instead
-  of being dropped. Later writes may fail: what is on record then still says
-  that the images are to be got, or the script to be run.
+  worktree cannot be taken back, the agent is started at once without running a
+  host prepare script or copying images, and both it and the user are told what
+  was skipped. Either way the poll takes no other ticket, whose launch could not
+  be recorded either. On a host the launch
+  is only recorded as unstarted with its mark in `linear-unstarted-launches/`,
+  and nothing later adds an unstarted record that is not there
+  (`PendingLinearLaunch::record`). Once its agent has actually started,
+  `PendingLinearLaunch::note_started` records it as `started: true` (without
+  needing a mark) so a quit before `hosts.json` is saved does not lose the
+  worktree from the sidebar. Updating `linear-pending-launches.json` reads it
+  strictly (`read_pending_launches_unlocked`): only a missing file counts as
+  empty, so an unreadable file or invalid JSON refuses the write instead of
+  replacing waiting launches, and individual entries this version cannot read
+  are preserved verbatim across writes instead of being dropped. Later writes
+  may fail: what is on record then still says that the images are to be got, or
+  the script to be run.
 
 ## Testing
 

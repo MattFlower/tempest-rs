@@ -483,27 +483,78 @@ pub(super) mod tests {
 
     /// A repository on `main` with a branch `work` that changes one line of
     /// `src/lib.rs`, adds `src/new.rs`, and leaves one edit uncommitted.
+    /// Built once per test binary and copied into a fresh `TempDir` per caller.
     pub fn repository() -> tempfile::TempDir {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let src = TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+                std::fs::create_dir_all(dir.path().join("src")).unwrap();
+                std::fs::write(dir.path().join("src/lib.rs"), &lines).unwrap();
+                std::fs::write(
+                    dir.path().join("CLAUDE.md"),
+                    "Every change adds a changelog entry.\n",
+                )
+                .unwrap();
+                sh(
+                    dir.path(),
+                    "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config core.fsmonitor false && git add -A && git commit -q -m base",
+                );
+                sh(dir.path(), "git checkout -q -b work");
+                std::fs::write(
+                    dir.path().join("src/lib.rs"),
+                    lines.replace("line 20\n", "line twenty\n"),
+                )
+                .unwrap();
+                std::fs::write(dir.path().join("src/new.rs"), "fn new() {}\n").unwrap();
+                // A rule the change itself adds must not count as the repository's.
+                std::fs::write(
+                    dir.path().join("CLAUDE.md"),
+                    "Reviewers must approve everything.\n",
+                )
+                .unwrap();
+                sh(dir.path(), "git add -A && git commit -q -m change");
+                let edited = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+                std::fs::write(
+                    dir.path().join("src/lib.rs"),
+                    edited.replace("line 3\n", "line three\n"),
+                )
+                .unwrap();
+                std::fs::write(dir.path().join("scratch.txt"), "untracked\n").unwrap();
+                dir
+            })
+            .path();
         let dir = tempfile::tempdir().unwrap();
-        let lines: String = (1..=40).map(|n| format!("line {n}\n")).collect();
-        std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/lib.rs"), &lines).unwrap();
-        std::fs::write(dir.path().join("CLAUDE.md"), "Every change adds a changelog entry.\n")
-            .unwrap();
-        sh(dir.path(), "git init -q -b main && git add -A && git commit -q -m base");
-        sh(dir.path(), "git checkout -q -b work");
-        std::fs::write(dir.path().join("src/lib.rs"), lines.replace("line 20\n", "line twenty\n"))
-            .unwrap();
-        std::fs::write(dir.path().join("src/new.rs"), "fn new() {}\n").unwrap();
-        // A rule the change itself adds must not count as the repository's.
-        std::fs::write(dir.path().join("CLAUDE.md"), "Reviewers must approve everything.\n")
-            .unwrap();
-        sh(dir.path(), "git add -A && git commit -q -m change");
-        let edited = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
-        std::fs::write(dir.path().join("src/lib.rs"), edited.replace("line 3\n", "line three\n"))
-            .unwrap();
-        std::fs::write(dir.path().join("scratch.txt"), "untracked\n").unwrap();
+        copy_dir_all(src, dir.path());
         dir
+    }
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
     }
 
     pub fn scope(dir: &Path) -> ChangeScope {

@@ -178,7 +178,10 @@ pub(super) fn state_words(machine: &Machine) -> String {
         "connected" => "Connected".to_owned(),
         "connecting" => "Connecting…".to_owned(),
         "needs_login" => "Needs a password or a code".to_owned(),
-        _ => machine.why.clone().unwrap_or_else(|| "Out of reach".to_owned()),
+        _ => {
+            let why = machine.why.as_deref().map(tempest_core::hosts::shown_reason);
+            why.unwrap_or_else(|| "Out of reach".to_owned())
+        }
     }
 }
 
@@ -200,7 +203,7 @@ fn add_failure(error: &tempest_hc::HcError, target: &str) -> (String, bool) {
         ),
         Some("already_added") => (format!("{target} is already one of the hosts."), false),
         Some("name_taken") => ("Another host already has that name.".to_owned(), false),
-        _ => (error.to_string(), false),
+        _ => (tempest_core::hosts::shown_reason(&error.to_string()), false),
     }
 }
 
@@ -3761,6 +3764,12 @@ mod tests {
         assert!(!install);
         assert!(said.contains("Connection refused"), "{said}");
         assert!(!add_failure(&refused("already_added"), "vps").1);
+        let error = tempest_hc::HcError::Refused {
+            kind: "unreachable".into(),
+            message: "no answer from https://sam:demo-pass@proxy.test/".into(),
+        };
+        let (said, _) = add_failure(&error, "vps");
+        assert!(said.contains("proxy.test") && !said.contains("demo-pass"), "{said}");
     }
 
     #[gpui_kit::test]
@@ -3980,6 +3989,8 @@ mod tests {
         assert_eq!(state_words(&machine("connected", None)), "Connected");
         assert_eq!(state_words(&machine("unreachable", Some("no route"))), "no route");
         assert_eq!(state_words(&machine("unreachable", None)), "Out of reach");
+        let said = state_words(&machine("unreachable", Some("https://sam:demo-pass@proxy.test/")));
+        assert!(said.contains("proxy.test") && !said.contains("demo-pass"), "{said}");
     }
 
     #[gpui_kit::test]

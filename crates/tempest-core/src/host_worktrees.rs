@@ -401,6 +401,72 @@ fn without_tokens_of(url: &str, said: &str) -> String {
     without_these(&token_parts(url), &secret_values(url), said)
 }
 
+/// Strip leading and trailing whitespace from a raw percent-encoded value,
+/// whether written literally or as `%XX` UTF-8 escapes (such as `%20` or `%09`).
+fn trim_encoded_whitespace(mut s: &str) -> &str {
+    fn hex_byte(s: &str, at: usize) -> Option<u8> {
+        let hex = s.get(at..at + 2)?;
+        hex.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u8::from_str_radix(hex, 16).ok())?
+    }
+    fn leading_percent_ws(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 4];
+        let mut n = 0;
+        while n < 4 && bytes.get(n * 3) == Some(&b'%') {
+            buf[n] = hex_byte(s, n * 3 + 1)?;
+            n += 1;
+            if let Ok(ch) = std::str::from_utf8(&buf[..n]) {
+                return ch.chars().next().filter(|c| c.is_whitespace()).map(|_| n * 3);
+            }
+        }
+        None
+    }
+    fn trailing_percent_ws(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 4];
+        let mut n = 0;
+        while n < 4 && bytes.len() >= (n + 1) * 3 {
+            let start = bytes.len() - (n + 1) * 3;
+            if bytes[start] != b'%' {
+                break;
+            }
+            let byte = hex_byte(s, start + 1)?;
+            buf.copy_within(0..n, 1);
+            buf[0] = byte;
+            n += 1;
+            if let Ok(ch) = std::str::from_utf8(&buf[..n]) {
+                return ch.chars().next().filter(|c| c.is_whitespace()).map(|_| n * 3);
+            }
+        }
+        None
+    }
+    loop {
+        let trimmed = s.trim_start();
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if let Some(len) = leading_percent_ws(s) {
+            s = &s[len..];
+            continue;
+        }
+        break;
+    }
+    loop {
+        let trimmed = s.trim_end();
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if let Some(len) = trailing_percent_ws(s) {
+            s = &s[..s.len() - len];
+            continue;
+        }
+        break;
+    }
+    s
+}
+
 /// [`without_tokens_of`] for these parts of an address's path, and these values.
 fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
     if parts.is_empty() && values.is_empty() {
@@ -416,14 +482,18 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
     let mut read_values: BTreeSet<String> =
         values.iter().map(|value| percent_decode(value)).collect();
     // A server can trim spaces from a value's ends (including a `+` in a query)
-    // before repeating it. Keep the untrimmed form too, and skip shorter trimmed
-    // values that would match unrelated lines.
+    // before repeating it, and may re-encode interior spaces as `+`. Keep the
+    // untrimmed form too, and skip shorter trimmed values that would match
+    // unrelated lines.
     let trimmed_read: Vec<String> = read_values
         .iter()
         .filter_map(|value| {
             let trimmed = value.trim();
-            (trimmed.len() != value.len() && trimmed.chars().count() >= 8)
-                .then(|| trimmed.to_owned())
+            (trimmed.len() != value.len() && trimmed.chars().count() >= 8).then_some(trimmed)
+        })
+        .flat_map(|trimmed| {
+            let plus = trimmed.contains(' ').then(|| trimmed.replace(' ', "+"));
+            [Some(trimmed.to_owned()), plus].into_iter().flatten()
         })
         .collect();
     read_values.extend(trimmed_read);
@@ -431,7 +501,7 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
         .iter()
         .flat_map(|value| {
             let raw = value.as_ref();
-            let trimmed = raw.trim();
+            let trimmed = trim_encoded_whitespace(raw);
             let keep_trimmed =
                 trimmed.len() != raw.len() && percent_decode(trimmed).trim().chars().count() >= 8;
             [Some(raw), keep_trimmed.then_some(trimmed)].into_iter().flatten()
@@ -5130,6 +5200,11 @@ mod tests {
             ("token=%2520%2520%2520+", "remote:   three spaces", "remote:   three spaces"),
             ("token=%2520%2520%2520+", "remote: rejected '%20%20%20'", "…"),
             ("token=swordfish%FF+", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=+swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=+blue+bird+", "remote: rejected 'blue+bird'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue+river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue%20river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
             ("token=+abc?defg+", "remote: rejected 'abc?defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+abc;defg+", "remote: rejected 'abc;defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+", "no token here", "no token here"),
@@ -5143,6 +5218,8 @@ mod tests {
         // However long it is, what does not name it is shown.
         let long = format!("https://forge.test/token{}a1b2c3d4/app.git", "=".repeat(8192));
         assert_eq!(without_tokens_of(&long, "repository unavailable"), "repository unavailable");
+        assert_eq!(trim_encoded_whitespace("%+9swordfish%FF"), "%+9swordfish%FF");
+        assert_eq!(trim_encoded_whitespace(" %20swordfish%FF%C2%A0"), "swordfish%FF");
         assert_eq!(shown_address(asks), "https://forge.test/app.git?…");
         // Where the path ends, a token in it does too.
         for (end, shown) in [("?ref=x/app.git", "?…"), ("#mirror/app.git", "#…")] {

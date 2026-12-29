@@ -1085,7 +1085,7 @@ pub fn hc_error(machine: &str, error: HcError) -> String {
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => tempest_core::redact::without_secrets(&error.to_string()),
+        _ => tempest_core::hosts::shown_reason(&error.to_string()),
     }
 }
 
@@ -4848,12 +4848,14 @@ mod tests {
 
     #[test]
     fn what_the_core_says_is_shown_without_passwords() {
-        let error = HcError::Refused {
-            kind: "blocked".into(),
-            message: "Cannot open https://sam:demo-pass@example.test/repo".into(),
-        };
-        let said = hc_error("box", error);
-        assert!(said.contains("example.test/repo") && !said.contains("demo-pass"), "{said}");
+        for address in [
+            "https://sam:demo-pass@example.test/repo",
+            r"https:\/\/sam:demo-pass@example.test\/repo",
+        ] {
+            let message = format!("Cannot open {address}");
+            let said = hc_error("box", HcError::Refused { kind: "blocked".into(), message });
+            assert!(said.contains("example.test/repo") && !said.contains("demo-pass"), "{said}");
+        }
     }
 
     #[test]

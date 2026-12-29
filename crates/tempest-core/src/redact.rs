@@ -293,14 +293,35 @@ fn hide_with_unescaped(
 
 /// The address of a page, and nothing else, without its sign-in, its query and
 /// fragment, and the parts of its path that look like a token. Where its sign-in
-/// can be is known, so an `@` further on stays: `/package/@types/node`.
+/// can be is known, so an `@` further on stays: `/package/@types/node`. Another
+/// address in its path (`web.archive.org/web/…/https://…`) loses its own too.
 pub fn page_without_secrets(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return without_secrets(url);
+        return without_secrets_in_output(url);
     };
-    let (authority, path) = rest.split_at(rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len()));
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    format!("{scheme}://{}", without_query_and_tokens(&format!("{host}{path}")))
+    // As a browser reads it: `\` is `/`, and more of them than two say nothing.
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (address, asked) = rest.split_at(end);
+    let mut address = address.replace('\\', "/");
+    if !has_only_a_path(scheme) {
+        address = address.trim_start_matches('/').to_owned();
+    }
+    let mut follows_scheme = true;
+    let mut parts = Vec::new();
+    for part in address.split('/') {
+        let read = percent_decode(part);
+        let is_sign_in = |text: &str| {
+            text.rsplit_once('@').is_some_and(|(before, _)| follows_scheme || before.contains(':'))
+        };
+        parts.push(match part.rsplit_once('@') {
+            Some((_, host)) if is_sign_in(part) => host,
+            _ if is_sign_in(&read) => "…",
+            _ => part,
+        });
+        // One slash can have been lost of an address within: `https:/name`.
+        follows_scheme = part.ends_with(':') || part.is_empty() && follows_scheme;
+    }
+    format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)))
 }
 
 /// [`without_secrets`], for what a script printed, or a name that can be
@@ -396,6 +417,15 @@ mod tests {
             ("https://npm.test/package/@types/node", "https://npm.test/package/@types/node"),
             ("http://localhost:5173/", "http://localhost:5173/"),
             ("not a url", "not a url"),
+            ("https:///sam:pw@x.test/a", "https://x.test/a"),
+            (r"https://x.test\a1b2c3d4e5f6a7b8c9d0", "https://x.test/…"),
+            (r"https://sam:pw@x.test\a", "https://x.test/a"),
+            (
+                "https://web.test/2020/https://sam:pw@x.test/a",
+                "https://web.test/2020/https://x.test/a",
+            ),
+            ("https://web.test/https:/token@x.test/a", "https://web.test/https:/x.test/a"),
+            ("https://web.test/https%3A%2F%2Fsam%3Apw%40x.test", "https://web.test/…"),
         ] {
             assert_eq!(page_without_secrets(url), shown, "{url}");
         }

@@ -2393,9 +2393,9 @@ impl AppCore {
         }
         let worktree = self.pr_worktree_path_for_detail(url, Some(detail));
         let key = pr_key(url);
-        // One a session only mentioned is not watched for that. Once a worktree
-        // turns out to be its own, it is at the next poll.
-        if worktree.is_none() && self.pr_work.only_mentioned.contains(&key) {
+        // One a session only mentioned is not watched for that, whatever branch
+        // is checked out: only once it is known to be a worktree's own.
+        if self.pr_work.only_mentioned.contains(&key) && self.pr_worktree_path(url).is_none() {
             return false;
         }
         let has_origin_for_worktree = worktree.as_deref().is_some_and(|wt| {
@@ -4410,7 +4410,9 @@ esac
         let core = view.read_with(cx, |app, _| app.core.clone());
         let branch = "feature/login";
         git(&scratch.repo, &["checkout", "-q", "-b", branch]);
-        git(&scratch.repo, &["remote", "add", "origin", "git@github.com:Acme/Mobile.git"]);
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/mirror/mobile"]);
+        let pushed_to = "git@github.com:Acme/Mobile.git";
+        git(&scratch.repo, &["remote", "set-url", "--push", "origin", pushed_to]);
         core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
         eventually(cx, "the branch and remotes are read", |cx| {
             core.read_with(cx, |core, _| {
@@ -4419,7 +4421,7 @@ esac
                     && core.repo_remotes.values().any(|slugs| !slugs.is_empty())
             })
         });
-        core.update(cx, |core, _| {
+        core.update(cx, |core, cx| {
             let found = |core: &super::AppCore, owner: &str, repo: &str| {
                 let mut detail = pr(7, "me", "2026-12-04T10:05:00Z");
                 (detail.owner, detail.repo) = (owner.to_owned(), repo.to_owned());
@@ -4430,8 +4432,36 @@ esac
             assert_eq!(found(core, "acme", "server"), None);
             assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
             // Not known yet: no reason to take it for that one.
-            core.repo_remotes.clear();
+            let remotes = std::mem::take(&mut core.repo_remotes);
             assert_eq!(found(core, "acme", "mobile"), None);
+            core.repo_remotes = remotes;
+
+            // Nor does the branch make one just mentioned the session's own.
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: Some(true),
+                auto_archive: None,
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+            for (number, is_watched) in [(8, false), (9, true)] {
+                let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = ("acme".to_owned(), "mobile".to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/acme/mobile/pull/{number}");
+                if !is_watched {
+                    core.note_mentioned_prs(std::slice::from_ref(&url), cx);
+                }
+                core.apply_pr_defaults(&url, &detail, cx);
+                let watch = core.pr_watch.get(&url);
+                assert_eq!((watch.auto_fix, watch.merge_when_ready), (is_watched, is_watched));
+            }
+        });
+        // One whose remotes can no longer be read is of no repository.
+        std::fs::rename(scratch.repo.join(".git"), scratch.repo.join("gone")).unwrap();
+        core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
+        eventually(cx, "the remotes are forgotten", |cx| {
+            core.read_with(cx, |core, _| core.repo_remotes.values().all(Vec::is_empty))
         });
     }
 

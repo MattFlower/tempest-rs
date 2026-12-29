@@ -211,7 +211,7 @@ fn display_path(path: &str, cwd: &str, home: &str) -> String {
 
 /// An address as its host and the rest, without what in it may be secret.
 fn url_label(url: &str) -> (String, String) {
-    let url = tempest_core::redact::page_without_secrets(url);
+    let url = tempest_core::url_utils::page_without_secrets(url);
     let Some((_, after)) = url.split_once("://") else {
         return (url, String::new());
     };
@@ -1675,12 +1675,9 @@ impl SessionPanel {
                             cx.emit(Self::open_url_event(url.clone(), event))
                         }))
                         .child(div().flex_none().text_color(theme::overlay()).child("search"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .child(tempest_core::redact::without_secrets(&source.target)),
-                        )
+                        .child(div().flex_1().truncate().child(
+                            tempest_core::url_utils::without_secrets_in_output(&source.target),
+                        ))
                 }
                 SourceKind::Fetch => {
                     let (host, rest) = url_label(&source.target);

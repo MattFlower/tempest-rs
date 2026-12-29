@@ -195,6 +195,12 @@ pub fn found_folder(path: &str, printed: &str) -> String {
     without_last_slash(if is_found { last } else { path }).to_owned()
 }
 
+/// What a host, or herdr-core about one, gave as the reason something failed, to
+/// be shown: it can have an address in it, and so a password.
+pub fn shown_reason(said: &str) -> String {
+    crate::redact::without_secrets_in_output(said)
+}
+
 /// `ssh://<machine>/<absolute path there>`, with a `/` before the drive on a
 /// machine that runs Windows (`ssh://box/C:/Users/me`); none for a name or a
 /// path that would not survive the round trip.

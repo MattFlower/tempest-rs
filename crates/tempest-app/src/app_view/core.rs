@@ -98,21 +98,18 @@ pub(super) enum SidebarInfoUpdate {
     Remotes(Vec<String>),
 }
 
-/// The GitHub repositories (`owner/repo`, in lower case) of the remotes of the
-/// repositories at `paths`. Those that cannot be read are left out.
+/// The GitHub repositories (`owner/repo`, in lower case) of the remotes, those
+/// pushed to among them, of the repositories at `paths`. None of one that cannot
+/// be read: what was read before may no longer be so.
 fn repo_remotes(
     tools: &tempest_core::pr::Tools,
     paths: impl IntoIterator<Item = String>,
 ) -> Vec<(String, SidebarInfoUpdate)> {
     let of = |path: String| {
-        let remotes =
-            tempest_core::pr::list_repo_remotes(tools, std::path::Path::new(&path)).ok()?;
-        let lines: Vec<String> =
-            remotes.into_iter().map(|(name, url)| format!("{name} {url}")).collect();
-        let slugs = tempest_core::pr::review::parse_remote_slugs(&lines.join("\n"));
-        Some((path, SidebarInfoUpdate::Remotes(slugs)))
+        let slugs = tempest_core::pr::review::repo_slugs(tools, std::path::Path::new(&path));
+        (path, SidebarInfoUpdate::Remotes(slugs))
     };
-    paths.into_iter().filter_map(of).collect()
+    paths.into_iter().map(of).collect()
 }
 
 struct HostTimestampBatches {

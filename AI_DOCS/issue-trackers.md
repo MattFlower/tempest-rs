@@ -253,9 +253,19 @@ only: a worktree someone asks for is made where they asked.
 - **The numbers shown count it too** (`AppCore::taken_ticket_places`: "Auto 1/2"
   in the sidebar, "1/2 active" in Settings), by the same rule (`is_seen_to`).
   They are drawn from `LaunchesOnRecord`, a copy in memory, as the records are on
-  disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, at
-  the end of a poll, and when `list_started_launches` drops a record. A poll does
-  not go by this copy: it can be a few seconds old.
+  disk. It is read at startup, with the issue links every `SIDEBAR_REFRESH`, on
+  `refresh_worktrees` and `sync_host_repos`, at the end of a poll, and when
+  `list_started_launches` drops a record. A poll does not go by this copy: it
+  can be a few seconds old.
+- **No agent tab is added while an unstarted launch stays on record.** When
+  pickup cannot start a ticket's agent and cannot take the worktree back either,
+  it leaves the launch on record without adding an unstarted agent tab, so a
+  later check that resumes it does not leave a second agent tab beside the first
+  (only a launch that could not be written to disk still seeds a tab with the
+  prompt, as nothing will resume it). Opening a worktree whose unstarted launch
+  is on record (`LaunchesOnRecord::has_unstarted`, covering both local and host
+  launches) opens a shell instead of the configured default agent, so it does
+  not start an unprompted agent that recovery would count as the ticket's.
 - **A reading of the disk can come in late**, after a link was added or removed.
   `IssueLinks` (`issue_links.rs`) is the copy in memory of `issue-links.json`. A
   change is made there as of when it was on disk (`linked_at`, `link_moved_at`,
@@ -444,9 +454,10 @@ place that makes a prompt from an issue does three things:
 - **A launch that cannot be recorded is not begun**, on a full disk say: nothing
   would start its agent if Tempest ended. Its worktree is taken back and its
   ticket given back before it is prepared on a host or an image is copied. If the
-  worktree cannot be taken back, it is prepared and the agent is started without
-  the images, and both it and the user are told. Either way the poll takes no
-  other ticket, whose launch could not be recorded either. On a host the launch
+  worktree cannot be taken back, the agent is started at once without running a
+  host prepare script or copying images, and both it and the user are told what
+  was skipped. Either way the poll takes no other ticket, whose launch could not
+  be recorded either. On a host the launch
   is only recorded as unstarted with its mark in `linear-unstarted-launches/`,
   and nothing later adds an unstarted record that is not there
   (`PendingLinearLaunch::record`). Once its agent has actually started,

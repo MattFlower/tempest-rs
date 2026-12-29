@@ -37,44 +37,54 @@ pub fn stale_ref_message(element_ref: &str) -> String {
 /// PTY. As in a terminal, CAN and SUB end a sequence, and what follows them stays.
 pub fn strip_terminal_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        // What follows the ESC, or would in the 7-bit form.
-        let kind = match c {
-            '\x1b' => chars.next(),
-            '\u{90}' => Some('P'),
-            '\u{98}' => Some('X'),
-            '\u{9b}' => Some('['),
-            '\u{9d}' => Some(']'),
-            '\u{9e}' => Some('^'),
-            '\u{9f}' => Some('_'),
-            c => {
-                if matches!(c, '\n' | '\t') || !c.is_control() {
-                    out.push(c);
-                }
-                continue;
-            }
-        };
-        match kind {
-            // CSI: up to a final byte, or CAN / SUB.
-            Some('[') => {
-                chars.by_ref().find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
-            }
-            // OSC / DCS / APC / PM / SOS: up to BEL, ST (ESC \ or U+009C), or CAN / SUB.
-            Some(']' | 'P' | '_' | '^' | 'X') => {
-                while let Some(c) = chars.next() {
-                    if matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a')
-                        || c == '\x1b' && chars.next_if_eq(&'\\').is_some()
-                    {
-                        break;
-                    }
-                }
-            }
-            // Any other is the ESC and that one character.
-            _ => {}
-        }
+    let mut rest = input;
+    while !rest.is_empty() {
+        let (len, kept) = strip_next(rest);
+        out.extend(kept);
+        rest = &rest[len..];
     }
     out
+}
+
+/// What [`strip_terminal_escapes`] makes of the start of `text`: how long the
+/// character or escape sequence there is, and the character it leaves of it.
+pub fn strip_next(text: &str) -> (usize, Option<char>) {
+    let mut chars = text.chars();
+    // What follows the ESC, or would in the 7-bit form.
+    let kind = match chars.next() {
+        Some('\x1b') => chars.next(),
+        Some('\u{90}') => Some('P'),
+        Some('\u{98}') => Some('X'),
+        Some('\u{9b}') => Some('['),
+        Some('\u{9d}') => Some(']'),
+        Some('\u{9e}') => Some('^'),
+        Some('\u{9f}') => Some('_'),
+        c => {
+            let kept = c.filter(|c| matches!(c, '\n' | '\t') || !c.is_control());
+            return (c.map_or(0, char::len_utf8), kept);
+        }
+    };
+    match kind {
+        // CSI: up to a final byte, or CAN / SUB.
+        Some('[') => {
+            chars.find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
+        }
+        // OSC / DCS / APC / PM / SOS: up to BEL, ST (ESC \ or U+009C), or CAN / SUB.
+        Some(']' | 'P' | '_' | '^' | 'X') => {
+            while let Some(c) = chars.next() {
+                if matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a') {
+                    break;
+                }
+                if c == '\x1b' && chars.as_str().starts_with('\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        // Any other is the ESC and that one character.
+        _ => {}
+    }
+    (text.len() - chars.as_str().len(), None)
 }
 
 /// Neutralize embedded delimiter markers and strip control/escape sequences,

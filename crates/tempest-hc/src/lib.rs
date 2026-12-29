@@ -283,7 +283,7 @@ impl Machine {
 pub struct MachineList {
     pub machines: Vec<Machine>,
     /// Those left out of `machines`, as this version cannot read them or their name
-    /// is empty, which is no machine's name: the name of each, if it has one that
+    /// is blank, which is no machine's name: the name of each, if it has one that
     /// can be read.
     pub unread: Vec<Option<String>>,
 }
@@ -295,7 +295,7 @@ impl MachineList {
         let entries = answer["machines"].as_array().ok_or_else(Self::not_said)?;
         let mut list = Self::default();
         for entry in entries {
-            let name = entry["name"].as_str().filter(|name| !name.is_empty());
+            let name = entry["name"].as_str().filter(|name| !name.trim().is_empty());
             match HcClient::machine(entry.clone()) {
                 Ok(machine) if name.is_some() => list.machines.push(machine),
                 _ => list.unread.push(name.map(str::to_owned)),
@@ -2180,6 +2180,8 @@ mod tests {
             json!({ "name": "", "state": "connected" }),
             // All of this one can be read, but no machine is called that.
             json!({ "name": "", "target": "me@vps", "state": "connected" }),
+            json!({ "name": " ", "target": "me@vps", "state": "connected" }),
+            json!({ "name": " \t", "state": "connected" }),
             json!(null),
         ] {
             let list = read(nameless);

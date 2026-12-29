@@ -8520,6 +8520,9 @@ mod tests {
         const EMPTY_NAME: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":""}]}"#);
         const EMPTY_NAME_WITH_TARGET: Spoilt =
             Spoilt::Replaced(r#"{"machines":[{"name":"","target":"me@box"}]}"#);
+        const BLANK_NAME: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":" ","target":"me@box","state":"connected"}]}"#,
+        );
         const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
         // They can be read, but not whether they are connected.
         const BOX_STATELESS: Spoilt =
@@ -8591,6 +8594,7 @@ mod tests {
             ([Some(EMPTY_NAME), None], not_said),
             ([Some(EMPTY_NAME_WITH_TARGET), None], not_said),
             ([None, Some(EMPTY_NAME_WITH_TARGET)], not_said),
+            ([Some(BLANK_NAME), None], not_said),
             ([Some(BOX_STATELESS), None], not_said),
             ([Some(BOX_IN_A_NEW_STATE), None], not_said),
             // Another host can be read, but will not do.
@@ -8651,6 +8655,7 @@ mod tests {
             (NAMELESS, false),
             (EMPTY_NAME, false),
             (EMPTY_NAME_WITH_TARGET, false),
+            (BLANK_NAME, false),
             (BOX_STATELESS, false),
             (VPS_UNREAD, true),
             (NOBODY, true),

@@ -7148,6 +7148,8 @@ may_lose_changes,
                         } else {
                             // The rest went before its script ran (`release_worktree`).
                             this.forget_for_good(&worktree.path, cx);
+                            let issue = archived.removed_issue_link.as_ref();
+                            this.issue_links.remove_for_good(&worktree.path, issue);
                             (std::collections::HashSet::new(), false)
                         };
                         this.unbind_pr_watches_for_worktree(&worktree.path, cx);

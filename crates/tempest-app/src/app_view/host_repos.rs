@@ -2767,6 +2767,11 @@ mod tests {
         });
     }
 
+    /// The issues of worktrees, from JSON as in `issue-links.json`.
+    fn links_from(json: serde_json::Value) -> super::super::issue_links::IssueLinks {
+        serde_json::from_value::<BTreeMap<_, _>>(json).unwrap().into()
+    }
+
     /// Tempest makes a worktree where one of another repository was, before the
     /// regular check has found that one gone.
     #[gpui_kit::test]
@@ -2788,7 +2793,7 @@ mod tests {
                         "source": "linear", "number": 1, "title": "A bug", "identifier": "TEM-1",
                         "url": "https://linear.app/tempest-rs/issue/TEM-1",
                     } });
-                    core.issue_links = serde_json::from_value(link).unwrap();
+                    core.issue_links = links_from(link);
                 });
                 task_is_made(app, listing(start, 2, &["/r", "/w/task"]), list_error, window, cx);
                 let core = app.core.read(cx);
@@ -3128,7 +3133,7 @@ mod tests {
             } });
             std::fs::write(paths.issue_links_file(), links.to_string()).unwrap();
             core.update(cx, |core, _| {
-                core.issue_links = serde_json::from_value(links).unwrap();
+                core.issue_links = links_from(links);
                 core.discovered_branch_heads.insert(task.clone(), Some("task".into()));
                 let watch = core.pr_watch.entry(pull);
                 watch.auto_archive = true;
@@ -3389,14 +3394,13 @@ mod tests {
         //    is not that one's.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.issue_links = serde_json::from_value(serde_json::json!({ &task: {
+                core.issue_links = links_from(serde_json::json!({ &task: {
                     "source": "linear",
                     "number": 17,
                     "title": "A bug",
                     "url": "https://linear.app/tempest-rs/issue/TEM-17",
                     "identifier": "TEM-17",
-                } }))
-                .unwrap();
+                } }));
             })
         });
         std::fs::remove_dir_all(&by_git).unwrap();

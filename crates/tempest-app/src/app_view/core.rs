@@ -33,6 +33,7 @@ use tempest_hc::{HcNotice, HcTerminal};
 use tempest_term::hosted::SessionHost;
 use tempest_term::osc::ProgressState;
 
+use super::issue_links::IssueLinksOnDisk;
 #[cfg(test)]
 use super::load;
 use super::ticket_hosts::{
@@ -584,7 +585,7 @@ pub(crate) struct AppCore {
     pub(super) keep_phase2_gate:
         Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
-    pub(super) issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
+    pub(super) issue_links: super::issue_links::IssueLinks,
     pub(super) pr_checkouts: BTreeMap<String, tempest_core::worktree::PrCheckoutLink>,
     /// Ask Linear and ptrack about issues for New Worktree's From Linear and
     /// From ptrack; tests give stand-ins.
@@ -944,7 +945,21 @@ impl AppCore {
             return;
         }
         let paths = self.paths.clone();
-        cx.background_executor().spawn(async move { forget_links(&paths, &linked) }).detach();
+        let forgotten = cx.background_executor().spawn(async move {
+            forget_links(&paths, &linked);
+            linked
+        });
+        cx.spawn(async move |this, cx| {
+            let linked = forgotten.await;
+            let _ = this.update(cx, |this, cx| {
+                for (path, issue) in &linked {
+                    if this.issue_links.remove_for_good(path, Some(issue)) {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Forget what was known of worktrees that are gone from their hosts, where
@@ -1197,7 +1212,7 @@ impl AppCore {
             #[cfg(test)]
             keep_phase2_gate: None,
             repo_settings: HashMap::new(),
-            issue_links: BTreeMap::new(),
+            issue_links: Default::default(),
             pr_checkouts: BTreeMap::new(),
             trackers,
             linear_settings: Default::default(),
@@ -3266,7 +3281,7 @@ impl AppCore {
         self.moved_worktrees = moved_worktrees;
         self.fan_out_runs = fan_out_runs;
         self.computer.available = computer_included;
-        self.issue_links = issue_links;
+        self.issue_links.show(issue_links);
         self.show_launches_on_record(launches_on_record, cx);
         self.pr_checkouts = pr_checkouts;
         self.diff_comments.merge_from_disk(diff_comments);
@@ -3533,8 +3548,7 @@ impl AppCore {
                             infos.extend(collect_host_worktree_timestamps(host_batches));
                             // Before the links: a ticket is linked first.
                             let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
-                            let issue_links =
-                                tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                            let issue_links = IssueLinksOnDisk::read(&paths);
                             let pr_checkouts =
                                 tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
                             (changes, repos, infos, on_record, issue_links, pr_checkouts)
@@ -3551,9 +3565,7 @@ impl AppCore {
                     // Runs end and survivors appear without the app's doing.
                     this.refresh_gardening(cx);
                     this.show_launches_on_record(on_record, cx);
-                    if this.issue_links != issue_links {
-                        this.issue_links = issue_links;
-                    }
+                    this.issue_links.show(issue_links);
                     if this.pr_checkouts != pr_checkouts {
                         this.pr_checkouts = pr_checkouts;
                         this.nudge_branch_pr_discovery();
@@ -3897,7 +3909,7 @@ impl AppCore {
                         let mut manager = manager.lock();
                         (manager.check_for_worktree_changes(), manager.repos())
                     };
-                    let links = tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                    let links = IssueLinksOnDisk::read(&paths);
                     let pr_checkouts =
                         tempest_core::worktree::PrCheckoutStore::load(&paths).all().clone();
                     (changes, repos, links, pr_checkouts)
@@ -3922,10 +3934,7 @@ impl AppCore {
                     this.worktrees.insert(repo_id, worktrees);
                 }
                 this.reload_fan_out_runs(cx);
-                if this.issue_links != issue_links {
-                    this.issue_links = issue_links;
-                    changed = true;
-                }
+                changed |= this.issue_links.show(issue_links);
                 let mut pr_checkouts_changed = false;
                 if this.pr_checkouts != pr_checkouts {
                     this.pr_checkouts = pr_checkouts;

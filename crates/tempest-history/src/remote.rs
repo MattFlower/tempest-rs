@@ -34,10 +34,13 @@ const CHUNK: usize = 4 << 20;
 const CHUNKS_PER_LOOK: usize = 4;
 /// Largest compressed rollout, or set of a Vibe session's files, read.
 const MAX_WHOLE: usize = 64 << 20;
-/// Checkpoints of a Vibe session asked for at first: the newest may be half
-/// written. All of them are if none of these is any use.
+/// Checkpoints of a Vibe session asked for at once, the newest first: it may be
+/// half written, and older ones are asked for only if none of these is any use.
 const CHECKPOINTS: usize = 3;
-const ALL_CHECKPOINTS: usize = 1_000_000_000;
+/// How often a look begins again when a Vibe session's files were replaced.
+const VIBE_TRIES: usize = 3;
+/// Most parts of files asked for at once.
+const MAX_PARTS: usize = 200;
 const MAX_CACHED: usize = 24;
 const MAX_PLANS: usize = 40;
 /// How long plan files are taken to be as they were last seen.
@@ -110,41 +113,39 @@ exit 0
 "#;
 
 /// `$1` session id, `$2` the folder found before, `$3` the stamp seen before,
-/// `$4` where to go on, `$5` most to send now, `$6` most to send in all, `$7`
-/// how many checkpoints to send, of which the newest that is any use counts. After
-/// [`WHO`]: the session's folder, its stamp and, if that is another one, the
-/// size of its files, how many checkpoints were left out (none if not above 0)
-/// and a part of the files, each as `size name` and its bytes.
-/// Without a folder: an empty line, and the `meta.json` of those that may be it
-/// in the same form, for [`pick_vibe`].
+/// `$4` most to send. After [`WHO`]: the session's folder, its stamp and, if
+/// that is another one, its files as `inode size name`, checkpoints last and the
+/// newest last of them. Without a folder: an empty line, and of those that may
+/// be it the `meta.json` and the `listing-summary.json`, each as `size folder`
+/// and its bytes, for [`pick_vibe`].
 const VIBE: &str = r#"
-id=$1 dir=$2 seen=$3 from=$4 cap=$5 most=$6 keep=$7
+id=$1 dir=$2 seen=$3 cap=$4
 root="${VIBE_HOME:-$HOME/.vibe}/logs/session"
+size() { if [ -f "$1" ]; then printf '%s' $(($(wc -c < "$1"))); else printf 0; fi; }
 if [ -d "$root/unified/$id" ]; then dir="$root/unified/$id"; fi
 if [ -z "$dir" ] || ! cd -- "$dir" 2>/dev/null; then
   printf '\n'
   short=$(printf '%s' "$id" | cut -c1-8)
   for d in "$root"/session_*; do
     [ -d "$d" ] || continue
-    size=0
-    if [ -f "$d/meta.json" ]; then size=$(($(wc -c < "$d/meta.json"))); fi
     case "$d" in
     *"_$id"|*"_$short") ;;
-    *) grep -Eqs -e "$id" -e '"session_id"[[:space:]]*:[[:space:]]*"[^"]*\\' "$d/meta.json" || continue ;;
+    *) grep -Eqs -e "$id" -e '"session_id"[[:space:]]*:[[:space:]]*"[^"]*\\' "$d/meta.json" "$d/listing-summary.json" || continue ;;
     esac
-    [ "$size" -le "$cap" ] || continue
-    cap=$((cap - size))
-    printf '%s %s\n' "$size" "$d"
-    [ "$size" -eq 0 ] || head -c "$size" "$d/meta.json"
+    a=$(size "$d/meta.json") b=$(size "$d/listing-summary.json")
+    # One too large to send does not keep the other from telling.
+    [ "$a" -le "$cap" ] || a=0
+    [ $((a + b)) -le "$cap" ] || b=0
+    cap=$((cap - a - b))
+    printf '%s %s\n' "$a" "$d"
+    [ "$a" -eq 0 ] || head -c "$a" "$d/meta.json"
+    printf '%s %s\n' "$b" "$d"
+    [ "$b" -eq 0 ] || head -c "$b" "$d/listing-summary.json"
   done
   exit 0
 fi
 set --
-for f in meta.json listing-summary.json CURRENT messages.jsonl journal/*.jsonl; do
-  [ -f "$f" ] && set -- "$@" "$f"
-done
-others=$#
-for f in generations/*/checkpoint.json; do
+for f in meta.json listing-summary.json CURRENT messages.jsonl journal/*.jsonl generations/*/checkpoint.json; do
   [ -f "$f" ] && set -- "$@" "$f"
 done
 stamp=
@@ -154,21 +155,24 @@ fi
 one "$dir"
 one "$stamp"
 [ "$stamp" = "$seen" ] && exit 0
-at=0 last=$(($# - keep)) left=$(($# - keep - others))
-for f do
-  shift
-  at=$((at + 1))
-  if [ "$at" -le "$others" ] || [ "$at" -gt "$last" ]; then set -- "$@" "$f"; fi
+[ "$#" -eq 0 ] || stat -L -c '%i %s %n' "$@" 2>/dev/null || stat -L -f '%i %z %N' "$@"
+exit 0
+"#;
+
+/// `$1` a session's folder, then `inode size from length name` of each part
+/// wanted. After [`WHO`]: the parts, up to one that is no longer there, and
+/// after the last of a file the `cksum` of its first `size` bytes: a file that
+/// only grew still has them, and one written over between two parts does not.
+const VIBE_PARTS: &str = r#"
+cd -- "$1" 2>/dev/null || exit 0
+shift
+while [ "$#" -ge 5 ]; do
+  s=$(stat -L -c '%i %s' "$5" 2>/dev/null || stat -L -f '%i %z' "$5" 2>/dev/null) || exit 0
+  [ "${s%% *}" = "$1" ] && [ "${s##* }" -ge "$2" ] || exit 0
+  tail -c "+$(($3 + 1))" "$5" | head -c "$4"
+  [ "$(($3 + $4))" -lt "$2" ] || head -c "$2" "$5" | cksum
+  shift 5
 done
-total=0
-for f do total=$((total + $(wc -c < "$f"))); done
-printf '%s %s\n' "$total" "$left"
-[ "$total" -le "$most" ] || exit 0
-for f do
-  size=$(($(wc -c < "$f")))
-  printf '%s %s\n' "$size" "$f"
-  head -c "$size" "$f"
-done | tail -c "+$((from + 1))" | head -c "$cap"
 exit 0
 "#;
 
@@ -236,6 +240,8 @@ impl Default for RemoteService {
 
 #[derive(Default)]
 struct Session {
+    /// A Vibe folder that does not say whose it is.
+    by_name: bool,
     machine: Option<Machine>,
     /// The transcript there, and which file it was.
     path: String,
@@ -408,7 +414,7 @@ impl Session {
         chunks: usize,
     ) -> Result<(), String> {
         if kind == AgentKind::Vibe {
-            return self.read_vibe(run, id, &request.workspace_path, CHECKPOINTS);
+            return self.read_vibe(run, id, &request.workspace_path);
         }
         let project = claude_project(&request.workspace_path);
         let script = format!("{WHO}{TRANSCRIPT}");
@@ -538,97 +544,97 @@ impl Session {
         read
     }
 
-    /// Vibe rewrites its files, so a changed session is read again whole.
-    fn read_vibe(
-        &mut self,
-        run: &RunScript,
-        id: &str,
-        folder: &str,
-        checkpoints: usize,
-    ) -> Result<(), String> {
+    /// Vibe rewrites its files, so a changed session is read again whole: as it
+    /// was when its files were listed, whatever is added to them meanwhile.
+    fn read_vibe(&mut self, run: &RunScript, id: &str, folder: &str) -> Result<(), String> {
+        for _ in 0..VIBE_TRIES {
+            if self.read_vibe_once(run, id, folder)? {
+                return Ok(());
+            }
+        }
+        Err("The session is changing too quickly to be read.".to_owned())
+    }
+
+    /// Whether that worked: not if a file was replaced on the way.
+    fn read_vibe_once(&mut self, run: &RunScript, id: &str, folder: &str) -> Result<bool, String> {
         let script = format!("{WHO}{VIBE}");
-        let (cap, most) = (CHUNK.to_string(), MAX_WHOLE.to_string());
-        let mut path = self.path.clone();
-        let mut stamp = None;
-        let mut more;
-        let mut other = false;
-        let mut files: Vec<u8> = Vec::new();
-        loop {
-            let keep = checkpoints.to_string();
-            let from = files.len().to_string();
-            let answer = run(&script, &[id, &path, &self.inode, &from, &cap, &most, &keep])?;
+        let cap = CHUNK.to_string();
+        // One found by its name alone gives way to one that says it is it.
+        let mut path = if self.by_name { String::new() } else { self.path.clone() };
+        let (stamp, listed) = loop {
+            let answer = run(&script, &[id, &path, &self.inode, &cap])?;
             let mut rest = answer.as_slice();
             if self.is_another(take_machine(&mut rest).ok_or_else(garbled)?) {
                 self.forget(folder);
-                // Once is a name given away; more is no one machine to read from.
-                if std::mem::replace(&mut other, true) {
-                    return Err(garbled());
-                }
-                (path, stamp) = (String::new(), None);
-                files.clear();
-                continue;
+                return Ok(false);
             }
             let found = take_line(&mut rest).ok_or_else(garbled)?;
             if found.is_empty() {
                 match pick_vibe(rest, id) {
                     // Not twice: it was there a moment ago.
                     Some(dir) if dir != path => path = dir,
-                    Some(_) => return Err(garbled()),
+                    Some(_) => return Ok(false),
                     None => {
                         self.no_transcript(folder);
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 continue;
             }
             let seen = take_line(&mut rest).ok_or_else(garbled)?;
-            if stamp.is_none() && found == self.path && seen == self.inode {
+            if found == self.path && seen == self.inode {
                 self.caught_up = true;
-                return Ok(());
+                return Ok(true);
             }
-            if stamp.as_ref().is_some_and(|stamp| *stamp != seen) {
-                // Written to meanwhile: from its start in the next look.
-                self.caught_up = false;
-                return Ok(());
+            path = found;
+            let mut listed = Vec::new();
+            while let Some(line) = take_line(&mut rest) {
+                listed.push(VibeFile::parse(&line).ok_or_else(garbled)?);
             }
-            let sizes = take_line(&mut rest).ok_or_else(garbled)?;
-            let (total, left_out) = sizes.split_once(' ').ok_or_else(garbled)?;
-            more = left_out.parse::<i64>().map_err(|_| garbled())? > 0;
-            if total.parse::<usize>().map_err(|_| garbled())? > MAX_WHOLE {
-                return Err(too_large());
-            }
-            (path, stamp) = (found, Some(seen));
-            files.extend_from_slice(rest);
-            if rest.len() < CHUNK {
-                break;
-            }
-            if files.len() > 2 * MAX_WHOLE {
-                return Err(garbled());
-            }
-        }
+            break (seen, listed);
+        };
+        let (mut checkpoints, others): (Vec<_>, Vec<_>) =
+            listed.into_iter().partition(|file| file.name.starts_with("generations/"));
         // For this user alone, whatever the temporary folder and umask are.
         let mut private = tempfile::Builder::new();
         #[cfg(unix)]
         private.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let dir = private.tempdir().map_err(|error| error.to_string())?;
-        let mut rest = files.as_slice();
-        while !rest.is_empty() {
-            let (name, content) = take_file(&mut rest).ok_or_else(garbled)?;
-            let Some(file) = vibe_file(dir.path(), &name) else {
-                return Err(garbled());
-            };
-            let written = file
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(&file, content));
-            written.map_err(|error| error.to_string())?;
-        }
-        let all = !more || checkpoints == ALL_CHECKPOINTS;
-        let Some(messages) = vibe::parse_session_files(dir.path(), all) else {
-            return self.read_vibe(run, id, folder, ALL_CHECKPOINTS);
+        let mut left = MAX_WHOLE;
+        let mut wanted = others;
+        let messages = loop {
+            let newest = checkpoints.len().saturating_sub(CHECKPOINTS);
+            let mut more = checkpoints.split_off(newest);
+            wanted.append(&mut more);
+            let size = wanted.iter().fold(0, |sum: usize, file| sum.saturating_add(file.size));
+            if size > left && left == MAX_WHOLE {
+                return Err(too_large());
+            }
+            // Older checkpoints too large to look at are as good as none.
+            let fits = size <= left;
+            if fits {
+                left -= size;
+                if !self.fetch_vibe(run, &path, folder, &wanted, dir.path())? {
+                    return Ok(false);
+                }
+            }
+            wanted.clear();
+            let all = checkpoints.is_empty() || !fits;
+            if let Some(messages) = vibe::parse_session_files(dir.path(), all) {
+                break messages;
+            }
         };
-        self.restart(path, stamp.unwrap_or_default(), folder);
-        if let Some(cwd) = vibe::read_session_meta(dir.path()).cwd.filter(|c| c.starts_with('/')) {
+        let meta = vibe::read_session_meta(dir.path());
+        // Found by its name before it said whose it is: look for the right one.
+        let is_unified = path.ends_with(&format!("/unified/{id}"));
+        let by_name = !is_unified && meta.session_id.is_none();
+        if !is_unified && meta.session_id.is_some_and(|found| found != id) {
+            self.no_transcript(folder);
+            return Ok(false);
+        }
+        self.restart(path, stamp, folder);
+        self.by_name = by_name;
+        if let Some(cwd) = meta.cwd.filter(|c| c.starts_with('/')) {
             self.acc.cwd = Some(cwd);
         }
         for message in messages {
@@ -636,8 +642,78 @@ impl Session {
         }
         self.caught_up = true;
         // Counts as read on, for the plans.
-        self.offset = files.len() as u64;
-        Ok(())
+        self.offset = (MAX_WHOLE - left) as u64;
+        Ok(true)
+    }
+
+    /// Copy a session's files below `dir`, each as long as it was when listed.
+    /// Not if one of them no longer begins with that, or the machine is another.
+    fn fetch_vibe(
+        &mut self,
+        run: &RunScript,
+        path: &str,
+        folder: &str,
+        files: &[VibeFile],
+        dir: &Path,
+    ) -> Result<bool, String> {
+        // `(file, from, length)`, as many at once as one answer holds.
+        let mut asks: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new()];
+        let mut room = CHUNK;
+        for (index, file) in files.iter().enumerate() {
+            let mut from = 0;
+            while from < file.size {
+                if room == 0 || asks.last().is_some_and(|parts| parts.len() == MAX_PARTS) {
+                    asks.push(Vec::new());
+                    room = CHUNK;
+                }
+                let length = room.min(file.size - from);
+                if let Some(parts) = asks.last_mut() {
+                    parts.push((index, from, length));
+                }
+                from += length;
+                room -= length;
+            }
+        }
+        let script = format!("{WHO}{VIBE_PARTS}");
+        let mut contents = vec![Vec::new(); files.len()];
+        for parts in asks.iter().filter(|parts| !parts.is_empty()) {
+            let mut args = vec![path.to_owned()];
+            for (index, from, length) in parts {
+                let file = &files[*index];
+                args.extend([file.inode.clone(), file.size.to_string()]);
+                args.extend([from.to_string(), length.to_string()]);
+                args.push(file.name.clone());
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let answer = run(&script, &args)?;
+            let mut rest = answer.as_slice();
+            if self.is_another(take_machine(&mut rest).ok_or_else(garbled)?) {
+                self.forget(folder);
+                return Ok(false);
+            }
+            for (index, _, length) in parts {
+                let Some((part, after)) = rest.split_at_checked(*length) else {
+                    return Ok(false);
+                };
+                let content = &mut contents[*index];
+                content.extend_from_slice(part);
+                rest = after;
+                if content.len() == files[*index].size {
+                    let sum = take_line(&mut rest).ok_or_else(garbled)?;
+                    if sum.split(' ').next() != Some(cksum(content).to_string().as_str()) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        for (file, content) in files.iter().zip(contents) {
+            let copy = vibe_file(dir, &file.name).ok_or_else(garbled)?;
+            copy.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&copy, content))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(true)
     }
 
     /// Look for the plan files the session wrote, unless that was just done.
@@ -695,22 +771,72 @@ impl Session {
     }
 }
 
-/// Which of the folders a host names is the session's, as
-/// [`vibe::resolve_session_dir`] decides it: by the id its `meta.json` has at
-/// the top, or by its name if that has none.
+/// What `cksum` says of some bytes: the CRC of POSIX, which takes in their
+/// number too.
+fn cksum(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut index = 0;
+        while index < 256 {
+            let mut crc = (index as u32) << 24;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc << 1) ^ (if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 });
+                bit += 1;
+            }
+            table[index] = crc;
+            index += 1;
+        }
+        table
+    };
+    let add = |crc: u32, byte: u8| (crc << 8) ^ TABLE[usize::from((crc >> 24) as u8 ^ byte)];
+    let mut crc = bytes.iter().fold(0, |crc, byte| add(crc, *byte));
+    let mut length = bytes.len();
+    while length > 0 {
+        crc = add(crc, length as u8);
+        length >>= 8;
+    }
+    !crc
+}
+
+/// A file of a Vibe session, as it was when listed.
+struct VibeFile {
+    inode: String,
+    size: usize,
+    name: String,
+}
+
+impl VibeFile {
+    fn parse(line: &str) -> Option<Self> {
+        let mut words = line.splitn(3, ' ');
+        let inode = words.next()?.to_owned();
+        let size = words.next()?.parse().ok()?;
+        let name = words.next()?.to_owned();
+        // Only the names a session has: see `vibe_file`.
+        vibe_file(Path::new(""), &name)?;
+        Some(Self { inode, size, name })
+    }
+}
+
+/// Which of the folders a host names is the session's: the one whose `meta.json`
+/// or else `listing-summary.json` has its id, or without one that is named after
+/// it and has none.
 fn pick_vibe(mut answer: &[u8], id: &str) -> Option<String> {
     let short = id.get(..8).unwrap_or(id);
+    let (mut named, mut named_short) = (None, None);
     while let Some((dir, meta)) = take_file(&mut answer) {
+        let (_, listing) = take_file(&mut answer)?;
         let meta = serde_json::from_slice::<Value>(meta).unwrap_or_default();
-        let is_it = match meta.get("session_id").and_then(Value::as_str) {
-            Some(found) => found == id,
-            None => dir.ends_with(&format!("_{id}")) || dir.ends_with(&format!("_{short}")),
-        };
-        if is_it {
-            return Some(dir);
+        let listing = serde_json::from_slice::<Value>(listing).unwrap_or_default();
+        match meta["session_id"].as_str().or(listing["entry"]["session_id"].as_str()) {
+            Some(found) if found == id => return Some(dir),
+            Some(_) => {}
+            None if dir.ends_with(&format!("_{id}")) => named = named.or(Some(dir)),
+            None if dir.ends_with(&format!("_{short}")) => named_short = named_short.or(Some(dir)),
+            None => {}
         }
     }
-    None
+    named.or(named_short)
 }
 
 /// Where a session's file named by a host goes below `dir`: only the few
@@ -1280,7 +1406,7 @@ mod tests {
             run(script, args)
         });
         host.insights(AgentKind::Vibe, ID);
-        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "what there is, and its files");
     }
 
     #[test]
@@ -1296,5 +1422,133 @@ mod tests {
             run(&script.replace(r#"one "$(uname -n)""#, &name), args)
         });
         assert!(host.session.insights(&request(AgentKind::Vibe, ID)).is_err());
+    }
+
+    #[test]
+    fn a_vibe_session_written_to_all_the_time_is_read_as_it_was_when_listed() {
+        let mut host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        let long = json!({"role": "user", "content": "x".repeat(CHUNK / 2)}).to_string();
+        let path = host.write(&format!("{root}/messages.jsonl"), &format!("{long}\n").repeat(5));
+        let run = host.session.run.clone();
+        let add = move || {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{}", json!({"role": "user", "content": "more"})).unwrap();
+        };
+        host.session.run = Arc::new(move |script, args| {
+            let answer = run(script, args);
+            add();
+            answer
+        });
+        let turns = host.insights(AgentKind::Vibe, ID).turns;
+        assert!(turns >= 5, "{turns}");
+        assert!(host.insights(AgentKind::Vibe, ID).turns > turns, "and goes on from there");
+    }
+
+    #[test]
+    fn a_vibe_session_whose_files_are_replaced_every_time_says_so() {
+        let mut host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        let line = format!("{}\n", json!({"role": "user", "content": "hi"}));
+        let path = host.write(&format!("{root}/messages.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        let run = host.session.run.clone();
+        let times = Arc::new(AtomicUsize::new(1));
+        let left = times.clone();
+        host.session.run = Arc::new(move |script, args| {
+            let answer = run(script, args);
+            if left.load(Ordering::Relaxed) > 0 {
+                left.fetch_sub(1, Ordering::Relaxed);
+                let new = path.with_extension("new");
+                std::fs::write(&new, line.repeat(2)).unwrap();
+                std::fs::rename(&new, &path).unwrap();
+            }
+            answer
+        });
+        // Once is made up for in the same look.
+        host.write(&format!("{root}/CURRENT"), "2");
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 2);
+        times.store(100, Ordering::Relaxed);
+        host.write(&format!("{root}/CURRENT"), "3");
+        assert!(host.session.insights(&request(AgentKind::Vibe, ID)).is_err());
+    }
+
+    #[test]
+    fn a_vibe_session_is_told_from_one_whose_id_begins_the_same() {
+        let host = Host::new();
+        let line = format!("{}\n", json!({"role": "user", "content": "hi"}));
+        let root = ".vibe/logs/session";
+        let other = format!("{root}/session_20261201_{}", &ID[..8]);
+        let listing = |id: &str| json!({"entry": {"session_id": id}}).to_string();
+        host.write(&format!("{other}/meta.json"), "{}");
+        host.write(
+            &format!("{other}/listing-summary.json"),
+            &listing(&format!("{}-0000-4000-8000-000000000002", &ID[..8])),
+        );
+        host.write(&format!("{other}/messages.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).transcript_path, None);
+        host.write(&format!("{root}/session_20261202_x/listing-summary.json"), &listing(ID));
+        host.write(&format!("{root}/session_20261202_x/messages.jsonl"), &line.repeat(2));
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 2);
+    }
+
+    #[test]
+    fn a_vibe_session_written_over_between_two_parts_is_not_put_together_of_both() {
+        let mut host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        // A search whose words are longer than one answer holds.
+        let of = |letter: &str| {
+            let long = letter.repeat(CHUNK + CHUNK / 4);
+            format!("{}\n", json!({"role": "user", "content": long}))
+        };
+        let path = host.write(&format!("{root}/messages.jsonl"), &of("a"));
+        let run = host.session.run.clone();
+        let parts = Arc::new(AtomicUsize::new(0));
+        let (asked, new) = (parts.clone(), of("b"));
+        host.session.run = Arc::new(move |script, args| {
+            let answer = run(script, args);
+            if script.contains("cksum\n  shift 5") && asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                // In place: the same inode and length.
+                std::fs::write(&path, &new).unwrap();
+            }
+            answer
+        });
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        assert_eq!(parts.load(Ordering::Relaxed), 4, "both parts, and both again");
+        assert_eq!(cksum(b"123456789"), 930_766_865);
+        assert_eq!(cksum(b""), 4_294_967_295);
+    }
+
+    #[test]
+    fn a_vibe_folder_that_turns_out_to_be_another_sessions_is_let_go() {
+        let host = Host::new();
+        let line = format!("{}\n", json!({"role": "user", "content": "hi"}));
+        let root = ".vibe/logs/session";
+        let other = format!("{root}/session_20261201_{}", &ID[..8]);
+        host.write(&format!("{other}/messages.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1, "by its name");
+        let id = format!("{}-0000-4000-8000-000000000002", &ID[..8]);
+        host.write(&format!("{other}/meta.json"), &json!({"session_id": id}).to_string());
+        host.write(&format!("{other}/messages.jsonl"), &line.repeat(2));
+        let insights = host.insights(AgentKind::Vibe, ID);
+        assert_eq!((insights.turns, insights.transcript_path), (0, None));
+    }
+
+    #[test]
+    fn a_vibe_folder_that_says_it_is_the_session_goes_before_one_named_like_it() {
+        let host = Host::new();
+        let line = format!("{}\n", json!({"role": "user", "content": "hi"}));
+        let root = ".vibe/logs/session";
+        let named = format!("{root}/session_20261201_{}", &ID[..8]);
+        host.write(&format!("{named}/messages.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1);
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 1, "still");
+        let exact = format!("{root}/session_20261202_{}", &ID[..8]);
+        host.write(&format!("{exact}/meta.json"), &json!({"session_id": ID}).to_string());
+        // Too large to be sent, which the other makes up for.
+        let large = json!({"entry": {"preview": "x".repeat(CHUNK)}}).to_string();
+        host.write(&format!("{exact}/listing-summary.json"), &large);
+        host.write(&format!("{exact}/messages.jsonl"), &line.repeat(2));
+        assert_eq!(host.insights(AgentKind::Vibe, ID).turns, 2);
     }
 }

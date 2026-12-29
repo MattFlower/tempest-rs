@@ -8,3 +8,10 @@
   checks and watch options. Clicking a changed file opens it from the host with
   the session's changes marked. Nothing needs to be installed on the host. Hosts
   that run Windows are not supported yet.
+
+### Fixed
+
+- **Auto-fix no longer sends a pull request's feedback to an agent that only
+  mentioned it.** With the Session panel open, a Pi, Antigravity or Mistral Vibe
+  session that named one of your recent pull requests could be taken for the one
+  that opened it, when no worktree was on its branch. The panel still lists it.

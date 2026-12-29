@@ -62,7 +62,8 @@ pub enum SessionPanelEvent {
     Dismiss(String),
     /// The pull requests the session opened, newest first, so that the
     /// app keeps up with them.
-    Listed { worktree_path: String, urls: Vec<String> },
+    /// `agent` is the kind of the agent whose session listed them.
+    Listed { worktree_path: String, agent: Option<AgentKind>, urls: Vec<String> },
     /// Open the Change Reviews screen focused on this worktree (and optional review id).
     OpenChangeReviews { worktree_path: String, review_id: Option<String> },
 }
@@ -425,9 +426,10 @@ impl SessionPanel {
         }
         let urls = session_prs(&insights);
         let listed = self.insights.as_ref().map(session_prs);
+        let agent = insights.agent_kind;
         self.insights = Some(insights);
         if listed.as_ref() != Some(&urls) {
-            cx.emit(SessionPanelEvent::Listed { worktree_path, urls });
+            cx.emit(SessionPanelEvent::Listed { worktree_path, agent, urls });
         }
         true
     }

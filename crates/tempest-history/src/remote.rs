@@ -89,13 +89,17 @@ else
   antigravity)
     logs="$HOME/.gemini/antigravity-cli/brain/$id/.system_generated/logs"
     for f in "$logs/transcript_full.jsonl" "$logs/transcript.jsonl"; do
-      if [ -f "$f" ]; then file=$f; break; fi
+      if [ -f "$f" ] && [ -r "$f" ]; then file=$f; break; fi
     done ;;
   esac
 fi
 if [ -z "$file" ] || [ ! -r "$file" ]; then printf '\n'; exit 0; fi
 s=$(stat -L -c '%i %s' "$file" 2>/dev/null || stat -L -f '%i %z' "$file") || exit 1
 now=${s%% *} size=${s##* }
+# Read whole, so another one if it was written to at all.
+case "$file" in *.zst)
+  now=$now-$( (stat -L -c '%y %z' "$file" 2>/dev/null || stat -L -f '%Fm %Fc' "$file") | cksum | tr ' ' '-') ;;
+esac
 if [ "$now" != "$inode" ] || [ "$size" -lt "$from" ]; then from=0; fi
 one "$file"
 printf '%s %s %s\n' "$now" "$size" "$from"
@@ -109,7 +113,8 @@ exit 0
 /// `$4` where to go on, `$5` most to send now, `$6` most to send in all, `$7`
 /// how many checkpoints to send, of which the newest that is any use counts. After
 /// [`WHO`]: the session's folder, its stamp and, if that is another one, the
-/// size of its files and a part of them, each as `size name` and its bytes.
+/// size of its files, how many checkpoints were left out (none if not above 0)
+/// and a part of the files, each as `size name` and its bytes.
 /// Without a folder: an empty line, and the `meta.json` of those that may be it
 /// in the same form, for [`pick_vibe`].
 const VIBE: &str = r#"
@@ -149,7 +154,7 @@ fi
 one "$dir"
 one "$stamp"
 [ "$stamp" = "$seen" ] && exit 0
-at=0 last=$(($# - keep))
+at=0 last=$(($# - keep)) left=$(($# - keep - others))
 for f do
   shift
   at=$((at + 1))
@@ -157,7 +162,7 @@ for f do
 done
 total=0
 for f do total=$((total + $(wc -c < "$f"))); done
-printf '%s\n' "$total"
+printf '%s %s\n' "$total" "$left"
 [ "$total" -le "$most" ] || exit 0
 for f do
   size=$(($(wc -c < "$f")))
@@ -413,7 +418,10 @@ impl Session {
             let answer = run(&script, &args)?;
             let mut rest = answer.as_slice();
             let machine = take_machine(&mut rest).ok_or_else(garbled)?;
-            self.machine = Some(machine);
+            if self.is_another(machine) {
+                self.forget(&request.workspace_path);
+                continue;
+            }
             let path = take_line(&mut rest).ok_or_else(garbled)?;
             if path.is_empty() {
                 self.no_transcript(&request.workspace_path);
@@ -446,12 +454,7 @@ impl Session {
                 return Err(too_large());
             }
             if let Some(why) = &self.broken {
-                if rest.is_empty() {
-                    return Err(why.clone());
-                }
-                // Written to since: whole again.
-                self.no_transcript(&request.workspace_path);
-                continue;
+                return Err(why.clone());
             }
             self.offset += rest.len() as u64;
             self.pending.extend_from_slice(rest);
@@ -462,6 +465,17 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Take note of the machine that answered, and whether what was read before
+    /// is of another: its name can be given away between two looks.
+    fn is_another(&mut self, machine: Machine) -> bool {
+        let known = self.machine.replace(machine);
+        known.is_some() && known != self.machine
+    }
+
+    fn forget(&mut self, folder: &str) {
+        self.restart(String::new(), String::new(), folder);
     }
 
     /// Start over: the transcript is another one.
@@ -536,13 +550,19 @@ impl Session {
         let (cap, most) = (CHUNK.to_string(), MAX_WHOLE.to_string());
         let mut path = self.path.clone();
         let mut stamp = None;
+        let mut more;
         let mut files: Vec<u8> = Vec::new();
         loop {
             let keep = checkpoints.to_string();
             let from = files.len().to_string();
             let answer = run(&script, &[id, &path, &self.inode, &from, &cap, &most, &keep])?;
             let mut rest = answer.as_slice();
-            self.machine = Some(take_machine(&mut rest).ok_or_else(garbled)?);
+            if self.is_another(take_machine(&mut rest).ok_or_else(garbled)?) {
+                self.forget(folder);
+                (path, stamp) = (String::new(), None);
+                files.clear();
+                continue;
+            }
             let found = take_line(&mut rest).ok_or_else(garbled)?;
             if found.is_empty() {
                 match pick_vibe(rest, id) {
@@ -566,8 +586,10 @@ impl Session {
                 self.caught_up = false;
                 return Ok(());
             }
-            let total = take_line(&mut rest).and_then(|size| size.parse::<usize>().ok());
-            if total.ok_or_else(garbled)? > MAX_WHOLE {
+            let sizes = take_line(&mut rest).ok_or_else(garbled)?;
+            let (total, left_out) = sizes.split_once(' ').ok_or_else(garbled)?;
+            more = left_out.parse::<i64>().map_err(|_| garbled())? > 0;
+            if total.parse::<usize>().map_err(|_| garbled())? > MAX_WHOLE {
                 return Err(too_large());
             }
             (path, stamp) = (found, Some(seen));
@@ -596,14 +618,15 @@ impl Session {
                 .and_then(|()| std::fs::write(&file, content));
             written.map_err(|error| error.to_string())?;
         }
-        if checkpoints != ALL_CHECKPOINTS && vibe::only_useless_checkpoints(dir.path()) {
+        let (messages, of_checkpoint) = vibe::parse_session_files(dir.path());
+        if more && !of_checkpoint && checkpoints != ALL_CHECKPOINTS {
             return self.read_vibe(run, id, folder, ALL_CHECKPOINTS);
         }
         self.restart(path, stamp.unwrap_or_default(), folder);
         if let Some(cwd) = vibe::read_session_meta(dir.path()).cwd.filter(|c| c.starts_with('/')) {
             self.acc.cwd = Some(cwd);
         }
-        for message in vibe::parse_session_path(dir.path()) {
+        for message in messages {
             ingest_message(&mut self.acc, &SessionMessage::from(&message));
         }
         self.caught_up = true;
@@ -1192,7 +1215,11 @@ mod tests {
         }
         let meta = json!({"type": "session_meta", "payload": {"cwd": "/srv/codex"}});
         let whole = zstd(&format!("{meta}\n"));
-        std::fs::write(host.home.path().join(&file), whole).unwrap();
+        // Of the same length, so that only the time of writing tells.
+        let path = host.home.path().join(&file);
+        std::fs::write(&path, vec![b'x'; whole.len()]).unwrap();
+        assert!(host.session.insights(&request).is_err());
+        std::fs::write(&path, whole).unwrap();
         assert_eq!(host.insights(AgentKind::Codex, ID).cwd, "/srv/codex");
     }
 
@@ -1203,5 +1230,51 @@ mod tests {
         frame.extend(&(((text.len() as u32) << 3) | 1).to_le_bytes()[..3]);
         frame.extend(text.as_bytes());
         frame
+    }
+
+    #[test]
+    fn an_answer_from_another_machine_starts_the_session_over() {
+        let mut host = Host::new();
+        let line = json!({"type": "user", "cwd": "/srv/app", "message": {"content": "go"}});
+        let path = host.write(&claude_file(), &format!("{line}\n"));
+        assert_eq!(host.insights(AgentKind::Claude, ID).turns, 1);
+        // The same file by inode and size, but not the same machine or content.
+        std::fs::write(&path, format!("{line}\n").replace("user", "none")).unwrap();
+        let run = host.session.run.clone();
+        host.session.run = Arc::new(move |script, args| {
+            let script = script.replace(r#"one "$(uname -n)""#, "one elsewhere");
+            run(&script, args)
+        });
+        let seen = host.insights(AgentKind::Claude, ID);
+        assert_eq!((seen.machine.hostname.as_str(), seen.turns), ("elsewhere", 0));
+    }
+
+    #[test]
+    fn a_full_antigravity_transcript_that_cannot_be_read_leaves_the_other() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = Host::new();
+        let logs = format!(".gemini/antigravity-cli/brain/{ID}/.system_generated/logs");
+        let line = format!("{}\n", json!({"type": "USER_INPUT", "content": "hi"}));
+        host.write(&format!("{logs}/transcript.jsonl"), &line);
+        assert_eq!(host.insights(AgentKind::Antigravity, ID).turns, 1);
+        let full = host.write(&format!("{logs}/transcript_full.jsonl"), &line);
+        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0)).unwrap();
+        assert_eq!(host.insights(AgentKind::Antigravity, ID).turns, 1);
+    }
+
+    #[test]
+    fn a_vibe_session_is_fetched_once_when_no_checkpoint_was_left_out() {
+        let mut host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        host.write(&format!("{root}/generations/0001/checkpoint.json"), "{}");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (run, count) = (host.session.run.clone(), asked.clone());
+        host.session.run = Arc::new(move |script, args| {
+            count.fetch_add(1, Ordering::Relaxed);
+            run(script, args)
+        });
+        host.insights(AgentKind::Vibe, ID);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
 }

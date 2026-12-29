@@ -2556,29 +2556,28 @@ mod tests {
         let service =
             Service::new(dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
         let (asked, reachable) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
-        let session = tempest_history::HostSession {
-            machine: "box".into(),
-            identity: "box".into(),
-            folder: "/srv/app".into(),
-            service: Arc::default(),
-            check_id: |_, id| Some(id.to_owned()),
-            run: {
+        let read = {
+            let history = History::default();
+            let gone = |name: &str| dir.path().join("none").join(name);
+            let service = Mutex::new(Service::new(gone("a"), gone("b"), gone("c")));
+            move |request: &Request| service.lock().insights(history.aggregator(), request)
+        };
+        let read = Arc::new(read);
+        let basics = read.clone();
+        let git_answers = Arc::new(AtomicBool::new(true));
+        let work = git_answers.clone();
+        let host = PanelHost {
+            insights: {
                 let (asked, reachable) = (asked.clone(), reachable.clone());
-                Arc::new(move |_, _| {
+                Arc::new(move |request| {
                     asked.fetch_add(1, Ordering::Relaxed);
                     match reachable.load(Ordering::Relaxed) {
-                        true => Ok(b"/home/me\nme\nbox\nLinux\n".to_vec()),
+                        true => Ok(read(request)),
                         false => Err("box is unreachable".to_owned()),
                     }
                 })
             },
-        };
-        let git_answers = Arc::new(AtomicBool::new(true));
-        let work = git_answers.clone();
-        let basics = session.clone();
-        let host = PanelHost {
-            insights: Arc::new(move |request| session.insights(request)),
-            basics: Arc::new(move |request| basics.basics(request)),
+            basics: Arc::new(move |request| basics(request)),
             work: Arc::new(move || match work.load(Ordering::Relaxed) {
                 true => Ok(HostWork { branch: Some("feature".into()), diff: None }),
                 false => Err("git took too long".to_owned()),

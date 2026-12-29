@@ -469,17 +469,29 @@ fn parse_journal_line(line: &str) -> Option<(Option<u64>, ParsedMessage)> {
 /// Parse messages from either a session directory (unified or legacy) or a
 /// direct `messages.jsonl` file path.
 pub fn parse_session_path(path: &Path) -> Vec<ParsedMessage> {
+    parse_session_files(path).0
+}
+
+/// [`parse_session_path`], and whether a checkpoint is not missed: one had
+/// messages, or none is needed.
+pub(crate) fn parse_session_files(path: &Path) -> (Vec<ParsedMessage>, bool) {
     if path.is_file() {
-        return stream::collect_file(path, Budget::WHOLE, parse_legacy_line).unwrap_or_default();
+        return (
+            stream::collect_file(path, Budget::WHOLE, parse_legacy_line).unwrap_or_default(),
+            true,
+        );
     }
     if !path.is_dir() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
 
     // Legacy layout: `<dir>/messages.jsonl`.
     let legacy = path.join("messages.jsonl");
     if legacy.is_file() {
-        return stream::collect_file(&legacy, Budget::WHOLE, parse_legacy_line).unwrap_or_default();
+        return (
+            stream::collect_file(&legacy, Budget::WHOLE, parse_legacy_line).unwrap_or_default(),
+            true,
+        );
     }
 
     // Unified layout: read the newest generation's `checkpoint.json`, then
@@ -487,10 +499,10 @@ pub fn parse_session_path(path: &Path) -> Vec<ParsedMessage> {
     let (mut messages, checkpoint_seq) = read_latest_checkpoint_messages(path);
     let journal = read_journal_messages(path);
     if messages.is_empty() {
-        return journal.into_iter().map(|(_, msg)| msg).collect();
+        return (journal.into_iter().map(|(_, msg)| msg).collect(), false);
     }
     append_uncheckpointed_journal_prompts(&mut messages, checkpoint_seq, journal);
-    messages
+    (messages, true)
 }
 
 fn append_uncheckpointed_journal_prompts(
@@ -541,14 +553,6 @@ fn checkpoint_seq_watermark(value: &Value) -> Option<u64> {
         .as_object()
         .and_then(pick)
         .or_else(|| value.get("metadata").and_then(Value::as_object).and_then(pick))
-}
-
-/// Whether a session would be read from its checkpoints, but none here has
-/// messages.
-pub(crate) fn only_useless_checkpoints(session_dir: &Path) -> bool {
-    session_dir.join("generations").is_dir()
-        && !session_dir.join("messages.jsonl").is_file()
-        && read_latest_checkpoint_messages(session_dir).0.is_empty()
 }
 
 fn read_latest_checkpoint_messages(session_dir: &Path) -> (Vec<ParsedMessage>, Option<u64>) {

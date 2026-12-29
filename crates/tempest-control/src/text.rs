@@ -2,6 +2,8 @@
 //! cleaning what is typed into a terminal, and making terminal output
 //! readable as plain text.
 
+use tempest_core::issue::one_line;
+
 use crate::types::AgentKind;
 
 /// Who a message is from, for its header.
@@ -10,6 +12,16 @@ pub struct Sender {
     pub id: String,
     pub kind: AgentKind,
     pub worktree_name: Option<String>,
+}
+
+impl Sender {
+    /// `worktree` is the name of its folder, which can have anything in it, and
+    /// is typed into a terminal with the header: it is cleaned as the message
+    /// is, and kept to one line.
+    pub fn new(id: String, kind: AgentKind, worktree: Option<&str>) -> Self {
+        let worktree_name = worktree.map(one_line).filter(|name| !name.is_empty());
+        Self { id, kind, worktree_name }
+    }
 }
 
 /// The first prompt of an agent launched by another, with a header saying
@@ -221,11 +233,7 @@ mod tests {
     use super::*;
 
     fn sender() -> Sender {
-        Sender {
-            id: "claude-parent".into(),
-            kind: AgentKind::Claude,
-            worktree_name: Some("api".into()),
-        }
+        Sender::new("claude-parent".into(), AgentKind::Claude, Some("api"))
     }
 
     #[test]
@@ -319,6 +327,25 @@ mod tests {
             let typed = sanitize_message(&text);
             assert!(!typed.contains(|c: char| c.is_control() && c != '\n'), "{text:?}: {typed:?}");
         }
+    }
+
+    #[test]
+    fn a_senders_worktree_is_named_in_the_header_without_escape_sequences() {
+        let named = |name| Sender::new("a".into(), AgentKind::Claude, Some(name));
+        for name in ["topic\x1b[31mred", "topic\x1b[201~red", "topic\u{9b}201~red", "topic\x03red"]
+        {
+            assert_eq!(named(name).worktree_name.as_deref(), Some("topicred"), "{name:?}");
+            for header in [
+                message_with_header("hello", &named(name), true),
+                launch_prompt_with_header("hello", &named(name), true),
+            ] {
+                assert!(header.contains("worktree: topicred"), "{header:?}");
+                assert!(!header.contains(|c: char| c.is_control() && c != '\n'), "{header:?}");
+            }
+        }
+        // Nor does a line break in it end the header.
+        assert_eq!(named("topic]\n!ls").worktree_name.as_deref(), Some("topic] !ls"));
+        assert_eq!(named("\x1b[31m").worktree_name, None);
     }
 
     #[test]

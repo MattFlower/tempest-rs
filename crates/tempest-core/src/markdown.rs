@@ -347,7 +347,8 @@ pub fn is_same_document_url(actual: &str, expected: &str) -> bool {
 
 /// Strip 7-bit ESC and 8-bit C1 terminal escape sequences and control
 /// characters from `text`, normalizing CR/CRLF to LF while preserving
-/// intentional newlines and tabs.
+/// intentional newlines and tabs. CAN (`\x18`) and SUB (`\x1a`) end a sequence,
+/// as in a terminal, and what follows them stays.
 pub fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -356,7 +357,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
             // 8-bit C1 CSI (U+009B).
             '\u{009b}' => {
                 for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
+                    if matches!(c, '@'..='~' | '\x18' | '\x1a') {
                         break;
                     }
                 }
@@ -364,7 +365,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
             // 8-bit C1 OSC (U+009D), ended by BEL, C1 ST, or ESC \.
             '\u{009d}' => {
                 while let Some(c) = chars.next() {
-                    if matches!(c, '\x07' | '\u{009c}') {
+                    if matches!(c, '\x07' | '\u{009c}' | '\x18' | '\x1a') {
                         break;
                     }
                     if c == '\x1b' {
@@ -378,7 +379,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
             // 8-bit C1 DCS, SOS, PM, APC: ended by ST.
             '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
                 while let Some(c) = chars.next() {
-                    if c == '\u{009c}' {
+                    if matches!(c, '\u{009c}' | '\x18' | '\x1a') {
                         break;
                     }
                     if c == '\x1b' && chars.peek() == Some(&'\\') {
@@ -391,7 +392,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                 Some('[') => {
                     chars.next();
                     for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
+                        if matches!(c, '@'..='~' | '\x18' | '\x1a') {
                             break;
                         }
                     }
@@ -399,7 +400,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                 Some(']') => {
                     chars.next();
                     while let Some(c) = chars.next() {
-                        if matches!(c, '\x07' | '\u{009c}') {
+                        if matches!(c, '\x07' | '\u{009c}' | '\x18' | '\x1a') {
                             break;
                         }
                         if c == '\x1b' {
@@ -413,7 +414,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                 Some('P' | 'X' | '^' | '_') => {
                     chars.next();
                     while let Some(c) = chars.next() {
-                        if c == '\u{009c}' {
+                        if matches!(c, '\u{009c}' | '\x18' | '\x1a') {
                             break;
                         }
                         if c == '\x1b' && chars.peek() == Some(&'\\') {
@@ -428,7 +429,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                     while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
                     chars.next_if(|c| ('0'..='~').contains(c));
                 }
-                Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
+                Some('0'..='~') => {
                     chars.next();
                 }
                 _ => {}
@@ -1400,6 +1401,22 @@ mod tests {
         );
         assert_eq!(selection_summary("/repo/docs/PLAN.md", &sel), "PLAN.md:42 · “const x = 1;”");
         assert_eq!(selection_summary("README.md", &no_line), "README.md · “plain”");
+    }
+
+    #[test]
+    fn sanitizing_ends_at_a_cancelled_sequence_and_takes_short_ones_whole() {
+        for start in [
+            "\x1b[3", "\x1b]0;", "\x1bP", "\x1bX", "\x1b^", "\x1b_", "\u{9b}3", "\u{9d}0;",
+            "\u{90}", "\u{98}", "\u{9e}", "\u{9f}",
+        ] {
+            for cancel in ["\x18", "\x1a"] {
+                let text = format!("checkout: {start}1{cancel}disk full");
+                assert_eq!(sanitize_terminal_text(&text), "checkout: disk full", "{text:?}");
+                let text = format!("safe{start}1{cancel}\x1b[201~rm");
+                assert_eq!(sanitize_terminal_text(&text), "saferm", "{text:?}");
+            }
+        }
+        assert_eq!(sanitize_terminal_text("check\x1bnout\x1b(B \x1b7failed"), "checkout failed");
     }
 
     #[test]

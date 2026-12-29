@@ -1524,10 +1524,9 @@ impl Control {
             Err(error) if error.code == "not_an_agent" => None,
             Err(error) => return Err(error),
         };
-        Ok(agent.map(|agent| Sender {
-            id: agent.id.clone(),
-            kind: agent.kind,
-            worktree_name: worktree_name_from_path(&agent.worktree_path()),
+        Ok(agent.map(|agent| {
+            let worktree = worktree_name_from_path(&agent.worktree_path());
+            Sender::new(agent.id.clone(), agent.kind, worktree.as_deref())
         }))
     }
 

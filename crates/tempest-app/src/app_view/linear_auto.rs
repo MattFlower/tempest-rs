@@ -670,11 +670,13 @@ impl PendingLinearLaunch {
 
     /// Its ticket's identifier without the tracker's key, for when the launch
     /// was saved before answers were cleaned. For a legacy record without
-    /// `answersCleaned`, anything other than a bare identifier (`TEM-9`) is
-    /// hidden even if the user later rotated keys or switched to Claude.
+    /// `answersCleaned`, only a short alphabetic bare identifier (such as
+    /// `TEM-9`, never an 8+ character alphanumeric team prefix that could be a
+    /// key like `DEMO1234-7`) is shown, even after rotating keys or switching
+    /// to Claude.
     fn shown_label(&self, trackers: &Providers) -> String {
         let client = trackers[self.tracker].client();
-        if !self.answers_cleaned && parse_identifier(&self.issue_label).is_none() {
+        if !self.answers_cleaned && !is_safe_legacy_identifier(&self.issue_label) {
             return "[REDACTED]".to_owned();
         }
         client.without_secret(&self.issue_label)
@@ -937,7 +939,7 @@ impl PendingLinearLaunch {
         };
         let tracker = self.tracker;
         if !self.answers_cleaned
-            && reference.identifier.as_deref().is_none_or(|id| parse_identifier(id).is_none())
+            && reference.identifier.as_deref().is_none_or(|id| !is_safe_legacy_identifier(id))
         {
             self.images_warning = Some(format!(
                 "The agent did not get the images of {tracker} issue {}.",
@@ -984,6 +986,16 @@ impl PendingLinearLaunch {
 }
 
 static PENDING_LAUNCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Whether `text` is a bare ticket identifier whose team prefix is short and
+/// alphabetic (such as `TEM-9`), so a legacy record cannot smuggle an 8+
+/// character alphanumeric key in the team prefix (such as `DEMO1234-7`).
+fn is_safe_legacy_identifier(text: &str) -> bool {
+    parse_identifier(text).is_some()
+        && text.trim().split_once('-').is_some_and(|(team, _)| {
+            team.len() < 8 && team.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+}
 
 const PENDING_LAUNCHES_FILE: &str = "linear-pending-launches.json";
 const UNSTARTED_DIR: &str = "linear-unstarted-launches";
@@ -3225,6 +3237,18 @@ impl AppCore {
                                 }
                                 Ok(false) => {}
                             }
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
+                            }
                             let refused = match &on_host {
                                 Some(KeptOnHost { repo, remote, .. }) => ticket_hosts
                                     .not_to_start_in(repo, remote.as_deref(), &entry.made_from),
@@ -3397,6 +3421,18 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
+                            if !entry.answers_cleaned {
+                                let told = give_up(
+                                    &paths,
+                                    &ticket_hosts,
+                                    &trackers,
+                                    &entry,
+                                    "its saved launch came from an older version of Tempest and \
+                                     was not resumed automatically",
+                                );
+                                failed_issues.push(told);
+                                continue;
+                            }
                             let prepare_from_disk = !(entry.unprepared && !there);
                             if entry.unprepared && !there {
                                 if !manager.lock().is_worktree_at(&repo.id, &entry.worktree_path) {
@@ -6210,7 +6246,7 @@ mod tests {
                     json!({
                         "repoId": repo.id, "repoPath": repo.path, "worktreePath": path,
                         "issueLabel": id, "issueTitle": "Task", "agentKind": "claude",
-                        "prompt": "Go on with it",
+                        "prompt": "Go on with it", "answersCleaned": true,
                     })
                 };
                 let left = json!({
@@ -9921,7 +9957,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": path, "issueLabel": id, "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -10364,7 +10400,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": made.path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made_from.remote, "hostCommit": made_from.commit,
                 "hostNewClone": made_from.new_clone, "unstarted": mark.to_string(),
             });
@@ -10538,7 +10574,7 @@ mod tests {
             let launch = json!({
                 "tracker": "linear", "repoId": repo.id, "repoPath": repo.path,
                 "worktreePath": spaced_path, "issueLabel": "TEM-1", "issueTitle": "Task",
-                "agentKind": "claude", "prompt": "Go on with it",
+                "agentKind": "claude", "prompt": "Go on with it", "answersCleaned": true,
                 "hostRemote": made.made_from.remote,
             });
             std::fs::write(&file, json!({ &spaced_path: launch }).to_string()).unwrap();
@@ -13351,6 +13387,13 @@ mod tests {
             bare_legacy.answers_cleaned = false;
             assert_eq!(bare_legacy.failed(trackers, "no".into()).error(), "TEM-9: no");
             assert_eq!(bare_legacy.shown_title(trackers), "[REDACTED]");
+
+            // F11: An 8+ character alphanumeric team prefix (such as a former
+            // key like `DEMO1234-7`) is not treated as a safe legacy ID.
+            let mut key_prefix_legacy = make(IssueTracker::Ptrack, "DEMO1234-7", "Task");
+            key_prefix_legacy.answers_cleaned = false;
+            assert_eq!(key_prefix_legacy.failed(trackers, "no".into()).error(), "[REDACTED]: no");
+            assert_eq!(key_prefix_legacy.shown_label(trackers), "[REDACTED]");
         }
 
         // F3/F5/F2/F7: A host error that repeats the tracker key through a
@@ -13556,9 +13599,10 @@ mod tests {
             "{notice}"
         );
 
-        // 4. Legacy launches (without `answersCleaned`) never expose an old key
-        //    in notices, saved prepare/image warnings, or resumed prompts even
-        //    after rotating to another API key or switching to Claude (F1/F2/F4/F8).
+        // 4. Legacy launches (without `answersCleaned`) are given up cleanly
+        //    instead of starting an agent with `"[REDACTED]"` (F10), never
+        //    refetch `imagesOf` (F11), and never expose an old key in notices
+        //    or Settings even after rotating keys or switching to Claude (F1/F2).
         //    Keep `slots == 0` via `auto_pickup_disabled` so Claude mode tests
         //    recovery without invoking an external `claude` binary.
         for credentials in [
@@ -13573,6 +13617,8 @@ mod tests {
                         linear_fake.endpoints.clone(),
                     )));
                     core.linear_auto.recovered_on_startup.remove(&repo.path);
+                    core.linear_auto.status.remove(&repo.path);
+                    core.first_prompts.clear();
                 });
             });
             let mut legacy = pending(
@@ -13586,9 +13632,6 @@ mod tests {
             legacy["unprepared"] = json!(false);
             legacy["prepareWarning"] = json!(format!("Prepare failed in /work/{LINEAR_KEY}"));
             legacy["imagesWarning"] = json!("Image of TEM-6 lin_api_ SecretKey12345 missing");
-            view.update(cx, |app, cx| {
-                app.core.update(cx, |core, _| core.first_prompts.clear());
-            });
             std::fs::write(&file, json!({ &scratch.worktree: legacy }).to_string()).unwrap();
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
@@ -13598,19 +13641,28 @@ mod tests {
             });
             wait_for_poll(&view, &repo, cx);
             let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
-            assert!(!notice.contains(LINEAR_KEY), "{notice}");
-            assert!(!notice.contains("SecretKey12345"), "{notice}");
-            assert!(
-                notice.contains("Resumed agent for Linear issue [REDACTED] ([REDACTED]) in "),
-                "{notice}"
-            );
+            let error = view
+                .read_with(cx, |app, cx| {
+                    app.core.read(cx).linear_auto.status[&repo.path].error_text()
+                })
+                .unwrap_or_default();
+            for text in [&notice, &error] {
+                assert!(!text.contains(LINEAR_KEY), "{text}");
+                assert!(!text.contains("SecretKey12345"), "{text}");
+                assert!(
+                    text.contains(
+                        "[REDACTED]: Its agent was not started: its saved launch came from an \
+                         older version of Tempest and was not resumed automatically."
+                    ),
+                    "{text}"
+                );
+            }
+            assert!(!file.exists(), "legacy launch is dropped once given up");
             view.read_with(cx, |app, cx| {
-                let prompts: Vec<&String> = app.core.read(cx).first_prompts.values().collect();
-                assert!(!prompts.is_empty());
-                for prompt in prompts {
-                    assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
-                    assert_eq!(prompt, "[REDACTED]");
-                }
+                assert!(
+                    app.core.read(cx).first_prompts.is_empty(),
+                    "legacy launch must not start an agent with [REDACTED]"
+                );
             });
         }
         view.update(cx, |app, cx| {

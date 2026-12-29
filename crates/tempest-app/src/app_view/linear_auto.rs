@@ -6169,16 +6169,18 @@ mod tests {
         let core = view.read_with(cx, |app, _| app.core.clone());
         let path = core.read_with(cx, |core, _| core.issue_links.keys().next().unwrap().clone());
         let another = ticket("TEM-5", "me/task").to_linked();
-        let [made, read] = ["made", "read"].map(|name| Path::new(&home).join(name));
-        let links = serde_json::to_string(&json!({ &path: another })).unwrap();
-        std::fs::write(Path::new(&home).join("links.json"), links).unwrap();
+        let [next, made, read] =
+            ["links.json", "made", "read"].map(|name| Path::new(&home).join(name));
+        std::fs::write(&next, json!({ &path: another }).to_string()).unwrap();
+        let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
         let hook = format!(
             "#!/bin/sh\n[ \"$1\" = prepared ] && grep -q refs/heads/ || exit 0\n\
-             cp '{home}/links.json' '{}' && touch '{}'\n\
-             for i in $(seq 500); do [ -e '{}' ] && exit 0; sleep 0.02; done\n",
-            paths.issue_links_file().display(),
-            made.display(),
-            read.display(),
+             cp {} {} && touch {}\n\
+             for i in $(seq 500); do [ -e {} ] && exit 0; sleep 0.02; done\n",
+            quoted(&next),
+            quoted(&paths.issue_links_file()),
+            quoted(&made),
+            quoted(&read),
         );
         let hooks = Path::new(&home).join("tempest/repos/app/.git/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
@@ -6187,7 +6189,9 @@ mod tests {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&file, mode).unwrap();
         let refresh = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
             while !made.exists() {
+                assert!(started.elapsed().as_secs() < 30, "nothing was linked");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             let late = IssueLinksOnDisk::read(&paths);

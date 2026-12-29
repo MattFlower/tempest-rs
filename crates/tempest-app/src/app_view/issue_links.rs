@@ -71,12 +71,11 @@ impl IssueLinks {
         self.links.remove(path).is_some()
     }
 
-    /// A worktree's issue, if it has one, was at another path on disk at `at`.
-    pub fn move_as_of(&mut self, old: &str, new: &str, at: Instant) {
-        let issue = self.links.get(old).cloned();
-        if self.remove_as_of(old, at)
-            && let Some(issue) = issue
-        {
+    /// A worktree was at another path at `at`, on disk with this issue, if any.
+    /// What is shown for it can be another, or none yet.
+    pub fn move_as_of(&mut self, old: &str, new: &str, issue: Option<LinkedIssue>, at: Instant) {
+        self.remove_as_of(old, at);
+        if let Some(issue) = issue {
             self.insert_as_of(new.to_owned(), issue, at);
         }
     }
@@ -171,7 +170,7 @@ mod tests {
         let at = Instant::now();
         links.insert_as_of("/new".into(), issue(4), at);
         links.remove_as_of("/archived", at);
-        links.move_as_of("/old-name", "/new-name", at);
+        links.move_as_of("/old-name", "/new-name", Some(issue(2)), at);
 
         assert!(links.show(late), "what else it has is shown");
         let all = [("/new", 4), ("/new-name", 2), ("/theirs", 3)];
@@ -271,8 +270,15 @@ mod tests {
         links.insert_as_of("/task".into(), issue(1), linked);
         assert!(links.is_empty());
 
-        // The worktree that was renamed had been made again for another issue,
-        // which is read before the app hears that it was renamed, or after.
+        // Or renamed before word of it.
+        let mut links = IssueLinks::default();
+        let (linked, moved) = (Instant::now(), Instant::now() + Duration::from_nanos(1));
+        links.move_as_of("/old", "/new", Some(issue(1)), moved);
+        links.insert_as_of("/old".into(), issue(1), linked);
+        assert_eq!(shown(&links), [("/new", 1)]);
+
+        // One that is renamed had been made again for another issue since it was
+        // read. A refresh reads that before the app hears of it, or after.
         for comes_in_before in [true, false] {
             on_disk(&paths, |disk| {
                 disk.remove("/new");
@@ -289,12 +295,11 @@ mod tests {
             if comes_in_before {
                 links.show(read.take().unwrap());
             }
-            links.move_as_of("/old", "/new", moved);
-            if let Some(late) = read {
-                assert_eq!(shown(&links), [("/new", 1)], "all that is known yet");
-                links.show(late);
-            }
+            links.move_as_of("/old", "/new", Some(issue(2)), moved);
             assert_eq!(shown(&links), [("/new", 2)], "{comes_in_before}");
+            if let Some(late) = read {
+                assert!(!links.show(late));
+            }
         }
     }
 }

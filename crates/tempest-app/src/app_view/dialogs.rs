@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use futures::channel::oneshot;
 use gpui_kit::assets::IconName;
@@ -1622,12 +1621,12 @@ impl AppView {
                         Ok((renamed, worktrees)) => {
                             this.core.update(cx, |core, cx| {
                                 core.worktrees.insert(renamed.repo_id.clone(), worktrees);
-                                core.worktree_moved(
-                                    &renamed.old_path,
-                                    &renamed.new_path,
-                                    renamed.link_moved_at,
-                                    cx,
-                                );
+                                let (old, new) = (&renamed.old_path, &renamed.new_path);
+                                core.worktree_moved(old, new, cx);
+                                if let Some(at) = renamed.link_moved_at {
+                                    let issue = renamed.moved_issue_link;
+                                    core.issue_links.move_as_of(old, new, issue, at);
+                                }
                             });
                             let mut notices = Vec::new();
                             if let Some(warning) = renamed.title_error {
@@ -6478,12 +6477,11 @@ impl AppCore {
     }
 
     /// Carry a renamed worktree's layout, selection and saved state to its new
-    /// path, and its issue if that was moved on disk (`link_moved_at`).
+    /// path. Its issue is not among them: what was moved on disk counts.
     pub(super) fn worktree_moved(
         &mut self,
         old_path: &str,
         new_path: &str,
-        link_moved_at: Option<Instant>,
         cx: &mut Context<Self>,
     ) {
         // Scripts started in the old directory cannot follow a rename; end
@@ -6495,9 +6493,6 @@ impl AppCore {
         }
         if let Some(info) = self.sidebar_info.remove(old_path) {
             self.sidebar_info.insert(new_path.to_owned(), info);
-        }
-        if let Some(at) = link_moved_at {
-            self.issue_links.move_as_of(old_path, new_path, at);
         }
         self.rename_pr_watch_worktree(old_path, new_path, cx);
         if self.moved_worktrees.rename_local(old_path, new_path) {

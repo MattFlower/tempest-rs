@@ -733,8 +733,10 @@ pub struct RenamedWorktree {
     pub new_path: String,
     /// Updating `issue-links.json` failed. The worktree is renamed all the same.
     pub issue_link_error: Option<String>,
-    /// When its issue was at the new path in `issue-links.json`, if it has one;
-    /// `None` when that failed.
+    /// The issue that is linked to it, if any.
+    pub moved_issue_link: Option<crate::issue::LinkedIssue>,
+    /// When that was at the new path in `issue-links.json`; `None` if it could
+    /// not be moved there.
     pub link_moved_at: Option<Instant>,
     /// The title could not be moved with it. The worktree is renamed all
     /// the same.
@@ -1781,8 +1783,10 @@ impl WorktreeManager {
         // Page previews are filed under the worktree id.
         let previews = self.paths.webpage_previews_dir();
         let _ = std::fs::rename(previews.join(&worktree.id), previews.join(&renamed.id));
+        let mut moved_issue_link = None;
         let issue_link_error =
             crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
+                moved_issue_link = links.get(&worktree.path).cloned();
                 links.migrate(&worktree.path, &new_path)
             })
             .err()
@@ -1805,6 +1809,7 @@ impl WorktreeManager {
             old_path: worktree.path,
             new_path,
             issue_link_error,
+            moved_issue_link,
             link_moved_at,
             title_error,
         })
@@ -3642,6 +3647,7 @@ mod tests {
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&created.worktree.path), None);
         assert_eq!(links.get(&renamed.new_path), Some(&detail.to_linked()));
+        assert_eq!(renamed.moved_issue_link, Some(detail.to_linked()));
         assert!(renamed.link_moved_at > created.linked_at);
 
         // Archiving removes the issue link, and tells when: before the branch is

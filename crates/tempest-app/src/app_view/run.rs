@@ -2748,7 +2748,7 @@ mod tests {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
                 core.performed_effects.clear();
-                core.worktree_moved(&worktree, &format!("{worktree}-renamed"), None, cx);
+                core.worktree_moved(&worktree, &format!("{worktree}-renamed"), cx);
             });
         });
         view.read_with(cx, |app, cx| {

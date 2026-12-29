@@ -47,6 +47,20 @@ use crate::pr_review_view::{
 /// Said instead of showing the pull request that a branch of the same name has.
 const PUSHED_ELSEWHERE: &str = "No pull request found for this branch. It is pushed to another repository than origin, which has no pull request from it.";
 
+/// Whether `found`, a pull request into `origin` from a branch of this one's name,
+/// is from this one, which is pushed to `pushed_to` if that is known. Pushed to a
+/// fork, it can only be one from there.
+fn is_of_branch(found: &pr::detail::PrDetail, origin: &str, pushed_to: Option<&[String]>) -> bool {
+    pushed_to.is_none_or(|slugs| {
+        slugs.contains(&origin.to_lowercase())
+            || (found.is_cross_repository
+                && slugs
+                    .iter()
+                    .filter_map(|slug| slug.split_once('/'))
+                    .any(|(owner, _)| owner.eq_ignore_ascii_case(&found.head_owner)))
+    })
+}
+
 /// Where a worktree's own git is asked about its pull request: here, or
 /// on the host its folder is on. `gh` always runs here, told which
 /// repository: see `tempest_core::pr::host`.
@@ -558,10 +572,8 @@ impl AppView {
                             |head| {
                                 let slug = pr::origin_slug(&tools, &repo)?;
                                 let found = pr::detail::fetch_in(&tools, &slug, head, &repo)?;
-                                // One from a fork's branch can be this one's.
-                                let is_anothers = !found.is_cross_repository
-                                    && review::is_pushed_elsewhere(&tools, &path, head, &slug);
-                                (!is_anothers).then_some(found)
+                                let slugs = review::branch_slugs(&tools, &path, head);
+                                is_of_branch(&found, &slug, slugs.as_deref()).then_some(found)
                             },
                         ),
                         Err(_) => Ok(None),
@@ -632,16 +644,17 @@ impl AppView {
                     }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                    let elsewhere = pr::origin_slug(&tools, &repo)
-                        .filter(|slug| review::is_pushed_elsewhere(&tools, &path, &head, slug));
-                    let url = match elsewhere {
-                        // Only one from a fork's branch can be this one's.
-                        Some(slug) => pr::detail::fetch_in(&tools, &slug, &head, &repo)
-                            .filter(|found| found.is_cross_repository)
-                            .map(|found| found.url)
-                            .ok_or_else(|| PUSHED_ELSEWHERE.to_owned())?,
-                        None => pr::lookup_pr_url(&tools, &repo, &head)?,
-                    };
+                    let url = pr::lookup_pr_url(&tools, &repo, &head)?;
+                    let slugs = review::branch_slugs(&tools, &path, &head);
+                    if let Some(slug) = pr::origin_slug(&tools, &repo)
+                        && slugs.as_ref().is_some_and(|to| !to.contains(&slug.to_lowercase()))
+                    {
+                        let found = pr::detail::fetch_in(&tools, &slug, &head, &repo)
+                            .ok_or("Could not read this branch's pull request from GitHub.")?;
+                        if !is_of_branch(&found, &slug, slugs.as_deref()) {
+                            return Err(PUSHED_ELSEWHERE.to_owned());
+                        }
+                    }
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
@@ -3475,9 +3488,9 @@ mod tests {
             git(&scratch.repo, &["remote", "add", name, url]);
         }
         let gh = scratch.config.join("gh-same-name");
-        let answer = r#"{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "isCrossRepository": false}"#;
+        let answer = r#"{"number": 7, "url": "https://github.com/acme/demo/pull/7", "state": "OPEN", "title": "Theirs", "headRefName": "topic", "headRepositoryOwner": {"login": "Me"}, "isCrossRepository": false}"#;
         let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*'--json url'*) echo https://github.com/acme/demo/pull/7 ;;\n'pr view '*) echo '{answer}' ;;\n*) exit 1 ;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n'pr view '*) echo '{answer}' ;;\n*) exit 1 ;;\nesac\n"
         );
         std::fs::write(&gh, script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3516,7 +3529,7 @@ mod tests {
         // One from the fork's branch into `origin` is this branch's.
         git(&scratch.repo, &["config", "branch.topic.pushRemote", "fork"]);
         let from_fork = std::fs::read_to_string(&gh).unwrap().replace(": false}", ": true}");
-        std::fs::write(&gh, from_fork).unwrap();
+        std::fs::write(&gh, from_fork.replace("Me", "Another")).unwrap();
         let forget = |cx: &mut gpui_kit::VisualTestContext| {
             core.update(cx, |core, _| {
                 core.discovered_pr_states.remove(&scratch.worktree);
@@ -3528,8 +3541,20 @@ mod tests {
         };
         forget(cx);
         ask(cx);
+        assert_eq!(known(cx), None, "from somebody else's fork");
+        std::fs::write(&gh, &from_fork).unwrap();
+        ask(cx);
         assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
         forget(cx);
+        // GitHub not answering is not the same as there being none.
+        std::fs::write(&gh, "#!/bin/sh\necho 'HTTP 401: Bad credentials' >&2\nexit 1\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it says what went wrong", |cx| {
+            core.read_with(cx, |core, _| {
+                core.notice.as_deref().is_some_and(|text| text.contains("Bad credentials"))
+            })
+        });
+        std::fs::write(&gh, &from_fork).unwrap();
         view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
         eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
     }

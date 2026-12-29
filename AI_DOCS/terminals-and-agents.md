@@ -315,9 +315,10 @@ look for both before anything is ended.
   it, or a worktree of the submodule lost its `HEAD`, the answer is an error, not "none".
   So it is in a reftable repository on a branch without a commit that was on others
   before: git does not show its log.
-  The subject of a commit can look like the end of an entry. In a log file that is let
-  pass only if no commit ID is in it and no tab follows. Otherwise the line counts as two
-  that ran together, which at worst keeps a worktree that could have been removed.
+  Two entries of a log file can have run together in one line, and the second can have
+  lost its start. A line that looks like that is damage if a message follows after a tab,
+  which git writes in no message, or if the next line does not start where it ended: the
+  subject of a commit can look like the end of an entry too.
   Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
   coming back to it were dropped.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless

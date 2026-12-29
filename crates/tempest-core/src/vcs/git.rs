@@ -1003,13 +1003,20 @@ pub(crate) enum LogText {
 impl LogText {
     /// Whether lines of a file were cut off. One can lack its end, or have the next
     /// entry in the middle of it. Lines that are no entry at all are not looked for.
-    fn is_cut_off(&self) -> bool {
+    /// `on` is the commit that the worktree is on.
+    fn is_cut_off(&self, on: Option<&str>) -> bool {
         // What git prints comes from no lines, so a message there is only that.
         let LogText::File(log) = self else { return false };
+        let entries: Vec<LogEntry> = LogEntry::all(log).flatten().collect();
+        let next = entries.iter().skip(1).map(|it| Some(it.from)).chain([on]);
+        let has_another = |(entry, next): (&LogEntry, Option<&str>)| {
+            // What follows starts where the other one ended, and not where this one did.
+            entry.has_another() || entry.can_have_another() && next != Some(entry.to)
+        };
         !log.is_empty()
             && (!log.ends_with('\n')
                 || log.contains('\0')
-                || LogEntry::all(log).flatten().any(|it| it.has_another()))
+                || entries.iter().zip(next).any(has_another))
     }
 }
 
@@ -1018,6 +1025,7 @@ impl LogText {
 struct LogEntry<'a> {
     from: &'a str,
     to: &'a str,
+    name: &'a str,
     message: &'a str,
 }
 
@@ -1036,26 +1044,31 @@ impl<'a> LogEntry<'a> {
         // Another entry can go on in the name.
         let is_name = name.matches('<').count() == 1
             && (name.starts_with('<') || name.contains(" <"))
-            && !has_id(name, from.len());
+            && !name.split(' ').any(is_id);
         let message = Self::message(when)?;
-        (are_ids && is_name).then_some(Self { from, to, message })
+        (are_ids && is_name).then_some(Self { from, to, name, message })
     }
 
-    /// Whether another entry goes on in the message, which can have lost its start. The
-    /// subject of a commit can look like the end of one, `Parse Jo <j@e> 1 +0000`. That
-    /// is let pass only if nothing else is like one: no commit is in it, and no tab
-    /// follows, which git does not write in a subject.
+    /// Whether another entry with a message goes on in the message: git writes no tab
+    /// in one.
     fn has_another(&self) -> bool {
-        let is_end = |part: &str| {
-            part.rsplit_once('>').is_some_and(|(_, when)| Self::message(when).is_some())
+        self.message.rsplit_once('\t').is_some_and(|(it, _)| it.split('\t').any(Self::is_end))
+    }
+
+    /// Whether it looks as if another entry goes on in it, which can have lost its
+    /// start. The subject of a commit can look like that, `Parse Jo <j@e> 1 +0000`, and
+    /// so can a name.
+    fn can_have_another(&self) -> bool {
+        let ends_in_id = |word: &str| {
+            let at = word.len().checked_sub(self.to.len());
+            at.and_then(|at| word.get(at..)).is_some_and(is_id)
         };
-        let mut parts = self.message.split('\t');
-        let last = parts.next_back().unwrap_or_default();
-        // The action can be cut off too.
-        let has_subject = self.message.split_once(": ").is_some_and(|(action, _)| {
-            !matches!(action.split(' ').next(), Some("checkout" | "clone" | "reset"))
-        });
-        parts.any(is_end) || is_end(last) && (!has_subject || has_id(self.message, self.from.len()))
+        Self::is_end(self.message) || self.name.split(' ').any(ends_in_id)
+    }
+
+    /// Whether it ends as an entry without a message does.
+    fn is_end(text: &str) -> bool {
+        text.rsplit_once('>').is_some_and(|(_, when)| Self::message(when).is_some())
     }
 
     /// What follows ` <time> <zone>`.
@@ -1071,11 +1084,6 @@ impl<'a> LogEntry<'a> {
 /// Whether it is the full ID of a commit, as git writes it.
 fn is_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Whether a word ends with an ID that is this long. What was cut off can be before it.
-fn has_id(text: &str, len: usize) -> bool {
-    text.split([' ', '\t']).filter_map(|word| word.get(word.len().checked_sub(len)?..)).any(is_id)
 }
 
 fn is_zero(id: &str) -> bool {
@@ -1120,8 +1128,9 @@ pub(crate) fn has_own_commits<E: From<String>>(
     });
     let logs: Vec<(Option<&str>, Cow<str>)> = logs.collect();
     let on: Vec<&str> = logs.iter().filter_map(|(on, _)| *on).collect();
-    let is_damaged = heads.iter().any(|head| head.is_damaged || head.log.is_cut_off())
-        || logs.iter().any(|(_, log)| LogEntry::all(log).any(|it| it.is_none()));
+    let is_damaged =
+        heads.iter().any(|head| head.is_damaged || head.log.is_cut_off(head.on.as_deref()))
+            || logs.iter().any(|(_, log)| LogEntry::all(log).any(|it| it.is_none()));
     match finds_own_commits(run, HeadLog::parse(&logs), &on, recorded, recorded_ever)? {
         false if is_damaged => {
             Err("It could not be told what commits a damaged submodule has".to_owned().into())
@@ -1217,19 +1226,19 @@ fn finds_own_commits<E>(
 fn log_of_reflog(entries: &str, is_linked: bool, trusted_since: u64) -> String {
     let mut log = String::new();
     let mut before = None;
+    // `HEAD@{1798500531}`. What they say need not be in order.
+    let time = |at: &str| at.split(['{', '}']).nth(1)?.parse::<u64>().ok();
     let entries: Vec<[&str; 3]> = entries
         .lines()
         .rev() // The newest is first.
         .map(|line| {
             let mut parts = line.splitn(3, '\t');
             match (parts.next(), parts.next(), parts.next()) {
-                (Some(to), Some(at), Some(message)) => [to, at, message],
+                (Some(to), Some(at), Some(message)) if time(at).is_some() => [to, at, message],
                 _ => [""; 3],
             }
         })
         .collect();
-    // `HEAD@{1798500531}`. What they say need not be in order.
-    let time = |at: &str| at.split(['{', '}']).nth(1)?.parse::<u64>().ok();
     let is_recent = entries.iter().all(|[_, at, _]| time(at).is_some_and(|at| at > trusted_since));
     for [to, _, message] in entries {
         // This one does say where it was before, if `HEAD` was on no branch.
@@ -1295,7 +1304,7 @@ impl<'a> HeadLog<'a> {
             LogEntry::all(log).enumerate().map(move |(number, entry)| (worktree, number, entry))
         });
         for (worktree, number, entry) in entries {
-            let Some(LogEntry { from, to, message: entry }) = entry else { continue };
+            let Some(LogEntry { from, to, message: entry, .. }) = entry else { continue };
             // As when a worktree is made. Of others it is not known what made them.
             // Where the start of a log is not trusted, it still most likely is that.
             let is_start = is_zero(from) || worktree > 0 && from.bytes().all(|byte| byte == b'f');
@@ -2037,8 +2046,9 @@ mod tests {
     #[test]
     fn a_line_of_a_log_counts_only_as_git_writes_it() {
         let (a, b) = ("a1".repeat(20), "b2".repeat(20));
-        let ends = |line: &str| {
-            let is_cut_off = LogText::File(format!("{line}\n")).is_cut_off();
+        // `on` is where what follows starts.
+        let ends = |line: &str, on: &str| {
+            let is_cut_off = LogText::File(format!("{line}\n")).is_cut_off(Some(on));
             let entry = LogEntry::parse(line).filter(|_| !is_cut_off);
             entry.map(|entry| entry.message.to_owned())
         };
@@ -2050,6 +2060,11 @@ mod tests {
                 format!("{a} {b} Jo <j@e> 1 +0000\tcommit: K <k@e> 2 +0000"),
                 "commit: K <k@e> 2 +0000",
             ),
+            (
+                format!("{a} {b} Jo <j@e> 1 +0000\tcommit: {b} {a} K <k@e> 2 +0000"),
+                &format!("commit: {b} {a} K <k@e> 2 +0000"),
+            ),
+            (format!("{a} {b} é-{a} <j@{a}> 1 +0000\tx"), "x"),
             (format!("{a} {b} <> 0 +0000\t"), ""),
             (format!("{a} {b} Jo <j@e> 1 +0000"), ""),
             (
@@ -2061,7 +2076,8 @@ mod tests {
                 "x",
             ),
         ] {
-            assert_eq!(ends(&line).as_deref(), Some(message), "{line}");
+            let to = line.split(' ').nth(1).unwrap();
+            assert_eq!(ends(&line, to).as_deref(), Some(message), "{line}");
         }
         let next = format!("{b} {a} Jo <j@e> 1 +0000");
         for line in [
@@ -2078,6 +2094,9 @@ mod tests {
             format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é{b} K <k@e> 2 +0000"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov K <k@e> 2 +0000"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheck K <k@e> 2 +0000"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheckK: L <k@e> 2 +0000"),
+            format!("{a} {b} Jo <j@e> 1 +0000\trebase (start): check K <k@e> 2 +0000"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcommit: ow K <k@e> 2 +0000"),
             format!("{a} {b} Jo {a} K <k@e> 2 +0000\tcommit: own"),
             format!("{a} {b} Jo{a} K <k@e> 2 +0000\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{a} Jo <j@e> 2 +0000\tcommit: own"),
@@ -2092,7 +2111,7 @@ mod tests {
             a.clone(),
             String::new(),
         ] {
-            assert_eq!(ends(&line), None, "{line}");
+            assert_eq!(ends(&line, &a), None, "{line}");
         }
     }
 
@@ -2109,6 +2128,7 @@ mod tests {
         assert_eq!(found(clone.clone()), Ok(false));
         assert!(found(format!("what is this\n{clone}")).is_err());
         assert!(found(format!("{a}\n{clone}")).is_err());
+        assert!(found(format!("{a}\tHEAD\tclone: from x\n")).is_err());
         assert!(found(format!("{a}\tHEAD@{{2}}\n{clone}")).is_err());
         // What was left is a branch, though it is called what a commit could be.
         let branch = "AB".repeat(20);

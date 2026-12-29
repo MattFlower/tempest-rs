@@ -398,8 +398,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   whose connection state it does not know (`Machine::connection`; such a host
   is not asked for its clone, as it may be out of reach;
   `BusyHere::unlisted`, set by `place_new_worktree`). The agents are listed
-  again before the hosts are measured; if that fails, the first list counts,
-  as with no agents this Mac and the hosts would seem to have room. A host
+  again before the hosts are measured; if that fails, or the answer has no
+  list in it, the first list counts, as with no agents this Mac and the hosts
+  would seem to have room. A host
   asked for by name is used whatever the setting says; the dialog's hint and
   `create_worktree`'s `placement` then mention it. The names are herdr-core's,
   and are kept when such a host is out of reach or removed: Repository Settings

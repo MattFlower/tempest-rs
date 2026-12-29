@@ -1280,6 +1280,18 @@ impl HcClient {
         })
     }
 
+    /// The terminals in an answer to `terminal.list`. `Err` if there is no list
+    /// in it: that is not to be taken for nothing running. One that this version
+    /// cannot read is left out.
+    fn terminals(answer: &Value) -> Result<Vec<HcTerminal>, HcError> {
+        // Not of the kind `unreadable`, as for `MachineList::not_said`.
+        let entries = answer["terminals"].as_array().ok_or_else(|| HcError::Refused {
+            kind: "terminals_unreadable".into(),
+            message: "herdr-core did not say which terminals there are".into(),
+        })?;
+        Ok(entries.iter().filter_map(|entry| Self::terminal(entry.clone()).ok()).collect())
+    }
+
     /// Start a program in a new terminal and return at once.
     pub fn run(&self, params: RunParams) -> Result<HcTerminal, HcError> {
         self.run_inner(params, false)
@@ -1332,10 +1344,7 @@ impl HcClient {
         labels: &BTreeMap<String, String>,
         all: bool,
     ) -> Result<Vec<HcTerminal>, HcError> {
-        let result = self.call("terminal.list", json!({ "labels": labels, "all": all }))?;
-        let terminals =
-            result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
+        Self::terminals(&self.call("terminal.list", json!({ "labels": labels, "all": all }))?)
     }
 
     pub fn get(&self, terminal: &str) -> Result<HcTerminal, HcError> {
@@ -1576,10 +1585,11 @@ impl HcClient {
         labels: &BTreeMap<String, String>,
     ) -> Result<(Vec<HcTerminal>, Vec<Machine>), HcError> {
         let result = self.call("terminal.list", json!({ "labels": labels, "all": true }))?;
-        let of = |key: &str| result.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let machines =
+            result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok((
-            of("terminals").into_iter().filter_map(|value| Self::terminal(value).ok()).collect(),
-            of("machines").into_iter().filter_map(|value| Self::machine(value).ok()).collect(),
+            Self::terminals(&result)?,
+            machines.into_iter().filter_map(|value| Self::machine(value).ok()).collect(),
         ))
     }
 

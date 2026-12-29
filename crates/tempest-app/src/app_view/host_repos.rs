@@ -21,6 +21,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
+use tempest_control::placement::ReservationGuard;
 use tempest_core::config::{AutomaticHosts, AutomaticHostsMode, Paths, RepoSettings};
 use tempest_core::host_worktrees::{
     self, Cloned, FoundAt, HostRemoval, HostRunner, RemoteId, RepoProbe, RunOutput,
@@ -211,6 +212,32 @@ pub(super) struct HostWorktreeRequest {
     pub because: Option<String>,
     /// The placement's reservation, to be named the new worktree or let go.
     pub reservation: Option<String>,
+}
+
+/// The room held for a worktree while it is made, let go when this is dropped
+/// unless the worktree was named. That waits for a lock, so another thread does
+/// it.
+pub(super) struct HeldRoom(Option<ReservationGuard>);
+
+impl HeldRoom {
+    pub fn new(paths: &Paths, reservation: Option<String>) -> HeldRoom {
+        HeldRoom(reservation.map(|id| ReservationGuard::new(paths, Some(id))))
+    }
+
+    /// The worktree was made. Blocks: keep it off the main thread.
+    pub fn attach(mut self, worktree: &str) {
+        if let Some(reservation) = self.0.take() {
+            reservation.attach(worktree);
+        }
+    }
+}
+
+impl Drop for HeldRoom {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.0.take() {
+            std::thread::spawn(move || drop(reservation));
+        }
+    }
 }
 
 /// What to add to a git error from `machine` that says it had no key the
@@ -634,6 +661,7 @@ impl AppView {
             state.error = None;
         }
         cx.notify();
+        let ledger = paths.clone();
         cx.spawn_in(window, async move |this, cx| {
             let placed = cx
                 .background_executor()
@@ -650,28 +678,38 @@ impl AppView {
                     placement::place(&paths, &snapshot, &want)
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let reservation = placed.reservation.clone();
+            let is_wanted = this.update_in(cx, |this, window, cx| {
                 let still_stands = this.still_stands(&placed.placement, &decided_for, cx);
                 let Some(DialogState { id, busy, dialog: Dialog::New { from, .. }, .. }) =
                     &mut this.dialog
                 else {
-                    return;
+                    return false;
                 };
                 if *id != dialog_id {
-                    return;
+                    return false;
                 }
                 *busy = false;
                 if !still_stands {
                     // Nothing was started there.
                     lost.extend(placed.placement.machine().map(str::to_owned));
                     this.decide_place_without(lost, placed.reservation, window, cx);
-                    return;
+                    return true;
                 }
                 if let Some(state) = &mut from.place {
                     state.decided = Some(placed);
                 }
                 this.submit_dialog(window, cx);
+                true
             });
+            // The dialog was closed meanwhile, or its window was.
+            if !is_wanted.unwrap_or(false)
+                && let Some(reservation) = reservation
+            {
+                cx.background_executor()
+                    .spawn(async move { placement::release(&ledger, &reservation) })
+                    .await;
+            }
         })
         .detach();
         true
@@ -1068,6 +1106,9 @@ impl AppView {
         let tools = core.pr_tools();
         let paths = core.paths.clone();
         let asked = request.clone();
+        // Let go however this ends without a worktree: the dialog, which lets
+        // go of it too, can be closed by then.
+        let room = HeldRoom::new(&paths, request.reservation.clone());
         cx.spawn_in(window, async move |this, cx| {
             // Before the folders: a worktree goes off the record once it is
             // listed, and could be missed the other way round.
@@ -1192,10 +1233,10 @@ impl AppView {
                             },
                         )
                     });
-                    if let (Ok(started), Some(reservation)) = (&started, &asked.reservation)
+                    if let Ok(started) = &started
                         && let Some(path) = hosts::host_path(&asked.machine, &started.created.path)
                     {
-                        placement::attach(&paths, reservation, &path);
+                        room.attach(&path);
                     }
                     started
                 })
@@ -3806,6 +3847,89 @@ mod tests {
         let made = view.read_with(cx, |app, _| app.selected.clone().unwrap());
         assert_eq!(reservations(&view, cx), [(None, Some(made.clone()))]);
         std::fs::remove_dir_all(&made).unwrap();
+    }
+
+    /// Closing the dialog while it is being decided where the worktree goes lets
+    /// go of the room held for it, also when another dialog is open by then.
+    #[gpui_kit::test]
+    fn closing_the_dialog_while_it_is_decided_leaves_no_reservation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo_in_root, eventually};
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        for opens_another in [false, true] {
+            open_measured(&view, measured(load(40.0, 4), load(0.1, 4)), cx);
+            cx.simulate_input("gone");
+            view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+            // One task at a time: the choice is on file, and has yet to be
+            // looked at.
+            while reservations(&view, cx) != [(Some("box".to_owned()), None)] {
+                assert!(cx.executor().tick(), "box is never chosen");
+            }
+            view.update_in(cx, |app, window, cx| {
+                assert!(app.dialog.as_ref().is_some_and(|state| state.busy));
+                app.close_dialog(window, cx);
+                assert!(app.dialog.is_none());
+            });
+            if opens_another {
+                open_measured(&view, measured(load(0.1, 4), load(0.1, 4)), cx);
+            }
+            eventually(cx, "its reservation is let go", |cx| reservations(&view, cx).is_empty());
+            view.read_with(cx, |app, _| {
+                assert_eq!(app.dialog.is_some(), opens_another);
+                assert!(app.dialog.as_ref().is_none_or(|state| !state.busy));
+            });
+        }
+    }
+
+    /// So does closing it while the worktree is being made, if that fails.
+    #[gpui_kit::test]
+    fn a_failure_after_the_dialog_was_closed_leaves_no_reservation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo_in_root, eventually};
+
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        two_hosts(&view, cx);
+        // Here, where git refuses the name of the branch, and on a host that
+        // cannot be asked anything.
+        for (mac, machine) in [(load(0.1, 4), None), (load(40.0, 4), Some("box".to_owned()))] {
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| {
+                    core.host = None;
+                    // Nothing is asked of a machine that did not say which it is.
+                    core.machines.iter_mut().for_each(|known| known.id = known.name.clone());
+                });
+            });
+            open_measured(&view, measured(mac, load(0.1, 4)), cx);
+            cx.simulate_input("refused");
+            view.update_in(cx, |app, window, cx| {
+                let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog
+                else {
+                    panic!("the New Worktree dialog is open");
+                };
+                let branch = branch.clone();
+                // Only now, or the machines are measured again.
+                app.core.update(cx, |core, _| core.host = Some(core_that_hung_up()));
+                branch.update(cx, |input, cx| input.set_value("not..a..branch", window, cx));
+                app.submit_dialog(window, cx);
+            });
+            let is_being_made = |app: &AppView| {
+                let Some(DialogState { busy, dialog: Dialog::New { from, .. }, .. }) = &app.dialog
+                else {
+                    panic!("it failed before the dialog was closed");
+                };
+                *busy && from.place.as_ref().unwrap().decided.is_some()
+            };
+            while !view.read_with(cx, |app, _| is_being_made(app)) {
+                assert!(cx.executor().tick(), "it is never decided");
+            }
+            assert_eq!(reservations(&view, cx), [(machine, None)]);
+            view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+            eventually(cx, "its reservation is let go", |cx| reservations(&view, cx).is_empty());
+        }
     }
 
     /// Another host with room takes the place of one that Automatic chose and that

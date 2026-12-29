@@ -1326,6 +1326,10 @@ impl<'a> HeadLog<'a> {
             if entry.is_empty() && number == 0 && is_start {
                 continue;
             }
+            // If this is no subject but another entry, that can have said that it was left.
+            if LogEntry::is_end(entry) {
+                found.left_loose.push(to);
+            }
             // What follows can be the subject of a commit, which can say anything.
             let (action, message) = entry.split_once(": ").unwrap_or((entry, ""));
             let command = action.split(' ').next().unwrap_or_default();
@@ -2141,6 +2145,36 @@ mod tests {
         // Git may have dropped what comes next. A name says nothing then.
         let line = format!("{a} {b} Jo-{a} <j@{a}> 1 +0000\tcommit: own");
         assert_eq!(ends(&line, &a).as_deref(), Some("commit: own"));
+    }
+
+    #[test]
+    fn a_commit_counts_if_what_said_that_it_was_left_can_be_lost() {
+        let (a, b) = ("a1".repeat(20), "b2".repeat(20));
+        let made = format!("{} {a} Jo <j@e> 1 +0000\tclone: from x\n", "0".repeat(40));
+        let back = format!("{b} {a} Jo <j@e> 1 +0000\tcheckout: moving from br to v1\n");
+        let own = format!("{a} {b} Jo <j@e> 1 +0000\tcommit: ow");
+        let found = |lines: &str, is_pushed: bool| {
+            let log = LogText::File(format!("{made}{lines}{back}"));
+            let head = Head { on: Some(a.clone()), is_damaged: false, log };
+            // It is on no branch and has no tag.
+            let run = |args: &[&str]| {
+                let is_asked = args.contains(&"--ignore-missing") && args.contains(&b.as_str());
+                Ok::<_, VcsError>(if is_asked && !is_pushed { b.clone() } else { String::new() })
+            };
+            has_own_commits(run, &[head], &BTreeSet::new(), || Ok(BTreeSet::new()))
+        };
+        let left = format!("{b} {b} Jo <j@e> 2 +0000\tcheckout: moving from {b} to br\n");
+        assert_eq!(found(&format!("{own}n\n{left}"), false), Ok(true));
+        // It was thrown away.
+        assert_eq!(found(&format!("{own}n\n"), false), Ok(false));
+        for joined in [
+            format!("{own} K <k@e> 2 +0000\n"),
+            format!("{own}{b} {b} K <k@e> 2 +0000\n"),
+            format!("{own}n\n{b} {b} Jo <j@e> 1 +0000\trebase (start): che K <k@e> 2 +0000\n"),
+        ] {
+            assert_eq!(found(&joined, false), Ok(true), "{joined}");
+            assert_eq!(found(&joined, true), Ok(false), "{joined}");
+        }
     }
 
     #[test]

@@ -372,6 +372,36 @@ impl PromptSettings {
     }
 }
 
+/// Whether the agent of a launch has been started, and how that is told on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LaunchState {
+    /// Not started, with no mark file (a local worktree, an older host record
+    /// from before marks existed, or a launch not yet recorded).
+    #[default]
+    Unstarted,
+    /// A host launch with a mark file in `linear-unstarted-launches/`:
+    /// unstarted while the file is there, started once it is gone.
+    Marked(uuid::Uuid),
+    /// A host launch recorded as already started, without a mark file: only its
+    /// worktree is left to list in `hosts.json`.
+    Started,
+}
+
+impl LaunchState {
+    fn mark(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Marked(mark) => Some(mark),
+            Self::Unstarted | Self::Started => None,
+        }
+    }
+
+    fn take_mark(&mut self) -> Option<uuid::Uuid> {
+        let mark = self.mark()?;
+        *self = Self::Unstarted;
+        Some(mark)
+    }
+}
+
 /// Durable record of a newly created ticket worktree whose agent has not yet
 /// finished launching. Persisted to `linear-pending-launches.json` so a crash
 /// or restart between `create_worktree_from_issue` and `control.launch` resumes
@@ -403,10 +433,10 @@ struct PendingLinearLaunch {
     images_warning: Option<String>,
     /// What tells the clone a worktree on a host was made in.
     made_from: MadeFrom,
-    /// Names the file that is there until the agent of a worktree on a host
-    /// was started ([`mark_unstarted`]). After that, the worktree is only left
-    /// to list.
-    unstarted: Option<uuid::Uuid>,
+    /// Whether the agent of a worktree on a host was started, and which mark
+    /// file in `linear-unstarted-launches/` tracks it ([`mark_unstarted`]).
+    /// After it is started, the worktree is only left to list.
+    state: LaunchState,
 }
 
 impl PendingLinearLaunch {
@@ -428,7 +458,8 @@ impl PendingLinearLaunch {
             "hostRemote": self.made_from.remote,
             "hostCommit": self.made_from.commit,
             "hostNewClone": self.made_from.new_clone,
-            "unstarted": self.unstarted.map(|mark| mark.to_string()),
+            "unstarted": self.state.mark().map(|mark| mark.to_string()),
+            "started": self.state == LaunchState::Started,
         })
     }
 
@@ -458,11 +489,10 @@ impl PendingLinearLaunch {
                 commit: v["hostCommit"].as_str().map(str::to_owned),
                 new_clone: v["hostNewClone"].as_str().map(str::to_owned),
             },
-            unstarted: match v["unstarted"].as_str() {
-                Some(mark) => mark.parse().ok(),
-                // For a while the record itself said so: a mark that is not
-                // there says the same.
-                None => (v["started"] == true).then(uuid::Uuid::new_v4),
+            state: match v["unstarted"].as_str().and_then(|mark| mark.parse().ok()) {
+                Some(mark) => LaunchState::Marked(mark),
+                None if v["started"] == true => LaunchState::Started,
+                None => LaunchState::Unstarted,
             },
         })
     }
@@ -480,24 +510,25 @@ impl PendingLinearLaunch {
     /// Whether its agent was started, and its worktree is left to list. None
     /// when that cannot be told: it is neither started again nor forgotten.
     fn is_started(&self, paths: &Paths) -> Option<bool> {
-        let Some(mark) = &self.unstarted else {
-            return Some(false);
-        };
-        unstarted_mark(paths, mark).try_exists().ok().map(|there| !there)
+        match self.state {
+            LaunchState::Unstarted => Some(false),
+            LaunchState::Started => Some(true),
+            LaunchState::Marked(mark) => {
+                unstarted_mark(paths, &mark).try_exists().ok().map(|there| !there)
+            }
+        }
     }
 
     /// Bring what is on record of it up to date. One that is not on record
     /// stays so: only [`Self::record_new`] sees to its mark. Nothing is written
     /// then, as the file can be one that cannot be read now, with others in it.
     fn record(&self, paths: &Paths) -> io::Result<()> {
-        if !load_pending_launches(paths).contains_key(&self.worktree_path) {
-            return Ok(());
-        }
-        update_pending_launches(paths, |map| {
-            // It can have been taken off the record since.
-            if let Some(on_record) = map.get_mut(&self.worktree_path) {
-                on_record.clone_from(self);
-            }
+        update_pending_launches_if(paths, |map| {
+            let Some(on_record) = map.get_mut(&self.worktree_path) else {
+                return false;
+            };
+            on_record.clone_from(self);
+            true
         })
     }
 
@@ -523,17 +554,54 @@ impl PendingLinearLaunch {
     /// that ended would leave the ticket without an agent.
     fn record_new(&mut self, paths: &Paths) -> io::Result<()> {
         if is_on_host(&self.worktree_path) {
-            self.unstarted = Some(mark_unstarted(paths)?);
+            self.state = LaunchState::Marked(mark_unstarted(paths)?);
         }
         let recorded = update_pending_launches(paths, |map| {
             map.insert(self.worktree_path.clone(), self.clone());
         });
         if recorded.is_err()
-            && let Some(mark) = self.unstarted.take()
+            && let Some(mark) = self.state.take_mark()
         {
             let _ = std::fs::remove_file(unstarted_mark(paths, &mark));
         }
         recorded
+    }
+
+    /// Take note that the agent in this worktree was started. The record of one
+    /// on a host stays until the worktree is listed, even if it had no mark or
+    /// could not be put on record before the launch.
+    fn note_started(&mut self, paths: &Paths) {
+        if !is_on_host(&self.worktree_path) {
+            drop_launch(paths, &self.worktree_path);
+            return;
+        }
+        if let LaunchState::Marked(mark) = self.state {
+            match std::fs::remove_file(unstarted_mark(paths, &mark)) {
+                Ok(()) => return,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => {}
+            }
+        }
+        if self.state == LaunchState::Started {
+            return;
+        }
+        // Without a removable mark (an older record, an unreachable mark
+        // folder, or a launch that could not be recorded before starting),
+        // record it as already started so a quit before `hosts.json` is saved
+        // does not lose the worktree. If that cannot be written either, drop
+        // any unstarted record so the agent is not started a second time.
+        let mut started = self.clone();
+        started.state = LaunchState::Started;
+        started.unprepared = false;
+        started.images_of = None;
+        let recorded = update_pending_launches(paths, |map| {
+            map.insert(started.worktree_path.clone(), started);
+        });
+        if recorded.is_ok() {
+            self.state = LaunchState::Started;
+        } else {
+            drop_launch(paths, &self.worktree_path);
+        }
     }
 
     /// Prepare its worktree on a host with `run`, and put on record what came of
@@ -650,18 +718,26 @@ fn pending_launches_path(paths: &Paths) -> PathBuf {
     paths.root().join(PENDING_LAUNCHES_FILE)
 }
 
-fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
+fn try_load_pending_launches_unlocked(
+    paths: &Paths,
+) -> io::Result<BTreeMap<String, PendingLinearLaunch>> {
     let path = pending_launches_path(paths);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return BTreeMap::new();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error),
     };
     let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(&bytes) else {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     };
-    entries
+    Ok(entries
         .into_iter()
         .filter_map(|(k, v)| Some((k, PendingLinearLaunch::from_json(&v)?)))
-        .collect()
+        .collect())
+}
+
+fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
+    try_load_pending_launches_unlocked(paths).unwrap_or_default()
 }
 
 fn load_pending_launches(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
@@ -713,13 +789,28 @@ fn update_pending_launches(
     paths: &Paths,
     f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>),
 ) -> io::Result<()> {
+    update_pending_launches_if(paths, |map| {
+        f(map);
+        true
+    })
+}
+
+/// Change which launches are on record if `f` says anything changed.
+/// After an error (including when the file exists and cannot be read) it is
+/// left as it was.
+fn update_pending_launches_if(
+    paths: &Paths,
+    f: impl FnOnce(&mut BTreeMap<String, PendingLinearLaunch>) -> bool,
+) -> io::Result<()> {
     let _guard = PENDING_LAUNCH_LOCK.lock();
-    let mut map = load_pending_launches_unlocked(paths);
+    let mut map = try_load_pending_launches_unlocked(paths)?;
     let marks = |map: &BTreeMap<String, PendingLinearLaunch>| -> HashSet<uuid::Uuid> {
-        map.values().filter_map(|launch| launch.unstarted).collect()
+        map.values().filter_map(|launch| launch.state.mark()).collect()
     };
     let before = marks(&map);
-    f(&mut map);
+    if !f(&mut map) {
+        return Ok(());
+    }
     let after = marks(&map);
     if map.is_empty() {
         match std::fs::remove_file(pending_launches_path(paths)) {
@@ -741,25 +832,15 @@ fn update_pending_launches(
 /// Take a launch off the record. If that cannot be written, a later run looks
 /// at its worktree again.
 fn drop_launch(paths: &Paths, worktree_path: &str) {
-    let _ = update_pending_launches(paths, |map| {
-        map.remove(worktree_path);
-    });
-}
-
-/// Take note that the agent in a worktree was started. The record of one on a
-/// host stays until the worktree is listed.
-fn note_started(paths: &Paths, worktree_path: &str) {
-    let launch = load_pending_launches(paths).remove(worktree_path);
-    let mark = launch.and_then(|launch| launch.unstarted);
-    if !mark.is_some_and(|mark| std::fs::remove_file(unstarted_mark(paths, &mark)).is_ok()) {
-        drop_launch(paths, worktree_path);
-    }
+    let _ = update_pending_launches_if(paths, |map| map.remove(worktree_path).is_some());
 }
 
 /// Drop the record of a launch, unless its agent has yet to be started.
 pub(super) fn forget_started_launch(paths: &Paths, worktree_path: &str) {
-    let _ = update_pending_launches(paths, |map| {
+    let _ = update_pending_launches_if(paths, |map| {
+        let before = map.len();
         map.retain(|path, launch| path != worktree_path || launch.is_started(paths) != Some(true));
+        map.len() != before
     });
 }
 
@@ -1769,7 +1850,7 @@ impl AppCore {
                             };
                             match running {
                                 Ok(true) => {
-                                    note_started(&paths, &entry.worktree_path);
+                                    entry.note_started(&paths);
                                     settled.push(entry.worktree_path.clone());
                                     started_on_hosts
                                         .extend(on_host.map(|kept| (entry.worktree_path, kept)));
@@ -1880,7 +1961,7 @@ impl AppCore {
                             match launched {
                                 Ok(launched) => {
                                     res.consume_one();
-                                    note_started(&paths, &entry.worktree_path);
+                                    entry.note_started(&paths);
                                     let mut tab = default_worktree_tab(Some(
                                         entry.agent_kind.to_pane_tab_kind(),
                                     ));
@@ -2469,7 +2550,7 @@ impl AppCore {
                             images_of: None,
                             images_warning: None,
                             made_from: created.made_from(),
-                            unstarted: None,
+                            state: LaunchState::Unstarted,
                         };
                         let mut control = host.as_ref().map(|session_host| {
                             let caller = Caller {
@@ -2533,12 +2614,7 @@ impl AppCore {
                                 }
                             });
                         }
-                        let PendingLinearLaunch {
-                            prompt, prepare_warning, images_warning, ..
-                        } = pending;
-                        // Else it is why the agent could not be started.
-                        let prepare_warning = prepare_warning.filter(|_| prepared.is_ok());
-
+                        let prepared_ok = prepared.is_ok();
                         let (tab, first_prompt, launch_warning) = if let Some(control) =
                             &mut control
                         {
@@ -2547,7 +2623,7 @@ impl AppCore {
                             let launched = prepared.and_then(|()| {
                                 control.launch(LaunchAgentParams {
                                     agent: Some(agent_kind),
-                                    prompt: Some(prompt.clone()),
+                                    prompt: Some(pending.prompt.clone()),
                                     worktree: Some(worktree_path.clone()),
                                     cwd_fallback: None,
                                     model: None,
@@ -2562,7 +2638,7 @@ impl AppCore {
                             });
                             match launched {
                                 Ok(launched) => {
-                                    note_started(&paths, &worktree_path);
+                                    pending.note_started(&paths);
                                     if let Some(res) = slot_reservation.as_mut() {
                                         res.consume_one();
                                     }
@@ -2598,12 +2674,15 @@ impl AppCore {
                                         ));
                                         continue;
                                     }
+                                    if unrecorded.is_some() {
+                                        let _ = pending.record_new(&paths);
+                                    }
                                     has_remaining_pending = true;
                                     let tab =
                                         default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
                                     (
                                         tab,
-                                        Some(prompt),
+                                        Some(pending.prompt.clone()),
                                         Some(format!(
                                             "Created worktree for {}, but could not start agent: {}",
                                             detail.label(),
@@ -2615,10 +2694,13 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the tab and
                             // prompt without spawning an external agent binary.
-                            note_started(&paths, &worktree_path);
+                            pending.note_started(&paths);
                             let tab = default_worktree_tab(Some(agent_kind.to_pane_tab_kind()));
-                            (tab, Some(prompt), None)
+                            (tab, Some(pending.prompt.clone()), None)
                         };
+                        let PendingLinearLaunch { prepare_warning, images_warning, .. } = pending;
+                        // Else it is why the agent could not be started.
+                        let prepare_warning = prepare_warning.filter(|_| prepared_ok);
 
                         known_ids.insert(id_upper.clone());
                         if !move_to_in_progress {
@@ -2970,26 +3052,27 @@ mod tests {
             images_of: Some(ticket("TEM-9", "me/task").to_linked()),
             images_warning: Some("One is missing".into()),
             made_from: made_from.clone(),
-            unstarted: Some(uuid::Uuid::from_u128(7)),
+            state: super::LaunchState::Marked(uuid::Uuid::from_u128(7)),
         };
         let read = |value: &serde_json::Value| {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
             let images_of = launch.images_of.map(|issue| issue.label());
             let images = (launch.comments, images_of, launch.images_warning);
             let prepare = (launch.unprepared, launch.prepare_warning);
-            (launch.tracker, launch.made_from, launch.unstarted, images, prepare)
+            (launch.tracker, launch.made_from, launch.state, images, prepare)
         };
         let mut kept = launch(IssueTracker::Ptrack).to_json();
         let images = (3, Some("TEM-9".to_owned()), Some("One is missing".to_owned()));
-        let unstarted = Some(uuid::Uuid::from_u128(7));
+        let marked = super::LaunchState::Marked(uuid::Uuid::from_u128(7));
         let prepare = (true, Some("It failed".to_owned()));
-        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, unstarted, images, prepare));
+        assert_eq!(read(&kept), (IssueTracker::Ptrack, made_from, marked, images, prepare));
         for later in [
             "tracker",
             "hostRemote",
             "hostCommit",
             "hostNewClone",
             "unstarted",
+            "started",
             "comments",
             "imagesOf",
             "imagesWarning",
@@ -3001,7 +3084,13 @@ mod tests {
         let (no_images, prepared) = ((0, None, None), (false, None));
         assert_eq!(
             read(&kept),
-            (IssueTracker::Linear, MadeFrom::default(), None, no_images, prepared)
+            (
+                IssueTracker::Linear,
+                MadeFrom::default(),
+                super::LaunchState::Unstarted,
+                no_images,
+                prepared,
+            )
         );
         // Anything but a plain no is not taken for prepared.
         for (said, is) in [(json!(false), false), (json!("true"), true), (json!(null), true)] {
@@ -3010,7 +3099,21 @@ mod tests {
         }
         // It names a file, and nothing outside its folder.
         kept["unstarted"] = json!("../../hosts.json");
-        assert_eq!(read(&kept).2, None);
+        assert_eq!(read(&kept).2, super::LaunchState::Unstarted);
+        // Only a plain true marks a launch as already started, and a valid
+        // `unstarted` mark always takes precedence over `started`.
+        for (said, is) in [
+            (json!(true), super::LaunchState::Started),
+            (json!(false), super::LaunchState::Unstarted),
+            (json!("true"), super::LaunchState::Unstarted),
+            (json!(null), super::LaunchState::Unstarted),
+        ] {
+            kept["started"] = said;
+            assert_eq!(read(&kept).2, is);
+        }
+        kept["started"] = json!(true);
+        kept["unstarted"] = json!(uuid::Uuid::from_u128(7).to_string());
+        assert_eq!(read(&kept).2, marked);
     }
 
     #[test]
@@ -3036,7 +3139,7 @@ mod tests {
             images_of: None,
             images_warning: None,
             made_from: Default::default(),
-            unstarted: None,
+            state: super::LaunchState::Unstarted,
         };
         let issue = ticket("TEM-9", "me/task");
         let settings =
@@ -3112,7 +3215,7 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         block_launches(&paths);
         launch.record_new(&paths).unwrap_err();
-        assert_eq!(launch.unstarted, None);
+        assert_eq!(launch.state, super::LaunchState::Unstarted);
         assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 0);
         std::fs::remove_dir_all(&file).unwrap();
         launch.record_new(&paths).unwrap();
@@ -3228,7 +3331,7 @@ mod tests {
             images_of: None,
             images_warning: None,
             made_from: Default::default(),
-            unstarted: None,
+            state: super::LaunchState::Unstarted,
         };
         let settings = super::PromptSettings::default();
         let images = super::DownloadedImages::fetch(
@@ -3263,7 +3366,7 @@ mod tests {
         // One that is not on record is not put there without its mark.
         let mut unrecorded = super::PendingLinearLaunch {
             worktree_path: "ssh://box/2".into(),
-            unstarted: None,
+            state: super::LaunchState::Unstarted,
             ..launch.clone()
         };
         assert_eq!(unrecorded.prepare(&paths, || Ok(None)), Ok(()));
@@ -3293,7 +3396,7 @@ mod tests {
     fn that_an_agent_was_started_is_noted_without_writing_anything() {
         let dir = tempfile::tempdir().unwrap();
         let paths = super::Paths::new(dir.path());
-        let launch = |path: &str, mark| super::PendingLinearLaunch {
+        let launch = |path: &str, state| super::PendingLinearLaunch {
             tracker: IssueTracker::Linear,
             repo_id: "r".into(),
             repo_path: "/r".into(),
@@ -3308,15 +3411,19 @@ mod tests {
             images_of: None,
             images_warning: None,
             made_from: Default::default(),
-            unstarted: mark,
+            state,
         };
         let marks = || std::fs::read_dir(dir.path().join(super::UNSTARTED_DIR)).unwrap().count();
         let (first, second, here) = ("ssh://box/1", "ssh://box/2", "/w/3");
+        let mut first_launch =
+            launch(first, super::LaunchState::Marked(super::mark_unstarted(&paths).unwrap()));
+        let mut second_launch =
+            launch(second, super::LaunchState::Marked(super::mark_unstarted(&paths).unwrap()));
+        let mut here_launch = launch(here, super::LaunchState::Unstarted);
         super::update_pending_launches(&paths, |map| {
-            for path in [first, second] {
-                map.insert(path.into(), launch(path, super::mark_unstarted(&paths).ok()));
-            }
-            map.insert(here.into(), launch(here, None));
+            map.insert(first.into(), first_launch.clone());
+            map.insert(second.into(), second_launch.clone());
+            map.insert(here.into(), here_launch.clone());
         })
         .unwrap();
         let assert_started = |expected: &[(&str, Option<bool>)]| {
@@ -3338,12 +3445,18 @@ mod tests {
             (std::fs::read(&file).unwrap(), modified)
         };
         let before = written();
-        super::note_started(&paths, first);
+        first_launch.note_started(&paths);
+        assert_eq!(written(), before);
+        assert_started(&[(here, no), (first, yes), (second, no)]);
+
+        // If its mark is already gone, the record still stays without rewriting.
+        let before = written();
+        first_launch.note_started(&paths);
         assert_eq!(written(), before);
         assert_started(&[(here, no), (first, yes), (second, no)]);
 
         // One here has nothing left to do, and goes.
-        super::note_started(&paths, here);
+        here_launch.note_started(&paths);
         assert_started(&[(first, yes), (second, no)]);
 
         // While the marks cannot be read, nothing is known of either, and
@@ -3366,9 +3479,52 @@ mod tests {
         super::update_pending_launches(&paths, |map| map.clear()).unwrap();
         assert_eq!((marks(), file.exists()), (0, false));
 
+        // If an agent starts while the marks folder cannot be changed, the
+        // launch is recorded as started directly so it can still be listed and
+        // forgotten without touching the marks folder.
+        second_launch.record_new(&paths).unwrap();
+        let orphan_mark = second_launch.state.mark().unwrap();
+        mode(0o000);
+        second_launch.note_started(&paths);
+        assert_started(&[(second, yes)]);
+        super::forget_started_launch(&paths, second);
+        assert!(!file.exists());
+        mode(0o700);
+        std::fs::remove_file(super::unstarted_mark(&paths, &orphan_mark)).unwrap();
+
+        // An older host record without a mark, or a launch that could not be
+        // recorded before starting, is recorded as started instead of dropped,
+        // even when the marks folder is blocked by a file.
+        let marks_dir = dir.path().join(super::UNSTARTED_DIR);
+        std::fs::remove_dir(&marks_dir).unwrap();
+        std::fs::write(&marks_dir, "").unwrap();
+        let mut unrecorded = launch(first, super::LaunchState::Unstarted);
+        unrecorded.unprepared = true;
+        unrecorded.images_of = Some(ticket("TEM-9", "me/task").to_linked());
+        unrecorded.note_started(&paths);
+        assert_started(&[(first, yes)]);
+        let saved = super::load_pending_launches(&paths).remove(first).unwrap();
+        assert_eq!(saved.state, super::LaunchState::Started);
+        assert!(!saved.unprepared && saved.images_of.is_none());
+        super::forget_started_launch(&paths, first);
+        assert!(!file.exists());
+        std::fs::remove_file(&marks_dir).unwrap();
+
+        // An unreadable pending-launches file is left untouched by updates.
+        second_launch.record_new(&paths).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut unrecorded = launch(first, super::LaunchState::Unstarted);
+        unrecorded.note_started(&paths);
+        super::drop_launch(&paths, second);
+        super::forget_started_launch(&paths, second);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_started(&[(second, no)]);
+        super::update_pending_launches(&paths, |map| map.clear()).unwrap();
+        assert_eq!((marks(), file.exists()), (0, false));
+
         // For a while the record itself said that an agent was started.
         for (said, is) in [(json!(true), yes), (json!(false), no)] {
-            let mut older = launch(first, None).to_json();
+            let mut older = launch(first, super::LaunchState::Unstarted).to_json();
             older["started"] = said;
             std::fs::write(&file, json!({ first: older }).to_string()).unwrap();
             assert_started(&[(first, is)]);
@@ -4495,7 +4651,7 @@ mod tests {
                             images_of: None,
                             images_warning: Some("An image\nis missing".into()),
                             made_from: Default::default(),
-                            unstarted: None,
+                            state: super::LaunchState::Unstarted,
                         },
                     );
                 })
@@ -4654,7 +4810,7 @@ mod tests {
                         images_of: None,
                         images_warning: None,
                         made_from: Default::default(),
-                        unstarted: None,
+                        state: super::LaunchState::Unstarted,
                     },
                 );
             })
@@ -5931,12 +6087,18 @@ mod tests {
 
         // 2. Where it cannot be taken back, as git there locks it, it is
         //    prepared and the agent started, without the images. This time only
-        //    its mark cannot be made.
+        //    its mark cannot be made. Even if Tempest quits before `hosts.json`
+        //    is saved, the started launch stays on record and lists the
+        //    worktree on the next run without starting a second agent.
         let (file, folder) =
             (super::pending_launches_path(&paths), paths.root().join(super::UNSTARTED_DIR));
         std::fs::remove_dir_all(&file).unwrap();
         std::fs::remove_dir(&folder).unwrap();
         std::fs::write(&folder, "").unwrap();
+        let hosts_file = paths.root().join("hosts.json");
+        let hosts_before = std::fs::read(&hosts_file).unwrap();
+        std::fs::remove_file(&hosts_file).unwrap();
+        std::fs::create_dir_all(hosts_file.join("in the way")).unwrap();
         let hook = far("tempest/repos/app/.git/hooks/post-checkout");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(&hook, "#!/bin/sh\ngit worktree lock .\n").unwrap();
@@ -5944,20 +6106,91 @@ mod tests {
         std::fs::set_permissions(&hook, mode).unwrap();
         assert_eq!(poll(&view, &repo, 1, cx), None);
         assert_eq!(state(&fake, "TEM-1"), "In Progress");
-        let [folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
-        let args = folder.join(".args");
+        let [wt_folder] = &made()[..] else { panic!("one worktree: {:?}", made()) };
+        let args = wt_folder.join(".args");
         eventually(cx, "the agent starts there", |_| args.exists());
         let args = std::fs::read_to_string(args).unwrap();
         assert!(args.contains("TEM-1") && args.contains(&missing), "{args}");
-        assert!(!folder.join(".tempest/issue-images").exists());
+        assert!(!wt_folder.join(".tempest/issue-images").exists());
         assert!(ran.exists(), "it was prepared");
         assert_eq!(agents(), 1);
-        assert!(!file.exists(), "nothing is left to start");
-        let path = format!("ssh://box{}", folder.display());
-        eventually(cx, "it is in the sidebar for good", |_| {
-            paths.root().join("hosts.json").exists() && is_saved(&paths, &path)
+        let path = format!("ssh://box{}", wt_folder.display());
+        let recorded = super::load_pending_launches(&paths).remove(&path).expect("kept on record");
+        assert_eq!(recorded.is_started(&paths), Some(true));
+        //    Simulate restarting after quitting before `hosts.json` was saved,
+        //    with the marks folder still blocked.
+        std::fs::remove_dir_all(&hosts_file).unwrap();
+        std::fs::write(&hosts_file, &hosts_before).unwrap();
+        assert!(!is_saved(&paths, &path));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders = tempest_core::hosts::HostFolders::load(&core.paths);
+                core.list_started_launches(cx);
+            });
         });
+        eventually(cx, "it is in the sidebar for good", |_| {
+            hosts_file.exists() && is_saved(&paths, &path) && !file.exists()
+        });
+        assert_eq!(agents(), 1);
         wait_for_made_clone(&paths, &clone, cx);
+
+        //    The same holds for a ticket without images: its started launch is
+        //    kept on record until `hosts.json` is saved.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.placement.as_mut().unwrap().max_working_agents = Some(3);
+            })
+        });
+        add_issue(&fake, "TEM-1B", "Fix it without images", &["linux"]);
+        let hosts_before = std::fs::read(&hosts_file).unwrap();
+        std::fs::remove_file(&hosts_file).unwrap();
+        std::fs::create_dir_all(hosts_file.join("in the way")).unwrap();
+        assert_eq!(poll(&view, &repo, 2, cx), None);
+        assert_eq!(state(&fake, "TEM-1B"), "In Progress");
+        let made_now = made();
+        let wt_no_images = made_now
+            .iter()
+            .find(|entry| entry.as_path() != wt_folder.as_path())
+            .expect("second worktree")
+            .clone();
+        let path_no_images = format!("ssh://box{}", wt_no_images.display());
+        eventually(cx, "second agent starts there", |_| wt_no_images.join(".args").exists());
+        let recorded = super::load_pending_launches(&paths)
+            .remove(&path_no_images)
+            .expect("ticket without images kept on record");
+        assert_eq!(recorded.is_started(&paths), Some(true));
+        std::fs::remove_dir_all(&hosts_file).unwrap();
+        std::fs::write(&hosts_file, &hosts_before).unwrap();
+        assert!(!is_saved(&paths, &path_no_images));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host_folders = tempest_core::hosts::HostFolders::load(&core.paths);
+                core.list_started_launches(cx);
+            });
+        });
+        eventually(cx, "ticket without images is in the sidebar for good", |_| {
+            hosts_file.exists() && is_saved(&paths, &path_no_images) && !file.exists()
+        });
+        assert_eq!(agents(), 2);
+        //    Clean up the extra worktree and its agent so step 3 starts with
+        //    only TEM-1's.
+        for terminal in host.client.list(&Default::default()).unwrap() {
+            if terminal.labels.get(tempest_hc::labels::WORKTREE) == Some(&path_no_images) {
+                host.client.kill(&terminal.address).unwrap();
+            }
+        }
+        eventually(cx, "extra agent is gone", |_| agents() == 1);
+        tempest_core::placement::release_worktree(&paths, &path_no_images);
+        std::fs::remove_dir_all(&wt_no_images).unwrap();
+        let folder = wt_folder;
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.folders.retain(|f| f.worktree_path() != path_no_images);
+                core.host_folders.save(&core.paths).unwrap();
+            })
+        });
+        let _ =
+            super::IssueLinkStore::update_if_changed(&paths, |links| links.remove(&path_no_images));
 
         // 3. Once the user has deleted the clone but not that worktree, no other
         //    is made for the next ticket: its git would not know the worktree.

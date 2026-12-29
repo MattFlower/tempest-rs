@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::Context;
 use parking_lot::Mutex;
 use tempest_core::port_forward::agent::{self, AgentTunnel, build_agent_forward_args};
+use tempest_hc::Machine;
 use tempest_term::hosted::SessionHost;
 
 use super::core::AppCore;
@@ -370,6 +371,35 @@ impl AppCore {
     }
 }
 
+/// What Settings → SSH Hosts says beside "Forward SSH agent". `verified` is
+/// `AppCore::machines_verified`: without it no forward is started, whatever
+/// `machine` was last said to be.
+pub(super) fn settings_hint(
+    machine: &Machine,
+    allowed: bool,
+    status: Option<&AgentForwardStatus>,
+    verified: bool,
+) -> String {
+    match (allowed, status) {
+        (false, _) if machine.via => {
+            "Only for hosts reached with ssh, not through a command".into()
+        }
+        (false, _) => {
+            "Off by default · lets git there use this Mac's SSH keys (clone, fetch, push)".into()
+        }
+        (true, Some(AgentForwardStatus::Active)) => {
+            "Forwarding · git there can use this Mac's SSH keys".into()
+        }
+        (true, Some(AgentForwardStatus::Failed(why))) => format!("Not forwarding: {why}"),
+        (true, Some(AgentForwardStatus::Starting)) => "Starting…".into(),
+        (true, None) if !machine.is_connected() => "Forwarded again when the host connects".into(),
+        (true, None) if !verified => {
+            "Not forwarding: waiting for herdr-core to say which hosts are connected".into()
+        }
+        (true, None) => "Starting…".into(),
+    }
+}
+
 /// The `ssh` that forwards are started with.
 pub(super) fn default_ssh() -> PathBuf {
     PathBuf::from("ssh")
@@ -627,6 +657,27 @@ mod tests {
             assert!(core.agent_tunnels.lock().is_empty());
         });
         assert_ne!(echo(&runner), socket);
+    }
+
+    /// A forward that herdr-core's loss stopped is not said to be starting,
+    /// though the host was connected when last heard of.
+    #[test]
+    fn settings_say_starting_only_while_a_forward_can_start() {
+        let machine = |state: &str| -> Machine {
+            let machine = serde_json::json!({ "name": "box", "target": "box", "state": state });
+            serde_json::from_value(machine).unwrap()
+        };
+        let (up, down) = (machine("connected"), machine("unreachable"));
+        let waiting = "Not forwarding: waiting for herdr-core to say which hosts are connected";
+        assert_eq!(settings_hint(&up, true, None, false), waiting);
+        assert_eq!(settings_hint(&up, true, None, true), "Starting…");
+        let starting = Some(&AgentForwardStatus::Starting);
+        assert_eq!(settings_hint(&up, true, starting, true), "Starting…");
+        for verified in [false, true] {
+            let hint = settings_hint(&down, true, None, verified);
+            assert_eq!(hint, "Forwarded again when the host connects");
+            assert!(settings_hint(&up, false, None, verified).starts_with("Off by default"));
+        }
     }
 
     #[test]

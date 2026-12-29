@@ -299,15 +299,38 @@ fn secret_values(url: &str) -> Vec<Cow<'_, str>> {
         }
         values.push(Cow::Borrowed(password));
     }
-    if let Some(at) = rest.find(['?', '#']).filter(|_| !has_only_a_path(scheme)) {
-        let given = rest[at..].split(['?', '#', '&', ';']);
-        for given in given {
-            let value = given.split_once('=').map_or(given, |(_, value)| value);
-            values.push(Cow::Borrowed(value));
-            let read = value.replace('+', " ");
-            // Nothing but spaces would be found in any message.
-            if read != value && !percent_decode(&read).trim().is_empty() {
-                values.push(Cow::Owned(read));
+    if !has_only_a_path(scheme) {
+        let mut seen = BTreeSet::new();
+        // A password can contain `?` or `#`, so the query may begin at the
+        // first `?`/`#` overall, after `/`, or after `@` in the authority.
+        let starts: BTreeSet<usize> = [
+            rest.find(['?', '#']),
+            rest.find('/').and_then(|slash| rest[slash..].find(['?', '#']).map(|i| slash + i)),
+            to_path
+                .rsplit_once('@')
+                .and_then(|(sign_in, host)| host.find(['?', '#']).map(|i| sign_in.len() + 1 + i)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for at in starts {
+            for section in rest[at + 1..].split('#') {
+                // `?` and `;` are literal inside a `&`-delimited query value on
+                // many servers, while others also split on `;` (and nested URLs
+                // contain `?`).
+                let given = section.split('&').chain(section.split(['?', '&', ';']));
+                for given in given {
+                    let value = given.split_once('=').map_or(given, |(_, value)| value);
+                    if !seen.insert(value) {
+                        continue;
+                    }
+                    values.push(Cow::Borrowed(value));
+                    let read = value.replace('+', " ");
+                    // Nothing but spaces would be found in any message.
+                    if read != value && !percent_decode(&read).trim().is_empty() {
+                        values.push(Cow::Owned(read));
+                    }
+                }
             }
         }
     }
@@ -342,7 +365,30 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
     let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
-    let read_values: BTreeSet<String> = values.iter().map(|value| percent_decode(value)).collect();
+    let mut read_values: BTreeSet<String> =
+        values.iter().map(|value| percent_decode(value)).collect();
+    // A server can trim spaces from a value's ends (including a `+` in a query)
+    // before repeating it. Keep the untrimmed form too, and skip shorter trimmed
+    // values that would match unrelated lines.
+    let trimmed_read: Vec<String> = read_values
+        .iter()
+        .filter_map(|value| {
+            let trimmed = value.trim();
+            (trimmed.len() != value.len() && trimmed.chars().count() >= 8)
+                .then(|| trimmed.to_owned())
+        })
+        .collect();
+    read_values.extend(trimmed_read);
+    let raw_values: BTreeSet<&str> = values
+        .iter()
+        .flat_map(|value| {
+            let raw = value.as_ref();
+            let trimmed = raw.trim();
+            let keep_trimmed =
+                trimmed.len() != raw.len() && percent_decode(trimmed).trim().chars().count() >= 8;
+            [Some(raw), keep_trimmed.then_some(trimmed)].into_iter().flatten()
+        })
+        .collect();
     // A short value can be in a word that has nothing to do with it.
     let alone = |value: &str, pattern: String| {
         let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
@@ -362,7 +408,7 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
         .into_iter()
         .map(way)
         .chain(read_values.iter().map(|value| alone(value, way(value))))
-        .chain(values.iter().map(|value| alone(value, regex::escape(value))))
+        .chain(raw_values.iter().map(|value| alone(value, regex::escape(value))))
         .collect();
     let as_written = parts.iter().map(|part| regex::escape(part));
     let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
@@ -5012,6 +5058,32 @@ mod tests {
             ("token=ab+c%2Bd", "token 'ab c+d' expired\nfatal: 403", "…\nfatal: 403"),
             ("token=+abcdefg", "no  abcdefgXYZ", "…"),
             ("token=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            ("token=swordfish+", "remote: rejected token 'swordfish'\nfatal: 403", "…\nfatal: 403"),
+            ("token=+swordfish", "remote: rejected token 'swordfish'\nfatal: 403", "…\nfatal: 403"),
+            (
+                "token=+swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            ("token=a1b2c3d4+", "remote: rejected token 'a1b2c3d4'", "…"),
+            (
+                "token=1234567+",
+                "remote: rejected token '1234567'",
+                "remote: rejected token '1234567'",
+            ),
+            ("token=swordfish%20", "remote: rejected token 'swordfish'", "…"),
+            ("token=%20swordfish+", "remote: rejected token 'swordfish'", "…"),
+            ("token=s%77ordfish+", "remote: rejected token 'swordfish'", "…"),
+            (
+                "token=s%33cret+",
+                "remote: rejected token 's3cret'",
+                "remote: rejected token 's3cret'",
+            ),
+            ("token=%2520%2520%2520+", "remote:   three spaces", "remote:   three spaces"),
+            ("token=%2520%2520%2520+", "remote: rejected '%20%20%20'", "…"),
+            ("token=swordfish%FF+", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=+abc?defg+", "remote: rejected 'abc?defg'\nfatal: 403", "…\nfatal: 403"),
+            ("token=+abc;defg+", "remote: rejected 'abc;defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+", "no token here", "no token here"),
             ("token=%20+", "no-token", "no-token"),
             ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
@@ -5446,6 +5518,37 @@ mod tests {
             ("https://a.test/x?t=private+", "fatal: 403\nno private \n", "fatal: 403\n…"),
             ("https://a.test/x?t=+private", "\n private expired\n403\n", "…\n403"),
             ("https://a.test/x?t=+1+", "helper returned exit(1)", "helper returned exit(1)"),
+            // A server can trim a leading or trailing space before repeating a token.
+            (
+                "https://forge.example/app.git?token=swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=a1b2c3d4e5f6a7b8+",
+                "remote: rejected token 'a1b2c3d4e5f6a7b8'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=+swordfish+",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=swordfish%20",
+                "remote: rejected token 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://me:swordfish%20@forge.example/app.git",
+                "remote: rejected 'swordfish'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
+            (
+                "https://me:p?x=1@forge.example/app.git?token=+abc?defg+",
+                "remote: rejected 'abc?defg'\nfatal: 403",
+                "…\nfatal: 403",
+            ),
             ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
             // A `+` is one in a password.
             ("https://me:not+found@forge.test/app", "remote: not found", "remote: not found"),

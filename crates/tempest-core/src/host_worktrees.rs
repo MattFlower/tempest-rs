@@ -467,6 +467,40 @@ fn trim_encoded_whitespace(mut s: &str) -> &str {
     s
 }
 
+/// Replace raw literal spaces and `%20` escapes with `+`, preserving other
+/// `%XX` escapes (so `%2520` is never misread as `%20`).
+fn form_encode_raw_spaces(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            out.push('+');
+            changed = true;
+            i += 1;
+        } else if bytes.get(i..i + 3) == Some(b"%20") {
+            out.push('+');
+            changed = true;
+            i += 3;
+        } else if bytes[i] == b'%'
+            && i + 3 <= bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push_str(&s[i..i + 3]);
+            i += 3;
+        } else {
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    changed.then_some(out)
+}
+
 /// [`without_tokens_of`] for these parts of an address's path, and these values.
 fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String {
     if parts.is_empty() && values.is_empty() {
@@ -475,7 +509,33 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
     let either_way = |c: char| {
         let plain = c.to_string();
         let escaped: String = plain.bytes().map(|byte| format!("%{byte:02x}")).collect();
-        format!("(?:{}|(?i:{escaped}))", regex::escape(&plain))
+        let mut forms = vec![regex::escape(&plain), format!("(?i:{escaped})")];
+        // A server can repeat a token inside JSON or another escaped string,
+        // and Git's sideband pads lines (8 spaces or `\x1b[K`) and prefixes
+        // each line of a multiline remote message with `remote: `.
+        match c {
+            '"' => forms.push(r#"\\""#.to_owned()),
+            '\\' => forms.push(r"\\\\".to_owned()),
+            '/' => forms.push(r"\\/".to_owned()),
+            '\'' => forms.push(r"\\'".to_owned()),
+            '\x08' => forms.push(r"\\b".to_owned()),
+            '\x0c' => forms.push(r"\\f".to_owned()),
+            '\n' => {
+                forms[0] = r"(?: *|\x1b\[K)\r?\n(?:remote: ?)?".to_owned();
+                forms.push(r"\\n".to_owned());
+            }
+            '\r' => {
+                forms[0] = r"(?: *|\x1b\[K)\r(?:remote: ?)?".to_owned();
+                forms.push(r"\\r".to_owned());
+            }
+            '\t' => forms.push(r"\\t".to_owned()),
+            _ => {}
+        }
+        let mut utf16 = [0u16; 2];
+        let unicode: String =
+            c.encode_utf16(&mut utf16).iter().map(|unit| format!(r"\\u(?i:{unit:04x})")).collect();
+        forms.push(unicode);
+        format!("(?:{})", forms.join("|"))
     };
     let way = |text: &str| text.chars().map(either_way).collect::<String>();
     let read_parts: BTreeSet<String> = parts.iter().map(|part| percent_decode(part)).collect();
@@ -497,17 +557,24 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
         })
         .collect();
     read_values.extend(trimmed_read);
-    let raw_values: BTreeSet<&str> = values
+    let raw_values: BTreeSet<Cow<'_, str>> = values
         .iter()
         .flat_map(|value| {
             let raw = value.as_ref();
             let trimmed = trim_encoded_whitespace(raw);
             let keep_trimmed =
                 trimmed.len() != raw.len() && percent_decode(trimmed).trim().chars().count() >= 8;
-            [Some(raw), keep_trimmed.then_some(trimmed)].into_iter().flatten()
+            let trimmed_plus =
+                keep_trimmed.then(|| form_encode_raw_spaces(trimmed)).flatten().map(Cow::Owned);
+            [Some(Cow::Borrowed(raw)), keep_trimmed.then_some(Cow::Borrowed(trimmed)), trimmed_plus]
+                .into_iter()
+                .flatten()
         })
         .collect();
     // A short value can be in a word that has nothing to do with it.
+    // A trailing `\uXXXX` that decodes to an ASCII letter or digit continues
+    // the word rather than ending it (e.g. `\u0061\u0062orted` is `aborted`).
+    const NON_ALNUM_JSON_ESCAPE: &str = r"\\(?:$|[^u]|u(?:$|[^0]|0(?:$|[^0]|0(?:$|[^34567]|3(?:$|[^0-9])|[46](?:$|[^1-9A-Fa-f])|[57](?:$|[^0-9Aa])))))";
     let alone = |value: &str, pattern: String| {
         let is_in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
         let is_short = value.chars().count() < 8;
@@ -516,39 +583,70 @@ fn without_these(parts: &[&str], values: &[Cow<'_, str>], said: &str) -> String 
             false => "",
         };
         let end = match is_short && is_in_word(value.chars().next_back()) {
-            true => "(?:$|[^0-9A-Za-z])",
-            false => "",
+            true => format!("(?:$|[^0-9A-Za-z\\\\]|{NON_ALNUM_JSON_ESCAPE})"),
+            false => String::new(),
         };
         format!("{start}{pattern}{end}")
     };
     let runs: BTreeSet<&str> = read_parts.iter().flat_map(|part| mixed_runs(part)).collect();
-    let pieces: Vec<String> = runs
-        .into_iter()
-        .map(way)
-        .chain(read_values.iter().map(|value| alone(value, way(value))))
+    let part_pieces: Vec<String> = runs.into_iter().map(way).collect();
+    let value_pieces: Vec<String> = read_values
+        .iter()
+        .map(|value| alone(value, way(value)))
         .chain(raw_values.iter().map(|value| alone(value, regex::escape(value))))
         .collect();
     let as_written = parts.iter().map(|part| regex::escape(part));
     let whole: Vec<String> = read_parts.iter().map(|part| way(part)).chain(as_written).collect();
     let whole = Regex::new(&format!("(?:/(?:{}))+/", whole.join("|")));
-    let (Ok(whole), Ok(piece)) = (whole, Regex::new(&pieces.join("|"))) else {
+    let part_piece = match part_pieces.is_empty() {
+        true => Ok(None),
+        false => Regex::new(&part_pieces.join("|")).map(Some),
+    };
+    let value_piece = match value_pieces.is_empty() {
+        true => Ok(None),
+        false => Regex::new(&value_pieces.join("|")).map(Some),
+    };
+    let (Ok(whole), Ok(part_piece), Ok(value_piece)) = (whole, part_piece, value_piece) else {
         return "…".to_owned();
     };
-    let shown = |line: &str| match piece.is_match(line) {
-        true if line.ends_with('\n') => "…\n".to_owned(),
-        true => "…".to_owned(),
-        false => line.to_owned(),
+    let redact = |text: &str| match text.ends_with('\n') {
+        true => "…\n".to_owned(),
+        false => "…".to_owned(),
     };
+    let has_value = |text: &str| value_piece.as_ref().is_some_and(|re| re.is_match(text));
+    let has_part = |text: &str| part_piece.as_ref().is_some_and(|re| re.is_match(text));
     // One can have a line break in it, escaped, and so go on in the next line.
     if read_parts.iter().chain(&read_values).any(|text| text.contains('\n')) {
-        return shown(said);
+        if has_value(said) {
+            return redact(said);
+        }
+        let masked = match parts.is_empty() || read_parts.iter().any(|part| part.contains('/')) {
+            true => Cow::Borrowed(said),
+            false => whole.replace_all(said, "/…/"),
+        };
+        return match has_part(&masked) {
+            true => redact(said),
+            false => masked.into_owned(),
+        };
     }
-    // One with a `/` of its own, escaped, can go on where another one ends.
-    let said = match parts.is_empty() || read_parts.iter().any(|part| part.contains('/')) {
-        true => Cow::Borrowed(said),
-        false => whole.replace_all(said, "/…/"),
-    };
-    said.split_inclusive('\n').map(shown).collect()
+    // Check values against the unmasked line first so replacing a path token
+    // with `/…/` cannot hide part of a password or query value that overlaps it.
+    let mask_whole = !parts.is_empty() && !read_parts.iter().any(|part| part.contains('/'));
+    said.split_inclusive('\n')
+        .map(|line| {
+            if has_value(line) {
+                return redact(line);
+            }
+            let line = match mask_whole {
+                true => whole.replace_all(line, "/…/"),
+                false => Cow::Borrowed(line),
+            };
+            match has_part(&line) {
+                true => redact(&line),
+                false => line.into_owned(),
+            }
+        })
+        .collect()
 }
 
 /// A remote's address as it is shown: without what in it is, or may be, secret.
@@ -5202,11 +5300,36 @@ mod tests {
             ("token=swordfish%FF+", "remote: rejected token 'swordfish%FF'", "…"),
             ("token=+swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
             ("token=swordfish%FF%20", "remote: rejected token 'swordfish%FF'", "…"),
+            ("token=%20blue%20bird%FF%20", "remote: rejected 'blue+bird%FF'", "…"),
             ("token=+blue+bird+", "remote: rejected 'blue+bird'\nfatal: 403", "…\nfatal: 403"),
             ("token=blue+river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
             ("token=blue%20river+", "remote: rejected 'blue+river'\nfatal: 403", "…\nfatal: 403"),
             ("token=+abc?defg+", "remote: rejected 'abc?defg'\nfatal: 403", "…\nfatal: 403"),
             ("token=+abc;defg+", "remote: rejected 'abc;defg'\nfatal: 403", "…\nfatal: 403"),
+            ("token=blue%22river+", r#"remote: {"rejected":"blue\"river"}"#, "…"),
+            ("token=blue%22river+", r#"remote: {"rejected":"blue\u0022river"}"#, "…"),
+            ("token=blue%5Criver+", r#"remote: {"rejected":"blue\\river"}"#, "…"),
+            ("token=blue%2Friver+", r#"remote: {"rejected":"blue\/river"}"#, "…"),
+            ("token=blue%3Criver+", r#"remote: {"rejected":"blue\u003criver"}"#, "…"),
+            ("token=bluecaf%C3%A9", r#"remote: {"rejected":"bluecaf\u00e9"}"#, "…"),
+            (
+                "token=blue%F0%9F%98%80river+",
+                r#"remote: {"rejected":"blue\ud83d\ude00river"}"#,
+                "…",
+            ),
+            ("token=blue%0Ariver+", r#"remote: {"rejected":"blue\nriver"}"#, "…"),
+            ("token=blue%0Ariver+", "remote: blue\nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Ariver+", "remote: blue        \nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Ariver+", "remote: blue\x1b[K\nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Ariver+", "remote: blue\r\nremote: river\r\nfatal: 403", "…"),
+            ("token=blue%0A%0Ariver+", "remote: blue\nremote:\nremote: river\nfatal: 403", "…"),
+            ("token=blue%0Driver+", "remote: blue\rremote: river", "…"),
+            (
+                "token=a",
+                r#"remote: {"reason":"\u0061\u0062orted"}"#,
+                r#"remote: {"reason":"\u0061\u0062orted"}"#,
+            ),
+            ("token=a", r#"remote: {"reason":"\u0061\u0020failed"}"#, "…"),
             ("token=+", "no token here", "no token here"),
             ("token=%20+", "no-token", "no-token"),
             ("token=%0b%0b", "no %0B%0B\nfatal: 403", "…\nfatal: 403"),
@@ -5673,6 +5796,21 @@ mod tests {
                 "https://me:p?x=1@forge.example/app.git?token=+abc?defg+",
                 "remote: rejected 'abc?defg'\nfatal: 403",
                 "…\nfatal: 403",
+            ),
+            (
+                "https://forge.example/app.git?token=blue%22river+",
+                r#"remote: {"rejected":"blue\"river"}"#,
+                "…",
+            ),
+            (
+                "https://forge.example/app.git?token=blue%0Ariver+",
+                "remote: blue\nremote: river\nfatal: 403",
+                "…",
+            ),
+            (
+                "https://me:enant1234567890%2Fswordfish@forge.test/tenant1234567890/app.git",
+                r#"remote: rejected /\u0074enant1234567890/swordfish"#,
+                "…",
             ),
             ("https://a.test/x?t=%0a", "fatal: 403\n", "fatal: 403"),
             // A `+` is one in a password.

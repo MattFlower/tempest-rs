@@ -45,7 +45,7 @@ use crate::pr_review_view::{
 };
 
 /// Said instead of showing the pull request that a branch of the same name has.
-const PUSHED_ELSEWHERE: &str = "This branch is pushed to another repository than origin, so its pull request cannot be looked up here.";
+const PUSHED_ELSEWHERE: &str = "No pull request found for this branch. It is pushed to another repository than origin, which has no pull request from it.";
 
 /// Where a worktree's own git is asked about its pull request: here, or
 /// on the host its folder is on. `gh` always runs here, told which
@@ -557,10 +557,11 @@ impl AppView {
                             || pr::current_head(&tools, &path, vcs),
                             |head| {
                                 let slug = pr::origin_slug(&tools, &repo)?;
-                                if review::is_pushed_elsewhere(&tools, &path, head, &slug) {
-                                    return None;
-                                }
-                                pr::detail::fetch_in(&tools, &slug, head, &repo)
+                                let found = pr::detail::fetch_in(&tools, &slug, head, &repo)?;
+                                // One from a fork's branch can be this one's.
+                                let is_anothers = !found.is_cross_repository
+                                    && review::is_pushed_elsewhere(&tools, &path, head, &slug);
+                                (!is_anothers).then_some(found)
                             },
                         ),
                         Err(_) => Ok(None),
@@ -631,12 +632,16 @@ impl AppView {
                     }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
-                    if pr::origin_slug(&tools, &repo).is_some_and(|slug| {
-                        review::is_pushed_elsewhere(&tools, &path, &head, &slug)
-                    }) {
-                        return Err(PUSHED_ELSEWHERE.to_owned());
-                    }
-                    let url = pr::lookup_pr_url(&tools, &repo, &head)?;
+                    let elsewhere = pr::origin_slug(&tools, &repo)
+                        .filter(|slug| review::is_pushed_elsewhere(&tools, &path, &head, slug));
+                    let url = match elsewhere {
+                        // Only one from a fork's branch can be this one's.
+                        Some(slug) => pr::detail::fetch_in(&tools, &slug, &head, &repo)
+                            .filter(|found| found.is_cross_repository)
+                            .map(|found| found.url)
+                            .ok_or_else(|| PUSHED_ELSEWHERE.to_owned())?,
+                        None => pr::lookup_pr_url(&tools, &repo, &head)?,
+                    };
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
@@ -3507,6 +3512,26 @@ mod tests {
         git(&scratch.repo, &["config", "branch.topic.pushRemote", "origin"]);
         ask(cx);
         assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
+
+        // One from the fork's branch into `origin` is this branch's.
+        git(&scratch.repo, &["config", "branch.topic.pushRemote", "fork"]);
+        let from_fork = std::fs::read_to_string(&gh).unwrap().replace(": false}", ": true}");
+        std::fs::write(&gh, from_fork).unwrap();
+        let forget = |cx: &mut gpui_kit::VisualTestContext| {
+            core.update(cx, |core, _| {
+                core.discovered_pr_states.remove(&scratch.worktree);
+                if let Some(session) = &mut core.session {
+                    session.save_pr_state(&scratch.worktree, None);
+                }
+            });
+            assert_eq!(known(cx), None);
+        };
+        forget(cx);
+        ask(cx);
+        assert_eq!(known(cx).as_deref(), Some("https://github.com/acme/demo/pull/7"));
+        forget(cx);
+        view.update_in(cx, |app, window, cx| app.view_pr_in_browser(window, cx));
+        eventually(cx, "it is opened from the menu too", |cx| known(cx).is_some());
     }
 
     #[gpui_kit::test]

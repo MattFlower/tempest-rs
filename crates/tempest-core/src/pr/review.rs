@@ -1237,17 +1237,24 @@ pub fn branch_slugs(tools: &Tools, worktree: &Path, branch: &str) -> Option<Vec<
             home = pushed_home(&git, &config, &remotes, branch);
         }
     }
+    let slugs_of = |remote: &str| {
+        remotes
+            .iter()
+            .find(|(name, _)| name == remote)
+            .map(|(_, slugs)| slugs.clone())
+            // `gh pr checkout` gives a fork by its address.
+            .or_else(|| parse_github_remote(remote).map(|slug| vec![slug.to_lowercase()]))
+            .unwrap_or_default()
+    };
     match home {
-        BranchHome::Remote(remote) => Some(
-            remotes
-                .iter()
-                .find(|(name, _)| *name == remote)
-                .map(|(_, slugs)| slugs.clone())
-                // `gh pr checkout` gives a fork by its address.
-                .or_else(|| parse_github_remote(&remote).map(|slug| vec![slug.to_lowercase()]))
-                .unwrap_or_default(),
-        ),
-        BranchHome::Several => Some(Vec::new()),
+        BranchHome::Remote(remote) => Some(slugs_of(&remote)),
+        BranchHome::Several(names) => {
+            // Two names of one repository are no reason for doubt.
+            let mut each = names.iter().map(|name| slugs_of(name));
+            let first = each.next().unwrap_or_default();
+            Some(if each.all(|slugs| slugs == first) { first } else { Vec::new() })
+        }
+        BranchHome::SomebodyElses => Some(Vec::new()),
         BranchHome::PullRequest => None,
         // The only place it can go to.
         BranchHome::Unknown => (remotes.len() == 1).then(|| remotes[0].1.clone()),
@@ -1266,8 +1273,10 @@ pub fn is_pushed_elsewhere(tools: &Tools, worktree: &Path, branch: &str, owner_r
 enum BranchHome {
     /// A remote's name, or its address.
     Remote(String),
-    /// More than one remote, none of them before the others.
-    Several,
+    /// More than one remote, by their names, none of them before the others.
+    Several(Vec<String>),
+    /// Only remotes it was not pushed to have one of its name.
+    SomebodyElses,
     /// It is a pull request's, checked out by its number: that one's branch may
     /// be in any repository.
     PullRequest,
@@ -1283,26 +1292,39 @@ fn pushed_home(
     remotes: &[(String, Vec<String>)],
     branch: &str,
 ) -> BranchHome {
+    let local = format!("refs/heads/{branch}");
     let reference = |remote: &str| format!("refs/remotes/{remote}/{branch}");
-    let asked: Vec<String> = remotes.iter().map(|(remote, _)| reference(remote)).collect();
+    let mut asked: Vec<String> = remotes.iter().map(|(remote, _)| reference(remote)).collect();
+    asked.push(local.clone());
     let mut args = vec!["for-each-ref", "--format=%(refname)"];
     args.extend(asked.iter().map(String::as_str));
     let listed = git(&args);
     let there: Vec<&str> =
         listed.lines().filter(|line| asked.iter().any(|name| name == line)).collect();
-    let pushes = if there.is_empty() {
-        String::new()
-    } else {
-        let mut args = vec!["log", "-g", "--format=%gD%x00%gs"];
+    let is_on = |remote: &str| there.contains(&reference(remote).as_str());
+    let is_on_any = remotes.iter().any(|(remote, _)| is_on(remote));
+    let log = if is_on_any {
+        let mut args = vec!["log", "-g", "--date=unix", "--format=%gD%x00%gs"];
         args.extend(there.iter().copied());
         args.push("--");
         git(&args)
+    } else {
+        String::new()
     };
-    let pushed: HashSet<&str> = pushes
+    let entries: Vec<(&str, i64, &str)> = log
         .lines()
-        .filter_map(|line| line.split_once('\0'))
-        .filter(|(_, what)| *what == "update by push")
-        .filter_map(|(entry, _)| Some(entry.rsplit_once("@{")?.0))
+        .filter_map(|line| {
+            let (entry, what) = line.split_once('\0')?;
+            let (name, at) = entry.strip_suffix('}')?.rsplit_once("@{")?;
+            Some((name, at.parse().ok()?, what))
+        })
+        .collect();
+    // What was pushed before this branch was made was another one of its name.
+    let made = entries.iter().filter(|(name, ..)| *name == local).map(|(_, at, _)| *at).min();
+    let pushed: HashSet<&str> = entries
+        .iter()
+        .filter(|(_, at, what)| *what == "update by push" && made.is_none_or(|made| *at >= made))
+        .map(|(name, ..)| *name)
         .collect();
     let on: Vec<&String> = remotes
         .iter()
@@ -1313,14 +1335,13 @@ fn pushed_home(
     let default = chosen.unwrap_or("origin");
     match on.as_slice() {
         [one] => BranchHome::Remote((*one).clone()),
-        [] if chosen.is_some() || there.contains(&reference(default).as_str()) => {
-            BranchHome::Remote(default.to_owned())
-        }
+        [] if chosen.is_some() || is_on(default) => BranchHome::Remote(default.to_owned()),
+        [] if is_on_any => BranchHome::SomebodyElses,
         [] => BranchHome::Unknown,
         several if several.iter().any(|on| *on == default) => {
             BranchHome::Remote(default.to_owned())
         }
-        _ => BranchHome::Several,
+        several => BranchHome::Several(several.iter().copied().cloned().collect()),
     }
 }
 
@@ -1401,7 +1422,7 @@ fn bookmark_home(listed: &str, bookmark: &str) -> BranchHome {
     match tracked.as_slice() {
         [] => BranchHome::Unknown,
         [one] => BranchHome::Remote((*one).to_owned()),
-        _ => BranchHome::Several,
+        several => BranchHome::Several(several.iter().map(|name| (*name).to_owned()).collect()),
     }
 }
 
@@ -3673,9 +3694,25 @@ mod tests {
         assert_eq!(home("topic"), None);
         // The original has one of that name, which is somebody else's.
         is_on("upstream", "topic", FETCHED);
-        assert_eq!(home("topic"), None);
+        assert_eq!(home("topic"), Some(Vec::new()));
         is_on("origin", "topic", PUSHED);
         assert_eq!(home("topic"), on("me/app"));
+        // One pushed before this branch was made was another of its name.
+        is_on("upstream", "again", PUSHED);
+        assert_eq!(home("again"), on("acme/app"));
+        let made = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "branch", "again"])
+            .env("GIT_COMMITTER_DATE", "2090-01-01T00:00:00Z")
+            .current_dir(root)
+            .status();
+        assert!(made.unwrap().success());
+        assert_eq!(home("again"), Some(Vec::new()));
+        // Two names of one repository.
+        git(&["remote", "add", "mirror", "git@github.com:acme/app.git"]);
+        is_on("upstream", "twice", PUSHED);
+        is_on("mirror", "twice", PUSHED);
+        assert_eq!(home("twice"), on("acme/app"));
+        git(&["remote", "remove", "mirror"]);
         // Pushed to both: the one Git pushes to by default.
         is_on("upstream", "both", PUSHED);
         assert_eq!(home("both"), on("acme/app"));
@@ -3752,7 +3789,10 @@ mod tests {
                       b\0upstream\0false\nc\0origin\0true\nc\0upstream\0true\nd\0git\0true\n";
         assert_eq!(bookmark_home(listed, "a"), BranchHome::Remote("origin".to_owned()));
         assert_eq!(bookmark_home(listed, "b"), BranchHome::Unknown);
-        assert_eq!(bookmark_home(listed, "c"), BranchHome::Several);
+        assert_eq!(
+            bookmark_home(listed, "c"),
+            BranchHome::Several(vec!["origin".to_owned(), "upstream".to_owned()])
+        );
         assert_eq!(bookmark_home(listed, "d"), BranchHome::Unknown);
         assert_eq!(
             parse_pushed_to(

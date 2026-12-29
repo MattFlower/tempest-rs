@@ -123,6 +123,86 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
             true,
         ),
         (
+            "left with a reset, and recorded by an earlier commit",
+            "cd tagged; new own; cd ..; git add tagged; new own
+             git -C tagged reset -q --hard v1; git add tagged; new back",
+            true,
+        ),
+        (
+            "the same, and git is set not to show submodules or the first commit",
+            "cd tagged; new own; cd ..; git add tagged; new own
+             git -C tagged reset -q --hard v1; git add tagged; new back
+             git config extensions.worktreeConfig true
+             git config --worktree diff.ignoreSubmodules all
+             git config --worktree log.showRoot false",
+            true,
+        ),
+        (
+            "left with a reset, and recorded by an earlier commit of another branch",
+            "git checkout -q -b other-$$; cd tagged; new own; cd ..; git add tagged; new own
+             git -C tagged reset -q --hard v1; git add tagged; new back; git checkout -q --detach main",
+            true,
+        ),
+        (
+            "left with a reset, and recorded by the first commit",
+            "cd tagged; new own; cd ..; git checkout -q --orphan first-$$; git add tagged; new own
+             git -C tagged reset -q --hard v1; git add tagged; new back",
+            true,
+        ),
+        (
+            "left with a reset, and recorded by an earlier merge only",
+            "git checkout -q -b side-$$; git -C tagged checkout -q origin/topic; git add tagged; new side
+             git checkout -q --detach main; git -C tagged checkout -q origin/main; git add tagged
+             new this; git merge -q --no-commit -s ours side-$$ > /dev/null
+             cd tagged; new own; cd ..; git add tagged; new merged
+             git -C tagged reset -q --hard v1; git add tagged; new back",
+            true,
+        ),
+        (
+            "left with a reset, and what recorded it was thrown away too",
+            "cd tagged; new own; cd ..; git add tagged; new own
+             git -C tagged reset -q --hard v1; git reset -q --hard HEAD~1",
+            false,
+        ),
+        (
+            "recorded by an earlier commit, pushed and left with a reset",
+            "cd tagged; new pushed; git push -q origin HEAD:refs/heads/pushed; cd ..
+             git add tagged; new own; git -C tagged reset -q --hard v1; git add tagged; new back
+             git -C ../lib branch -q -D pushed",
+            false,
+        ),
+        (
+            "left with a reset, recorded by an earlier commit, and its log is gone",
+            "git -C tagged fetch -q origin v1:refs/remotes/origin/v1; cd tagged; new own; cd ..
+             git add tagged; new own; git -C tagged reset -q --hard v1; git add tagged; new back
+             rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
+            true,
+        ),
+        (
+            "left with a reset, recorded by an earlier commit, and not checked out",
+            "cd tagged; new own; cd ..; git add tagged; new own
+             git -C tagged reset -q --hard v1; git add tagged; new back
+             git submodule --quiet deinit -f tagged",
+            true,
+        ),
+        (
+            "left with a reset, and recorded by an earlier commit of a submodule",
+            "cd tagged; git submodule --quiet add file://$PWD/../../lib inner; new inner
+             cd inner; new own; cd ..; git add inner; new recorded
+             git -C inner reset -q --hard HEAD~1; git add inner; new back
+             git push -q origin HEAD:refs/heads/nested; cd ..; git -C ../lib branch -q -D nested",
+            true,
+        ),
+        (
+            "the same, and that submodule is not checked out",
+            "cd tagged; git submodule --quiet add file://$PWD/../../lib inner; new inner
+             cd inner; new own; cd ..; git add inner; new recorded
+             git -C inner reset -q --hard HEAD~1; git add inner; new back
+             git push -q origin HEAD:refs/heads/nested; cd ..; git -C ../lib branch -q -D nested
+             git submodule --quiet deinit -f tagged",
+            true,
+        ),
+        (
             "recorded, and its branch is gone",
             "cd tagged; git checkout -q -b own; new own; cd ..; git add tagged; new own
              cd tagged; git checkout -q v1; git branch -q -D own",
@@ -380,6 +460,15 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     let path = root.join("wt-nul");
     assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(true));
     assert!(on_host(&path).is_err());
+    // Nor does it name another repository to look for the commit in.
+    sh(
+        &root.join("app"),
+        "git worktree add -q --detach ../wt-around; cd ../wt-around
+         git submodule --quiet update --init; cd tagged; new around; cd ..; git add tagged; new own
+         git -C tagged reset -q --hard v1; git add tagged; new back
+         printf '\\0A%s' $PWD/../lib/.git >> $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
+    );
+    assert!(on_host(&root.join("wt-around")).is_err());
 
     // Without files for `HEAD` and its log.
     let path = root.join("app/reftable");

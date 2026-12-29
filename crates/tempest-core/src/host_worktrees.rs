@@ -29,7 +29,7 @@ use crate::redact::{
 };
 pub use crate::redact::{without_secrets, without_secrets_in_output};
 use crate::types::VcsType;
-use crate::vcs::{Head, LogText};
+use crate::vcs::{GITLINK_HISTORY, Head, LogText};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -2457,7 +2457,8 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 }
 
 /// Run at the top of a worktree: prints `G` and the folder of each repository its
-/// submodules have, also of those not checked out just now, and after it of it and
+/// submodules have, also of those not checked out just now, and after it `A` and the
+/// folder of the one it is or was in, and of it and
 /// of each of its own worktrees `H` and the commit it is on, if any, and the log of
 /// `HEAD`: `L` and what is in the file, or `R` and what git makes of one that is in
 /// no file. `X`, also for the commit, says that this could not be read, or not all
@@ -2505,7 +2506,7 @@ head_log() {
   printf '\0'
 }
 tell() (
-  printf 'G%s\0' "$1"
+  printf 'G%s\0A%s\0' "$1" "$2"
   head_log "$1"
   for at in "$1"/worktrees/*; do
     if [ -d "$at" ]; then head_log "$at"; fi
@@ -2515,8 +2516,8 @@ stored() (
   for at in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     if [ -L "$at" ] || [ ! -d "$at" ]; then continue; fi
     if [ -f "$at/HEAD" ] && [ -d "$at/objects" ]; then
-      stored "$at/modules"
-      tell "$at"
+      stored "$at/modules" "$at"
+      tell "$at" "$2"
       if git --git-dir "$at" --work-tree . rev-parse --quiet --verify HEAD > /dev/null; then
         ids=$({
           git --git-dir "$at" --work-tree . ls-tree -r --full-tree HEAD || echo '160000 commit !'
@@ -2524,7 +2525,7 @@ stored() (
         case $ids in *!*) printf '!\0' ;; *) printf 'S%s\0' "$ids" ;; esac
       fi
     else
-      stored "$at"
+      stored "$at" "$2"
     fi
   done
 )
@@ -2548,14 +2549,38 @@ checked_out() (
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       [ -e "$1/$at/.git" ] || continue
       dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
-      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" ;; *) tell "$dir" ;; esac
-      checked_out "$1/${at%/}"
+      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" "$2" ;; *) tell "$dir" "$2" ;; esac
+      checked_out "$1/${at%/}" "$dir"
     done
 )
 own=$(git rev-parse --absolute-git-dir) || exit 2
-stored "$own/modules"
-checked_out .
+stored "$own/modules" "$own"
+checked_out . "$own"
 printf '.\0'"#;
+
+/// Run with git's arguments: prints the commits of submodules that the lines of
+/// [`GITLINK_HISTORY`] tell of, and `!` if git failed. Those lines can be far too many
+/// to send.
+const GITLINK_HISTORY_SCRIPT: &str = r#"
+{ git "$@" || echo '!'; } | LC_ALL=C sed -n \
+  -e 's/^::*[0-7 ]*160000 \([0-9a-f]\{40,\} \)*[A-Z].*/\1/p' -e '/^!$/p' | LC_ALL=C sort -u"#;
+
+/// The commits of submodules that any commit of a repository on a host points to.
+fn recorded_ever(
+    runner: &dyn HostRunner,
+    worktree: &str,
+    git_dir: &str,
+) -> Result<BTreeSet<String>, String> {
+    let script = ["/bin/sh", "-c", GITLINK_HISTORY_SCRIPT, "sh"];
+    let in_it = ["--git-dir", git_dir, "--work-tree", "."];
+    let argv = [&script[..], &in_it, &GITLINK_HISTORY].concat();
+    let out = runner.run(&argv, Some(worktree), SLOW)?;
+    let ids: BTreeSet<String> = out.stdout.lines().map(|id| id.trim().to_owned()).collect();
+    if !out.succeeded() || out.truncated || ids.contains("!") {
+        return Err("The host could not read the history around a submodule".to_owned());
+    }
+    Ok(ids)
+}
 
 /// Whether removing a worktree would delete the only copy of commits or stashes
 /// made in a submodule, of which `git status` says nothing: the submodule's
@@ -2571,11 +2596,11 @@ pub fn has_commits_only_in_submodules(
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
-    let mut repositories: Vec<(&str, Vec<Head>)> = Vec::new();
+    let mut repositories: Vec<(&str, &str, Vec<Head>)> = Vec::new();
     let mut recorded = BTreeSet::new();
     let mut has_log = false;
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
-        let heads = repositories.last_mut().map(|(_, heads)| heads);
+        let heads = repositories.last_mut().map(|(_, _, heads)| heads);
         // A damaged log can have a NUL in it, and what follows look like another.
         let is_second = has_log && matches!(record.get(..1), Some("L" | "R"));
         has_log = matches!(record.get(..1), Some("L" | "R"));
@@ -2583,14 +2608,21 @@ pub fn has_commits_only_in_submodules(
             return Err(unsure());
         }
         match (record.get(..1), heads) {
-            (Some("G" | "S"), _) if out.may_be_replaced(record) => {
+            (Some("G" | "A" | "S"), _) if out.may_be_replaced(record) => {
                 return Err(unsure());
             }
             (Some("S"), _) => {
                 let ids = record[1..].lines().filter_map(|link| link.split([' ', '\t']).next());
                 recorded.extend(ids.map(str::to_owned));
             }
-            (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
+            (Some("G"), _) => repositories.push((&record[1..], "", Vec::new())),
+            // It comes right after its `G`. Any other is what a damaged log has in it.
+            (Some("A"), Some(_)) => match repositories.last_mut() {
+                Some((_, around, heads)) if around.is_empty() && heads.is_empty() => {
+                    *around = &record[1..];
+                }
+                _ => return Err(unsure()),
+            },
             (Some("H"), Some(heads)) => {
                 let is_damaged = &record[1..] == "X";
                 let on = Some(record[1..].to_owned()).filter(|on| !on.is_empty() && !is_damaged);
@@ -2608,15 +2640,25 @@ pub fn has_commits_only_in_submodules(
             _ => return Err(unsure()),
         }
     }
-    repositories.sort();
-    repositories.dedup();
-    for (git_dir, heads) in &repositories {
+    // One can be told of twice, and be in another repository each time.
+    let mut around: BTreeMap<(&str, Vec<Head>), BTreeSet<&str>> = BTreeMap::new();
+    for (git_dir, in_one, heads) in repositories {
+        around.entry((git_dir, heads)).or_default().insert(in_one);
+    }
+    for ((git_dir, heads), around) in &around {
         // Its own work tree can be gone, which is an error. Any other will do.
         let run = |args: &[&str]| {
             let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
             git_ok_allow_lossy(runner, worktree, &args, SLOW).map(|out| out.stdout)
         };
-        if crate::vcs::has_own_commits(run, heads, &recorded)? {
+        let ever = || {
+            let mut ever = BTreeSet::new();
+            for git_dir in around {
+                ever.append(&mut recorded_ever(runner, worktree, git_dir)?);
+            }
+            Ok(ever)
+        };
+        if crate::vcs::has_own_commits(run, heads, &recorded, ever)? {
             return Ok(true);
         }
     }

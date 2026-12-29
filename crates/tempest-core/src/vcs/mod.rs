@@ -13,7 +13,7 @@ mod jj;
 pub mod jj_changes;
 
 pub use git::GitProvider;
-pub(crate) use git::{Head, LogText, has_own_commits};
+pub(crate) use git::{GITLINK_HISTORY, Head, LogText, has_own_commits};
 pub use jj::{JjProvider, parse_workspace_name};
 
 use std::ffi::OsStr;

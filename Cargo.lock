@@ -7721,6 +7721,7 @@ dependencies = [
  "objc2-user-notifications",
  "parking_lot 0.13.0",
  "qrcode",
+ "serde",
  "serde_json",
  "tempest-browser",
  "tempest-claude-cloud",

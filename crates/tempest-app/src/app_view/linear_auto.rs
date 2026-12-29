@@ -407,11 +407,34 @@ struct PendingLinearLaunch {
     /// was started ([`mark_unstarted`]). After that, the worktree is only left
     /// to list.
     unstarted: Option<uuid::Uuid>,
+    /// Unknown fields written by another version, preserved across rewrites.
+    extra: BTreeMap<String, serde_json::Value>,
 }
+
+const PENDING_LAUNCH_KNOWN_FIELDS: &[&str] = &[
+    "tracker",
+    "repoId",
+    "repoPath",
+    "worktreePath",
+    "issueLabel",
+    "issueTitle",
+    "agentKind",
+    "prompt",
+    "unprepared",
+    "prepareWarning",
+    "comments",
+    "imagesOf",
+    "imagesWarning",
+    "hostRemote",
+    "hostCommit",
+    "hostNewClone",
+    "unstarted",
+    "started",
+];
 
 impl PendingLinearLaunch {
     fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "tracker": self.tracker,
             "repoId": self.repo_id,
             "repoPath": self.repo_path,
@@ -429,10 +452,22 @@ impl PendingLinearLaunch {
             "hostCommit": self.made_from.commit,
             "hostNewClone": self.made_from.new_clone,
             "unstarted": self.unstarted.map(|mark| mark.to_string()),
-        })
+        });
+        if let Some(obj) = value.as_object_mut() {
+            for (key, extra_value) in &self.extra {
+                obj.entry(key.clone()).or_insert_with(|| extra_value.clone());
+            }
+        }
+        value
     }
 
     fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let extra = obj
+            .iter()
+            .filter(|(k, _)| !PENDING_LAUNCH_KNOWN_FIELDS.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         Some(Self {
             // Linear was the only one before this was recorded.
             tracker: match v.get("tracker") {
@@ -464,6 +499,7 @@ impl PendingLinearLaunch {
                 // there says the same.
                 None => (v["started"] == true).then(uuid::Uuid::new_v4),
             },
+            extra,
         })
     }
 
@@ -493,7 +529,11 @@ impl PendingLinearLaunch {
             let Some(on_record) = map.get_mut(&self.worktree_path) else {
                 return false;
             };
+            let preserved = self.extra.is_empty().then(|| std::mem::take(&mut on_record.extra));
             on_record.clone_from(self);
+            if let Some(extra) = preserved {
+                on_record.extra = extra;
+            }
             true
         })
     }
@@ -647,19 +687,92 @@ fn pending_launches_path(paths: &Paths) -> PathBuf {
     paths.root().join(PENDING_LAUNCHES_FILE)
 }
 
+enum TopLevelPendingLaunches {
+    Object(Vec<(String, serde_json::Value)>),
+    Duplicate,
+    NotObject,
+}
+
+impl<'de> serde::Deserialize<'de> for TopLevelPendingLaunches {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TopLevelPendingLaunches;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TopLevelPendingLaunches::NotObject)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = HashSet::new();
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    if !seen.insert(key.clone()) {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        return Ok(TopLevelPendingLaunches::Duplicate);
+                    }
+                    entries.push((key, value));
+                }
+                Ok(TopLevelPendingLaunches::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Default)]
 struct PendingLaunchesFile {
     launches: BTreeMap<String, PendingLinearLaunch>,
-    /// Entries this version does not understand, kept verbatim so writes never
-    /// drop them while readable launches can still be added, updated and
-    /// removed normally.
+    /// Entries this version does not understand (or whose outer key does not
+    /// match `worktreePath`), kept verbatim so writes never drop or overwrite
+    /// them while readable launches can still be added, updated and removed
+    /// normally.
     unreadable: BTreeMap<String, serde_json::Value>,
 }
 
 /// Read the waiting launches on disk. Only a missing file counts as empty;
-/// any read error, invalid JSON or non-object root is an error so a write
-/// never replaces what it could not read. Individual entries this version does
-/// not understand are kept verbatim in `unreadable`.
+/// any read error, invalid JSON, non-object root or duplicate entry key is an
+/// error so a write never replaces what it could not read. Individual entries
+/// this version does not understand or whose key does not match `worktreePath`
+/// are kept verbatim in `unreadable`.
 fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFile> {
     let path = pending_launches_path(paths);
     let bytes = match std::fs::read(&path) {
@@ -675,8 +788,14 @@ fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFi
         }
     };
     let entries = match serde_json::from_slice(&bytes) {
-        Ok(serde_json::Value::Object(entries)) => entries,
-        Ok(_) => {
+        Ok(TopLevelPendingLaunches::Object(entries)) => entries,
+        Ok(TopLevelPendingLaunches::Duplicate) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PENDING_LAUNCHES_FILE} has duplicate entries"),
+            ));
+        }
+        Ok(TopLevelPendingLaunches::NotObject) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{PENDING_LAUNCHES_FILE} is not a JSON object"),
@@ -692,10 +811,10 @@ fn read_pending_launches_unlocked(paths: &Paths) -> io::Result<PendingLaunchesFi
     let mut file = PendingLaunchesFile::default();
     for (key, value) in entries {
         match PendingLinearLaunch::from_json(&value) {
-            Some(launch) => {
+            Some(launch) if launch.worktree_path == key => {
                 file.launches.insert(key, launch);
             }
-            None => {
+            _ => {
                 file.unreadable.insert(key, value);
             }
         }
@@ -2587,6 +2706,7 @@ impl AppCore {
                             images_warning: None,
                             made_from: created.made_from(),
                             unstarted: None,
+                            extra: Default::default(),
                         };
                         let mut control = host.as_ref().map(|session_host| {
                             let caller = Caller {
@@ -3097,6 +3217,7 @@ mod tests {
             images_warning: Some("One is missing".into()),
             made_from: made_from.clone(),
             unstarted: Some(uuid::Uuid::from_u128(7)),
+            extra: Default::default(),
         };
         let read = |value: &serde_json::Value| {
             let launch = super::PendingLinearLaunch::from_json(value).unwrap();
@@ -3163,6 +3284,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             unstarted: None,
+            extra: Default::default(),
         };
         let issue = ticket("TEM-9", "me/task");
         let settings =
@@ -3353,6 +3475,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             unstarted: None,
+            extra: Default::default(),
         };
 
         let mut first = make_launch("ssh://box/1", "TEM-1");
@@ -3458,6 +3581,84 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(raw, json!({ "ssh://box/future": unknown }));
+    }
+
+    #[test]
+    fn duplicate_keys_unknown_fields_and_mismatched_keys_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::Paths::new(dir.path());
+        let file = super::pending_launches_path(&paths);
+        let make_launch = |path: &str, label: &str| super::PendingLinearLaunch {
+            tracker: IssueTracker::Linear,
+            repo_id: "r".into(),
+            repo_path: "/r".into(),
+            worktree_path: path.into(),
+            issue_label: label.into(),
+            issue_title: "Task".into(),
+            agent_kind: AgentKind::Claude,
+            prompt: "Do it".into(),
+            unprepared: false,
+            prepare_warning: None,
+            comments: 0,
+            images_of: None,
+            images_warning: None,
+            made_from: Default::default(),
+            unstarted: None,
+            extra: Default::default(),
+        };
+
+        // 1. Duplicate JSON keys (including escaped forms) refuse writes so
+        //    neither launch is silently discarded.
+        let dup_first = make_launch("/w", "TEM-1").to_json().to_string();
+        let dup_second = make_launch("/w", "TEM-2").to_json().to_string();
+        let duplicate_json = format!("{{\"/w\":{dup_first},\"/\\u0077\":{dup_second}}}");
+        std::fs::write(&file, &duplicate_json).unwrap();
+        let mut other = make_launch("/other", "TEM-3");
+        let err = other.record_new(&paths).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("has duplicate entries"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), duplicate_json);
+
+        // 2. Unknown fields written by a newer version stay intact when other
+        //    launches are recorded or the same launch is updated.
+        let mut with_extra = make_launch("/w1", "TEM-1").to_json();
+        with_extra["resumeSessionId"] = json!("session-17");
+        std::fs::write(&file, json!({ "/w1": with_extra }).to_string()).unwrap();
+
+        let mut second = make_launch("/w2", "TEM-2");
+        second.record_new(&paths).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["/w1"]["resumeSessionId"], json!("session-17"));
+        assert_eq!(raw["/w2"]["issueLabel"], json!("TEM-2"));
+
+        let mut updated_first = make_launch("/w1", "TEM-1");
+        updated_first.prepare_warning = Some("warn".into());
+        updated_first.record(&paths).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["/w1"]["resumeSessionId"], json!("session-17"));
+        assert_eq!(raw["/w1"]["prepareWarning"], json!("warn"));
+
+        // 3. An entry whose outer key disagrees with its `worktreePath` cannot
+        //    be overwritten by a new launch for that outer key, and stays
+        //    intact across writes for unrelated worktrees.
+        let mismatched = make_launch("/work/TEM-1", "TEM-1").to_json();
+        std::fs::write(&file, json!({ "/work/TEM-2": mismatched }).to_string()).unwrap();
+
+        let mut colliding = make_launch("/work/TEM-2", "TEM-2");
+        let err = colliding.record_new(&paths).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw, json!({ "/work/TEM-2": mismatched }));
+
+        let mut unrelated = make_launch("/work/TEM-3", "TEM-3");
+        unrelated.record_new(&paths).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["/work/TEM-2"], mismatched);
+        assert_eq!(raw["/work/TEM-3"]["issueLabel"], json!("TEM-3"));
     }
 
     #[gpui_kit::test]
@@ -3584,6 +3785,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             unstarted: None,
+            extra: Default::default(),
         };
         let settings = super::PromptSettings::default();
         let images = super::DownloadedImages::fetch(
@@ -3664,6 +3866,7 @@ mod tests {
             images_warning: None,
             made_from: Default::default(),
             unstarted: mark,
+            extra: Default::default(),
         };
         let marks = || std::fs::read_dir(dir.path().join(super::UNSTARTED_DIR)).unwrap().count();
         let (first, second, here) = ("ssh://box/1", "ssh://box/2", "/w/3");
@@ -4851,6 +5054,7 @@ mod tests {
                             images_warning: Some("An image\nis missing".into()),
                             made_from: Default::default(),
                             unstarted: None,
+                            extra: Default::default(),
                         },
                     );
                 })
@@ -5010,6 +5214,7 @@ mod tests {
                         images_warning: None,
                         made_from: Default::default(),
                         unstarted: None,
+                        extra: Default::default(),
                     },
                 );
             })

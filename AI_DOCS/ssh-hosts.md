@@ -357,7 +357,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   always tells of those as well (`has_commits_only_in_submodules`).
   `HostRemoval` says what was agreed to: unless it was to lose them, they are looked
   for once more right before the removal, and keep the worktree. With `WithCommits`,
-  uncommitted changes do. A script on the host
+  uncommitted changes do, looked for in the same command as forces the removal
+  (`REMOVE_UNCHANGED_SCRIPT`). A script on the host
   lists the submodules' repositories and the logs of their `HEAD`. What these
   mean is decided by the code for local worktrees (`vcs::has_own_commits`), and
   `tempest-core/tests/submodule_commits.rs` runs the same cases through both.

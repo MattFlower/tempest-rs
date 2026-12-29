@@ -288,7 +288,8 @@ look for both before anything is ended.
   first looks for changes, and for a submodule with commits or stashes of its own
   (`has_commits_only_in_submodules`): its repository is deleted with the worktree, and
   `git status` says nothing of them. It then lets Git try unforced, and forces it only after
-  that has failed and a second look for both has found nothing new. When it was agreed to
+  that has failed and a second look for both has found nothing new, for changes last, as a
+  file can be saved while it looks for commits. When it was agreed to
   lose the commits but no changes (`Removal::CleanButCommits`, on hosts
   `HostRemoval::WithCommits`), only changes are looked for, but those again too: that is no
   leave to force it past a file written since.

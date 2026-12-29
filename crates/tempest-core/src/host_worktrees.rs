@@ -2450,6 +2450,14 @@ pub fn changes_since(
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
 }
 
+/// Run in the repository with the path of a worktree: removes it by force, but prints
+/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
+/// file can be saved between two commands for a host.
+const REMOVE_UNCHANGED_SCRIPT: &str = r#"
+changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+if [ -n "$changes" ]; then echo changed; exit; fi
+exec git worktree remove --force -- "$1""#;
+
 /// How many files in a working copy have changes that are not committed, also
 /// those that the settings there leave out of `git status`.
 pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
@@ -2759,13 +2767,14 @@ fn remove_worktree_and_say(
         HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
         // Git itself refuses if it has changes by now. It also refuses one with
         // submodules, and all that `--force` skips besides is that check.
-        HostRemoval::WithCommits => {
-            remove(&[]).or_else(|refused| match uncommitted_count(runner, worktree) {
-                Ok(0) => remove(&["--force"]),
-                Ok(_) => Err(changed()),
-                Err(_) => Err(refused),
-            })?
-        }
+        HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            let argv = ["/bin/sh", "-c", REMOVE_UNCHANGED_SCRIPT, "sh", worktree];
+            let out = runner.run(&argv, Some(repo), SLOW)?;
+            match printed_by("worktree", out)? {
+                said if said.trim() == "changed" => Err(changed()),
+                said => Ok(said),
+            }
+        })?,
     };
     let Some(branch) = delete_branch.filter(|branch| is_branch_name(branch)) else {
         return Ok(None);
@@ -5019,6 +5028,25 @@ mod tests {
         assert!(remove_worktree(&runner, &repo, &home, HostRemoval::Forced, None).is_err());
     }
 
+    /// Has a file saved once git has refused to remove a worktree unforced, before
+    /// anything else is run.
+    struct SavedAfterRefusal<'a>(&'a Scratch, String);
+
+    impl HostRunner for SavedAfterRefusal<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let out = self.0.run(argv, cwd, within)?;
+            if argv.starts_with(&["git", "worktree", "remove", "--"]) && !out.succeeded() {
+                std::fs::write(&self.1, "late\n").unwrap();
+            }
+            Ok(out)
+        }
+    }
+
     #[test]
     fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
         let (_dir, runner, remote) = fixture();
@@ -5077,6 +5105,14 @@ mod tests {
         let removal = HostRemoval::agreed(Some(false), Some(true));
         assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
         assert!(!Path::new(&at).exists());
+
+        // A file that is saved right after git refused was not agreed to be lost.
+        let at = make("late");
+        sh(&runner, &format!("{at}/own"), stash);
+        let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+        let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+        assert!(kept.contains("uncommitted changes"), "{kept}");
+        assert!(Path::new(&at).join("late.txt").exists());
 
         // With none stashed, being told of the changes is enough.
         let at = make("changed");

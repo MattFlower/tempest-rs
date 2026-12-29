@@ -218,6 +218,32 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
              sed '$d' $log > ../cut; git rev-parse HEAD~1 | tr -d '\\n' >> ../cut; mv ../cut $log",
             true,
         ),
+        (
+            "the same, and another worktree was made there",
+            "rm -rf tagged; git clone -q ../lib tagged; cd tagged; git checkout -q --detach v1
+             ago 40; new draft; git commit -q --amend --allow-empty -m kept
+             unset GIT_COMMITTER_DATE; git worktree add -q --detach ../../sibling; drop_kept",
+            true,
+        ),
+        (
+            "left, and its line in the log says no more than the commits",
+            "cd tagged; new bare; log=$(git rev-parse --absolute-git-dir)/logs/HEAD
+             sed '$s/commit: .*//' $log | tr -d '\\t' > ../bare
+             sed '$d' $log > ../all; tail -1 ../bare >> ../all; mv ../all $log; git checkout -q v1",
+            true,
+        ),
+        (
+            "a worktree of another repository, which has a tag that is on no branch",
+            "git clone -q ../lib ../beside-$$; git rm -q --cached tagged; rm -rf tagged
+             git -C ../beside-$$ worktree add -q --detach $PWD/tagged v1; git add tagged",
+            false,
+        ),
+        (
+            "a worktree of the submodule that git no longer knows the place of",
+            "cd tagged; git worktree add -q --detach ../../lost
+             rm $(git rev-parse --absolute-git-dir)/worktrees/*/gitdir",
+            false,
+        ),
         // From here on the remote has a branch with the tagged commit.
         (
             "the log is gone, and nothing with it",
@@ -281,8 +307,8 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     let own = "new own; git tag own; log=$(git rev-parse --absolute-git-dir)/logs/HEAD";
     for (number, (what, script)) in [
         ("no HEAD", format!("{linked}; rm HEAD")),
-        ("no gitdir", format!("{linked}; rm gitdir")),
-        ("a log that cannot be read", format!("{own}; chmod 000 $log")),
+        ("a log that cannot be read", format!("{own}; git tag -d own; git checkout -q v1; chmod 0 $log")),
+        ("a folder of logs that cannot be looked in", format!("{linked}; chmod 0 logs")),
         // Where it says that the commit was left.
         (
             "a log that was cut off",
@@ -290,6 +316,14 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
                 "{own}; git tag -d own > /dev/null; git checkout -q v1
                  sed '$s/moving from .*/mov/' $log | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
                  test -n \"$(tail -c 1 cut)\"; mv cut $log"
+            ),
+        ),
+        (
+            "a log that went on after it was cut off",
+            format!(
+                "{own}; git tag -d own > /dev/null; git checkout -q v1
+                 sed '$s/moving from .*/mov/' $log | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
+                 test -n \"$(tail -c 1 cut)\"; mv cut $log; git checkout -q origin/main"
             ),
         ),
     ]
@@ -305,6 +339,7 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         sh(&root.join("app"), &add);
         assert!(provider.has_commits_only_in_submodules(&path).is_err(), "{what}");
         assert!(on_host(&path).is_err(), "on a host: {what}");
+        sh(&root, "chmod -R u+rwX app/.git"); // For it to be deleted.
     }
 
     // Without files for `HEAD` and its log.
@@ -386,6 +421,30 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     let app = root.join("app-harmed");
     assert!(provider.has_commits_only_in_submodules(&app).is_err());
     assert!(on_host(&app).is_err());
+    // Git says nothing of a log that is not there though there is a commit, nor of one
+    // that it cannot read in full. One of which all was dropped is still there.
+    for (name, script, expected) in [
+        (
+            "none",
+            "git -c core.logAllRefUpdates=false clone -q --no-tags --ref-format=reftable ../lib sub",
+            None,
+        ),
+        (
+            "dropped",
+            "git clone -q --no-tags --ref-format=reftable ../lib sub; cd sub
+          git reflog expire --expire=all --all; cd ..",
+            Some(false),
+        ),
+    ] {
+        let script = format!(
+            "git init -q -b main app-log-{name}; cd app-log-{name}; new first; {script}
+             git add sub 2> /dev/null; new sub"
+        );
+        sh(&root, &script);
+        let app = root.join(format!("app-log-{name}"));
+        assert_eq!(provider.has_commits_only_in_submodules(&app).ok(), expected, "{name}");
+        assert_eq!(on_host(&app).ok(), expected, "on a host: {name}");
+    }
     // Its first entries are dropped, so where the tagged ones came from is not known.
     sh(&path, "cd ../../lib; git checkout -q --detach v1; new unpushed; git tag v3");
     sh(&path, "git fetch -q --tags; git reflog expire --expire=all --all");

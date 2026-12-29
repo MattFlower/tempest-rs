@@ -98,7 +98,7 @@ s=$(stat -L -c '%i %s' "$file" 2>/dev/null || stat -L -f '%i %z' "$file") || exi
 now=${s%% *} size=${s##* }
 # Read whole, so another one if it was written to at all.
 case "$file" in *.zst)
-  now=$now-$( (stat -L -c '%y %z' "$file" 2>/dev/null || stat -L -f '%Fm %Fc' "$file") | cksum | tr ' ' '-') ;;
+  now=$now-$( (stat -L -c '%y' "$file" 2>/dev/null || stat -L -f '%Fm' "$file") | cksum | tr ' ' '-') ;;
 esac
 if [ "$now" != "$inode" ] || [ "$size" -lt "$from" ]; then from=0; fi
 one "$file"
@@ -551,6 +551,7 @@ impl Session {
         let mut path = self.path.clone();
         let mut stamp = None;
         let mut more;
+        let mut other = false;
         let mut files: Vec<u8> = Vec::new();
         loop {
             let keep = checkpoints.to_string();
@@ -559,6 +560,10 @@ impl Session {
             let mut rest = answer.as_slice();
             if self.is_another(take_machine(&mut rest).ok_or_else(garbled)?) {
                 self.forget(folder);
+                // Once is a name given away; more is no one machine to read from.
+                if std::mem::replace(&mut other, true) {
+                    return Err(garbled());
+                }
                 (path, stamp) = (String::new(), None);
                 files.clear();
                 continue;
@@ -618,10 +623,10 @@ impl Session {
                 .and_then(|()| std::fs::write(&file, content));
             written.map_err(|error| error.to_string())?;
         }
-        let (messages, of_checkpoint) = vibe::parse_session_files(dir.path());
-        if more && !of_checkpoint && checkpoints != ALL_CHECKPOINTS {
+        let all = !more || checkpoints == ALL_CHECKPOINTS;
+        let Some(messages) = vibe::parse_session_files(dir.path(), all) else {
             return self.read_vibe(run, id, folder, ALL_CHECKPOINTS);
-        }
+        };
         self.restart(path, stamp.unwrap_or_default(), folder);
         if let Some(cwd) = vibe::read_session_meta(dir.path()).cwd.filter(|c| c.starts_with('/')) {
             self.acc.cwd = Some(cwd);
@@ -1259,7 +1264,7 @@ mod tests {
         host.write(&format!("{logs}/transcript.jsonl"), &line);
         assert_eq!(host.insights(AgentKind::Antigravity, ID).turns, 1);
         let full = host.write(&format!("{logs}/transcript_full.jsonl"), &line);
-        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o0)).unwrap();
         assert_eq!(host.insights(AgentKind::Antigravity, ID).turns, 1);
     }
 
@@ -1276,5 +1281,20 @@ mod tests {
         });
         host.insights(AgentKind::Vibe, ID);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn machines_that_take_turns_to_answer_are_an_error_and_not_a_wait() {
+        let mut host = Host::new();
+        let root = format!(".vibe/logs/session/unified/{ID}");
+        let long = json!({"role": "user", "content": "x".repeat(CHUNK)}).to_string();
+        host.write(&format!("{root}/messages.jsonl"), &format!("{long}\n").repeat(2));
+        let asked = AtomicUsize::new(0);
+        let run = host.session.run.clone();
+        host.session.run = Arc::new(move |script, args| {
+            let name = format!("one worker-{}", asked.fetch_add(1, Ordering::Relaxed) % 2);
+            run(&script.replace(r#"one "$(uname -n)""#, &name), args)
+        });
+        assert!(host.session.insights(&request(AgentKind::Vibe, ID)).is_err());
     }
 }

@@ -469,40 +469,40 @@ fn parse_journal_line(line: &str) -> Option<(Option<u64>, ParsedMessage)> {
 /// Parse messages from either a session directory (unified or legacy) or a
 /// direct `messages.jsonl` file path.
 pub fn parse_session_path(path: &Path) -> Vec<ParsedMessage> {
-    parse_session_files(path).0
+    parse_session_files(path, true).unwrap_or_default()
 }
 
-/// [`parse_session_path`], and whether a checkpoint is not missed: one had
-/// messages, or none is needed.
-pub(crate) fn parse_session_files(path: &Path) -> (Vec<ParsedMessage>, bool) {
+/// [`parse_session_path`]. If the checkpoints here are not `all` there are,
+/// none when one was needed and these have no messages.
+pub(crate) fn parse_session_files(path: &Path, all: bool) -> Option<Vec<ParsedMessage>> {
+    let legacy = |file: &Path| {
+        Some(stream::collect_file(file, Budget::WHOLE, parse_legacy_line).unwrap_or_default())
+    };
     if path.is_file() {
-        return (
-            stream::collect_file(path, Budget::WHOLE, parse_legacy_line).unwrap_or_default(),
-            true,
-        );
+        return legacy(path);
     }
     if !path.is_dir() {
-        return (Vec::new(), true);
+        return Some(Vec::new());
     }
 
     // Legacy layout: `<dir>/messages.jsonl`.
-    let legacy = path.join("messages.jsonl");
-    if legacy.is_file() {
-        return (
-            stream::collect_file(&legacy, Budget::WHOLE, parse_legacy_line).unwrap_or_default(),
-            true,
-        );
+    let file = path.join("messages.jsonl");
+    if file.is_file() {
+        return legacy(&file);
     }
 
     // Unified layout: read the newest generation's `checkpoint.json`, then
     // append any newer journal user prompts not yet captured in the checkpoint.
     let (mut messages, checkpoint_seq) = read_latest_checkpoint_messages(path);
+    if messages.is_empty() && !all {
+        return None;
+    }
     let journal = read_journal_messages(path);
     if messages.is_empty() {
-        return (journal.into_iter().map(|(_, msg)| msg).collect(), false);
+        return Some(journal.into_iter().map(|(_, msg)| msg).collect());
     }
     append_uncheckpointed_journal_prompts(&mut messages, checkpoint_seq, journal);
-    (messages, true)
+    Some(messages)
 }
 
 fn append_uncheckpointed_journal_prompts(

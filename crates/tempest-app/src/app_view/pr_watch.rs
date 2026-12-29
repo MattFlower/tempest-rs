@@ -226,6 +226,9 @@ pub(super) struct PrWork {
     /// Pull requests a session shown in the Session panel mentioned, without it
     /// being known to have opened them.
     only_mentioned: HashSet<String>,
+    /// Pull requests let go of as another repository's: the defaults are not for
+    /// them until a worktree has them for its own.
+    let_go: HashSet<String>,
     /// PR URLs whose `watch.agent_id` was inferred automatically (without a
     /// known transcript origin yet) and may be refined once transcript
     /// discovery identifies the exact agent in the same worktree.
@@ -814,21 +817,20 @@ impl AppCore {
                 }
             }
         }
-        // One watched for no worktree in particular is not merged either, nor do
-        // the defaults turn that on now that it is nobody's.
+        // One watched for no worktree in particular is not merged either.
         for key in dropped {
             let detail = self.pr_statuses.get(&key).and_then(|(_, detail)| detail.as_ref());
             if self.pr_worktree_path_for_detail(&key, detail).is_some() {
                 continue;
             }
-            let watch = self.pr_watch.entry(&key);
-            if watch.worktree_path.is_none()
-                && (watch.merge_when_ready || !watch.defaults_opted_out)
+            if let Some(watch) = self.pr_watch.prs.get_mut(&key)
+                && watch.worktree_path.is_none()
+                && watch.merge_when_ready
             {
                 watch.merge_when_ready = false;
-                watch.defaults_opted_out = true;
-                unbound.push(key);
+                unbound.push(key.clone());
             }
+            self.pr_work.let_go.insert(key);
         }
         self.watches_were_unbound(&unbound, cx);
     }
@@ -2572,6 +2574,9 @@ impl AppCore {
         // One a session only mentioned is not watched for that, whatever branch
         // is checked out: only once it is known to be a worktree's own.
         if self.pr_work.only_mentioned.contains(&key) && self.pr_worktree_path(url).is_none() {
+            return false;
+        }
+        if worktree.is_none() && self.pr_work.let_go.contains(&key) {
             return false;
         }
         // Nor one that is, or may turn out to be, another repository's.
@@ -4777,16 +4782,27 @@ esac
                 assert_eq!(state(core), (false, false, false));
             }
             // Nor is one merged that was watched for no worktree, or not at all yet.
-            for is_watched in [true, false] {
-                set_up(core, false, cx);
-                core.pr_watch.entry(&url(1)).worktree_path = None;
-                if !is_watched {
-                    core.pr_watch.prs.remove(&url(1));
-                }
-                core.let_go_of_others_prs(cx);
-                let watch = core.pr_watch.get(&url(1));
-                assert!(!watch.merge_when_ready && watch.defaults_opted_out);
-            }
+            set_up(core, false, cx);
+            core.pr_watch.entry(&url(1)).worktree_path = None;
+            core.let_go_of_others_prs(cx);
+            assert!(!core.pr_watch.get(&url(1)).merge_when_ready);
+            set_up(core, false, cx);
+            core.pr_watch.prs.remove(&url(1));
+            core.let_go_of_others_prs(cx);
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(tempest_core::config::PrDefaultsConfig {
+                merge_when_ready: Some(true),
+                since: Some("2026-12-04T10:00:00Z".into()),
+                ..Default::default()
+            });
+            let detail = core.pr_statuses[&url(1)].1.clone().unwrap();
+            core.apply_pr_defaults(&url(1), &detail, cx);
+            assert!(!core.pr_watch.get(&url(1)).merge_when_ready, "it is nobody's");
+            let linked = OpenPrState { bookmark_name: None, pr_url: url(1), linked: true };
+            core.remember_pr(&wt, linked, cx);
+            core.apply_pr_defaults(&url(1), &detail, cx);
+            assert!(core.pr_watch.get(&url(1)).merge_when_ready, "the user chose it since");
+            core.config.pr_defaults = None;
             // With the session whose transcript could not be read closed, there is
             // nothing left to wait for.
             set_up(core, false, cx);

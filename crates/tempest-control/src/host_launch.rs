@@ -75,7 +75,7 @@ fn hc_error(machine: &str, error: HcError) -> String {
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => error.to_string(),
+        _ => tempest_core::redact::without_secrets_in_output(&error.to_string()),
     }
 }
 

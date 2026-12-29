@@ -291,6 +291,38 @@ fn hide_with_unescaped(
     if hidden == plain { written } else { hidden }
 }
 
+/// The address of a page, and nothing else, without its sign-in, its query and
+/// fragment, and the parts of its path that look like a token. Where its sign-in
+/// can be is known, so an `@` further on stays: `/package/@types/node`. Another
+/// address in its path (`web.archive.org/web/…/https://…`) loses its own too.
+pub fn page_without_secrets(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return without_secrets_in_output(url);
+    };
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (address, asked) = rest.split_at(end);
+    let mut address = address.to_owned();
+    // As a browser reads it: `\` is `/`, and more of them than two say nothing.
+    if ["http", "https"].iter().any(|web| scheme.eq_ignore_ascii_case(web)) {
+        address = address.replace('\\', "/").trim_start_matches('/').to_owned();
+    }
+    let mut parts = Vec::new();
+    // Whether a sign-in can be next: of this address, or of one within.
+    let mut is_start = true;
+    for (at, part) in address.split('/').enumerate() {
+        let read = percent_decode(part);
+        parts.push(match part.rsplit_once('@') {
+            _ if at > 0 && looks_like_token(part) => "…",
+            Some((_, host)) if is_start => host,
+            _ if read.contains('@') && (is_start || read.contains("://")) => "…",
+            _ => part,
+        });
+        // One slash can have been lost of an address within: `https:/name`.
+        is_start = part.ends_with(':') || part.is_empty() && is_start && at > 0;
+    }
+    format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)))
+}
+
 /// [`without_secrets`], for what a script printed, or a name that can be
 /// anything: also of an address written with `https:\/\/` (or `https:\/`), as
 /// JSON may have it, which that would not know for one.
@@ -367,4 +399,37 @@ pub fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pages_address_is_shown_without_what_gives_access() {
+        for (url, shown) in [
+            ("https://u:pw@x.test/a?k=demo#top", "https://x.test/a?…"),
+            ("https://u:p@w@x.test", "https://x.test"),
+            ("https://x.test?next=a@b.c", "https://x.test?…"),
+            ("https://x.test/a#key=demo", "https://x.test/a#…"),
+            ("https://hooks.test/T0/a1b2c3d4e5f6a7b8c9d0", "https://hooks.test/T0/…"),
+            ("https://npm.test/package/@types/node", "https://npm.test/package/@types/node"),
+            ("http://localhost:5173/", "http://localhost:5173/"),
+            ("not a url", "not a url"),
+            ("app:///a1b2c3d4e5f6a7b8", "app:///…"),
+            ("https://x.test/invite:access@abc12345", "https://x.test/…"),
+            ("https://wiki.test/wiki/User:al@x.test", "https://wiki.test/wiki/User:al@x.test"),
+            ("https:///sam:pw@x.test/a", "https://x.test/a"),
+            (r"https://x.test\a1b2c3d4e5f6a7b8c9d0", "https://x.test/…"),
+            (r"https://sam:pw@x.test\a", "https://x.test/a"),
+            (
+                "https://web.test/2020/https://sam:pw@x.test/a",
+                "https://web.test/2020/https://x.test/a",
+            ),
+            ("https://web.test/https:/token@x.test/a", "https://web.test/https:/x.test/a"),
+            ("https://web.test/https%3A%2F%2Fsam%3Apw%40x.test", "https://web.test/…"),
+        ] {
+            assert_eq!(page_without_secrets(url), shown, "{url}");
+        }
+    }
 }

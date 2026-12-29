@@ -326,18 +326,6 @@ impl TicketHosts {
         Ok(client.machine_list()?.named(name)?.map(identity_of))
     }
 
-    /// The machine a host's name leads to now, if that is connected; `Err` says
-    /// why this is not known. Such a host is not to be asked anything, as it may
-    /// be out of reach (as in [`candidates_in`]).
-    fn connected(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, &'static str> {
-        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
-        let Some(machine) = listed.named(name).map_err(|_| HOSTS_NOT_LISTED)? else {
-            return Ok(None);
-        };
-        let is_connected = machine.connection().ok_or(HOSTS_NOT_LISTED)?;
-        Ok(is_connected.then(|| identity_of(machine)))
-    }
-
     /// Count worktrees with a launch on record as kept, each given with whether
     /// it is the repository's. An earlier run can have ended before it listed
     /// them, and agents may be at work there.
@@ -568,30 +556,40 @@ impl TicketHosts {
         if origin.is_none() && self.folders.repos_linked_to(&self.repo.path).next().is_none() {
             return Err("this repository has no remote for a host to clone it from".to_owned());
         }
-        let fit = |machine: &str| !self.unfit.borrow().contains(machine);
+        // Those that will not do: no worktree could be made there in this poll,
+        // or they run none of the systems asked for.
+        let mut passed_over = self.unfit.borrow().clone();
         let mut able: BTreeMap<String, (Identity, HostOs)> = BTreeMap::new();
         // Any of these may be the one the ticket needs.
         let mut did_not_say = Vec::new();
-        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
-        let (candidates, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
-        let mut not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
-        for machine in candidates {
-            let now = match self.connected(client, &machine) {
-                Ok(Some(now)) => now,
-                Ok(None) => continue,
-                Err(why) => {
-                    not_listed = Some(why.to_owned());
-                    continue;
-                }
+        // A host can take a while to say what it runs, and others can connect or
+        // be lost meanwhile. So herdr-core is asked again after each, until there
+        // is none left to ask: what it says last counts.
+        let not_listed = loop {
+            let mut listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
+            listed.machines.retain(|machine| !passed_over.contains(&machine.name));
+            let fit = |machine: &str| !passed_over.contains(machine);
+            let (connected, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
+            let next = listed.machines.iter().find(|machine| {
+                let name = &machine.name;
+                connected.contains(name) && !able.contains_key(name) && !did_not_say.contains(name)
+            });
+            let Some(next) = next else {
+                able.retain(|machine, _| connected.contains(machine));
+                did_not_say.retain(|machine| connected.contains(machine));
+                break more.then(|| HOSTS_NOT_LISTED.to_owned());
             };
+            let (machine, now) = (next.name.clone(), identity_of(next));
             match self.system_of(client, &machine, &now) {
                 Ok(Some(os)) if asked.contains(&os) => {
                     able.insert(machine, (now, os));
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    passed_over.insert(machine);
+                }
                 Err(_) => did_not_say.push(machine),
             }
-        }
+        };
         let mut why_not = None;
         able.retain(|machine, _| match self.clone_on(machine, origin.as_deref()) {
             Ok(_) => true,

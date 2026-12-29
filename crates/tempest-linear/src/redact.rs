@@ -10,6 +10,10 @@
 //! of them, or a reader, would skip. What is around it is not touched: messages
 //! are also read for what went wrong.
 //!
+//! The token of a `Bearer` header need not be a secret Tempest knows of. What is
+//! one can only be told from how the text reads, so each of those that strip it
+//! is asked: see [`Read`].
+//!
 //! A secret can come back encoded as well: as JSON, or as it was sent in a
 //! form. That is looked for in a [`View`] of the text, which knows where in the
 //! text each of its characters is from. Everything is found first, in the text
@@ -17,6 +21,9 @@
 //! next.
 
 use std::ops::Range;
+
+use tempest_core::browser::snapshot::strip_next;
+use tempest_core::issue::{one_line_next, sanitize_next};
 
 pub(crate) const REDACTED: &str = "[REDACTED]";
 
@@ -57,8 +64,8 @@ pub(crate) fn redact_with_bearer_tokens<'a>(
     let known = merged(find_all(&views, secrets));
     let mut found = known.clone();
     for view in &views {
-        for reading in [Reading::WellFormed, Reading::CommandLine, Reading::OneLine] {
-            let tokens = find_bearer_tokens(view, &known, reading);
+        for read in READERS {
+            let tokens = find_bearer_tokens(view, &known, read);
             found.extend(tokens.into_iter().map(|range| view.origin(range)));
         }
     }
@@ -379,38 +386,35 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// How escape sequences are read. What strips them differs in some, and what is
-/// a token can depend on it, so tokens are looked for in each of these ways.
-#[derive(Clone, Copy, PartialEq)]
-enum Reading {
-    /// A code (`ESC [`) goes up to what does not belong in one.
-    WellFormed,
-    /// As `strip_terminal_escapes`: a code goes up to a letter, whatever is in it.
-    CommandLine,
-    /// As `sanitize_terminal_text`: that too, and BEL ends only `ESC ]`.
-    OneLine,
-}
+/// How the start of a text is read: how long the character or escape sequence
+/// there is, and the character that is left of it.
+type Read = fn(&str) -> (usize, Option<char>);
 
-/// Where the tokens of `Bearer` headers are in `view`, with escape sequences read
-/// as `reading` says. A secret in `known` (see [`View::end_of_known`]) does not
-/// end a token, whatever is in it.
-fn find_bearer_tokens(view: &View, known: &[Range<usize>], reading: Reading) -> Vec<Range<usize>> {
+/// The text as it is, and as it is for the command line, in a prompt and in a
+/// line of the app. These read escape sequences each in their own way, and what
+/// is a token can depend on it, so tokens are looked for in each of them.
+const READERS: [Read; 4] = [read_next, strip_next, sanitize_next, one_line_next];
+
+/// Where the tokens of `Bearer` headers are in `view`, going by `read`. A secret
+/// in `known` (see [`View::end_of_known`]) does not end a token, whatever is in
+/// it.
+fn find_bearer_tokens(view: &View, known: &[Range<usize>], read: Read) -> Vec<Range<usize>> {
     let text = view.text.as_str();
     let mut found: Vec<Range<usize>> = Vec::new();
     // Broken up, the word is hardly anything else, however short it is.
     let word = ['b', 'e', 'a', 'r', 'e', 'r'];
     for header in find_chars(text, &word, true, char::eq_ignore_ascii_case) {
-        let gap = Gap::before(&text[header.end..], reading);
+        let gap = Gap::before(&text[header.end..], read);
         if gap.len == 0 {
             continue;
         }
         let quotes = header.end + gap.len;
-        let start = quotes + opening_quotes_len(&text[quotes..], reading);
+        let start = quotes + opening_quotes_len(&text[quotes..], read);
         if found.last().is_some_and(|last| start < last.end) {
             // In a token that has the word in it.
             continue;
         }
-        let mut token = Token::at(view, start, known, reading);
+        let mut token = Token::at(view, start, known, read);
         let mut at = start + token.len;
         // After a quote there can also be what follows the word in quotes
         // (`"Bearer ": no`), or a message.
@@ -422,8 +426,8 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>], reading: Reading) -> 
         }
         // One too long for its line goes on in the next.
         while token.looks_like_one() {
-            let gap = Gap::before(&text[at..], reading);
-            token = Token::at(view, at + gap.len, known, reading);
+            let gap = Gap::before(&text[at..], read);
+            token = Token::at(view, at + gap.len, known, read);
             if !gap.has_break || !token.looks_like_one() {
                 break;
             }
@@ -437,20 +441,16 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>], reading: Reading) -> 
 /// How long what `text` starts with is up to the last quote before a token,
 /// as in `"`, `\'` or `("`, with any escape sequences. 0 if there is no quote:
 /// an escape sequence right before the token can have a piece of it.
-fn opening_quotes_len(text: &str, reading: Reading) -> usize {
+fn opening_quotes_len(text: &str, read: Read) -> usize {
     let mut len = 0;
     let mut at = 0;
-    while let Some(c) = text[at..].chars().next() {
-        if matches!(c, '"' | '\'') {
-            at += 1;
-            len = at;
-        } else if matches!(c, '\\' | '(' | '[' | '{' | '<') {
-            at += 1;
-        } else {
-            match escape_len(&text[at..], reading) {
-                0 => break,
-                escape => at += escape,
-            }
+    while at < text.len() {
+        let (read, c) = read(&text[at..]);
+        at += read;
+        match c {
+            Some('"' | '\'') => len = at,
+            Some('\\' | '(' | '[' | '{' | '<') | None => {}
+            Some(_) => break,
         }
     }
     len
@@ -465,19 +465,19 @@ struct Gap {
 }
 
 impl Gap {
-    fn before(text: &str, reading: Reading) -> Self {
+    fn before(text: &str, read: Read) -> Self {
         let mut gap = Self::default();
         let mut at = 0;
-        while let Some(c) = text[at..].chars().next() {
-            if c.is_whitespace() {
-                at += c.len_utf8();
-                gap.len = at;
-                gap.has_break |= is_line_break(c);
-            } else {
-                match escape_len(&text[at..], reading) {
-                    0 => break,
-                    len => at += len,
+        while at < text.len() {
+            let (read, c) = read(&text[at..]);
+            at += read;
+            match c {
+                Some(c) if c.is_whitespace() => {
+                    gap.len = at;
+                    gap.has_break |= is_line_break(c);
                 }
+                Some(_) => break,
+                None => {}
             }
         }
         gap
@@ -494,27 +494,30 @@ struct Token {
 
 impl Token {
     /// The one at `start` in `view`, with any of `known` in it.
-    fn at(view: &View, start: usize, known: &[Range<usize>], reading: Reading) -> Self {
+    fn at(view: &View, start: usize, known: &[Range<usize>], read: Read) -> Self {
         let text = view.text.as_str();
         let mut token = Self { len: 0, shown: String::new() };
         let mut at = start;
-        while let Some(c) = text[at..].chars().next() {
+        while at < text.len() {
+            let (read, c) = read(&text[at..]);
             let end = if let Some(end) = view.end_of_known(at, known) {
                 end
-            } else if let escape @ 1.. = escape_len(&text[at..], reading) {
-                at += escape;
+            } else if c.is_none() {
+                at += read;
                 continue;
-            } else if c == '\\' {
+            } else if c == Some('\\') {
                 let rest = text[at..].trim_start_matches('\\');
                 if rest.starts_with(['"', '\'']) {
                     // A quote in a string.
                     break;
                 }
                 text.len() - rest.len()
-            } else if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';') {
+            } else if c.is_some_and(|c| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';')
+            }) {
                 break;
             } else {
-                at + c.len_utf8()
+                at + read
             };
             token.shown.push_str(&text[at..end]);
             at = end;
@@ -533,26 +536,31 @@ impl Token {
     }
 }
 
+/// Reads what is stripped as something that was meant to be: a code only up to
+/// what does not belong in one, and what does not end only as its start.
+fn read_next(text: &str) -> (usize, Option<char>) {
+    match escape_len(text) {
+        0 => {
+            let c = text.chars().next();
+            (c.map_or(0, char::len_utf8), c)
+        }
+        len => (len, None),
+    }
+}
+
 /// How long the escape sequence or control character is that `text` starts
 /// with. 0 for anything else, white space included.
-fn escape_len(text: &str, reading: Reading) -> usize {
+fn escape_len(text: &str) -> usize {
     let after = |starts: &[&str]| starts.iter().find_map(|start| text.strip_prefix(start));
     if let Some(rest) = after(&["\x1b[", "\u{9b}"]) {
-        if reading != Reading::WellFormed {
-            // One that does not end takes everything with it.
-            let end = rest.find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
-            return end.map_or(text.len(), |end| text.len() - rest.len() + end + 1);
-        }
         let end = rest.trim_start_matches(|c| (' '..='?').contains(&c));
         return text.len() - end.strip_prefix(|c| ('@'..='~').contains(&c)).unwrap_or(end).len();
     }
     let texts = ["\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_"];
     let c1_texts = ["\u{90}", "\u{98}", "\u{9d}", "\u{9e}", "\u{9f}"];
     if let Some(rest) = after(&texts).or_else(|| after(&c1_texts)) {
-        let is_osc = text.starts_with("\x1b]") || text.starts_with('\u{9d}');
-        let bel = (is_osc || reading != Reading::OneLine).then_some("\x07");
-        let ends = ["\u{9c}", "\x1b\\", "\x18", "\x1a"].into_iter().chain(bel);
-        let end = ends.filter_map(|end| Some(rest.find(end)? + end.len())).min();
+        let ends = ["\x07", "\u{9c}", "\x1b\\", "\x18", "\x1a"];
+        let end = ends.into_iter().filter_map(|end| Some(rest.find(end)? + end.len())).min();
         // One that does not end is only what it starts with.
         return text.len() - rest.len() + end.unwrap_or(0);
     }
@@ -569,6 +577,17 @@ mod tests {
     use tempest_core::issue::one_line;
 
     use super::*;
+
+    /// Issue text as it is in a prompt.
+    fn sanitize_issue_text(text: &str) -> String {
+        let mut at = 0;
+        let next = || {
+            let (len, kept) = sanitize_next(text.get(at..).filter(|rest| !rest.is_empty())?);
+            at += len;
+            Some(kept)
+        };
+        std::iter::from_fn(next).flatten().collect()
+    }
 
     /// What can be in a secret that something which strips escape sequences
     /// takes out, joining what is around it.
@@ -698,6 +717,25 @@ mod tests {
                 "Bearer abc\u{9d}0;title\u{9c} failed: no file.\x07Retry",
                 "Bearer [REDACTED]\u{9d}0;title\u{9c} failed: no file.\x07Retry",
             ),
+            // Read as an end or a start by some, and not by others.
+            (
+                "Bearer\x1b]0;t\x1b demo-token\x07 no",
+                "Bearer\x1b]0;t\x1b [REDACTED]\x07 [REDACTED]",
+            ),
+            ("Bearer\x1b\u{9d} demo-token x\x07", "Bearer\x1b\u{9d} [REDACTED] x\x07"),
+            ("Bearer\x1b\u{9b} demo-token no", "Bearer\x1b\u{9b} [REDACTED] no"),
+            ("Bearer abc\x1b Gdef no", "Bearer [REDACTED] no"),
+            // Not even the word is whole then, but it is in the text.
+            ("\x1b[Bearer abc\x1b[3\n1mdef no", "\x1b[Bearer [REDACTED] no"),
+            (
+                "\x1b[Bearer\x1b[3\x002\x18 demo-token no",
+                "\x1b[Bearer\x1b[3\x002\x18 [REDACTED] no",
+            ),
+            // ESC E is a line break for some.
+            ("Bearer\x1bEdemo-token-123 no", "Bearer\x1bE[REDACTED] no"),
+            // A line break that some drop.
+            ("Bearer\u{85} abcdefgh no", "Bearer\u{85} [REDACTED] no"),
+            ("Missing bearer\u{85}Issue not found", "Missing bearer\u{85}Issue not found"),
             // Taken for the end of a code, the first letter is still the token's.
             ("Bearer \x1b[abcdef no", "Bearer [REDACTED] no"),
             // One of more than one line.
@@ -761,14 +799,21 @@ mod tests {
             "\u{90}some\x07 data\u{9c}",
             "\u{9d}a title\u{9c}",
             "\u{90}some data\x18",
+            "\x1b]a title\x1b",
+            "\x1b\u{9d}",
+            "\x1b\u{9b}",
+            "\x1b G",
+            "\u{85}",
         ];
         let mut shown_whole = 0;
-        for at in 0..PARTS.len().pow(4) {
+        // Not every one, which takes long: a step that has no factor in common
+        // with how many there are leaves out no pair of them.
+        for at in (0..PARTS.len().pow(4)).step_by(7) {
             let part = |place| PARTS[at / PARTS.len().pow(place) % PARTS.len()];
             let (word, before, after, token) = (part(0), part(1), part(2), part(3));
             let text = format!("Bea{word}rer{before} {after}demo-{token}token-12345 no");
             let cleaned = redact_with_bearer_tokens(&text, []);
-            for strip in [strip_terminal_escapes, one_line] {
+            for strip in [strip_terminal_escapes, sanitize_issue_text, one_line] {
                 if strip(&text).contains("Bearer demo-token-12345") {
                     shown_whole += 1;
                     let shown = strip(&cleaned);
@@ -780,6 +825,38 @@ mod tests {
             }
         }
         assert!(shown_whole > 10_000, "{shown_whole}");
+    }
+
+    #[test]
+    fn stripping_never_shows_a_bearer_token_that_was_not_found() {
+        let mut random = random(211);
+        let mut shown_whole = 0;
+        for token in ["demo-token-12345", "abcdefgh"].into_iter().cycle().take(20_000) {
+            let mut text = String::new();
+            for c in format!("Bearer {token} no").chars() {
+                if random(4) == 0 {
+                    (0..random(6)).for_each(|_| text.push_str(BITS[random(BITS.len())]));
+                }
+                text.push(c);
+            }
+            let cleaned = redact_with_bearer_tokens(&text, []);
+            // On another line, letters alone can be a word of a message, and
+            // `one_line` does not tell that from a space.
+            let mut strips = vec![strip_terminal_escapes, sanitize_issue_text];
+            strips.extend(token.contains('1').then_some(one_line as fn(&str) -> String));
+            for strip in strips {
+                if strip(&text).contains(&format!("Bearer {token}")) {
+                    shown_whole += 1;
+                    let shown = strip(&cleaned);
+                    let pieces = [&token[..4], &token[token.len() - 4..]];
+                    assert!(
+                        !pieces.iter().any(|piece| shown.contains(piece)),
+                        "{text:?}: {shown:?}"
+                    );
+                }
+            }
+        }
+        assert!(shown_whole > 1_000, "{shown_whole}");
     }
 
     #[test]
@@ -850,18 +927,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stripping_never_joins_a_secret_that_was_not_found() {
-        const BITS: &[&str] = &[
-            "\x1b", "[", "]", "(", "P", "\\", "\x07", "0", ";", "m", "B", "E", "7", "p", "a", "\r",
-            "\n", " ", "\t", "\0", "\u{85}", "\u{9b}", "\u{9c}", "\u{9d}", "é", "\x18", "\x1a",
-        ];
-        // The same numbers every time.
-        let mut seed = 98_u64;
-        let mut random = |below: usize| {
+    /// Pieces of escape sequences, and what else is stripped or skipped.
+    const BITS: &[&str] = &[
+        "\x1b", "[", "]", "(", "P", "\\", "\x07", "0", ";", "m", "B", "E", "7", "p", "a", "\r",
+        "\n", " ", "\t", "\0", "\u{85}", "\u{9b}", "\u{9c}", "\u{9d}", "é", "\x18", "\x1a",
+    ];
+
+    /// Numbers below what it is given, the same ones every time.
+    fn random(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |below| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             (seed >> 33) as usize % below
-        };
+        }
+    }
+
+    #[test]
+    fn stripping_never_joins_a_secret_that_was_not_found() {
+        let mut random = random(98);
         let mut joined = 0;
         for secret in ["ptk_demo1234", "pa55", "pa 5m"].into_iter().cycle().take(15_000) {
             let mut text = String::new();

@@ -175,6 +175,8 @@ static BROWSES: LazyLock<Regex> =
 /// Everything gathered from a transcript, record by record.
 #[derive(Default)]
 pub struct Accumulator {
+    /// What `~` is where the session runs; this Mac's home if not said.
+    pub home: Option<PathBuf>,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub is_worktree: Option<bool>,
@@ -222,7 +224,8 @@ impl Accumulator {
         // `/add-dir ~/x` and the environment's `/Users/me/x` are one directory.
         let expanded = match dir.trim().strip_prefix("~/") {
             Some(rest) => {
-                tempest_core::config::home_dir().join(rest).to_string_lossy().into_owned()
+                let home = self.home.clone().unwrap_or_else(tempest_core::config::home_dir);
+                home.join(rest).to_string_lossy().into_owned()
             }
             None => dir.trim().to_owned(),
         };

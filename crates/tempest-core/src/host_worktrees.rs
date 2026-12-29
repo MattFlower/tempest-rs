@@ -29,6 +29,7 @@ use crate::redact::{
 };
 pub use crate::redact::{without_secrets, without_secrets_in_output};
 use crate::types::VcsType;
+use crate::vcs::{GITLINK_HISTORY, Head, LogText};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -52,6 +53,13 @@ impl RunOutput {
     /// True when output was neither truncated by the transport nor corrupted by invalid UTF-8.
     pub fn is_complete_utf8(&self) -> bool {
         !self.truncated && !self.stdout_lossy
+    }
+
+    /// Whether `part` of what it printed may not be what was there: U+FFFD stands
+    /// for bytes that are not UTF-8, but a file's name can have that character too.
+    /// Where nothing had to be replaced, it is the file's own.
+    fn may_be_replaced(&self, part: &str) -> bool {
+        self.stdout_lossy && part.contains('\u{FFFD}')
     }
 
     /// Verify output is complete valid UTF-8, returning an error suitable for refusing
@@ -2163,20 +2171,21 @@ pub struct ChangesSince {
 
 /// Like [`git_ok`], refusing truncated responses while tolerating non-UTF-8
 /// filename bytes (`stdout_lossy`) in NUL-delimited Git output so a single
-/// non-UTF-8 path does not abort the whole hosted query.
+/// non-UTF-8 path does not abort the whole hosted query. Which paths those can
+/// be, [`RunOutput::may_be_replaced`] says.
 fn git_ok_allow_lossy(
     runner: &dyn HostRunner,
     cwd: &str,
     args: &[&str],
     within: Duration,
-) -> Result<String, String> {
+) -> Result<RunOutput, String> {
     let out = git(runner, cwd, args, within)?;
     let sub = args.first().copied().unwrap_or_default();
     if out.succeeded() {
         if out.truncated {
             return Err(format!("output from 'git {sub}' on the host was truncated"));
         }
-        return Ok(out.stdout);
+        return Ok(out);
     }
     let reason = out.reason();
     Err(match (out.code, reason.is_empty()) {
@@ -2313,8 +2322,8 @@ pub fn changes_since(
         SLOW,
     )?;
     let mut tracked_all = std::collections::HashSet::new();
-    let _ = parse_numstat_z(raw_diff.as_bytes(), |path| {
-        if !path.contains('\u{FFFD}') {
+    let _ = parse_numstat_z(raw_diff.stdout.as_bytes(), |path| {
+        if !raw_diff.may_be_replaced(path) {
             tracked_all.insert(path.to_owned());
         }
         false
@@ -2326,8 +2335,11 @@ pub fn changes_since(
         &["ls-files", "--others", "--exclude-standard", "-z"],
         SLOW,
     )?;
-    let untracked_paths: Vec<&str> =
-        untracked.split('\0').filter(|p| !p.is_empty() && !p.contains('\u{FFFD}')).collect();
+    let untracked_paths: Vec<&str> = untracked
+        .stdout
+        .split('\0')
+        .filter(|p| !p.is_empty() && !untracked.may_be_replaced(p))
+        .collect();
     let untracked_set: std::collections::HashSet<&str> = untracked_paths.iter().copied().collect();
 
     let mut all_files = std::collections::BTreeSet::new();
@@ -2369,8 +2381,10 @@ pub fn changes_since(
             SLOW,
         )?;
         let deleted_unspecified: Vec<&str> = deleted_raw
+            .stdout
             .split('\0')
-            .filter(|p| !p.is_empty() && !p.contains('\u{FFFD}') && !untracked_set.contains(p))
+            .filter(|p| !p.is_empty() && !deleted_raw.may_be_replaced(p))
+            .filter(|p| !untracked_set.contains(p))
             .filter(|p| matches!(merged.get(*p), None | Some(LinguistAttrOverride::Unspecified)))
             .collect();
         for chunk in deleted_unspecified.chunks(200) {
@@ -2389,9 +2403,11 @@ pub fn changes_since(
     };
 
     let mut kept_tracked = std::collections::HashSet::new();
-    let mut stats = parse_numstat_z(raw_diff.as_bytes(), |path| {
-        let keep = should_include_in_diff_stats(path, overrides.as_ref());
-        if keep && !path.contains('\u{FFFD}') {
+    let mut stats = parse_numstat_z(raw_diff.stdout.as_bytes(), |path| {
+        // The attributes can be those of an untracked file that really has this name.
+        let is_told = !raw_diff.may_be_replaced(path);
+        let keep = should_include_in_diff_stats(path, overrides.as_ref().filter(|_| is_told));
+        if keep && is_told {
             kept_tracked.insert(path.to_owned());
         }
         keep
@@ -2428,6 +2444,7 @@ pub fn changes_since(
         &["status", "--porcelain", "--untracked-files=all"],
         SLOW,
     )?
+    .stdout
     .trim()
     .is_empty();
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
@@ -2440,10 +2457,12 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 }
 
 /// Run at the top of a worktree: prints `G` and the folder of each repository its
-/// submodules have, also of those not checked out just now, and after it the logs
-/// of `HEAD` in it and in each of its own worktrees: `L` and what is in the file,
-/// or `R` and what git makes of one that is in no file. Each ends in a NUL, as
-/// does the `.` that comes last. `!` stands for what could not be looked at, and
+/// submodules have, also of those not checked out just now, and after it `A` and the
+/// folder of the one it is or was in, and of it and
+/// of each of its own worktrees `H` and the commit it is on, if any, and the log of
+/// `HEAD`: `L` and what is in the file, or `R` and what git makes of one that is in
+/// no file. `X`, also for the commit, says that this could not be read, or not all
+/// of it. Each ends in a NUL, as does the `.` that comes last. `!` stands for what could not be looked at, and
 /// `S` comes before the commits of submodules that a repository around them points
 /// to, a line for each, in its index and in its last commit.
 ///
@@ -2457,19 +2476,37 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 /// as git does, for git to find them on Windows too.
 const SUBMODULES_SCRIPT: &str = r#"
 head_log() {
+  on=$(git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD)
+  case $? in
+    0) ;;
+    # Before its first commit it is on a branch. Of one that is damaged git can say
+    # no more than that there is no commit.
+    1) if git --git-dir "$1" --work-tree . symbolic-ref --quiet HEAD > /dev/null; then on=; else on=X; fi ;;
+    *) on=X ;;
+  esac
+  printf 'H%s\0' "$on"
   if [ -f "$1/logs/HEAD" ]; then
-    printf L; cat -- "$1/logs/HEAD"
+    printf L; cat -- "$1/logs/HEAD" || printf '\0X'
+  elif [ -e "$1/logs/HEAD" ] || { [ -e "$1/logs" ] && [ ! -x "$1/logs/" ]; }; then
+    printf X
   elif [ -d "$1/reftable" ]; then
-    printf R
-    git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
-      --format=%H%x09%gd%x09%gs HEAD --
+    # Git can print nothing of a damaged one and call it a success. One that is
+    # there can be empty, and there is none before a commit.
+    log=$(git --git-dir "$1" --work-tree . reflog show --no-show-signature --date=unix \
+      --format=%H%x09%gd%x09%gs HEAD --)
+    shown=$?
+    printf 'R%s' "$log"
+    if [ $shown != 0 ] || [ -z "$log" ]; then
+      git --git-dir "$1" --work-tree . reflog exists HEAD
+      case "$? $shown $on" in '0 0 '* | '1 '*' ') ;; *) printf '\0X' ;; esac
+    fi
   else
     printf L
   fi
   printf '\0'
 }
 tell() (
-  printf 'G%s\0' "$1"
+  printf 'G%s\0A%s\0' "$1" "$2"
   head_log "$1"
   for at in "$1"/worktrees/*; do
     if [ -d "$at" ]; then head_log "$at"; fi
@@ -2479,8 +2516,8 @@ stored() (
   for at in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     if [ -L "$at" ] || [ ! -d "$at" ]; then continue; fi
     if [ -f "$at/HEAD" ] && [ -d "$at/objects" ]; then
-      stored "$at/modules"
-      tell "$at"
+      stored "$at/modules" "$at"
+      tell "$at" "$2"
       if git --git-dir "$at" --work-tree . rev-parse --quiet --verify HEAD > /dev/null; then
         ids=$({
           git --git-dir "$at" --work-tree . ls-tree -r --full-tree HEAD || echo '160000 commit !'
@@ -2488,7 +2525,7 @@ stored() (
         case $ids in *!*) printf '!\0' ;; *) printf 'S%s\0' "$ids" ;; esac
       fi
     else
-      stored "$at"
+      stored "$at" "$2"
     fi
   done
 )
@@ -2512,14 +2549,38 @@ checked_out() (
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
       [ -e "$1/$at/.git" ] || continue
       dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
-      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" ;; *) tell "$dir" ;; esac
-      checked_out "$1/${at%/}"
+      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" "$2" ;; *) tell "$dir" "$2" ;; esac
+      checked_out "$1/${at%/}" "$dir"
     done
 )
 own=$(git rev-parse --absolute-git-dir) || exit 2
-stored "$own/modules"
-checked_out .
+stored "$own/modules" "$own"
+checked_out . "$own"
 printf '.\0'"#;
+
+/// Run with git's arguments: prints the commits of submodules that the lines of
+/// [`GITLINK_HISTORY`] tell of, and `!` if git failed. Those lines can be far too many
+/// to send.
+const GITLINK_HISTORY_SCRIPT: &str = r#"
+{ git "$@" || echo '!'; } | LC_ALL=C sed -n \
+  -e 's/^::*[0-7 ]*160000 \([0-9a-f]\{40,\} \)*[A-Z].*/\1/p' -e '/^!$/p' | LC_ALL=C sort -u"#;
+
+/// The commits of submodules that any commit of a repository on a host points to.
+fn recorded_ever(
+    runner: &dyn HostRunner,
+    worktree: &str,
+    git_dir: &str,
+) -> Result<BTreeSet<String>, String> {
+    let script = ["/bin/sh", "-c", GITLINK_HISTORY_SCRIPT, "sh"];
+    let in_it = ["--git-dir", git_dir, "--work-tree", "."];
+    let argv = [&script[..], &in_it, &GITLINK_HISTORY].concat();
+    let out = runner.run(&argv, Some(worktree), SLOW)?;
+    let ids: BTreeSet<String> = out.stdout.lines().map(|id| id.trim().to_owned()).collect();
+    if !out.succeeded() || out.truncated || ids.contains("!") {
+        return Err("The host could not read the history around a submodule".to_owned());
+    }
+    Ok(ids)
+}
 
 /// Whether removing a worktree would delete the only copy of commits or stashes
 /// made in a submodule, of which `git status` says nothing: the submodule's
@@ -2535,36 +2596,69 @@ pub fn has_commits_only_in_submodules(
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
-    let mut repositories: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut repositories: Vec<(&str, &str, Vec<Head>)> = Vec::new();
     let mut recorded = BTreeSet::new();
+    let mut has_log = false;
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
-        let logs = repositories.last_mut().map(|(_, logs)| logs);
-        match (record.get(..1), logs) {
-            (Some("G" | "S"), _) if out.stdout_lossy && record.contains('\u{fffd}') => {
+        let heads = repositories.last_mut().map(|(_, _, heads)| heads);
+        // A damaged log can have a NUL in it, and what follows look like another.
+        let is_second = has_log && matches!(record.get(..1), Some("L" | "R"));
+        has_log = matches!(record.get(..1), Some("L" | "R"));
+        if is_second {
+            return Err(unsure());
+        }
+        match (record.get(..1), heads) {
+            (Some("G" | "A" | "S"), _) if out.may_be_replaced(record) => {
                 return Err(unsure());
             }
             (Some("S"), _) => {
                 let ids = record[1..].lines().filter_map(|link| link.split([' ', '\t']).next());
                 recorded.extend(ids.map(str::to_owned));
             }
-            (Some("G"), _) => repositories.push((&record[1..], Vec::new())),
-            (Some("L"), Some(logs)) => logs.push(record[1..].to_owned()),
-            (Some("R"), Some(logs)) => {
-                let is_linked = !logs.is_empty();
-                logs.push(crate::vcs::log_of_reflog(&record[1..], is_linked));
+            (Some("G"), _) => repositories.push((&record[1..], "", Vec::new())),
+            // It comes right after its `G`. Any other is what a damaged log has in it.
+            (Some("A"), Some(_)) => match repositories.last_mut() {
+                Some((_, around, heads)) if around.is_empty() && heads.is_empty() => {
+                    *around = &record[1..];
+                }
+                _ => return Err(unsure()),
+            },
+            (Some("H"), Some(heads)) => {
+                let is_damaged = &record[1..] == "X";
+                let on = Some(record[1..].to_owned()).filter(|on| !on.is_empty() && !is_damaged);
+                if !on.as_ref().is_none_or(|on| on.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+                    return Err(unsure());
+                }
+                heads.push(Head { on, is_damaged, log: LogText::File(String::new()) });
             }
+            (Some(kind), Some(heads)) => match (kind, heads.last_mut()) {
+                ("L", Some(head)) => head.log = LogText::File(record[1..].to_owned()),
+                ("R", Some(head)) => head.log = LogText::Reflog(record[1..].to_owned()),
+                ("X", Some(head)) => head.is_damaged = true,
+                _ => return Err(unsure()),
+            },
             _ => return Err(unsure()),
         }
     }
-    repositories.sort();
-    repositories.dedup();
-    for (git_dir, logs) in &repositories {
+    // One can be told of twice, and be in another repository each time.
+    let mut around: BTreeMap<(&str, Vec<Head>), BTreeSet<&str>> = BTreeMap::new();
+    for (git_dir, in_one, heads) in repositories {
+        around.entry((git_dir, heads)).or_default().insert(in_one);
+    }
+    for ((git_dir, heads), around) in &around {
         // Its own work tree can be gone, which is an error. Any other will do.
         let run = |args: &[&str]| {
             let args = [&["--git-dir", git_dir, "--work-tree", "."], args].concat();
-            git_ok_allow_lossy(runner, worktree, &args, SLOW)
+            git_ok_allow_lossy(runner, worktree, &args, SLOW).map(|out| out.stdout)
         };
-        if crate::vcs::has_own_commits(run, logs, &recorded)? {
+        let ever = || {
+            let mut ever = BTreeSet::new();
+            for git_dir in around {
+                ever.append(&mut recorded_ever(runner, worktree, git_dir)?);
+            }
+            Ok(ever)
+        };
+        if crate::vcs::has_own_commits(run, heads, &recorded, ever)? {
             return Ok(true);
         }
     }
@@ -3110,6 +3204,53 @@ mod tests {
             crate::vcs::DiffStats { additions: 2, deletions: 2, files_changed: 2 }
         );
         assert_eq!(changes_since(&old, &made2.path, &gen_base).as_ref(), Ok(&changed2));
+        drop(dir);
+    }
+
+    /// A name can really have U+FFFD in it, the character that stands for bytes
+    /// that are not UTF-8.
+    #[test]
+    fn a_change_to_a_file_with_the_replacement_character_in_its_name_is_counted_as_any_other() {
+        let (dir, runner, _) = fixture();
+        let home = runner.home.clone();
+        let repo = format!("{home}/seed");
+        let commit = |line: &str| {
+            sh(&runner, &repo, &format!("{line} && git commit -q -m next"));
+            git_ok(&runner, &repo, &["rev-parse", "HEAD"], QUICK).unwrap().trim().to_owned()
+        };
+        let old = OldGit::new(&runner, &home);
+        let changed = |base: &str| {
+            let changed = changes_since(&runner, &repo, base).unwrap();
+            assert_eq!(changes_since(&old, &repo, base).as_ref(), Ok(&changed));
+            let stats = changed.stats;
+            (stats.files_changed, stats.additions, stats.deletions, changed.changed_files)
+        };
+        let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+
+        // A generated file deleted together with its rule, which is one line.
+        let base = commit(
+            "echo 'retired*.ts linguist-generated' > .gitattributes \
+             && printf '1\\n2\\n3\\n' > 'retired\u{fffd}.ts' && git add .",
+        );
+        let retired = commit("git rm -q .gitattributes 'retired\u{fffd}.ts'");
+        assert_eq!(changed(&base), (1, 0, 1, names(&[".gitattributes", "retired\u{fffd}.ts"])));
+
+        // New ones, of which one is generated and one is not.
+        sh(&runner, &repo, "echo 'made*.ts linguist-generated' > .git/info/attributes");
+        sh(&runner, &repo, "echo 1 > 'made\u{fffd}.ts' && printf '1\\n2\\n' > 'new\u{fffd}.ts'");
+        let new = names(&["made\u{fffd}.ts", "new\u{fffd}.ts"]);
+        assert_eq!(changed(&retired), (1, 2, 0, new.clone()));
+
+        // Beside one whose name is not UTF-8, which looks like the generated one once
+        // decoded: that is counted, but its name cannot be told. Not every filesystem
+        // has such names, so it is only ever in the index.
+        let base = commit(
+            "id=$(git hash-object -w a.txt) \
+             && printf '100644 %s\\tmade\\377.ts\\n' \"$id\" | git update-index --index-info",
+        );
+        let none = "0".repeat(40);
+        commit(&format!("printf '0 {none}\\tmade\\377.ts\\n' | git update-index --index-info"));
+        assert_eq!(changed(&base), (2, 2, 1, new));
         drop(dir);
     }
 
@@ -4940,13 +5081,17 @@ mod tests {
         }
         let look = |says| has_commits_only_in_submodules(&Says(says), "/wt");
         // Beside one that is called what the first looks like once decoded.
-        let both = b"G/wt/a\xff/.git\0L\0G/wt/a\xef\xbf\xbd/.git\0L\0.\0";
+        let both = b"G/wt/a\xff/.git\0H\0L\0G/wt/a\xef\xbf\xbd/.git\0H\0L\0.\0";
         assert!(look(both).is_err());
         // Its repository can be called something else than where it is checked out.
-        assert!(look(b"S1 0\ta\xff\0G/repo/modules/a\0L\0.\0").is_err());
-        assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0L\0.\0"), Ok(false));
+        assert!(look(b"S1 0\ta\xff\0G/repo/modules/a\0H\0L\0.\0").is_err());
+        assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0H\0L\0.\0"), Ok(false));
+        // A log with nothing but a NUL and an `L` in it.
+        assert!(look(b"G/wt/a/.git\0H\0L\0L\0.\0").is_err());
         // What a commit is called does not matter.
-        assert_eq!(look(b"G/wt/a/.git\0L0 1 t\tcommit: \xff\n\0.\0"), Ok(false));
+        let line = format!("{:040} {:040} t <t@e> 1 +0000\tcommit: ", 0, 1);
+        let one = [b"G/wt/a/.git\0H\0L", line.as_bytes(), b"\xff\n\0.\0"].concat();
+        assert_eq!(look(one.leak()), Ok(false));
     }
 
     #[test]

@@ -566,6 +566,13 @@ fn sanitize_issue_text(text: &str) -> String {
     crate::markdown::sanitize_terminal_text(text)
 }
 
+/// What stripping issue text, as for a prompt, makes of the start of `text`: how
+/// long the character or escape sequence there is, and the character it leaves
+/// of it.
+pub fn sanitize_next(text: &str) -> (usize, Option<char>) {
+    crate::markdown::sanitize_next(text)
+}
+
 /// Unicode's line breaks other than CR and LF.
 const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
 
@@ -573,11 +580,25 @@ const OTHER_BREAKS: [char; 5] = ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{202
 /// escape sequences. For showing only: a path no longer leads anywhere if this
 /// changed it.
 pub fn one_line(text: &str) -> String {
+    let lines = crate::markdown::sanitize_with(text, one_line_next);
+    lines.trim().replace(['\n', '\t'], " ")
+}
+
+/// As [`sanitize_next`], for what [`one_line`] makes of the start of `text`. Of
+/// a line break, that is a `\n`.
+pub fn one_line_next(text: &str) -> (usize, Option<char>) {
     // Some of these are control characters, which would be dropped with nothing
-    // left between the words. ESC E is a line break too. It is kept, as it also
-    // ends an escape sequence left open.
-    let text = text.replace(OTHER_BREAKS, "\n").replace("\x1bE", "\n\x1bE");
-    sanitize_issue_text(&text).trim().replace(['\n', '\t'], " ")
+    // left between the words. ESC E is a line break too.
+    let break_len = |text: &str| match text.chars().next() {
+        Some('\x1b') if text.starts_with("\x1bE") => 2,
+        Some(c) if c == '\n' || OTHER_BREAKS.contains(&c) => c.len_utf8(),
+        _ => 0,
+    };
+    let cr = usize::from(text.starts_with('\r'));
+    match cr + break_len(&text[cr..]) {
+        0 => sanitize_next(text),
+        len => (len, Some('\n')),
+    }
 }
 
 /// What went wrong, on one line, for a notice that says other things as well.

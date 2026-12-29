@@ -76,18 +76,25 @@ pub(super) fn host_env(worktree_path: &str) -> BTreeMap<String, String> {
 }
 
 /// Forget on disk which issues worktrees were for, unless another worktree
-/// has since been made at the same path for another issue.
-pub(super) fn forget_links(paths: &Paths, gone: &[(String, LinkedIssue)]) {
-    let forgotten = IssueLinkStore::update_if_changed(paths, |links| {
+/// has since been made at the same path for another issue. Returns the paths
+/// that have none now.
+pub(super) fn forget_links(paths: &Paths, gone: &[(String, LinkedIssue)]) -> Vec<String> {
+    let mut forgotten = Vec::new();
+    let saved = IssueLinkStore::update_if_changed(paths, |links| {
         let mut changed = false;
         for (path, issue) in gone {
             changed |= links.get(path) == Some(issue) && links.remove(path);
+            if links.get(path).is_none() {
+                forgotten.push(path.clone());
+            }
         }
         changed
     });
-    if let Err(error) = forgotten {
+    if let Err(error) = saved {
         eprintln!("tempest: could not forget issues of worktrees on hosts: {error}");
+        return Vec::new();
     }
+    forgotten
 }
 
 /// Runs programs on the machine it is given.
@@ -256,6 +263,8 @@ pub(super) struct HostTicketWorktree {
     folder: String,
     branch: String,
     pub made_from: MadeFrom,
+    /// When its ticket was saved in `issue-links.json`, unless that failed.
+    pub linked_at: Option<Instant>,
     /// What the user is told about how it was made.
     pub notes: Vec<String>,
 }
@@ -324,18 +333,6 @@ impl TicketHosts {
     /// herdr-core did not say.
     fn identity(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, HcError> {
         Ok(client.machine_list()?.named(name)?.map(identity_of))
-    }
-
-    /// The machine a host's name leads to now, if that is connected; `Err` says
-    /// why this is not known. Such a host is not to be asked anything, as it may
-    /// be out of reach (as in [`candidates_in`]).
-    fn connected(&self, client: &HcClient, name: &str) -> Result<Option<Identity>, &'static str> {
-        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
-        let Some(machine) = listed.named(name).map_err(|_| HOSTS_NOT_LISTED)? else {
-            return Ok(None);
-        };
-        let is_connected = machine.connection().ok_or(HOSTS_NOT_LISTED)?;
-        Ok(is_connected.then(|| identity_of(machine)))
     }
 
     /// Count worktrees with a launch on record as kept, each given with whether
@@ -569,27 +566,40 @@ impl TicketHosts {
             return Err("this repository has no remote for a host to clone it from".to_owned());
         }
         let fit = |machine: &str| !self.unfit.borrow().contains(machine);
+        let which = |machine: &Machine| (machine.name.clone(), identity_of(machine));
+        // What each machine asked said that it runs. Its name can lead to another
+        // one by the next answer, which is then asked as well.
+        let mut said: HashMap<(String, Identity), Result<Option<HostOs>, String>> = HashMap::new();
+        // A host can take a while to say it, and others can connect or be lost
+        // meanwhile. So herdr-core is asked again after each, until there is none
+        // left to ask: what it says last counts.
+        let (last, more) = loop {
+            let mut listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
+            // It does not matter whether one that runs something else is connected.
+            listed.machines.retain(|machine| match said.get(&which(machine)) {
+                Some(Ok(os)) => os.is_some_and(|os| asked.contains(&os)),
+                _ => true,
+            });
+            let (connected, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
+            // A name listed twice is not that of a host twice.
+            let is_one = |it: &Machine| it.is_connected() && connected.contains(&it.name);
+            listed.machines.retain(is_one);
+            let mut machines = listed.machines.iter();
+            let Some(next) = machines.find(|machine| !said.contains_key(&which(machine))) else {
+                break (listed.machines, more);
+            };
+            said.insert(which(next), self.system_of(client, &next.name, &identity_of(next)));
+        };
+        let not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
         let mut able: BTreeMap<String, (Identity, HostOs)> = BTreeMap::new();
         // Any of these may be the one the ticket needs.
         let mut did_not_say = Vec::new();
-        let listed = client.machine_list().map_err(|_| HOSTS_NOT_LISTED)?;
-        let (candidates, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
-        let mut not_listed = more.then(|| HOSTS_NOT_LISTED.to_owned());
-        for machine in candidates {
-            let now = match self.connected(client, &machine) {
-                Ok(Some(now)) => now,
-                Ok(None) => continue,
-                Err(why) => {
-                    not_listed = Some(why.to_owned());
-                    continue;
+        for machine in last {
+            match said.get(&which(&machine)) {
+                Some(Ok(Some(os))) => {
+                    able.insert(machine.name.clone(), (identity_of(&machine), *os));
                 }
-            };
-            match self.system_of(client, &machine, &now) {
-                Ok(Some(os)) if asked.contains(&os) => {
-                    able.insert(machine, (now, os));
-                }
-                Ok(_) => {}
-                Err(_) => did_not_say.push(machine),
+                _ => did_not_say.push(machine.name),
             }
         }
         let mut why_not = None;
@@ -817,7 +827,8 @@ impl TicketHosts {
                 Some(what) => Err(what),
                 None => Ok(IssueLinkStore::update(&self.paths, |links| {
                     links.set(&path, detail.to_linked());
-                })),
+                })
+                .map(|()| Instant::now())),
             }
         };
         let linked = match linked {
@@ -852,7 +863,7 @@ impl TicketHosts {
             notes.push(format!("The repository was cloned to {clone} on {host_name}."));
         }
         notes.extend(started.created.warnings);
-        if let Err(error) = linked {
+        if let Err(error) = &linked {
             let shown_path = one_line(&path);
             notes.push(format!("Could not remember the issue of {shown_path}: {error}"));
         }
@@ -875,6 +886,7 @@ impl TicketHosts {
             folder,
             branch: started.created.branch,
             made_from,
+            linked_at: linked.ok(),
             notes,
         })
     }
@@ -1419,7 +1431,7 @@ mod tests {
         })
         .unwrap();
         let gone = ["gone", "again"].map(|name| (format!("ssh://box/{name}"), issue(1)));
-        forget_links(&paths, &gone);
+        assert_eq!(forget_links(&paths, &gone), ["ssh://box/gone"]);
         let left = IssueLinkStore::load(&paths);
         assert_eq!(left.get("ssh://box/gone"), None);
         assert_eq!(left.get("ssh://box/again"), Some(&issue(3)));

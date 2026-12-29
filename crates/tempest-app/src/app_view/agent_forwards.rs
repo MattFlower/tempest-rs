@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::Context;
 use parking_lot::Mutex;
 use tempest_core::port_forward::agent::{self, AgentTunnel, build_agent_forward_args};
+use tempest_hc::Machine;
 use tempest_term::hosted::SessionHost;
 
 use super::core::AppCore;
@@ -105,8 +106,8 @@ impl AppCore {
     /// user allows it and herdr-core has just said the host is connected,
     /// stopped everywhere else; and the socket programs there are given,
     /// set where it is allowed and cleared everywhere else. Called on every
-    /// look at herdr-core's machines (every three seconds) and when the
-    /// setting changes.
+    /// look at herdr-core's machines (every three seconds), when its
+    /// connection is found to have ended, and when the setting changes.
     pub(super) fn supervise_agent_forwards(&mut self, cx: &mut Context<Self>) {
         // Allowed at the machine's current target, connected or not: its
         // terminals are given the socket's path, which stays the same.
@@ -370,6 +371,34 @@ impl AppCore {
     }
 }
 
+/// What Settings → SSH Hosts says beside "Forward SSH agent". `verified` is
+/// `AppCore::machines_verified`: without it no forward is started, whatever
+/// `machine` was last said to be.
+pub(super) fn settings_hint(
+    machine: &Machine,
+    allowed: bool,
+    status: Option<&AgentForwardStatus>,
+    verified: bool,
+) -> String {
+    match (allowed, status) {
+        (false, _) if machine.via => {
+            "Only for hosts reached with ssh, not through a command".into()
+        }
+        (false, _) => {
+            "Off by default · lets git there use this Mac's SSH keys (clone, fetch, push)".into()
+        }
+        (true, Some(AgentForwardStatus::Active)) => {
+            "Forwarding · git there can use this Mac's SSH keys".into()
+        }
+        (true, Some(AgentForwardStatus::Failed(why))) => format!("Not forwarding: {why}"),
+        (true, _) if !machine.is_connected() => "Forwarded again when the host connects".into(),
+        (true, None) if !verified => {
+            "Not forwarding: waiting for herdr-core to say which hosts are connected".into()
+        }
+        (true, _) => "Starting…".into(),
+    }
+}
+
 /// The `ssh` that forwards are started with.
 pub(super) fn default_ssh() -> PathBuf {
     PathBuf::from("ssh")
@@ -529,6 +558,81 @@ mod tests {
         });
         eventually(cx, "the agent is forwarded once more", active);
 
+        // A look besides the regular ones that is only slow, or was over a
+        // connection that another has replaced, stops nothing.
+        let status = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| app.core.read(cx).agent_forward_status("box").cloned())
+        };
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                let given_up = core.host_generation;
+                let late = tempest_hc::HcError::Timeout("machine.list".into());
+                core.take_machines_answer(given_up, Err(late), cx);
+                core.host_generation += 1;
+                core.take_machines_answer(given_up, Err(tempest_hc::HcError::Disconnected), cx);
+                assert!(core.machines_verified);
+            })
+        });
+        assert_eq!(status(cx), Some(AgentForwardStatus::Active));
+
+        // One that finds the connection closed stops the forward, before
+        // Tempest hears of that otherwise.
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host = Some(core_that_hung_up());
+                core.refresh_machines(cx);
+            })
+        });
+        eventually(cx, "the look stops the forward", |cx| status(cx).is_none());
+        eventually(cx, "its ssh ends", |_| tracker.active_count() == 0);
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).reconnecting));
+
+        // Hearing that the connection ended stops one that runs. Connected to
+        // again, herdr-core has to say first that the host is connected.
+        let connected_again = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, _, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.host = Some(session.clone());
+                    core.host_generation += 1;
+                    core.reconnecting = false;
+                    core.supervise_agent_forwards(cx);
+                    assert!(core.agent_forward_status("box").is_none());
+                })
+            })
+        };
+        connected_again(cx);
+        verified(cx, true);
+        eventually(cx, "the agent is forwarded after the look", active);
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.host = Some(core_that_hung_up());
+                core.watch_session_host(cx);
+            })
+        });
+        eventually(cx, "Tempest hears of it", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).reconnecting)
+        });
+        assert_eq!(status(cx), None);
+        eventually(cx, "its ssh ends", |_| tracker.active_count() == 0);
+        connected_again(cx);
+
+        // A start that was still to run then runs no `ssh`.
+        std::fs::remove_file(&args_seen).unwrap();
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.machines_verified = true;
+                core.supervise_agent_forwards(cx);
+                let status = core.agent_forward_status("box").cloned();
+                assert_eq!(status, Some(AgentForwardStatus::Starting));
+                core.session_host_lost(cx);
+                assert!(core.agent_forward_status("box").is_none());
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(tracker.active_count(), 0);
+        assert!(!args_seen.exists(), "the start was given up on");
+        connected_again(cx);
+
         // Turned off while a start is under way: nothing is left running.
         verified(cx, false);
         eventually(cx, "the forward stops", |_| tracker.active_count() == 0);
@@ -552,6 +656,29 @@ mod tests {
             assert!(core.agent_tunnels.lock().is_empty());
         });
         assert_ne!(echo(&runner), socket);
+    }
+
+    /// A forward that herdr-core's loss stopped is not said to be starting,
+    /// though the host was connected when last heard of.
+    #[test]
+    fn settings_say_starting_only_while_a_forward_can_start() {
+        let machine = |state: &str| -> Machine {
+            let machine = serde_json::json!({ "name": "box", "target": "box", "state": state });
+            serde_json::from_value(machine).unwrap()
+        };
+        let (up, down) = (machine("connected"), machine("unreachable"));
+        let waiting = "Not forwarding: waiting for herdr-core to say which hosts are connected";
+        assert_eq!(settings_hint(&up, true, None, false), waiting);
+        assert_eq!(settings_hint(&up, true, None, true), "Starting…");
+        let starting = Some(&AgentForwardStatus::Starting);
+        assert_eq!(settings_hint(&up, true, starting, true), "Starting…");
+        for verified in [false, true] {
+            let hint = settings_hint(&down, true, None, verified);
+            assert_eq!(hint, "Forwarded again when the host connects");
+            // Nor while one that was starting is still to be stopped.
+            assert_eq!(settings_hint(&down, true, starting, verified), hint);
+            assert!(settings_hint(&up, false, None, verified).starts_with("Off by default"));
+        }
     }
 
     #[test]

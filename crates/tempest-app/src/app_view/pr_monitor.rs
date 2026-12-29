@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -44,6 +45,10 @@ pub(super) struct PrMonitorWork {
     /// Active in-flight poll keyed by worktree -> monitor generation that started it.
     polling: HashMap<String, u64>,
     poll_tasks: HashMap<String, Task<()>>,
+    /// For each worktree whose monitor was started and not stopped, also while
+    /// it is paused: set when it is stopped, for the tasks that still have
+    /// comments of it to send.
+    stopped: HashMap<String, Arc<AtomicBool>>,
     draft_rx_task: Option<Task<()>>,
 }
 
@@ -54,6 +59,14 @@ impl PrMonitorWork {
         self.generation.insert(worktree.to_owned(), generation);
         generation
     }
+
+    /// Have the comments of `worktree`'s monitor that are not in the socket yet
+    /// dropped. To be called before the socket is cleared of the others.
+    fn drop_unsent(&mut self, worktree: &str) {
+        if let Some(stopped) = self.stopped.remove(worktree) {
+            stopped.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl AppCore {
@@ -61,6 +74,7 @@ impl AppCore {
     /// Lazily binds `pr-channel.sock` on a background thread and polls GitHub
     /// immediately and every 60 s thereafter.
     pub(super) fn start_pr_monitor(&mut self, config: PrMonitorConfig, cx: &mut Context<Self>) {
+        self.pr_monitor.drop_unsent(&config.worktree_path);
         if let Some(socket) = self.pr_monitor.socket.clone() {
             let worktree = config.worktree_path.clone();
             cx.background_executor()
@@ -188,8 +202,8 @@ impl AppCore {
     }
 
     /// Stop monitoring `worktree_path`, which may yet be kept. Comments that its
-    /// agent has not had count as seen, so they go on waiting in the socket
-    /// until [`Self::stop_pr_monitor`].
+    /// agent has not had count as seen, so they are still sent to the socket and
+    /// go on waiting there until [`Self::stop_pr_monitor`].
     pub(super) fn pause_pr_monitor(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
         self.pr_monitor.bump_gen(worktree_path);
         self.pr_monitor.poll_tasks.remove(worktree_path);
@@ -206,6 +220,7 @@ impl AppCore {
     /// or performs blocking I/O on the main thread.
     pub(super) fn stop_pr_monitor(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
         self.pause_pr_monitor(worktree_path, cx);
+        self.pr_monitor.drop_unsent(worktree_path);
 
         let paused = self.set_aside.values().any(|aside| aside.pr_monitor.is_some());
         if self.pr_monitor.store.is_empty() && !paused {
@@ -428,7 +443,7 @@ impl AppCore {
                     })
                     .await;
 
-            let push_job: Option<(Arc<PrSocketServer>, String, Vec<String>)> = this
+            let push_job = this
                 .update(cx, |core, cx| {
                     // Check generation BEFORE clearing the polling guard so a stale
                     // poll from an earlier monitor activation cannot clear a newer
@@ -451,9 +466,11 @@ impl AppCore {
                             if !new_comments.is_empty()
                                 && let Some(socket) = core.pr_monitor.socket.clone()
                             {
-                                let payloads =
+                                let payloads: Vec<String> =
                                     new_comments.iter().map(new_comment_event_json).collect();
-                                Some((socket, worktree.clone(), payloads))
+                                let stopped = core.pr_monitor.stopped.entry(worktree.clone());
+                                let stopped = stopped.or_default().clone();
+                                Some((socket, worktree.clone(), payloads, stopped))
                             } else {
                                 None
                             }
@@ -474,11 +491,13 @@ impl AppCore {
                 .ok()
                 .flatten();
 
-            if let Some((socket, ws, payloads)) = push_job {
+            if let Some((socket, ws, payloads, stopped)) = push_job {
                 cx.background_executor()
                     .spawn(async move {
                         for payload in payloads {
-                            socket.send_event(&ws, "new_comment", &payload);
+                            socket.send_event_if(&ws, "new_comment", &payload, || {
+                                !stopped.load(Ordering::Acquire)
+                            });
                         }
                     })
                     .await;
@@ -495,13 +514,14 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use tempest_core::pr::channel::post_draft;
     use tempest_core::pr::monitor::{DraftPostBody, DraftStatus, PrMonitorConfig};
     use tempest_core::pr::review::{Detail, DetailState, Local, Mergeable};
     use tempest_core::pr::socket_server::percent_encode_segment;
 
-    use super::super::test_support::{app_on_repo, eventually};
+    use super::super::core::AppCore;
+    use super::super::test_support::{Scratch, app_on_repo, eventually};
 
     #[gpui_kit::test]
     fn a_reply_that_could_not_be_posted_while_its_worktree_was_archived_can_be_sent_again(
@@ -535,6 +555,91 @@ mod tests {
             assert_eq!(drafts.len(), 1);
             assert_eq!(drafts[0].status, DraftStatus::Failed);
             assert_eq!(drafts[0].failure_message.as_deref(), Some("no network"));
+        });
+    }
+
+    /// A monitor whose poll has just found the comment PRRC_501, with the task
+    /// that sends it to the socket still to run. Another worktree is monitored
+    /// too, so stopping this one leaves the socket open.
+    fn monitor_about_to_send(
+        cx: &mut TestAppContext,
+    ) -> (Scratch, Entity<AppCore>, &mut VisualTestContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let gh = scratch.config.join("fake-gh");
+        let script = r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login") echo me ;;
+  "api repos/owner/repo/pulls/42/comments --paginate")
+    echo '[{"id":501,"node_id":"PRRC_501","user":{"login":"reviewer"},"body":"Please add a test","path":"src/lib.rs","line":99,"created_at":"2026-04-01T10:00:00Z","html_url":"https://github.com/owner/repo/pull/42#discussion_r501"}]' ;;
+  "api graphql "*) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}' ;;
+  *) echo '[]' ;;
+esac
+"#;
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = |worktree: &str, pr_number| PrMonitorConfig {
+            worktree_path: worktree.into(),
+            pr_number,
+            pr_url: format!("https://github.com/owner/repo/pull/{pr_number}"),
+            owner: "owner".into(),
+            repo: "repo".into(),
+        };
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.pr_monitor.store.start_monitor(config("/another/worktree", 7));
+            core.start_pr_monitor(config(&scratch.worktree, 42), cx);
+        });
+        while core.read_with(cx, |core, _| {
+            core.pr_monitor.store.get_last_poll(&scratch.worktree).is_none()
+        }) {
+            assert!(cx.executor().tick(), "the poll never ends");
+        }
+        (scratch, core, cx)
+    }
+
+    /// The first event an agent that connects for `worktree` is sent.
+    fn first_event_for_agent(core: &AppCore, worktree: &str) -> String {
+        let mut stream = UnixStream::connect(core.paths.pr_channel_socket()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let encoded = percent_encode_segment(worktree);
+        write!(stream, "GET /workspace/{encoded}/events HTTP/1.1\r\n\r\n").unwrap();
+        let mut lines = BufReader::new(stream).lines().map(|line| line.unwrap());
+        lines.find(|line| line.starts_with("data: ")).expect("an event")
+    }
+
+    #[gpui_kit::test]
+    fn a_comment_about_to_be_sent_when_its_monitor_is_stopped_is_dropped(cx: &mut TestAppContext) {
+        let (scratch, core, cx) = monitor_about_to_send(cx);
+        let socket = core.update(cx, |core, cx| {
+            core.stop_pr_monitor(&scratch.worktree, cx);
+            core.pr_monitor.socket.clone().expect("the other worktree is still monitored")
+        });
+        // Stopping has the worktree cleared in the background, which may come
+        // before the comment is sent. Here it always does.
+        socket.clear_workspace(&scratch.worktree);
+        cx.run_until_parked();
+
+        socket.send_event(&scratch.worktree, "new_comment", "sent since");
+        core.read_with(cx, |core, _| {
+            assert_eq!(first_event_for_agent(core, &scratch.worktree), "data: sent since");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_comment_about_to_be_sent_when_its_worktree_is_archived_waits_in_case_it_is_kept(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, core, cx) = monitor_about_to_send(cx);
+        // It counts as seen, so no later poll finds it again.
+        core.update(cx, |core, cx| core.set_worktree_aside(&scratch.worktree, cx));
+        cx.run_until_parked();
+        core.update(cx, |core, cx| core.put_worktree_back(&scratch.worktree, cx));
+        cx.run_until_parked();
+
+        core.read_with(cx, |core, _| {
+            let event = first_event_for_agent(core, &scratch.worktree);
+            assert!(event.contains("PRRC_501"), "{event}");
         });
     }
 

@@ -424,25 +424,29 @@ fn a_busy_mac_does_not_seem_free_when_its_agents_are_not_listed_again() {
 
     // What is wrong with the list of hosts is still said.
     let nameless = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
-    for (name, agents) in [("two", Spoilt::Refused), ("three", Spoilt::Lost)] {
+    let not_listed =
+        [("two", Spoilt::Refused), ("three", Spoilt::Lost), ("four", Spoilt::Unreadable)];
+    for (name, agents) in not_listed {
         let (machine, why) = make(worktree(name), Some(nameless), agents);
         assert_eq!(machine, None);
         assert!(why.starts_with("This Mac is busy (1 agent working)"), "{name}: {why}");
         assert!(why.contains("(not every host could be listed), so"), "{name}: {why}");
     }
     // Or that the host could not be asked either, once the connection is lost.
-    let (machine, why) = make(worktree("four"), None, Spoilt::Lost);
+    let (machine, why) = make(worktree("five"), None, Spoilt::Lost);
     assert_eq!(machine, None);
     assert!(why.starts_with("This Mac is busy (1 agent working)"), "{why}");
     assert!(why.contains("(the load of box could not be read), so"), "{why}");
 
     // A host that can be asked is chosen, until its own agent fills it.
-    let (machine, why) = make(with_agent("five"), None, Spoilt::Refused);
+    let (machine, why) = make(with_agent("six"), None, Spoilt::Unreadable);
     assert_eq!(machine.as_deref(), Some("box"), "{why}");
-    let (machine, why) = make(worktree("six"), None, Spoilt::Refused);
-    assert_eq!(machine, None);
-    assert!(why.starts_with("This Mac is busy (1 agent working)"), "{why}");
-    assert!(why.contains("keeps a clone of repo has room, so"), "{why}");
+    for (name, agents) in [("seven", Spoilt::Refused), ("eight", Spoilt::Unreadable)] {
+        let (machine, why) = make(worktree(name), None, agents);
+        assert_eq!(machine, None);
+        assert!(why.starts_with("This Mac is busy (1 agent working)"), "{name}: {why}");
+        assert!(why.contains("keeps a clone of repo has room, so"), "{name}: {why}");
+    }
 }
 
 fn jj(dir: &Path, args: &[&str]) {

@@ -25,7 +25,7 @@ the settings.
 
 An answer without a list in it is an error, like no answer: it does not say that
 there are no machines. A machine in it that this version cannot read, or whose
-name is empty, does not keep the others from being used, so `machines` leaves it
+name is blank, does not keep the others from being used, so `machines` leaves it
 out. Where it matters that a machine is not there, ask with `machine_list`, which
 says what was left out, and look it up with `MachineList::named`: one left out
 without a name may be any machine that is not there.
@@ -50,10 +50,9 @@ Host worktrees are not in `AppView::worktrees` and have no local repository
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
 that are still local-only (`LOCAL_ONLY`: Check Out Pull Request for
-Review, Change Review, fan-out, Replace in Files, the Session panel, workspace Claude settings) into a notice. If you
+Review, Change Review, fan-out, Replace in Files, workspace Claude settings) into a notice. If you
 add a command that reads local-only state for the worktree, add it to that
-list. The things that follow the selection by themselves are guarded where
-they start: the Session panel.
+list.
 
 `SessionStateStore::load` drops saved worktrees whose directory is gone; a
 host path is exempt, and goes when the folder is removed
@@ -372,7 +371,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   remaining one as `starting` on its machine, chooses, and writes the new
   entry before letting go. The worktree's path is attached after it is
   made (`attach`), or the entry is let go if making it failed (`release`,
-  or `ReservationGuard`'s drop). Counting: an agent terminal (kind label
+  or `ReservationGuard`'s drop). Letting go waits two seconds for the lock;
+  if it is still held then, a thread goes on trying until the entry would have
+  run out, or the process ends. Counting: an agent terminal (kind label
   is an agent) is live while herdr-core says so, and working when its
   reported state is `working` or it has reported none yet. Busy is load
   per core over `maxLoadPerCore`, or working + starting at
@@ -396,8 +397,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   whose connection state it does not know (`Machine::connection`; such a host
   is not asked for its clone, as it may be out of reach;
   `BusyHere::unlisted`, set by `place_new_worktree`). The agents are listed
-  again before the hosts are measured; if that fails, the first list counts,
-  as with no agents this Mac and the hosts would seem to have room. A host
+  again before the hosts are measured; if that fails, or the answer has no
+  list in it, the first list counts, as with no agents this Mac and the hosts
+  would seem to have room. A host
   asked for by name is used whatever the setting says; the dialog's hint and
   `create_worktree`'s `placement` then mention it. The names are herdr-core's,
   and are kept when such a host is out of reach or removed: Repository Settings
@@ -866,8 +868,7 @@ deferred pull requests for hosts, so this split is Tempest 3's own:
 - Pushing more (`update_pr`) first asks GitHub about the linked pull
   request: it must be in `origin`'s repository, not from a fork, and
   from the branch the folder is on now; otherwise nothing is pushed.
-- With no Session panel in a host folder, **Create Pull Request…**
-  (`pr.create`) goes through `open_or_update_pr` there: it pushes to the
+- **Create Pull Request…** (`pr.create`) goes through `open_or_update_pr` there: it pushes to the
   linked open pull request, or opens the form.
 - What git prints on the host must arrive whole and as UTF-8 (`git`
   refuses otherwise), and only git's final newline is taken off, so the
@@ -878,16 +879,52 @@ deferred pull requests for hosts, so this split is Tempest 3's own:
 - Jujutsu is not offered: a host folder is taken as Git, also when it is a
   worktree of a repository that is a Jujutsu one here.
 - Still local-only: **Check Out Pull Request for Review…** (`pr.review`;
-  it makes a worktree on this Mac), the Session panel (so the PR panel,
-  its watch options and the PR detail it asks for are not shown for a
-  host folder), PR Review's "checked out here" matching (`local_repos`
+  it makes a worktree on this Mac), PR Review's "checked out here" matching (`local_repos`
   lists local worktrees only: PR Review reads files and runs language
   servers on that checkout), so the review-comment monitor cannot be
   turned on for a host folder, and with it the `tempest-pr` channel for
   host Claude tabs: that needs `pr-channel.sock` reachable from the host
   (an ssh `-R` stream-local forward, as `agent_forwards` keeps for the
   SSH agent). Auto-archive of a merged pull request's worktree finds no
-  local worktree for a host folder and ends the watch without archiving.
+  local worktree for a host folder and ends the watch without archiving, so
+  the Session panel does not offer it there.
+
+## The Session panel for a host folder
+
+`tempest-history/src/remote.rs` reads a session where it is; the panel
+(`tempest-panels/src/session_panel.rs`) and the editor's session change marks
+get it as a `HostSession` from `AppCore::host_session` (`app_view/hosts.rs`).
+
+- **The transcript stays on the host.** One `/bin/sh` script per look
+  (`TRANSCRIPT`; `VIBE` for Mistral Vibe's folder of files) finds it, and sends
+  the bytes from the offset already read. They are taken in as they come and
+  only what was gathered is kept, in memory: nothing is written to this Mac
+  but a copy of a Vibe session, in a temporary folder for this user alone,
+  while it is parsed. Another inode, or a shorter file, is read from its start. A
+  look reads 16 MB at most (`CHUNKS_PER_LOOK`), a long transcript over several.
+  A compressed rollout and a Vibe session are read whole, up to 64 MB.
+  No helpers are needed there.
+- **One question at a time** (`host_asked`): a host slower than the 3 s polling
+  would otherwise have every answer thrown away as out of date. Nothing is
+  asked while the panel is hidden or covered (`SessionPanel::hide`).
+- **Branch and changes** are asked for every 15 s (`RemoteGit::branch_and_changes`),
+  since the sidebar has only times for a host's worktrees. They and the
+  transcript are read apart: one failing takes nothing from the other, nor
+  from what was read before. `linguist-generated` in a `.gitattributes` is not
+  looked at, so the totals can differ from a worktree's here.
+- **Out of reach**: the reason is shown above what was last read, which stays.
+- **Not trusted with this Mac**: session ids are validated again before they
+  are given to a script; a path in a transcript becomes `ssh://<machine>/…`
+  (`session_path` in `app_view/history.rs`), so it can only open there; the
+  file of a shown page is left out and looked-up addresses are kept only if
+  they are `http(s)` (`distrust`).
+- **Change marks** of a file the session changed come from Claude's backup on
+  the host or from undoing the session's edits, else from the last commit.
+- Not there: hosts that run Windows (the panel says so: `HostFs` and
+  `RemoteGit` are POSIX only), the change reviews run on the host, plans in the Markdown viewer
+  (they open in the editor), and finding pull requests in transcripts of
+  sessions that are not in front (`discover_session_prs`; the branch is still
+  matched).
 
 ## Host helpers: where they come from and where they go
 
@@ -1085,7 +1122,7 @@ SSH Hosts lets git there use this Mac's agent instead.
 | --- | --- | --- |
 | `tempest-core::hosts` | `HostSettings::{forward_agent, forward_agent_target, forward_agent_socket}`, `forward_agent_socket_for`, `set_forward_agent_for`, `revoke_forward_agent_if_target_changed` | The grant: off by default, bound to the exact SSH target like `forwardKeys`, revoked when the target changes, gone with the host; with the path programs there are given. |
 | `tempest-core::port_forward::agent` | `AGENT_LINK_SCRIPT`, `socket_name`, `socket_path`, `build_agent_forward_args`, `AgentTunnel` | The forwarding session and the link it keeps there. |
-| `tempest-app/src/app_view/agent_forwards.rs` | `AppCore::supervise_agent_forwards`, `resolve_agent_socket`, `allow_agent_forward`, `disallow_agent_forward` | One session per allowed, connected, ssh-reached (not `via`) host, checked on every machine-list tick (3 s), started again when it ends (at once, then backing off to 5 min), stopped when turned off, when the host goes, and whenever herdr-core cannot be asked for its machines, or its connection closed before what it said was handled (`machines_verified`). The `ssh` processes are in `port_forward_tracker`, so quitting ends them. |
+| `tempest-app/src/app_view/agent_forwards.rs` | `AppCore::supervise_agent_forwards`, `resolve_agent_socket`, `allow_agent_forward`, `disallow_agent_forward` | One session per allowed, connected, ssh-reached (not `via`) host, checked on every machine-list tick (3 s), started again when it ends (at once, then backing off to 5 min), stopped when turned off, when the host goes, and whenever herdr-core cannot be asked for its machines, or its connection closed before what it said was handled (`machines_verified`). That its connection ended stops them at once, not at the next tick (`machines_unverified`, from `session_host_lost` and from any look that finds it closed); after a reconnect they wait for a regular look to be answered. The `ssh` processes are in `port_forward_tracker`, so quitting ends them. |
 | `tempest-app/src/host_fs.rs` | `set_agent_socket`, `agent_socket`, `agent_env` | Process-wide map of machine → path there, kept in step with the settings by the supervisor, read where git or a terminal starts on a host. |
 
 - **OpenSSH's own forwarding, not a socket tunnel.** The session is
@@ -1145,7 +1182,8 @@ own machine (the machine in its address):
 - Remote session ids are strictly validated (`validate_remote_session_id`:
   alphanumeric/dash/underscore for Claude/Codex/Antigravity; absolute path
   without `..` or control chars for Pi) and are **never** opened on the local
-  Mac (`open-plan` and the Session panel remain disabled on host folders).
+  Mac (`open-plan` remains disabled on host folders; the Session panel reads
+  the session on its host).
 - Remote `tempest.show` labels accept **only** `<counter>:id:<strict-uuid>`.
   Arbitrary file paths from a host are ignored; the Mac fetches only
   `$HOME/.local/share/tempest/mcp-pages/<uuid>.html` from that machine and

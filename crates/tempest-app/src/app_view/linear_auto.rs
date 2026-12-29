@@ -957,6 +957,8 @@ struct PickedUpTicket {
     /// Where it is when it is on a host.
     on_host: Option<KeptOnHost>,
     detail: IssueDetail,
+    /// When the ticket was saved as its worktree's, unless that failed.
+    linked_at: Option<Instant>,
     tab: PaneTab,
     first_prompt: Option<String>,
     warning: Option<String>,
@@ -2672,6 +2674,10 @@ impl AppCore {
 
                         picked.push(PickedUpTicket {
                             worktree_path,
+                            linked_at: match &created {
+                                TicketWorktree::Here(made) => made.linked_at,
+                                TicketWorktree::OnHost(made) => made.linked_at,
+                            },
                             on_host: match created {
                                 TicketWorktree::Here(_) => None,
                                 TicketWorktree::OnHost(made) => Some(made.kept),
@@ -2772,7 +2778,10 @@ impl AppCore {
                         this.keep_on_host(&item.worktree_path, kept, cx);
                         whereabouts.push_str(&format!(" on {}", one_line(&kept.repo.machine)));
                     }
-                    this.issue_links.insert(item.worktree_path.clone(), item.detail.to_linked());
+                    if let Some(at) = item.linked_at {
+                        let (path, issue) = (item.worktree_path.clone(), item.detail.to_linked());
+                        this.issue_links.insert_as_of(path, issue, at);
+                    }
                     this.reconcile_linear_tab(item.worktree_path, item.tab, item.first_prompt, cx);
                     notices.push(format!(
                         "Picked up {tracker} issue {label} ({}) in {whereabouts}.",
@@ -2919,6 +2928,7 @@ mod tests {
     use super::LinearAutoToggleState;
     use crate::app_view::AppView;
     use crate::app_view::dialogs::{Dialog, DialogState};
+    use crate::app_view::issue_links::IssueLinksOnDisk;
     use crate::app_view::test_support::{
         app_on_jj_repo, app_on_repo, app_on_repo_in_root, eventually, git, linux_host,
     };
@@ -6187,6 +6197,54 @@ mod tests {
             assert_eq!(active.into_iter().collect::<Vec<_>>(), ["TEM-2"]);
         });
         assert_eq!(state(&fake, "TEM-3"), "Todo");
+
+        // 4. While the next is deleted, another process links its path to another
+        //    ticket, which a refresh reads. That link is not the deleted one's.
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let path = core.read_with(cx, |core, _| core.issue_links.keys().next().unwrap().clone());
+        let another = ticket("TEM-5", "me/task").to_linked();
+        let [next, made, read] =
+            ["links.json", "made", "read"].map(|name| Path::new(&home).join(name));
+        std::fs::write(&next, json!({ &path: another }).to_string()).unwrap();
+        let quoted = |path: &Path| tempest_core::agents::shell_quote(&path.to_string_lossy());
+        let hook = format!(
+            "#!/bin/sh\n[ \"$1\" = prepared ] && grep -q refs/heads/ || exit 0\n\
+             cp {} {} && touch {}\n\
+             for i in $(seq 500); do [ -e {} ] && exit 0; sleep 0.02; done\n",
+            quoted(&next),
+            quoted(&paths.issue_links_file()),
+            quoted(&made),
+            quoted(&read),
+        );
+        let hooks = Path::new(&home).join("tempest/repos/app/.git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let file = hooks.join("reference-transaction");
+        std::fs::write(&file, hook).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&file, mode).unwrap();
+        let refresh = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !made.exists() {
+                assert!(started.elapsed().as_secs() < 30, "nothing was linked");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let late = IssueLinksOnDisk::read(&paths);
+            std::fs::write(read, "").unwrap();
+            late
+        });
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
+        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        let branch = core.read_with(cx, |core, _| {
+            core.host_folders.find(&path).unwrap().branch.clone().unwrap()
+        });
+        cx.simulate_prompt_answer(&format!("Delete with Branch {branch}"));
+        eventually(cx, "the ticket is done", |_| state(&fake, "TEM-2") == "Done");
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            assert_eq!(core.issue_links.get(&path), None);
+            core.issue_links.show(refresh.join().unwrap());
+            assert_eq!(core.issue_links.get(&path), Some(&another));
+        });
     }
 
     /// A Jujutsu repository with a `.git` folder is cloned with git for a
@@ -6885,7 +6943,7 @@ mod tests {
             view.update(cx, |app, cx| app.core.update(cx, |core, _| change(core)));
         };
         let load_links = |core: &mut super::AppCore| {
-            core.issue_links = IssueLinkStore::load(&paths).all().clone();
+            core.issue_links.show(IssueLinksOnDisk::read(&paths));
         };
 
         // 1. Its agent was started, or that cannot be found out: it takes up the
@@ -6960,14 +7018,14 @@ mod tests {
         leave_launches(&paths, &[there], &made_from);
         let loaded = crate::app_view::load(paths.clone(), false);
         view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| core.issue_links = loaded.issue_links);
+            app.core.update(cx, |core, _| core.issue_links.show(loaded.issue_links));
         });
         assert_eq!(show(loaded.launches_on_record, cx), 1);
         // 2. One here is in the list of worktrees for as long as it is there.
         leave_launches(&paths, &[there, ("/gone", "TEM-2", &repo, false)], &made_from);
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
-                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
             });
         });
         assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 1);
@@ -6977,6 +7035,119 @@ mod tests {
         //    its link.
         super::forget_started_launch(&paths, there.0);
         assert_eq!(show(super::LaunchesOnRecord::read(&paths), cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_refresh_that_comes_in_late_undoes_no_link(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let paths = core.read_with(cx, |core, _| core.paths.clone());
+
+        // 1. One that began before a ticket was taken leaves its place taken.
+        add_issue(&fake, "TEM-7", "Fix it", &[]);
+        let before = (super::LaunchesOnRecord::read(&paths), IssueLinksOnDisk::read(&paths));
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        core.update(cx, |core, cx| {
+            assert_eq!(core.taken_ticket_places(&repo), 1);
+            core.show_launches_on_record(before.0, cx);
+            core.issue_links.show(before.1);
+            assert_eq!(core.taken_ticket_places(&repo), 1);
+        });
+
+        // 2. One that began while its worktree was being archived does not bring
+        //    the link back.
+        let (path, between) = core.update(cx, |core, cx| {
+            let path = core.issue_links.keys().next().expect("the ticket's worktree").clone();
+            let worktree = core.worktrees[&repo.id].iter().find(|wt| wt.path == path);
+            let worktree = worktree.unwrap().clone();
+            core.archive_worktree_now(worktree, None, Default::default(), cx);
+            (path, IssueLinksOnDisk::read(&core.paths))
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].iter().all(|wt| wt.path != path))
+        });
+        core.update(cx, |core, _| {
+            core.issue_links.show(between);
+            assert!(!core.issue_links.contains_key(&path));
+        });
+
+        //    One that began later has the link of a worktree made at that path
+        //    while the tracker was still being told.
+        add_issue(&fake, "TEM-8", "Fix it", &[]);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        let (path, issue, worktree) = core.read_with(cx, |core, _| {
+            let (path, issue) = core.issue_links.iter().next().expect("the ticket's worktree");
+            let worktree = core.worktrees[&repo.id].iter().find(|wt| wt.path == *path);
+            (path.clone(), issue.clone(), worktree.unwrap().clone())
+        });
+        let (late, read_later) = std::sync::mpsc::channel();
+        let (disk, at, again) = (paths.clone(), path.clone(), issue.clone());
+        fake.before_answering("query IssueWithStates(", move || {
+            IssueLinkStore::update(&disk, |links| links.set(&at, again)).unwrap();
+            late.send(IssueLinksOnDisk::read(&disk)).unwrap();
+        });
+        core.update(cx, |core, cx| {
+            // Nothing else is to ask the tracker.
+            core.repo_settings.clear();
+            core.archive_worktree_now(worktree, None, Default::default(), cx);
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].iter().all(|wt| wt.path != path))
+        });
+        core.update(cx, |core, _| {
+            core.issue_links.show(read_later.try_recv().expect("the tracker was asked"));
+            assert_eq!(core.issue_links.get(&path), Some(&issue));
+        });
+
+        //    One that could not be saved as a worktree's is not shown as that.
+        add_issue(&fake, "TEM-9", "Fix it", &[]);
+        core.update(cx, |core, _| core.issue_links = Default::default());
+        std::fs::write(paths.issue_links_file(), "{corrupt").unwrap();
+        poll_for_error(&view, &repo, 1, cx);
+        assert_eq!(state(&fake, "TEM-9"), "In Progress");
+        core.read_with(cx, |core, _| assert!(core.issue_links.is_empty()));
+        std::fs::remove_file(paths.issue_links_file()).unwrap();
+
+        // 3. Nor that of a worktree that is gone from its host, also when it was
+        //    back before the link was off the disk.
+        let path = "ssh://box/home/me/task";
+        for comes_in_before in [true, false] {
+            leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+            let mut between = core.update(cx, |core, cx| {
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
+                core.forget_host_issues(&[path.to_owned()], cx);
+                assert!(!core.issue_links.contains_key(path));
+                let mut between = Some(IssueLinksOnDisk::read(&paths));
+                if comes_in_before {
+                    core.issue_links.show(between.take().unwrap());
+                    assert!(core.issue_links.contains_key(path));
+                }
+                between
+            });
+            eventually(cx, "it is off the disk", |_| {
+                IssueLinkStore::load(&paths).get(path).is_none()
+            });
+            cx.run_until_parked();
+            core.update(cx, |core, _| {
+                between.take().map(|late| core.issue_links.show(late));
+                assert!(!core.issue_links.contains_key(path), "{comes_in_before}");
+            });
+        }
+        //    One made there since is for another ticket, which stays.
+        leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+        core.update(cx, |core, _| core.issue_links.show(IssueLinksOnDisk::read(&paths)));
+        let another = ticket("TEM-2", "me/task").to_linked();
+        IssueLinkStore::update(&paths, |links| links.set(path, another.clone())).unwrap();
+        let late = core.update(cx, |core, cx| {
+            core.forget_host_issues(&[path.to_owned()], cx);
+            IssueLinksOnDisk::read(&paths)
+        });
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            core.issue_links.show(late);
+            assert_eq!(core.issue_links.get(path), Some(&another));
+        });
     }
 
     #[gpui_kit::test]
@@ -7009,7 +7180,7 @@ mod tests {
                     core.host_folders.folders.clear();
                     core.host_folders.repos.clear();
                     core.linear_auto.recovered_on_startup.clear();
-                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.issue_links.show(IssueLinksOnDisk::read(&paths));
                     core.notice.clear();
                 });
             });
@@ -7034,7 +7205,7 @@ mod tests {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.host_folders.folders.clear();
-                core.issue_links.clear();
+                core.issue_links = Default::default();
             });
         });
         let _ = IssueLinkStore::update(&paths, |links| links.remove(&made.path)).unwrap();
@@ -7047,7 +7218,7 @@ mod tests {
         let read_again = |cx: &mut gpui_kit::VisualTestContext| {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
-                    core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                    core.issue_links.show(IssueLinksOnDisk::read(&paths));
                     core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
                     core.taken_ticket_places(&repo)
                 })
@@ -8512,8 +8683,8 @@ mod tests {
         };
         keep_from_saying_what_it_runs(&home);
         let (_fake, repo) = connect(&view, cx);
-        // The hosts, where herdr-core's first and second answer to which there are
-        // are these, and how often it was asked.
+        // The hosts, where herdr-core's first answer to which there are is the first
+        // of these and every later one the second, and how often it was asked.
         let hosts_told = |answers: [Option<Spoilt>; 2],
                           mac: &((String, String), HostOs),
                           cx: &mut gpui_kit::VisualTestContext| {
@@ -8523,12 +8694,13 @@ mod tests {
                 let is_list = method == "machine.list";
                 is_list
                     .then(|| counted.fetch_add(1, Ordering::Relaxed))
-                    .and_then(|before| answers.get(before).copied().flatten())
+                    .and_then(|before| answers[before.min(1)])
             });
             let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
             let hosts = view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
                     core.host_folders.set_takes_work("box", true);
+                    core.host_folders.set_takes_work("far", true);
                     core.host_folders.set_takes_work("mac", true);
                     let runner: RunnerOn = Box::new(|machine| panic!("{machine} is not asked"));
                     TicketHosts::new(TicketHostsParts {
@@ -8553,6 +8725,9 @@ mod tests {
         const EMPTY_NAME: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":""}]}"#);
         const EMPTY_NAME_WITH_TARGET: Spoilt =
             Spoilt::Replaced(r#"{"machines":[{"name":"","target":"me@box"}]}"#);
+        const BLANK_NAME: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":" ","target":"me@box","state":"connected"}]}"#,
+        );
         const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
         // They can be read, but not whether they are connected.
         const BOX_STATELESS: Spoilt =
@@ -8565,6 +8740,12 @@ mod tests {
         const BOX_UNREACHABLE: Spoilt = Spoilt::Replaced(
             r#"{"machines":[{"name":"box","target":"me@box","state":"unreachable"}]}"#,
         );
+        const BOX_LISTED_TWICE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"unreachable"},
+                {"name":"box","target":"me@box","state":"connected"}
+            ]}"#,
+        );
         const NOBODY: Spoilt = Spoilt::Replaced(r#"{"machines":[]}"#);
         const NULL: Spoilt = Spoilt::Replaced(r#"{"machines":null}"#);
         const MAC_AND_BOX_UNREAD: Spoilt = Spoilt::Replaced(
@@ -8573,12 +8754,39 @@ mod tests {
                 {"name":"box"}
             ]}"#,
         );
+        // One of the two is connected, and then the other.
+        const BOX_NOT_FAR: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"connected"},
+                {"name":"far","target":"me@far","state":"unreachable"}
+            ]}"#,
+        );
+        const FAR_NOT_BOX: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[
+                {"name":"box","target":"me@box","state":"unreachable"},
+                {"name":"far","target":"me@far","state":"connected"}
+            ]}"#,
+        );
+        const MAC: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1","state":"connected"}]}"#,
+        );
+        const MAC_STATELESS: Spoilt =
+            Spoilt::Replaced(r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1"}]}"#);
+        const MAC_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"mac"}]}"#);
+        // The name leads to another machine.
+        const MAC_REPLACED: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m2","state":"connected"}]}"#,
+        );
+        const MAC_UNREACHABLE: Spoilt = Spoilt::Replaced(
+            r#"{"machines":[{"name":"mac","target":"me@mac","id":"m1","state":"unreachable"}]}"#,
+        );
         let not_said = "herdr-core did not say which hosts are connected";
         let none_will_do = "no connected Linux host takes new worktrees (Settings → SSH Hosts)";
         let no_system = "box did not say which operating system it runs";
+        let mac_no_system = "mac did not say which operating system it runs";
         let mac = (("me@mac".to_owned(), "m1".to_owned()), HostOs::MacOs);
-        // Asked for once to see which hosts there are, and again to see which
-        // machine the name of each leads to.
+        // Asked for to see which hosts there are, and again once one of them was
+        // asked what it runs: what is said last counts.
         for (answers, why) in [
             ([Some(Spoilt::Lost), None], not_said),
             ([None, Some(Spoilt::Lost)], not_said),
@@ -8591,6 +8799,7 @@ mod tests {
             ([Some(EMPTY_NAME), None], not_said),
             ([Some(EMPTY_NAME_WITH_TARGET), None], not_said),
             ([None, Some(EMPTY_NAME_WITH_TARGET)], not_said),
+            ([Some(BLANK_NAME), None], not_said),
             ([Some(BOX_STATELESS), None], not_said),
             ([Some(BOX_IN_A_NEW_STATE), None], not_said),
             // Another host can be read, but will not do.
@@ -8601,18 +8810,45 @@ mod tests {
             // It is said that this one is not connected.
             ([Some(BOX_UNREACHABLE), None], none_will_do),
             ([Some(NOBODY), None], none_will_do),
-            // The second answer is read as the first is. The host is asked what it
-            // runs only if it is still said to be connected.
+            // The second answer is read as the first is. That the host did not say
+            // what it runs only matters if it is still said to be connected.
             ([None, None], no_system),
             ([None, Some(BOX_STATELESS)], not_said),
             ([None, Some(BOX_IN_A_NEW_STATE)], not_said),
             ([None, Some(BOX_UNREACHABLE)], none_will_do),
             ([None, Some(NOBODY)], none_will_do),
+            ([Some(BOX_LISTED_TWICE); 2], no_system),
+            // One that connected meanwhile is asked too.
+            (
+                [Some(BOX_NOT_FAR), Some(FAR_NOT_BOX)],
+                "far did not say which operating system it runs",
+            ),
+            // One that is known not to run Linux is not the one it waits for.
+            ([Some(MAC), Some(MAC_STATELESS)], none_will_do),
+            // Another machine of that name may be, and is asked if it is connected.
+            ([Some(MAC), Some(MAC_REPLACED)], mac_no_system),
+            ([Some(MAC), Some(MAC_UNREAD)], not_said),
         ] {
             let (hosts, asked) = hosts_told(answers, &mac, cx);
             asked.store(0, Ordering::Relaxed);
             let waits = hosts.place(&[HostOs::Linux]).err();
             assert_eq!(waits.as_deref(), Some(why), "{answers:?}");
+        }
+        // One that would do is not used, or asked for anything more, once it is not
+        // said to be connected any more.
+        let linux = (mac.0.clone(), HostOs::Linux);
+        for (then, why) in [
+            (MAC_UNREACHABLE, none_will_do),
+            (NOBODY, none_will_do),
+            (MAC_STATELESS, not_said),
+            (MAC_UNREAD, not_said),
+            (MAC_REPLACED, mac_no_system),
+            (Spoilt::Lost, not_said),
+        ] {
+            let (hosts, asked) = hosts_told([Some(MAC), Some(then)], &linux, cx);
+            asked.store(0, Ordering::Relaxed);
+            let waits = hosts.place(&[HostOs::Linux]).err();
+            assert_eq!(waits.as_deref(), Some(why), "{then:?}");
         }
 
         // Nor is a host taken for removed, and an agent that waits to be started
@@ -8624,6 +8860,7 @@ mod tests {
             (NAMELESS, false),
             (EMPTY_NAME, false),
             (EMPTY_NAME_WITH_TARGET, false),
+            (BLANK_NAME, false),
             (BOX_STATELESS, false),
             (VPS_UNREAD, true),
             (NOBODY, true),
@@ -8634,6 +8871,76 @@ mod tests {
             let removed = "there is no SSH host called box any more".to_owned();
             assert_eq!(found.ok(), is_removed.then_some(Some(removed)), "{answer:?}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_ticket_goes_to_a_host_that_connected_while_it_was_being_placed(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tempest_control::placement::HcRunner;
+        use tempest_hc::Spoilt;
+
+        use crate::app_view::ticket_hosts::{RunnerOn, TicketHostsParts};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some((host, _home)) = linux_host("cw", &scratch, &view, cx) else {
+            return;
+        };
+        let _vps = host.add_machine("vps");
+        let (_fake, repo) = connect(&view, cx);
+        let machines = host.client.machines().unwrap();
+        let linux = |machine: &tempest_hc::Machine| {
+            let identity = (machine.target.clone(), machine.id.clone());
+            (machine.name.clone(), (identity, HostOs::Linux))
+        };
+        let systems: std::collections::HashMap<_, _> = machines.iter().map(linux).collect();
+        let only_connected = |name: &str| {
+            let told = machines.iter().map(|machine| {
+                let state = if machine.name == name { "connected" } else { "unreachable" };
+                let (name, target, id) = (&machine.name, &machine.target, &machine.id);
+                json!({ "name": name, "target": target, "id": id, "state": state })
+            });
+            let answer = json!({ "machines": told.collect::<Vec<_>>() });
+            Spoilt::Replaced(answer.to_string().leak())
+        };
+        // `box` is connected when herdr-core is first asked, and `vps` from then on.
+        let answers = [only_connected("box"), only_connected("vps")];
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let socket = host.local_core.spoiling_answers(move |method| {
+            let is_list = method == "machine.list";
+            is_list.then(|| answers[counted.fetch_add(1, Ordering::Relaxed).min(1)])
+        });
+        let client = tempest_hc::HcClient::connect_socket(&socket).unwrap();
+        let runs_on = client.clone();
+        let runner: RunnerOn = Box::new(move |machine| {
+            Box::new(HcRunner { client: runs_on.clone(), machine: machine.to_owned() })
+        });
+        let hosts = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.set_takes_work("box", true);
+                core.host_folders.set_takes_work("vps", true);
+                TicketHosts::new(TicketHostsParts {
+                    core: Some((client, runner)),
+                    manager: core.manager.clone().unwrap(),
+                    paths: core.paths.clone(),
+                    config: core.config.placement.clone().unwrap_or_default(),
+                    folders: core.host_folders.clone(),
+                    allowed: Default::default(),
+                    repo: repo.clone(),
+                    agent: AgentKind::Claude,
+                    systems,
+                    own: Vec::new(),
+                    made_clones: core.made_clones.clone(),
+                })
+            })
+        });
+        asked.store(0, Ordering::Relaxed);
+        let place = hosts.place(&[HostOs::Linux]).unwrap_or_else(|why| panic!("{why}"));
+        let issue = ticket("TEM-1", "me/task");
+        let made = make_on_linux(&hosts, place, &issue).unwrap_or_else(|why| panic!("{why}"));
+        assert!(made.path.starts_with("ssh://vps/"), "{}", made.path);
     }
 
     #[gpui_kit::test]

@@ -57,8 +57,8 @@ pub(crate) fn redact_with_bearer_tokens<'a>(
     let known = merged(find_all(&views, secrets));
     let mut found = known.clone();
     for view in &views {
-        for codes in [Codes::WellFormed, Codes::Any] {
-            let tokens = find_bearer_tokens(view, &known, codes);
+        for reading in [Reading::WellFormed, Reading::CommandLine, Reading::OneLine] {
+            let tokens = find_bearer_tokens(view, &known, reading);
             found.extend(tokens.into_iter().map(|range| view.origin(range)));
         }
     }
@@ -379,36 +379,38 @@ fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// How far a code (`ESC [`) goes that has something in it that does not belong
-/// there. What is a token can depend on it, so tokens are looked for both ways.
+/// How escape sequences are read. What strips them differs in some, and what is
+/// a token can depend on it, so tokens are looked for in each of these ways.
 #[derive(Clone, Copy, PartialEq)]
-enum Codes {
-    /// Up to that.
+enum Reading {
+    /// A code (`ESC [`) goes up to what does not belong in one.
     WellFormed,
-    /// Up to a letter all the same, as what strips them has it.
-    Any,
+    /// As `strip_terminal_escapes`: a code goes up to a letter, whatever is in it.
+    CommandLine,
+    /// As `sanitize_terminal_text`: that too, and BEL ends only `ESC ]`.
+    OneLine,
 }
 
-/// Where the tokens of `Bearer` headers are in `view`, with `codes` read that
-/// way. A secret in `known` (see [`View::end_of_known`]) does not end a token,
-/// whatever is in it.
-fn find_bearer_tokens(view: &View, known: &[Range<usize>], codes: Codes) -> Vec<Range<usize>> {
+/// Where the tokens of `Bearer` headers are in `view`, with escape sequences read
+/// as `reading` says. A secret in `known` (see [`View::end_of_known`]) does not
+/// end a token, whatever is in it.
+fn find_bearer_tokens(view: &View, known: &[Range<usize>], reading: Reading) -> Vec<Range<usize>> {
     let text = view.text.as_str();
     let mut found: Vec<Range<usize>> = Vec::new();
     // Broken up, the word is hardly anything else, however short it is.
     let word = ['b', 'e', 'a', 'r', 'e', 'r'];
     for header in find_chars(text, &word, true, char::eq_ignore_ascii_case) {
-        let gap = Gap::before(&text[header.end..], codes);
+        let gap = Gap::before(&text[header.end..], reading);
         if gap.len == 0 {
             continue;
         }
         let quotes = header.end + gap.len;
-        let start = quotes + opening_quotes_len(&text[quotes..], codes);
+        let start = quotes + opening_quotes_len(&text[quotes..], reading);
         if found.last().is_some_and(|last| start < last.end) {
             // In a token that has the word in it.
             continue;
         }
-        let mut token = Token::at(view, start, known, codes);
+        let mut token = Token::at(view, start, known, reading);
         let mut at = start + token.len;
         // After a quote there can also be what follows the word in quotes
         // (`"Bearer ": no`), or a message.
@@ -420,8 +422,8 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>], codes: Codes) -> Vec<
         }
         // One too long for its line goes on in the next.
         while token.looks_like_one() {
-            let gap = Gap::before(&text[at..], codes);
-            token = Token::at(view, at + gap.len, known, codes);
+            let gap = Gap::before(&text[at..], reading);
+            token = Token::at(view, at + gap.len, known, reading);
             if !gap.has_break || !token.looks_like_one() {
                 break;
             }
@@ -435,7 +437,7 @@ fn find_bearer_tokens(view: &View, known: &[Range<usize>], codes: Codes) -> Vec<
 /// How long what `text` starts with is up to the last quote before a token,
 /// as in `"`, `\'` or `("`, with any escape sequences. 0 if there is no quote:
 /// an escape sequence right before the token can have a piece of it.
-fn opening_quotes_len(text: &str, codes: Codes) -> usize {
+fn opening_quotes_len(text: &str, reading: Reading) -> usize {
     let mut len = 0;
     let mut at = 0;
     while let Some(c) = text[at..].chars().next() {
@@ -445,7 +447,7 @@ fn opening_quotes_len(text: &str, codes: Codes) -> usize {
         } else if matches!(c, '\\' | '(' | '[' | '{' | '<') {
             at += 1;
         } else {
-            match escape_len(&text[at..], codes) {
+            match escape_len(&text[at..], reading) {
                 0 => break,
                 escape => at += escape,
             }
@@ -463,7 +465,7 @@ struct Gap {
 }
 
 impl Gap {
-    fn before(text: &str, codes: Codes) -> Self {
+    fn before(text: &str, reading: Reading) -> Self {
         let mut gap = Self::default();
         let mut at = 0;
         while let Some(c) = text[at..].chars().next() {
@@ -472,7 +474,7 @@ impl Gap {
                 gap.len = at;
                 gap.has_break |= is_line_break(c);
             } else {
-                match escape_len(&text[at..], codes) {
+                match escape_len(&text[at..], reading) {
                     0 => break,
                     len => at += len,
                 }
@@ -492,14 +494,14 @@ struct Token {
 
 impl Token {
     /// The one at `start` in `view`, with any of `known` in it.
-    fn at(view: &View, start: usize, known: &[Range<usize>], codes: Codes) -> Self {
+    fn at(view: &View, start: usize, known: &[Range<usize>], reading: Reading) -> Self {
         let text = view.text.as_str();
         let mut token = Self { len: 0, shown: String::new() };
         let mut at = start;
         while let Some(c) = text[at..].chars().next() {
             let end = if let Some(end) = view.end_of_known(at, known) {
                 end
-            } else if let escape @ 1.. = escape_len(&text[at..], codes) {
+            } else if let escape @ 1.. = escape_len(&text[at..], reading) {
                 at += escape;
                 continue;
             } else if c == '\\' {
@@ -533,10 +535,10 @@ impl Token {
 
 /// How long the escape sequence or control character is that `text` starts
 /// with. 0 for anything else, white space included.
-fn escape_len(text: &str, codes: Codes) -> usize {
+fn escape_len(text: &str, reading: Reading) -> usize {
     let after = |starts: &[&str]| starts.iter().find_map(|start| text.strip_prefix(start));
     if let Some(rest) = after(&["\x1b[", "\u{9b}"]) {
-        if codes == Codes::Any {
+        if reading != Reading::WellFormed {
             // One that does not end takes everything with it.
             let end = rest.find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
             return end.map_or(text.len(), |end| text.len() - rest.len() + end + 1);
@@ -547,8 +549,10 @@ fn escape_len(text: &str, codes: Codes) -> usize {
     let texts = ["\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_"];
     let c1_texts = ["\u{90}", "\u{98}", "\u{9d}", "\u{9e}", "\u{9f}"];
     if let Some(rest) = after(&texts).or_else(|| after(&c1_texts)) {
-        let ends = ["\x07", "\u{9c}", "\x1b\\", "\x18", "\x1a"];
-        let end = ends.iter().filter_map(|end| Some(rest.find(end)? + end.len())).min();
+        let is_osc = text.starts_with("\x1b]") || text.starts_with('\u{9d}');
+        let bel = (is_osc || reading != Reading::OneLine).then_some("\x07");
+        let ends = ["\u{9c}", "\x1b\\", "\x18", "\x1a"].into_iter().chain(bel);
+        let end = ends.filter_map(|end| Some(rest.find(end)? + end.len())).min();
         // One that does not end is only what it starts with.
         return text.len() - rest.len() + end.unwrap_or(0);
     }
@@ -682,6 +686,10 @@ mod tests {
             ("Bearer abc\x1b]0;a title\x18def no", "Bearer [REDACTED] no"),
             ("Bearer abc\x1bPa, b\x1adef no", "Bearer [REDACTED] no"),
             ("Bearer abc\x1b[1;2\x18def no", "Bearer [REDACTED] no"),
+            // A BEL that only some take for the end.
+            ("Bearer\x1bPa\x07b\x18 demo-token no", "Bearer\x1bPa\x07b\x18 [REDACTED] no"),
+            ("Bearer abc\x1bPa\x07 b\x1b\\def no", "Bearer [REDACTED] no"),
+            ("Bearer abc\x1bPa\x07def b\x18 no", "Bearer [REDACTED] b\x18 no"),
             // Something in a code that does not belong there.
             ("Bearer\x1b[3\x002\x18 demo-token no", "Bearer\x1b[3\x002\x18 [REDACTED] no"),
             ("Bearer abc\x1b[3\n1mdef no", "Bearer [REDACTED] no"),
@@ -749,6 +757,8 @@ mod tests {
             "\x1b]a title\x18",
             "\x1bPsome data\x1a",
             "\x1bPsome data\x1b\\",
+            "\x1bPsome\x07 data\x18",
+            "\u{90}some\x07 data\u{9c}",
             "\u{9d}a title\u{9c}",
             "\u{90}some data\x18",
         ];

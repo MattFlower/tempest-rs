@@ -306,8 +306,13 @@ pub trait VcsProvider: Send + Sync {
     /// [`Self::archive_worktree_checked`] for a worktree without uncommitted
     /// changes whose submodules may go with it. Git keeps one that has any
     /// unless it is told otherwise. One of them with commits that are nowhere
-    /// else stops it with [`SUBMODULE_COMMITS_ERROR`].
-    fn archive_clean_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+    /// else stops it with [`SUBMODULE_COMMITS_ERROR`], unless `lose_commits`.
+    fn archive_clean_worktree(
+        &self,
+        name: &str,
+        path: &Path,
+        _lose_commits: bool,
+    ) -> Result<(), VcsError> {
         self.archive_worktree_checked(name, path, false)
     }
 

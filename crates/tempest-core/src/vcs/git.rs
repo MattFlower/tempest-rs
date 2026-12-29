@@ -545,6 +545,29 @@ impl GitProvider {
 }
 
 impl GitProvider {
+    /// Refuse to remove a worktree with uncommitted changes, and unless
+    /// `lose_commits`, one with commits that are nowhere else. Git deletes what is
+    /// ignored without a word, a repository in it as well.
+    fn refuse_if_it_would_lose(&self, path: &Path, lose_commits: bool) -> Result<(), VcsError> {
+        if self.has_uncommitted_changes(path)? {
+            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        }
+        if !lose_commits && self.has_commits_only_in_submodules(path)? {
+            return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+        }
+        Ok(())
+    }
+
+    /// Remove a worktree without `--force`, so that Git itself refuses if it has
+    /// changes by then. It also refuses one with submodules, whatever is in them.
+    fn remove_unforced(&self, path: &Path) -> Result<(), VcsError> {
+        let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
+        removed.map(drop).map_err(|refused| match self.has_uncommitted_changes(path) {
+            Ok(true) => VcsError::new(DIRTY_WORKTREE_ERROR),
+            _ => refused,
+        })
+    }
+
     /// The repositories of the submodules checked out in `dir`, and in those.
     /// `.gitmodules` need not list them: one can be committed without it, and
     /// has its repository in its own directory then. That one stays when the
@@ -1452,30 +1475,24 @@ impl VcsProvider for GitProvider {
         if allow_dirty || path == self.repo_path {
             return self.archive_worktree(name, path);
         }
-        if self.has_uncommitted_changes(path)? {
-            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
-        }
-        // Git deletes what is ignored without a word, a repository in it as well.
-        if self.has_commits_only_in_submodules(path)? {
-            return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
-        }
-        // Clean-only approval: omit `--force` so Git itself refuses if the tree became dirty.
-        // It also refuses one with submodules, whatever is in them.
-        let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
-        removed.map(drop).map_err(|refused| match self.has_uncommitted_changes(path) {
-            Ok(true) => VcsError::new(DIRTY_WORKTREE_ERROR),
-            _ => refused,
-        })
+        self.refuse_if_it_would_lose(path, false)?;
+        self.remove_unforced(path)
     }
 
-    fn archive_clean_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
-        match self.archive_worktree_checked(name, path, false) {
+    fn archive_clean_worktree(
+        &self,
+        name: &str,
+        path: &Path,
+        lose_commits: bool,
+    ) -> Result<(), VcsError> {
+        if path == self.repo_path {
+            return self.archive_worktree(name, path);
+        }
+        self.refuse_if_it_would_lose(path, lose_commits)?;
+        match self.remove_unforced(path) {
             // Git never removes a worktree with submodules in it unforced.
             // All that `--force` skips besides is the check just made again.
             Err(_) if matches!(self.has_uncommitted_changes(path), Ok(false)) => {
-                if self.has_commits_only_in_submodules(path)? {
-                    return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
-                }
                 self.archive_worktree(name, path)
             }
             removed => removed,

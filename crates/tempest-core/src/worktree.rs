@@ -830,16 +830,22 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
 enum Removal {
     /// Anything, uncommitted changes as well.
     Forced,
-    /// Submodules, but no uncommitted changes.
+    /// Submodules, but no uncommitted changes, nor commits that are nowhere else.
     Clean,
-    /// Neither. Submodules can have stashes and branches that are nowhere else.
+    /// Submodules, and any commits in them, but no uncommitted changes.
+    CleanButCommits,
+    /// None of these.
     Unforced,
 }
 
 impl Removal {
     /// For "Keep this one", which leaves alone what Git does not remove.
-    fn checked(allow_dirty: bool) -> Self {
-        if allow_dirty { Removal::Forced } else { Removal::Unforced }
+    fn checked(allow_dirty: bool, lose_commits: bool) -> Self {
+        match (allow_dirty, lose_commits) {
+            (true, _) => Removal::Forced,
+            (false, true) => Removal::CleanButCommits,
+            (false, false) => Removal::Unforced,
+        }
     }
 }
 
@@ -1863,7 +1869,11 @@ impl WorktreeManager {
                 {
                     return Err(NotArchived::new(error, script_ran));
                 }
-                if *changes || *submodules { Removal::Forced } else { Removal::Clean }
+                match (*changes, *submodules) {
+                    (true, _) => Removal::Forced,
+                    (false, true) => Removal::CleanButCommits,
+                    (false, false) => Removal::Clean,
+                }
             }
             UnsavedWork::Keep => Removal::Clean,
             UnsavedWork::KeepIf(would_lose) => {
@@ -2013,14 +2023,16 @@ impl WorktreeManager {
     }
 
     /// Phase 2 of checked Keep deletion: re-verifies `expected_identity`, checks
-    /// clean status when `allow_dirty` is `false`, removes the worktree via
-    /// `provider.archive_worktree_checked`, and deletes `expected_branch` if
-    /// still exclusively checked out. `script_ran` is what Phase 1 returned.
+    /// clean status when `allow_dirty` is `false`, removes the worktree, and deletes
+    /// `expected_branch` if still exclusively checked out. `lose_commits` says that
+    /// it was agreed to lose those of submodules ([`SUBMODULE_COMMITS`]), which are
+    /// not looked for either if `allow_dirty`. `script_ran` is what Phase 1 returned.
     pub fn commit_archive_worktree_checked(
         &mut self,
         worktree_id: &str,
         expected_branch: Option<&BranchAt>,
         allow_dirty: bool,
+        lose_commits: bool,
         expected_identity: &crate::fan_out::WorktreeIdentity,
         script_ran: bool,
     ) -> Result<ArchivedWorktree, NotArchived> {
@@ -2031,7 +2043,7 @@ impl WorktreeManager {
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
-            Removal::checked(allow_dirty),
+            Removal::checked(allow_dirty, lose_commits),
             Some(expected_identity),
             script_ran,
         )
@@ -2081,7 +2093,7 @@ impl WorktreeManager {
         self.commit_archive_worktree_with_policy(
             worktree_id,
             policy,
-            Removal::checked(allow_dirty),
+            Removal::checked(allow_dirty, false),
             expected_identity,
             script_ran,
         )
@@ -2153,7 +2165,8 @@ impl WorktreeManager {
         // The last check, as one can be made at any time until the removal.
         self.refuse_if_it_holds_others(&worktree)?;
         let removed = match removal {
-            Removal::Clean => provider.archive_clean_worktree(&worktree.name, path),
+            Removal::Clean => provider.archive_clean_worktree(&worktree.name, path, false),
+            Removal::CleanButCommits => provider.archive_clean_worktree(&worktree.name, path, true),
             Removal::Forced | Removal::Unforced => {
                 let forced = removal == Removal::Forced;
                 provider.archive_worktree_checked(&worktree.name, path, forced)
@@ -2851,8 +2864,10 @@ mod tests {
         sh(&path.join("lib"), "echo stashed > file.txt && git add . && git stash -q");
         let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
         assert!(!manager.worktree_has_uncommitted_changes(&worktree.id).unwrap());
-        let mut keep_this_one =
-            || manager.commit_archive_worktree_checked(&worktree.id, None, false, &identity, false);
+        let mut keep_this_one = || {
+            let id = &worktree.id;
+            manager.commit_archive_worktree_checked(id, None, false, false, &identity, false)
+        };
         let kept = NotArchived::WouldLoseWork { why: SUBMODULE_COMMITS, script_ran: false };
         assert_eq!(keep_this_one(), Err(kept));
         sh(&path.join("lib"), "git stash drop -q");
@@ -2985,9 +3000,19 @@ mod tests {
             assert_eq!(archived, Err(kept.clone()));
         }
         let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
-        let archived =
-            manager.commit_archive_worktree_checked(&worktree.id, None, false, &identity, false);
-        assert_eq!(archived, Err(kept));
+        let mut keep_this_one = |lose_commits| {
+            let id = &worktree.id;
+            manager.commit_archive_worktree_checked(id, None, false, lose_commits, &identity, false)
+        };
+        assert_eq!(keep_this_one(false), Err(kept));
+        // Agreeing to lose it is not agreeing to lose changes, however late.
+        let changed = NotArchived::WouldLoseWork { why: UNCOMMITTED_CHANGES, script_ran: false };
+        std::fs::write(path.join("draft.txt"), "draft").unwrap();
+        assert_eq!(keep_this_one(true), Err(changed));
+        let provider = manager.provider_for_worktree(&worktree.path).unwrap().1.provider.clone();
+        let late = provider.archive_clean_worktree(&worktree.name, path, true).unwrap_err();
+        assert_eq!(late.0, crate::vcs::DIRTY_WORKTREE_ERROR);
+        std::fs::remove_file(path.join("draft.txt")).unwrap();
         assert!(own.join(".git").exists());
 
         let told = UnsavedWork::Discard { changes: false, submodules: true };
@@ -3147,8 +3172,14 @@ mod tests {
         let identity = crate::fan_out::WorktreeIdentity::capture(path).unwrap();
         let checked = manager.prepare_archive_worktree_checked(&worktree.id, &identity, skip);
         assert_eq!(checked, Err(kept.clone()));
-        let checked =
-            manager.commit_archive_worktree_checked(&worktree.id, None, true, &identity, true);
+        let checked = manager.commit_archive_worktree_checked(
+            &worktree.id,
+            None,
+            true,
+            true,
+            &identity,
+            true,
+        );
         assert_eq!(checked, Err(kept));
         assert!(work.exists());
         assert_eq!(manager.deletable_branch(&worktree.path), Some(done));

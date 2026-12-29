@@ -28,7 +28,7 @@ use crate::redact::{
     has_only_a_path, is_over_ssh, looks_like_token, mixed_runs, percent_decode, without_sign_ins,
 };
 pub use crate::redact::{without_secrets, without_secrets_in_output};
-use crate::types::{UNCOMMITTED_STATUS, VcsType};
+use crate::types::VcsType;
 use crate::vcs::{GITLINK_HISTORY, Head, LogText};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
@@ -2453,7 +2453,9 @@ pub fn changes_since(
 /// How many files in a working copy have changes that are not committed, also
 /// those that the settings there leave out of `git status`.
 pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
-    git_ok(runner, worktree, &UNCOMMITTED_STATUS, SLOW)
+    // Not each file in a folder that is new: there can be more than a host may say.
+    let status = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
+    git_ok(runner, worktree, &status, SLOW)
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
@@ -2743,15 +2745,28 @@ fn remove_worktree_and_say(
                     remote branch. Delete it again to be asked about them"
             .to_owned());
     }
+    let changed =
+        || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
     if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
-        return Err("It has uncommitted changes. Delete it again to be asked about them".to_owned());
+        return Err(changed());
     }
-    let mut args = vec!["worktree", "remove"];
-    if removal != HostRemoval::Unforced {
-        args.push("--force");
-    }
-    args.extend(["--", worktree]);
-    git_ok(runner, repo, &args, SLOW)?;
+    let remove = |force: &[&str]| {
+        let args = [&["worktree", "remove"], force, &["--", worktree]].concat();
+        git_ok(runner, repo, &args, SLOW)
+    };
+    match removal {
+        HostRemoval::Unforced => remove(&[])?,
+        HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
+        // Git itself refuses if it has changes by now. It also refuses one with
+        // submodules, and all that `--force` skips besides is that check.
+        HostRemoval::WithCommits => {
+            remove(&[]).or_else(|refused| match uncommitted_count(runner, worktree) {
+                Ok(0) => remove(&["--force"]),
+                Ok(_) => Err(changed()),
+                Err(_) => Err(refused),
+            })?
+        }
+    };
     let Some(branch) = delete_branch.filter(|branch| is_branch_name(branch)) else {
         return Ok(None);
     };
@@ -5053,6 +5068,14 @@ mod tests {
             assert_eq!(HostRemoval::agreed(Some(true), told), HostRemoval::Forced);
         }
         assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Forced, None), Ok(None));
+        assert!(!Path::new(&at).exists());
+
+        // Without changes, being told of what is stashed is enough. Git refuses to
+        // delete a submodule at first.
+        let at = make("told");
+        sh(&runner, &format!("{at}/own"), stash);
+        let removal = HostRemoval::agreed(Some(false), Some(true));
+        assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
         assert!(!Path::new(&at).exists());
 
         // With none stashed, being told of the changes is enough.

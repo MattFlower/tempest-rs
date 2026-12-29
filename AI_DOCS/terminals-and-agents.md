@@ -285,9 +285,12 @@ look for both before anything is ended.
   workspaces where Tempest makes them. Jujutsu before 0.40 cannot say where the
   others are, so they are not found there.
 - Git removes no worktree with submodules in it unless forced. `archive_clean_worktree`
-  forces it only after that has failed and a second look has found nothing changed, and
-  no submodule with commits or stashes of its own (`has_commits_only_in_submodules`): its repository is deleted with the
-  worktree, and `git status` says nothing of them.
+  first looks for changes, and for a submodule with commits or stashes of its own
+  (`has_commits_only_in_submodules`): its repository is deleted with the worktree, and
+  `git status` says nothing of them. It then lets Git try unforced, and forces it only after
+  that has failed and a second look has found nothing changed. So it is too when it was
+  agreed to lose the commits but no changes (`Removal::CleanButCommits`, on hosts
+  `HostRemoval::WithCommits`): that is no leave to force it past a file written since.
   **Any repository in the worktree counts, not only submodules**: one that a commit took
   out stays in its folder. In a folder that is ignored, Git deletes it unforced and without
   a word, so nothing may rely on Git refusing: `archive_worktree_checked` looks before every
@@ -312,8 +315,8 @@ look for both before anything is ended.
   Not noticed in a log file: a tagged commit, if all entries from leaving a commit to
   coming back to it were dropped.
   "Keep this one" leaves a worktree with submodules alone (`Removal::Unforced`), unless
-  losing its uncommitted changes or the commits in it was confirmed, which forces it. The
-  dialog names both at once, and asks again about what turns up later.
+  losing its uncommitted changes or the commits in it was confirmed. The dialog names both
+  at once, and asks again about what turns up later.
   On hosts the same goes for "Keep this one" and for deleting a worktree
   (`ssh-hosts.md`, "Removing").
 - **A branch is deleted only where it was seen** (`BranchAt`, `VcsProvider::delete_branch`):

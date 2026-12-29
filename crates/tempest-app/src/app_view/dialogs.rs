@@ -6986,7 +6986,8 @@ impl AppCore {
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
                                 expected_branch.as_ref(),
-                                may_lose_changes || may_lose_commits,
+                                may_lose_changes,
+                                may_lose_commits,
                                 &expected_identity,
                                 script_ran,
                             );

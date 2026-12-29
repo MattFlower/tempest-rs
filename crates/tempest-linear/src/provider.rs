@@ -9,7 +9,7 @@ use tempest_core::issue::{
 };
 
 use crate::api::{self, IssueQuery, LinearClient};
-use crate::credentials::Connection;
+use crate::credentials::{Connection, Credentials};
 
 /// Both trackers' providers, as the app and the command line hold them.
 pub type Providers = PerTracker<LinearIssueProvider>;
@@ -123,6 +123,23 @@ impl LinearIssueProvider {
         if reference.source.tracker() != Some(tracker) {
             return Err(format!("Not a {tracker} issue."));
         }
+        let shown_identifier = |id: &str| {
+            if matches!(self.client.auth().kept(), Ok(Some(Credentials::Claude { .. })))
+                && tempest_core::issue::linear::parse_identifier(id).is_none()
+            {
+                "[REDACTED]".to_owned()
+            } else {
+                self.client.without_secret(id)
+            }
+        };
+        // Connected via Claude Code there is no HTTP key kept to redact
+        // against, so a saved non-identifier (such as one repeating a previous
+        // HTTP key) must neither be sent to Claude nor echoed in an error.
+        if matches!(self.client.auth().kept(), Ok(Some(Credentials::Claude { .. })))
+            && tempest_core::issue::linear::parse_identifier(identifier).is_none()
+        {
+            return Err(format!("No {tracker} issue [REDACTED] found."));
+        }
         // An address on another server is never asked about there: the key is
         // for the connected one.
         if let (IssueTracker::Ptrack, Some(wanted)) = (tracker, &reference.workspace) {
@@ -159,7 +176,7 @@ impl LinearIssueProvider {
                     (Some(wanted), Some(found)) if found != *wanted => {
                         let wanted = self.client.without_secret(wanted);
                         let found = self.client.without_secret(&found);
-                        let shown = self.client.without_secret(identifier);
+                        let shown = shown_identifier(identifier);
                         Err(format!(
                             "That link is to an issue in the {wanted} workspace, but Tempest is connected to {found}, where {shown} is another issue."
                         ))
@@ -167,7 +184,7 @@ impl LinearIssueProvider {
                     // Claude can leave out an issue's address.
                     (Some(wanted), None) => {
                         let wanted = self.client.without_secret(wanted);
-                        let shown = self.client.without_secret(identifier);
+                        let shown = shown_identifier(identifier);
                         Err(format!(
                             "That link is to an issue in the {wanted} workspace, but {tracker} did not say which workspace the {shown} it found is in."
                         ))
@@ -176,7 +193,7 @@ impl LinearIssueProvider {
                 }
             }
             Ok(None) => {
-                let shown = self.client.without_secret(identifier);
+                let shown = shown_identifier(identifier);
                 Err(format!("No {tracker} issue {shown} found."))
             }
             Err(error) => Err(error.to_string()),

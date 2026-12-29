@@ -850,6 +850,7 @@ impl EditorView {
         view_state: Option<EditorViewState>,
         lsp: Option<LspContext>,
         format: Option<FormatSettings>,
+        session_baseline: Option<SessionBaselineContext>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -861,7 +862,7 @@ impl EditorView {
             view_state,
             lsp,
             format,
-            None,
+            session_baseline,
             window,
             cx,
         )

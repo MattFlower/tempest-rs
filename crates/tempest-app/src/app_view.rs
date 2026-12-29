@@ -4013,17 +4013,11 @@ impl AppView {
             });
             self.set_tree(next, window, cx);
             self.select_tab(&pane_id, &tab_id, window, cx);
-            let (editor, history, service) = {
+            let (editor, baseline) = {
                 let core = self.core.read(cx);
-                (
-                    core.editors.get(&tab_id).cloned(),
-                    core.history.clone(),
-                    core.insights_service.clone(),
-                )
+                (core.editors.get(&tab_id).cloned(), core.session_baseline(request))
             };
             if let Some(editor) = editor {
-                let baseline =
-                    crate::editor_view::SessionBaselineContext { request, history, service };
                 editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
             }
             return;
@@ -4042,13 +4036,12 @@ impl AppView {
             .filter(|(win_id, _, _)| win_id.as_deref() != Some(self.window_id.as_str()));
         if let Some((owner_win_id, pane_id, tab_id)) = other_existing {
             if let Some(owner_win_id) = owner_win_id {
-                let (target, editor, history, service) = {
+                let (target, editor, baseline) = {
                     let core = self.core.read(cx);
                     (
                         core.window_by_id(&owner_win_id).map(|w| (w.handle, w.view.clone())),
                         core.editors.get(&tab_id).cloned(),
-                        core.history.clone(),
-                        core.insights_service.clone(),
+                        core.session_baseline(request),
                     )
                 };
                 if let Some((handle, view)) = target {
@@ -4058,11 +4051,6 @@ impl AppView {
                             app.select_tab(&pane_id, &tab_id, other_win, cx);
                         });
                         if let Some(editor) = editor {
-                            let baseline = crate::editor_view::SessionBaselineContext {
-                                request,
-                                history,
-                                service,
-                            };
                             editor
                                 .update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
                         }
@@ -4070,12 +4058,7 @@ impl AppView {
                     return;
                 }
             } else if self.detached {
-                let (history, service) = {
-                    let core = self.core.read(cx);
-                    (core.history.clone(), core.insights_service.clone())
-                };
-                let baseline =
-                    crate::editor_view::SessionBaselineContext { request, history, service };
+                let baseline = self.core.read(cx).session_baseline(request);
                 self.core.update(cx, |core, cx| {
                     core.focus_or_open_primary_for_tab(
                         &worktree_path,
@@ -4344,14 +4327,25 @@ impl AppView {
             let Some(path) = tab.editor_file_path.clone() else {
                 continue;
             };
-            let (saved_view_state, host, history, insights_service) = {
+            let (saved_view_state, host, session_baseline) = {
                 let core = self.core.read(cx);
-                (
-                    core.editor_view_states.get(&path).cloned(),
-                    core.host.clone(),
-                    core.history.clone(),
-                    core.insights_service.clone(),
-                )
+                let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
+                    use tempest_history::insights::service::{AgentKind, Request};
+                    let agent_kind = match sc.agent_kind {
+                        PaneTabKind::Claude => AgentKind::Claude,
+                        PaneTabKind::Codex => AgentKind::Codex,
+                        PaneTabKind::Pi => AgentKind::Pi,
+                        PaneTabKind::Antigravity => AgentKind::Antigravity,
+                        PaneTabKind::Vibe => AgentKind::Vibe,
+                        _ => return None,
+                    };
+                    Some(core.session_baseline(Request {
+                        workspace_path: sc.worktree_path.clone(),
+                        agent_kind: Some(agent_kind),
+                        session_id: sc.session_id.clone(),
+                    }))
+                });
+                (core.editor_view_states.get(&path).cloned(), core.host.clone(), session_baseline)
             };
             let (line, view_state) = if tab.restored_from_session {
                 // Restored tabs prefer their persisted view state, falling back
@@ -4383,6 +4377,7 @@ impl AppView {
                                 view_state,
                                 lsp,
                                 format,
+                                session_baseline,
                                 window,
                                 cx,
                             )
@@ -4399,26 +4394,6 @@ impl AppView {
                 }
             } else {
                 let lsp = self.lsp_context(cx);
-                let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
-                    use tempest_history::insights::service::{AgentKind, Request};
-                    let agent_kind = match sc.agent_kind {
-                        PaneTabKind::Claude => AgentKind::Claude,
-                        PaneTabKind::Codex => AgentKind::Codex,
-                        PaneTabKind::Pi => AgentKind::Pi,
-                        PaneTabKind::Antigravity => AgentKind::Antigravity,
-                        PaneTabKind::Vibe => AgentKind::Vibe,
-                        _ => return None,
-                    };
-                    Some(crate::editor_view::SessionBaselineContext {
-                        request: Request {
-                            workspace_path: sc.worktree_path.clone(),
-                            agent_kind: Some(agent_kind),
-                            session_id: sc.session_id.clone(),
-                        },
-                        history,
-                        service: insights_service,
-                    })
-                });
                 let (worktree_registry, owner_wt, initial_guards) = self
                     .core
                     .read(cx)
@@ -6865,7 +6840,7 @@ impl AppView {
         .children(
             self.session_panel
                 .clone()
-                .filter(|_| self.session_panel_visible && !self.selected_is_elsewhere())
+                .filter(|_| self.session_panel_visible && self.selected_cloud().is_none())
                 .map(|panel| {
                     div()
                         .debug_selector(|| "session-panel".to_owned())
@@ -6940,6 +6915,19 @@ impl AppView {
 }
 
 impl AppCore {
+    /// What an editor needs to mark a session's changes.
+    fn session_baseline(
+        &self,
+        request: tempest_history::insights::service::Request,
+    ) -> crate::editor_view::SessionBaselineContext {
+        crate::editor_view::SessionBaselineContext {
+            host: self.host_session(&request.workspace_path),
+            history: self.history.clone(),
+            service: self.insights_service.clone(),
+            request,
+        }
+    }
+
     pub(super) fn terminal_for(
         &mut self,
         tab: &PaneTab,

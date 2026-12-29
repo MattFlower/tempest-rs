@@ -518,6 +518,8 @@ pub(crate) struct AppCore {
     /// probe cannot overwrite a newer `omlx_path` check.
     pub(super) omlx_probe_gen: u64,
     pub(super) history: crate::ai_context_view::History,
+    /// What was read of the sessions on SSH hosts.
+    pub(super) remote_insights: Arc<tempest_history::RemoteService>,
     pub(super) insights_service:
         Arc<parking_lot::Mutex<tempest_history::insights::service::Service>>,
     pub(super) pages_to_show: Vec<(String, String, String)>,
@@ -1148,6 +1150,7 @@ impl AppCore {
             omlx_probe_gen: 0,
             history,
             insights_service,
+            remote_insights: Arc::default(),
             pages_to_show: Vec::new(),
             remote_show: HashMap::new(),
             host_launch_epoch: HashMap::new(),

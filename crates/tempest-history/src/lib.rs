@@ -18,6 +18,7 @@ pub mod message;
 pub mod pi;
 pub mod pi_store;
 pub mod provider;
+mod remote;
 pub mod ripgrep;
 pub mod stream;
 pub mod vibe;
@@ -27,6 +28,7 @@ pub use message::{MessageKind, ParsedMessage, ToolCall};
 pub use provider::{
     Aggregator, HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, ToolCallInfo,
 };
+pub use remote::{HostSession, RemoteService, RunScript};
 pub use vibe::{
     default_sessions_dir as default_vibe_sessions_dir, default_vibe_home,
     parse_session_by_id as parse_vibe_session_by_id,

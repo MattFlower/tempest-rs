@@ -634,24 +634,7 @@ impl AppView {
                 )
             })
             .child(super::run::scripts_button("toolbar-scripts", scripts, &view, &path, repo))
-            .child(
-                Button::new("toolbar-session-panel")
-                    .ghost()
-                    .xsmall()
-                    .icon(if self.session_panel_visible {
-                        IconName::PanelRightClose
-                    } else {
-                        IconName::PanelRightOpen
-                    })
-                    .tooltip(if self.session_panel_visible {
-                        "Hide Session Panel"
-                    } else {
-                        "Show Session Panel"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_command("session-panel.toggle", window, cx)
-                    })),
-            );
+            .child(self.session_panel_button("toolbar-session-panel", cx));
 
         Some(
             div()

@@ -9269,7 +9269,7 @@ mod tests {
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/tem-7".into()),
                 });
-                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
                 core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
                 // 3 local (TEM-7, TEM-7, TEM-8) + 1 listed host (counted once
                 // despite also being on record) + 1 unlisted host on record = 5.
@@ -9305,7 +9305,7 @@ mod tests {
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
                 core.host_folders.folders.clear();
-                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
                 core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
                 assert_eq!(core.taken_ticket_places(&repo), 5);
             });
@@ -9336,7 +9336,7 @@ mod tests {
                     repo: Some("/home/me/app".into()),
                     branch: Some("me/other".into()),
                 });
-                core.issue_links = IssueLinkStore::load(&paths).all().clone();
+                core.issue_links.show(IssueLinksOnDisk::read(&paths));
                 core.show_launches_on_record(super::LaunchesOnRecord::read(&paths), cx);
                 assert_eq!(core.taken_ticket_places(&repo), 4);
             });

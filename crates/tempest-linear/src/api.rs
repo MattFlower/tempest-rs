@@ -882,10 +882,7 @@ impl LinearClient {
     /// Whether there is no HTTP secret kept for this tracker to match against
     /// (signed out, Keychain unreadable, or connected through Claude Code).
     pub fn has_no_kept_secret(&self) -> bool {
-        let Ok(Some(kept)) = self.auth.kept() else {
-            return true;
-        };
-        secret_of(&kept.authorization()).is_none()
+        matches!(self.auth.kept(), Err(_) | Ok(None) | Ok(Some(Credentials::Claude { .. })))
     }
 
     /// Whether a worktree's name has the key kept for this tracker in it, or a

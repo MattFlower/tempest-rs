@@ -626,6 +626,19 @@ impl PendingLinearLaunch {
         client.redact_kept_secret(&out)
     }
 
+    /// Its prompt without the tracker's key, for when the launch was saved
+    /// before answers were cleaned.
+    fn shown_prompt(&self, trackers: &Providers, rebuilt: bool) -> String {
+        let client = trackers[self.tracker].client();
+        if self.answers_cleaned || rebuilt {
+            client.redact_kept_secret(&self.prompt)
+        } else if client.has_no_kept_secret() {
+            "[REDACTED]".to_owned()
+        } else {
+            client.without_secret(&self.prompt)
+        }
+    }
+
     /// Its ticket, as one whose agent could not be started.
     fn failed(&self, trackers: &Providers, why: String) -> FailedTicket {
         FailedTicket {
@@ -786,14 +799,15 @@ impl PendingLinearLaunch {
 
     /// Get the images that the run which made the worktree did not get to
     /// saving. If the ticket cannot be read again its agent does without: the
-    /// prompt says how else to see them.
+    /// prompt says how else to see them. Returns whether `self.prompt` was
+    /// rebuilt from a newly fetched issue.
     fn get_images_again(
         &mut self,
         paths: &Paths,
         trackers: &Providers,
         settings: &PerTracker<PromptSettings>,
         save: impl FnOnce(DownloadedImages) -> Result<SavedImages, SavedImages>,
-    ) {
+    ) -> bool {
         let Some(reference) = self.images_of.as_ref().map(LinkedIssue::reference) else {
             if let Some(warning) = &mut self.images_warning {
                 *warning = if !self.answers_cleaned {
@@ -802,7 +816,7 @@ impl PendingLinearLaunch {
                     trackers[self.tracker].client().without_secret_folded(warning)
                 };
             }
-            return;
+            return false;
         };
         let tracker = self.tracker;
         if !self.answers_cleaned
@@ -812,7 +826,7 @@ impl PendingLinearLaunch {
                 "The agent did not get the images of {tracker} issue {}.",
                 one_line(&self.shown_label(trackers))
             ));
-            return;
+            return false;
         }
         let read = trackers[tracker].fetch_with_warning(&reference);
         // The prompt on record has the comments there were. One without them
@@ -832,7 +846,8 @@ impl PendingLinearLaunch {
                 self.prompt_without_images(&issue, &images, settings);
                 // If this fails, the launch is still on record as it was read.
                 let _ = self.record(paths);
-                self.save_images(paths, &issue, images, settings, save)
+                self.save_images(paths, &issue, images, settings, save);
+                true
             }
             Err(mut error) => {
                 if !self.answers_cleaned
@@ -845,6 +860,7 @@ impl PendingLinearLaunch {
                     "The agent did not get the images of {tracker} issue {}: {error}",
                     one_line(&self.shown_label(trackers))
                 ));
+                false
             }
         }
     }
@@ -3168,10 +3184,11 @@ impl AppCore {
                                 Ok(())
                             };
                             let launched = prepared.and_then(|()| {
-                                get_images(&mut entry);
+                                let rebuilt = get_images(&mut entry);
+                                let prompt = entry.shown_prompt(&trackers, rebuilt);
                                 let params = LaunchAgentParams {
                                     agent: Some(entry.agent_kind),
-                                    prompt: Some(entry.prompt.clone()),
+                                    prompt: Some(prompt),
                                     worktree: Some(path.clone()),
                                     cwd_fallback: None,
                                     model: None,
@@ -3262,13 +3279,14 @@ impl AppCore {
                                     )
                                 });
                             }
-                            get_images(&mut entry);
+                            let rebuilt = get_images(&mut entry);
                             in_flight_recovered.lock().insert(entry.worktree_path.clone());
                             drop_launch(&paths, &entry.worktree_path);
                             let tab =
                                 default_worktree_tab(Some(entry.agent_kind.to_pane_tab_kind()));
                             let issue_label = entry.shown_label(&trackers);
                             let issue_title = entry.shown_title(&trackers);
+                            let prompt = entry.shown_prompt(&trackers, rebuilt);
                             let mut warnings: Vec<String> =
                                 entry.prepare_warning.into_iter().collect();
                             warnings.extend(entry.images_warning);
@@ -3279,7 +3297,7 @@ impl AppCore {
                                 issue_label,
                                 issue_title,
                                 tab,
-                                first_prompt: Some(entry.prompt),
+                                first_prompt: Some(prompt),
                                 warnings,
                             });
                         }
@@ -12845,8 +12863,8 @@ mod tests {
         assert!(notice.contains("Also failed: TEM-4 [REDACTED]."), "{notice}");
 
         // 2. Resuming a saved launch hides the key in its ticket ID, title,
-        //    and saved image warning — including when `one_line` had folded a
-        //    newline inside the key into a plain space (F1).
+        //    saved prompt (F4/F6), and saved image warning — including when
+        //    `one_line` had folded a newline inside the key into a plain space (F1).
         let mut resumed = pending(
             "linear",
             &scratch.worktree,
@@ -12854,7 +12872,11 @@ mod tests {
             &format!("Fix {LINEAR_KEY}"),
             true,
         );
+        resumed["prompt"] = json!(format!("Work on TEM-5 {LINEAR_KEY}: Fix {LINEAR_KEY}"));
         resumed["imagesWarning"] = json!("Image of TEM-5 lin_api_ SecretKey12345 missing");
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.first_prompts.clear());
+        });
         std::fs::write(&file, json!({ &scratch.worktree: resumed }).to_string()).unwrap();
         assert_eq!(poll_for_error(&view, &repo, 1, cx).0, None);
         let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
@@ -12865,6 +12887,14 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("Image of TEM-5 [REDACTED] missing"), "{notice}");
+        view.read_with(cx, |app, cx| {
+            let prompts: Vec<&String> = app.core.read(cx).first_prompts.values().collect();
+            assert!(!prompts.is_empty());
+            for prompt in prompts {
+                assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
+                assert_eq!(prompt, "Work on TEM-5 [REDACTED]: Fix [REDACTED]");
+            }
+        });
 
         // 3. Re-fetching images for a saved launch hides the key in both its
         //    `issueLabel` and its saved `imagesOf` reference when the fetch fails.
@@ -12904,9 +12934,9 @@ mod tests {
         //    even after rotating to another API key or switching to Claude (F2).
         //    Keep `slots == 0` via `auto_pickup_disabled` so Claude mode tests
         //    recovery without invoking an external `claude` binary.
-        for credentials in [
-            Credentials::ApiKey { key: "lin_api_RotatedKey999".into() },
-            Credentials::Claude { mcp_server: None },
+        for (credentials_kind, credentials) in [
+            ("rotated", Credentials::ApiKey { key: "lin_api_RotatedKey999".into() }),
+            ("claude", Credentials::Claude { mcp_server: None }),
         ] {
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, _| {
@@ -12925,7 +12955,11 @@ mod tests {
                 &format!("Fix {LINEAR_KEY}"),
                 false,
             );
+            legacy["prompt"] = json!(format!("Legacy prompt with {LINEAR_KEY}"));
             legacy["imagesWarning"] = json!("Image of TEM-6 lin_api_ SecretKey12345 missing");
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, _| core.first_prompts.clear());
+            });
             std::fs::write(&file, json!({ &scratch.worktree: legacy }).to_string()).unwrap();
             view.update(cx, |app, cx| {
                 app.core.update(cx, |core, cx| {
@@ -12941,6 +12975,14 @@ mod tests {
                 notice.contains("Resumed agent for Linear issue [REDACTED] ([REDACTED]) in "),
                 "{notice}"
             );
+            if matches!(credentials_kind, "claude") {
+                view.read_with(cx, |app, cx| {
+                    for prompt in app.core.read(cx).first_prompts.values() {
+                        assert!(!prompt.contains(LINEAR_KEY), "{prompt}");
+                        assert_eq!(prompt, "[REDACTED]");
+                    }
+                });
+            }
         }
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.config.auto_pickup_disabled = None);

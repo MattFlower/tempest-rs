@@ -4247,6 +4247,14 @@ mod tests {
             ("https://s3cret @github.com/x", "https://…@github.com/x"),
             ("https://alice.smith:8080 @host/repo", "https://…@host/repo"),
             ("https://localhost:8080 @host/repo", "https://…@host/repo"),
+            // Passwords that contain `@` and end in a space stay hidden too.
+            ("https://me:p@ss word @a.test/x", "https://…@a.test/x"),
+            ("https://build:demo@tail @git.example/repo", "https://…@git.example/repo"),
+            ("https://a.test@tail @git.example/repo", "https://…@git.example/repo"),
+            (
+                "GET https://me:s3@cr@registry.example/pkg returned 403 while installing @team/tool",
+                "GET https://…@registry.example/pkg returned 403 while installing @team/tool",
+            ),
         ] {
             assert_eq!(without_sign_ins(said), shown, "{said}");
         }
@@ -4778,6 +4786,8 @@ mod tests {
             ("https://ghp_abcdef1234567890 @github.com/x", "https://…@github.com/x"),
             ("https://glpat-Ab1234567890 @forge.test/repo", "https://…@forge.test/repo"),
             ("https://build:1234 @git.example/repo", "https://…@git.example/repo"),
+            ("https://me:p@ss word @a.test/x", "https://…@a.test/x"),
+            ("https://build:demo@tail @git.example/repo", "https://…@git.example/repo"),
         ] {
             assert_eq!(without_secrets(said), shown, "{said}");
             assert_eq!(without_secrets(shown), shown, "idempotent: {shown}");

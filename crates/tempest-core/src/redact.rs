@@ -376,21 +376,30 @@ fn is_word_at(line: &str, at: usize) -> bool {
 }
 
 /// Whether any address starting before `at` looks like an unclosed sign-in
-/// (for instance `https://user:pass `, `https://deploy:8080 ` or a bare token
-/// ending in a space) with no earlier `@` before `at` to close it.
+/// (for instance `https://user:pass `, `https://deploy:8080 `, a bare token
+/// ending in a space, or a password containing `@` and ending in a space) with
+/// no earlier `@` before `at` followed by a recognizable host and intervening
+/// words to close it.
 fn has_unclosed_sign_in(line: &str, at: usize) -> bool {
     let before = &line[..at];
     address_starts(before).any(|start| {
         let tail = &before[start.after..];
-        if tail.contains('@') {
-            return false;
-        }
-        let token = tail.split(char::is_whitespace).next().unwrap_or_default();
-        let between = &tail[token.len()..];
-        let has_words_between =
-            !between.trim_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c)).is_empty();
-        !has_words_between || !starts_with_valid_host(start.scheme, token)
+        let closed = is_closed_address(start.scheme, tail)
+            || tail
+                .match_indices('@')
+                .any(|(i, _)| is_closed_address(start.scheme, &tail[i + 1..]));
+        !closed
     })
+}
+
+/// Whether `text` starts with a recognizable host (or `file:///`) followed by
+/// at least one non-delimiter word before the end of `text`.
+fn is_closed_address(scheme: &str, text: &str) -> bool {
+    let token = text.split(char::is_whitespace).next().unwrap_or_default();
+    let between = &text[token.len()..];
+    let has_words_between =
+        !between.trim_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c)).is_empty();
+    has_words_between && starts_with_valid_host(scheme, token)
 }
 
 /// Whether `token` (the first non-whitespace run right after `scheme://` or

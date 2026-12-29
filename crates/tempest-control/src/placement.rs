@@ -14,7 +14,7 @@ use tempest_core::config::{AutomaticHosts, Paths};
 use tempest_core::host_worktrees::{HostRunner, QUICK, RunOutput};
 use tempest_core::hosts::HostFolders;
 use tempest_core::placement::{
-    self, Candidate, MachineLoad, Placed, PlacementConfig, Snapshot, Want,
+    self, Candidate, MachineLoad, Placed, Placement, PlacementConfig, Snapshot, Want,
 };
 use tempest_hc::{HcClient, HcError, HcTerminal, MachineList, labels};
 
@@ -187,8 +187,21 @@ pub fn place_new_worktree(
     if let Some(placed) = placement::place_here_if_free(paths, &here) {
         return placed;
     }
-    let hosts = candidate_hosts(client, host_folders, allowed, eligible).unwrap_or_default();
-    placement::place(paths, &snapshot(client, config, host_folders, &hosts), want)
+    let (measured, unlisted) = match client.machine_list() {
+        Ok(listed) => {
+            let (hosts, more) = candidates_in(&listed, host_folders, allowed, eligible);
+            let unlisted = more.then_some("not every host could be listed");
+            (snapshot(client, config, host_folders, &hosts), unlisted)
+        }
+        // Not measured again: herdr-core may not tell of the agents either now,
+        // and this Mac would seem to have room.
+        Err(_) => (here, Some("the hosts could not be listed")),
+    };
+    let mut placed = placement::place(paths, &measured, want);
+    if let Placement::Here { busy: Some(busy) } = &mut placed.placement {
+        busy.unlisted = unlisted;
+    }
+    placed
 }
 
 /// A fan-out contestant's worktree, wherever it was made.

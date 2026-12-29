@@ -20,7 +20,7 @@ struct Scratch {
     // Stopped first, however the test ends: the far core (and, before it,
     // the local core whose link reaches it), then the local core.
     _far_core: ScratchCore,
-    _core: ScratchCore,
+    core: ScratchCore,
     socket: PathBuf,
     client: HcClient,
     dir: tempfile::TempDir,
@@ -119,7 +119,7 @@ impl Scratch {
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
         let scratch = Scratch {
             _far_core: far_core,
-            _core: core,
+            core,
             socket,
             client,
             dir,
@@ -296,6 +296,83 @@ fn a_busy_mac_says_which_hosts_load_it_could_not_read() {
     std::fs::remove_file(&uptime).unwrap();
     let there = scratch.control().create_worktree(worktree("two")).unwrap();
     assert_eq!(there.machine.as_deref(), Some("box"));
+}
+
+/// Nor is any host said to have none when herdr-core does not say which there
+/// are.
+#[test]
+fn a_busy_mac_says_that_the_hosts_could_not_be_listed() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    use tempest_hc::Spoilt;
+
+    let make = |name: &str, socket: &Path| {
+        scratch.busy_here();
+        let mut control = scratch.control_through(HcClient::connect_socket(socket).unwrap());
+        let params = CreateWorktreeParams { name: name.into(), ..Default::default() };
+        let made = control.create_worktree(params).unwrap();
+        (made.machine, made.placement.unwrap())
+    };
+    const BOX_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"box"}]}"#);
+    const NAMELESS: Spoilt = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
+    const VPS_UNREAD: Spoilt = Spoilt::Replaced(r#"{"machines":[{"name":"vps"}]}"#);
+    for (name, how, said) in [
+        // No answer, and one with no list in it.
+        ("lost", Spoilt::Lost, "is known to have room (the hosts could not be listed), so"),
+        ("none", Spoilt::Unreadable, "is known to have room (the hosts could not be listed), so"),
+        // A list with a host in it that cannot be read, and may be the one.
+        ("box", BOX_UNREAD, "is known to have room (not every host could be listed), so"),
+        ("nameless", NAMELESS, "is known to have room (not every host could be listed), so"),
+        // This one does not take new worktrees.
+        ("vps", VPS_UNREAD, "keeps a clone of repo has room, so"),
+    ] {
+        let spoilt =
+            scratch.core.spoiling_answers(move |method| (method == "machine.list").then_some(how));
+        let (machine, why) = make(name, &spoilt);
+        assert_eq!(machine, None);
+        assert!(why.starts_with("This Mac is busy (1 agent starting)"), "{why}");
+        assert!(why.contains(said), "{name}: {why}");
+    }
+
+    // Once they can be, the host is chosen.
+    assert_eq!(make("two", &scratch.socket).0.as_deref(), Some("box"));
+}
+
+/// Nor is it kept back that this Mac is busy when herdr-core, having told of the
+/// agents that make it so, says nothing more.
+#[test]
+fn a_busy_mac_is_still_said_to_be_when_herdr_core_stops_answering() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let worktree = |name: &str| CreateWorktreeParams { name: name.into(), ..Default::default() };
+    let agent = CreateWorktreeParams {
+        agent: Some(AgentKind::Claude),
+        prompt: Some("go".into()),
+        ..worktree("one")
+    };
+    assert_eq!(scratch.control().create_worktree(agent).unwrap().machine, None);
+    // Only the agent itself counts from here on.
+    std::fs::remove_file(scratch.dir.path().join("data/placement-reservations.json")).unwrap();
+
+    let stopped = AtomicBool::new(false);
+    let socket = scratch.core.spoiling_answers(move |method| {
+        let asks_for_hosts = method == "machine.list";
+        let lost = stopped.fetch_or(asks_for_hosts, Ordering::Relaxed) || asks_for_hosts;
+        (lost && matches!(method, "machine.list" | "terminal.list"))
+            .then_some(tempest_hc::Spoilt::Lost)
+    });
+    let mut control = scratch.control_through(HcClient::connect_socket(&socket).unwrap());
+    let made = control.create_worktree(worktree("two")).unwrap();
+    assert_eq!(made.machine, None);
+    let why = made.placement.expect("it is said that this Mac is busy");
+    assert!(why.starts_with("This Mac is busy (1 agent working)"), "{why}");
+    assert!(why.contains("the hosts could not be listed"), "{why}");
 }
 
 fn jj(dir: &Path, args: &[&str]) {

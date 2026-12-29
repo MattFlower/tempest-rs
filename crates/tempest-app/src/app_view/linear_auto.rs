@@ -639,6 +639,22 @@ impl PendingLinearLaunch {
         }
     }
 
+    /// Its prepare warning without the tracker's key, for when it was saved on
+    /// disk or mentions a worktree folder named after the key.
+    fn shown_prepare_warning(&self, trackers: &Providers, from_disk: bool) -> Option<String> {
+        let warning = self.prepare_warning.as_deref()?;
+        let client = trackers[self.tracker].client();
+        if from_disk && !self.answers_cleaned && client.has_no_kept_secret() {
+            return Some("[REDACTED]".to_owned());
+        }
+        let cleaned = if from_disk {
+            client.without_secret_folded(warning)
+        } else {
+            client.redact_kept_secret(warning)
+        };
+        Some(self.shown_error(trackers, &cleaned))
+    }
+
     /// Its ticket, as one whose agent could not be started.
     fn failed(&self, trackers: &Providers, why: String) -> FailedTicket {
         FailedTicket {
@@ -3149,6 +3165,7 @@ impl AppCore {
                                     Err(why) => Err(unreachable(why)),
                                 };
                             let mut notes = Vec::new();
+                            let prepare_from_disk = !entry.unprepared;
                             let prepared = if entry.unprepared {
                                 match &mut on_host {
                                     Some(kept) => may_start(&path).and_then(|()| {
@@ -3220,7 +3237,9 @@ impl AppCore {
                                     tab.reattach = true;
                                     let issue_label = entry.shown_label(&trackers);
                                     let issue_title = entry.shown_title(&trackers);
-                                    notes.extend(entry.prepare_warning);
+                                    notes.extend(
+                                        entry.shown_prepare_warning(&trackers, prepare_from_disk),
+                                    );
                                     notes.extend(entry.images_warning);
                                     recovered.push(RecoveredLaunch {
                                         tracker: entry.tracker,
@@ -3254,6 +3273,7 @@ impl AppCore {
                         } else {
                             // Test harness (`live == false`): seed the recovered tab
                             // and clear the durable pending entry.
+                            let prepare_from_disk = !(entry.unprepared && !there);
                             if entry.unprepared && !there {
                                 if !manager.lock().is_worktree_at(&repo.id, &entry.worktree_path) {
                                     let told = give_up(
@@ -3287,8 +3307,10 @@ impl AppCore {
                             let issue_label = entry.shown_label(&trackers);
                             let issue_title = entry.shown_title(&trackers);
                             let prompt = entry.shown_prompt(&trackers, rebuilt);
-                            let mut warnings: Vec<String> =
-                                entry.prepare_warning.into_iter().collect();
+                            let mut warnings: Vec<String> = entry
+                                .shown_prepare_warning(&trackers, prepare_from_disk)
+                                .into_iter()
+                                .collect();
                             warnings.extend(entry.images_warning);
                             recovered.push(RecoveredLaunch {
                                 tracker: entry.tracker,
@@ -12863,8 +12885,9 @@ mod tests {
         assert!(notice.contains("Also failed: TEM-4 [REDACTED]."), "{notice}");
 
         // 2. Resuming a saved launch hides the key in its ticket ID, title,
-        //    saved prompt (F4/F6), and saved image warning — including when
-        //    `one_line` had folded a newline inside the key into a plain space (F1).
+        //    saved prompt (F4/F6), saved prepare warning (F8), and saved image
+        //    warning — including when `one_line` had folded a newline inside
+        //    the key into a plain space (F1).
         let mut resumed = pending(
             "linear",
             &scratch.worktree,
@@ -12873,6 +12896,8 @@ mod tests {
             true,
         );
         resumed["prompt"] = json!(format!("Work on TEM-5 {LINEAR_KEY}: Fix {LINEAR_KEY}"));
+        resumed["unprepared"] = json!(false);
+        resumed["prepareWarning"] = json!(format!("Prepare failed in /work/tem-5-{LINEAR_KEY}"));
         resumed["imagesWarning"] = json!("Image of TEM-5 lin_api_ SecretKey12345 missing");
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| core.first_prompts.clear());
@@ -12886,6 +12911,7 @@ mod tests {
             notice.contains("Resumed agent for Linear issue TEM-5 [REDACTED] (Fix [REDACTED]) in "),
             "{notice}"
         );
+        assert!(notice.contains("Prepare failed in /work/tem-5-[REDACTED]"), "{notice}");
         assert!(notice.contains("Image of TEM-5 [REDACTED] missing"), "{notice}");
         view.read_with(cx, |app, cx| {
             let prompts: Vec<&String> = app.core.read(cx).first_prompts.values().collect();

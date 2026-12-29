@@ -312,11 +312,15 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     `RunOutput::reason()`, never from `stderr` directly: it drops text that was
     cut off and passes the rest through `without_secrets`, which leaves out the
     sign-in, the query and fragment, and every part of the path that looks like
-    a token (the last one too) of each `scheme://` address it finds; over ssh
-    and in `file:` addresses all after the sign-in is kept, as there the path
-    is a path. Git puts an address between apostrophes, and one can have an
+    a token (the last one too) of each `scheme://` address it finds, and of
+    known schemes with a single slash (`https:/…`, as POSIX path normalisation
+    leaves one); over ssh and in `file:` addresses all after the sign-in is
+    kept, as there the path is a path, except any address nested inside it. Git
+    puts an address between apostrophes, and one can have an
     apostrophe of its own, so only the last one before a space ends it
-    (`address_end`). An error from herdr-core itself
+    (`address_end`). Standalone paths and names go through
+    `without_secrets_in_path`, where addresses do not end at spaces, quotes,
+    brackets or line breaks. An error from herdr-core itself
     does not go through `reason()`, so `HcRunner` (the app's and the command
     line's), `probe_repo` and `ensure_commit` pass theirs
     through `without_secrets` too. Do not call `without_sign_ins` on text

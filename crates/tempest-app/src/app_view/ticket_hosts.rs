@@ -1308,29 +1308,19 @@ pub(super) fn hosts_that_say(program: &'static str, code: i32, stdout: &'static 
 
 /// A folder on a host, a path to one, or a host's name, to be shown in a
 /// message: on one line, and with what of an address in it can be a secret left
-/// out ([`host_worktrees::without_secrets_in_output`]). A name can be anything.
+/// out ([`host_worktrees::without_secrets_in_path`]). A name can be anything.
 /// Hidden before and after it is put on one line, as that can make or undo
 /// what an address is told by. An escape sequence can do both at once, as it
 /// takes the text in it along, an `@` too: then nothing of the address is shown.
 fn shown_path(path: &str) -> String {
-    use host_worktrees::without_secrets_in_output as hidden;
+    use host_worktrees::without_secrets_in_path as hidden;
 
     let shown = hidden(&one_line(&hidden(path)));
     let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
-    match scheme_end(&shown) {
+    match host_worktrees::first_address_prefix_end(&shown) {
         Some(end) if path.contains(starts_sequence) => format!("{}…", &shown[..end]),
         _ => shown,
     }
-}
-
-/// Where the `://` of the first address in `text` ends, its slashes escaped or
-/// not.
-fn scheme_end(text: &str) -> Option<usize> {
-    text.match_indices(':').find_map(|(at, _)| {
-        let after = text[at + 1..].trim_start_matches('\\').strip_prefix('/')?;
-        let after = after.trim_start_matches('\\').strip_prefix('/')?;
-        Some(text.len() - after.len())
-    })
 }
 
 #[cfg(test)]
@@ -1347,15 +1337,40 @@ mod tests {
             shown
         };
         assert_eq!(shown("/srv/app"), "/srv/app");
+        assert_eq!(
+            shown("ssh://box/srv/a1b2c3d4e5f6a7b8c9d0/app"),
+            "ssh://box/srv/a1b2c3d4e5f6a7b8c9d0/app"
+        );
+        assert_eq!(shown("C:/Users/me/app"), "C:/Users/me/app");
         shown("/srv/https://alice:s3cret@example.test/app");
         shown("/srv/https://example.test/app?token=t0k3n");
         shown("ssh://box/srv/https://alice:s3cret@example.test/app\nmore");
+        // An address inside an `ssh://` path (including an invalid empty host).
+        shown("ssh:///srv/https://example.test/app?token=t0k3n");
+        shown("ssh:///srv/https://alice:s3cret@example.test/app?token=t0k3n");
+        shown("ssh:///srv/https:/alice:s3cret@example.test/app?token=t0k3n");
+        shown("ssh:///srv/https:/example.test/app?token=t0k3n");
+        // Single-slash addresses (as POSIX path normalisation leaves them).
+        shown("/srv/https:/alice:s3cret@example.test/app");
+        shown("/srv/https:/example.test/app?token=t0k3n");
+        shown("/srv/https:/example.test/team's/repo?token=t0k3n");
+        // Apostrophes, spaces, quotes and line breaks in folder names.
+        shown("/srv/https://example.test/team's/repo?token=t0k3n");
+        shown("/srv/https://example.test/app?owner=O'Brien&token=t0k3n");
+        shown("/srv/https://example.test/my team/repo?token=t0k3n");
+        shown("/srv/https://example.test/my \"team\"/repo?token=t0k3n");
+        shown("/srv/https://example.test/app\n?token=t0k3n");
         // Putting it on one line neither makes nor undoes an address.
         shown("/srv/https:/\x1b[0m/alice:s3cret@example.test/app");
         shown("/srv/https://alice:s3cret\x1b[@example.test/app");
+        shown("/srv/https:/alice:s3cret\x1b[@example.test/app");
+        shown("/srv/http\x1b[0ms:/alice:s3cret\x1b[@example.test/app");
+        shown("/srv/https:\x1b[0m/alice:s3cret\x1b[@example.test/app");
         // Nor does having its slashes escaped, as in JSON.
         shown(r"/srv/https:\/\/alice:s3cret@example.test\/app");
+        shown(r"/srv/https:\/alice:s3cret@example.test\/app");
         shown("/srv/https:\\\x1b[0m/\\/alice:s3cret@example.test/app");
+        shown("/srv/https:\\\x1b[0m/alice:s3cret\x1b[@example.test/app");
         assert_eq!(shown(r"C:\srv\app"), r"C:\srv\app");
         // Nor do both at once.
         shown("/srv/https:/\x1b[0m/alice:s3cret\x1b[@example.test/app");
@@ -1363,6 +1378,7 @@ mod tests {
         shown("/srv/https:/\u{9b}0m/alice:s3cret\x1b]0;@\x07example.test/app");
         shown("/srv/https:/\x1b[0m/example.test/app\x1b[?token=t0k3n");
         assert_eq!(shown("/srv/\x1b[1mapp"), "/srv/app");
+        assert_eq!(shown("C:/\x1b[1mapp"), "C:/app");
         assert!(!shown("/srv/a\nb").contains('\n'));
     }
 

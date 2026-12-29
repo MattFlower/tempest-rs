@@ -86,6 +86,17 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         ),
         ("one that is called just that", "cd tagged; new Fast-forward", true),
         (
+            "one that is called what an entry of a log ends with",
+            "cd tagged; new 'Parse Jo <jo@e.test> 1700000000 +0000'",
+            true,
+        ),
+        (
+            "the same, pushed",
+            "cd tagged; new 'Parse Jo <jo@e.test> 1700000000 +0000'
+             git push -q origin HEAD:refs/heads/parse; git -C ../../lib branch -q -D parse",
+            false,
+        ),
+        (
             "in a worktree of the submodule",
             "cd tagged; git worktree add -q --detach ../../linked; cd ../../linked; new own",
             true,
@@ -538,6 +549,13 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
     }
     sh(&path, "cd ../../beside; git push -q origin HEAD:refs/heads/beside");
     assert_eq!(has_own(), Ok(false));
+    // One that is called what an entry of a log ends with, or all of one.
+    for ids in ["", "$(git rev-parse HEAD) $(git rev-parse HEAD) "] {
+        sh(&path, &format!("new \"Parse {ids}Jo <jo@e.test> 1700000000 +0000\""));
+        assert_eq!(has_own(), Ok(true), "{ids}");
+        sh(&path, "git push -q origin HEAD:refs/heads/parse; git -C ../../lib branch -q -D parse");
+        assert_eq!(has_own(), Ok(false), "{ids}");
+    }
     // The entries of a tagged one are dropped, but not the first. Only a checkout
     // tells where it was before, so any log that is old enough counts as such.
     for (name, days, leave) in [

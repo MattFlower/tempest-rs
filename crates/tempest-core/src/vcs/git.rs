@@ -792,14 +792,15 @@ pub(crate) enum LogText {
 }
 
 impl LogText {
-    /// Whether a line is not as git writes it. One that was cut off can lack its
-    /// end, or have the next entry in the middle of it.
-    fn is_damaged(&self) -> bool {
+    /// Whether lines of a file were cut off. One can lack its end, or have the next
+    /// entry in the middle of it. Lines that are no entry at all are not looked for.
+    fn is_cut_off(&self) -> bool {
+        // What git prints comes from no lines, so a message there is only that.
         let LogText::File(log) = self else { return false };
         !log.is_empty()
             && (!log.ends_with('\n')
                 || log.contains('\0')
-                || LogEntry::all(log).any(|it| it.is_none()))
+                || LogEntry::all(log).flatten().any(|it| it.has_another()))
     }
 }
 
@@ -832,10 +833,17 @@ impl<'a> LogEntry<'a> {
             && (name.starts_with('<') || name.contains(" <"))
             && !name.split(' ').any(is_id);
         let message = Self::message(when)?;
-        // Another entry in it, from its time on.
-        let is_spliced =
-            message.match_indices('>').any(|(at, _)| Self::message(&message[at + 1..]).is_some());
-        (are_ids && is_name && !is_spliced).then_some(Self { from, to, message })
+        (are_ids && is_name).then_some(Self { from, to, message })
+    }
+
+    /// Whether the message has all of another entry in it, from its two commits on. The
+    /// subject of a commit can look like the rest of one: `Parse Jo <j@e> 1 +0000`.
+    fn has_another(&self) -> bool {
+        // Its first commit ends at a space, and can come right after anything.
+        self.message
+            .match_indices(' ')
+            .filter_map(|(at, _)| self.message.get(at.checked_sub(self.from.len())?..))
+            .any(|rest| Self::parse(rest).is_some())
     }
 
     /// What follows ` <time> <zone>`.
@@ -890,8 +898,10 @@ pub(crate) fn has_own_commits<E: From<String>>(
     });
     let logs: Vec<(Option<&str>, Cow<str>)> = logs.collect();
     let on: Vec<&str> = logs.iter().filter_map(|(on, _)| *on).collect();
+    let is_damaged = heads.iter().any(|head| head.is_damaged || head.log.is_cut_off())
+        || logs.iter().any(|(_, log)| LogEntry::all(log).any(|it| it.is_none()));
     match finds_own_commits(run, HeadLog::parse(&logs), &on, recorded, recorded_ever)? {
-        false if heads.iter().any(|head| head.is_damaged || head.log.is_damaged()) => {
+        false if is_damaged => {
             Err("It could not be told what commits a damaged submodule has".to_owned().into())
         }
         found => Ok(found),
@@ -1784,10 +1794,23 @@ mod tests {
     #[test]
     fn a_line_of_a_log_counts_only_as_git_writes_it() {
         let (a, b) = ("a1".repeat(20), "b2".repeat(20));
-        let ends = |line: &str| LogEntry::parse(line).map(|entry| entry.message.to_owned());
+        let ends = |line: &str| {
+            let is_cut_off = LogText::File(format!("{line}\n")).is_cut_off();
+            let entry = LogEntry::parse(line).filter(|_| !is_cut_off);
+            entry.map(|entry| entry.message.to_owned())
+        };
         for (line, message) in [
             (format!("{a} {b} Jo <j@e> 1798500531 -0500\tcommit: own"), "commit: own"),
             (format!("{a} {b} J\to K <j@e> 1 +0000\tcommit: x > 1\ty"), "commit: x > 1\ty"),
+            // Subjects that look like a part of an entry.
+            (
+                format!("{a} {b} Jo <j@e> 1 +0000\tcommit: K <k@e> 2 +0000"),
+                "commit: K <k@e> 2 +0000",
+            ),
+            (
+                format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é {b} K <k@e> 2 +0000"),
+                &format!("commit: é {b} K <k@e> 2 +0000"),
+            ),
             (format!("{a} {b} <> 0 +0000\t"), ""),
             (format!("{a} {b} Jo <j@e> 1 +0000"), ""),
             (
@@ -1811,6 +1834,8 @@ mod tests {
             format!("{a} {b} Jo <j@e> 1{next}\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}\tcommit: own"),
             format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}"),
+            format!("{a} {b} Jo <j@e> 1 +0000\t{next}"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcommit: é{a} {b} J{next}\tcommit: own"),
             // Otherwise not as it was.
             format!("{} {b} Jo <j@e> 1 +0000", a.to_uppercase()),
             format!("{a} {b} Jo<j@e> 1 +0000"),
@@ -1821,6 +1846,20 @@ mod tests {
         ] {
             assert_eq!(ends(&line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn what_git_prints_of_a_log_and_cannot_be_read_is_not_taken_for_nothing() {
+        let a = "a1".repeat(20);
+        let found = |entries: String| {
+            let head =
+                Head { on: Some(a.clone()), is_damaged: false, log: LogText::Reflog(entries) };
+            let run = |_: &[&str]| Ok::<_, VcsError>(String::new());
+            has_own_commits(run, &[head], &BTreeSet::new(), || Ok(BTreeSet::new()))
+        };
+        let clone = format!("{a}\tHEAD@{{1}}\tclone: from x\n");
+        assert_eq!(found(clone.clone()), Ok(false));
+        assert!(found(format!("what is this\n{clone}")).is_err());
     }
 
     #[test]

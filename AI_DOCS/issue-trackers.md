@@ -221,7 +221,8 @@ only: a worktree someone asks for is made where they asked.
   `issue-links.json`. It notes when each path was changed here, and `show` leaves
   those changed since a reading was begun as they are. So a change is made here
   once it is on disk. A link that goes from here first, as when a worktree is set
-  aside to be archived, goes once more after that (`remove_for_good`).
+  aside to be archived, goes once more after that, as of when it was off the disk
+  (`remove_as_of`): a worktree can have been made at its path since.
 - **What pickup needs of the hosts is `TicketHosts`**, which knows nothing of the
   app's state; `AppCore::ticket_hosts` (`core.rs`) hands it over.
 - Deleting it from the sidebar moves the ticket to Done (`finish_issue`, shared

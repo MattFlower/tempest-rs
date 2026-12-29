@@ -6981,6 +6981,34 @@ mod tests {
             assert!(!core.issue_links.contains_key(&path));
         });
 
+        //    One that began later has the link of a worktree made at that path
+        //    while the tracker was still being told.
+        add_issue(&fake, "TEM-8", "Fix it", &[]);
+        assert_eq!(poll(&view, &repo, 1, cx), None);
+        let (path, issue, worktree) = core.read_with(cx, |core, _| {
+            let (path, issue) = core.issue_links.iter().next().expect("the ticket's worktree");
+            let worktree = core.worktrees[&repo.id].iter().find(|wt| wt.path == *path);
+            (path.clone(), issue.clone(), worktree.unwrap().clone())
+        });
+        let (late, read_later) = std::sync::mpsc::channel();
+        let (disk, at, again) = (paths.clone(), path.clone(), issue.clone());
+        fake.before_answering("query IssueWithStates(", move || {
+            IssueLinkStore::update(&disk, |links| links.set(&at, again)).unwrap();
+            late.send(IssueLinksOnDisk::read(&disk)).unwrap();
+        });
+        core.update(cx, |core, cx| {
+            // Nothing else is to ask the tracker.
+            core.repo_settings.clear();
+            core.archive_worktree_now(worktree, None, Default::default(), cx);
+        });
+        eventually(cx, "the worktree is archived", |cx| {
+            core.read_with(cx, |core, _| core.worktrees[&repo.id].iter().all(|wt| wt.path != path))
+        });
+        core.update(cx, |core, _| {
+            core.issue_links.show(read_later.try_recv().expect("the tracker was asked"));
+            assert_eq!(core.issue_links.get(&path), Some(&issue));
+        });
+
         // 3. Nor that of a worktree that is gone from its host, also when it was
         //    back before the link was off the disk.
         let path = "ssh://box/home/me/task";
@@ -7006,6 +7034,20 @@ mod tests {
                 assert!(!core.issue_links.contains_key(path), "{comes_in_before}");
             });
         }
+        //    One made there since is for another ticket, which stays.
+        leave_launches(&paths, &[(path, "TEM-1", &repo, true)], &MadeFrom::default());
+        core.update(cx, |core, _| core.issue_links.show(IssueLinksOnDisk::read(&paths)));
+        let another = ticket("TEM-2", "me/task").to_linked();
+        IssueLinkStore::update(&paths, |links| links.set(path, another.clone())).unwrap();
+        let late = core.update(cx, |core, cx| {
+            core.forget_host_issues(&[path.to_owned()], cx);
+            IssueLinksOnDisk::read(&paths)
+        });
+        cx.run_until_parked();
+        core.update(cx, |core, _| {
+            core.issue_links.show(late);
+            assert_eq!(core.issue_links.get(path), Some(&another));
+        });
     }
 
     #[gpui_kit::test]

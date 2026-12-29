@@ -945,15 +945,14 @@ impl AppCore {
             return;
         }
         let paths = self.paths.clone();
-        let forgotten = cx.background_executor().spawn(async move {
-            forget_links(&paths, &linked);
-            linked
-        });
+        let forgotten = cx
+            .background_executor()
+            .spawn(async move { (forget_links(&paths, &linked), Instant::now()) });
         cx.spawn(async move |this, cx| {
-            let linked = forgotten.await;
+            let (forgotten, at) = forgotten.await;
             let _ = this.update(cx, |this, cx| {
-                for (path, issue) in &linked {
-                    if this.issue_links.remove_for_good(path, Some(issue)) {
+                for path in &forgotten {
+                    if this.issue_links.remove_as_of(path, at) {
                         cx.notify();
                     }
                 }

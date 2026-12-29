@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use futures::channel::oneshot;
 use gpui_kit::assets::IconName;
@@ -224,6 +225,9 @@ struct ArchiveOutcome {
     repo_id: String,
     worktrees: Vec<Worktree>,
     archived: tempest_core::worktree::ArchivedWorktree,
+    /// When it was, before the tracker was told. What is linked at its path later
+    /// is another worktree.
+    archived_at: Instant,
     ticket_warning: Option<String>,
     /// A ticket moved to Done.
     done_ticket: Option<LinkedIssue>,
@@ -6959,12 +6963,14 @@ may_lose_changes,
                                 Ok(archived) => archived,
                                 Err(kept) => return Ok(Err(kept)),
                             };
+                            let archived_at = Instant::now();
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
                             let worktrees = manager.worktrees(&repo_id);
                             Ok::<_, VcsError>(Ok(ArchiveOutcome {
                                 repo_id,
                                 worktrees,
                                 archived,
+                                archived_at,
                                 ticket_warning: None,
                                 done_ticket: None,
                             }))
@@ -7055,7 +7061,7 @@ may_lose_changes,
                 let worktree = worktree.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let (repo_id, archived, settings) = {
+                        let (repo_id, archived, archived_at, settings) = {
                             let mut manager = manager.lock();
                             let archived = manager.archive_worktree_deleting_branch(
                                 &worktree.id,
@@ -7063,8 +7069,11 @@ may_lose_changes,
                                 &work,
                                 script,
                             )?;
+                            // Before another can be made at its path.
+                            let archived_at = Instant::now();
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
-                            (repo_id, archived, manager.repo_settings(&worktree.repo_path))
+                            let settings = manager.repo_settings(&worktree.repo_path);
+                            (repo_id, archived, archived_at, settings)
                         };
                         let linked = archived.removed_issue_link.clone().or(fallback_linked_issue);
                         let (ticket_warning, done_ticket) = tempest_linear::finish_issue(
@@ -7081,6 +7090,7 @@ may_lose_changes,
                             repo_id,
                             worktrees,
                             archived,
+                            archived_at,
                             ticket_warning,
                             done_ticket,
                         })
@@ -7135,10 +7145,12 @@ may_lose_changes,
                         repo_id,
                         worktrees,
                         archived,
+                        archived_at,
                         ticket_warning,
                         done_ticket,
                     }) => {
                         this.set_aside.remove(&worktree.path);
+                        this.issue_links.remove_as_of(&worktree.path, archived_at);
                         let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
                             this.forget_worktree_preserving_dirty(
                                 &worktree.path,
@@ -7148,8 +7160,6 @@ may_lose_changes,
                         } else {
                             // The rest went before its script ran (`release_worktree`).
                             this.forget_for_good(&worktree.path, cx);
-                            let issue = archived.removed_issue_link.as_ref();
-                            this.issue_links.remove_for_good(&worktree.path, issue);
                             (std::collections::HashSet::new(), false)
                         };
                         this.unbind_pr_watches_for_worktree(&worktree.path, cx);
@@ -7572,7 +7582,6 @@ may_lose_changes,
         self.stop_pr_monitor(path, cx);
         self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
-        self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
             self.save_moved_worktrees(cx);
         }

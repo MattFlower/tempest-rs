@@ -12,7 +12,7 @@
 //! a host that takes work has room.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -1977,7 +1977,7 @@ impl AppView {
                 (HcRunner { host, machine: machine.clone() }, repo.clone(), by_git.clone());
             let removal = HostRemoval::agreed(dirty.ok().map(|count| count > 0), submodules);
             let (gone, name) = (path.clone(), folder.name.clone());
-            let (removed, listed, is_gone, (ticket_warning, done_ticket)) = cx
+            let (removed, listed, is_gone, unlinked_at, (ticket_warning, done_ticket)) = cx
                 .background_executor()
                 .spawn(async move {
                     let removed = host_worktrees::remove_worktree(
@@ -1987,11 +1987,15 @@ impl AppView {
                         removal,
                         delete_branch.as_deref(),
                     );
-                    let finished = if removed.is_ok() {
+                    if removed.is_ok() {
                         placement::release_worktree(&paths, &gone);
                         if let Some(linked) = &linked {
                             forget_links(&paths, &[(gone, linked.clone())]);
                         }
+                    }
+                    // The tracker can take its time to answer.
+                    let unlinked_at = Instant::now();
+                    let finished = if removed.is_ok() {
                         tempest_linear::finish_issue(&trackers, &settings, linked, &name)
                     } else {
                         (None, None)
@@ -2001,7 +2005,7 @@ impl AppView {
                     let is_gone = removed.is_err()
                         && listed.is_err()
                         && host_worktrees::is_gone_with_repo(&runner, &main, &there);
-                    (removed, listed, is_gone, finished)
+                    (removed, listed, is_gone, unlinked_at, finished)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -2014,7 +2018,7 @@ impl AppView {
                         }));
                         said.extend(ticket_warning);
                         this.core.update(cx, |core, cx| {
-                            core.issue_links.remove(&path);
+                            core.issue_links.remove_as_of(&path, unlinked_at);
                             if let Some(ticket) = &done_ticket {
                                 core.clear_local_claim(ticket);
                             }

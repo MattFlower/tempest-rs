@@ -76,18 +76,25 @@ pub(super) fn host_env(worktree_path: &str) -> BTreeMap<String, String> {
 }
 
 /// Forget on disk which issues worktrees were for, unless another worktree
-/// has since been made at the same path for another issue.
-pub(super) fn forget_links(paths: &Paths, gone: &[(String, LinkedIssue)]) {
-    let forgotten = IssueLinkStore::update_if_changed(paths, |links| {
+/// has since been made at the same path for another issue. Returns the paths
+/// that have none now.
+pub(super) fn forget_links(paths: &Paths, gone: &[(String, LinkedIssue)]) -> Vec<String> {
+    let mut forgotten = Vec::new();
+    let saved = IssueLinkStore::update_if_changed(paths, |links| {
         let mut changed = false;
         for (path, issue) in gone {
             changed |= links.get(path) == Some(issue) && links.remove(path);
+            if links.get(path).is_none() {
+                forgotten.push(path.clone());
+            }
         }
         changed
     });
-    if let Err(error) = forgotten {
+    if let Err(error) = saved {
         eprintln!("tempest: could not forget issues of worktrees on hosts: {error}");
+        return Vec::new();
     }
+    forgotten
 }
 
 /// Runs programs on the machine it is given.
@@ -1420,7 +1427,7 @@ mod tests {
         })
         .unwrap();
         let gone = ["gone", "again"].map(|name| (format!("ssh://box/{name}"), issue(1)));
-        forget_links(&paths, &gone);
+        assert_eq!(forget_links(&paths, &gone), ["ssh://box/gone"]);
         let left = IssueLinkStore::load(&paths);
         assert_eq!(left.get("ssh://box/gone"), None);
         assert_eq!(left.get("ssh://box/again"), Some(&issue(3)));

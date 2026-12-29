@@ -60,13 +60,17 @@ impl IssueLinks {
         self.links.remove(path)
     }
 
-    /// Remove a worktree's issue again, now that it is off the disk, where it was
-    /// removed here before that: a reading begun in between has it still. Another
-    /// issue is that of a worktree made at the path since, and stays. Returns
-    /// whether it was back.
-    pub fn remove_for_good(&mut self, path: &str, issue: Option<&LinkedIssue>) -> bool {
-        let shown = self.links.get(path);
-        (shown.is_none() || shown == issue) && self.remove(path).is_some()
+    /// Remove a worktree's issue that was off the disk at `at`: a reading begun
+    /// before that has it still, even if it went from here earlier. What was read
+    /// or changed here later is of a worktree made at the path since, and stays.
+    /// Returns whether there was one.
+    pub fn remove_as_of(&mut self, path: &str, at: Instant) -> bool {
+        let known = self.as_of.max(self.changed.get(path).copied());
+        if known.is_some_and(|known| known > at) {
+            return false;
+        }
+        self.changed.insert(path.to_owned(), at);
+        self.links.remove(path).is_some()
     }
 
     /// Show what was read, except for the paths changed here since it was, and
@@ -179,26 +183,58 @@ mod tests {
     fn an_issue_read_before_it_was_off_the_disk_goes_again() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
-        on_disk(&paths, |disk| disk.set("/task", issue(1)));
         for comes_in_before in [true, false] {
+            on_disk(&paths, |disk| disk.set("/task", issue(1)));
             let mut links = IssueLinks::default();
             links.show(IssueLinksOnDisk::read(&paths));
-            let gone = links.remove("/task");
+            links.remove("/task");
             let mut between = Some(IssueLinksOnDisk::read(&paths));
+            on_disk(&paths, |disk| {
+                disk.remove("/task");
+            });
+            let at = Instant::now();
             if comes_in_before {
-                assert!(links.show(between.take().unwrap()), "it is still there");
+                assert!(links.show(between.take().unwrap()), "it was still there");
             }
-            assert_eq!(links.remove_for_good("/task", gone.as_ref()), comes_in_before);
+            assert_eq!(links.remove_as_of("/task", at), comes_in_before);
             if let Some(late) = between {
                 assert!(!links.show(late));
             }
             assert!(links.is_empty(), "{comes_in_before}");
-
-            // The next worktree made there is for another issue.
-            links.insert("/task".into(), issue(2));
-            assert!(!links.remove_for_good("/task", gone.as_ref()));
-            assert!(!links.remove_for_good("/task", None));
-            assert_eq!(shown(&links), [("/task", 2)]);
         }
+    }
+
+    /// Also when it is for the same issue, as when a ticket is started afresh.
+    #[test]
+    fn an_issue_linked_after_the_one_before_it_was_off_the_disk_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let unlinked = || {
+            on_disk(&paths, |disk| disk.set("/task", issue(1)));
+            let mut links = IssueLinks::default();
+            links.show(IssueLinksOnDisk::read(&paths));
+            links.remove("/task");
+            on_disk(&paths, |disk| {
+                disk.remove("/task");
+            });
+            let at = Instant::now();
+            on_disk(&paths, |disk| disk.set("/task", issue(1)));
+            (links, at)
+        };
+        // Set here since.
+        let (mut links, at) = unlinked();
+        links.insert("/task".into(), issue(1));
+        assert!(!links.remove_as_of("/task", at));
+        assert_eq!(shown(&links), [("/task", 1)]);
+        // Read since, and shown before this or after.
+        let (mut links, at) = unlinked();
+        links.show(IssueLinksOnDisk::read(&paths));
+        assert!(!links.remove_as_of("/task", at));
+        assert_eq!(shown(&links), [("/task", 1)]);
+        let (mut links, at) = unlinked();
+        let late = IssueLinksOnDisk::read(&paths);
+        assert!(!links.remove_as_of("/task", at));
+        assert!(links.show(late));
+        assert_eq!(shown(&links), [("/task", 1)]);
     }
 }

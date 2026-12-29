@@ -528,28 +528,30 @@ pub fn attach(paths: &Paths, reservation: &str, worktree: &str) {
 
 /// Let a reservation go: its worktree was not made after all.
 pub fn release(paths: &Paths, reservation: &str) {
-    release_those(paths, vec![reservation.to_owned()]);
+    release_those(paths, &|entry| entry.id == reservation);
 }
 
 /// Let go what a worktree that was deleted still held, as one no agent was
 /// seen in does.
 pub fn release_worktree(paths: &Paths, worktree: &str) {
-    // Which they are is read now: by the time the lock is free, a worktree can
-    // have been made again there, whose reservation is not to be let go.
-    let mut held = load_ledger(paths).entries;
-    held.retain(|entry| entry.worktree.as_deref() == Some(worktree));
-    if !held.is_empty() {
-        release_those(paths, held.into_iter().map(|entry| entry.id).collect());
-    }
+    release_those(paths, &|entry| entry.worktree.as_deref() == Some(worktree));
 }
 
-/// Let go of the reservations with these ids. When another process holds the
+/// Let go of the reservations that `let_go` picks. When another process holds the
 /// lock for longer than is waited here, a thread goes on trying, so that they
 /// are not counted until they run out. It ends with this process.
-fn release_those(paths: &Paths, ids: Vec<String>) {
+fn release_those(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
     match crate::fan_out::acquire_private_lock(paths, RESERVATIONS_LOCK) {
-        Ok(_lock) => remove_entries(paths, &ids),
+        Ok(_lock) => remove_entries(paths, let_go),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            // Which they are is settled now: by the time the lock is free, a
+            // worktree can have been made again where one was deleted, and its
+            // reservation is not to be let go.
+            let picked = load_ledger(paths).entries.into_iter().filter(let_go);
+            let ids: Vec<String> = picked.map(|entry| entry.id).collect();
+            if ids.is_empty() {
+                return;
+            }
             let paths = paths.clone();
             std::thread::spawn(move || {
                 // After that they have run out.
@@ -557,7 +559,9 @@ fn release_those(paths: &Paths, ids: Vec<String>) {
                 while Instant::now() < until {
                     std::thread::sleep(RELEASE_RETRY);
                     match crate::fan_out::try_acquire_private_lock(&paths, RESERVATIONS_LOCK) {
-                        Ok(_lock) => return remove_entries(&paths, &ids),
+                        Ok(_lock) => {
+                            return remove_entries(&paths, &|entry| ids.contains(&entry.id));
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => return,
                     }
@@ -569,10 +573,10 @@ fn release_those(paths: &Paths, ids: Vec<String>) {
 }
 
 /// Take entries out of the ledger, whose lock the caller holds.
-fn remove_entries(paths: &Paths, ids: &[String]) {
+fn remove_entries(paths: &Paths, let_go: &dyn Fn(&Reservation) -> bool) {
     let mut ledger = load_ledger(paths);
     let before = ledger.entries.len();
-    ledger.entries.retain(|entry| !ids.contains(&entry.id));
+    ledger.entries.retain(|entry| !let_go(entry));
     if ledger.entries.len() != before {
         let _ = save_ledger(paths, &ledger);
     }

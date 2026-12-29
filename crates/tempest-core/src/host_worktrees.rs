@@ -4255,6 +4255,19 @@ mod tests {
                 "GET https://me:s3@cr@registry.example/pkg returned 403 while installing @team/tool",
                 "GET https://…@registry.example/pkg returned 403 while installing @team/tool",
             ),
+            // ANSI SGR color sequences around a scoped package or host preserve
+            // the error without letting credentials slip past.
+            (
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
+            ),
+            (
+                "GET \x1b[34mhttps://registry.example\x1b[0m returned 403 while installing \x1b[1;36m'@team/tool@1.2.3'\x1b[0m",
+                "GET \x1b[34mhttps://registry.example\x1b[0m returned 403 while installing \x1b[1;36m'@team/tool@1.2.3'\x1b[0m",
+            ),
+            ("https://alice.smith:8080 \x1b[36m@host/repo", "https://…@host/repo"),
+            ("https://me:s3cret\x1b[36m@a.test/x", "https://…@a.test/x"),
+            ("https://registry.example\x1b[0ms3cret @a.test/x", "https://…@a.test/x"),
         ] {
             assert_eq!(without_sign_ins(said), shown, "{said}");
         }
@@ -4737,6 +4750,10 @@ mod tests {
             (
                 "GET https://d123456789abcd.cloudfront.net/pkg returned 403 while installing @team/tool",
                 "GET https://d123456789abcd.cloudfront.net/pkg returned 403 while installing @team/tool",
+            ),
+            (
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
+                "GET https://registry.example/pkg returned 403 while installing \x1b[36m@team/tool\x1b[0m",
             ),
             (
                 "GET (https://registry.example:443.) returned 403 while installing @team/tool",

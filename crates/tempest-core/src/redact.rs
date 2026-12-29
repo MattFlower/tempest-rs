@@ -365,14 +365,48 @@ fn sign_in_at(line: &str, whole: bool) -> Option<(AddressStart<'_>, usize)> {
 }
 
 /// Whether the `@` at `at` in `line` starts a whitespace-delimited word (with
-/// optional opening quotes or brackets, like ` @team/tool` or ` '@team/tool'`),
-/// or is a later `@` inside such a word (like ` @team/tool@1.2.3`) with no
-/// address starting inside that word.
+/// optional opening quotes, brackets, or ANSI SGR color codes, like
+/// ` @team/tool`, ` '@team/tool'`, or ` \x1b[36m@team/tool`), or is a later `@`
+/// inside such a word (like ` @team/tool@1.2.3`) with no address starting
+/// inside that word.
 fn is_word_at(line: &str, at: usize) -> bool {
     let before = &line[..at];
     let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
-    let word = word.trim_start_matches(['\'', '"', '(', '[', '{', '`', '<']);
+    let word = strip_word_prefixes(word);
     word.is_empty() || (word.starts_with('@') && address_starts(word).next().is_none())
+}
+
+/// Strip leading opening delimiters and ANSI SGR color sequences (`\x1b[...m`)
+/// from `text`.
+fn strip_word_prefixes(mut text: &str) -> &str {
+    loop {
+        let next = text.trim_start_matches(['\'', '"', '(', '[', '{', '`', '<']);
+        if let Some(after_sgr) = strip_leading_sgr(next) {
+            text = after_sgr;
+        } else {
+            return next;
+        }
+    }
+}
+
+/// Strip one leading ANSI SGR sequence (`\x1b[0-9;]*m`) from `text`.
+fn strip_leading_sgr(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("\x1b[")?;
+    let end = rest.bytes().position(|b| !(b.is_ascii_digit() || b == b';'))?;
+    (rest.as_bytes()[end] == b'm').then(|| &rest[end + 1..])
+}
+
+/// Whether `text` contains anything besides whitespace, opening delimiters, and
+/// ANSI SGR color sequences.
+fn has_non_delimiter_text(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c));
+        if let Some(after_sgr) = strip_leading_sgr(text) {
+            text = after_sgr;
+            continue;
+        }
+        return !text.is_empty();
+    }
 }
 
 /// Whether any address starting before `at` looks like an unclosed sign-in
@@ -397,9 +431,7 @@ fn has_unclosed_sign_in(line: &str, at: usize) -> bool {
 fn is_closed_address(scheme: &str, text: &str) -> bool {
     let token = text.split(char::is_whitespace).next().unwrap_or_default();
     let between = &text[token.len()..];
-    let has_words_between =
-        !between.trim_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c)).is_empty();
-    has_words_between && starts_with_valid_host(scheme, token)
+    has_non_delimiter_text(between) && starts_with_valid_host(scheme, token)
 }
 
 /// Whether `token` (the first non-whitespace run right after `scheme://` or
@@ -415,6 +447,8 @@ fn starts_with_valid_host(scheme: &str, token: &str) -> bool {
         let closes_address = match c {
             '\'' | '"' | '`' | '>' => !rest.starts_with(char::is_alphanumeric),
             '<' => rest.starts_with('/'),
+            '\x1b' => strip_leading_sgr(&token[i..end])
+                .is_some_and(|after| !after.starts_with(char::is_alphanumeric)),
             _ => false,
         };
         if closes_address {

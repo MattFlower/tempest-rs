@@ -292,7 +292,8 @@ look for both before anything is ended.
   file can be saved while it looks for commits. When it was agreed to
   lose the commits but no changes (`Removal::CleanButCommits`, on hosts
   `HostRemoval::WithCommits`), only changes are looked for, but those again too: that is no
-  leave to force it past a file written since.
+  leave to force it past a file written since. What is written between that look and the
+  removal is still lost, as it is when Git looks itself: no command of its does both at once.
   **Any repository in the worktree counts, not only submodules**: one that a commit took
   out stays in its folder. In a folder that is ignored, Git deletes it unforced and without
   a word, so nothing may rely on Git refusing: `archive_worktree_checked` looks before every

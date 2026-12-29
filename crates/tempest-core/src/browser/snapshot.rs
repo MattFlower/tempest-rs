@@ -31,61 +31,47 @@ pub fn stale_ref_message(element_ref: &str) -> String {
     format!("Element ref {element_ref} is no longer in the DOM; run browser_snapshot again.")
 }
 
-/// Strip ANSI/CSI/OSC/DCS terminal escape sequences and C0 control characters
-/// (preserving `\n` and `\t`) so untrusted page content can never inject
-/// terminal escapes into a CLI or agent PTY. As in a terminal, CAN and SUB end
-/// a sequence, and what follows them stays.
+/// Strip ANSI/CSI/OSC/DCS terminal escape sequences, in their 7-bit (`ESC`) and
+/// 8-bit (C1) forms, and control characters (preserving `\n` and `\t`) so
+/// untrusted page content can never inject terminal escapes into a CLI or agent
+/// PTY. As in a terminal, CAN and SUB end a sequence, and what follows them stays.
 pub fn strip_terminal_escapes(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            i += 1;
-            if i >= bytes.len() {
-                break;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        // What follows the ESC, or would in the 7-bit form.
+        let kind = match c {
+            '\x1b' => chars.next(),
+            '\u{90}' => Some('P'),
+            '\u{98}' => Some('X'),
+            '\u{9b}' => Some('['),
+            '\u{9d}' => Some(']'),
+            '\u{9e}' => Some('^'),
+            '\u{9f}' => Some('_'),
+            c => {
+                if matches!(c, '\n' | '\t') || !c.is_control() {
+                    out.push(c);
+                }
+                continue;
             }
-            match bytes[i] {
-                // CSI: ESC [ ... final byte 0x40..=0x7E, or CAN / SUB
-                b'[' => {
-                    i += 1;
-                    while i < bytes.len() && !matches!(bytes[i], 0x40..=0x7e | 0x18 | 0x1a) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                }
-                // OSC / DCS / APC / PM / SOS: terminated by BEL (0x07), ST (ESC \)
-                // or CAN / SUB (0x18 / 0x1A)
-                b']' | b'P' | b'_' | b'^' | b'X' => {
-                    i += 1;
-                    while i < bytes.len() {
-                        if matches!(bytes[i], 0x07 | 0x18 | 0x1a) {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                // Two-byte ESC sequence (or ESC followed by a non-ASCII UTF-8 char).
-                _ => {
-                    if let Some(ch) = input[i..].chars().next() {
-                        i += ch.len_utf8();
+        };
+        match kind {
+            // CSI: up to a final byte, or CAN / SUB.
+            Some('[') => {
+                chars.by_ref().find(|c| matches!(c, '@'..='~' | '\x18' | '\x1a'));
+            }
+            // OSC / DCS / APC / PM / SOS: up to BEL, ST (ESC \ or U+009C), or CAN / SUB.
+            Some(']' | 'P' | '_' | '^' | 'X') => {
+                while let Some(c) = chars.next() {
+                    if matches!(c, '\x07' | '\u{9c}' | '\x18' | '\x1a')
+                        || c == '\x1b' && chars.next_if_eq(&'\\').is_some()
+                    {
+                        break;
                     }
                 }
             }
-            continue;
-        }
-        // Decode one UTF-8 char starting at `i`.
-        let ch = input[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        if ch == '\n' || ch == '\t' || (!ch.is_control() && ch != '\u{007f}') {
-            out.push(ch);
+            // Any other is the ESC and that one character.
+            _ => {}
         }
     }
     out
@@ -215,6 +201,26 @@ mod tests {
                 let text = format!("safe{start}1{cancel}\x1b[201~rm");
                 assert_eq!(strip_terminal_escapes(&text), "saferm", "{text:?}");
             }
+        }
+    }
+
+    #[test]
+    fn strip_terminal_escapes_takes_out_8_bit_sequences() {
+        for sequence in [
+            "\u{9b}31m",
+            "\u{9b}3\x18",
+            "\u{9d}0;title\u{9c}",
+            "\u{9d}0;title\x07",
+            "\u{90}payload\x1b\\",
+            "\u{98}payload\u{9c}",
+            "\u{9e}payload\u{9c}",
+            "\u{9f}payload\x1a",
+            "\x1b]0;title\u{9c}",
+            "\x1b]old\x18\u{9d}0;window title\u{9c}",
+            "\u{85}\u{9c}",
+        ] {
+            let text = format!("failed{sequence}: done");
+            assert_eq!(strip_terminal_escapes(&text), "failed: done", "{text:?}");
         }
     }
 

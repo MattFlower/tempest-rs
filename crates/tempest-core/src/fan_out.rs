@@ -651,6 +651,11 @@ pub(crate) fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::R
     acquire_private_lock_mode(paths, lock_name, false, Duration::from_secs(2))
 }
 
+/// [`acquire_private_lock`] without waiting: `WouldBlock` when it is held.
+pub(crate) fn try_acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+    acquire_private_lock_mode(paths, lock_name, false, Duration::ZERO)
+}
+
 fn worktree_archive_lock_name(worktree_path: &str) -> String {
     let canonical = std::fs::canonicalize(worktree_path)
         .map(|p| p.to_string_lossy().into_owned())

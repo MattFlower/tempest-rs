@@ -24,10 +24,11 @@ them and the repositories those turned out to be, in `hosts.json` beside
 the settings.
 
 An answer without a list in it is an error, like no answer: it does not say that
-there are no machines. A machine in it that this version cannot read does not
-keep the others from being used, so `machines` leaves it out. Where it matters
-that a machine is not there, ask with `machine_list`, which says what was left
-out, and look it up with `MachineList::named`.
+there are no machines. A machine in it that this version cannot read, or whose
+name is empty, does not keep the others from being used, so `machines` leaves it
+out. Where it matters that a machine is not there, ask with `machine_list`, which
+says what was left out, and look it up with `MachineList::named`: one left out
+without a name may be any machine that is not there.
 
 ## A folder on a host is a worktree
 
@@ -371,7 +372,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   remaining one as `starting` on its machine, chooses, and writes the new
   entry before letting go. The worktree's path is attached after it is
   made (`attach`), or the entry is let go if making it failed (`release`,
-  or `ReservationGuard`'s drop). Counting: an agent terminal (kind label
+  or `ReservationGuard`'s drop). Letting go waits two seconds for the lock;
+  if it is still held then, a thread goes on trying until the entry would have
+  run out, or the process ends. Counting: an agent terminal (kind label
   is an agent) is live while herdr-core says so, and working when its
   reported state is `working` or it has reported none yet. Busy is load
   per core over `maxLoadPerCore`, or working + starting at

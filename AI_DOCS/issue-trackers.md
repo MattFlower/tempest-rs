@@ -227,7 +227,11 @@ only: a worktree someone asks for is made where they asked.
   again before going by `managed`. That a launch did not make its clone says
   nothing about who did. That the agent was started is noted by taking a file away
   (`linear-unstarted-launches/`), since a full disk would not let a record be
-  written again.
+  written again. If there is no removable mark (a launch that could not be
+  recorded before starting, an unreachable marks folder, or an older record),
+  `PendingLinearLaunch::note_started` writes it directly as `started: true` so
+  the worktree still stays on record until `hosts.json` is saved, falling back
+  to dropping the record only if that write fails too.
 - **A clone made for a ticket is saved when it is made**
   (`AppCore::keep_made_clone`), not with the worktree. It stays on the host when
   the worktree cannot be made or is taken back, and no launch is on record then:
@@ -443,14 +447,18 @@ place that makes a prompt from an issue does three things:
   worktree cannot be taken back, it is prepared and the agent is started without
   the images, and both it and the user are told. Either way the poll takes no
   other ticket, whose launch could not be recorded either. On a host the launch
-  is only recorded with its mark in `linear-unstarted-launches/`, and nothing
-  later adds one that is not there (`PendingLinearLaunch::record`). Updating
-  `linear-pending-launches.json` reads it strictly (`read_pending_launches_unlocked`):
-  only a missing file counts as empty, so an unreadable file or invalid JSON
-  refuses the write instead of replacing waiting launches, and individual
-  entries this version cannot read are preserved verbatim across writes instead
-  of being dropped. Later writes may fail: what is on record then still says
-  that the images are to be got, or the script to be run.
+  is only recorded as unstarted with its mark in `linear-unstarted-launches/`,
+  and nothing later adds an unstarted record that is not there
+  (`PendingLinearLaunch::record`). Once its agent has actually started,
+  `PendingLinearLaunch::note_started` records it as `started: true` (without
+  needing a mark) so a quit before `hosts.json` is saved does not lose the
+  worktree from the sidebar. Updating `linear-pending-launches.json` reads it
+  strictly (`read_pending_launches_unlocked`): only a missing file counts as
+  empty, so an unreadable file or invalid JSON refuses the write instead of
+  replacing waiting launches, and individual entries this version cannot read
+  are preserved verbatim across writes instead of being dropped. Later writes
+  may fail: what is on record then still says that the images are to be got, or
+  the script to be run.
 
 ## Testing
 

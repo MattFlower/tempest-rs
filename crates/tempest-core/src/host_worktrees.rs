@@ -34,7 +34,7 @@ use crate::redact::{
     percent_decode,
 };
 use crate::types::VcsType;
-use crate::vcs::{GITLINK_HISTORY, Head, LogText};
+use crate::vcs::{GITLINK_HISTORY, Head, LogText, SubmoduleWork};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
 
 /// What a program run on a machine left.
@@ -2509,26 +2509,50 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
-/// Run at the top of a worktree: prints `G` and the folder of each repository its
-/// submodules have, also of those not checked out just now, and after it `A` and the
-/// folder of the one it is or was in, and of it and
-/// of each of its own worktrees `H` and the commit it is on, if any, and the log of
-/// `HEAD`: `L` and what is in the file, or `R` and what git makes of one that is in
-/// no file. `X`, also for the commit, says that this could not be read, or not all
-/// of it. Each ends in a NUL, as does the `.` that comes last. `!` stands for what could not be looked at, and
-/// `S` comes before the commits of submodules that a repository around them points
-/// to, a line for each, in its index and in its last commit.
+/// Run at the top of a worktree with a mode (`all`, `commits` or `uncommitted`):
+/// prints `G` and the folder of each repository its submodules have, also of those
+/// not checked out just now, and after it `A` and the folder of the one it is or
+/// was in, and of it and of each of its own worktrees `H` and the commit it is on,
+/// if any, and the log of `HEAD`: `L` and what is in the file, or `R` and what git
+/// makes of one that is in no file. `X`, also for the commit, says that this could
+/// not be read, or not all of it. `U` says that an ignored repository in the
+/// worktree has uncommitted changes. Each ends in a NUL, as does the `.` that comes
+/// last. `!` stands for what could not be looked at, and `S` comes before the
+/// commits of submodules that a repository around them points to, a line for each,
+/// in its index and in its last commit.
 ///
 /// A submodule that was taken out of the index can still have its repository in its
 /// own directory, so those of the last commit are looked at too, and any repository
-/// that is untracked or ignored: of directories, `ls-files --others` lists no others.
-/// One of those with its repository elsewhere can be a worktree of another, which
-/// stays.
+/// that is untracked or ignored: of directories, `ls-files --others` lists no
+/// others, and bare repositories are found by their `HEAD` file. One of those with
+/// its repository outside the worktree can be a worktree of another, which stays;
+/// one whose repository is inside the worktree goes with it.
 ///
 /// A submodule can be told of twice: git keeps most in the worktree's `modules`,
 /// but one can have its repository in its own directory. The folders are written
 /// as git does, for git to find them on Windows too.
 const SUBMODULES_SCRIPT: &str = r#"
+mode=${1:-all}
+need_commits=0
+need_uncommitted=0
+case $mode in
+  all) need_commits=1; need_uncommitted=1 ;;
+  commits) need_commits=1 ;;
+  uncommitted) need_uncommitted=1 ;;
+  *) exit 2 ;;
+esac
+nl='
+'
+is_inside() {
+  case $1 in
+    "$2" | "$2"/*) return 0 ;;
+  esac
+  [ "$2" = / ]
+}
+set_real() {
+  real=$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .) || return 1
+  real=${real%"$nl."}
+}
 head_log() {
   on=$(git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD)
   case $? in
@@ -2566,50 +2590,123 @@ tell() (
     if [ -d "$at" ]; then head_log "$at"; fi
   done
 )
+head_links() {
+  if git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD > /dev/null; then
+    ids=$({
+      git --git-dir "$1" --work-tree . ls-tree -r --full-tree HEAD || echo '160000 commit !'
+    } | LC_ALL=C sed -n 's/^160000 commit \([0-9a-f!]*\).*/\1/p')
+    case $ids in *!*) printf '!\0' ;; *) printf 'S%s\0' "$ids" ;; esac
+  fi
+}
 stored() (
+  [ -d "$1" ] || return 0
   for at in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     if [ -L "$at" ] || [ ! -d "$at" ]; then continue; fi
     if [ -f "$at/HEAD" ] && [ -d "$at/objects" ]; then
       stored "$at/modules" "$at"
       tell "$at" "$2"
-      if git --git-dir "$at" --work-tree . rev-parse --quiet --verify HEAD > /dev/null; then
-        ids=$({
-          git --git-dir "$at" --work-tree . ls-tree -r --full-tree HEAD || echo '160000 commit !'
-        } | LC_ALL=C sed -n 's/^160000 commit \([0-9a-f!]*\).*/\1/p')
-        case $ids in *!*) printf '!\0' ;; *) printf 'S%s\0' "$ids" ;; esac
-      fi
+      head_links "$at"
     else
       stored "$at" "$2"
     fi
   done
 )
+stored_if_new() {
+  [ -d "$2/modules" ] || return 0
+  if is_inside "$1" "$own_real/modules"; then return 0; fi
+  stored "$2/modules" "$2"
+}
 tab=$(printf '\t')
+cr=$(printf '\r')
 # Said outright, as one whose directory was renamed names the old one.
 in_it() { at_top=$1; shift; git -C "$at_top" --git-dir .git --work-tree . "$@"; }
 checked_out() (
   links=$({
-    in_it "$1" -c core.quotePath=false ls-files --stage || echo '160000 "'
+    in_it "$1" -c core.quotePath=false ls-files --stage || printf '160000 %s"\n' "$tab"
     if in_it "$1" rev-parse --quiet --verify HEAD > /dev/null; then
-      in_it "$1" -c core.quotePath=false ls-tree -r HEAD || echo '160000 "'
+      in_it "$1" -c core.quotePath=false ls-tree -r HEAD || printf '160000 %s"\n' "$tab"
     fi
   } | LC_ALL=C sed -n 's/^160000 //p' | LC_ALL=C sed 's/^commit //')
-  printf 'S%s\0' "$links"
+  if [ "$need_commits" = 1 ]; then printf 'S%s\0' "$links"; fi
   {
-    printf '%s\n' "$links" | LC_ALL=C sed "s/^[^$tab]*$tab//"
-    for ignored in '' --ignored; do
-      in_it "$1" -c core.quotePath=false ls-files --others $ignored --exclude-standard || echo '"/'
-    done | LC_ALL=C sed -n '/\/"\{0,1\}$/p'
+    printf '%s\n' "$links" | LC_ALL=C sed -n "s/^[^$tab]*$tab/T/p"
+    if [ "$need_commits" = 1 ]; then
+      { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
+        LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/O\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
+    fi
+    { in_it "$1" -c core.quotePath=false ls-files --others --ignored --exclude-standard || echo '"/'; } |
+      if [ "$need_commits" = 1 ]; then
+        LC_ALL=C sed -n -e 's/^\(.*\/"\{0,1\}\)$/I\1/p' -e 's/^\(.*\/HEAD"\{0,1\}\)$/B\1/p'
+      else
+        LC_ALL=C sed -n 's/^\(.*\/"\{0,1\}\)$/I\1/p'
+      fi
   } | LC_ALL=C sort -u |
-    while IFS= read -r at; do
+    while IFS= read -r entry; do
+      kind=${entry%"${entry#?}"}
+      at=${entry#?}
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
+      if [ "$kind" = B ]; then
+        bare=${at%/HEAD}
+        [ -f "$1/$bare/HEAD" ] && [ -d "$1/$bare/objects" ] || continue
+        git -C "$1/$bare" rev-parse --resolve-git-dir . > /dev/null 2>&1 || continue
+        dir=$(git -C "$1/$bare" --git-dir . rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+        set_real "$dir" || { printf '!\0'; continue; }
+        if is_inside "$real" "$top" || is_inside "$real" "$own_real"; then
+          tell "$dir" "$2"
+          if [ -d "$dir/modules" ]; then
+            head_links "$dir"
+            stored_if_new "$real" "$dir"
+          fi
+        fi
+        continue
+      fi
+      at=${at%/}
       [ -e "$1/$at/.git" ] || continue
-      dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
-      case $at in */) [ -f "$1/$at/.git" ] || tell "$dir" "$2" ;; *) tell "$dir" "$2" ;; esac
-      checked_out "$1/${at%/}" "$dir"
+      if [ "$kind" = I ] && [ "$need_uncommitted" = 1 ]; then
+        changes=$(in_it "$1/$at" status --porcelain --untracked-files=normal --ignore-submodules=none) || { printf '!\0'; continue; }
+        [ -z "$changes" ] || printf 'U\0'
+      fi
+      dir=$2
+      if [ "$need_commits" = 1 ]; then
+        dir=$(in_it "$1/$at" rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+        set_real "$dir" || { printf '!\0'; continue; }
+        if [ "$kind" = T ]; then
+          tell "$dir" "$2"
+          stored_if_new "$real" "$dir"
+        elif is_inside "$real" "$top" || is_inside "$real" "$own_real"; then
+          tell_dir=$dir
+          tell_real=$real
+          is_elsewhere=0
+          if [ -f "$dir/commondir" ]; then
+            common=
+            IFS= read -r common < "$dir/commondir" || [ -n "$common" ] || { printf '!\0'; continue; }
+            common=${common%"$cr"}
+            case $common in /* | ?:[\\/]*) ;; *) common=$dir/$common ;; esac
+            if set_real "$common"; then
+              if is_inside "$real" "$top" || is_inside "$real" "$own_real"; then
+                tell_dir=$(git -C "$common" --git-dir . rev-parse --absolute-git-dir) || { printf '!\0'; continue; }
+                tell_real=$real
+              else
+                is_elsewhere=1
+              fi
+            fi
+          fi
+          if [ "$is_elsewhere" = 0 ]; then
+            tell "$tell_dir" "$2"
+            stored_if_new "$tell_real" "$tell_dir"
+            dir=$tell_dir
+          fi
+        fi
+      fi
+      checked_out "$1/$at" "$dir"
     done
 )
+set_real . || exit 2
+top=$real
 own=$(git rev-parse --absolute-git-dir) || exit 2
-stored "$own/modules" "$own"
+set_real "$own" || exit 2
+own_real=$real
+if [ "$need_commits" = 1 ]; then stored "$own/modules" "$own"; fi
 checked_out . "$own"
 printf '.\0'"#;
 
@@ -2637,6 +2734,14 @@ fn recorded_ever(
     Ok(ids)
 }
 
+/// Whether removing a worktree would delete work in a submodule or another
+/// repository in it that the worktree's own `git status` does not report:
+/// commits or stashes on no remote branch, or uncommitted changes in an
+/// ignored repository. As for one here ([`crate::vcs::VcsProvider::submodule_work`]).
+pub fn submodule_work(runner: &dyn HostRunner, worktree: &str) -> Result<SubmoduleWork, String> {
+    submodule_work_for(runner, worktree, true, true)
+}
+
 /// Whether removing a worktree would delete the only copy of commits or stashes
 /// made in a submodule or another repository in it, of which `git status` says
 /// nothing: that repository is deleted with it. As for one here
@@ -2645,17 +2750,38 @@ pub fn has_commits_only_in_submodules(
     runner: &dyn HostRunner,
     worktree: &str,
 ) -> Result<bool, String> {
+    Ok(submodule_work_for(runner, worktree, false, true)?.commits)
+}
+
+fn submodule_work_for(
+    runner: &dyn HostRunner,
+    worktree: &str,
+    check_uncommitted: bool,
+    check_commits: bool,
+) -> Result<SubmoduleWork, String> {
+    if !check_uncommitted && !check_commits {
+        return Ok(SubmoduleWork::default());
+    }
+    let mode = match (check_uncommitted, check_commits) {
+        (true, true) => "all",
+        (false, true) => "commits",
+        (true, false) => "uncommitted",
+        (false, false) => unreachable!(),
+    };
     let unsure = || "The host could not say what the submodules in it have".to_owned();
-    let out = runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT], Some(worktree), SLOW)?;
+    let out =
+        runner.run(&["/bin/sh", "-c", SUBMODULES_SCRIPT, "sh", mode], Some(worktree), SLOW)?;
     // What a commit is called in a log need not be UTF-8, which does not matter.
     // A folder that is not cannot be asked about: with what stands for its bytes
     // it can be called what another is.
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
     let mut repositories: Vec<(&str, &str, Vec<Head>)> = Vec::new();
     let mut recorded = BTreeSet::new();
+    let mut uncommitted = false;
     let mut has_log = false;
+    let mut in_repo = false;
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
-        let heads = repositories.last_mut().map(|(_, _, heads)| heads);
+        let heads = in_repo.then(|| repositories.last_mut().map(|(_, _, heads)| heads)).flatten();
         // A damaged log can have a NUL in it, and what follows look like another.
         let is_second = has_log && matches!(record.get(..1), Some("L" | "R"));
         has_log = matches!(record.get(..1), Some("L" | "R"));
@@ -2666,11 +2792,19 @@ pub fn has_commits_only_in_submodules(
             (Some("G" | "A" | "S"), _) if out.may_be_replaced(record) => {
                 return Err(unsure());
             }
+            (Some("U"), _) if record == "U" => {
+                uncommitted = true;
+                in_repo = false;
+            }
             (Some("S"), _) => {
                 let ids = record[1..].lines().filter_map(|link| link.split([' ', '\t']).next());
                 recorded.extend(ids.map(str::to_owned));
+                in_repo = false;
             }
-            (Some("G"), _) => repositories.push((&record[1..], "", Vec::new())),
+            (Some("G"), _) => {
+                repositories.push((&record[1..], "", Vec::new()));
+                in_repo = true;
+            }
             // It comes right after its `G`. Any other is what a damaged log has in it.
             (Some("A"), Some(_)) => match repositories.last_mut() {
                 Some((_, around, heads)) if around.is_empty() && heads.is_empty() => {
@@ -2695,6 +2829,9 @@ pub fn has_commits_only_in_submodules(
             _ => return Err(unsure()),
         }
     }
+    if !check_commits {
+        return Ok(SubmoduleWork { commits: false, uncommitted });
+    }
     // One can be told of twice, and be in another repository each time.
     let mut around: BTreeMap<(&str, Vec<Head>), BTreeSet<&str>> = BTreeMap::new();
     for (git_dir, in_one, heads) in repositories {
@@ -2714,10 +2851,10 @@ pub fn has_commits_only_in_submodules(
             Ok(ever)
         };
         if crate::vcs::has_own_commits(run, heads, &recorded, ever)? {
-            return Ok(true);
+            return Ok(SubmoduleWork { commits: true, uncommitted });
         }
     }
-    Ok(false)
+    Ok(SubmoduleWork { commits: false, uncommitted })
 }
 
 /// What may be lost with a worktree that is removed from a machine.
@@ -2788,15 +2925,23 @@ fn remove_worktree_and_say(
     }
     // Made since the user was asked, or since it was looked for. Git itself
     // deletes a repository in a folder that is ignored without a word.
-    if matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges)
-        && has_commits_only_in_submodules(runner, worktree)?
-    {
-        return Err("A submodule or other repository in it has commits or stashes that are on no \
-                    remote branch. Delete it again to be asked about them"
-            .to_owned());
-    }
+    let need_changes = matches!(removal, HostRemoval::Unforced | HostRemoval::WithCommits);
+    let need_commits = matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges);
     let changed =
         || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
+    if need_changes || need_commits {
+        let work = submodule_work_for(runner, worktree, need_changes, need_commits)?;
+        if need_changes && work.uncommitted {
+            return Err(changed());
+        }
+        if need_commits && work.commits {
+            return Err(
+                "A submodule or other repository in it has commits or stashes that are on no \
+                        remote branch. Delete it again to be asked about them"
+                    .to_owned(),
+            );
+        }
+    }
     if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
         return Err(changed());
     }
@@ -2810,6 +2955,9 @@ fn remove_worktree_and_say(
         // Git itself refuses if it has changes by now. It also refuses one with
         // submodules, and all that `--force` skips besides is that check.
         HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            if submodule_work_for(runner, worktree, true, false)?.uncommitted {
+                return Err(changed());
+            }
             let argv = ["/bin/sh", "-c", REMOVE_UNCHANGED_SCRIPT, "sh", worktree];
             let out = runner.run(&argv, Some(repo), SLOW)?;
             match printed_by("worktree", out)? {
@@ -3374,17 +3522,59 @@ mod tests {
         drop(dir);
     }
 
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
+            let target = dst.join(entry.file_name());
+            if kind.is_symlink() {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(link, &target);
+                }
+            } else if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
+            }
+        }
+    }
+
     fn fixture() -> (tempfile::TempDir, Scratch, String) {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let src = TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let home =
+                    std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();
+                let runner = Scratch { home: home.clone() };
+                sh(
+                    &runner,
+                    &home,
+                    "git init -q -b main seed && cd seed && git config gc.auto 0 \
+                     && git config maintenance.auto false && git config core.fsmonitor false \
+                     && echo one > a.txt && git add a.txt && git commit -q -m one \
+                     && git branch topic && git init -q --bare -b main ../remote.git \
+                     && git -C ../remote.git config gc.auto 0 \
+                     && git -C ../remote.git config maintenance.auto false \
+                     && git push -q ../remote.git main topic",
+                );
+                dir
+            })
+            .path();
         let dir = tempfile::tempdir().unwrap();
+        copy_dir_all(src, dir.path());
         let home = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();
         let runner = Scratch { home: home.clone() };
-        sh(
-            &runner,
-            &home,
-            "git init -q -b main seed && cd seed && echo one > a.txt && git add a.txt \
-             && git commit -q -m one && git branch topic \
-             && git clone -q --bare . ../remote.git",
-        );
         let remote = format!("{home}/remote.git");
         (dir, runner, remote)
     }
@@ -5197,31 +5387,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
-        let (_dir, runner, remote) = fixture();
-        let home = runner.home.clone();
-        sh(&runner, &home, &format!("git clone -q {remote} app"));
-        let repo = format!("{home}/app");
-        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
-        // One whose name git would write in quotes unless told otherwise, one in
-        // a folder, and one that has its repository in its own directory.
-        let add = "git -c protocol.file.allow=always submodule --quiet add";
-        let make = |name: &str| {
-            let at = format!("{home}/{name}");
+    /// Pre-built `{remote.git/, app/, wt/}` where `wt` is a linked worktree of
+    /// `app` containing the three test submodules (`libé one`, `deep/er/lib`,
+    /// `own`), copied per case instead of re-cloning three submodules five times.
+    struct SubmoduleWorktreeTemplate {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        root_str: String,
+        rewrite: Vec<std::path::PathBuf>,
+    }
+
+    fn find_git_meta_paths(
+        base: &Path,
+        dir: &Path,
+        needle: &[u8],
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                find_git_meta_paths(base, &path, needle, out);
+            } else if kind.is_file() {
+                let rel = path.strip_prefix(base).unwrap();
+                let in_git = rel.components().any(|c| {
+                    let s = c.as_os_str();
+                    s == ".git" || s == "remote.git"
+                });
+                if in_git
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && bytes.windows(needle.len()).any(|w| w == needle)
+                {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+
+    fn submodule_worktree_fixture() -> (tempfile::TempDir, Scratch, String, String) {
+        static TEMPLATE: std::sync::OnceLock<SubmoduleWorktreeTemplate> =
+            std::sync::OnceLock::new();
+        let tpl = TEMPLATE.get_or_init(|| {
+            let (dir, runner, remote) = fixture();
+            let home = runner.home.clone();
+            sh(&runner, &home, &format!("git clone -q {remote} app"));
+            let repo = format!("{home}/app");
+            let at = format!("{home}/wt");
             sh(&runner, &repo, &format!("git worktree add -q {at}"));
-            assert_eq!(commits(&at), Ok(false), "without any");
+            assert_eq!(has_commits_only_in_submodules(&runner, &at), Ok(false), "without any");
+            let add = "git -c protocol.file.allow=always submodule --quiet add";
             let script = format!(
-                "{add} {remote} 'libé one' && {add} {remote} deep/er/lib && git clone -q {remote} own \
+                "{add} ../remote.git 'libé one' && {add} ../remote.git deep/er/lib && git clone -q {remote} own \
                  && git -c advice.addEmbeddedRepo=false add own && git commit -q -m submodules"
             );
             sh(&runner, &at, &script);
-            assert_eq!(commits(&at), Ok(false), "as they were cloned");
-            at
-        };
+            assert_eq!(
+                has_commits_only_in_submodules(&runner, &at),
+                Ok(false),
+                "as they were cloned"
+            );
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let root_str = root.to_str().unwrap().to_owned();
+            let mut rewrite = Vec::new();
+            find_git_meta_paths(&root, &root, root_str.as_bytes(), &mut rewrite);
+            SubmoduleWorktreeTemplate { _dir: dir, root, root_str, rewrite }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        copy_dir_all(&tpl.root, &root);
+        let root_str = root.to_str().unwrap().to_owned();
+        for rel in &tpl.rewrite {
+            let path = root.join(rel);
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace(&tpl.root_str, &root_str)).unwrap();
+        }
+        let runner = Scratch { home: root_str.clone() };
+        let repo = format!("{root_str}/app");
+        let at = format!("{root_str}/wt");
+        (dir, runner, repo, at)
+    }
+
+    #[test]
+    fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
+        let (_dir, runner, repo, at) = submodule_worktree_fixture();
+        let commits = |at: &str| has_commits_only_in_submodules(&runner, at);
         let stash = "echo stashed > a.txt && git stash -q";
 
-        let at = make("stashed");
         for lib in ["libé one", "deep/er/lib", "own"] {
             let lib = format!("{at}/{lib}");
             sh(&runner, &lib, stash);
@@ -5247,37 +5499,54 @@ mod tests {
         }
         assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Forced, None), Ok(None));
         assert!(!Path::new(&at).exists());
+    }
+
+    #[test]
+    fn a_submodules_stashed_or_late_or_unsure_removal_cases() {
+        let stash = "echo stashed > a.txt && git stash -q";
 
         // Without changes, being told of what is stashed is enough. Git refuses to
         // delete a submodule at first.
-        let at = make("told");
-        sh(&runner, &format!("{at}/own"), stash);
-        let removal = HostRemoval::agreed(Some(false), Some(true));
-        assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
-        assert!(!Path::new(&at).exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &format!("{at}/own"), stash);
+            let removal = HostRemoval::agreed(Some(false), Some(true));
+            assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
+            assert!(!Path::new(&at).exists());
+        }
 
         // A file that is saved right after git refused was not agreed to be lost.
-        let at = make("late");
-        sh(&runner, &format!("{at}/own"), stash);
-        let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
-        let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
-        assert!(kept.contains("uncommitted changes"), "{kept}");
-        assert!(Path::new(&at).join("late.txt").exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &format!("{at}/own"), stash);
+            let removal = HostRemoval::agreed(Some(false), Some(true));
+            let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+            let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{kept}");
+            assert!(Path::new(&at).join("late.txt").exists());
+        }
 
         // With none stashed, being told of the changes is enough.
-        let at = make("changed");
-        sh(&runner, &at, "echo draft > draft.txt");
-        assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None), Ok(None));
-        assert!(!Path::new(&at).exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &at, "echo draft > draft.txt");
+            assert_eq!(
+                remove_worktree(&runner, &repo, &at, HostRemoval::WithChanges, None),
+                Ok(None)
+            );
+            assert!(!Path::new(&at).exists());
+        }
 
         // What cannot be looked at is no "no", and keeps it.
-        let at = make("unsure");
-        sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
-        sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
-        assert!(commits(&at).is_err());
-        let removal = HostRemoval::WithChanges;
-        assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
-        assert!(Path::new(&at).join("draft.txt").exists());
+        {
+            let (_dir, runner, repo, at) = submodule_worktree_fixture();
+            sh(&runner, &at, "echo draft > draft.txt && echo 'gitdir: /nowhere' > own/link");
+            sh(&runner, &at, "mv own/.git gone && mv own/link own/.git");
+            assert!(has_commits_only_in_submodules(&runner, &at).is_err());
+            let removal = HostRemoval::WithChanges;
+            assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
+            assert!(Path::new(&at).join("draft.txt").exists());
+        }
     }
 
     #[test]
@@ -5316,6 +5585,28 @@ mod tests {
         sh(&runner, &at, "rm draft.txt");
         assert_eq!(remove(HostRemoval::agreed(Some(false), Some(true))), Ok(None));
         assert!(!Path::new(&at).exists());
+
+        // An uncommitted edit in an ignored repository blocks unforced removal
+        // and WithCommits (agreeing to lose only a stash does not lose the edit).
+        let at_edit = format!("{home}/task-edit");
+        sh(&runner, &home, &format!("git -C app worktree add -q {at_edit}"));
+        sh(&runner, &at_edit, &script);
+        sh(&runner, &format!("{at_edit}/in/own"), "echo edit >> a.txt");
+        assert_eq!(uncommitted_count(&runner, &at_edit), Ok(0));
+        assert_eq!(
+            submodule_work(&runner, &at_edit),
+            Ok(SubmoduleWork { commits: true, uncommitted: true })
+        );
+        let remove_edit = |removal| remove_worktree(&runner, &repo, &at_edit, removal, None);
+        for removal in [HostRemoval::Unforced, HostRemoval::WithCommits] {
+            let kept = remove_edit(removal).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{removal:?}: {kept}");
+        }
+        let kept = remove_edit(HostRemoval::WithChanges).unwrap_err();
+        assert!(kept.contains("commits or stashes"), "{kept}");
+        assert!(Path::new(&at_edit).join("in/own/a.txt").exists());
+        assert_eq!(remove_edit(HostRemoval::Forced), Ok(None));
+        assert!(!Path::new(&at_edit).exists());
     }
 
     /// Not every filesystem has such names, so what a host with one says is made up.
@@ -5347,6 +5638,8 @@ mod tests {
         assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0H\0L\0.\0"), Ok(false));
         // A log with nothing but a NUL and an `L` in it.
         assert!(look(b"G/wt/a/.git\0H\0L\0L\0.\0").is_err());
+        // A forged `U` record followed by worktree head metadata is rejected.
+        assert!(look(b"G/wt/a/.git\0H\0L\0U\0H\0L\0.\0").is_err());
         // What a commit is called does not matter.
         let line = format!("{:040} {:040} t <t@e> 1 +0000\tcommit: ", 0, 1);
         let one = [b"G/wt/a/.git\0H\0L", line.as_bytes(), b"\xff\n\0.\0"].concat();

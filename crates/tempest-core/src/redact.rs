@@ -299,27 +299,26 @@ pub fn page_without_secrets(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return without_secrets_in_output(url);
     };
-    // As a browser reads it: `\` is `/`, and more of them than two say nothing.
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     let (address, asked) = rest.split_at(end);
-    let mut address = address.replace('\\', "/");
-    if !has_only_a_path(scheme) {
-        address = address.trim_start_matches('/').to_owned();
+    let mut address = address.to_owned();
+    // As a browser reads it: `\` is `/`, and more of them than two say nothing.
+    if ["http", "https"].iter().any(|web| scheme.eq_ignore_ascii_case(web)) {
+        address = address.replace('\\', "/").trim_start_matches('/').to_owned();
     }
-    let mut follows_scheme = true;
     let mut parts = Vec::new();
-    for part in address.split('/') {
+    // Whether a sign-in can be next: of this address, or of one within.
+    let mut is_start = true;
+    for (at, part) in address.split('/').enumerate() {
         let read = percent_decode(part);
-        let is_sign_in = |text: &str| {
-            text.rsplit_once('@').is_some_and(|(before, _)| follows_scheme || before.contains(':'))
-        };
         parts.push(match part.rsplit_once('@') {
-            Some((_, host)) if is_sign_in(part) => host,
-            _ if is_sign_in(&read) => "…",
+            _ if at > 0 && looks_like_token(part) => "…",
+            Some((_, host)) if is_start => host,
+            _ if read.contains('@') && (is_start || read.contains("://")) => "…",
             _ => part,
         });
         // One slash can have been lost of an address within: `https:/name`.
-        follows_scheme = part.ends_with(':') || part.is_empty() && follows_scheme;
+        is_start = part.ends_with(':') || part.is_empty() && is_start && at > 0;
     }
     format!("{scheme}://{}", without_query_and_tokens(&(parts.join("/") + asked)))
 }
@@ -417,6 +416,9 @@ mod tests {
             ("https://npm.test/package/@types/node", "https://npm.test/package/@types/node"),
             ("http://localhost:5173/", "http://localhost:5173/"),
             ("not a url", "not a url"),
+            ("app:///a1b2c3d4e5f6a7b8", "app:///…"),
+            ("https://x.test/invite:access@abc12345", "https://x.test/…"),
+            ("https://wiki.test/wiki/User:al@x.test", "https://wiki.test/wiki/User:al@x.test"),
             ("https:///sam:pw@x.test/a", "https://x.test/a"),
             (r"https://x.test\a1b2c3d4e5f6a7b8c9d0", "https://x.test/…"),
             (r"https://sam:pw@x.test\a", "https://x.test/a"),

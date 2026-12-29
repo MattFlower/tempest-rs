@@ -106,7 +106,15 @@ fn repo_remotes(
     paths: impl IntoIterator<Item = String>,
 ) -> Vec<(String, SidebarInfoUpdate)> {
     let of = |path: String| {
-        let slugs = tempest_core::pr::review::repo_slugs(tools, std::path::Path::new(&path));
+        let folder = std::path::Path::new(&path);
+        let slugs = if folder.join(".git").exists() {
+            tempest_core::pr::review::repo_slugs(tools, folder)
+        } else {
+            // Jujutsu's alone: Git would answer for a repository around it.
+            let remotes = tempest_core::pr::list_repo_remotes(tools, folder).unwrap_or_default();
+            let lines: Vec<_> = remotes.iter().map(|(name, url)| format!("{name} {url}")).collect();
+            tempest_core::pr::review::parse_remote_slugs(&lines.join("\n"))
+        };
         (path, SidebarInfoUpdate::Remotes(slugs))
     };
     paths.into_iter().map(of).collect()

@@ -1948,11 +1948,25 @@ impl WorktreeManager {
             return Ok(());
         }
         // In quotes and escaped, so that any name can be told, also one of spaces
-        // or with a line break.
-        let shown = |path: &PathBuf| {
-            let name = path.display().to_string();
-            let hidden = without_secrets_in_path(&name);
-            if hidden == name { format!("{path:?}") } else { format!("{hidden:?}") }
+        // or with a line break. Redact the full path before stripping the outer
+        // folder so an address scheme that starts above the nested worktree is
+        // still recognised.
+        let folder_hidden = without_secrets_in_path(&folder.display().to_string());
+        let shown = |within: &PathBuf| {
+            let full = folder.join(within);
+            let full_name = full.display().to_string();
+            let full_hidden = without_secrets_in_path(&full_name);
+            if full_hidden == full_name {
+                return format!("{within:?}");
+            }
+            let rel = Path::new(&full_hidden)
+                .strip_prefix(&folder_hidden)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty());
+            match rel {
+                Some(rel) => format!("{:?}", rel.display().to_string()),
+                None => format!("{:?}", "…"),
+            }
         };
         let inside: Vec<String> = inside.iter().map(shown).collect();
         // The outer one's name only where it would not be shown as it is.
@@ -3246,6 +3260,22 @@ mod tests {
             panic!("both are there");
         };
         assert!(why.contains("@host/child") && !why.contains("example-password"), "{why}");
+
+        // The address scheme can start in the outer worktree's own path.
+        let outer = fixture.root.join("https:/forge.test/project");
+        sh(&repo_path, &format!("git worktree add -q --detach '{}'", outer.display()));
+        let nested = outer.join("deps/library?token=demo");
+        sh(&library, &format!("git worktree add -q --detach '{}'", nested.display()));
+        let outer_wt = Worktree {
+            path: outer.to_string_lossy().into_owned(),
+            name: "project".into(),
+            ..spaced
+        };
+        let Err(NotArchived::HoldsOthers(why)) = manager.refuse_if_it_holds_others(&outer_wt)
+        else {
+            panic!("nested worktree under scheme-prefixed outer path is there");
+        };
+        assert!(why.contains("deps/library?…") && !why.contains("demo"), "{why}");
     }
 
     #[test]

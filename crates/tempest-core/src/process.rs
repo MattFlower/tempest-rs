@@ -122,6 +122,8 @@ pub fn run_with_timeout_cancel(
     let out = gather(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
     let err = gather(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
 
+    let mut pipes_done = 0usize;
+    let mut step = Duration::from_millis(1);
     let (exit_code, timed_out, cancelled) = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             kill_group(&mut child);
@@ -129,8 +131,28 @@ pub fn run_with_timeout_cancel(
         }
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), false, false),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_group(&mut child);
+                    break (None, true, false);
+                }
+                let wait = step.min(deadline.saturating_duration_since(now));
+                // Most commands close stdout and stderr as they exit; waiting
+                // on the reader channel wakes as soon as a pipe closes instead
+                // of paying a fixed polling delay on every short command.
+                if pipes_done < 2 {
+                    if done.recv_timeout(wait).is_ok() {
+                        pipes_done += 1;
+                        step = Duration::from_millis(1);
+                        continue;
+                    }
+                } else {
+                    std::thread::sleep(wait);
+                }
+                step = (step * 2).min(Duration::from_millis(20));
+            }
+            Err(_) => {
                 kill_group(&mut child);
                 break (None, true, false);
             }
@@ -138,9 +160,9 @@ pub fn run_with_timeout_cancel(
     };
     // Both streams normally end with the command. If something it left
     // running holds them open, what has been read is what there is.
-    if !timed_out && !cancelled {
+    if !timed_out && !cancelled && pipes_done < 2 {
         let patience = Instant::now() + DRAIN_GRACE;
-        for _ in 0..2 {
+        for _ in pipes_done..2 {
             let left = patience.saturating_duration_since(Instant::now());
             if done.recv_timeout(left).is_err() {
                 break;

@@ -805,25 +805,38 @@ mod tests {
             "\x1b G",
             "\u{85}",
         ];
-        let mut shown_whole = 0;
         // Not every one, which takes long: a step that has no factor in common
         // with how many there are leaves out no pair of them.
-        for at in (0..PARTS.len().pow(4)).step_by(7) {
-            let part = |place| PARTS[at / PARTS.len().pow(place) % PARTS.len()];
-            let (word, before, after, token) = (part(0), part(1), part(2), part(3));
-            let text = format!("Bea{word}rer{before} {after}demo-{token}token-12345 no");
-            let cleaned = redact_with_bearer_tokens(&text, []);
-            for strip in [strip_terminal_escapes, sanitize_issue_text, one_line] {
-                if strip(&text).contains("Bearer demo-token-12345") {
-                    shown_whole += 1;
-                    let shown = strip(&cleaned);
-                    assert!(
-                        !shown.contains("demo") && !shown.contains("12345"),
-                        "{text:?}: {shown:?}"
-                    );
-                }
-            }
-        }
+        let total = PARTS.len().pow(4);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let shown_whole: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        let mut count = 0usize;
+                        for at in (worker * 7..total).step_by(7 * workers) {
+                            let part = |place| PARTS[at / PARTS.len().pow(place) % PARTS.len()];
+                            let (word, before, after, token) = (part(0), part(1), part(2), part(3));
+                            let text =
+                                format!("Bea{word}rer{before} {after}demo-{token}token-12345 no");
+                            let cleaned = redact_with_bearer_tokens(&text, []);
+                            for strip in [strip_terminal_escapes, sanitize_issue_text, one_line] {
+                                if strip(&text).contains("Bearer demo-token-12345") {
+                                    count += 1;
+                                    let shown = strip(&cleaned);
+                                    assert!(
+                                        !shown.contains("demo") && !shown.contains("12345"),
+                                        "{text:?}: {shown:?}"
+                                    );
+                                }
+                            }
+                        }
+                        count
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
         assert!(shown_whole > 10_000, "{shown_whole}");
     }
 

@@ -1272,8 +1272,16 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     if remotes.is_empty() {
         return None;
     }
-    let mut home = BranchHome::Unknown;
-    if remotes.len() > 1 && worktree.join(".jj").is_dir() {
+    let config = if is_git {
+        let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
+        git(&["config", "-z", "--get-regexp", keys])?
+    } else {
+        String::new()
+    };
+    // Said of this very branch, it goes ahead of what Jujutsu tracks.
+    let chosen = config_value(&config, &format!("branch.{branch}.pushremote"));
+    let mut home = chosen.map_or(BranchHome::Unknown, |it| BranchHome::Remote(it.to_owned()));
+    if home == BranchHome::Unknown && remotes.len() > 1 && worktree.join(".jj").is_dir() {
         // A bookmark is shown with a mark when it has moved or is in conflict.
         let bookmark = branch.trim_end_matches(['*', '?']);
         let name = format!("exact:{bookmark}");
@@ -1283,8 +1291,7 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
         home = bookmark_home(&jj(&args)?, bookmark);
     }
     if is_git && home == BranchHome::Unknown {
-        let keys = r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$";
-        home = branch_home_in_config(&git(&["config", "-z", "--get-regexp", keys])?, branch);
+        home = branch_home_in_config(&config, branch);
         if home == BranchHome::Unknown && remotes.len() > 1 {
             home = pushed_home(&git, &remotes, branch)?;
         }
@@ -3957,6 +3964,37 @@ mod tests {
                 ("backup".to_owned(), Vec::new()),
             ]
         );
+    }
+
+    /// In a folder that both Git and Jujutsu work in.
+    #[cfg(unix)]
+    #[test]
+    fn a_branchs_own_push_remote_goes_ahead_of_the_tracked_bookmark() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git").args(args).current_dir(root).output();
+            assert!(done.unwrap().status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["remote", "add", "origin", "https://github.com/acme/app"]);
+        git(&["remote", "add", "fork", "https://github.com/me/app"]);
+        std::fs::create_dir(root.join(".jj")).unwrap();
+        let jj = root.join("jj-fake");
+        std::fs::write(&jj, "#!/bin/sh\nprintf 'topic\\0origin\\0true\\n'\n").unwrap();
+        std::fs::set_permissions(&jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = crate::config::AppConfig {
+            jj_path: Some(jj.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &crate::config::PathResolver::default());
+        let goes_to = |slug: &str| PushTarget::Known(vec![slug.to_owned()]);
+        git(&["config", "remote.pushDefault", "fork"]);
+        assert_eq!(push_target(&tools, root, "topic"), goes_to("acme/app"));
+        git(&["config", "branch.topic.pushRemote", "fork"]);
+        assert_eq!(push_target(&tools, root, "topic"), goes_to("me/app"));
     }
 
     #[test]

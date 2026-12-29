@@ -733,8 +733,8 @@ impl AppCore {
     }
 
     /// Forget the pull requests that were taken for a worktree's own and are
-    /// another repository's, and no longer tell its agent of their feedback or
-    /// archive it for them.
+    /// another repository's, and no longer tell its agent of their feedback,
+    /// archive it for them or merge them.
     pub(super) fn let_go_of_others_prs(&mut self, cx: &mut Context<Self>) {
         // What is watched is read first, so that it is let go of as well.
         if !self.pr_work.loaded {
@@ -804,6 +804,9 @@ impl AppCore {
                 if let Some(watch) = self.pr_watch.prs.get_mut(&url)
                     && unbind_watch_from_worktree(watch, &path)
                 {
+                    // Unlike for a removed worktree: it was taken for the user's
+                    // work, and is no longer shown there to turn it off.
+                    watch.merge_when_ready = false;
                     unbound.push(url);
                 }
             }
@@ -4705,12 +4708,17 @@ esac
                 core.pr_statuses.insert(url(number), (std::time::Instant::now(), Some(detail)));
                 let watch = core.pr_watch.entry(&url(number));
                 (watch.auto_fix, watch.agent_id) = (true, Some("t-1".into()));
+                watch.merge_when_ready = true;
                 watch.worktree_path = Some(wt.clone());
             }
         };
         let state = |core: &super::AppCore| {
             let is_told = |number| core.pr_watch.get(&url(number)).agent_id.is_some();
             let listed = core.discovered_branch_prs.get(&wt).map_or(0, |found| found.prs.len());
+            for number in [1, 2] {
+                let is_merged = core.pr_watch.get(&url(number)).merge_when_ready;
+                assert_eq!(is_merged, is_told(number));
+            }
             let told = usize::from(is_told(1)) + usize::from(is_told(2));
             assert_eq!(listed, told, "shown as long as it is told of");
             (core.worktree_pr_state(&wt).is_some(), is_told(1), is_told(2))

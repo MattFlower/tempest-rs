@@ -372,7 +372,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   remaining one as `starting` on its machine, chooses, and writes the new
   entry before letting go. The worktree's path is attached after it is
   made (`attach`), or the entry is let go if making it failed (`release`,
-  or `ReservationGuard`'s drop). Counting: an agent terminal (kind label
+  or `ReservationGuard`'s drop). Letting go waits two seconds for the lock;
+  if it is still held then, a thread goes on trying until the entry would have
+  run out, or the process ends. Counting: an agent terminal (kind label
   is an agent) is live while herdr-core says so, and working when its
   reported state is `working` or it has reported none yet. Busy is load
   per core over `maxLoadPerCore`, or working + starting at

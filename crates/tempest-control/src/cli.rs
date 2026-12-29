@@ -1639,12 +1639,15 @@ mod tests {
                 let ok = std::process::Command::new("sh")
                     .args([
                         "-c",
-                        "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config core.fsmonitor false && git add -A && git commit -q -m base && git checkout -q -b work",
+                        "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config core.fsmonitor false && git config core.excludesFile /dev/null && git add -A && git commit -q -m base && git checkout -q -b work",
                     ])
                     .current_dir(repo)
+                    .env_remove("GIT_CONFIG")
+                    .env_remove("GIT_CONFIG_PARAMETERS")
                     .envs([
                         ("GIT_CONFIG_GLOBAL", "/dev/null"),
                         ("GIT_CONFIG_NOSYSTEM", "1"),
+                        ("GIT_CONFIG_COUNT", "0"),
                         ("GIT_AUTHOR_NAME", "t"),
                         ("GIT_AUTHOR_EMAIL", "t@example.com"),
                         ("GIT_COMMITTER_NAME", "t"),

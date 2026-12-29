@@ -103,7 +103,7 @@ fn build_template(push_v1_branch: bool) -> Template {
          echo x > x; git add x; git checkout -q -b topic; new topic; git commit -q --amend -m x
          git checkout -q main 2> /dev/null; git checkout -q --detach; new release; git tag v1
          git checkout -q main; cd ..
-         git init -q -b main app; cd app; git remote add origin file://$PWD; new first
+         git init -q -b main app; cd app; git remote add origin \"file://$PWD\"; new first
          for name in tagged shallow; do git submodule --quiet add ../lib $name; done
          git -C tagged checkout -q v1; git -C shallow checkout -q HEAD~1
          git config -f .gitmodules submodule.shallow.shallow true; git add -A; new submodules",
@@ -120,13 +120,9 @@ fn build_template(push_v1_branch: bool) -> Template {
              cd ../../app; git worktree remove -f ../wt-seed",
         );
     }
-    let wt = root.join("wt");
     sh(
         &root.join("app"),
-        &format!(
-            "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
-            wt.display()
-        ),
+        "git worktree add -q --detach ../wt; cd ../wt; git submodule --quiet update --init",
     );
     let root_str = root.to_str().unwrap().to_owned();
     let mut rewrite = Vec::new();
@@ -214,7 +210,7 @@ fn submodule_commits_basic_and_worktrees() {
             (
                 "a worktree of the submodule without any, and a stray file beside it",
                 "cd tagged; git worktree add -q --detach ../../unchanged
-                 touch $(git rev-parse --absolute-git-dir)/worktrees/.DS_Store",
+                 touch \"$(git rev-parse --absolute-git-dir)/worktrees/.DS_Store\"",
                 false,
             ),
             (
@@ -305,7 +301,7 @@ fn submodule_commits_reset_and_recorded() {
                 "left with a reset, recorded by an earlier commit, and its log is gone",
                 "git -C tagged fetch -q origin v1:refs/remotes/origin/v1; cd tagged; new own; cd ..
                  git add tagged; new own; git -C tagged reset -q --hard v1; git add tagged; new back
-                 rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
+                 rm \"$(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD\"",
                 true,
             ),
             (
@@ -326,7 +322,7 @@ fn submodule_commits_nested_and_deinit() {
         &[
             (
                 "left with a reset, and recorded by an earlier commit of a submodule",
-                "cd tagged; git submodule --quiet add file://$PWD/../../lib inner; new inner
+                "cd tagged; git submodule --quiet add \"file://$PWD/../../lib\" inner; new inner
                  cd inner; new own; cd ..; git add inner; new recorded
                  git -C inner reset -q --hard HEAD~1; git add inner; new back
                  git push -q origin HEAD:refs/heads/nested; cd ..; git -C ../lib branch -q -D nested",
@@ -334,7 +330,7 @@ fn submodule_commits_nested_and_deinit() {
             ),
             (
                 "the same, and that submodule is not checked out",
-                "cd tagged; git submodule --quiet add file://$PWD/../../lib inner; new inner
+                "cd tagged; git submodule --quiet add \"file://$PWD/../../lib\" inner; new inner
                  cd inner; new own; cd ..; git add inner; new recorded
                  git -C inner reset -q --hard HEAD~1; git add inner; new back
                  git push -q origin HEAD:refs/heads/nested; cd ..; git -C ../lib branch -q -D nested
@@ -362,7 +358,7 @@ fn submodule_commits_nested_and_deinit() {
             ),
             (
                 "left with a reset, and recorded by a submodule that is not checked out",
-                "cd tagged; git submodule --quiet add file://$PWD/../../lib inner; new inner
+                "cd tagged; git submodule --quiet add \"file://$PWD/../../lib\" inner; new inner
                  cd inner; new own; cd ..; git add inner; new recorded
                  git push -q origin HEAD:refs/heads/nested; git -C inner reset -q --hard HEAD~1
                  cd ..; git submodule --quiet deinit -f tagged; git -C ../lib branch -q -D nested",
@@ -425,7 +421,7 @@ fn submodule_commits_removed_and_ignored() {
             (
                 "in a repository inside one that is ignored, by its own rules",
                 "echo in/ > .gitignore; git add .gitignore; new ignore; git clone -q ../lib in/own
-                 echo inner/ >> $(git -C in/own rev-parse --git-path info/exclude | sed 's|^|in/own/|')
+                 echo inner/ >> \"$(git -C in/own rev-parse --git-path info/exclude | sed 's|^|in/own/|')\"
                  git clone -q ../lib in/own/inner; git -C in/own/inner commit -q --allow-empty -m own",
                 true,
             ),
@@ -439,7 +435,7 @@ fn submodule_commits_removed_and_ignored() {
             (
                 "an ignored worktree of a repository that stays",
                 "echo in/ > .gitignore; git add .gitignore; new ignore; git init -q ../kept-$$
-                 cd ../kept-$$; new own; git worktree add -q --detach $OLDPWD/in/beside",
+                 cd ../kept-$$; new own; git worktree add -q --detach \"$OLDPWD/in/beside\"",
                 false,
             ),
             ("a submodule whose folder was renamed", "mv tagged renamed", false),
@@ -452,7 +448,7 @@ fn submodule_commits_removed_and_ignored() {
             (
                 "an untracked worktree of a repository that stays",
                 "git init -q ../stays-$$; cd ../stays-$$; new own
-                 git worktree add -q --detach $OLDPWD/beside",
+                 git worktree add -q --detach \"$OLDPWD/beside\"",
                 false,
             ),
         ],
@@ -464,7 +460,7 @@ fn submodule_commits_logs_tabs_and_pushed() {
     run_cases(
         template_before_pushed(),
         &[
-            ("the log is gone", "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD", true),
+            ("the log is gone", "rm \"$(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD\"", true),
             (
                 "a worktree of the submodule without any, once git has looked for old entries",
                 "cd tagged; git worktree add -q --detach ../../looked-at
@@ -474,21 +470,21 @@ fn submodule_commits_logs_tabs_and_pushed() {
             (
                 "a worktree of another repository, which has a tag that is on no branch",
                 "git clone -q ../lib ../beside-$$; git rm -q --cached tagged; rm -rf tagged
-                 git -C ../beside-$$ worktree add -q --detach $PWD/tagged v1; git add tagged",
+                 git -C ../beside-$$ worktree add -q --detach \"$PWD/tagged\" v1; git add tagged",
                 false,
             ),
             (
                 "a worktree of the submodule that git no longer knows the place of",
                 "cd tagged; git worktree add -q --detach ../../lost
-                 rm $(git rev-parse --absolute-git-dir)/worktrees/*/gitdir",
+                 rm \"$(git rev-parse --absolute-git-dir)\"/worktrees/*/gitdir",
                 false,
             ),
             (
                 "a log with a tab in a name and in a message",
                 "cd tagged; git checkout -q --detach
                  GIT_COMMITTER_NAME=$(printf 'a\\tb') git checkout -q origin/main; git checkout -q v1
-                 log=$(git rev-parse --absolute-git-dir)/logs/HEAD
-                 sed 's/moving from/moving%from/' $log | tr '%' '\\t' > ../tabs; mv ../tabs $log",
+                 log=\"$(git rev-parse --absolute-git-dir)/logs/HEAD\"
+                 sed 's/moving from/moving%from/' \"$log\" | tr '%' '\\t' > ../tabs; mv ../tabs \"$log\"",
                 false,
             ),
             ("pushed", "cd tagged; new own; git push -q origin HEAD:refs/heads/own", false),
@@ -504,13 +500,13 @@ fn submodule_commits_damaged_worktrees_and_expired_logs() {
             (
                 "in a worktree of the submodule that is damaged",
                 "cd tagged; git worktree add -q --detach ../../damaged; cd ../../damaged; new damaged
-                 git checkout -q v1; cd $(git rev-parse --absolute-git-dir); rm HEAD gitdir",
+                 git checkout -q v1; cd \"$(git rev-parse --absolute-git-dir)\"; rm HEAD gitdir",
                 true,
             ),
             (
                 "in a damaged worktree of the submodule that is still on it",
                 "cd tagged; git worktree add -q --detach ../../damaged-on; cd ../../damaged-on
-                 new damaged-on; cd $(git rev-parse --absolute-git-dir); rm HEAD gitdir",
+                 new damaged-on; cd \"$(git rev-parse --absolute-git-dir)\"; rm HEAD gitdir",
                 true,
             ),
             (
@@ -521,8 +517,8 @@ fn submodule_commits_damaged_worktrees_and_expired_logs() {
             ),
             (
                 "still on it, and of its line in the log only where it started is left",
-                "cd tagged; new cut-off; log=$(git rev-parse --absolute-git-dir)/logs/HEAD
-                 sed '$d' $log > ../cut; git rev-parse HEAD~1 | tr -d '\\n' >> ../cut; mv ../cut $log",
+                "cd tagged; new cut-off; log=\"$(git rev-parse --absolute-git-dir)/logs/HEAD\"
+                 sed '$d' \"$log\" > ../cut; git rev-parse HEAD~1 | tr -d '\\n' >> ../cut; mv ../cut \"$log\"",
                 true,
             ),
             (
@@ -534,9 +530,9 @@ fn submodule_commits_damaged_worktrees_and_expired_logs() {
             ),
             (
                 "left, and its line in the log says no more than the commits",
-                "cd tagged; new bare; log=$(git rev-parse --absolute-git-dir)/logs/HEAD
-                 sed '$s/commit: .*//' $log | tr -d '\\t' > ../bare
-                 sed '$d' $log > ../all; tail -1 ../bare >> ../all; mv ../all $log; git checkout -q v1",
+                "cd tagged; new bare; log=\"$(git rev-parse --absolute-git-dir)/logs/HEAD\"
+                 sed '$s/commit: .*//' \"$log\" | tr -d '\\t' > ../bare
+                 sed '$d' \"$log\" > ../all; tail -1 ../bare >> ../all; mv ../all \"$log\"; git checkout -q v1",
                 true,
             ),
         ],
@@ -551,26 +547,26 @@ fn submodule_commits_with_tagged_commit_on_remote_branch() {
             (
                 "made without a message, and first in what is left of the log",
                 "cd tagged; made=$(git commit-tree -p HEAD -m own HEAD^{tree}); git update-ref HEAD $made
-                 git checkout -q origin/main; log=$(git rev-parse --absolute-git-dir)/logs/HEAD
-                 tail -2 $log > ../rest; mv ../rest $log",
+                 git checkout -q origin/main; log=\"$(git rev-parse --absolute-git-dir)/logs/HEAD\"
+                 tail -2 \"$log\" > ../rest; mv ../rest \"$log\"",
                 true,
             ),
             (
                 "a worktree of the submodule that was not made to the end",
                 "cd tagged; git worktree add -q --detach ../../half
-                 cd $(git rev-parse --absolute-git-dir)/worktrees/*; rm logs/HEAD
+                 cd \"$(git rev-parse --absolute-git-dir)\"/worktrees/*; rm logs/HEAD
                  git rev-parse HEAD | sed 's/./0/g' > zero; mv zero HEAD",
                 false,
             ),
             (
                 "the log is gone, and nothing with it",
-                "rm $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
+                "rm \"$(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD\"",
                 false,
             ),
             (
                 "tagged, and the log is gone",
                 "cd tagged; git checkout -q -b own; new kept; git tag own; git checkout -q v1
-                 git branch -q -D own; rm $(git rev-parse --absolute-git-dir)/logs/HEAD",
+                 git branch -q -D own; rm \"$(git rev-parse --absolute-git-dir)/logs/HEAD\"",
                 true,
             ),
             (
@@ -602,7 +598,7 @@ fn submodule_commits_damaged_branch_head_and_unsure_logs() {
         let script = format!(
             "cd tagged; git checkout -q -b own; new one; new two; lost=$(git rev-parse HEAD)
              {leave}; test {name} = branch || git branch -q -D own
-             rm -f $(git rev-parse --absolute-git-dir)/objects/$(echo $lost | sed 's|^..|&/|')"
+             rm -f \"$(git rev-parse --absolute-git-dir)/objects/$(echo $lost | sed 's|^..|&/|')\""
         );
         sh(&path, &script);
         assert!(provider.has_commits_only_in_submodules(&path).is_err(), "{name}");
@@ -610,12 +606,15 @@ fn submodule_commits_damaged_branch_head_and_unsure_logs() {
     }
 
     // Nor of damage to a worktree of the submodule or to a log, if nothing is found.
-    let linked = "git worktree add -q --detach ../../$(basename $PWD)-$$
-                  cd $(git rev-parse --absolute-git-dir)/worktrees/*";
-    let own = "new own; git tag own; log=$(git rev-parse --absolute-git-dir)/logs/HEAD";
+    let linked = "git worktree add -q --detach \"../../$(basename \"$PWD\")-$$\"
+                  cd \"$(git rev-parse --absolute-git-dir)\"/worktrees/*";
+    let own = "new own; git tag own; log=\"$(git rev-parse --absolute-git-dir)/logs/HEAD\"";
     for (what, script) in [
         ("no HEAD", format!("{linked}; rm HEAD")),
-        ("a log that cannot be read", format!("{own}; git tag -d own; git checkout -q v1; chmod 0 $log")),
+        (
+            "a log that cannot be read",
+            format!("{own}; git tag -d own; git checkout -q v1; chmod 0 \"$log\""),
+        ),
         ("a folder of logs that cannot be looked in", format!("{linked}; chmod 0 logs")),
         ("a file in place of that folder", format!("{linked}; rm -r logs; touch logs")),
         // Where it says that the commit was left.
@@ -623,16 +622,16 @@ fn submodule_commits_damaged_branch_head_and_unsure_logs() {
             "a log that was cut off",
             format!(
                 "{own}; git tag -d own > /dev/null; git checkout -q v1
-                 sed '$s/moving from .*/mov/' $log | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
-                 test -n \"$(tail -c 1 cut)\"; mv cut $log"
+                 sed '$s/moving from .*/mov/' \"$log\" | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
+                 test -n \"$(tail -c 1 cut)\"; mv cut \"$log\""
             ),
         ),
         (
             "a log that went on after it was cut off",
             format!(
                 "{own}; git tag -d own > /dev/null; git checkout -q v1
-                 sed '$s/moving from .*/mov/' $log | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
-                 test -n \"$(tail -c 1 cut)\"; mv cut $log; git checkout -q origin/main"
+                 sed '$s/moving from .*/mov/' \"$log\" | tr '\\n' '%' | sed 's/%$//' | tr '%' '\\n' > cut
+                 test -n \"$(tail -c 1 cut)\"; mv cut \"$log\"; git checkout -q origin/main"
             ),
         ),
     ] {
@@ -651,7 +650,7 @@ fn submodule_commits_damaged_branch_head_and_unsure_logs() {
         sh(
             &path,
             "cd tagged; new nul; git checkout -q v1
-             printf '\\0L' >> $(git rev-parse --absolute-git-dir)/logs/HEAD",
+             printf '\\0L' >> \"$(git rev-parse --absolute-git-dir)/logs/HEAD\"",
         );
         assert_eq!(provider.has_commits_only_in_submodules(&path), Ok(true));
         assert!(on_host(&path).is_err());
@@ -664,7 +663,7 @@ fn submodule_commits_damaged_branch_head_and_unsure_logs() {
             &path,
             "cd tagged; new around; cd ..; git add tagged; new own
              git -C tagged reset -q --hard v1; git add tagged; new back
-             printf '\\0A%s' $PWD/../lib/.git >> $(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD",
+             printf '\\0A%s' \"$PWD/../lib/.git\" >> \"$(git -C tagged rev-parse --absolute-git-dir)/logs/HEAD\"",
         );
         assert!(on_host(&path).is_err());
     }
@@ -765,7 +764,7 @@ fn submodule_commits_reftable_reflog_expiry_and_damage() {
         "git init -q -b main app-harmed; cd app-harmed; new first
          git clone -q --no-tags --ref-format=reftable ../lib sub; cd sub
          git worktree add -q --detach ../../harmed; cd ../../harmed; new own
-         git checkout -q origin/main; cd $(git rev-parse --absolute-git-dir); rm HEAD",
+         git checkout -q origin/main; cd \"$(git rev-parse --absolute-git-dir)\"; rm HEAD",
     );
     let app = root.join("app-harmed");
     assert!(provider.has_commits_only_in_submodules(&app).is_err());
@@ -800,7 +799,7 @@ fn submodule_commits_reftable_reflog_expiry_and_damage() {
         (
             "emptied",
             "git worktree add -q --detach ../../emptied; cd ../../emptied; new own
-             for it in $(git rev-parse --absolute-git-dir)/reftable/*.ref; do : > $it; done",
+             for it in \"$(git rev-parse --absolute-git-dir)\"/reftable/*.ref; do : > \"$it\"; done",
             None,
         ),
         (
@@ -850,7 +849,7 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
         "git init -q -b main lib; cd lib; echo base > a.txt; git add a.txt; git commit -q -m base; cd ..
          git init -q -b main app; cd app; new first
          echo vendor/ > .gitignore; git add .gitignore; new ignore
-         git submodule --quiet add file://$PWD/../lib sub; new sub",
+         git submodule --quiet add \"file://$PWD/../lib\" sub; new sub",
     );
     let search = PathResolver::with_search_path(std::env::var("PATH").unwrap_or_default());
     let git = Tool::new("git", None, search);
@@ -935,7 +934,7 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
         (
             "an edited file in a tracked submodule of an ignored repository",
             "git clone -q ../lib vendor/lib
-             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib submodule --quiet add \"file://$PWD/../lib\" dep
              git -C vendor/lib commit -q -m dep
              git -C vendor/lib push -q origin HEAD:refs/heads/with-dep
              git -C ../lib branch -q -D with-dep
@@ -944,7 +943,7 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
         ),
         (
             "an edited file in an ignored repository inside a tracked submodule",
-            "echo ignored/ >> $(git -C sub rev-parse --git-path info/exclude)
+            "echo ignored/ >> \"$(git -C sub rev-parse --git-path info/exclude)\"
              git clone -q ../lib sub/ignored/inner
              echo edited >> sub/ignored/inner/a.txt",
             work(false, true),
@@ -1021,7 +1020,7 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
         (
             "a deinitialized submodule of an ignored clone with a stash",
             "git clone -q ../lib vendor/lib
-             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib submodule --quiet add \"file://$PWD/../lib\" dep
              git -C vendor/lib commit -q -m dep
              git -C vendor/lib push -q origin HEAD:refs/heads/with-dep-4
              git -C ../lib branch -q -D with-dep-4
@@ -1032,7 +1031,7 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
         (
             "a deinitialized submodule of an ignored clone with nothing of its own",
             "git clone -q ../lib vendor/lib
-             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib submodule --quiet add \"file://$PWD/../lib\" dep
              git -C vendor/lib commit -q -m dep
              git -C vendor/lib push -q origin HEAD:refs/heads/with-dep-clean
              git -C ../lib branch -q -D with-dep-clean
@@ -1042,7 +1041,7 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
         (
             "a deinitialized submodule of an ignored separate-git-dir clone with a stash",
             "git clone -q --separate-git-dir vendor/metadata ../lib vendor/lib
-             git -C vendor/lib submodule --quiet add file://$PWD/../lib dep
+             git -C vendor/lib submodule --quiet add \"file://$PWD/../lib\" dep
              git -C vendor/lib commit -q -m dep
              git -C vendor/lib push -q origin HEAD:refs/heads/with-dep-sep
              git -C ../lib branch -q -D with-dep-sep
@@ -1055,8 +1054,7 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
     for (number, (what, script, expected)) in cases.into_iter().enumerate() {
         let path = root.join(format!("wt-{number}"));
         let add = format!(
-            "git worktree add -q --detach {0}; cd {0}; git submodule --quiet update --init",
-            path.display()
+            "git worktree add -q --detach ../wt-{number}; cd ../wt-{number}; git submodule --quiet update --init"
         );
         sh(&root.join("app"), &add);
         sh(&path, script);

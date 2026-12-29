@@ -338,7 +338,11 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     for the address it went to (`git remote get-url` for a remote's name,
     `git ls-remote --get-url` for an address: both contact nothing and apply
     `insteadOf`, but the second takes the name of a remote that was removed since
-    for an address), and its last part counts too. If it cannot say, or the command was stopped, every word that looks like a token is
+    for an address), and its last part counts too. When `git remote get-url`
+    exits non-zero for a remote's name (no such remote, or removed since), it
+    also asks `git ls-remote --get-url` and hides both what is secret in any
+    rewritten address and every word that looks like a token. If it cannot say,
+    or the command was stopped, every word that looks like a token is
     hidden, a commit's name too; a password that does not look like one is then
     still shown. It is used for
     `create_worktree`'s fetch warning, the

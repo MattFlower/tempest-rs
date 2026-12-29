@@ -621,9 +621,11 @@ impl GitProvider {
         };
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let (code, commit, _) = git(&["rev-parse", "--quiet", "--verify", "HEAD"])?;
-        let on = Some(text(&commit).trim().to_owned()).filter(|_| code == 0);
-        let mut head =
-            Head { on, is_damaged: !matches!(code, 0 | 1), log: LogText::File(String::new()) };
+        let on = (code == 0).then(|| text(&commit).trim().to_owned());
+        // Before its first commit it is on a branch. Of one that is damaged git can
+        // say no more than that there is no commit.
+        let is_told = code == 0 || code == 1 && git(&["symbolic-ref", "--quiet", "HEAD"])?.0 == 0;
+        let mut head = Head { on, is_damaged: !is_told, log: LogText::File(String::new()) };
         match std::fs::read(git_dir.join("logs/HEAD")) {
             Ok(log) => head.log = LogText::File(text(&log)),
             Err(error) if error.kind() != ErrorKind::NotFound => head.is_damaged = true,
@@ -709,20 +711,20 @@ impl<'a> LogEntry<'a> {
         let (who, when) = line.split_once('>')?;
         let mut parts = who.splitn(3, ' ');
         let (from, to, name) = (parts.next()?, parts.next()?, parts.next()?);
-        let is_id = |id: &str| id.bytes().all(|byte| byte.is_ascii_hexdigit());
-        let are_ids =
-            matches!(from.len(), 40 | 64) && from.len() == to.len() && is_id(from) && is_id(to);
+        let is_id = |id: &str| {
+            matches!(id.len(), 40 | 64)
+                && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        let are_ids = is_id(from) && is_id(to) && from.len() == to.len();
+        // Another entry can go on in the name.
+        let is_name = name.matches('<').count() == 1
+            && (name.starts_with('<') || name.contains(" <"))
+            && !name.split(' ').any(is_id);
         let message = Self::message(when)?;
         // Another entry in it, from its time on.
-        let is_spliced = message.match_indices('>').any(|(at, _)| {
-            let rest = &message[at + 1..];
-            rest.contains('\t') && Self::message(rest).is_some()
-        });
-        (are_ids && name.matches('<').count() == 1 && !is_spliced).then_some(Self {
-            from,
-            to,
-            message,
-        })
+        let is_spliced =
+            message.match_indices('>').any(|(at, _)| Self::message(&message[at + 1..]).is_some());
+        (are_ids && is_name && !is_spliced).then_some(Self { from, to, message })
     }
 
     /// What follows ` <time> <zone>`.
@@ -755,7 +757,9 @@ pub(crate) fn has_own_commits<E: From<String>>(
             // What git does unless told otherwise always counts.
             let default = "gc.tempest.reflogExpireUnreachable=30.days";
             let keys = r"^gc\.(.*\.)?reflogexpireunreachable$";
-            let set = run(&["-c", default, "config", "--type=expiry-date", "--get-regexp", keys])?;
+            // If it is set to what is no time, nothing is trusted. Git's error has it.
+            let set = run(&["-c", default, "config", "--type=expiry-date", "--get-regexp", keys]);
+            let set = set.unwrap_or_default();
             let times = set.lines().filter_map(|line| line.rsplit(' ').next()?.parse().ok());
             times.max().unwrap_or(u64::MAX)
         }
@@ -915,11 +919,15 @@ impl<'a> HeadLog<'a> {
             ends: logs.iter().filter_map(|(_, log)| end(log)).collect(),
             is_whole: logs.iter().all(is_whole),
         };
-        let entries = logs.iter().flat_map(|(_, log)| LogEntry::all(log).enumerate());
-        for (number, entry) in entries {
+        let entries = logs.iter().enumerate().flat_map(|(worktree, (_, log))| {
+            LogEntry::all(log).enumerate().map(move |(number, entry)| (worktree, number, entry))
+        });
+        for (worktree, number, entry) in entries {
             let Some(LogEntry { from, to, message: entry }) = entry else { continue };
             // As when a worktree is made. Of others it is not known what made them.
-            if entry.is_empty() && number == 0 && is_zero(from) {
+            // Where the start of a log is not trusted, it still most likely is that.
+            let is_start = is_zero(from) || worktree > 0 && from.bytes().all(|byte| byte == b'f');
+            if entry.is_empty() && number == 0 && is_start {
                 continue;
             }
             // What follows can be the subject of a commit, which can say anything.
@@ -1625,6 +1633,48 @@ fn parse_worktree_list(output: &[u8], end: u8) -> Vec<WorktreeEntry> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    #[test]
+    fn a_line_of_a_log_counts_only_as_git_writes_it() {
+        let (a, b) = ("a1".repeat(20), "b2".repeat(20));
+        let ends = |line: &str| LogEntry::parse(line).map(|entry| entry.message.to_owned());
+        for (line, message) in [
+            (format!("{a} {b} Jo <j@e> 1798500531 -0500\tcommit: own"), "commit: own"),
+            (format!("{a} {b} J\to K <j@e> 1 +0000\tcommit: x > 1\ty"), "commit: x > 1\ty"),
+            (format!("{a} {b} <> 0 +0000\t"), ""),
+            (format!("{a} {b} Jo <j@e> 1 +0000"), ""),
+            (
+                format!(
+                    "{} {} Jo <j@e> 1 +0000\tx",
+                    a.repeat(2)[..64].to_owned(),
+                    &b.repeat(2)[..64]
+                ),
+                "x",
+            ),
+        ] {
+            assert_eq!(ends(&line).as_deref(), Some(message), "{line}");
+        }
+        let next = format!("{b} {a} Jo <j@e> 1 +0000");
+        for line in [
+            // Cut off, and gone on with the next entry.
+            format!("{a} {next}\tcommit: own"),
+            format!("{a} {b} {next}\tcommit: own"),
+            format!("{a} {b} J{next}\tcommit: own"),
+            format!("{a} {b} Jo <j@{next}\tcommit: own"),
+            format!("{a} {b} Jo <j@e> 1{next}\tcommit: own"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}\tcommit: own"),
+            format!("{a} {b} Jo <j@e> 1 +0000\tcheckout: mov{next}"),
+            // Otherwise not as it was.
+            format!("{} {b} Jo <j@e> 1 +0000", a.to_uppercase()),
+            format!("{a} {b} Jo<j@e> 1 +0000"),
+            format!("{a}00 {b} Jo <j@e> 1 +0000"),
+            format!("{a} {b} Jo <j@e> 1"),
+            a.clone(),
+            String::new(),
+        ] {
+            assert_eq!(ends(&line), None, "{line}");
+        }
+    }
 
     #[test]
     fn parses_the_worktree_list() {

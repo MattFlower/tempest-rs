@@ -486,6 +486,33 @@ fn commits_made_in_a_submodule_are_told_from_fetched_ones() {
         assert_eq!(provider.has_commits_only_in_submodules(&app).ok(), expected, "{name}");
         assert_eq!(on_host(&app).ok(), expected, "on a host: {name}");
     }
+    // A table that a crash left empty is not a worktree that has no commit yet. One made
+    // long ago has none of its own, though its log is not trusted any more.
+    for (name, script, expected) in [
+        (
+            "emptied",
+            "git worktree add -q --detach ../../emptied; cd ../../emptied; new own
+             for it in $(git rev-parse --absolute-git-dir)/reftable/*.ref; do : > $it; done",
+            None,
+        ),
+        (
+            "long-ago",
+            "git branch -q gone origin/topic; ago 40; git worktree add -q --detach ../../long-ago gone
+             git branch -q -D gone; git update-ref -d refs/remotes/origin/topic
+             cd ../../long-ago; git checkout -q --detach origin/main",
+            Some(false),
+        ),
+    ] {
+        let script = format!(
+            "git init -q -b main app-{name}; cd app-{name}; new first
+             git clone -q --no-tags --ref-format=reftable ../lib sub; git add sub 2> /dev/null
+             new sub; cd sub; {script}"
+        );
+        sh(&root, &script);
+        let app = root.join(format!("app-{name}"));
+        assert_eq!(provider.has_commits_only_in_submodules(&app).ok(), expected, "{name}");
+        assert_eq!(on_host(&app).ok(), expected, "on a host: {name}");
+    }
     // Its first entries are dropped, so where the tagged ones came from is not known.
     sh(&path, "cd ../../lib; git checkout -q --detach v1; new unpushed; git tag v3");
     sh(&path, "git fetch -q --tags; git reflog expire --expire=all --all");

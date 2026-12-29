@@ -2476,7 +2476,13 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 const SUBMODULES_SCRIPT: &str = r#"
 head_log() {
   on=$(git --git-dir "$1" --work-tree . rev-parse --quiet --verify HEAD)
-  case $? in 0) ;; 1) on= ;; *) on=X ;; esac
+  case $? in
+    0) ;;
+    # Before its first commit it is on a branch. Of one that is damaged git can say
+    # no more than that there is no commit.
+    1) if git --git-dir "$1" --work-tree . symbolic-ref --quiet HEAD > /dev/null; then on=; else on=X; fi ;;
+    *) on=X ;;
+  esac
   printf 'H%s\0' "$on"
   if [ -f "$1/logs/HEAD" ]; then
     printf L; cat -- "$1/logs/HEAD" || printf '\0X'
@@ -2567,8 +2573,15 @@ pub fn has_commits_only_in_submodules(
     let told = out.stdout.strip_suffix(".\0").filter(|_| out.succeeded() && !out.truncated);
     let mut repositories: Vec<(&str, Vec<Head>)> = Vec::new();
     let mut recorded = BTreeSet::new();
+    let mut has_log = false;
     for record in told.ok_or_else(unsure)?.split_terminator('\0') {
         let heads = repositories.last_mut().map(|(_, heads)| heads);
+        // A damaged log can have a NUL in it, and what follows look like another.
+        let is_second = has_log && matches!(record.get(..1), Some("L" | "R"));
+        has_log = matches!(record.get(..1), Some("L" | "R"));
+        if is_second {
+            return Err(unsure());
+        }
         match (record.get(..1), heads) {
             (Some("G" | "S"), _) if out.may_be_replaced(record) => {
                 return Err(unsure());
@@ -2587,10 +2600,6 @@ pub fn has_commits_only_in_submodules(
                 heads.push(Head { on, is_damaged, log: LogText::File(String::new()) });
             }
             (Some(kind), Some(heads)) => match (kind, heads.last_mut()) {
-                // A damaged log can have a NUL in it, and look like another then.
-                ("L" | "R", Some(head)) if head.log != LogText::File(String::new()) => {
-                    return Err(unsure());
-                }
                 ("L", Some(head)) => head.log = LogText::File(record[1..].to_owned()),
                 ("R", Some(head)) => head.log = LogText::Reflog(record[1..].to_owned()),
                 ("X", Some(head)) => head.is_damaged = true,
@@ -5035,6 +5044,8 @@ mod tests {
         // Its repository can be called something else than where it is checked out.
         assert!(look(b"S1 0\ta\xff\0G/repo/modules/a\0H\0L\0.\0").is_err());
         assert_eq!(look(b"G/wt/a\xef\xbf\xbd/.git\0H\0L\0.\0"), Ok(false));
+        // A log with nothing but a NUL and an `L` in it.
+        assert!(look(b"G/wt/a/.git\0H\0L\0L\0.\0").is_err());
         // What a commit is called does not matter.
         let line = format!("{:040} {:040} t <t@e> 1 +0000\tcommit: ", 0, 1);
         let one = [b"G/wt/a/.git\0H\0L", line.as_bytes(), b"\xff\n\0.\0"].concat();

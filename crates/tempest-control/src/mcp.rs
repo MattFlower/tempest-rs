@@ -195,7 +195,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             false,
             json!({
                 "confirm_busy": flag(&format!("Archive even though other tabs in the worktree are busy, ending what they are doing. Only when the user agrees to end them. It counts only for tabs that an answer has listed and no later one found idle, until {confirmable} minutes after the last answer: while any other is busy, nothing is archived and the answer lists it.")),
-                "discard_changes": flag(&format!("Archive even though the worktree has uncommitted changes, or a submodule with commits or stashes that are on no remote branch, which are deleted. Only when the user agrees to lose them. It counts only once an answer has said that there are some and no later one found none, until {confirmable} minutes after the last answer: otherwise nothing is archived while there are any, and the answer says so.")),
+                "discard_changes": flag(&format!("Archive even though the worktree has uncommitted changes, or a submodule or other repository in it with commits or stashes that are on no remote branch, which are deleted. Only when the user agrees to lose them. It counts only once an answer has said that there are some and no later one found none, until {confirmable} minutes after the last answer: otherwise nothing is archived while there are any, and the answer says so.")),
             }),
             &[],
         ),

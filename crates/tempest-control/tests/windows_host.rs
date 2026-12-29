@@ -234,11 +234,13 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
 
     // A folder that is added goes by the capitals it has there, or by those it
     // was added in before.
-    let find = |path: &str, alike: &[&str]| {
+    let find = |typed: &str, alike: &[&str]| {
+        let windows_only = hosts::is_windows_only_path(typed);
+        let path = hosts::typed_path_there(typed);
         let alike: Vec<String> = alike.iter().map(|path| path.to_string()).collect();
-        let line = hosts::find_folder_line(path, &alike);
+        let line = hosts::find_folder_line(&path, &alike, windows_only);
         let ran = runner.run(&["/bin/sh", "-c", &line], None, WITHIN).unwrap();
-        ran.succeeded().then(|| hosts::found_folder(path, &ran.stdout))
+        ran.succeeded().then(|| hosts::found_folder(&path, &ran.stdout))
     };
     let (upper, lower) = (folder.to_uppercase(), folder.to_lowercase());
     assert_ne!(folder, lower);
@@ -263,7 +265,7 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     // Also where the shell takes them for one, as it does on WSL's share, which
     // the account has none of: what it says of them there is put in its place.
     let confused = |path: &str, alike: &str| {
-        let line = hosts::find_folder_line(path, &[alike.to_owned()]);
+        let line = hosts::find_folder_line(path, &[alike.to_owned()], false);
         let asked = r#"[ "$kept" -ef "$folder" ]"#;
         assert!(line.contains(asked), "{line}");
         hosts::found_folder(path, &windows.sh(&line.replace(asked, "true"), &[]))
@@ -271,21 +273,43 @@ fn a_ticket_is_worked_on_on_a_windows_host() {
     assert_eq!(confused(&one, &two), one);
     assert_eq!(confused(&two, &one), two);
 
-    // The same on a network share, whose own name and server are left as typed.
+    // The same on a network share, whose own name and server are left as typed,
+    // whether written with forward slashes or backslashes.
     windows.sh("mkdir -p \"$1/Src/My App\" \"$1/Src/Zoë\"", &[SHARE]);
     let app = format!("{SHARE}/Src/My App");
-    for typed in ["Src/My App", "src/my app", "SRC//MY APP/"] {
-        assert_eq!(find(&format!("{SHARE}/{typed}"), &[]), Some(app.clone()), "{typed}");
+    let share_bs = SHARE.replace('/', "\\");
+    for typed in [
+        format!("{SHARE}/Src/My App"),
+        format!("{SHARE}/src/my app"),
+        format!("{SHARE}/SRC//MY APP/"),
+        format!("{share_bs}\\Src\\My App"),
+        format!("{share_bs}\\src\\my app"),
+        format!("{share_bs}\\SRC\\MY APP\\"),
+    ] {
+        assert_eq!(find(&typed, &[]), Some(app.clone()), "{typed}");
     }
     assert_eq!(find(&format!("{SHARE}/src/ZOË"), &[]), Some(format!("{SHARE}/Src/Zoë")));
     assert_eq!(find(&format!("{SHARE}/src/none"), &[]), None);
     assert_eq!(find(&format!("{SHARE}/"), &[]).as_deref(), Some(SHARE));
+    assert_eq!(find(&share_bs, &[]).as_deref(), Some(SHARE));
+    assert_eq!(find(&format!("{share_bs}\\"), &[]).as_deref(), Some(SHARE));
     let shouted = app.to_uppercase();
     assert_eq!(find(&shouted, &[]), Some(format!("{}/Src/My App", SHARE.to_uppercase())));
     let other = format!("{SHARE}/Src/Zoë");
-    for typed in [&app, &app.to_lowercase()] {
+    for typed in [&app, &app.to_lowercase(), &app.replace('/', "\\")] {
         assert_eq!(find(typed, &[&other, &shouted]), Some(shouted.clone()), "{typed}");
     }
+    // The folder picker lists directories on a share typed with backslashes.
+    let typed = hosts::typed_path_there(&format!("{share_bs}\\s"));
+    let (dir, fragment) = hosts::folder_query(&typed).expect("share query");
+    let glob = hosts::folder_glob(fragment);
+    let limit = hosts::FOLDER_LIST_LIMIT.to_string();
+    let argv = ["/bin/sh", "-c", hosts::LIST_FOLDERS_SCRIPT, "_", &dir, &glob, &limit, "1"];
+    let listed =
+        client.exec_argv(Some(&machine), &argv, None, &BTreeMap::new(), None, WITHIN).unwrap();
+    assert_eq!(listed.code, Some(0), "{listed:?}");
+    let (found_names, more) = hosts::parse_folder_names(&listed.stdout);
+    assert_eq!((found_names, more), (vec!["Src".to_owned()], false));
 
     // 3. The ticket's images are put in it.
     let images = HostImageFolder { client: &client, machine: &machine, worktree: folder };

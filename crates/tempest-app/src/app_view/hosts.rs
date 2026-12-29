@@ -2576,6 +2576,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let windows_only = hosts::is_windows_only_path(&path);
         let path = hosts::typed_path_there(&path);
         if hosts::host_path(&machine, &path).is_none() {
             return self.fail_dialog(
@@ -2609,7 +2610,7 @@ impl AppView {
             let there = cx
                 .background_executor()
                 .spawn(async move {
-                    let line = hosts::find_folder_line(&looked, &alike);
+                    let line = hosts::find_folder_line(&looked, &alike, windows_only);
                     let client = host.client();
                     let ran = client
                         .exec(Some(&asked), &line, None, ASK_WITHIN)
@@ -2619,6 +2620,12 @@ impl AppView {
                         return Err(format!(
                             "{asked} runs Windows: give the folder's path from its drive, C:/…"
                         ));
+                    }
+                    if ran.code == Some(hosts::NOT_WINDOWS_PATH_EXIT) {
+                        return Err(
+                            "Give the folder's full path on that machine, from / (or C:/ on Windows)"
+                                .to_owned(),
+                        );
                     }
                     if !ran.succeeded() {
                         return Err(format!("{asked} has no folder {looked}"));
@@ -4052,14 +4059,80 @@ mod tests {
             assert_eq!(add(typed, cx), (vec![old.into(), app.into()], app.into()), "{typed}");
         }
         assert_eq!(add("C:\\Users\\Me\\Old", cx), (vec![old.into(), app.into()], old.into()));
-        // On a network share: `//` is `/` on this Mac.
+        // On a network share: `//` is `/` on this Mac, and Windows-style `\\`
+        // backslashes are accepted too.
         let share = format!("/{}", there.path().display());
+        let share_backslashes = share.replace('/', "\\");
         let shared = format!("{share}/Shared/App");
-        for typed in ["shared/app", "Shared/App/", "SHARED/APP"] {
-            let (listed, gone_to) = add(&format!("{share}/{typed}"), cx);
+        for typed in [
+            format!("{share}/shared/app"),
+            format!("{share}/Shared/App/"),
+            format!("{share}/SHARED/APP"),
+            format!("{share_backslashes}\\shared\\app"),
+            format!("{share_backslashes}\\Shared\\App\\"),
+            format!("{share_backslashes}\\SHARED\\APP"),
+        ] {
+            let (listed, gone_to) = add(&typed, cx);
             assert_eq!(listed, [old, app, &shared], "{typed}");
             assert_eq!(gone_to, shared, "{typed}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_backslash_share_is_refused_on_a_non_windows_host(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("nonwin-share") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let there = tempfile::tempdir().unwrap();
+        let there = there.path().canonicalize().unwrap();
+        let literal_backslash = there.join(r"a\b");
+        std::fs::create_dir(&literal_backslash).unwrap();
+        let sub = there.join("App");
+        std::fs::create_dir(&sub).unwrap();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+            });
+        });
+
+        // A path starting with `\\` is refused even when `//…` names an
+        // existing folder on this POSIX host.
+        let backslash_share = format!("\\{}", sub.display()).replace('/', "\\");
+        view.update_in(cx, |app, window, cx| {
+            app.open_add_host_folder(&host.machine, window, cx);
+            app.submit_add_host_folder(host.machine.clone(), backslash_share, window, cx);
+        });
+        eventually(cx, "the machine has answered", |cx| {
+            view.read_with(cx, |app, _| app.dialog.as_ref().is_none_or(|state| !state.busy))
+        });
+        view.read_with(cx, |app, cx| {
+            let error = app.dialog.as_ref().and_then(|state| state.error.as_deref());
+            assert!(error.is_some_and(|e| e.contains("from / (or C:/ on Windows)")), "{error:?}");
+            assert_eq!(app.core.read(cx).host_folders.of(&host.machine).count(), 0);
+        });
+
+        // A folder whose name contains a literal `\` still works on POSIX.
+        let literal = literal_backslash.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| {
+            app.submit_add_host_folder(host.machine.clone(), literal.clone(), window, cx);
+        });
+        eventually(cx, "the literal backslash folder is added", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        view.read_with(cx, |app, cx| {
+            let paths: Vec<_> =
+                app.core.read(cx).host_folders.of(&host.machine).map(|f| f.path.clone()).collect();
+            assert_eq!(paths, [literal]);
+        });
     }
 
     #[gpui_kit::test]

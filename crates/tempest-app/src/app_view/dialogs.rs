@@ -4167,7 +4167,7 @@ impl AppView {
                     .gap_2()
                     .child(label("Folder on that machine"))
                     .child(field(path))
-                    .child(self.render_host_folder_list(path, folders, cx))
+                    .child(self.render_host_folder_list(machine, path, folders, cx))
                     .into_any_element();
                 (format!("Add a Folder on {machine}").into(), body, "Add")
             }

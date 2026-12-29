@@ -677,8 +677,12 @@ without git, so that one stands in (`tempest-hc/src/windows.rs`, and
   folders really have. The path is the folder's identity, so one kept in other
   capitals is not renamed: `HostFolders::alike` finds those, and the host says
   whether one of them is the same folder. The same goes for a network share
-  (`//server/share/…`), but for the names of the server and the share, which stay
-  as typed: git prints those as they were first connected to. Do not go by `-ef`
+  (`//server/share/…`, or typed with backslashes `\\server\share\…`), but for
+  the names of the server and the share, which stay as typed: git prints those
+  as they were first connected to. Backslash share paths are Windows-only (on
+  other hosts `find_folder_line` and `LIST_FOLDERS_SCRIPT` exit with
+  `NOT_WINDOWS_PATH_EXIT` so `\\usr\bin` is refused even though `//usr/bin`
+  exists there, while `/srv/a\b` keeps its backslash). Do not go by `-ef`
   alone there: on WSL's share (`//wsl$/…`), and others without Windows
   permissions, Git's shell compares the paths in capitals, and says that `App`
   and `app` are one folder where there are both.
@@ -1248,7 +1252,9 @@ Add a Folder (`open_add_host_folder`) fills in the host's `$HOME` (asked
 as `printf %s/`, since herdr-core trims the end of what a program prints
 and a home may end in a space) and lists, under the field, folders there
 (`app_view/host_folder_picker.rs`). `hosts::folder_query` splits the field
-at its last `/` into the folder and the start of a name; the host is asked
+at its last `/` into the folder and the start of a name (for network shares,
+only once `//server/share/` is reached, and `parent_of` stops at the share
+root); the host is asked
 only for folders that begin with it (`folder_glob`: ASCII letters in either
 case, pattern characters quoted) and at most `FOLDER_LIST_LIMIT` (10) of
 them, then a `/` record if there were more (`LIST_FOLDERS_SCRIPT` over

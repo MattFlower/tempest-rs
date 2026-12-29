@@ -216,40 +216,88 @@ pub(crate) enum Source<'a> {
     Address(&'a str),
 }
 
+/// What a single git address lookup answered.
+enum AddressLookup {
+    /// Succeeded with a usable single-line address.
+    Found(String),
+    /// Ran and exited non-zero (for example, no remote of that name).
+    Failed,
+    /// Could not be run, was stopped, or returned unusable output.
+    Unavailable,
+}
+
+fn address_lookup(runner: &dyn HostRunner, cwd: &str, source: Source) -> AddressLookup {
+    let ask = match source {
+        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => {
+            return AddressLookup::Unavailable;
+        }
+        Source::Remote(name) => ["git", "remote", "get-url", name],
+        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
+    };
+    let Ok(out) = runner.run(&ask, Some(cwd), QUICK) else {
+        return AddressLookup::Unavailable;
+    };
+    if !out.succeeded() {
+        return match out.code {
+            Some(_) => AddressLookup::Failed,
+            None => AddressLookup::Unavailable,
+        };
+    }
+    if !out.is_complete_utf8() {
+        return AddressLookup::Unavailable;
+    }
+    let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+    match !url.is_empty() && !url.contains('\n') {
+        true => AddressLookup::Found(url.to_owned()),
+        false => AddressLookup::Unavailable,
+    }
+}
+
 /// The address git on the machine goes to for `source`, after its own settings
 /// (`url.*.insteadOf`) have had their say: what it may name when that fails.
 /// Git contacts nothing to tell it. None when it cannot, or has no remote of
 /// that name (any more).
 fn address_there(runner: &dyn HostRunner, cwd: &str, source: Source) -> Option<String> {
-    let ask = match source {
-        Source::Remote(name) | Source::Address(name) if name.starts_with('-') => return None,
-        Source::Remote(name) => ["git", "remote", "get-url", name],
-        Source::Address(address) => ["git", "ls-remote", "--get-url", address],
-    };
-    let out = runner.run(&ask, Some(cwd), QUICK).ok()?;
-    if !out.succeeded() || !out.is_complete_utf8() {
-        return None;
+    match address_lookup(runner, cwd, source) {
+        AddressLookup::Found(url) => Some(url),
+        AddressLookup::Failed | AddressLookup::Unavailable => None,
     }
-    let url = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    (!url.is_empty() && !url.contains('\n')).then(|| url.to_owned())
 }
 
 /// What git said when talking to `source` failed, to be shown: without what
 /// may be secret in the address it went to, and in one that is given, however
-/// git or the server wrote it. [`RunOutput::reason`] hides that only where it finds an address. When the
-/// address cannot be had, without every word that looks like a token.
+/// git or the server wrote it. [`RunOutput::reason`] hides that only where it
+/// finds an address. When the address cannot be had, without every word that
+/// looks like a token. When a remote's name is unknown, git may have rewritten
+/// it as an address or the remote may have been removed since, so both what is
+/// secret in any rewritten address and words that look like tokens are hidden.
 pub(crate) fn failed_with(
     runner: &dyn HostRunner,
     cwd: &str,
     source: Source,
     out: &RunOutput,
 ) -> String {
+    // Its last part too: the repository's name is not told from a token.
+    let without_of_url = |url: &str, said: &str| {
+        without_these(&path_token_parts(url, true), &secret_values(url), said)
+    };
     out.reason_without(|said| {
         // One that was stopped is not asked about: the machine may be gone.
-        let said = match out.code.and_then(|_| address_there(runner, cwd, source)) {
-            // Its last part too: the repository's name is not told from a token.
-            Some(url) => without_these(&path_token_parts(&url, true), &secret_values(&url), said),
-            None => without_token_like_words(said),
+        let said = match out.code.map(|_| address_lookup(runner, cwd, source)) {
+            Some(AddressLookup::Found(url)) => without_of_url(&url, said),
+            Some(AddressLookup::Failed) => {
+                let said = match source {
+                    Source::Remote(name) => {
+                        match address_there(runner, cwd, Source::Address(name)) {
+                            Some(url) => Cow::Owned(without_of_url(&url, said)),
+                            None => Cow::Borrowed(said),
+                        }
+                    }
+                    Source::Address(_) => Cow::Borrowed(said),
+                };
+                without_token_like_words(&said)
+            }
+            Some(AddressLookup::Unavailable) | None => without_token_like_words(said),
         };
         match source {
             Source::Remote(_) => said,
@@ -4813,6 +4861,120 @@ mod tests {
         assert_eq!(shown(None, Some(128), said), "fatal: …, (…)");
         let said = "fatal: a1b2c3d4e5f6a7b8=https://forge.test/app";
         assert_eq!(shown(None, Some(128), said), "fatal: …://forge.test/app");
+    }
+
+    #[test]
+    fn a_failed_fetch_without_origin_hides_rewritten_password_and_tokens() {
+        // When `git remote get-url` fails (no remote named `origin`), git may
+        // have rewritten `origin` via `url.*.insteadOf`, or `origin` may have
+        // been removed since: hide secrets from the rewritten address AND
+        // token-like words.
+        let (_dir, runner, _) = fixture();
+        let seed = format!("{}/seed", runner.home);
+        sh(
+            &runner,
+            &seed,
+            "git config url.https://me:passphrase@forge.example/repo.insteadOf origin",
+        );
+        let out = RunOutput {
+            code: Some(128),
+            stderr: "remote: passphrase is wrong\n\
+                     remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n\
+                     fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403\n"
+                .to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            failed_with(&runner, &seed, Source::Remote("origin"), &out),
+            "…\n\
+             remote: token '…' was revoked\n\
+             fatal: unable to access 'https://gitlab123.forge.test/team/app.git/': 403"
+        );
+
+        // Secrets from the rewritten address are hidden before token-like
+        // words, so a secret containing a token-like piece plus a plain tail
+        // cannot leak the tail.
+        sh(
+            &runner,
+            &seed,
+            "git config --unset url.https://me:passphrase@forge.example/repo.insteadOf && \
+             git config url.https://me:a1b2c3d4e5f6a7b8,pw@forge.example/repo.insteadOf origin",
+        );
+        let out = RunOutput {
+            code: Some(128),
+            stderr: "remote: rejected a1b2c3d4e5f6a7b8,pw\nfatal: 403\n".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(failed_with(&runner, &seed, Source::Remote("origin"), &out), "…\nfatal: 403");
+
+        // When `git remote get-url` times out or cannot be run, do not issue a
+        // second lookup to `git ls-remote --get-url`.
+        struct NoFallback(Result<RunOutput, String>);
+        impl HostRunner for NoFallback {
+            fn run(
+                &self,
+                argv: &[&str],
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<RunOutput, String> {
+                assert_ne!(argv.get(1), Some(&"ls-remote"), "unexpected fallback: {argv:?}");
+                self.0.clone()
+            }
+        }
+        let timed_out = RunOutput { code: None, ..Default::default() };
+        let err_out = RunOutput {
+            code: Some(128),
+            stderr: "remote: token 'a1b2c3d4e5f6a7b8c9d0' was revoked\n".to_owned(),
+            ..Default::default()
+        };
+        for response in [Err("disconnected".to_owned()), Ok(timed_out)] {
+            assert_eq!(
+                failed_with(&NoFallback(response), "/r", Source::Remote("origin"), &err_out),
+                "remote: token '…' was revoked"
+            );
+        }
+
+        // End-to-end: `create_worktree` in a clone whose only remote is
+        // `upstream`, with `insteadOf` rewriting `origin` to a URL with a
+        // password that the server repeats in its error.
+        struct RewrittenOriginFetch(Scratch);
+        impl HostRunner for RewrittenOriginFetch {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                if matches!(argv, ["git", "fetch", "--prune", "origin"]) {
+                    return Ok(RunOutput {
+                        code: Some(128),
+                        stderr: "remote: passphrase is wrong\nfatal: 403\n".to_owned(),
+                        ..Default::default()
+                    });
+                }
+                self.0.run(argv, cwd, within)
+            }
+        }
+        let (_dir, runner, remote) = fixture();
+        let repo = clone_dest(&home_dir(&runner).unwrap(), "upstream-only");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        sh(&runner, &repo, "git remote rename origin upstream");
+        sh(
+            &runner,
+            &repo,
+            "git config url.https://me:passphrase@forge.example/repo.insteadOf origin",
+        );
+        let new = NewHostWorktree {
+            repo: &repo,
+            name: "fix",
+            branch: None,
+            use_existing_branch: false,
+            start_from: None,
+        };
+        let warnings =
+            create_worktree(&RewrittenOriginFetch(runner), &new).unwrap().warnings.join("\n");
+        assert!(warnings.ends_with(":\n…\nfatal: 403"), "{warnings}");
+        assert!(!warnings.contains("passphrase"), "{warnings}");
     }
 
     #[test]

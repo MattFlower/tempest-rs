@@ -256,7 +256,8 @@ pub(super) struct LinearAutoState {
     /// Last time each repository was polled.
     pub last_poll: HashMap<String, Instant>,
     /// Repositories scheduled to poll on the next tick (e.g. after archive or settings save).
-    pub due_now: HashSet<String>,
+    /// The value is whether to forget prior errors and skipped tickets before checking.
+    pub due_now: HashMap<String, bool>,
     /// Per-repository status shown in Settings and the sidebar.
     pub status: HashMap<String, RepoPickupStatus>,
     /// Tickets already picked up when `move_to_in_progress` is off,
@@ -304,6 +305,14 @@ pub(super) enum LinearAutoToggleState {
     Enabled { globally_paused: bool, has_error: bool },
 }
 
+impl LinearAutoState {
+    /// Schedule `repo_path` to be checked as soon as it can be. Once asked to
+    /// forget prior errors, keep that until the check runs.
+    pub fn queue_due_now(&mut self, repo_path: String, forget_errors: bool) {
+        *self.due_now.entry(repo_path).or_insert(false) |= forget_errors;
+    }
+}
+
 impl Default for LinearAutoState {
     fn default() -> Self {
         Self {
@@ -317,7 +326,7 @@ impl Default for LinearAutoState {
             in_flight_cancel: HashMap::new(),
             in_process_claims: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             last_poll: HashMap::new(),
-            due_now: HashSet::new(),
+            due_now: HashMap::new(),
             status: HashMap::new(),
             locally_claimed: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             paused: PerTracker::default(),
@@ -1240,7 +1249,9 @@ impl AppCore {
                 .filter(|(_, tracker)| resumed.contains(tracker))
                 .map(|(repo, _)| repo.path.clone())
                 .collect();
-            self.linear_auto.due_now.extend(due);
+            for path in due {
+                self.linear_auto.queue_due_now(path, false);
+            }
             self.poll_linear_auto(cx);
         }
         cx.notify();
@@ -1398,6 +1409,18 @@ impl AppCore {
         }
     }
 
+    /// Clear any recorded errors and skipped tickets for `repo_path`.
+    fn forget_linear_pickup_errors(&mut self, repo_path: &str, cx: &mut Context<Self>) {
+        if let Some(status) = self.linear_auto.status.get_mut(repo_path) {
+            let had_errors = status.has_errors();
+            status.note_errors(None, Vec::new());
+            status.skipped.clear();
+            if had_errors {
+                cx.notify();
+            }
+        }
+    }
+
     /// Trigger an immediate check for `repo_path` (e.g. after archiving a
     /// worktree, saving Repository Settings, or clicking "Check Now").
     /// When `forget_errors` is true, what went wrong in `repo_path` before is
@@ -1409,22 +1432,23 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         let Some(repo) = self.repos.iter().find(|r| r.path == repo_path).cloned() else {
+            self.linear_auto.due_now.remove(repo_path);
             return;
         };
         let Some((tracker, cfg)) = self.auto_pickup_config(&repo.path) else {
             self.linear_auto.status.remove(repo_path);
+            self.linear_auto.due_now.remove(repo_path);
             return;
         };
         if self.auto_pickup_paused(tracker) {
             return;
         }
-        if forget_errors && let Some(status) = self.linear_auto.status.get_mut(repo_path) {
-            status.note_errors(None, Vec::new());
-            status.skipped.clear();
-        }
         if self.linear_auto.in_flight_repos.contains(&repo.path) {
-            self.linear_auto.due_now.insert(repo.path);
+            self.linear_auto.queue_due_now(repo.path, forget_errors);
             return;
+        }
+        if forget_errors {
+            self.forget_linear_pickup_errors(repo_path, cx);
         }
         self.poll_linear_repo(repo, tracker, cfg, cx);
     }
@@ -1463,6 +1487,7 @@ impl AppCore {
         let repos = self.repos.clone();
         let active_paths: HashSet<String> = repos.iter().map(|r| r.path.clone()).collect();
         self.linear_auto.status.retain(|path, _| active_paths.contains(path));
+        self.linear_auto.due_now.retain(|path, _| active_paths.contains(path));
         let mut any_due = false;
         for status in self.linear_auto.status.values_mut() {
             any_due |= status.stop_skipping(|ticket| ticket.is_due(now));
@@ -1479,6 +1504,7 @@ impl AppCore {
         for repo in repos {
             let Some((tracker, cfg)) = self.auto_pickup_config(&repo.path) else {
                 self.linear_auto.status.remove(&repo.path);
+                self.linear_auto.due_now.remove(&repo.path);
                 continue;
             };
             if self.linear_auto.paused[tracker] {
@@ -1503,7 +1529,10 @@ impl AppCore {
                 .last_poll
                 .get(&repo.path)
                 .is_none_or(|last| now.saturating_duration_since(*last) >= POLL_INTERVAL);
-            if forced || elapsed_due {
+            if forced.is_some() || elapsed_due {
+                if forced == Some(true) && !self.auto_pickup_paused(tracker) {
+                    self.forget_linear_pickup_errors(&repo.path, cx);
+                }
                 self.poll_linear_repo(repo, tracker, cfg, cx);
             }
         }
@@ -1683,7 +1712,7 @@ impl AppCore {
                 // reserved the remaining global slot(s). Queue this repository
                 // to run as soon as that poll releases its unused reservation
                 // instead of stamping `last_poll` and starving it for a minute.
-                self.linear_auto.due_now.insert(repo.path);
+                self.linear_auto.queue_due_now(repo.path, false);
                 return;
             }
             if !needs_pending_check {
@@ -2812,6 +2841,7 @@ impl AppCore {
                 let repo_exists = this.repos.iter().any(|r| r.path == outcome.repo_path);
                 if !repo_exists {
                     this.linear_auto.status.remove(&outcome.repo_path);
+                    this.linear_auto.due_now.remove(&outcome.repo_path);
                     if !this.linear_auto.due_now.is_empty() {
                         this.poll_linear_auto(cx);
                     }
@@ -2915,8 +2945,8 @@ impl AppCore {
                     this.show_notice(notices.join("\n"), cx);
                 }
 
-                if this.linear_auto.due_now.remove(&outcome.repo_path) {
-                    this.trigger_linear_pickup_for_repo(&outcome.repo_path, false, cx);
+                if let Some(forget_errors) = this.linear_auto.due_now.remove(&outcome.repo_path) {
+                    this.trigger_linear_pickup_for_repo(&outcome.repo_path, forget_errors, cx);
                 }
                 // Wake any other repositories that deferred because this poll
                 // held the remaining global agent slot(s).
@@ -3947,6 +3977,193 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn check_now_during_a_check_retries_the_ticket_that_failed_in_it(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // Team API has "Working" rather than the default "In Progress", so the
+        // first check will fail on API-1.
+        fake.set_team_states(
+            "API",
+            vec![
+                json!({ "id": "api-todo", "name": "Todo", "type": "unstarted", "position": 0.0 }),
+                json!({ "id": "api-working", "name": "Working", "type": "started", "position": 1.0 }),
+                json!({ "id": "api-done", "name": "Done", "type": "completed", "position": 2.0 }),
+            ],
+        );
+        add_issue(&fake, "API-1", "Fix it", &[]);
+
+        let (at_tx, at_rx) = futures::channel::oneshot::channel();
+        fake.before_answering("query IssueWithStates(", move || {
+            let _ = at_tx.send(());
+        });
+
+        let mid_ran = Arc::new(AtomicBool::new(false));
+        let mid_ran_task = mid_ran.clone();
+        let repo_path = repo.path.clone();
+        core.update(cx, |core, cx| {
+            core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                Some(LinearRepoConfig { auto_pickup: Some(true), ..Default::default() });
+            // While the first check is in flight at IssueWithStates, fix the
+            // target status and request Check Now (followed by a non-forgetting
+            // trigger such as an archive, which must not downgrade it).
+            cx.spawn(async move |this, cx| {
+                let _ = at_rx.await;
+                let _ = this.update(cx, |core, cx| {
+                    assert!(core.linear_auto.in_flight_repos.contains(&repo_path));
+                    core.repo_settings.entry(repo_path.clone()).or_default().linear =
+                        Some(LinearRepoConfig {
+                            auto_pickup: Some(true),
+                            in_progress_status: Some("Working".into()),
+                            ..Default::default()
+                        });
+                    core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+                    core.trigger_linear_pickup_for_repo(&repo_path, false, cx);
+                    assert_eq!(core.linear_auto.due_now.get(&repo_path), Some(&true));
+                    mid_ran_task.store(true, Ordering::SeqCst);
+                });
+            })
+            .detach();
+            core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+        });
+        wait_for_poll(&view, &repo, cx);
+        assert!(mid_ran.load(Ordering::SeqCst), "mid-check trigger ran");
+
+        assert_eq!(state(&fake, "API-1"), "Working");
+        assert_eq!(shown_errors(&view, &repo, cx), None);
+        let claim_lookups = fake
+            .requests()
+            .iter()
+            .filter(|req| req.body.contains("query IssueWithStates("))
+            .count();
+        assert_eq!(claim_lookups, 2, "the queued Check Now must retry API-1");
+        core.read_with(cx, |core, _| {
+            assert!(core.active_ticket_identifiers(&repo.id).contains("API-1"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn queued_rechecks_during_a_check_honor_forget_errors_toggle_and_pause(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let (fake, repo) = connect(&view, cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        add_failing_issue(&fake, "API");
+
+        let count =
+            |needle: &str| fake.requests().iter().filter(|req| req.body.contains(needle)).count();
+
+        // Run `while_running` on AppCore after the check reaches IssueWithStates
+        // (so it fails on API-1) and before its completion callback runs, then
+        // wait for all queued checks to finish.
+        fn run_during_check(
+            view: &gpui_kit::Entity<AppView>,
+            core: &gpui_kit::Entity<super::AppCore>,
+            fake: &FakeLinear,
+            repo: &SourceRepo,
+            cx: &mut gpui_kit::VisualTestContext,
+            while_running: impl FnOnce(&mut super::AppCore, &mut gpui_kit::Context<super::AppCore>)
+            + 'static,
+        ) {
+            let (at_tx, at_rx) = futures::channel::oneshot::channel();
+            fake.before_answering("query IssueWithStates(", move || {
+                let _ = at_tx.send(());
+            });
+            let mid_ran = Arc::new(AtomicBool::new(false));
+            let mid_ran_task = mid_ran.clone();
+            let repo_path = repo.path.clone();
+            core.update(cx, |core, cx| {
+                cx.spawn(async move |this, cx| {
+                    let _ = at_rx.await;
+                    let _ = this.update(cx, |core, cx| {
+                        assert!(core.linear_auto.in_flight_repos.contains(&repo_path));
+                        while_running(core, cx);
+                        mid_ran_task.store(true, Ordering::SeqCst);
+                    });
+                })
+                .detach();
+                core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+            });
+            wait_for_poll(view, repo, cx);
+            assert!(mid_ran.load(Ordering::SeqCst), "mid-check action ran");
+        }
+
+        core.update(cx, |core, _| {
+            let mut settings = core.repo_settings.get(&repo.path).cloned().unwrap_or_default();
+            settings.linear = Some(LinearRepoConfig {
+                auto_pickup: Some(true),
+                max_concurrent: Some(1),
+                ..Default::default()
+            });
+            core.manager
+                .as_ref()
+                .unwrap()
+                .lock()
+                .save_repo_settings(&repo.path, &settings)
+                .unwrap();
+            core.repo_settings.insert(repo.path.clone(), settings);
+        });
+
+        // 1. A non-forgetting recheck (such as after archiving a worktree)
+        //    queued during a check must still skip the ticket that failed in it.
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.trigger_linear_pickup_for_repo(&repo_path, false, cx);
+        });
+        assert_eq!(count("query Issues("), 2, "the queued recheck ran");
+        assert_eq!(count("query IssueWithStates("), 1, "API-1 stayed skipped");
+        assert!(
+            shown_errors(&view, &repo, cx)
+                .is_some_and(|err| err.starts_with("API-1: Linear team API has no ")),
+            "API-1's error must remain shown"
+        );
+
+        // 2. A non-forgetting trigger followed by Check Now during a check
+        //    upgrades the queued recheck to forget errors and retry API-1.
+        let before_claims = count("query IssueWithStates(");
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.trigger_linear_pickup_for_repo(&repo_path, false, cx);
+            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+        });
+        assert_eq!(count("query IssueWithStates(") - before_claims, 2);
+
+        // 3. Toggling pickup off and back on in the sidebar during a check also
+        //    retries the ticket that failed in the running check.
+        let before_claims = count("query IssueWithStates(");
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.set_repo_linear_auto_pickup(repo_path.clone(), false, cx).unwrap();
+            core.set_repo_linear_auto_pickup(repo_path, true, cx).unwrap();
+        });
+        eventually(cx, "sidebar auto-pickup save finishes", |cx| {
+            core.read_with(cx, |core, _| !core.linear_auto.saving_auto_pickup.contains(&repo.path))
+        });
+        assert_eq!(count("query IssueWithStates(") - before_claims, 2);
+
+        // 4. Pausing after requesting Check Now during a check keeps the
+        //    running check's failure instead of wiping it while paused.
+        let before_claims = count("query IssueWithStates(");
+        let repo_path = repo.path.clone();
+        run_during_check(&view, &core, &fake, &repo, cx, move |core, cx| {
+            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+            core.set_auto_pickup_paused(IssueTracker::Linear, true, cx);
+        });
+        assert_eq!(count("query IssueWithStates(") - before_claims, 1);
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.linear_auto.status[&repo.path]
+                    .error_text()
+                    .is_some_and(|err| err.starts_with("API-1: Linear team API has no ")),
+                "pausing must preserve the error from the finished check"
+            );
+            assert!(!core.linear_auto.due_now.contains_key(&repo.path));
+        });
+    }
+
+    #[gpui_kit::test]
     fn why_an_agent_could_not_be_started_is_not_shown_once_its_worktree_waits_no_longer(
         cx: &mut TestAppContext,
     ) {
@@ -4536,7 +4753,7 @@ mod tests {
                 .unwrap();
                 // Test F5: poll_linear_auto must not discard due_now while repo is in flight.
                 core.linear_auto.in_flight_repos.insert(repo.path.clone());
-                core.linear_auto.due_now.insert(repo.path.clone());
+                core.linear_auto.queue_due_now(repo.path.clone(), false);
                 let cfg = LinearRepoConfig {
                     auto_pickup: Some(true),
                     available_status: Some("ready".into()),
@@ -4554,7 +4771,7 @@ mod tests {
                 core.repo_settings.insert(repo.path.clone(), settings);
                 core.poll_linear_auto(cx);
                 assert!(
-                    core.linear_auto.due_now.contains(&repo.path),
+                    core.linear_auto.due_now.contains_key(&repo.path),
                     "due_now must stay queued while poll is in flight"
                 );
                 core.linear_auto.in_flight_repos.remove(&repo.path);

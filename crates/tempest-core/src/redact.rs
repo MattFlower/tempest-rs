@@ -6,6 +6,7 @@
 //! on a line of its own, is not found.
 
 use std::borrow::Cow;
+use std::net::Ipv6Addr;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -22,9 +23,10 @@ use regex::Regex;
 /// To be given what was said as it was: once [`without_sign_ins`] has been
 /// over it, a query with an `@` in it cannot be told from a machine's name.
 pub fn without_secrets(said: &str) -> String {
-    let said: String =
-        said.split_inclusive('\n').map(|line| without_secrets_at_sign(line, false)).collect();
-    let said = without_sign_ins(&said);
+    let said: String = said
+        .split_inclusive('\n')
+        .map(|line| without_sign_in_and_at_secrets(line, false))
+        .collect();
     hide_queries_and_tokens(&said, false)
 }
 
@@ -32,8 +34,7 @@ pub fn without_secrets(said: &str) -> String {
 /// prose: addresses do not end at spaces, quotes, angle brackets, backticks or
 /// line breaks.
 fn without_secrets_whole(path: &str) -> String {
-    let said = without_secrets_at_sign(path, true);
-    let said = without_sign_ins_in_line(&said);
+    let said = without_sign_in_and_at_secrets(path, true);
     hide_queries_and_tokens(&said, true)
 }
 
@@ -143,41 +144,57 @@ fn address_end(text: &str) -> usize {
     }
 }
 
-/// A line with `…` for what follows its last `@`, where that is in an address
-/// but does not end its sign-in: in its query or fragment, or in a part of its
-/// path that looks like a token. [`without_sign_ins`] leaves out all before that
-/// `@`, and what follows would then pass for the name of a machine.
-fn without_secrets_at_sign(line: &str, whole: bool) -> Cow<'_, str> {
-    let Some((before, after)) = line.rsplit_once('@') else {
+/// Hide the sign-in of the first address on `line` up to its matching `@`
+/// ([`sign_in_at`]), first replacing any secret after that `@` (in a query,
+/// fragment or token-like path segment, or a query after an earlier `ssh://`)
+/// that would otherwise pass for a machine's name once everything before `@`
+/// is collapsed.
+fn without_sign_in_and_at_secrets(line: &str, whole: bool) -> Cow<'_, str> {
+    let Some((first, at)) = sign_in_at(line, whole) else {
         return Cow::Borrowed(line);
     };
+    let (before, after) = (&line[..at], &line[at + 1..]);
     let word =
         if whole { before } else { before.rsplit(char::is_whitespace).next().unwrap_or_default() };
     let end_of = |text: &str| if whole { text.len() } else { address_end(text) };
-    if let Some(address) = address_that_may_ask(word, whole) {
+    let cleaned_after = if let Some(address) = address_that_may_ask(word, whole) {
         let after_end = end_of(after);
         if address.contains(['?', '#']) {
-            return Cow::Owned(format!("{before}@…{}", &after[after_end..]));
+            Cow::Owned(format!("…{}", &after[after_end..]))
+        } else {
+            let seg_end = after[..after_end].find(['/', '?', '#']).unwrap_or(after_end);
+            let is_token = address.rsplit_once('/').is_some_and(|(_, part)| {
+                looks_like_token(&format!("{part}@{}", &after[..seg_end]))
+            });
+            if is_token {
+                // If an earlier `ssh://` is on the line, collapsing across this
+                // address's scheme would hide its scheme, so clean its rest now.
+                let tail = without_query_and_tokens(&after[seg_end..after_end]);
+                Cow::Owned(format!("…{tail}{}", &after[after_end..]))
+            } else {
+                clean_after_sign_in(before, after, end_of)
+            }
         }
-        let seg_end = after[..after_end].find(['/', '?', '#']).unwrap_or(after_end);
-        let is_token = address
-            .rsplit_once('/')
-            .is_some_and(|(_, part)| looks_like_token(&format!("{part}@{}", &after[..seg_end])));
-        if is_token {
-            // If an earlier `ssh://` is on the line, [`without_sign_ins`] will
-            // collapse across this address's scheme, so clean its rest now.
-            let tail = without_query_and_tokens(&after[seg_end..after_end]);
-            return Cow::Owned(format!("{before}@…{tail}{}", &after[after_end..]));
-        }
-    }
-    // It ends a sign-in. [`without_sign_ins`] puts what follows after the first
-    // scheme of the line, and if that is ssh, its query would pass for a path.
+    } else {
+        clean_after_sign_in(before, after, end_of)
+    };
+    Cow::Owned(format!("{}…@{cleaned_after}", &line[..first.after]))
+}
+
+/// Clean what follows `@` when `@` ends a sign-in: collapsing puts what follows
+/// after the first scheme of the line, and if that is ssh, a query here would
+/// pass for a path.
+fn clean_after_sign_in<'a>(
+    before: &str,
+    after: &'a str,
+    end_of: impl Fn(&str) -> usize,
+) -> Cow<'a, str> {
     match address_starts(before).filter(|start| !start.is_single_slash_path()).last() {
         Some(start) if !has_only_a_path(start.scheme) => {
             let (address, rest) = after.split_at(end_of(after));
-            Cow::Owned(format!("{before}@{}{rest}", without_query_and_tokens(address)))
+            Cow::Owned(format!("{}{rest}", without_query_and_tokens(address)))
         }
-        _ => Cow::Borrowed(line),
+        _ => Cow::Borrowed(after),
     }
 }
 
@@ -342,19 +359,188 @@ pub fn without_secrets_in_path(path: &str) -> String {
 }
 
 /// What git said, with `…` for all between the start of an address and the
-/// last `@` of its line. That can be more than a sign-in, but a password
-/// someone typed in unescaped can have anything in it, spaces too.
+/// last `@` on its line that can end a sign-in ([`sign_in_at`]). That can be
+/// more than a sign-in, because a password typed in unescaped can have
+/// anything in it, spaces too; an `@` that starts a word (such as a scoped
+/// package name `@team/tool`) is skipped unless an earlier address on the line
+/// looks like an unclosed sign-in.
 pub(crate) fn without_sign_ins(said: &str) -> String {
     said.split_inclusive('\n').map(without_sign_ins_in_line).collect()
 }
 
 fn without_sign_ins_in_line(line: &str) -> String {
-    match (address_starts(line).next(), line.rfind('@')) {
-        (Some(start), Some(at)) if start.after <= at => {
-            format!("{}…{}", &line[..start.after], &line[at..])
-        }
-        _ => line.to_owned(),
+    match sign_in_at(line, false) {
+        Some((start, at)) => format!("{}…{}", &line[..start.after], &line[at..]),
+        None => line.to_owned(),
     }
+}
+
+/// The first address start and the last `@` on `line` that can end a sign-in.
+///
+/// In a standalone path (`whole`), any `@` after the first address counts.
+/// In prose, an `@` that starts a word (like ` @team/tool`, ` '@team/tool'`,
+/// or ` @team/tool@1.2.3`) does not, unless an earlier address on the line looks
+/// like an unclosed sign-in (such as `https://user:pass `) with no `@` before
+/// it to close it.
+fn sign_in_at(line: &str, whole: bool) -> Option<(AddressStart<'_>, usize)> {
+    let first = address_starts(line).next()?;
+    if whole {
+        let at = line.rfind('@').filter(|&at| first.after <= at)?;
+        return Some((first, at));
+    }
+    let at = line
+        .rmatch_indices('@')
+        .map(|(at, _)| at)
+        .take_while(|&at| first.after <= at)
+        .find(|&at| !is_word_at(line, at) || has_unclosed_sign_in(line, at))?;
+    Some((first, at))
+}
+
+/// Whether the `@` at `at` in `line` starts a whitespace-delimited word (with
+/// optional opening quotes, brackets, or ANSI SGR color codes, like
+/// ` @team/tool`, ` '@team/tool'`, or ` \x1b[36m@team/tool`), or is a later `@`
+/// inside such a word (like ` @team/tool@1.2.3`) with no address starting
+/// inside that word.
+fn is_word_at(line: &str, at: usize) -> bool {
+    let before = &line[..at];
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let word = strip_word_prefixes(word);
+    word.is_empty() || (word.starts_with('@') && address_starts(word).next().is_none())
+}
+
+/// Strip leading opening delimiters and ANSI SGR color sequences (`\x1b[...m`)
+/// from `text`.
+fn strip_word_prefixes(mut text: &str) -> &str {
+    loop {
+        let next = text.trim_start_matches(['\'', '"', '(', '[', '{', '`', '<']);
+        if let Some(after_sgr) = strip_leading_sgr(next) {
+            text = after_sgr;
+        } else {
+            return next;
+        }
+    }
+}
+
+/// Strip one leading ANSI SGR sequence (`\x1b[0-9;]*m`) from `text`.
+fn strip_leading_sgr(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("\x1b[")?;
+    let end = rest.bytes().position(|b| !(b.is_ascii_digit() || b == b';'))?;
+    (rest.as_bytes()[end] == b'm').then(|| &rest[end + 1..])
+}
+
+/// Whether `text` contains anything besides whitespace, opening delimiters, and
+/// ANSI SGR color sequences.
+fn has_non_delimiter_text(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || "'\"([<{`".contains(c));
+        if let Some(after_sgr) = strip_leading_sgr(text) {
+            text = after_sgr;
+            continue;
+        }
+        return !text.is_empty();
+    }
+}
+
+/// Whether any address starting before `at` looks like an unclosed sign-in
+/// (for instance `https://user:pass `, `https://deploy:8080 `, a bare token
+/// ending in a space, or a password containing `@` and ending in a space) with
+/// no earlier `@` before `at` followed by a recognizable host and intervening
+/// words to close it.
+fn has_unclosed_sign_in(line: &str, at: usize) -> bool {
+    let before = &line[..at];
+    address_starts(before).any(|start| {
+        let tail = &before[start.after..];
+        let closed = is_closed_address(start.scheme, tail)
+            || tail
+                .match_indices('@')
+                .any(|(i, _)| is_closed_address(start.scheme, &tail[i + 1..]));
+        !closed
+    })
+}
+
+/// Whether `text` starts with a recognizable host (or `file:///`) followed by
+/// at least one non-delimiter word before the end of `text`.
+fn is_closed_address(scheme: &str, text: &str) -> bool {
+    let token = text.split(char::is_whitespace).next().unwrap_or_default();
+    let between = &text[token.len()..];
+    has_non_delimiter_text(between) && starts_with_valid_host(scheme, token)
+}
+
+/// Whether `token` (the first non-whitespace run right after `scheme://` or
+/// `scheme:/`) begins with a recognizable host (and optional port) before its
+/// path, query, fragment or end.
+fn starts_with_valid_host(scheme: &str, token: &str) -> bool {
+    if scheme.eq_ignore_ascii_case("file") && token.starts_with('/') {
+        return true;
+    }
+    let mut end = token.find(['/', '?', '#']).unwrap_or(token.len());
+    for (i, c) in token[..end].char_indices() {
+        let rest = &token[i + c.len_utf8()..end];
+        let closes_address = match c {
+            '\'' | '"' | '`' | '>' => !rest.starts_with(char::is_alphanumeric),
+            '<' => rest.starts_with('/'),
+            '\x1b' => strip_leading_sgr(&token[i..end])
+                .is_some_and(|after| !after.starts_with(char::is_alphanumeric)),
+            _ => false,
+        };
+        if closes_address {
+            end = i;
+            break;
+        }
+    }
+    let mut authority = &token[..end];
+    while let Some(last) = authority.chars().next_back() {
+        let strip = matches!(last, ',' | ';' | ')' | '}')
+            || (last == ']' && !authority.starts_with('['))
+            || (last == '.' && !authority.ends_with(".."));
+        if !strip {
+            break;
+        }
+        authority = &authority[..authority.len() - last.len_utf8()];
+    }
+    authority == "…" || is_valid_host_port(authority)
+}
+
+/// Whether `authority` is a recognizable `host` or `host:port` (bracketed IPv6,
+/// `localhost`, or a dotted hostname/IPv4 without token-like labels) rather
+/// than a `user:password` or bare token.
+fn is_valid_host_port(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match after.strip_prefix(':') {
+            Some(port) => is_valid_port(port),
+            None => after.is_empty(),
+        };
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) if is_valid_port(port) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && !looks_like_token(label)
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 pub(crate) fn is_over_ssh(scheme: &str) -> bool {

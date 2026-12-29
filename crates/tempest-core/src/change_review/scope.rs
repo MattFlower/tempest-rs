@@ -62,7 +62,11 @@ pub(super) fn git(worktree: &Path, git_binary: &Path, args: &[&str]) -> Result<S
         return Err(format!("git {} took too long.", args.first().unwrap_or(&"")));
     }
     if ran.exit_code != Some(0) {
-        return Err(format!("git {} failed: {}", args.first().unwrap_or(&""), ran.stderr.trim()));
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            crate::redact::without_secrets_in_output(&ran.stderr).trim()
+        ));
     }
     Ok(ran.stdout)
 }

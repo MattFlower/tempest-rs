@@ -907,13 +907,23 @@ fn run_error(error: HcError, id: &str, machine: Option<&str>) -> ControlError {
     ControlError { agent_may_be_running: true, ..failed(message) }
 }
 
+/// Clean a message for display or agent delivery: hide secrets before
+/// stripping escape sequences and control characters, and hide secrets again
+/// before converting bare `\r` into `\n` so neither escape sequences inside a
+/// scheme nor a carriage return inside a sign-in can bypass redaction.
+fn clean_message(text: &str) -> String {
+    let hidden = tempest_core::redact::without_secrets_in_output(text);
+    let plain = crate::text::strip_escapes_and_controls(&hidden);
+    tempest_core::redact::without_secrets_in_output(&plain).replace('\r', "\n")
+}
+
 /// Why a fan-out run ended early (`message`), and of which contestants `unsure`
 /// told that they may be running: whoever asked is not shown the run. Each is
 /// cleaned by itself: an escape sequence one does not end would take the rest
 /// with it where the whole is cleaned.
 pub fn cut_short_message(message: String, unsure: &[String]) -> String {
     let parts = std::iter::once(&message).chain(unsure);
-    parts.map(|part| sanitize_message(part)).collect::<Vec<_>>().join("\n")
+    parts.map(|part| clean_message(part)).collect::<Vec<_>>().join("\n")
 }
 
 /// [`cut_short_message`] as an error.
@@ -2659,7 +2669,7 @@ impl Control {
                         String::new()
                     };
                     // As in `cut_short_message`, for the note that follows.
-                    let reason = sanitize_message(&error);
+                    let reason = clean_message(&error);
                     return Err(cut_short(
                         400,
                         "workspace_create_failed",
@@ -5275,5 +5285,22 @@ os.fsync = slow
         assert_eq!(bracketed_paste_setting(b"\x1b[?1049;2004;25h\x1b[?25l"), Some(true));
         assert_eq!(bracketed_paste_setting(b"\x1b[?20041h\x1b[?12004h"), None);
         assert_eq!(bracketed_paste_setting(b"\x1b[?2004"), None);
+    }
+
+    #[test]
+    fn cut_short_message_hides_sign_ins_even_across_escape_sequences() {
+        let shown = super::cut_short_message(
+            "git worktree add failed: https:\x1b[0m//build:s3cret@forge.test/repo".into(),
+            &[
+                "https://other:p4ss@forge.test/wt".into(),
+                "fatal: https://build:cr-pass\r@forge.test/repo".into(),
+                "fatal: https:\x1b[0m//build:both-pass\r@forge.test/repo".into(),
+            ],
+        );
+        for leaked in ["s3cret", "p4ss", "cr-pass", "both-pass"] {
+            assert!(!shown.contains(leaked), "leaked {leaked:?} in: {shown}");
+        }
+        assert!(shown.contains("https://…@forge.test/repo"), "{shown}");
+        assert!(shown.contains("https://…@forge.test/wt"), "{shown}");
     }
 }

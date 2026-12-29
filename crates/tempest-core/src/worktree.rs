@@ -26,7 +26,7 @@ use crate::config::{
     AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder,
     load_repo_paths, save_repo_paths, to_pretty_json, write_atomic,
 };
-use crate::redact::{without_secrets_in_output, without_secrets_in_path, without_sign_ins};
+use crate::redact::{without_secrets_in_output, without_secrets_in_path};
 use crate::types::{SUBMODULE_COMMITS, UNCOMMITTED_CHANGES, VcsType};
 use crate::vcs::{
     BaseSpec, BranchAt, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
@@ -208,7 +208,7 @@ impl PrCheckoutStore {
 fn origin_name(git: &Tool, repo_path: &str) -> Result<Option<String>, String> {
     let names = git.output(&["remote"], Path::new(repo_path)).map_err(|error| error.to_string())?;
     if names.code != 0 {
-        return Err(format!("git remote failed: {}", without_sign_ins(names.stderr.trim())));
+        return Err(format!("git remote failed: {}", names.stderr.trim()));
     }
     let names: Vec<&str> =
         names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
@@ -232,7 +232,7 @@ pub fn read_origin_url(git: &Tool, repo_path: &str) -> Result<Option<String>, St
         .map_err(|error| error.to_string())?;
     // 1 is for one that is not set.
     if !matches!(url.code, 0 | 1) {
-        return Err(format!("git config failed: {}", without_sign_ins(url.stderr.trim())));
+        return Err(format!("git config failed: {}", url.stderr.trim()));
     }
     let url = printed_remote_url(&url.stdout).map(|url| url.trim().to_owned());
     Ok(url.filter(|url| !url.is_empty()))
@@ -4625,5 +4625,45 @@ mod tests {
             manager.refresh_worktrees(&repo.id);
             assert_eq!(manager.repos().last().unwrap().can_have_host_worktrees(), !colocated);
         }
+    }
+
+    #[test]
+    fn archive_and_create_worktree_errors_hide_git_sign_ins() {
+        let fixture = Fixture::new();
+        let repo_dir = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_dir.to_str().unwrap()).unwrap();
+        let wt = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
+
+        // An archive script sets `core.bare` to an address with a sign-in;
+        // the next Git command fails naming that value, and the error shown
+        // to the user must hide the sign-in.
+        manager
+            .save_repo_settings(
+                &repo.path,
+                &RepoSettings {
+                    archive_script: "git config core.bare 'https://build:s3cret@forge.test/repo'"
+                        .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let archive_err =
+            manager.archive_worktree_checked(&wt.worktree.id, None, false, None).unwrap_err();
+        assert!(
+            !archive_err.0.contains("s3cret"),
+            "archive error leaked password: {}",
+            archive_err.0
+        );
+        assert!(archive_err.0.contains("https://…@forge.test/repo"), "{}", archive_err.0);
+
+        // `create_worktree_at` (used by fan-out) also hides the sign-in when
+        // `git worktree add` fails with the broken config value.
+        let base_commit = "1111111111111111111111111111111111111111";
+        let create_err = manager
+            .create_worktree_at(&repo.id, "contestant-1", "contestant-1", base_commit)
+            .unwrap_err();
+        assert!(!create_err.0.contains("s3cret"), "create_worktree_at leaked: {}", create_err.0);
+        assert!(create_err.0.contains("https://…@forge.test/repo"), "{}", create_err.0);
     }
 }

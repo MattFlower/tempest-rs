@@ -676,9 +676,9 @@ impl<'a> GitChanges<'a> {
         let (code, stdout, stderr) = self.output_raw_bounded(args, max_bytes)?;
         if code != 0 {
             return Err(VcsError::new(format!(
-                "git {} failed (exit {code}): {}",
-                args.join(" "),
-                stderr.trim()
+                "{} failed (exit {code}): {}",
+                super::redacted_command("git", args),
+                crate::redact::without_secrets_in_output(&stderr).trim()
             )));
         }
         Ok(stdout)
@@ -713,11 +713,12 @@ impl<'a> GitChanges<'a> {
     fn run_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<String, VcsError> {
         let output = self.output_with_stdin(args, stdin)?;
         if output.code != 0 {
-            let reason = output.stderr.trim();
+            let cleaned = crate::redact::without_secrets_in_output(&output.stderr);
+            let reason = cleaned.trim();
             return Err(VcsError::new(if reason.is_empty() {
-                format!("git {} failed (exit {})", args.join(" "), output.code)
+                format!("{} failed (exit {})", super::redacted_command("git", args), output.code)
             } else {
-                format!("git {} failed: {reason}", args.join(" "))
+                format!("{} failed: {reason}", super::redacted_command("git", args))
             }));
         }
         Ok(output.stdout)
@@ -751,10 +752,10 @@ impl<'a> GitChanges<'a> {
         let output = self.output(args)?;
         if output.code != 0 {
             return Err(VcsError::new(format!(
-                "git {} failed (exit {}): {}",
-                args.join(" "),
+                "{} failed (exit {}): {}",
+                super::redacted_command("git", args),
                 output.code,
-                output.stderr
+                crate::redact::without_secrets_in_output(&output.stderr)
             )));
         }
         Ok(output.stdout)
@@ -763,15 +764,22 @@ impl<'a> GitChanges<'a> {
     /// Run something whose failure is a message for the user, not an error.
     fn op(&self, args: &[&str], fallback: &str, both_streams: bool) -> OpResult {
         let output = self.output(args).map_err(|error| error.0)?;
-        let (stdout, stderr) = (output.stdout.trim(), output.stderr.trim());
         if output.code != 0 {
-            let said = [stderr, stdout].into_iter().find(|text| !text.is_empty());
-            return Err(said.unwrap_or(fallback).to_owned());
+            let said =
+                [&output.stderr, &output.stdout].into_iter().find(|text| !text.trim().is_empty());
+            return Err(said
+                .map(|text| crate::redact::without_secrets_in_output(text).trim().to_owned())
+                .unwrap_or_else(|| fallback.to_owned()));
         }
         Ok(if both_streams {
-            format!("{}{}", output.stdout, output.stderr).trim().to_owned()
+            let combined = format!(
+                "{}{}",
+                crate::redact::without_secrets_in_output(&output.stdout),
+                crate::redact::without_secrets_in_output(&output.stderr)
+            );
+            crate::redact::without_secrets_in_output(&combined).trim().to_owned()
         } else {
-            stdout.to_owned()
+            crate::redact::without_secrets_in_output(&output.stdout).trim().to_owned()
         })
     }
 
@@ -867,10 +875,11 @@ impl<'a> GitChanges<'a> {
         }
         let output = self.output(&args).map_err(|error| error.0)?;
         if output.code != 0 {
-            let said = [output.stderr.trim(), output.stdout.trim()]
-                .into_iter()
-                .find(|text| !text.is_empty());
-            return Err(said.unwrap_or("Commit failed").to_owned());
+            let said =
+                [&output.stderr, &output.stdout].into_iter().find(|text| !text.trim().is_empty());
+            return Err(said
+                .map(|text| crate::redact::without_secrets_in_output(text).trim().to_owned())
+                .unwrap_or_else(|| "Commit failed".to_owned()));
         }
         // "[main 1a2b3c4] message" or "[main (root-commit) 1a2b3c4] message"
         let hash = output.stdout.lines().next().and_then(|line| {
@@ -1544,7 +1553,7 @@ impl<'a> GitChanges<'a> {
                     last_err = Some(VcsError::new(format!(
                         "git merge-base HEAD {label} failed (exit {}): {}",
                         output.code,
-                        output.stderr.trim()
+                        crate::redact::without_secrets_in_output(&output.stderr).trim()
                     )));
                 }
                 Err(err) => last_err = Some(err),
@@ -2108,5 +2117,44 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflicted.rs\n\
         assert_eq!(summary, "1 commit since develop");
         let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(names, ["feat.txt"]);
+    }
+
+    #[test]
+    fn git_changes_hides_sign_ins_and_queries_in_failed_and_ok_ops() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("fake-git");
+        std::fs::write(
+            &shim,
+            concat!(
+                "#!/bin/sh\n",
+                "for arg; do\n",
+                "  case \"$arg\" in\n",
+                "    fetch) echo \"fatal: unable to access 'https://build:s3cret@forge.test/repo.git?token=q_secret': failed\" >&2; exit 128 ;;\n",
+                "    push) printf 'To https://build:s3cret'; printf '@forge.test/repo.git\\n' >&2; exit 0 ;;\n",
+                "    pull) echo \"stdout error https://build:s3cret@forge.test/repo.git\"; exit 1 ;;\n",
+                "  esac\n",
+                "done\n",
+                "exit 1\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tool = Tool::new("git", Some(shim.display().to_string()), PathResolver::default());
+        let changes = GitChanges::new(&tool, dir.path());
+
+        let fetch_err = changes.fetch_all().unwrap_err();
+        assert!(!fetch_err.contains("s3cret"), "{fetch_err}");
+        assert!(!fetch_err.contains("q_secret"), "{fetch_err}");
+        assert!(fetch_err.contains("https://…@forge.test/repo.git?…"), "{fetch_err}");
+
+        let push_ok = changes.push().unwrap();
+        assert!(!push_ok.contains("s3cret"), "{push_ok}");
+        assert!(push_ok.contains("https://…@forge.test/repo.git"), "{push_ok}");
+
+        let pull_err = changes.pull().unwrap_err();
+        assert!(!pull_err.contains("s3cret"), "{pull_err}");
+        assert!(pull_err.contains("https://…@forge.test/repo.git"), "{pull_err}");
     }
 }

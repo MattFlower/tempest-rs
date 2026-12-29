@@ -489,8 +489,17 @@ fn run_local_git(cwd: &Path, args: &[&str]) -> Result<(Option<i32>, Vec<u8>, Str
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
-    let out = cmd.output().map_err(|error| format!("Could not run git: {error}"))?;
-    Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+    let out = cmd.output().map_err(|error| {
+        format!(
+            "Could not run git: {}",
+            crate::redact::without_secrets_in_output(&error.to_string())
+        )
+    })?;
+    Ok((
+        out.status.code(),
+        out.stdout,
+        crate::redact::without_secrets_in_output(&String::from_utf8_lossy(&out.stderr)),
+    ))
 }
 
 fn run_local_git_os<I, S>(
@@ -511,8 +520,17 @@ where
     if let Some(idx) = index_override {
         cmd.env("GIT_INDEX_FILE", idx);
     }
-    let out = cmd.output().map_err(|error| format!("Could not run git: {error}"))?;
-    Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+    let out = cmd.output().map_err(|error| {
+        format!(
+            "Could not run git: {}",
+            crate::redact::without_secrets_in_output(&error.to_string())
+        )
+    })?;
+    Ok((
+        out.status.code(),
+        out.stdout,
+        crate::redact::without_secrets_in_output(&String::from_utf8_lossy(&out.stderr)),
+    ))
 }
 
 fn run_local_git_ok(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -521,7 +539,9 @@ fn run_local_git_ok(cwd: &Path, args: &[&str]) -> Result<String, String> {
         return Ok(String::from_utf8_lossy(&stdout).into_owned());
     }
     let reason = if stderr.trim().is_empty() {
-        String::from_utf8_lossy(&stdout).trim().to_owned()
+        crate::redact::without_secrets_in_output(&String::from_utf8_lossy(&stdout))
+            .trim()
+            .to_owned()
     } else {
         stderr.trim().to_owned()
     };

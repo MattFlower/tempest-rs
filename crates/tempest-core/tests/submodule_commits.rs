@@ -939,6 +939,37 @@ fn work_in_ignored_repositories_is_found_here_and_on_a_host() {
             work(false, false),
         ),
         (
+            "a bare repository whose HEAD file is tracked while its folder is ignored",
+            "git init -q --bare vendor/cache.git
+             git -C ../lib push -q \"$PWD/vendor/cache.git\" main:refs/heads/only-here
+             git add -f vendor/cache.git/HEAD
+             git commit -q -m track-head",
+            work(true, false),
+        ),
+        (
+            "a bare repository whose symlink HEAD is tracked while its folder is ignored",
+            "git -c core.preferSymlinkRefs=true init -q --bare vendor/cache.git 2> /dev/null
+             git -C ../lib push -q \"$PWD/vendor/cache.git\" main:refs/heads/only-here
+             git --git-dir vendor/cache.git pack-refs --all
+             git add -f vendor/cache.git/HEAD
+             git commit -q -m track-symlink-head",
+            work(true, false),
+        ),
+        (
+            "an ignored non-repo HEAD file inside a folder whose name contains a tab",
+            "dir=$(printf 'vendor/build\\tcache')
+             mkdir -p \"$dir\"
+             echo not-a-git-repo > \"$dir/HEAD\"",
+            work(false, false),
+        ),
+        (
+            "a bare repository in an ignored folder whose name contains a tab",
+            "dir=$(printf 'vendor/real\\tcache.git')
+             git init -q --bare \"$dir\"
+             git -C ../lib push -q \"$PWD/$dir\" main:refs/heads/only-here",
+            work(true, false),
+        ),
+        (
             "a symlink in an ignored folder to a bare repository outside the worktree",
             "git clone -q --bare ../lib ../outside-bare-$$.git
              mkdir -p vendor

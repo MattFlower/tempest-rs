@@ -1252,6 +1252,8 @@ pub fn push_target(tools: &Tools, worktree: &Path, branch: &str) -> PushTarget {
 }
 
 fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<PushTarget> {
+    // A bookmark is shown with a mark when it has moved or is in conflict.
+    let branch = branch.trim_end_matches(['*', '?']);
     let is_git = !super::is_non_colocated_jj(worktree);
     let git = |args: &[&str]| match super::run_git_bounded(&tools.git, args, worktree) {
         Ok(output) if output.code == 0 => Some(output.stdout),
@@ -1282,13 +1284,11 @@ fn read_push_target(tools: &Tools, worktree: &Path, branch: &str) -> Option<Push
     let chosen = config_value(&config, &format!("branch.{branch}.pushremote"));
     let mut home = chosen.map_or(BranchHome::Unknown, |it| BranchHome::Remote(it.to_owned()));
     if home == BranchHome::Unknown && remotes.len() > 1 && worktree.join(".jj").is_dir() {
-        // A bookmark is shown with a mark when it has moved or is in conflict.
-        let bookmark = branch.trim_end_matches(['*', '?']);
-        let name = format!("exact:{bookmark}");
+        let name = format!("exact:{branch}");
         let mut args = vec!["--no-pager", "--color=never", "--ignore-working-copy"];
         args.extend(["bookmark", "list", "--all-remotes", "-T", BOOKMARK_REMOTES_TEMPLATE]);
         args.extend(["--", &name]);
-        home = bookmark_home(&jj(&args)?, bookmark);
+        home = bookmark_home(&jj(&args)?, branch);
     }
     if is_git && home == BranchHome::Unknown {
         home = branch_home_in_config(&config, branch);
@@ -3995,6 +3995,7 @@ mod tests {
         assert_eq!(push_target(&tools, root, "topic"), goes_to("acme/app"));
         git(&["config", "branch.topic.pushRemote", "fork"]);
         assert_eq!(push_target(&tools, root, "topic"), goes_to("me/app"));
+        assert_eq!(push_target(&tools, root, "topic*"), goes_to("me/app"), "as it is shown");
     }
 
     #[test]

@@ -747,6 +747,7 @@ impl AppCore {
             .map(|(path, _)| path.clone())
             .collect();
         let mut unbound = Vec::new();
+        let mut dropped = Vec::new();
         for path in known {
             let is_anothers = |url: &str| {
                 let key = pr_key(url);
@@ -782,6 +783,7 @@ impl AppCore {
                     self.pr_details.remove(&path);
                     self.schedule_save(cx);
                     cx.notify();
+                    dropped.push(key);
                 } else if !self.pr_work.is_polling(&key)
                     && self.pr_statuses.get(&key).is_none_or(|(asked, detail)| {
                         detail.is_none() && asked.elapsed() >= UNREADABLE_EVERY
@@ -799,6 +801,7 @@ impl AppCore {
                     self.discovered_branch_prs.remove(&path);
                 }
                 cx.notify();
+                dropped.extend(listed.iter().map(|url| pr_key(url)));
             }
             for url in watched {
                 if let Some(watch) = self.pr_watch.prs.get_mut(&url)
@@ -809,6 +812,22 @@ impl AppCore {
                     watch.merge_when_ready = false;
                     unbound.push(url);
                 }
+            }
+        }
+        // One watched for no worktree in particular is not merged either, nor do
+        // the defaults turn that on now that it is nobody's.
+        for key in dropped {
+            let detail = self.pr_statuses.get(&key).and_then(|(_, detail)| detail.as_ref());
+            if self.pr_worktree_path_for_detail(&key, detail).is_some() {
+                continue;
+            }
+            let watch = self.pr_watch.entry(&key);
+            if watch.worktree_path.is_none()
+                && (watch.merge_when_ready || !watch.defaults_opted_out)
+            {
+                watch.merge_when_ready = false;
+                watch.defaults_opted_out = true;
+                unbound.push(key);
             }
         }
         self.watches_were_unbound(&unbound, cx);
@@ -4756,6 +4775,17 @@ esac
                 core.pushed_branches.insert(wt.clone(), topic_to(target));
                 core.let_go_of_others_prs(cx);
                 assert_eq!(state(core), (false, false, false));
+            }
+            // Nor is one merged that was watched for no worktree, or not at all yet.
+            for is_watched in [true, false] {
+                set_up(core, false, cx);
+                core.pr_watch.entry(&url(1)).worktree_path = None;
+                if !is_watched {
+                    core.pr_watch.prs.remove(&url(1));
+                }
+                core.let_go_of_others_prs(cx);
+                let watch = core.pr_watch.get(&url(1));
+                assert!(!watch.merge_when_ready && watch.defaults_opted_out);
             }
             // With the session whose transcript could not be read closed, there is
             // nothing left to wait for.

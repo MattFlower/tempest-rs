@@ -379,6 +379,69 @@ fn a_busy_mac_is_still_said_to_be_when_herdr_core_stops_answering() {
     assert!(why.contains("the hosts could not be listed"), "{why}");
 }
 
+/// Nor when it says which hosts there are, but then nothing of the agents any
+/// more: they count as it told of them before, here and on the hosts.
+#[test]
+fn a_busy_mac_does_not_seem_free_when_its_agents_are_not_listed_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempest_hc::Spoilt;
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let worktree = |name: &str| CreateWorktreeParams { name: name.into(), ..Default::default() };
+    let with_agent = |name: &str| CreateWorktreeParams {
+        agent: Some(AgentKind::Claude),
+        prompt: Some("go".into()),
+        ..worktree(name)
+    };
+    // Only the agents that are open count: what was placed before does not.
+    let forget_placed = || {
+        std::fs::remove_file(scratch.dir.path().join("data/placement-reservations.json")).unwrap();
+    };
+    // The first listing of the agents after one of the hosts is spoilt.
+    let make = |params: CreateWorktreeParams, hosts: Option<Spoilt>, agents: Spoilt| {
+        let hosts_listed = AtomicBool::new(false);
+        let socket = scratch.core.spoiling_answers(move |method| match method {
+            "machine.list" => {
+                hosts_listed.store(true, Ordering::Relaxed);
+                hosts
+            }
+            "terminal.list" => hosts_listed.swap(false, Ordering::Relaxed).then_some(agents),
+            _ => None,
+        });
+        let mut control = scratch.control_through(HcClient::connect_socket(&socket).unwrap());
+        let made = control.create_worktree(params).unwrap();
+        forget_placed();
+        (made.machine, made.placement.unwrap_or_default())
+    };
+    assert_eq!(scratch.control().create_worktree(with_agent("one")).unwrap().machine, None);
+    forget_placed();
+
+    // What is wrong with the list of hosts is still said.
+    let nameless = Spoilt::Replaced(r#"{"machines":[{"target":"box"}]}"#);
+    for (name, agents) in [("two", Spoilt::Refused), ("three", Spoilt::Lost)] {
+        let (machine, why) = make(worktree(name), Some(nameless), agents);
+        assert_eq!(machine, None);
+        assert!(why.starts_with("This Mac is busy (1 agent working)"), "{name}: {why}");
+        assert!(why.contains("(not every host could be listed), so"), "{name}: {why}");
+    }
+    // Or that the host could not be asked either, once the connection is lost.
+    let (machine, why) = make(worktree("four"), None, Spoilt::Lost);
+    assert_eq!(machine, None);
+    assert!(why.starts_with("This Mac is busy (1 agent working)"), "{why}");
+    assert!(why.contains("(the load of box could not be read), so"), "{why}");
+
+    // A host that can be asked is chosen, until its own agent fills it.
+    let (machine, why) = make(with_agent("five"), None, Spoilt::Refused);
+    assert_eq!(machine.as_deref(), Some("box"), "{why}");
+    let (machine, why) = make(worktree("six"), None, Spoilt::Refused);
+    assert_eq!(machine, None);
+    assert!(why.starts_with("This Mac is busy (1 agent working)"), "{why}");
+    assert!(why.contains("keeps a clone of repo has room, so"), "{why}");
+}
+
 fn jj(dir: &Path, args: &[&str]) {
     let done = std::process::Command::new("jj").args(args).current_dir(dir).output().unwrap();
     assert!(done.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&done.stderr));

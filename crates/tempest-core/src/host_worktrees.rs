@@ -24,10 +24,15 @@ use crate::hosts::{
     fits_host_path, is_drive_path, is_full_path_there, join_remote_path, whole_drive,
 };
 use crate::issue::one_line;
-use crate::redact::{
-    has_only_a_path, is_over_ssh, looks_like_token, mixed_runs, percent_decode, without_sign_ins,
+#[cfg(test)]
+use crate::redact::without_sign_ins;
+pub use crate::redact::{
+    first_address_prefix_end, without_secrets, without_secrets_in_output, without_secrets_in_path,
 };
-pub use crate::redact::{without_secrets, without_secrets_in_output};
+use crate::redact::{
+    has_only_a_path, is_over_ssh, is_single_slash_scheme, looks_like_token, mixed_runs,
+    percent_decode,
+};
 use crate::types::VcsType;
 use crate::vcs::{GITLINK_HISTORY, Head, LogText};
 use crate::worktree::{is_valid_worktree_name, printed_remote_url, repo_slug};
@@ -1336,7 +1341,7 @@ pub fn list_again(
 
 /// What is said of a worktree in [`HostListing::unsure`].
 pub fn not_told(path: &str) -> String {
-    format!("The host did not say in time whose worktree {path} is")
+    format!("The host did not say in time whose worktree {} is", shown_host_path(path))
 }
 
 fn is_unsure(listing: &HostListing, path: &str) -> bool {
@@ -1648,8 +1653,7 @@ fn without_sign_in_parts(repo_path: &str) -> String {
 
 /// Whether a folder is called as an address starts, unlike the drive in `C:/app@2`.
 fn is_scheme(part: &str) -> bool {
-    let scheme = part.strip_suffix(':').unwrap_or_default().to_ascii_lowercase();
-    matches!(scheme.as_str(), "http" | "https" | "ssh" | "git" | "git+ssh" | "ftp" | "ftps")
+    part.strip_suffix(':').is_some_and(is_single_slash_scheme)
 }
 
 /// What an address asks for (`?access_token=…`), at the end of a folder's name.
@@ -1802,13 +1806,26 @@ pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cl
     }
 }
 
+/// A folder on a host, to be shown in a notice or timeout error: on one line,
+/// without secrets in any address (including single-slash or escaped forms, and
+/// across escape sequences) and without scheme-less sign-in or query path parts.
+fn shown_host_path(path: &str) -> String {
+    let hide = |text: &str| without_sign_in_parts(&without_secrets_in_path(text));
+    let shown = hide(&one_line(&hide(path)));
+    let starts_sequence = |c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c);
+    match first_address_prefix_end(&shown) {
+        Some(end) if path.contains(starts_sequence) => format!("{}…", &shown[..end]),
+        _ => shown,
+    }
+}
+
 fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
     match out.code {
         Some(0) => {}
         Some(_) => return Err(out.reason()),
         None => {
-            let dir = without_sign_ins(dir);
+            let dir = shown_host_path(dir);
             return Err(format!("Finding out where {dir} leads took too long"));
         }
     }
@@ -2475,9 +2492,20 @@ pub fn changes_since(
     Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
 }
 
-/// How many files in a working copy have changes that are not committed.
+/// Run in the repository with the path of a worktree: removes it by force, but prints
+/// `changed` and keeps it if it has changes ([`uncommitted_count`]). In one go, as a
+/// file can be saved between two commands for a host.
+const REMOVE_UNCHANGED_SCRIPT: &str = r#"
+changes=$(git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit
+if [ -n "$changes" ]; then echo changed; exit; fi
+exec git worktree remove --force -- "$1""#;
+
+/// How many files in a working copy have changes that are not committed, also
+/// those that the settings there leave out of `git status`.
 pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
-    git_ok(runner, worktree, &["status", "--porcelain"], SLOW)
+    // Not each file in a folder that is new: there can be more than a host may say.
+    let status = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
+    git_ok(runner, worktree, &status, SLOW)
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
@@ -2493,8 +2521,9 @@ pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usiz
 ///
 /// A submodule that was taken out of the index can still have its repository in its
 /// own directory, so those of the last commit are looked at too, and any repository
-/// that is untracked: of directories, `ls-files --others` lists no others. One of
-/// those with its repository elsewhere can be a worktree of another, which stays.
+/// that is untracked or ignored: of directories, `ls-files --others` lists no others.
+/// One of those with its repository elsewhere can be a worktree of another, which
+/// stays.
 ///
 /// A submodule can be told of twice: git keeps most in the worktree's `modules`,
 /// but one can have its repository in its own directory. The folders are written
@@ -2567,8 +2596,9 @@ checked_out() (
   printf 'S%s\0' "$links"
   {
     printf '%s\n' "$links" | LC_ALL=C sed "s/^[^$tab]*$tab//"
-    { in_it "$1" -c core.quotePath=false ls-files --others --exclude-standard || echo '"/'; } |
-      LC_ALL=C sed -n '/\/"\{0,1\}$/p'
+    for ignored in '' --ignored; do
+      in_it "$1" -c core.quotePath=false ls-files --others $ignored --exclude-standard || echo '"/'
+    done | LC_ALL=C sed -n '/\/"\{0,1\}$/p'
   } | LC_ALL=C sort -u |
     while IFS= read -r at; do
       case $at in '') continue ;; \"*) printf '!\0'; continue ;; esac
@@ -2608,8 +2638,8 @@ fn recorded_ever(
 }
 
 /// Whether removing a worktree would delete the only copy of commits or stashes
-/// made in a submodule, of which `git status` says nothing: the submodule's
-/// repository is deleted with it. As for one here
+/// made in a submodule or another repository in it, of which `git status` says
+/// nothing: that repository is deleted with it. As for one here
 /// ([`crate::vcs::VcsProvider::has_commits_only_in_submodules`]).
 pub fn has_commits_only_in_submodules(
     runner: &dyn HostRunner,
@@ -2696,8 +2726,10 @@ pub enum HostRemoval {
     /// Nothing. Git keeps one with uncommitted changes, and any with submodules.
     Unforced,
     /// Its uncommitted changes, but no commits or stashes that only a submodule
-    /// in it has.
+    /// or another repository in it has.
     WithChanges,
+    /// Those commits and stashes, but no uncommitted changes.
+    WithCommits,
     /// Everything.
     Forced,
 }
@@ -2708,8 +2740,9 @@ impl HostRemoval {
     /// that this could not be found out and any would be lost.
     pub fn agreed(changes: Option<bool>, submodules: Option<bool>) -> Self {
         match (changes, submodules) {
-            (Some(false), _) => HostRemoval::Unforced,
+            (Some(false), Some(false)) => HostRemoval::Unforced,
             (_, Some(false)) => HostRemoval::WithChanges,
+            (Some(false), _) => HostRemoval::WithCommits,
             _ => HostRemoval::Forced,
         }
     }
@@ -2753,18 +2786,38 @@ fn remove_worktree_and_say(
     if !listed.worktrees.iter().any(|listed| listed.path == worktree) {
         return Err(format!("{worktree} is not a worktree of {repo}"));
     }
-    // Made since the user was asked, or since it was looked for.
-    if removal == HostRemoval::WithChanges && has_commits_only_in_submodules(runner, worktree)? {
-        return Err("A submodule in it has commits or stashes that are on no remote branch. \
-                    Delete it again to be asked about them"
+    // Made since the user was asked, or since it was looked for. Git itself
+    // deletes a repository in a folder that is ignored without a word.
+    if matches!(removal, HostRemoval::Unforced | HostRemoval::WithChanges)
+        && has_commits_only_in_submodules(runner, worktree)?
+    {
+        return Err("A submodule or other repository in it has commits or stashes that are on no \
+                    remote branch. Delete it again to be asked about them"
             .to_owned());
     }
-    let mut args = vec!["worktree", "remove"];
-    if removal != HostRemoval::Unforced {
-        args.push("--force");
+    let changed =
+        || "It has uncommitted changes. Delete it again to be asked about them".to_owned();
+    if removal == HostRemoval::WithCommits && uncommitted_count(runner, worktree)? > 0 {
+        return Err(changed());
     }
-    args.extend(["--", worktree]);
-    git_ok(runner, repo, &args, SLOW)?;
+    let remove = |force: &[&str]| {
+        let args = [&["worktree", "remove"], force, &["--", worktree]].concat();
+        git_ok(runner, repo, &args, SLOW)
+    };
+    match removal {
+        HostRemoval::Unforced => remove(&[])?,
+        HostRemoval::WithChanges | HostRemoval::Forced => remove(&["--force"])?,
+        // Git itself refuses if it has changes by now. It also refuses one with
+        // submodules, and all that `--force` skips besides is that check.
+        HostRemoval::WithCommits => remove(&[]).or_else(|_| {
+            let argv = ["/bin/sh", "-c", REMOVE_UNCHANGED_SCRIPT, "sh", worktree];
+            let out = runner.run(&argv, Some(repo), SLOW)?;
+            match printed_by("worktree", out)? {
+                said if said.trim() == "changed" => Err(changed()),
+                said => Ok(said),
+            }
+        })?,
+    };
     let Some(branch) = delete_branch.filter(|branch| is_branch_name(branch)) else {
         return Ok(None);
     };
@@ -4579,6 +4632,69 @@ mod tests {
                 "'file:///srv/app','https://forge.test/app?token=s3cret'",
                 "'file:///srv/app','https://forge.test/app?…'",
             ),
+            // An address inside an `ssh://` or `file://` path is still redacted.
+            (
+                "ssh:///srv/https://example.test/app?token=t0k3n",
+                "ssh:///srv/https://example.test/app?…",
+            ),
+            (
+                "ssh:///srv/https://alice:s3cret@example.test/app?token=t0k3n",
+                "ssh://…@example.test/app?…",
+            ),
+            (
+                "ssh:///srv/https://example.test/a1b2c3d4@e5f6a7b8/app?token=t0k3n",
+                "ssh://…@…/app?…",
+            ),
+            (
+                "ssh:///srv/https://example.test/a1b2c3d4@e5f6a7b8/b1c2d3e4f5a6b7c8d9e0/app",
+                "ssh://…@…/…/app",
+            ),
+            ("ssh://box/srv/https://example.test/ssh:/a1b2c3d4@e5f6a7b8/app", "ssh://…@…/app"),
+            (
+                "ssh://box/srv/https://example.test/ssh:/me@other.test/app?token=t0k3n",
+                "ssh://…@other.test/app?…",
+            ),
+            (
+                "file:///srv/https://example.test/app?token=t0k3n",
+                "file:///srv/https://example.test/app?…",
+            ),
+            // Single-slash addresses for known schemes (as POSIX path normalisation leaves).
+            ("/srv/https:/alice:s3cret@example.test/app", "/srv/https:/…@example.test/app"),
+            ("/srv/https:/example.test/app?token=t0k3n", "/srv/https:/example.test/app?…"),
+            ("/srv/https:/example.test/a1b2c3d4e5f6a7b8c9d0/app", "/srv/https:/example.test/…/app"),
+            (
+                "/srv/HTTPS:/alice:s3cret@example.test/app?token=t0k3n",
+                "/srv/HTTPS:/…@example.test/app?…",
+            ),
+            ("/srv/https:/example.test/app?user=a@s3cret", "/srv/https:/…@…"),
+            ("/srv/https:/example.test/a1b2c3d4@e5f6a7b8/app", "/srv/https:/…@…/app"),
+            (
+                "ssh:///srv/https:/alice:s3cret@example.test/app?token=t0k3n",
+                "ssh://…@example.test/app?…",
+            ),
+            (
+                "ssh:///srv/https:/example.test/app?token=t0k3n",
+                "ssh:///srv/https:/example.test/app?…",
+            ),
+            (
+                "/srv/ssh:/alice:s3cret@example.test/a1b2c3d4e5f6a7b8c9d0/app",
+                "/srv/ssh:/…@example.test/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            // Drive letters, PATH entries, SCP hosts and arbitrary names before `:/` stay intact.
+            (
+                "C:/Users/me/a1b2c3d4e5f6a7b8c9d0/app?keep=1",
+                "C:/Users/me/a1b2c3d4e5f6a7b8c9d0/app?keep=1",
+            ),
+            (
+                "PATH=/usr/bin:/opt/a1b2c3d4e5f6a7b8c9d0/bin",
+                "PATH=/usr/bin:/opt/a1b2c3d4e5f6a7b8c9d0/bin",
+            ),
+            (
+                "git@forge.test:/a1b2c3d4e5f6a7b8c9d0/app",
+                "git@forge.test:/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            ("/srv/releases:/app@v2/web", "/srv/releases:/app@v2/web"),
+            ("file:/srv/a1b2c3d4e5f6a7b8c9d0/app.git", "file:/srv/a1b2c3d4e5f6a7b8c9d0/app.git"),
             // A name, and a path over ssh or on the machine, are left as they are.
             (
                 "fatal: repository 'https://forge.test/team/tempest-rs.git/' not found",
@@ -5062,6 +5178,25 @@ mod tests {
         assert!(remove_worktree(&runner, &repo, &home, HostRemoval::Forced, None).is_err());
     }
 
+    /// Has a file saved once git has refused to remove a worktree unforced, before
+    /// anything else is run.
+    struct SavedAfterRefusal<'a>(&'a Scratch, String);
+
+    impl HostRunner for SavedAfterRefusal<'_> {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            within: Duration,
+        ) -> Result<RunOutput, String> {
+            let out = self.0.run(argv, cwd, within)?;
+            if argv.starts_with(&["git", "worktree", "remove", "--"]) && !out.succeeded() {
+                std::fs::write(&self.1, "late\n").unwrap();
+            }
+            Ok(out)
+        }
+    }
+
     #[test]
     fn a_submodules_commits_go_with_a_worktree_only_if_that_was_agreed_to() {
         let (_dir, runner, remote) = fixture();
@@ -5113,6 +5248,22 @@ mod tests {
         assert_eq!(remove_worktree(&runner, &repo, &at, HostRemoval::Forced, None), Ok(None));
         assert!(!Path::new(&at).exists());
 
+        // Without changes, being told of what is stashed is enough. Git refuses to
+        // delete a submodule at first.
+        let at = make("told");
+        sh(&runner, &format!("{at}/own"), stash);
+        let removal = HostRemoval::agreed(Some(false), Some(true));
+        assert_eq!(remove_worktree(&runner, &repo, &at, removal, None), Ok(None));
+        assert!(!Path::new(&at).exists());
+
+        // A file that is saved right after git refused was not agreed to be lost.
+        let at = make("late");
+        sh(&runner, &format!("{at}/own"), stash);
+        let late = SavedAfterRefusal(&runner, format!("{at}/late.txt"));
+        let kept = remove_worktree(&late, &repo, &at, removal, None).unwrap_err();
+        assert!(kept.contains("uncommitted changes"), "{kept}");
+        assert!(Path::new(&at).join("late.txt").exists());
+
         // With none stashed, being told of the changes is enough.
         let at = make("changed");
         sh(&runner, &at, "echo draft > draft.txt");
@@ -5127,6 +5278,44 @@ mod tests {
         let removal = HostRemoval::WithChanges;
         assert!(remove_worktree(&runner, &repo, &at, removal, None).is_err());
         assert!(Path::new(&at).join("draft.txt").exists());
+    }
+
+    #[test]
+    fn a_stash_in_a_repository_that_is_ignored_keeps_a_clean_worktree() {
+        let (_dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        let (repo, at) = (format!("{home}/app"), format!("{home}/task"));
+        sh(
+            &runner,
+            &home,
+            &format!("git clone -q {remote} app && git -C app worktree add -q {at}"),
+        );
+        let script = format!(
+            "git clone -q {remote} in/own && echo in/ > .gitignore && git add . \
+             && git commit -q -m ignore && cd in/own && echo stashed > a.txt && git stash -q"
+        );
+        sh(&runner, &at, &script);
+        let look =
+            || (uncommitted_count(&runner, &at), has_commits_only_in_submodules(&runner, &at));
+        assert_eq!(look(), (Ok(0), Ok(true)));
+
+        // Git itself would delete it, and unforced.
+        let remove = |removal| remove_worktree(&runner, &repo, &at, removal, None);
+        for changes in [Some(false), Some(true), None] {
+            let kept = remove(HostRemoval::agreed(changes, Some(false))).unwrap_err();
+            assert!(kept.contains("commits or stashes"), "{changes:?}: {kept}");
+        }
+        // Being told of it is not being told of changes, also of those that the
+        // settings there hide.
+        sh(&runner, &at, "git config status.showUntrackedFiles no && echo draft > draft.txt");
+        assert_eq!(look(), (Ok(1), Ok(true)));
+        for told in [Some(true), None] {
+            let kept = remove(HostRemoval::agreed(Some(false), told)).unwrap_err();
+            assert!(kept.contains("uncommitted changes"), "{told:?}: {kept}");
+        }
+        sh(&runner, &at, "rm draft.txt");
+        assert_eq!(remove(HostRemoval::agreed(Some(false), Some(true))), Ok(None));
+        assert!(!Path::new(&at).exists());
     }
 
     /// Not every filesystem has such names, so what a host with one says is made up.
@@ -5357,8 +5546,52 @@ mod tests {
             (r"https://a.test https:\/\/b.test/?pin=@……", "https://…@…"),
             ("https://a.test/?b=\"x://c@s3cret", "https://…@…"),
             ("https://a.test/?b=<ssh://c@s3cret", "https://…@…"),
+            // Single-slash addresses with JSON-escaped slashes.
+            (r"/srv/https:\/alice:s3cret@example.test\/app", "/srv/https:/…@example.test/app"),
+            (r"/srv/https:\/example.test\/app?token=t0k3n", "/srv/https:/example.test/app?…"),
+            (r"/srv/https:\/a.test\/b", r"/srv/https:\/a.test\/b"),
+            (r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app", r"C:\/Users\/a1b2c3d4e5f6a7b8c9d0\/app"),
         ] {
             assert_eq!(without_secrets_in_output(said), shown, "{said}");
+        }
+
+        // Standalone paths: addresses do not stop at spaces, quotes, brackets or line breaks.
+        for (path, shown) in [
+            (
+                "/srv/https://example.test/my team/repo?token=t0k3n",
+                "/srv/https://example.test/my team/repo?…",
+            ),
+            (
+                "/srv/https:/alice:s3cret@example.test/my team/repo?token=t0k3n",
+                "/srv/https:/…@example.test/my team/repo?…",
+            ),
+            (
+                "/srv/https://example.test/my \"team\"/repo?token=t0k3n",
+                "/srv/https://example.test/my \"team\"/repo?…",
+            ),
+            ("/srv/https://example.test/my team/app?user=a@s3 cret", "/srv/https://…@…"),
+            ("/srv/https://example.test/my team/a1b2c3d4@e5f6a7b8/app", "/srv/https://…@…/app"),
+            ("/srv/https://example.test/app\n?token=t0k3n", "/srv/https://example.test/app\n?…"),
+            ("/srv/https://alice:s3cret\n@example.test/app", "/srv/https://…@example.test/app"),
+            (
+                r"/srv/https:\/example.test\/my team\/app?token=t0k3n",
+                "/srv/https:/example.test/my team/app?…",
+            ),
+            (
+                "ssh:///srv/https://example.test/my team/repo?token=t0k3n",
+                "ssh:///srv/https://example.test/my team/repo?…",
+            ),
+            (
+                "ssh://box/srv/my team/a1b2c3d4e5f6a7b8c9d0/app",
+                "ssh://box/srv/my team/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            (
+                "C:/Users/my name/a1b2c3d4e5f6a7b8c9d0/app",
+                "C:/Users/my name/a1b2c3d4e5f6a7b8c9d0/app",
+            ),
+            (r"C:\srv\app", r"C:\srv\app"),
+        ] {
+            assert_eq!(without_secrets_in_path(path), shown, "{path}");
         }
 
         /// A machine that kept only the start of what the script wrote.
@@ -5753,6 +5986,34 @@ mod tests {
         let error = physical(&said(None, "", false), "/mnt/https://me:s3cret@example.test/app");
         let error = error.unwrap_err();
         assert!(error.contains("too long") && !error.contains("s3cret"), "{error}");
+        let error = physical(
+            &said(None, "", false),
+            "/srv/ssh:/box/https://alice:pw@example.test/app?token=t0k3n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("too long")
+                && !error.contains("alice")
+                && !error.contains("pw")
+                && !error.contains("t0k3n"),
+            "{error}"
+        );
+        // Escape sequences splitting the scheme, and scheme-less sign-in folder names.
+        for path in [
+            "/srv/http\x1b[0ms:/alice:pw@box/app?token=sample",
+            "/srv/http\x1b[0ms:/box/app?sample",
+            "/srv/me:s3cret@git.example/current",
+            "/srv/https:/alice:s3cret@example.test/app",
+            "/srv/https://example.test/app?token=t0k3n",
+        ] {
+            let timeout = physical(&said(None, "", false), path).unwrap_err();
+            let unsure = not_told(path);
+            for secret in ["alice", "pw", "s3cret", "t0k3n", "sample"] {
+                assert!(!timeout.contains(secret), "{path:?} -> {timeout:?}");
+                assert!(!unsure.contains(secret), "{path:?} -> {unsure:?}");
+            }
+        }
+        assert_eq!(not_told("/srv/app"), "The host did not say in time whose worktree /srv/app is");
     }
 
     #[test]

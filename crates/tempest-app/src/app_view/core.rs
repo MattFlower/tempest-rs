@@ -90,7 +90,34 @@ impl GardeningInfo {
 
 pub(super) enum SidebarInfoUpdate {
     Full(SidebarInfo),
-    TimestampsOnly { created_at_ms: Option<i64>, last_modified_at_ms: Option<i64> },
+    TimestampsOnly {
+        created_at_ms: Option<i64>,
+        last_modified_at_ms: Option<i64>,
+    },
+    /// Of a repository, by its path: those on GitHub its remotes lead to.
+    Remotes(Vec<String>),
+}
+
+/// The GitHub repositories (`owner/repo`, in lower case) of the remotes, those
+/// pushed to among them, of the repositories at `paths`. None of one that cannot
+/// be read: what was read before may no longer be so.
+fn repo_remotes(
+    tools: &tempest_core::pr::Tools,
+    paths: impl IntoIterator<Item = String>,
+) -> Vec<(String, SidebarInfoUpdate)> {
+    let of = |path: String| {
+        let folder = std::path::Path::new(&path);
+        let slugs = if folder.join(".git").exists() {
+            tempest_core::pr::review::repo_slugs(tools, folder)
+        } else {
+            // Jujutsu's alone: Git would answer for a repository around it.
+            let remotes = tempest_core::pr::list_repo_remotes(tools, folder).unwrap_or_default();
+            let lines: Vec<_> = remotes.iter().map(|(name, url)| format!("{name} {url}")).collect();
+            tempest_core::pr::review::parse_remote_slugs(&lines.join("\n"))
+        };
+        (path, SidebarInfoUpdate::Remotes(slugs))
+    };
+    paths.into_iter().map(of).collect()
 }
 
 struct HostTimestampBatches {
@@ -469,6 +496,9 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
+    /// The GitHub repositories of each repository's remotes, by its path: read
+    /// with the branches in `sidebar_info`.
+    pub(super) repo_remotes: HashMap<String, Vec<String>>,
     /// Per repository path with Gardener worktrees: how many may be open, and
     /// the directory names of those that survived review.
     pub(super) gardening: HashMap<String, GardeningInfo>,
@@ -1187,6 +1217,7 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            repo_remotes: HashMap::new(),
             gardening: HashMap::new(),
             sidebar_info_gen: 0,
             sidebar_info_applied_gen: 0,
@@ -3568,8 +3599,9 @@ impl AppCore {
         let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
-                let Ok((scan_gen, host_batches)) = this.update(cx, |this, _| {
-                    (this.next_sidebar_info_gen(), this.host_worktree_timestamp_batches())
+                let Ok((scan_gen, host_batches, tools)) = this.update(cx, |this, _| {
+                    let batches = this.host_worktree_timestamp_batches();
+                    (this.next_sidebar_info_gen(), batches, this.pr_tools())
                 }) else {
                     break;
                 };
@@ -3604,6 +3636,8 @@ impl AppCore {
                                 })
                                 .collect();
                             infos.extend(collect_host_worktree_timestamps(host_batches));
+                            let paths_of_repos = repos.iter().map(|repo| repo.path.clone());
+                            infos.extend(repo_remotes(&tools, paths_of_repos));
                             // Before the links: a ticket is linked first.
                             let on_record = super::linear_auto::LaunchesOnRecord::read(&paths);
                             let issue_links = IssueLinksOnDisk::read(&paths);
@@ -4512,6 +4546,13 @@ impl AppCore {
             (None, None) => None,
         };
         for (path, entry) in infos {
+            let entry = match entry {
+                SidebarInfoUpdate::Remotes(slugs) => {
+                    self.repo_remotes.insert(path, slugs);
+                    continue;
+                }
+                entry => entry,
+            };
             let prev = self.sidebar_info.get(&path);
             let prev_created = prev.and_then(|info| info.created_at_ms);
             let prev_modified = prev.and_then(|info| info.last_modified_at_ms);
@@ -4529,6 +4570,7 @@ impl AppCore {
                     info.last_modified_at_ms =
                         max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
+                SidebarInfoUpdate::Remotes(_) => {}
             }
         }
     }
@@ -4600,11 +4642,15 @@ impl AppCore {
         };
         let scan_gen = self.next_sidebar_info_gen();
         let host_batches = self.host_worktree_timestamp_batches();
+        let tools = self.pr_tools();
         cx.spawn(async move |this, cx| {
             let infos = cx
                 .background_executor()
                 .spawn(async move {
-                    let targets = manager.lock().sidebar_targets();
+                    let (repos, targets) = {
+                        let manager = manager.lock();
+                        (manager.repos(), manager.sidebar_targets())
+                    };
                     let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
                         .into_iter()
                         .map(|target| {
@@ -4623,6 +4669,7 @@ impl AppCore {
                         })
                         .collect();
                     infos.extend(collect_host_worktree_timestamps(host_batches));
+                    infos.extend(repo_remotes(&tools, repos.into_iter().map(|repo| repo.path)));
                     infos
                 })
                 .await;

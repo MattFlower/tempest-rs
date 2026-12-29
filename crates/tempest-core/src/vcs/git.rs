@@ -545,46 +545,78 @@ impl GitProvider {
 }
 
 impl GitProvider {
+    /// Refuse to remove a worktree with uncommitted changes, and unless
+    /// `lose_commits`, one with commits that are nowhere else. Git deletes what is
+    /// ignored without a word, a repository in it as well.
+    fn refuse_if_it_would_lose(&self, path: &Path, lose_commits: bool) -> Result<(), VcsError> {
+        if self.has_uncommitted_changes(path)? {
+            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        }
+        if !lose_commits && self.has_commits_only_in_submodules(path)? {
+            return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+        }
+        Ok(())
+    }
+
+    /// Remove a worktree without `--force`, so that Git itself refuses if it has
+    /// changes by then. It also refuses one with submodules, whatever is in them.
+    fn remove_unforced(&self, path: &Path) -> Result<(), VcsError> {
+        let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
+        removed.map(drop).map_err(|refused| match self.has_uncommitted_changes(path) {
+            Ok(true) => VcsError::new(DIRTY_WORKTREE_ERROR),
+            _ => refused,
+        })
+    }
+
     /// The repositories of the submodules checked out in `dir`, and in those.
     /// `.gitmodules` need not list them: one can be committed without it, and
     /// has its repository in its own directory then. That one stays when the
     /// submodule is taken out of the index, so what is checked out in the last
-    /// commit counts too, and any repository that is untracked. `around` is the git
-    /// folder of `dir`.
+    /// commit counts too, and any repository that is untracked or ignored. `around` is
+    /// the git folder of `dir`.
     fn checked_out_submodules(
         &self,
         dir: &Path,
         around: &Path,
         found: &mut Submodules,
     ) -> Result<(), VcsError> {
-        // Said outright, as one whose directory was renamed names the old one.
+        // Said outright, as one whose directory was renamed names the old one. Read as
+        // bytes: a folder whose name is no UTF-8 would not be found by what stands for it.
         let run = |args: &[&str]| {
-            self.run(&[&["--git-dir", ".git", "--work-tree", "."], args].concat(), dir)
+            let in_it = ["--git-dir", ".git", "--work-tree", "."];
+            match self.run_raw(&[&in_it[..], args].concat(), dir)? {
+                (0, out, _) => Ok(out),
+                (_, _, why) => {
+                    Err(VcsError::new(format!("git {} failed: {}", args[0], why.trim())))
+                }
+            }
         };
         let mut links = run(&["ls-files", "--stage", "-z"])?;
         // Before the first commit there is none.
         if run(&["rev-parse", "--quiet", "--verify", "HEAD"]).is_ok() {
-            links.push_str(&run(&["ls-tree", "-r", "-z", "HEAD"])?);
+            links.extend(run(&["ls-tree", "-r", "-z", "HEAD"])?);
         }
         let mut paths = BTreeSet::new();
-        for entry in links.split('\0') {
+        for entry in links.split(|&byte| byte == 0) {
             // `160000 <commit> <stage>` in the index, `160000 commit <commit>` in a tree.
-            let Some((entry, path)) = entry.split_once('\t') else { continue };
-            let Some(entry) = entry.strip_prefix("160000 ") else { continue };
-            let entry = entry.strip_prefix("commit ").unwrap_or(entry);
-            found.recorded.extend(entry.split(' ').next().map(str::to_owned));
-            paths.insert(path);
+            let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else { continue };
+            let Some(link) = entry[..tab].strip_prefix(b"160000 ") else { continue };
+            let link = String::from_utf8_lossy(link.strip_prefix(b"commit ").unwrap_or(link));
+            found.recorded.extend(link.split(' ').next().map(str::to_owned));
+            paths.insert(&entry[tab + 1..]);
         }
-        // Of directories, git lists only repositories this way.
-        let untracked = run(&["ls-files", "--others", "--exclude-standard", "-z"])?;
-        paths.extend(untracked.split('\0').filter(|path| path.ends_with('/')));
+        // Also of those deep in a folder that is ignored.
+        let others = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let untracked = run(&others)?;
+        let ignored = run(&[&others[..], &["--ignored"]].concat())?;
+        paths.extend(folders_of(&untracked).chain(folders_of(&ignored)));
         for path in paths {
-            let submodule = dir.join(path);
+            let submodule = dir.join(rel_path_from_bytes(path));
             let dot_git = submodule.join(".git");
             let link = std::fs::read_to_string(&dot_git).ok();
             // An untracked one with its repository elsewhere can be a worktree of
             // another, which stays. What is in `modules` is found there.
-            let is_elsewhere = path.ends_with('/') && link.is_some();
+            let is_elsewhere = path.ends_with(b"/") && link.is_some();
             let git_dir = match link {
                 Some(link) => submodule.join(link.trim_start_matches("gitdir:").trim()),
                 None => dot_git,
@@ -689,6 +721,12 @@ impl GitProvider {
         }
         Ok(head)
     }
+}
+
+/// The folders in what `git ls-files --others -z` printed, byte for byte. Of folders,
+/// git lists only repositories this way.
+fn folders_of(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
+    listing.split(|&byte| byte == 0).filter(|path| path.ends_with(b"/"))
 }
 
 /// The submodules found in a worktree.
@@ -1448,25 +1486,33 @@ impl VcsProvider for GitProvider {
         if allow_dirty || path == self.repo_path {
             return self.archive_worktree(name, path);
         }
-        if self.has_uncommitted_changes(path)? {
-            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
-        }
-        // Clean-only approval: omit `--force` so Git itself refuses if the tree became dirty.
-        // It also refuses one with submodules, whose stashes and branches may be nowhere else.
-        let removed = self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path);
-        removed.map(drop).map_err(|refused| match self.has_uncommitted_changes(path) {
-            Ok(true) => VcsError::new(DIRTY_WORKTREE_ERROR),
-            _ => refused,
-        })
+        self.refuse_if_it_would_lose(path, false)?;
+        self.remove_unforced(path)
     }
 
-    fn archive_clean_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
-        match self.archive_worktree_checked(name, path, false) {
+    fn archive_clean_worktree(
+        &self,
+        name: &str,
+        path: &Path,
+        lose_commits: bool,
+    ) -> Result<(), VcsError> {
+        if path == self.repo_path {
+            return self.archive_worktree(name, path);
+        }
+        self.refuse_if_it_would_lose(path, lose_commits)?;
+        match self.remove_unforced(path) {
             // Git never removes a worktree with submodules in it unforced.
-            // All that `--force` skips besides is the check just made again.
+            // All that `--force` skips besides is the check just made again. It
+            // says nothing of a stash made since the first look. Looking for one
+            // takes a while, in which a file can be saved.
             Err(_) if matches!(self.has_uncommitted_changes(path), Ok(false)) => {
-                if self.has_commits_only_in_submodules(path)? {
-                    return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+                if !lose_commits {
+                    if self.has_commits_only_in_submodules(path)? {
+                        return Err(VcsError::new(SUBMODULE_COMMITS_ERROR));
+                    }
+                    if self.has_uncommitted_changes(path)? {
+                        return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+                    }
                 }
                 self.archive_worktree(name, path)
             }
@@ -1808,6 +1854,60 @@ mod tests {
             assert_eq!(entries[1].path, rel_path_from_bytes(b"/w/wt-\xff"));
             assert_eq!(entries[2].path, Path::new("/w/wt-\u{fffd}"));
         }
+    }
+
+    #[test]
+    fn a_repository_among_ignored_files_is_kept_byte_for_byte() {
+        let listing = b"notes.txt\0vendor/lib\xff/\0vendor/lib\xef\xbf\xbd/\0a/b\nc/\0";
+        let folders: Vec<_> = folders_of(listing).map(rel_path_from_bytes).collect();
+        let as_they_are = [&b"vendor/lib\xff/"[..], b"vendor/lib\xef\xbf\xbd/", b"a/b\nc/"];
+        assert_eq!(folders, as_they_are.map(rel_path_from_bytes));
+        assert_eq!(folders_of(b"").count(), 0);
+    }
+
+    #[test]
+    fn what_is_made_while_git_refuses_to_remove_a_worktree_is_not_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, root) = scratch();
+        git_repo(&root, "library");
+        let repo = git_repo(&root, "app");
+        let path = root.join("wt");
+        let git = GitProvider::new(&repo, tool("git"));
+        git.create_worktree("wt", &path, Some("wt"), false).unwrap();
+        let add = "git clone -q ../library lib && git add lib 2> /dev/null && git commit -q -m lib";
+        sh(&path, add);
+
+        // A Git that somebody else is quicker than, once it is asked. Before the
+        // command it gets `-c color.ui=never`, and after it the worktree.
+        let slow = root.join("slow-git");
+        let stash = "cd lib && echo late > file.txt \
+                     && git -c user.name=T -c user.email=t@e.test stash -q";
+        let late = "echo late > late.txt";
+        // While it is looked for a stash again, in what that asks first.
+        let while_looking = format!(
+            ": > \"$0.asked\")\n[ ! -e \"$0.asked\" ] || [ \"$7 $8\" != 'ls-files --stage' ] \
+             || (rm \"$0.asked\" && {late}"
+        );
+        for (made, lose_commits, why) in [
+            (stash, false, SUBMODULE_COMMITS_ERROR),
+            (late, true, DIRTY_WORKTREE_ERROR),
+            (&while_looking, false, DIRTY_WORKTREE_ERROR),
+        ] {
+            let script = format!(
+                "#!/bin/sh\n[ \"$3 $4 $5\" != 'worktree remove --' ] || (cd \"$6\" && {made})\n\
+                 exec git \"$@\"\n"
+            );
+            std::fs::write(&slow, script).unwrap();
+            std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let slow = Tool::new("git", Some(slow.display().to_string()), resolver());
+            let kept =
+                GitProvider::new(&repo, slow).archive_clean_worktree("wt", &path, lose_commits);
+            assert_eq!(kept, Err(VcsError::new(why)));
+            assert!(path.join("lib/.git").exists());
+            sh(&path, "rm -f late.txt && git -C lib stash clear");
+        }
+        git.archive_clean_worktree("wt", &path, true).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

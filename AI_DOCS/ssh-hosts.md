@@ -312,11 +312,15 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
     `RunOutput::reason()`, never from `stderr` directly: it drops text that was
     cut off and passes the rest through `without_secrets`, which leaves out the
     sign-in, the query and fragment, and every part of the path that looks like
-    a token (the last one too) of each `scheme://` address it finds; over ssh
-    and in `file:` addresses all after the sign-in is kept, as there the path
-    is a path. Git puts an address between apostrophes, and one can have an
+    a token (the last one too) of each `scheme://` address it finds, and of
+    known schemes with a single slash (`https:/…`, as POSIX path normalisation
+    leaves one); over ssh and in `file:` addresses all after the sign-in is
+    kept, as there the path is a path, except any address nested inside it. Git
+    puts an address between apostrophes, and one can have an
     apostrophe of its own, so only the last one before a space ends it
-    (`address_end`). An error from herdr-core itself
+    (`address_end`). Standalone paths and names go through
+    `without_secrets_in_path`, where addresses do not end at spaces, quotes,
+    brackets or line breaks. An error from herdr-core itself
     does not go through `reason()`, so `HcRunner` (the app's and the command
     line's), `probe_repo` and `ensure_commit` pass theirs
     through `without_secrets` too. Do not call `without_sign_ins` on text
@@ -353,10 +357,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 - **Removing.** A worktree's × deletes it on the host
   (`git worktree remove`, forced when there are uncommitted changes, which
   the question says; the branch too if asked), after its tabs are closed.
-  Forced, it also deletes commits and stashes that only a submodule in it has,
-  so the question tells of those as well (`has_commits_only_in_submodules`).
-  `HostRemoval` says what was agreed to: with `WithChanges` they are looked for
-  once more right before the removal, and keep the worktree. A script on the host
+  It also deletes commits and stashes that only a submodule or another repository
+  in it has, unforced too if that is in a folder that is ignored, so the question
+  always tells of those as well (`has_commits_only_in_submodules`).
+  `HostRemoval` says what was agreed to: unless it was to lose them, they are looked
+  for once more right before the removal, and keep the worktree. With `WithCommits`,
+  uncommitted changes do, looked for in the same command as forces the removal
+  (`REMOVE_UNCHANGED_SCRIPT`). A script on the host
   lists the submodules' repositories and the logs of their `HEAD`. What these
   mean is decided by the code for local worktrees (`vcs::has_own_commits`), and
   `tempest-core/tests/submodule_commits.rs` runs the same cases through both.
@@ -921,6 +928,17 @@ get it as a `HostSession` from `AppCore::host_session` (`app_view/hosts.rs`).
   they are `http(s)` (`distrust`).
 - **Change marks** of a file the session changed come from Claude's backup on
   the host or from undoing the session's edits, else from the last commit.
+- **Whose pull request**: only Claude's and Codex's sessions tell which ones
+  they opened (`lists_only_opened_prs`). What the others mention is shown, but
+  ties the pull request to no worktree or agent (`note_mentioned_prs`), here as
+  on a host: Auto-fix would send its feedback to an agent it is no matter of.
+  A command counts when it runs `gh pr create`, not when it only names it
+  (`insights/shell.rs`), and only when it is plain that what it printed is what
+  it opened: not after a `gh pr view` that may have printed another.
+- **A Vibe session** is read as it was when its files were listed (`VIBE`, then
+  `VIBE_PARTS`), so one written to all the time is still read. Only a file that
+  was replaced or written over meanwhile (its `cksum` tells) makes a look begin
+  again, three times at most.
 - Not there: hosts that run Windows (the panel says so: `HostFs` and
   `RemoteGit` are POSIX only), the change reviews run on the host, plans in the Markdown viewer
   (they open in the editor), and finding pull requests in transcripts of

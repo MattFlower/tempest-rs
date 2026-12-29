@@ -2433,7 +2433,7 @@ impl Control {
                     });
                 }
                 if submodule_commits {
-                    needed.push("A submodule in this worktree has, or may have, commits or stashes that are on no remote branch, which archiving deletes. Pushing them keeps them.".to_owned());
+                    needed.push("A submodule or other repository in this worktree has, or may have, commits or stashes that are on no remote branch, which archiving deletes. Pushing them keeps them.".to_owned());
                 }
                 let loses = uncommitted_changes || submodule_commits;
                 if loses && discard_changes {

@@ -1077,13 +1077,15 @@ fn parse_untracked_options_from_raw(
     }
 }
 
+/// What to say of an error of herdr-core's. Its own words can have an address in
+/// them, or a folder named after one, and so a password.
 pub fn hc_error(machine: &str, error: HcError) -> String {
     match error.kind() {
         Some("unavailable") => format!("{machine} is out of reach."),
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
         Some("not_found") => "Not found".to_owned(),
         Some("not_text") => "This file is not text.".to_owned(),
-        _ => error.to_string(),
+        _ => tempest_core::hosts::shown_reason(&error.to_string()),
     }
 }
 
@@ -3848,8 +3850,9 @@ impl RemoteGit {
         let head = self
             .run_git(&["symbolic-ref", "--short", "-q", "HEAD"])
             .map_err(|error| error.to_string())?;
-        let branch =
-            Some(head.stdout.trim().to_owned()).filter(|b| head.code == 0 && !b.is_empty());
+        // Only Git's newline: a name can end in what Rust takes for a space.
+        let name = head.stdout.strip_suffix('\n').unwrap_or(&head.stdout);
+        let branch = Some(name.to_owned()).filter(|b| head.code == 0 && !b.is_empty());
         let changes = || {
             // A repository without a trunk by one of the usual names: from the
             // last commit, as for a worktree here.
@@ -4844,6 +4847,18 @@ mod tests {
     }
 
     #[test]
+    fn what_the_core_says_is_shown_without_passwords() {
+        for address in [
+            "https://sam:demo-pass@example.test/repo",
+            r"https:\/\/sam:demo-pass@example.test\/repo",
+        ] {
+            let message = format!("Cannot open {address}");
+            let said = hc_error("box", HcError::Refused { kind: "blocked".into(), message });
+            assert!(said.contains("example.test/repo") && !said.contains("demo-pass"), "{said}");
+        }
+    }
+
+    #[test]
     fn a_folders_changes_are_from_the_trunk_or_without_one_from_the_last_commit() {
         let Some(host) = test_support::ScratchHost::start("hostwork") else {
             eprintln!("skipped: hc is not installed");
@@ -4868,6 +4883,8 @@ mod tests {
         git(&repo, &commit);
         std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         assert_eq!(ask(), ("production".to_owned(), 2, 0, 1));
+        git(&repo, &["checkout", "-q", "-b", "release\u{a0}"]);
+        assert_eq!(ask().0, "release\u{a0}");
     }
 
     #[test]

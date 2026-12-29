@@ -213,6 +213,9 @@ pub(super) struct PrWork {
     /// revealed a pull request, so defaults target that exact agent even in a
     /// background or multi-agent worktree.
     pub(super) pr_origin_agent: HashMap<String, (String, String)>,
+    /// Pull requests a session shown in the Session panel mentioned, without it
+    /// being known to have opened them.
+    only_mentioned: HashSet<String>,
     /// PR URLs whose `watch.agent_id` was inferred automatically (without a
     /// known transcript origin yet) and may be refined once transcript
     /// discovery identifies the exact agent in the same worktree.
@@ -467,6 +470,12 @@ fn background_transcript_agent_kind(kind: &str) -> Option<InsightsAgentKind> {
         "codex" => Some(InsightsAgentKind::Codex),
         _ => None,
     }
+}
+
+/// Whether an agent's session lists only pull requests it opened, as
+/// [`background_transcript_agent_kind`] has it, and none it just mentioned.
+pub(super) fn lists_only_opened_prs(kind: InsightsAgentKind) -> bool {
+    matches!(kind, InsightsAgentKind::Claude | InsightsAgentKind::Codex)
 }
 
 fn tab_background_transcript_agent_kind(kind: PaneTabKind) -> Option<InsightsAgentKind> {
@@ -842,7 +851,20 @@ impl AppCore {
         if refined_watch {
             self.save_pr_watch(cx);
         }
-        for url in newly_discovered {
+        self.poll_new_prs(&newly_discovered, cx);
+        changed
+    }
+
+    /// Pull requests a session mentions, for the Session panel to show. They
+    /// say nothing of which agent or worktree they are of.
+    pub(super) fn note_mentioned_prs(&mut self, urls: &[String], cx: &mut Context<Self>) {
+        self.pr_work.only_mentioned.extend(urls.iter().map(|url| pr_key(url)));
+        self.poll_new_prs(urls, cx);
+    }
+
+    /// Ask GitHub about those of `urls` nothing is known of yet.
+    fn poll_new_prs(&mut self, urls: &[String], cx: &mut Context<Self>) {
+        for url in urls.iter().map(|url| pr_key(url)).filter(|url| !url.is_empty()) {
             if !self.pr_watch.get(&url).dismissed
                 && !self.pr_statuses.contains_key(&url)
                 && !self.pr_work.is_polling(&url)
@@ -850,7 +872,6 @@ impl AppCore {
                 self.poll_pr_or_queue(url, cx);
             }
         }
-        changed
     }
 
     fn maybe_discover_session_prs(&mut self, cx: &mut Context<Self>) {
@@ -2372,6 +2393,11 @@ impl AppCore {
         }
         let worktree = self.pr_worktree_path_for_detail(url, Some(detail));
         let key = pr_key(url);
+        // One a session only mentioned is not watched for that, whatever branch
+        // is checked out: only once it is known to be a worktree's own.
+        if self.pr_work.only_mentioned.contains(&key) && self.pr_worktree_path(url).is_none() {
+            return false;
+        }
         let has_origin_for_worktree = worktree.as_deref().is_some_and(|wt| {
             self.pr_work.pr_origin_agent.get(&key).is_some_and(|(origin_wt, _)| origin_wt == wt)
         });
@@ -2438,18 +2464,29 @@ impl AppCore {
         }
 
         // 2. If GitHub's detail gives a same-repository head branch and a
-        // single known worktree is checked out on that exact branch, prefer it
-        // ahead of any transcript mention from another worktree.
+        // single known worktree of that repository is checked out on that exact
+        // branch, prefer it ahead of any transcript mention from another
+        // worktree. Another repository can have a branch of the same name.
         if let Some(detail) = detail
             && !detail.is_cross_repository
             && !detail.head_ref_name.is_empty()
         {
+            let slug = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
+            let is_of_repository = |path: &str| {
+                self.worktrees
+                    .values()
+                    .flatten()
+                    .find(|worktree| worktree.path == path)
+                    .and_then(|worktree| self.repo_remotes.get(&worktree.repo_path))
+                    .is_some_and(|slugs| slugs.contains(&slug))
+            };
             let mut branch_matches: Vec<&str> = self
                 .sidebar_info
                 .iter()
                 .filter(|(path, info)| {
                     self.is_known_worktree(path)
                         && info.bookmark_name.as_deref() == Some(detail.head_ref_name.as_str())
+                        && is_of_repository(path)
                 })
                 .map(|(path, _)| path.as_str())
                 .collect();
@@ -4361,6 +4398,133 @@ esac
                 "fresh Open status overrides older finished flag"
             );
         });
+    }
+
+    /// A branch of the same name in another repository does not make a worktree
+    /// the pull request's.
+    #[gpui_kit::test]
+    fn a_pull_request_is_matched_to_its_branch_only_in_its_own_repository(cx: &mut TestAppContext) {
+        use super::super::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let branch = "feature/login";
+        git(&scratch.repo, &["checkout", "-q", "-b", branch]);
+        git(&scratch.repo, &["remote", "add", "origin", "https://github.com/mirror/mobile"]);
+        let pushed_to = "git@github.com:Acme/Mobile.git";
+        git(&scratch.repo, &["remote", "set-url", "--push", "origin", pushed_to]);
+        core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
+        eventually(cx, "the branch and remotes are read", |cx| {
+            core.read_with(cx, |core, _| {
+                let info = core.sidebar_info.get(&scratch.worktree);
+                info.is_some_and(|info| info.bookmark_name.as_deref() == Some(branch))
+                    && core.repo_remotes.values().any(|slugs| !slugs.is_empty())
+            })
+        });
+        core.update(cx, |core, cx| {
+            let found = |core: &super::AppCore, owner: &str, repo: &str| {
+                let mut detail = pr(7, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = (owner.to_owned(), repo.to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/{owner}/{repo}/pull/7");
+                core.pr_worktree_path_for_detail(&url, Some(&detail))
+            };
+            assert_eq!(found(core, "acme", "server"), None);
+            assert_eq!(found(core, "acme", "mobile").as_ref(), Some(&scratch.worktree));
+            // Not known yet: no reason to take it for that one.
+            let remotes = std::mem::take(&mut core.repo_remotes);
+            assert_eq!(found(core, "acme", "mobile"), None);
+            core.repo_remotes = remotes;
+
+            // Nor does the branch make one just mentioned the session's own.
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: Some(true),
+                auto_archive: None,
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+            for (number, is_watched) in [(8, false), (9, true)] {
+                let mut detail = pr(number, "me", "2026-12-04T10:05:00Z");
+                (detail.owner, detail.repo) = ("acme".to_owned(), "mobile".to_owned());
+                detail.head_ref_name = branch.to_owned();
+                let url = format!("https://github.com/acme/mobile/pull/{number}");
+                if !is_watched {
+                    core.note_mentioned_prs(std::slice::from_ref(&url), cx);
+                }
+                core.apply_pr_defaults(&url, &detail, cx);
+                let watch = core.pr_watch.get(&url);
+                assert_eq!((watch.auto_fix, watch.merge_when_ready), (is_watched, is_watched));
+            }
+        });
+        // One whose remotes can no longer be read is of no repository.
+        std::fs::rename(scratch.repo.join(".git"), scratch.repo.join("gone")).unwrap();
+        core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
+        eventually(cx, "the remotes are forgotten", |cx| {
+            core.read_with(cx, |core, _| core.repo_remotes.values().all(Vec::is_empty))
+        });
+    }
+
+    /// A session that mentions a pull request is not the one that opened it:
+    /// its agent is not told of the feedback. One that opened it is.
+    #[gpui_kit::test]
+    fn a_pull_request_a_session_only_mentions_is_not_its_agents_to_fix(cx: &mut TestAppContext) {
+        use crate::session_panel::SessionPanelEvent;
+        use tempest_history::insights::service::AgentKind as InsightsAgentKind;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.session_panel_visible = false;
+            app.run_command("session-panel.toggle", window, cx);
+        });
+        cx.run_until_parked();
+        let (panel, local) = view.read_with(cx, |app, _| {
+            (app.session_panel.clone().unwrap(), app.selected.clone().unwrap())
+        });
+        core.update(cx, |core, _| {
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: None,
+                auto_archive: None,
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+        });
+        let host = core.update(cx, |core, _| core.host_folders.add("box", "/srv/app").unwrap());
+        let mut number = 200;
+        for worktree in [&local, &host] {
+            for (agent, opened) in [
+                (InsightsAgentKind::Pi, false),
+                (InsightsAgentKind::Antigravity, false),
+                (InsightsAgentKind::Vibe, false),
+                (InsightsAgentKind::Claude, true),
+                (InsightsAgentKind::Codex, true),
+            ] {
+                number += 1;
+                let url = format!("https://github.com/else/where/pull/{number}");
+                panel.update(cx, |_, cx| {
+                    cx.emit(SessionPanelEvent::Listed {
+                        worktree_path: worktree.clone(),
+                        agent: Some(agent),
+                        urls: vec![url.clone()],
+                    });
+                });
+                cx.run_until_parked();
+                core.update(cx, |core, cx| {
+                    let detail = pr(number, "me", "2026-12-04T10:05:00Z");
+                    let found = core.pr_worktree_path_for_detail(&url, Some(&detail));
+                    assert_eq!(found.as_ref(), opened.then_some(worktree), "{agent:?}");
+                    core.apply_pr_defaults(&url, &detail, cx);
+                    let watch = core.pr_watch.get(&url);
+                    assert_eq!(watch.auto_fix, opened, "{agent:?}");
+                    assert_eq!(watch.worktree_path.as_ref(), opened.then_some(worktree));
+                });
+            }
+        }
     }
 
     #[gpui_kit::test]

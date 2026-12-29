@@ -593,11 +593,44 @@ impl PendingLinearLaunch {
         trackers[self.tracker].client().without_secret(&self.issue_title)
     }
 
+    /// `why` without the tracker's key, including where it appears in the
+    /// launch's own worktree path or folder name.
+    fn shown_error(&self, trackers: &Providers, why: &str) -> String {
+        let client = trackers[self.tracker].client();
+        let folder = tempest_core::hosts::parse_host_path(&self.worktree_path)
+            .map(|(_, folder)| folder)
+            .unwrap_or(&self.worktree_path);
+        let name = folder.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(folder);
+        let hide_worktree = client.is_secret_in_name(name)
+            || (!self.answers_cleaned && client.has_no_kept_secret());
+        let mut out = why.to_owned();
+        if hide_worktree {
+            let shown_folder = tempest_core::host_worktrees::without_secrets_in_path(folder);
+            let mut needles = [
+                self.worktree_path.clone(),
+                one_line(&self.worktree_path),
+                folder.to_owned(),
+                one_line(folder),
+                shown_folder.clone(),
+                one_line(&shown_folder),
+                name.to_owned(),
+                one_line(name),
+            ];
+            needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+            for needle in needles {
+                if !needle.is_empty() {
+                    out = out.replace(&needle, "[REDACTED]");
+                }
+            }
+        }
+        client.redact_kept_secret(&out)
+    }
+
     /// Its ticket, as one whose agent could not be started.
     fn failed(&self, trackers: &Providers, why: String) -> FailedTicket {
         FailedTicket {
             id: self.shown_label(trackers).to_ascii_uppercase(),
-            why,
+            why: self.shown_error(trackers, &why),
             worktree: Some(self.worktree_path.clone()),
             available: false,
         }
@@ -2620,6 +2653,13 @@ impl AppCore {
                 let (found, label) = background
                     .spawn(async move {
                         let found = hosts.find(&launch.worktree_path, &launch.made_from);
+                        let found = match found {
+                            Ok(Found::NotOurs(why)) => {
+                                Ok(Found::NotOurs(launch.shown_error(&trackers, &why)))
+                            }
+                            Err(why) => Err(launch.shown_error(&trackers, &why)),
+                            other => other,
+                        };
                         let label = match &found {
                             Ok(Found::Kept(_) | Found::Gone) => None,
                             Ok(Found::NotOurs(_)) | Err(_) => Some(launch.shown_label(&trackers)),
@@ -12690,6 +12730,23 @@ mod tests {
             assert_eq!(bare_legacy.failed(trackers, "no".into()).error(), "TEM-9: no");
             assert_eq!(bare_legacy.shown_title(trackers), "[REDACTED]");
         }
+
+        // F3/F5: A host error that repeats the tracker key through a worktree
+        // folder name hides the folder path and name too (both connected with
+        // a slugified key and when signed out / Claude on a legacy launch).
+        let mut slug_wt = make(IssueTracker::Ptrack, "PT-9", "Task");
+        slug_wt.worktree_path = "ssh://box/home/me/pt-9-ptrack-secretkey98765".into();
+        let why =
+            "/home/me/pt-9-ptrack-secretkey98765 on box is no longer a worktree of this repository";
+        let failed = slug_wt.failed(&connected, why.into()).error();
+        assert!(!failed.contains("secretkey98765"), "{failed}");
+        assert_eq!(failed, "PT-9: [REDACTED] on box is no longer a worktree of this repository");
+        let failed_signed_out = slug_wt.failed(&signed_out, why.into()).error();
+        assert!(!failed_signed_out.contains("secretkey98765"), "{failed_signed_out}");
+        assert_eq!(
+            failed_signed_out,
+            "PT-9: [REDACTED] on box is no longer a worktree of this repository"
+        );
     }
 
     #[gpui_kit::test]
@@ -12951,7 +13008,7 @@ mod tests {
                 (core.repos[0].clone(), core.paths.clone())
             })
         });
-        let folder = format!("{home}/not-a-repo");
+        let folder = format!("{home}/tem-9-lin-api-secretkey12345");
         std::fs::create_dir_all(&folder).unwrap();
         let host_path = format!("ssh://box{folder}");
         let mark = super::mark_unstarted(&paths).unwrap();
@@ -12979,12 +13036,14 @@ mod tests {
         });
         let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
         assert!(!notice.contains(KEY), "{notice}");
-        assert!(
-            notice.starts_with("Could not list the worktree of TEM-9 [REDACTED]: "),
-            "{notice}"
+        assert!(!notice.contains("secretkey12345"), "{notice}");
+        assert_eq!(
+            notice,
+            "Could not list the worktree of TEM-9 [REDACTED]: [REDACTED] on box is no longer \
+             a worktree of this repository."
         );
 
-        // Signed out, a poisoned ID becomes `[REDACTED]` too.
+        // Signed out, a poisoned ID and worktree folder both become `[REDACTED]`.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.trackers.linear = LinearIssueProvider::new(LinearClient::new(Auth::new(
@@ -13011,6 +13070,11 @@ mod tests {
         });
         let notice = view.read_with(cx, |app, cx| app.core_notice(cx)).unwrap_or_default();
         assert!(!notice.contains(KEY), "{notice}");
-        assert!(notice.starts_with("Could not list the worktree of [REDACTED]: "), "{notice}");
+        assert!(!notice.contains("secretkey12345"), "{notice}");
+        assert_eq!(
+            notice,
+            "Could not list the worktree of [REDACTED]: [REDACTED] on box is no longer \
+             a worktree of this repository."
+        );
     }
 }

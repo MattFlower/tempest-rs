@@ -113,6 +113,83 @@ pub(super) struct MadeClone {
     pub on: Identity,
 }
 
+/// A clone Tempest began making on a host for a ticket, kept on disk until
+/// either the launch is on record or the clone is saved in `hosts.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingHostClone {
+    pub machine: String,
+    pub machine_target: String,
+    pub machine_id: String,
+    pub path: String,
+    pub remote_fingerprint: String,
+    pub origin: RemoteId,
+    pub managed: bool,
+}
+
+/// A worktree Tempest began making for a ticket, before its launch was on
+/// record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingWorktree {
+    pub path: String,
+    pub branch: String,
+    pub host_repo: Option<String>,
+    pub machine_target: Option<String>,
+    pub machine_id: Option<String>,
+    pub made_from: MadeFrom,
+}
+
+/// A host clone discovered on disk after a previous run ended while cloning
+/// or making a worktree, ready to be saved to `hosts.json`.
+pub(super) struct AdoptedClone {
+    pub made: MadeClone,
+    pub listed: Option<HostListing>,
+    pub claim_id: String,
+    pub clone_path: String,
+}
+
+/// What happened when checking an unrecorded worktree left by an earlier run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingWorktreeOutcome {
+    /// Removed, already gone, not ours, or its host was removed/replaced.
+    Cleared,
+    /// A live agent is already running there, so leave both worktree and
+    /// ticket alone.
+    AgentRunning,
+}
+
+/// Callbacks invoked during [`TicketHosts::make_recording`] right before long
+/// mutating operations on a host so the caller can persist recovery state
+/// beforehand.
+pub(super) trait MakeProgress {
+    fn before_clone(&mut self, clone: PendingHostClone) -> Result<(), String> {
+        let _ = clone;
+        Ok(())
+    }
+
+    fn clone_not_made(&mut self, machine: &str, path: &str) {
+        let _ = (machine, path);
+    }
+
+    fn clone_made(&mut self, machine: &str, planned: &str, actual: &str) {
+        let _ = (machine, planned, actual);
+    }
+
+    fn before_worktree(&mut self, worktree: PendingWorktree) -> Result<(), String> {
+        let _ = worktree;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+struct NoProgress;
+#[cfg(test)]
+impl MakeProgress for NoProgress {}
+
+enum CheckoutError {
+    Host(String),
+    CannotRecord(String),
+}
+
 /// What [`TicketHosts`] is made of.
 pub(super) struct TicketHostsParts {
     /// herdr-core, when it runs.
@@ -140,7 +217,7 @@ pub(super) struct TicketHosts {
     manager: Arc<Mutex<WorktreeManager>>,
     paths: Paths,
     config: PlacementConfig,
-    folders: HostFolders,
+    folders: RefCell<HostFolders>,
     allowed: AutomaticHosts,
     repo: SourceRepo,
     agent: AgentKind,
@@ -280,6 +357,9 @@ pub(super) enum NotMade<W> {
     BeforeStart(String),
     /// Making the worktree on a host had already begun, so it may exist there.
     Failed(String),
+    /// Tempest could not persist its recovery record on this Mac before
+    /// starting the clone or worktree, so nothing more should be claimed.
+    CannotRecord(String),
 }
 
 impl<W> From<String> for NotMade<W> {
@@ -308,7 +388,7 @@ impl TicketHosts {
             manager,
             paths,
             config,
-            folders,
+            folders: RefCell::new(folders),
             allowed,
             repo,
             agent,
@@ -360,9 +440,53 @@ impl TicketHosts {
 
     /// Whether a worktree on a host is one Tempest still keeps.
     pub fn keeps(&self, path: &str) -> bool {
-        self.folders.find(path).is_some()
+        self.folders.borrow().find(path).is_some()
             || self.own.borrow().iter().any(|own| own == path)
             || self.launched.borrow().contains_key(path)
+    }
+
+    /// Record a clone adopted during startup recovery so the rest of this poll
+    /// uses it immediately.
+    pub fn remember_adopted_clone(&self, repo: HostRepo) {
+        let (machine, path) = (repo.machine.clone(), repo.path.clone());
+        let mut folders = self.folders.borrow_mut();
+        folders.add_repo(repo);
+        folders.prefer_repo(&machine, &path);
+    }
+
+    /// Adopt a host clone left by an interrupted claim, if it finished cloning
+    /// and is not yet in `hosts.json`.
+    pub fn adopt_pending_clone(
+        &self,
+        clone: &PendingHostClone,
+    ) -> Result<Option<(MadeClone, Option<HostListing>)>, String> {
+        let (client, runner_on) = self.core()?;
+        let folders = self.folders.borrow().clone();
+        let adopted =
+            adopt_pending_clone_with(client, runner_on, &folders, clone, Some(&self.repo.path))?;
+        if let Some((made, _)) = &adopted {
+            self.remember_adopted_clone(made.repo.clone());
+        }
+        Ok(adopted)
+    }
+
+    /// Remove an unrecorded worktree on a host left by an interrupted claim,
+    /// verifying it belongs to this repository and has no live agent.
+    pub fn discard_pending_worktree(
+        &self,
+        wt: &PendingWorktree,
+        control: Option<&Control>,
+    ) -> Result<PendingWorktreeOutcome, String> {
+        let (client, runner_on) = self.core()?;
+        let local_origin = self.manager.lock().origin_url(&self.repo.path);
+        discard_pending_worktree_with(
+            client,
+            runner_on,
+            &self.paths,
+            wt,
+            local_origin.as_deref(),
+            control,
+        )
     }
 
     /// The repository's clone on `machine`, if it has one there; `Err` says why
@@ -370,18 +494,14 @@ impl TicketHosts {
     /// repository's stays that one's: its worktrees count against that
     /// repository's limit and follow its settings. Nobody is there to ask
     /// whether the machine may be given what may be a token.
-    fn clone_on(&self, machine: &str, origin: Option<&str>) -> Result<Option<&HostRepo>, String> {
+    fn clone_on(&self, machine: &str, origin: Option<&str>) -> Result<Option<HostRepo>, String> {
         let runner = self.runner(machine)?;
-        let known = host_worktrees::clone_to_use(
-            &*runner,
-            &self.folders,
-            machine,
-            &self.repo.path,
-            origin,
-        )?;
+        let folders = self.folders.borrow();
+        let known =
+            host_worktrees::clone_to_use(&*runner, &folders, machine, &self.repo.path, origin)?;
         if let Some(clone) = known {
             self.check_is_ours(clone)?;
-            return Ok(Some(clone));
+            return Ok(Some(clone.clone()));
         }
         check_may_clone(machine, origin)?;
         Ok(None)
@@ -526,7 +646,7 @@ impl TicketHosts {
         if !self.repo.can_have_host_worktrees() {
             return TicketTarget::Here(self.reserve_here());
         }
-        let here = snapshot(client, &self.config, &self.folders, &[]);
+        let here = snapshot(client, &self.config, &self.folders.borrow(), &[]);
         if let Some(placed) = placement::place_here_if_free(&self.paths, &here) {
             return TicketTarget::Here(ReservationGuard::new(&self.paths, placed.reservation));
         }
@@ -562,7 +682,9 @@ impl TicketHosts {
             );
         }
         let origin = self.manager.lock().origin_url(&self.repo.path);
-        if origin.is_none() && self.folders.repos_linked_to(&self.repo.path).next().is_none() {
+        if origin.is_none()
+            && self.folders.borrow().repos_linked_to(&self.repo.path).next().is_none()
+        {
             return Err("this repository has no remote for a host to clone it from".to_owned());
         }
         let fit = |machine: &str| !self.unfit.borrow().contains(machine);
@@ -580,7 +702,8 @@ impl TicketHosts {
                 Some(Ok(os)) => os.is_some_and(|os| asked.contains(&os)),
                 _ => true,
             });
-            let (connected, more) = candidates_in(&listed, &self.folders, &self.allowed, &fit);
+            let (connected, more) =
+                candidates_in(&listed, &self.folders.borrow(), &self.allowed, &fit);
             // A name listed twice is not that of a host twice.
             let is_one = |it: &Machine| it.is_connected() && connected.contains(&it.name);
             listed.machines.retain(is_one);
@@ -634,7 +757,7 @@ impl TicketHosts {
                 format!("{agent} is not installed on {}", suited.join(" or "))
             }));
         }
-        let measured = snapshot(client, &self.config, &self.folders, &machines);
+        let measured = snapshot(client, &self.config, &self.folders.borrow(), &machines);
         let placed = placement::place_on_host(&self.paths, &measured)
             .ok_or_else(|| self.why_no_room(client, &machines, &asked))?;
         let reservation = ReservationGuard::new(&self.paths, placed.reservation);
@@ -658,8 +781,9 @@ impl TicketHosts {
                     .and_then(|now| self.known_system(machine, &now))
                     .is_some_and(|os| asked.contains(&os))
         };
-        let others = candidate_hosts(client, &self.folders, &AutomaticHosts::default(), &left_out)
-            .unwrap_or_default();
+        let others =
+            candidate_hosts(client, &self.folders.borrow(), &AutomaticHosts::default(), &left_out)
+                .unwrap_or_default();
         let mut why = format!("{} busy, or did not answer", is_or_are(machines));
         if !others.is_empty() {
             let others: Vec<String> = others.iter().map(|machine| one_line(machine)).collect();
@@ -680,18 +804,37 @@ impl TicketHosts {
     /// This can take minutes, and others can make worktrees meanwhile. So
     /// `in_the_way` is asked, with the repository's worktrees here, whether
     /// the ticket may still have this one before it is linked to it.
+    #[cfg(test)]
     pub fn make<W>(
+        &self,
+        place: TicketPlace,
+        systems: &[HostOs],
+        detail: &IssueDetail,
+        in_the_way: impl FnOnce(&[Worktree]) -> Option<W>,
+    ) -> Result<HostTicketWorktree, NotMade<W>> {
+        self.make_recording(place, systems, detail, in_the_way, &mut NoProgress)
+    }
+
+    /// Like [`Self::make`], notifying `progress` before cloning or starting
+    /// `git worktree add` so recovery state is persisted beforehand.
+    pub fn make_recording<W>(
         &self,
         mut place: TicketPlace,
         systems: &[HostOs],
         detail: &IssueDetail,
         in_the_way: impl FnOnce(&[Worktree]) -> Option<W>,
+        progress: &mut impl MakeProgress,
     ) -> Result<HostTicketWorktree, NotMade<W>> {
         let mut errors = Vec::new();
         let checkout = loop {
-            match self.checkout_on(&place) {
+            match self.checkout_on(&place, progress) {
                 Ok(checkout) => break checkout,
-                Err(error) => errors.push(format!("{}: {error}", place.machine)),
+                Err(CheckoutError::CannotRecord(error)) => {
+                    return Err(NotMade::CannotRecord(error));
+                }
+                Err(CheckoutError::Host(error)) => {
+                    errors.push(format!("{}: {error}", place.machine))
+                }
             }
             self.unfit.borrow_mut().insert(place.machine.clone());
             // Its room is let go first: it may be what the next one lacks.
@@ -701,7 +844,7 @@ impl TicketHosts {
                 Err(_) => return Err(NotMade::BeforeStart(listed_errors(&errors))),
             };
         };
-        self.make_in(place, checkout, detail, in_the_way).map_err(|not_made| {
+        self.make_in(place, checkout, detail, in_the_way, progress).map_err(|not_made| {
             let mut with_earlier = |error| {
                 errors.push(error);
                 listed_errors(&errors)
@@ -709,6 +852,7 @@ impl TicketHosts {
             match not_made {
                 NotMade::BeforeStart(error) => NotMade::BeforeStart(with_earlier(error)),
                 NotMade::Failed(error) => NotMade::Failed(with_earlier(error)),
+                NotMade::CannotRecord(error) => NotMade::CannotRecord(error),
                 NotMade::InTheWay { what, left } => {
                     NotMade::InTheWay { what, left: left.map(with_earlier) }
                 }
@@ -717,36 +861,79 @@ impl TicketHosts {
     }
 
     /// Find or make the repository's clone on the host chosen.
-    fn checkout_on(&self, place: &TicketPlace) -> Result<Checkout, String> {
+    fn checkout_on(
+        &self,
+        place: &TicketPlace,
+        progress: &mut impl MakeProgress,
+    ) -> Result<Checkout, CheckoutError> {
         let machine = &place.machine;
-        let now = self.identity(&self.core()?.0, machine).ok().flatten();
+        let now =
+            self.identity(&self.core().map_err(CheckoutError::Host)?.0, machine).ok().flatten();
         if now.is_some_and(|now| now != place.identity) {
-            return Err("that name now leads to another machine".to_owned());
+            return Err(CheckoutError::Host("that name now leads to another machine".to_owned()));
         }
-        let runner = self.runner(machine)?;
+        let runner = self.runner(machine).map_err(CheckoutError::Host)?;
         let origin = self.manager.lock().origin_url(&self.repo.path);
-        let known = match self.clone_on(machine, origin.as_deref())? {
-            Some(clone) => usable_clone(&*runner, clone)?,
+        let known = match self.clone_on(machine, origin.as_deref()).map_err(CheckoutError::Host)? {
+            Some(clone) => usable_clone(&*runner, &clone).map_err(CheckoutError::Host)?.cloned(),
             None => None,
         };
         // `start_worktree` looks again, but by then no other host is tried.
         let (main, accepted, cloned) = match known {
             Some(known) => {
                 let accepted =
-                    host_worktrees::probe_same_clone(&*runner, known, origin.as_deref())?;
-                (known.path.clone(), accepted, None)
+                    host_worktrees::probe_same_clone(&*runner, &known, origin.as_deref())
+                        .map_err(CheckoutError::Host)?;
+                (known.path, accepted, None)
             }
             None => {
-                let url = check_may_clone(machine, origin.as_deref())?;
+                let url =
+                    check_may_clone(machine, origin.as_deref()).map_err(CheckoutError::Host)?;
                 let more: Vec<String> = {
                     let (own, launched) = (self.own.borrow(), self.launched.borrow());
                     own.iter().chain(launched.keys()).cloned().collect()
                 };
-                let to = place_to_clone(&*runner, &self.folders, machine, url, &more)?;
-                if let Some(on_record) = self.folders.repo_at(machine, &to) {
-                    self.check_is_ours(on_record)?;
+                let place_info = {
+                    let folders = self.folders.borrow();
+                    place_to_clone_info(&*runner, &folders, machine, url, &more)
+                        .map_err(CheckoutError::Host)?
+                };
+                let to = place_info.path;
+                if let Some(on_record) = self.folders.borrow().repo_at(machine, &to) {
+                    self.check_is_ours(on_record).map_err(CheckoutError::Host)?;
                 }
-                let (main, cloned) = host_worktrees::ensure_checkout(&*runner, Some(url))?;
+                let planned_clone = (!place_info.exists).then(|| PendingHostClone {
+                    machine: machine.clone(),
+                    machine_target: place.identity.0.clone(),
+                    machine_id: place.identity.1.clone(),
+                    path: to.clone(),
+                    remote_fingerprint: host_worktrees::remote_fingerprint(url),
+                    origin: RemoteId::of_clone(&host_worktrees::without_sign_in(url)),
+                    managed: true,
+                });
+                if let Some(clone) = planned_clone.clone() {
+                    progress.before_clone(clone).map_err(CheckoutError::CannotRecord)?;
+                }
+                let (main, cloned) = match host_worktrees::ensure_checkout(&*runner, Some(url)) {
+                    Ok((main, Cloned::New)) => {
+                        if planned_clone.is_some() {
+                            progress.clone_made(machine, &to, &main);
+                        }
+                        (main, Cloned::New)
+                    }
+                    Ok((main, Cloned::Found)) => {
+                        if planned_clone.is_some() {
+                            progress.clone_not_made(machine, &to);
+                        }
+                        (main, Cloned::Found)
+                    }
+                    Err(error) => {
+                        if planned_clone.is_some() {
+                            progress.clone_not_made(machine, &to);
+                        }
+                        return Err(CheckoutError::Host(error));
+                    }
+                };
                 if cloned == Cloned::New {
                     // Saved now, not with the worktree: the clone stays when
                     // that cannot be made or is taken back, and would later be
@@ -763,11 +950,12 @@ impl TicketHosts {
                     let on = place.identity.clone();
                     let _ = self.made_clones.unbounded_send(MadeClone { repo, on });
                 }
-                let accepted = host_worktrees::probe_main_checkout(&*runner, &main)?;
+                let accepted = host_worktrees::probe_main_checkout(&*runner, &main)
+                    .map_err(CheckoutError::Host)?;
                 (main, accepted, Some(cloned))
             }
         };
-        let taken = host_worktrees::taken_names(&*runner, &main)?;
+        let taken = host_worktrees::taken_names(&*runner, &main).map_err(CheckoutError::Host)?;
         Ok(Checkout { main, accepted, cloned, taken })
     }
 
@@ -779,8 +967,9 @@ impl TicketHosts {
         checkout: Checkout,
         detail: &IssueDetail,
         in_the_way: impl FnOnce(&[Worktree]) -> Option<W>,
+        progress: &mut impl MakeProgress,
     ) -> Result<HostTicketWorktree, NotMade<W>> {
-        let TicketPlace { machine, reservation, .. } = place;
+        let TicketPlace { machine, identity, reservation, .. } = place;
         let Checkout { main, accepted, cloned, taken } = checkout;
         let runner = self.runner(&machine)?;
         let lowercase = |names: Vec<String>| -> HashSet<String> {
@@ -788,21 +977,58 @@ impl TicketHosts {
         };
         let (name, branch) =
             unique_issue_names(detail, &lowercase(taken.worktrees), &lowercase(taken.branches));
-        let started = host_worktrees::start_worktree(
+        let is_new_clone = cloned == Some(Cloned::New);
+        let planned_made_from = match &accepted.origin {
+            Some(origin) => MadeFrom::remote(origin),
+            None => MadeFrom {
+                commit: host_worktrees::head_commit(&*runner, &main).ok(),
+                ..Default::default()
+            },
+        };
+        let mut record_error = None;
+        let started = host_worktrees::start_worktree_with(
             &*runner,
             &StartHostWorktree {
-                repo: Some(main),
+                repo: Some(main.clone()),
                 accepted: Some(accepted),
                 origin: None,
                 name,
-                branch: Some(branch),
+                branch: Some(branch.clone()),
                 use_existing_branch: false,
                 start_from: None,
                 // Run once the agent is on record.
                 prepare_script: None,
+                // Listed once the worktree is prepared.
+                skip_list: true,
+            },
+            |dest| {
+                let ssh_path = hosts::host_path(&machine, dest).ok_or_else(|| {
+                    format!("{machine} made it at {dest}, which Tempest cannot use")
+                })?;
+                let mut made_from = planned_made_from.clone();
+                made_from.new_clone = is_new_clone.then(|| main.clone());
+                let pending_wt = PendingWorktree {
+                    path: ssh_path,
+                    branch: branch.clone(),
+                    host_repo: Some(main.clone()),
+                    machine_target: Some(identity.0.clone()),
+                    machine_id: Some(identity.1.clone()),
+                    made_from,
+                };
+                if let Err(err) = progress.before_worktree(pending_wt) {
+                    record_error = Some(err.clone());
+                    return Err(err);
+                }
+                Ok(())
             },
         )
-        .map_err(|error| format!("{machine}: {error}"))?;
+        .map_err(|error| {
+            if let Some(err) = record_error {
+                NotMade::CannotRecord(err)
+            } else {
+                NotMade::Failed(format!("{machine}: {error}"))
+            }
+        })?;
         let folder = started.created.path;
         let path = hosts::host_path(&machine, &folder)
             .ok_or_else(|| format!("{machine} made it at {folder}, which Tempest cannot use"))?;
@@ -1059,7 +1285,7 @@ impl TicketHosts {
         // one. While one cannot be told about and no other is the one, it is
         // asked about again later, not taken for leading elsewhere.
         if let Some(probe) = &mut there
-            && self.folders.repo_at(machine, &probe.main).is_none()
+            && self.folders.borrow().repo_at(machine, &probe.main).is_none()
         {
             let origin = self.manager.lock().origin_url(&self.repo.path);
             let leads_there = |known: &HostRepo| {
@@ -1071,7 +1297,14 @@ impl TicketHosts {
             };
             let mut unsure = None;
             let mut found = None;
-            for known in self.folders.repos_for(machine, &self.repo.path, origin.as_deref()) {
+            let known_repos: Vec<HostRepo> = self
+                .folders
+                .borrow()
+                .repos_for(machine, &self.repo.path, origin.as_deref())
+                .into_iter()
+                .cloned()
+                .collect();
+            for known in &known_repos {
                 match leads_there(known) {
                     Ok(true) => {
                         found = Some(known.path.clone());
@@ -1090,9 +1323,12 @@ impl TicketHosts {
             }
         }
         let linked = there.as_ref().and_then(|probe| {
-            self.folders.repo_at(machine, &probe.main).and_then(|kept| kept.local_repo.as_ref())
+            self.folders
+                .borrow()
+                .repo_at(machine, &probe.main)
+                .and_then(|kept| kept.local_repo.clone())
         });
-        let ours = match (&there, linked) {
+        let ours = match (&there, &linked) {
             (None, _) => false,
             (Some(_), Some(local)) => *local == self.repo.path,
             (Some(probe), None) => match &probe.origin {
@@ -1242,13 +1478,23 @@ pub(super) fn place_to_clone(
     origin: &str,
     more: &[String],
 ) -> Result<String, String> {
+    place_to_clone_info(runner, folders, machine, origin, more).map(|place| place.path)
+}
+
+fn place_to_clone_info(
+    runner: &dyn HostRunner,
+    folders: &HostFolders,
+    machine: &str,
+    origin: &str,
+    more: &[String],
+) -> Result<host_worktrees::ClonePlace, String> {
     let listed = folders.of(machine).map(|folder| folder.path.as_str());
     let more = more.iter().filter_map(|path| hosts::parse_host_path(path));
     let more = more.filter(|(on, _)| *on == machine).map(|(_, path)| path);
     let worktrees: Vec<&str> = listed.chain(more).collect();
     let place = host_worktrees::clone_place(runner, origin, &worktrees)?;
     match place.orphan {
-        None => Ok(place.path),
+        None => Ok(place),
         Some(worktree) => Err(format!(
             "the clone at {} on {} is gone, but its worktree at {} is still there. Put the clone \
              back, or delete that folder once nothing in it is needed, and the repository is \
@@ -1258,6 +1504,151 @@ pub(super) fn place_to_clone(
             shown_path(&worktree)
         )),
     }
+}
+
+/// Adopt a host clone left by an interrupted claim if it exists, matches the
+/// recorded machine and remote, and is not already in `folders`.
+/// Returns `Err` when the host is temporarily unreachable so recovery retries.
+pub(super) fn adopt_pending_clone_with(
+    client: &HcClient,
+    runner_on: &RunnerOn,
+    folders: &HostFolders,
+    clone: &PendingHostClone,
+    local_repo: Option<&str>,
+) -> Result<Option<(MadeClone, Option<HostListing>)>, String> {
+    if folders.repo_at(&clone.machine, &clone.path).is_some() {
+        return Ok(None);
+    }
+    let listed = client.machine_list().map_err(|error| error.to_string())?;
+    let Some(known) = listed.named(&clone.machine).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    let expected_identity = (clone.machine_target.clone(), clone.machine_id.clone());
+    if identity_of(known) != expected_identity {
+        return Ok(None);
+    }
+    let host_name = one_line(&clone.machine);
+    if !known.is_connected() {
+        return Err(format!("{host_name} is out of reach"));
+    }
+    let runner = runner_on(&clone.machine);
+    if !is_there(runner.as_ref(), &host_name, &clone.path)? {
+        return Ok(None);
+    }
+    let Some(probe) = host_worktrees::probe_repo(runner.as_ref(), &clone.path)
+        .map_err(|error| format!("{host_name}: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let is_main = host_worktrees::leads_to(runner.as_ref(), &clone.path, &probe.main)
+        .map_err(|error| format!("{host_name}: {error}"))?;
+    let same_origin = probe
+        .origin
+        .as_deref()
+        .is_some_and(|url| host_worktrees::remote_fingerprint(url) == clone.remote_fingerprint);
+    if !is_main || !same_origin {
+        return Ok(None);
+    }
+    let listed_wts = host_worktrees::list_worktrees(runner.as_ref(), &probe.main).ok();
+    let repo = HostRepo {
+        machine: clone.machine.clone(),
+        name: last_part(&probe.main),
+        path: probe.main,
+        local_repo: local_repo.map(str::to_owned),
+        origin: Some(clone.origin.clone()),
+        managed: clone.managed,
+    };
+    Ok(Some((MadeClone { repo, on: expected_identity }, listed_wts)))
+}
+
+/// Clean up an unrecorded worktree left on a host by an interrupted claim.
+/// Verifies machine identity, clone identity, and that no live agent is running
+/// there before removing it. Returns `Err` when the host is temporarily
+/// unreachable or removal failed so recovery retries.
+pub(super) fn discard_pending_worktree_with(
+    client: &HcClient,
+    runner_on: &RunnerOn,
+    paths: &Paths,
+    wt: &PendingWorktree,
+    local_origin: Option<&str>,
+    control: Option<&Control>,
+) -> Result<PendingWorktreeOutcome, String> {
+    let Some((machine, folder)) = hosts::parse_host_path(&wt.path) else {
+        return Ok(PendingWorktreeOutcome::Cleared);
+    };
+    let listed = client.machine_list().map_err(|error| error.to_string())?;
+    let Some(known) = listed.named(machine).map_err(|error| error.to_string())? else {
+        placement::release_worktree(paths, &wt.path);
+        return Ok(PendingWorktreeOutcome::Cleared);
+    };
+    if wt.machine_target.as_deref() != Some(known.target.as_str())
+        || wt.machine_id.as_deref() != Some(known.id.as_str())
+    {
+        placement::release_worktree(paths, &wt.path);
+        return Ok(PendingWorktreeOutcome::Cleared);
+    }
+    let host_name = one_line(machine);
+    if !known.is_connected() {
+        return Err(format!("{host_name} is out of reach"));
+    }
+    if let Some(control) = control
+        && control.has_live_agent_in_host_worktree(&wt.path).map_err(|err| err.message)?
+    {
+        return Ok(PendingWorktreeOutcome::AgentRunning);
+    }
+    let runner = runner_on(machine);
+    if !is_there(runner.as_ref(), &host_name, folder)? {
+        placement::release_worktree(paths, &wt.path);
+        return Ok(PendingWorktreeOutcome::Cleared);
+    }
+    let Some(probe) = host_worktrees::probe_repo(runner.as_ref(), folder)
+        .map_err(|error| format!("{host_name}: {error}"))?
+    else {
+        placement::release_worktree(paths, &wt.path);
+        return Ok(PendingWorktreeOutcome::Cleared);
+    };
+    if probe.toplevel != folder || probe.main == folder {
+        return Ok(PendingWorktreeOutcome::Cleared);
+    }
+    if let Some(expected_repo) = wt.host_repo.as_deref() {
+        let same_clone = host_worktrees::leads_to(runner.as_ref(), expected_repo, &probe.main)
+            .map_err(|error| format!("{host_name}: {error}"))?;
+        if !same_clone {
+            return Ok(PendingWorktreeOutcome::Cleared);
+        }
+    }
+    let matches_clone = match (&probe.origin, &wt.made_from.remote) {
+        (Some(theirs), Some(expected_fp)) => {
+            host_worktrees::remote_fingerprint(theirs) == *expected_fp
+                || local_origin.is_some_and(|ours| same_endpoint(ours, theirs))
+        }
+        (Some(theirs), None) => local_origin.is_some_and(|ours| same_endpoint(ours, theirs)),
+        (None, None) => match &wt.made_from.commit {
+            Some(commit) => host_worktrees::has_commit(runner.as_ref(), &probe.main, commit)
+                .map_err(|error| format!("{host_name}: {error}"))?,
+            None => false,
+        },
+        (None, Some(_)) => false,
+    };
+    if !matches_clone {
+        return Ok(PendingWorktreeOutcome::Cleared);
+    }
+    // Verify the worktree is still on the exact branch pickup created: a
+    // replacement worktree on another branch must never be forcibly removed.
+    let on_branch = host_worktrees::current_branch(runner.as_ref(), folder)
+        .map_err(|error| format!("{host_name}: {error}"))?;
+    if on_branch.as_deref() != Some(wt.branch.as_str()) {
+        return Ok(PendingWorktreeOutcome::Cleared);
+    }
+    host_worktrees::remove_worktree(
+        runner.as_ref(),
+        &probe.main,
+        folder,
+        HostRemoval::Forced,
+        Some(&wt.branch),
+    )?;
+    placement::release_worktree(paths, &wt.path);
+    Ok(PendingWorktreeOutcome::Cleared)
 }
 
 /// Whether `folder` is there on the machine called `host_name`.

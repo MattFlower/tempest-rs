@@ -209,10 +209,11 @@ fn display_path(path: &str, cwd: &str, home: &str) -> String {
     path.to_owned()
 }
 
-/// An address as its host and the rest.
+/// An address as its host and the rest, without what in it may be secret.
 fn url_label(url: &str) -> (String, String) {
+    let url = tempest_core::url_utils::page_without_secrets(url);
     let Some((_, after)) = url.split_once("://") else {
-        return (url.to_owned(), String::new());
+        return (url, String::new());
     };
     let after = after.split('#').next().unwrap_or(after);
     match after.find(['/', '?']) {
@@ -1674,7 +1675,9 @@ impl SessionPanel {
                             cx.emit(Self::open_url_event(url.clone(), event))
                         }))
                         .child(div().flex_none().text_color(theme::overlay()).child("search"))
-                        .child(div().flex_1().truncate().child(source.target.clone()))
+                        .child(div().flex_1().truncate().child(
+                            tempest_core::url_utils::without_secrets_in_output(&source.target),
+                        ))
                 }
                 SourceKind::Fetch => {
                     let (host, rest) = url_label(&source.target);
@@ -1840,8 +1843,9 @@ mod tests {
         let label = |url: &str| url_label(url);
         assert_eq!(
             label("https://example.com/docs/a?x=1#top"),
-            ("example.com".into(), "/docs/a?x=1".into())
+            ("example.com".into(), "/docs/a?…".into())
         );
+        assert_eq!(label("https://u:pw@x.test/a?k=demo"), ("x.test".into(), "/a?…".into()));
         assert_eq!(label("https://example.com/"), ("example.com".into(), String::new()));
         assert_eq!(label("https://example.com"), ("example.com".into(), String::new()));
         assert_eq!(label("not a url"), ("not a url".into(), String::new()));

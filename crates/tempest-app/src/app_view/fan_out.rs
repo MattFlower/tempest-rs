@@ -27,7 +27,7 @@ use tempest_core::host_worktrees::{self, HostRemoval};
 use tempest_core::pane::{Pane, PaneNode, PaneTab};
 use tempest_core::time::now_ms;
 use tempest_core::types::AgentKind;
-use tempest_core::vcs::BaseSpec;
+use tempest_core::vcs::{BaseSpec, SubmoduleWork};
 use tempest_core::worktree::{UnsavedWork, Worktree, holds};
 use tempest_hc::{HcTerminal, labels};
 
@@ -552,8 +552,16 @@ impl AppCore {
                             let target =
                                 target.ok_or_else(|| "the worktree is gone.".to_owned())?;
                             // There may be some where that could not be told.
-                            let commits = target.has_commits_only_in_submodules() != Ok(false);
-                            let changes = target.has_uncommitted_changes();
+                            let work = target.submodule_work();
+                            let commits = !matches!(work, Ok(SubmoduleWork { commits: false, .. }));
+                            let changes = match (target.has_uncommitted_changes(), work) {
+                                (Ok(true), _)
+                                | (_, Ok(SubmoduleWork { uncommitted: true, .. })) => Ok(true),
+                                (Ok(false), Ok(SubmoduleWork { uncommitted: false, .. })) => {
+                                    Ok(false)
+                                }
+                                (Err(err), _) | (_, Err(err)) => Err(err),
+                            };
                             // Last, so that it is as fresh as can be.
                             let terminals = host.hosted().map_err(|error| {
                                 format!("what its tabs are doing could not be told ({error}).")
@@ -1984,7 +1992,7 @@ impl AppView {
                                     machine: machine.clone(),
                                 }
                             });
-                            let has_uncommitted = if found {
+                            let outer_uncommitted = if found {
                                 runner.as_ref().and_then(|runner| {
                                     host_worktrees::uncommitted_count(runner, &there)
                                         .ok()
@@ -1993,11 +2001,14 @@ impl AppView {
                             } else {
                                 Some(false)
                             };
+                            let mut has_uncommitted = outer_uncommitted;
                             if snap.path != kept_path_bg && found {
-                                let submodules = runner.as_ref().and_then(|runner| {
-                                    host_worktrees::has_commits_only_in_submodules(runner, &there)
-                                        .ok()
+                                let work = runner.as_ref().and_then(|runner| {
+                                    host_worktrees::submodule_work(runner, &there).ok()
                                 });
+                                has_uncommitted =
+                                    SubmoduleWork::uncommitted_with(work, outer_uncommitted);
+                                let submodules = work.map(|it| it.commits);
                                 host_losers.insert(
                                     snap.path.clone(),
                                     HostLoser {
@@ -2415,9 +2426,10 @@ impl AppView {
                         }
                         let targets = manager.lock().sidebar_targets();
                         let target = targets.iter().find(|t| t.worktree_path == next_path);
-                        let dirty = target.and_then(|t| t.has_uncommitted_changes().ok());
-                        let submodules =
-                            target.and_then(|t| t.has_commits_only_in_submodules().ok());
+                        let outer = target.and_then(|t| t.has_uncommitted_changes().ok());
+                        let work = target.and_then(|t| t.submodule_work().ok());
+                        let dirty = SubmoduleWork::uncommitted_with(work, outer);
+                        let submodules = work.map(|it| it.commits);
                         (Ok(()), true, dirty, submodules)
                     })
                     .await;
